@@ -270,7 +270,8 @@ export class MemoryStorage implements StorageAdapter {
   async applyRemoteChanges(
     changes: Partial<SyncEntityChanges>,
     options: ApplyRemoteOptions = {},
-  ): Promise<void> {
+  ): Promise<number> {
+    let appliedCount = 0;
     for (const entity of SYNC_ENTITY_NAMES) {
       const records = changes[entity] as SyncEntityRecord[] | undefined;
       if (!records || records.length === 0) {
@@ -280,7 +281,16 @@ export class MemoryStorage implements StorageAdapter {
       for (const incoming of records) {
         const existing = table.get(incoming.id);
         if (shouldApplyRemoteRecord(existing, incoming)) {
+          const isStateChange =
+            !existing ||
+            existing.updated_at !== incoming.updated_at ||
+            existing.client_rev !== incoming.client_rev ||
+            existing.client_id !== incoming.client_id ||
+            existing.deleted_at !== incoming.deleted_at;
           table.set(incoming.id, { ...incoming });
+          if (isStateChange) {
+            appliedCount += 1;
+          }
         }
         const outboxKey = makeOutboxKey(entity, incoming.id);
         const currentOutbox = this.#outbox.get(outboxKey);
@@ -297,6 +307,7 @@ export class MemoryStorage implements StorageAdapter {
       this.#syncMeta.lastPullAt = options.syncedAt;
       this.#syncMeta.lastSyncAt = options.syncedAt;
     }
+    return appliedCount;
   }
 
   async replaceAllSyncedEntities(

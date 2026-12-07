@@ -7,6 +7,7 @@ import {
   isSyncSnapshotResponse,
   MAX_SYNC_PULL_LIMIT,
   MAX_SYNC_PUSH_BATCH_SIZE,
+  SYNC_ENTITY_NAMES,
   type SyncEntityName,
   type SyncOp,
   type SyncPushRequest,
@@ -60,11 +61,13 @@ export type SyncEngineEvent =
       readonly type: "pull_completed";
       readonly cursor: number;
       readonly pages: number;
+      readonly appliedCount: number;
       readonly snapshot: SyncEngineSnapshot;
     }
   | {
       readonly type: "full_resync_completed";
       readonly headSeq: number;
+      readonly appliedCount: number;
       readonly snapshot: SyncEngineSnapshot;
     }
   | {
@@ -423,6 +426,23 @@ export class SyncEngine {
       await this.notifyLocalMutation();
     }
     return result;
+  }
+
+  /**
+   * Refreshes `pendingOutboxCount` from storage without scheduling a network sync.
+   * Useful after out-of-band storage resets such as `resetDemoDatasetInStorage`.
+   */
+  async refreshPendingOutboxCount(): Promise<number> {
+    const epoch = this.#startEpoch;
+    const pending = await this.#storage.countOutbox();
+    if (this.#isStaleEpoch(epoch)) {
+      return this.#pendingOutboxCount;
+    }
+    this.#pendingOutboxCount = pending;
+    if (pending === 0) {
+      this.#clearDebounceTimer();
+    }
+    return pending;
   }
 
   /**
@@ -1171,6 +1191,7 @@ export class SyncEngine {
     this.#transition("pulling");
 
     let pages = 0;
+    let appliedCount = 0;
 
     try {
       while (!this.#isCycleAborted(epoch)) {
@@ -1221,10 +1242,17 @@ export class SyncEngine {
         this.#nextRetryAt = null;
 
         const pulledAt = this.#now();
-        await this.#storage.applyRemoteChanges(json.changes, {
+        const pageApplied = await this.#storage.applyRemoteChanges(json.changes, {
           nextCursor: json.nextCursor,
           syncedAt: pulledAt,
         });
+        if (typeof pageApplied === "number" && Number.isFinite(pageApplied)) {
+          appliedCount += pageApplied;
+        } else {
+          for (const entity of SYNC_ENTITY_NAMES) {
+            appliedCount += json.changes[entity]?.length ?? 0;
+          }
+        }
         if (this.#isCycleAborted(epoch)) {
           return "stopped";
         }
@@ -1250,6 +1278,7 @@ export class SyncEngine {
         type: "pull_completed",
         cursor: this.#cursor,
         pages,
+        appliedCount,
         snapshot: this.getSnapshot(),
       });
 
@@ -1318,9 +1347,15 @@ export class SyncEngine {
       }
       this.#pendingOutboxCount = pendingAfterResync;
 
+      let snapshotRecordCount = 0;
+      for (const entity of SYNC_ENTITY_NAMES) {
+        snapshotRecordCount += json.changes[entity].length;
+      }
+
       this.#emit({
         type: "full_resync_completed",
         headSeq: json.headSeq,
+        appliedCount: snapshotRecordCount,
         snapshot: this.getSnapshot(),
       });
 

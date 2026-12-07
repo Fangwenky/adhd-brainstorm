@@ -18,6 +18,17 @@ export interface AnchorLinkTarget {
   readonly anchorIndex: number;
 }
 
+export interface AvailableModelOption {
+  readonly profileId: string;
+  readonly name: string;
+  readonly model: string;
+}
+
+export interface PendingEdgeLinkState {
+  readonly sourceNodeId: string;
+  readonly kind: "cross_link" | "branch";
+}
+
 export interface AiBranchCardProps {
   readonly node: AiBranchNode;
   readonly childCount: number;
@@ -25,6 +36,10 @@ export interface AiBranchCardProps {
   readonly selected: boolean;
   readonly flashing: boolean;
   readonly dragging: boolean;
+  readonly isDemoMode?: boolean;
+  readonly thinking?: string;
+  readonly availableModels?: readonly AvailableModelOption[];
+  readonly pendingEdgeLink?: PendingEdgeLinkState | null;
   readonly onSelect: (nodeId: string) => void;
   readonly onHoverChange: (nodeId: string, hovered: boolean) => void;
   readonly onFocusChange: (nodeId: string, focused: boolean) => void;
@@ -33,6 +48,10 @@ export interface AiBranchCardProps {
   readonly onHighlightEdge: (targetNodeId: string | null) => void;
   readonly onSpawnFollowUps: (parentNodeId: string, prompts: string[]) => void;
   readonly onAbortStream: (nodeId: string) => void;
+  readonly onRetryStream?: (nodeId: string, profileId?: string, model?: string) => void;
+  readonly onStartEdgeLink?: (sourceNodeId: string, kind: "cross_link" | "branch") => void;
+  readonly onCompleteEdgeLink?: (targetNodeId: string) => void;
+  readonly onDeleteNode?: (nodeId: string) => void;
   readonly onRegisterElement: (nodeId: string, element: HTMLDivElement | null) => void;
 }
 
@@ -169,6 +188,10 @@ export const AiBranchCard = memo(function AiBranchCard({
   selected,
   flashing,
   dragging,
+  isDemoMode = false,
+  thinking,
+  availableModels,
+  pendingEdgeLink,
   onSelect,
   onHoverChange,
   onFocusChange,
@@ -177,11 +200,16 @@ export const AiBranchCard = memo(function AiBranchCard({
   onHighlightEdge,
   onSpawnFollowUps,
   onAbortStream,
+  onRetryStream,
+  onStartEdgeLink,
+  onCompleteEdgeLink,
+  onDeleteNode,
   onRegisterElement,
 }: AiBranchCardProps) {
   const [composerMode, setComposerMode] = useState<"closed" | "single" | "fork">("closed");
   const [draftText, setDraftText] = useState("");
   const [copied, setCopied] = useState(false);
+  const [thinkingExpanded, setThinkingExpanded] = useState(false);
   const copyTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
@@ -201,7 +229,14 @@ export const AiBranchCard = memo(function AiBranchCard({
   );
 
   const isStreaming = node.aiMeta.status === "streaming";
+  const isQueued = node.aiMeta.status === "queued";
+  const isActiveRun = isStreaming || isQueued;
   const isError = node.aiMeta.status === "error";
+  const isTerminal =
+    node.aiMeta.status === "completed" ||
+    node.aiMeta.status === "aborted" ||
+    node.aiMeta.status === "error";
+  const showDemoBadge = isDemoMode || node.aiMeta.providerId === "mock-local";
   const phaseDelay = staggeredPhaseDelaySec(node.id, 2.4);
 
   const style: CSSProperties = {
@@ -260,15 +295,31 @@ export const AiBranchCard = memo(function AiBranchCard({
     }, 1200);
   };
 
+  const statusText = isQueued
+    ? "排队中"
+    : isStreaming
+      ? "生成中"
+      : isError
+        ? "出错"
+        : node.aiMeta.status === "aborted"
+          ? "已停止"
+          : node.aiMeta.timestampLabel;
+
+  const canCompleteLinkHere =
+    pendingEdgeLink !== null &&
+    pendingEdgeLink !== undefined &&
+    pendingEdgeLink.sourceNodeId !== node.id;
+
   return (
     <article
       ref={setArticleRef}
       data-node-id={node.id}
       data-node-kind="ai_branch"
+      data-ai-status={node.aiMeta.status}
       className={[
         "card",
         "card--ai",
-        isStreaming ? "is-streaming" : "",
+        isActiveRun ? "is-streaming" : "",
         isError ? "is-error" : "",
         selected ? "is-selected" : "",
         flashing ? "is-flashing" : "",
@@ -287,10 +338,11 @@ export const AiBranchCard = memo(function AiBranchCard({
           <span className="card__meta-left">
             <span className="card__dot" aria-hidden="true" />
             <span>
-              {node.aiMeta.model} · {isStreaming ? "生成中" : node.aiMeta.timestampLabel}
+              {node.aiMeta.model} · {statusText}
             </span>
+            {showDemoBadge ? <span className="card__demo-badge">Demo</span> : null}
           </span>
-          {isStreaming ? (
+          {isActiveRun ? (
             <button
               type="button"
               className="card__action-btn"
@@ -301,6 +353,18 @@ export const AiBranchCard = memo(function AiBranchCard({
               }}
             >
               停止
+            </button>
+          ) : canCompleteLinkHere && onCompleteEdgeLink ? (
+            <button
+              type="button"
+              className="card__link-target-btn"
+              onPointerDown={(e) => e.stopPropagation()}
+              onClick={(e) => {
+                e.stopPropagation();
+                onCompleteEdgeLink(node.id);
+              }}
+            >
+              {pendingEdgeLink.kind === "branch" ? "作为汇聚目标" : "连接到此"}
             </button>
           ) : null}
         </div>
@@ -322,6 +386,23 @@ export const AiBranchCard = memo(function AiBranchCard({
 
         <div className="card__question">{node.prompt}</div>
 
+        {thinking && thinking.trim().length > 0 ? (
+          <div className="card__thinking" onPointerDown={(e) => e.stopPropagation()}>
+            <button
+              type="button"
+              className="card__thinking-toggle"
+              aria-expanded={thinkingExpanded}
+              onClick={(e) => {
+                e.stopPropagation();
+                setThinkingExpanded((prev) => !prev);
+              }}
+            >
+              {thinkingExpanded ? "收起思考过程" : "展开思考过程"}
+            </button>
+            {thinkingExpanded ? <div className="card__thinking-body">{thinking}</div> : null}
+          </div>
+        ) : null}
+
         <div className="card__body" data-card-body-id={node.id}>
           {paragraphs.map((para) => (
             <p key={para.key}>
@@ -333,12 +414,30 @@ export const AiBranchCard = memo(function AiBranchCard({
                 onJumpToNode,
                 onHighlightEdge,
               )}
-              {para.isLast && isStreaming ? (
+              {para.isLast && isActiveRun ? (
                 <span className="card__caret" aria-hidden="true" />
               ) : null}
             </p>
           ))}
         </div>
+
+        {isError ? (
+          <div className="card__error-line" role="status">
+            <span>生成中断：{node.aiMeta.error ?? "请求失败"}</span>
+            {onRetryStream ? (
+              <button
+                type="button"
+                className="card__action-btn"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onRetryStream(node.id);
+                }}
+              >
+                重试
+              </button>
+            ) : null}
+          </div>
+        ) : null}
 
         <div className="card__foot">
           <button
@@ -361,6 +460,66 @@ export const AiBranchCard = memo(function AiBranchCard({
           >
             分叉 ×N
           </button>
+          {isTerminal && onRetryStream ? (
+            <button
+              type="button"
+              className="card__action-btn"
+              onClick={(e) => {
+                e.stopPropagation();
+                onRetryStream(node.id);
+              }}
+            >
+              重试
+            </button>
+          ) : null}
+          {isTerminal && onRetryStream && availableModels && availableModels.length > 0 ? (
+            <select
+              className="card__model-switch"
+              aria-label="切换模型重新生成"
+              value=""
+              onPointerDown={(e) => e.stopPropagation()}
+              onClick={(e) => e.stopPropagation()}
+              onChange={(e) => {
+                const selectedId = e.target.value;
+                if (!selectedId) return;
+                const found = availableModels.find((m) => m.profileId === selectedId);
+                if (found) {
+                  onRetryStream(node.id, found.profileId, found.model);
+                }
+              }}
+            >
+              <option value="">换模型…</option>
+              {availableModels.map((opt) => (
+                <option key={opt.profileId} value={opt.profileId}>
+                  {opt.name} ({opt.model})
+                </option>
+              ))}
+            </select>
+          ) : null}
+          {onStartEdgeLink ? (
+            <>
+              <button
+                type="button"
+                className="card__action-btn"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onStartEdgeLink(node.id, "cross_link");
+                }}
+              >
+                关联
+              </button>
+              <button
+                type="button"
+                className="card__action-btn"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onStartEdgeLink(node.id, "branch");
+                }}
+              >
+                汇聚
+              </button>
+            </>
+          ) : null}
           <button
             type="button"
             className="card__action-btn"
@@ -371,6 +530,19 @@ export const AiBranchCard = memo(function AiBranchCard({
           >
             {copied ? "已复制" : "复制"}
           </button>
+          {onDeleteNode ? (
+            <button
+              type="button"
+              className="card__action-btn"
+              aria-label="删除卡片"
+              onClick={(e) => {
+                e.stopPropagation();
+                onDeleteNode(node.id);
+              }}
+            >
+              删除
+            </button>
+          ) : null}
         </div>
 
         {composerMode !== "closed" ? (

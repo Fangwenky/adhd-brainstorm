@@ -1,0 +1,90 @@
+name: Sync Upstream
+
+on:
+  workflow_dispatch:
+  schedule:
+    # Weekly check every Monday at 03:00 UTC
+    - cron: "0 3 * * 1"
+
+concurrency:
+  group: sync-upstream-${{ github.repository }}
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  sync:
+    name: Sync with Fangwenky/adhd-brainstorm
+    if: github.repository != 'Fangwenky/adhd-brainstorm'
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout fork main
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+          token: ${{ secrets.UPSTREAM_SYNC_TOKEN || secrets.GITHUB_TOKEN }}
+
+      - name: Configure Git identity
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+      - name: Fetch upstream main
+        run: |
+          git remote add upstream https://github.com/Fangwenky/adhd-brainstorm.git || git remote set-url upstream https://github.com/Fangwenky/adhd-brainstorm.git
+          git fetch upstream main
+
+      - name: Check for new upstream commits
+        id: check
+        run: |
+          BEHIND_COUNT=$(git rev-list --count HEAD..upstream/main)
+          echo "behind=$BEHIND_COUNT" >> "$GITHUB_OUTPUT"
+          echo "Fork main is behind upstream/main by $BEHIND_COUNT commit(s)."
+
+      - name: Attempt fast-forward or clean merge into main
+        id: merge
+        if: steps.check.outputs.behind != '0'
+        run: |
+          ORIG_HEAD=$(git rev-parse HEAD)
+          if git merge --no-edit upstream/main; then
+            if git push origin main; then
+              echo "merged=true" >> "$GITHUB_OUTPUT"
+              echo "Cleanly merged upstream/main and pushed to origin/main."
+            else
+              git reset --hard "$ORIG_HEAD"
+              echo "merged=false" >> "$GITHUB_OUTPUT"
+              echo "Direct push to origin/main failed (branch protection or workflow permissions); falling back to Pull Request."
+            fi
+          else
+            git merge --abort || true
+            git reset --hard "$ORIG_HEAD"
+            echo "merged=false" >> "$GITHUB_OUTPUT"
+            echo "Merge conflict detected; will open a pull request instead of pushing to main."
+          fi
+
+      - name: Open Pull Request on merge conflict or push rejection
+        if: steps.check.outputs.behind != '0' && steps.merge.outputs.merged == 'false'
+        env:
+          GH_TOKEN: ${{ secrets.UPSTREAM_SYNC_TOKEN || secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          GITHUB_RUN_ID: ${{ github.run_id }}
+        run: |
+          PR_TITLE="chore: sync upstream Fangwenky/adhd-brainstorm main"
+          EXISTING_PR=$(gh pr list --repo "$GH_REPO" --state open --base main --json number,headRefName,title --jq '[.[] | select((.headRefName | startswith("sync/upstream-main-")) or .title == "chore: sync upstream Fangwenky/adhd-brainstorm main")] | .[0].number // ""')
+          if [ -n "$EXISTING_PR" ]; then
+            echo "An open upstream sync PR (#$EXISTING_PR) already exists; skipping duplicate branch and PR creation."
+            exit 0
+          fi
+          SYNC_BRANCH="sync/upstream-main-${GITHUB_RUN_ID}"
+          git checkout -b "$SYNC_BRANCH" upstream/main
+          git push origin "$SYNC_BRANCH"
+          gh pr create \
+            --repo "$GH_REPO" \
+            --base main \
+            --head "$SYNC_BRANCH" \
+            --title "$PR_TITLE" \
+            --body "Automatic upstream sync could not fast-forward/push directly to \`main\` (e.g., \`wrangler.toml\` \`database_id\` conflict, branch protection, or workflow permissions). Resolve conflicts and merge this PR to update your fork and trigger Cloudflare Workers Builds redeploy."

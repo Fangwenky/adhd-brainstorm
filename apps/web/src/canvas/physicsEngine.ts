@@ -113,6 +113,14 @@ export class PhysicsEngine {
   private nodes = new Map<string, PhysicsNodeState>();
   private edges: PhysicsEdgeInput[] = [];
   private draggedNodeId: string | null = null;
+  private dragStartState: {
+    baseX: number;
+    baseY: number;
+    hx: number;
+    hy: number;
+    px: number;
+    py: number;
+  } | null = null;
   private accumulatorSec = 0;
 
   // Rotation state
@@ -303,8 +311,17 @@ export class PhysicsEngine {
   // ===== Dragging =====
 
   beginDrag(nodeId: string): void {
-    if (this.nodes.has(nodeId)) {
+    const node = this.nodes.get(nodeId);
+    if (node) {
       this.draggedNodeId = nodeId;
+      this.dragStartState = {
+        baseX: node.baseX,
+        baseY: node.baseY,
+        hx: node.hx,
+        hy: node.hy,
+        px: node.px,
+        py: node.py,
+      };
     }
   }
 
@@ -331,10 +348,13 @@ export class PhysicsEngine {
 
   endDrag(commitHome = true): Point2D | null {
     if (!this.draggedNodeId) {
+      this.dragStartState = null;
       return null;
     }
     const node = this.nodes.get(this.draggedNodeId);
+    const startState = this.dragStartState;
     this.draggedNodeId = null;
+    this.dragStartState = null;
     if (!node) {
       return null;
     }
@@ -344,6 +364,20 @@ export class PhysicsEngine {
       if (this.mode !== "workspace_far") {
         node.baseX = node.px;
         node.baseY = node.py;
+      }
+    } else if (startState) {
+      node.baseX = startState.baseX;
+      node.baseY = startState.baseY;
+      node.hx = startState.hx;
+      node.hy = startState.hy;
+      if (this.mode === "workspace_near_mid") {
+        node.px = startState.px;
+        node.py = startState.py;
+        node.vx = 0;
+        node.vy = 0;
+        node.avoidTargetX = startState.baseX;
+        node.avoidTargetY = startState.baseY;
+        node.avoiding = false;
       }
     }
     return { x: node.hx, y: node.hy };

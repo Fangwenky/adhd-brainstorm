@@ -136,6 +136,25 @@ function truncateErrorBody(text: string, maxChars = MAX_ERROR_BODY_CHARS): strin
   return text.length > maxChars ? `${text.slice(0, maxChars)}…` : text;
 }
 
+function isCrossOriginProxyUrl(proxyUrl: string): boolean {
+  if (proxyUrl.startsWith("/") && !proxyUrl.startsWith("//")) {
+    return false;
+  }
+  if (
+    typeof window === "undefined" ||
+    typeof window.location?.origin !== "string" ||
+    window.location.origin === "null" ||
+    window.location.origin.trim().length === 0
+  ) {
+    return /^https?:\/\//i.test(proxyUrl) || proxyUrl.startsWith("//");
+  }
+  try {
+    return new URL(proxyUrl, window.location.origin).origin !== window.location.origin;
+  } catch {
+    return false;
+  }
+}
+
 export function resolveProxyUrl(
   runtime: AdapterRuntimeContext,
   useProxyOverride?: boolean,
@@ -228,11 +247,12 @@ export async function executeStreamingFetch(
         headers,
         body,
       };
+      const crossOriginProxy = isCrossOriginProxyUrl(proxyUrl);
       response = await fetchImpl(proxyUrl, {
         method: "POST",
         headers: proxyHeaders,
         body: JSON.stringify(envelope),
-        credentials: trimmedAuthToken.length > 0 ? "omit" : "include",
+        credentials: trimmedAuthToken.length > 0 || crossOriginProxy ? "omit" : "include",
         signal,
       });
     } else {

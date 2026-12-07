@@ -582,8 +582,8 @@ describe("Phase 0 Spatial Prototype UI behaviors", () => {
 
       const allRects = readCardRects();
       const newRects = allRects.filter((r) => !initialIds.has(r.id));
-      const newBranches = newRects.filter((r) => r.id.startsWith("branch-"));
-      const newNotes = newRects.filter((r) => r.id.startsWith("note-"));
+      const newBranches = newRects.filter((r) => /^branch[-_]/.test(r.id));
+      const newNotes = newRects.filter((r) => /^note[-_]/.test(r.id));
       expect(newBranches).toHaveLength(2);
       expect(newNotes).toHaveLength(1);
       expect(allRects.some((r) => r.id === "A")).toBe(true);

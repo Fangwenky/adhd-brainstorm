@@ -1,0 +1,690 @@
+import type { SyncProviderProfileRecord } from "@adhd-brainstorm/shared";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { App } from "./App.js";
+import { MemoryStorage } from "./adapters/memoryStorage.js";
+import { beginOpenRouterOAuth, OPENROUTER_KEY_EXCHANGE_URL } from "./adapters/model/index.js";
+import { StreamCoordinator } from "./stream/streamCoordinator.js";
+import { SyncEngine } from "./sync/syncEngine.js";
+
+function createOfflineFetch(): typeof fetch {
+  return vi.fn(
+    async () =>
+      new Response("<html>preview</html>", {
+        status: 200,
+        headers: { "Content-Type": "text/html" },
+      }),
+  ) as unknown as typeof fetch;
+}
+
+function createControlledSseStream() {
+  const encoder = new TextEncoder();
+  let controllerRef: ReadableStreamDefaultController<Uint8Array> | null = null;
+  const stream = new ReadableStream<Uint8Array>({
+    start(controller) {
+      controllerRef = controller;
+    },
+  });
+  return {
+    stream,
+    pushData(jsonObj: unknown) {
+      controllerRef?.enqueue(encoder.encode(`data: ${JSON.stringify(jsonObj)}\n\n`));
+    },
+    close() {
+      controllerRef?.enqueue(encoder.encode("data: [DONE]\n\n"));
+      controllerRef?.close();
+    },
+  };
+}
+
+beforeEach(() => {
+  window.history.replaceState({}, "", "/");
+  window.sessionStorage.clear();
+  document.documentElement.dataset.theme = "paper";
+  vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(null);
+});
+
+afterEach(() => {
+  cleanup();
+  vi.restoreAllMocks();
+});
+
+describe("Phase 1 M3 UI end-to-end integration", () => {
+  it("hydrates from StorageAdapter, persists edits across unmount/remount, and supports blank workspace & demo reset", async () => {
+    const storage = new MemoryStorage({ clientId: "client-reload-test" });
+    const offlineFetch = createOfflineFetch();
+
+    // 1. First mount: empty storage seeds demo dataset
+    const first = render(
+      <App initialWorkspaceId="ws-hub-0" storage={storage} fetchImpl={offlineFetch} />,
+    );
+
+    // Wait for initial demo seed to settle
+    await waitFor(async () => {
+      const ws = await storage.listEntities("workspaces");
+      expect(ws.length).toBeGreaterThan(0);
+    });
+
+    // Edit NoteCard title & content
+    const noteTitleInput = screen.getByRole("textbox", { name: "笔记标题" });
+    fireEvent.change(noteTitleInput, { target: { value: "持久化观察标题" } });
+    const noteBodyInput = screen.getByRole("textbox", { name: "笔记正文" });
+    fireEvent.change(noteBodyInput, { target: { value: "刷新后依然存在的笔记正文。" } });
+
+    // Cycle a timeline checkbox (todo -> doing)
+    const todoCheckbox = screen.getByRole("checkbox", { name: /设计番茄钟对照实验/ });
+    fireEvent.click(todoCheckbox);
+    expect(todoCheckbox.getAttribute("aria-checked")).toBe("mixed");
+
+    // Verify mutations were written to StorageAdapter
+    await waitFor(async () => {
+      const noteRec = await storage.getEntity("nodes", "D");
+      expect(noteRec?.title).toBe("持久化观察标题");
+      expect(noteRec?.content).toBe("刷新后依然存在的笔记正文。");
+    });
+
+    // 2. Unmount and remount against the SAME storage -> edits must survive reload without demo overwrite!
+    first.unmount();
+
+    const second = render(
+      <App initialWorkspaceId="ws-hub-0" storage={storage} fetchImpl={offlineFetch} />,
+    );
+
+    await waitFor(() => {
+      const reloadedTitle = screen.getByRole("textbox", { name: "笔记标题" }) as HTMLInputElement;
+      expect(reloadedTitle.value).toBe("持久化观察标题");
+      const reloadedBody = screen.getByRole("textbox", { name: "笔记正文" }) as HTMLTextAreaElement;
+      expect(reloadedBody.value).toBe("刷新后依然存在的笔记正文。");
+    });
+    const reloadedCheckbox = screen.getByRole("checkbox", { name: /设计番茄钟对照实验/ });
+    expect(reloadedCheckbox.getAttribute("aria-checked")).toBe("mixed");
+
+    // 3. Export drawer: create blank workspace canvas & reset demo dataset
+    fireEvent.click(screen.getByRole("button", { name: "导出" }));
+    const blankNameInput = screen.getByRole("textbox", { name: "空白画布名称" });
+    fireEvent.change(blankNameInput, { target: { value: "全新研究空白画布" } });
+    fireEvent.click(screen.getByRole("button", { name: "新建空白画布" }));
+
+    await waitFor(async () => {
+      const workspaces = await storage.listEntities("workspaces");
+      expect(workspaces.some((w) => w.title === "全新研究空白画布")).toBe(true);
+    });
+
+    // Reset demo knowledge network
+    fireEvent.click(screen.getByRole("button", { name: "导出" }));
+    fireEvent.click(screen.getByRole("button", { name: "重置演示知识网络" }));
+
+    await waitFor(async () => {
+      const noteRec = await storage.getEntity("nodes", "D");
+      expect(noteRec?.title).toBe("我的观察");
+    });
+
+    second.unmount();
+  });
+
+  it("configures BYOK models, streams 2 concurrent branches via StreamCoordinator, aborts one independently, shows collapsible thinking, and supports retry/model switch", async () => {
+    const storage = new MemoryStorage({ clientId: "client-stream-test" });
+
+    const streamControls: Array<{
+      prompt: string;
+      model: string;
+      sse: ReturnType<typeof createControlledSseStream>;
+      aborted: boolean;
+    }> = [];
+
+    const mockFetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith("/api/auth/status")) {
+        return new Response("<html>static</html>", {
+          status: 200,
+          headers: { "Content-Type": "text/html" },
+        });
+      }
+      if (url.includes("/chat/completions")) {
+        const body = JSON.parse(String(init?.body ?? "{}")) as {
+          model?: string;
+          messages?: Array<{ role: string; content: string }>;
+        };
+        const lastUserMsg = body.messages?.[body.messages.length - 1]?.content ?? "";
+        const sse = createControlledSseStream();
+        const entry = {
+          prompt: lastUserMsg,
+          model: body.model ?? "",
+          sse,
+          aborted: false,
+        };
+        streamControls.push(entry);
+        init?.signal?.addEventListener("abort", () => {
+          entry.aborted = true;
+        });
+        return new Response(sse.stream, {
+          status: 200,
+          headers: { "Content-Type": "text/event-stream" },
+        });
+      }
+      return new Response("Not Found", { status: 404 });
+    }) as unknown as typeof fetch;
+
+    render(<App initialWorkspaceId="ws-hub-0" storage={storage} fetchImpl={mockFetch} />);
+
+    // Confirm Demo badge shown before configuring real models
+    expect(screen.getAllByText("Demo").length).toBeGreaterThan(0);
+
+    // Open Model Drawer
+    fireEvent.click(screen.getByRole("button", { name: /模型/ }));
+    expect(screen.getByRole("dialog", { name: "模型配置抽屉" })).toBeTruthy();
+
+    // Escape inside open drawer closes drawer WITHOUT exiting child workspace!
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(screen.queryByRole("dialog", { name: "模型配置抽屉" })).toBeNull();
+    expect(document.querySelector('[data-view-mode="workspace"]')).toBeTruthy();
+
+    // Reopen drawer and save Primary & Secondary BYOK profiles
+    fireEvent.click(screen.getByRole("button", { name: /模型/ }));
+    fireEvent.change(screen.getByRole("textbox", { name: "配置名称" }), {
+      target: { value: "Primary OpenAI" },
+    });
+    fireEvent.change(screen.getByRole("textbox", { name: "默认模型" }), {
+      target: { value: "gpt-4o-mini" },
+    });
+    fireEvent.change(screen.getByLabelText("API Key"), {
+      target: { value: "sk-primary-real-secret" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "保存模型" }));
+
+    await waitFor(async () => {
+      const profiles = await storage.listEntities("provider_profiles");
+      expect(profiles).toHaveLength(1);
+      // Plaintext secret NEVER stored in provider_profiles!
+      expect(JSON.stringify(profiles[0])).not.toContain("sk-primary-real-secret");
+      expect(profiles[0]?.sync_scope).toBe("local_only");
+      expect(await storage.getLocalSecret(profiles[0]?.id ?? "")).toBe("sk-primary-real-secret");
+    });
+
+    // Add a second profile for model switching
+    fireEvent.change(screen.getByRole("textbox", { name: "配置名称" }), {
+      target: { value: "DeepSeek Reasoner" },
+    });
+    fireEvent.change(screen.getByRole("textbox", { name: "默认模型" }), {
+      target: { value: "deepseek-r1" },
+    });
+    fireEvent.change(screen.getByLabelText("API Key"), {
+      target: { value: "sk-secondary-secret" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "保存模型" }));
+
+    await waitFor(async () => {
+      const profiles = await storage.listEntities("provider_profiles");
+      expect(profiles).toHaveLength(2);
+    });
+
+    // Close Model Drawer
+    fireEvent.click(screen.getByRole("button", { name: "关闭模型抽屉" }));
+
+    // Fork 2 concurrent branches from card A
+    const cardA = document.querySelector('[data-node-id="A"]') as HTMLElement;
+    const forkBtn = Array.from(cardA.querySelectorAll("button")).find((b) =>
+      b.textContent?.includes("分叉 ×N"),
+    );
+    fireEvent.click(forkBtn as HTMLButtonElement);
+    const textarea = cardA.querySelector("textarea") as HTMLTextAreaElement;
+    fireEvent.change(textarea, {
+      target: { value: "真实分支一：会被手动停止\n真实分支二：带思考过程并完成" },
+    });
+    const sendBtn = Array.from(cardA.querySelectorAll("button")).find((b) =>
+      b.textContent?.includes("并发发出"),
+    );
+    fireEvent.click(sendBtn as HTMLButtonElement);
+
+    // Wait for BOTH real concurrent SSE requests to start
+    await waitFor(() => {
+      expect(streamControls).toHaveLength(2);
+    });
+
+    const firstStream = streamControls[0];
+    const secondStream = streamControls[1];
+    expect(firstStream).toBeDefined();
+    expect(secondStream).toBeDefined();
+
+    // Emit partial delta on branch 1 and thinking + delta on branch 2
+    act(() => {
+      firstStream?.sse.pushData({ choices: [{ delta: { content: "分支一部分内容…" } }] });
+      secondStream?.sse.pushData({
+        choices: [
+          { delta: { reasoning_content: "先分析核心变量再归纳。", content: "分支二完整答案。" } },
+        ],
+      });
+    });
+
+    await waitFor(() => {
+      expect(screen.getByText(/分支一部分内容…/)).toBeTruthy();
+      expect(screen.getByText(/分支二完整答案。/)).toBeTruthy();
+    });
+
+    // Click 「停止」 on branch 1 ONLY
+    const allCards = Array.from(
+      document.querySelectorAll<HTMLElement>('[data-node-kind="ai_branch"]'),
+    );
+    const branch1Card = allCards.find((el) => el.textContent?.includes("真实分支一"));
+    const branch2Card = allCards.find((el) => el.textContent?.includes("真实分支二"));
+    expect(branch1Card).toBeTruthy();
+    expect(branch2Card).toBeTruthy();
+
+    const stopBtn1 = Array.from(branch1Card?.querySelectorAll("button") ?? []).find(
+      (b) => b.textContent?.trim() === "停止",
+    );
+    expect(stopBtn1).toBeTruthy();
+    fireEvent.click(stopBtn1 as HTMLButtonElement);
+
+    // Branch 1 aborts, while sibling branch 2 is NOT aborted and completes cleanly!
+    await waitFor(() => {
+      expect(firstStream?.aborted).toBe(true);
+      expect(branch1Card?.getAttribute("data-ai-status")).toBe("aborted");
+    });
+    expect(secondStream?.aborted).toBe(false);
+
+    act(() => {
+      secondStream?.sse.close();
+    });
+
+    await waitFor(() => {
+      expect(branch2Card?.getAttribute("data-ai-status")).toBe("completed");
+    });
+
+    // Verify collapsible thinking toggle on branch 2
+    const toggleThinkingBtn = Array.from(branch2Card?.querySelectorAll("button") ?? []).find((b) =>
+      b.textContent?.includes("展开思考过程"),
+    );
+    expect(toggleThinkingBtn).toBeTruthy();
+    expect(screen.queryByText("先分析核心变量再归纳。")).toBeNull();
+    fireEvent.click(toggleThinkingBtn as HTMLButtonElement);
+    expect(screen.getByText("先分析核心变量再归纳。")).toBeTruthy();
+
+    // Switch model on aborted branch 1 to DeepSeek Reasoner and verify regeneration preserves original prompt!
+    const modelSelect = branch1Card?.querySelector(
+      'select[aria-label="切换模型重新生成"]',
+    ) as HTMLSelectElement;
+    expect(modelSelect).toBeTruthy();
+    const deepseekOption = Array.from(modelSelect.options).find((o) =>
+      o.textContent?.includes("DeepSeek Reasoner"),
+    );
+    expect(deepseekOption).toBeTruthy();
+    fireEvent.change(modelSelect, { target: { value: deepseekOption?.value ?? "" } });
+
+    await waitFor(() => {
+      expect(streamControls).toHaveLength(3);
+    });
+    const retryStream = streamControls[2];
+    expect(retryStream?.model).toBe("deepseek-r1");
+    expect(retryStream?.prompt).toContain("真实分支一：会被手动停止");
+
+    act(() => {
+      retryStream?.sse.pushData({ choices: [{ delta: { content: "切换模型后的新结论。" } }] });
+      retryStream?.sse.close();
+    });
+
+    await waitFor(() => {
+      expect(screen.getAllByText(/切换模型后的新结论。/).length).toBeGreaterThan(0);
+    });
+  });
+
+  it("encrypts API key with opt-in E2EE into provider_profiles and unlocks it via passphrase on another device", async () => {
+    const deviceAStorage = new MemoryStorage({ clientId: "device-a" });
+    const offlineFetch = createOfflineFetch();
+
+    const first = render(<App storage={deviceAStorage} fetchImpl={offlineFetch} />);
+
+    fireEvent.click(screen.getByRole("button", { name: /模型/ }));
+    fireEvent.change(screen.getByRole("textbox", { name: "配置名称" }), {
+      target: { value: "E2EE Anthropic" },
+    });
+    fireEvent.change(screen.getByRole("combobox", { name: "模型协议类型" }), {
+      target: { value: "anthropic" },
+    });
+    fireEvent.change(screen.getByLabelText("API Key"), {
+      target: { value: "sk-ant-super-secret-e2ee" },
+    });
+    fireEvent.click(screen.getByLabelText(/跨设备端到端加密同步/));
+    fireEvent.change(screen.getByLabelText("端到端加密口令"), {
+      target: { value: "vault-passphrase-2026" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "保存模型" }));
+
+    let syncedProfileRecord: SyncProviderProfileRecord | undefined;
+    await waitFor(async () => {
+      const profiles = await deviceAStorage.listEntities("provider_profiles");
+      expect(profiles).toHaveLength(1);
+      syncedProfileRecord = profiles[0];
+      expect(syncedProfileRecord?.sync_scope).toBe("cloud");
+      expect(syncedProfileRecord?.encrypted_secret).not.toBeNull();
+      expect(JSON.stringify(syncedProfileRecord)).not.toContain("sk-ant-super-secret-e2ee");
+    });
+    first.unmount();
+
+    // Simulate Device B receiving only the synced encrypted profile (no local secret yet)
+    const deviceBStorage = new MemoryStorage({ clientId: "device-b" });
+    await deviceBStorage.applyRemoteChanges({
+      provider_profiles: syncedProfileRecord ? [syncedProfileRecord] : [],
+    });
+
+    const second = render(<App storage={deviceBStorage} fetchImpl={offlineFetch} />);
+    fireEvent.click(screen.getByRole("button", { name: /模型/ }));
+
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: "解锁密钥" })).toBeTruthy();
+    });
+    fireEvent.click(screen.getByRole("button", { name: "解锁密钥" }));
+    fireEvent.change(screen.getByLabelText("输入加密口令解锁密钥"), {
+      target: { value: "vault-passphrase-2026" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "解密并保存到本机" }));
+
+    await waitFor(async () => {
+      const decrypted = await deviceBStorage.getLocalSecret(syncedProfileRecord?.id ?? "");
+      expect(decrypted).toBe("sk-ant-super-secret-e2ee");
+    });
+    second.unmount();
+  });
+
+  it("handles /oauth/openrouter callback on boot, stores scoped key in local_secrets, and strips query params", async () => {
+    const storage = new MemoryStorage({ clientId: "client-oauth-test" });
+
+    const { state } = await beginOpenRouterOAuth({
+      callbackUrl: "https://brain.example.com/oauth/openrouter",
+      profileId: "prof-openrouter-test",
+    });
+
+    window.history.replaceState(
+      {},
+      "",
+      `/oauth/openrouter?code=or-auth-code-99&state=${encodeURIComponent(state)}`,
+    );
+
+    const mockFetch = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === OPENROUTER_KEY_EXCHANGE_URL) {
+        return new Response(JSON.stringify({ key: "sk-or-v1-scoped-token" }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      return new Response("<html>offline</html>", {
+        status: 200,
+        headers: { "Content-Type": "text/html" },
+      });
+    }) as unknown as typeof fetch;
+
+    render(<App storage={storage} fetchImpl={mockFetch} />);
+
+    await waitFor(async () => {
+      expect(await storage.getLocalSecret("prof-openrouter-test")).toBe("sk-or-v1-scoped-token");
+    });
+
+    // Query params stripped cleanly via window.history.replaceState
+    expect(window.location.pathname).toBe("/");
+    expect(window.location.search).toBe("");
+
+    // Profile exists in local storage with zero plaintext key
+    const profile = await storage.getEntity("provider_profiles", "prof-openrouter-test");
+    expect(profile?.adapter_kind).toBe("openrouter_oauth");
+    expect(JSON.stringify(profile)).not.toContain("sk-or-v1-scoped-token");
+  });
+
+  it("handles silent offline mode, cloud setup & login flows, and cleans up SyncEngine & StreamCoordinator on unmount", async () => {
+    // 1. Silent offline mode when /api/auth/status fails
+    const offlineStorage = new MemoryStorage();
+    const failingFetch = vi.fn(async () => {
+      throw new Error("Network unreachable");
+    }) as unknown as typeof fetch;
+
+    const offlineApp = render(<App storage={offlineStorage} fetchImpl={failingFetch} />);
+    await waitFor(() => {
+      expect(document.querySelector("[data-sync-badge]")?.textContent).toBe("离线");
+    });
+    expect(screen.queryByRole("alert")).toBeNull();
+    offlineApp.unmount();
+
+    // 2. Cloud setup (initialized: false) -> POST /api/auth/setup -> SyncEngine active -> unmount calls stop & dispose
+    const cloudStorage = new MemoryStorage();
+    let initialized = false;
+    let authenticated = false;
+
+    const cloudFetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith("/api/auth/status")) {
+        return new Response(JSON.stringify({ initialized, authenticated, hasEnvPassword: false }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (url.endsWith("/api/auth/setup") && init?.method === "POST") {
+        initialized = true;
+        authenticated = true;
+        return new Response(JSON.stringify({ ok: true, expiresAt: Date.now() + 60_000 }), {
+          status: 201,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (url.endsWith("/api/auth/login") && init?.method === "POST") {
+        authenticated = true;
+        return new Response(JSON.stringify({ ok: true, expiresAt: Date.now() + 60_000 }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (url.endsWith("/api/auth/logout") && init?.method === "POST") {
+        authenticated = false;
+        return new Response(JSON.stringify({ ok: true }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (url.includes("/api/sync/pull")) {
+        return new Response(
+          JSON.stringify({
+            headSeq: 0,
+            nextCursor: 0,
+            hasMore: false,
+            changes: {
+              workspaces: [],
+              workspace_links: [],
+              nodes: [],
+              edges: [],
+              provider_profiles: [],
+            },
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (url.includes("/api/sync/push")) {
+        return new Response(JSON.stringify({ serverSeq: 1, accepted: [], conflicts: [] }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      return new Response("Not Found", { status: 404 });
+    }) as unknown as typeof fetch;
+
+    const stopSpy = vi.spyOn(SyncEngine.prototype, "stop");
+    const disposeSpy = vi.spyOn(StreamCoordinator.prototype, "dispose");
+
+    const cloudApp = render(<App storage={cloudStorage} fetchImpl={cloudFetch} />);
+
+    // Initially needs unlock/setup
+    await waitFor(() => {
+      expect(document.querySelector("[data-sync-badge]")?.textContent).toBe("需解锁");
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: /同步/ }));
+    expect(screen.getByText("首次部署：设置个人主密码")).toBeTruthy();
+
+    fireEvent.change(screen.getByLabelText("设置个人主密码"), {
+      target: { value: "my-strong-pass-123" },
+    });
+    fireEvent.change(screen.getByLabelText("确认个人主密码"), {
+      target: { value: "my-strong-pass-123" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "设置主密码并开启同步" }));
+
+    await waitFor(() => {
+      expect(document.querySelector("[data-sync-badge]")?.textContent).toBe("已同步");
+    });
+
+    // Logout stops SyncEngine and switches to Login form (initialized: true, authenticated: false)
+    fireEvent.click(screen.getByRole("button", { name: "退出登录" }));
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: "解锁云端知识库" })).toBeTruthy();
+      expect(stopSpy).toHaveBeenCalled();
+    });
+
+    // Login restarts SyncEngine
+    fireEvent.change(screen.getByLabelText("输入个人主密码"), {
+      target: { value: "my-strong-pass-123" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "解锁云端知识库" }));
+    await waitFor(() => {
+      expect(document.querySelector("[data-sync-badge]")?.textContent).toBe("已同步");
+    });
+
+    const stopCountBeforeUnmount = stopSpy.mock.calls.length;
+    const disposeCountBeforeUnmount = disposeSpy.mock.calls.length;
+    cloudApp.unmount();
+    expect(stopSpy.mock.calls.length).toBeGreaterThan(stopCountBeforeUnmount);
+    expect(disposeSpy.mock.calls.length).toBeGreaterThan(disposeCountBeforeUnmount);
+  });
+
+  it("supports full TimelineTaskCard editing with ratio clamping, Escape isolation, and storage persistence", async () => {
+    const storage = new MemoryStorage();
+    render(
+      <App initialWorkspaceId="ws-hub-0" storage={storage} fetchImpl={createOfflineFetch()} />,
+    );
+
+    await waitFor(async () => {
+      expect(await storage.getEntity("nodes", "E")).not.toBeNull();
+    });
+
+    // 1. Add a new task with out-of-range ratios (startRatio=0.99, endRatio=1.5)
+    fireEvent.click(screen.getByRole("button", { name: "+ 添加任务" }));
+    const titleInput = screen.getByRole("textbox", { name: "新任务标题" });
+    fireEvent.change(titleInput, { target: { value: "边界比例测试任务" } });
+    fireEvent.change(screen.getByLabelText("新任务开始比例"), { target: { value: "0.99" } });
+    fireEvent.change(screen.getByLabelText("新任务结束比例"), { target: { value: "1.5" } });
+    fireEvent.click(screen.getByRole("button", { name: "添加" }));
+
+    expect(screen.getByText("边界比例测试任务")).toBeTruthy();
+
+    await waitFor(async () => {
+      const rec = await storage.getEntity("nodes", "E");
+      const parsed = JSON.parse(rec?.timeline_json ?? "{}") as {
+        items: Array<{ title: string; startRatio: number; endRatio: number }>;
+      };
+      const added = parsed.items.find((i) => i.title === "边界比例测试任务");
+      expect(added).toBeDefined();
+      expect(added?.startRatio).toBeLessThanOrEqual(0.95);
+      expect(added?.endRatio).toBeLessThanOrEqual(1);
+      expect((added?.endRatio ?? 0) > (added?.startRatio ?? 1)).toBe(true);
+    });
+
+    // 2. Open inline edit, press Escape inside input -> must NOT exit child workspace!
+    fireEvent.click(screen.getByRole("button", { name: "编辑任务 边界比例测试任务" }));
+    const editTitleInput = screen.getByRole("textbox", { name: "编辑任务标题" });
+    editTitleInput.focus();
+    fireEvent.keyDown(editTitleInput, { key: "Escape" });
+    expect(screen.queryByRole("textbox", { name: "编辑任务标题" })).toBeNull();
+    expect(document.querySelector('[data-view-mode="workspace"]')).toBeTruthy();
+
+    // 3. Edit title and save
+    fireEvent.click(screen.getByRole("button", { name: "编辑任务 边界比例测试任务" }));
+    fireEvent.change(screen.getByRole("textbox", { name: "编辑任务标题" }), {
+      target: { value: "已重命名任务" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "保存" }));
+    expect(screen.getByText("已重命名任务")).toBeTruthy();
+
+    // 4. Delete task and confirm persisted
+    fireEvent.click(screen.getByRole("button", { name: "删除任务 已重命名任务" }));
+    expect(screen.queryByText("已重命名任务")).toBeNull();
+
+    await waitFor(async () => {
+      const rec = await storage.getEntity("nodes", "E");
+      const parsed = JSON.parse(rec?.timeline_json ?? "{}") as {
+        items: Array<{ title: string }>;
+      };
+      expect(parsed.items.some((i) => i.title === "已重命名任务")).toBe(false);
+    });
+  });
+
+  it("blocks cyclic multi-parent Merge edges via wouldCreateCycle and persists valid DAG Merge and cross_link edges", async () => {
+    const storage = new MemoryStorage();
+    render(
+      <App initialWorkspaceId="ws-hub-0" storage={storage} fetchImpl={createOfflineFetch()} />,
+    );
+
+    await waitFor(async () => {
+      const edges = await storage.listEntities("edges", { workspaceId: "ws-hub-0" });
+      expect(edges.length).toBeGreaterThanOrEqual(4);
+    });
+
+    const cardA = document.querySelector('[data-node-id="A"]') as HTMLElement;
+    const cardB = document.querySelector('[data-node-id="B"]') as HTMLElement;
+    const cardC = document.querySelector('[data-node-id="C"]') as HTMLElement;
+    const cardF = document.querySelector('[data-node-id="F"]') as HTMLElement;
+    expect(cardA && cardB && cardC && cardF).toBeTruthy();
+
+    // 1. Attempt cyclic branch merge F -> A (since A -> C -> F already exists)
+    const mergeBtnF = Array.from(cardF.querySelectorAll("button")).find(
+      (b) => b.textContent?.trim() === "汇聚",
+    );
+    fireEvent.click(mergeBtnF as HTMLButtonElement);
+    const targetBtnA = Array.from(cardA.querySelectorAll("button")).find(
+      (b) => b.textContent?.trim() === "作为汇聚目标",
+    );
+    expect(targetBtnA).toBeTruthy();
+    fireEvent.click(targetBtnA as HTMLButtonElement);
+
+    // Must block with crisp B&W inline warning
+    expect(screen.getByRole("alert").textContent).toContain("无法汇聚");
+    const edgesAfterCycle = await storage.listEntities("edges", { workspaceId: "ws-hub-0" });
+    expect(edgesAfterCycle.some((e) => e.source_node_id === "F" && e.target_node_id === "A")).toBe(
+      false,
+    );
+
+    // 2. Valid DAG multi-parent merge B -> F succeeds and persists!
+    const mergeBtnB = Array.from(cardB.querySelectorAll("button")).find(
+      (b) => b.textContent?.trim() === "汇聚",
+    );
+    fireEvent.click(mergeBtnB as HTMLButtonElement);
+    const targetBtnF = Array.from(cardF.querySelectorAll("button")).find(
+      (b) => b.textContent?.trim() === "作为汇聚目标",
+    );
+    fireEvent.click(targetBtnF as HTMLButtonElement);
+
+    await waitFor(async () => {
+      const edges = await storage.listEntities("edges", { workspaceId: "ws-hub-0" });
+      expect(
+        edges.some(
+          (e) => e.kind === "branch" && e.source_node_id === "B" && e.target_node_id === "F",
+        ),
+      ).toBe(true);
+    });
+
+    // 3. Cross-branch weak link B -> C succeeds and persists!
+    const crossBtnB = Array.from(cardB.querySelectorAll("button")).find(
+      (b) => b.textContent?.trim() === "关联",
+    );
+    fireEvent.click(crossBtnB as HTMLButtonElement);
+    const connectBtnC = Array.from(cardC.querySelectorAll("button")).find(
+      (b) => b.textContent?.trim() === "连接到此",
+    );
+    fireEvent.click(connectBtnC as HTMLButtonElement);
+
+    await waitFor(async () => {
+      const edges = await storage.listEntities("edges", { workspaceId: "ws-hub-0" });
+      expect(
+        edges.some(
+          (e) => e.kind === "cross_link" && e.source_node_id === "B" && e.target_node_id === "C",
+        ),
+      ).toBe(true);
+    });
+  });
+});

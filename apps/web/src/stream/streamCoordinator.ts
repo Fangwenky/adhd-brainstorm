@@ -114,7 +114,9 @@ export interface StreamCoordinatorOptions {
   readonly checkpointIntervalMs?: number;
   readonly resolveSecret?: (profileId: string) => Promise<string | null>;
   readonly proxyUrl?: string;
+  readonly getProxyUrl?: () => string | undefined;
   readonly authToken?: string;
+  readonly getAuthToken?: () => string | null;
   readonly fetchImpl?: typeof fetch;
   readonly now?: () => number;
   readonly generateRequestId?: () => string;
@@ -160,7 +162,9 @@ export class StreamCoordinator {
   readonly #checkpointIntervalMs: number;
   readonly #resolveSecret: (profileId: string) => Promise<string | null>;
   readonly #defaultProxyUrl?: string;
+  readonly #getProxyUrl?: () => string | undefined;
   readonly #authToken?: string;
+  readonly #getAuthToken?: () => string | null;
   readonly #fetchImpl?: typeof fetch;
   readonly #now: () => number;
   readonly #generateRequestId: () => string;
@@ -168,7 +172,10 @@ export class StreamCoordinator {
   readonly #activeJobs = new Map<string, InternalJob>();
   readonly #startingNodeIds = new Set<string>();
   readonly #abortedStartingNodeIds = new Set<string>();
+  readonly #startingPromises = new Map<string, Promise<unknown>>();
   readonly #finalizingNodeIds = new Set<string>();
+  readonly #inFlightRunPromises = new Set<Promise<void>>();
+  readonly #finalizingPromises = new Set<Promise<void>>();
   readonly #queue: InternalJob[] = [];
   readonly #listeners = new Set<StreamCoordinatorListener>();
   #disposed = false;
@@ -193,7 +200,9 @@ export class StreamCoordinator {
     this.#resolveSecret =
       options.resolveSecret ?? ((profileId: string) => this.#storage.getLocalSecret(profileId));
     this.#defaultProxyUrl = options.proxyUrl;
+    this.#getProxyUrl = options.getProxyUrl;
     this.#authToken = options.authToken;
+    this.#getAuthToken = options.getAuthToken;
     this.#fetchImpl = options.fetchImpl;
     this.#now = options.now ?? (() => Date.now());
     this.#generateRequestId = options.generateRequestId ?? (() => generateStorageId("stream_req"));
@@ -239,121 +248,140 @@ export class StreamCoordinator {
 
     // Synchronously reserve nodeId across all setup awaits to prevent TOCTOU double-start races.
     this.#startingNodeIds.add(input.nodeId);
-    try {
-      const node = await this.#storage.getEntity("nodes", input.nodeId);
-      if (this.#abortedStartingNodeIds.has(input.nodeId) || this.#disposed) {
-        return await this.#finalizeStartingAbort({
-          requestId,
-          input,
-          node,
-          queuedWritten: false,
+    const startupPromise = (async (): Promise<StreamJobHandle> => {
+      try {
+        const node = await this.#storage.getEntity("nodes", input.nodeId);
+        if (this.#abortedStartingNodeIds.has(input.nodeId) || this.#disposed) {
+          return await this.#finalizeStartingAbort({
+            requestId,
+            input,
+            node,
+            queuedWritten: false,
+          });
+        }
+        if (!node || node.deleted_at !== null) {
+          throw new RangeError(`Node "${input.nodeId}" was not found or is deleted.`);
+        }
+
+        const prompt = (input.prompt ?? node.prompt).trim();
+        if (prompt.length === 0) {
+          throw new RangeError(`Node "${input.nodeId}" prompt must be non-empty.`);
+        }
+
+        const profile = await this.#storage.getEntity("provider_profiles", input.profileId);
+        if (this.#abortedStartingNodeIds.has(input.nodeId) || this.#disposed) {
+          return await this.#finalizeStartingAbort({
+            requestId,
+            input,
+            node,
+            prompt,
+            profile,
+            queuedWritten: false,
+          });
+        }
+        if (!profile || profile.deleted_at !== null) {
+          throw new RangeError(
+            `Provider profile "${input.profileId}" was not found or is deleted.`,
+          );
+        }
+
+        const adapter = this.#adapters.get(profile.adapter_kind);
+        if (!adapter) {
+          throw new RangeError(
+            `No ModelAdapter registered for adapter_kind "${profile.adapter_kind}".`,
+          );
+        }
+
+        const model = input.model?.trim() || profile.default_model;
+
+        let resolveDone!: (result: StreamJobResult) => void;
+        const donePromise = new Promise<StreamJobResult>((resolve) => {
+          resolveDone = resolve;
         });
-      }
-      if (!node || node.deleted_at !== null) {
-        throw new RangeError(`Node "${input.nodeId}" was not found or is deleted.`);
-      }
 
-      const prompt = (input.prompt ?? node.prompt).trim();
-      if (prompt.length === 0) {
-        throw new RangeError(`Node "${input.nodeId}" prompt must be non-empty.`);
-      }
-
-      const profile = await this.#storage.getEntity("provider_profiles", input.profileId);
-      if (this.#abortedStartingNodeIds.has(input.nodeId) || this.#disposed) {
-        return await this.#finalizeStartingAbort({
-          requestId,
-          input,
-          node,
-          prompt,
-          profile,
-          queuedWritten: false,
-        });
-      }
-      if (!profile || profile.deleted_at !== null) {
-        throw new RangeError(`Provider profile "${input.profileId}" was not found or is deleted.`);
-      }
-
-      const adapter = this.#adapters.get(profile.adapter_kind);
-      if (!adapter) {
-        throw new RangeError(
-          `No ModelAdapter registered for adapter_kind "${profile.adapter_kind}".`,
-        );
-      }
-
-      const model = input.model?.trim() || profile.default_model;
-
-      let resolveDone!: (result: StreamJobResult) => void;
-      const donePromise = new Promise<StreamJobResult>((resolve) => {
-        resolveDone = resolve;
-      });
-
-      // Persist queued state locally without triggering D1 push, resetting old output while preserving prompt.
-      const existingMeta = parseStoredAiNodeMeta(node.ai_meta_json);
-      const queuedMeta: StoredAiNodeMeta = {
-        providerId: profile.id,
-        model,
-        status: "queued",
-        timestampLabel: existingMeta.timestampLabel,
-      };
-      await this.#storage.putEntity(
-        "nodes",
-        {
-          ...node,
-          prompt,
-          content: "",
-          ai_meta_json: JSON.stringify(queuedMeta),
-        },
-        { skipOutbox: true, now: this.#now() },
-      );
-
-      if (this.#abortedStartingNodeIds.has(input.nodeId) || this.#disposed) {
-        return await this.#finalizeStartingAbort({
-          requestId,
-          input,
-          node,
-          prompt,
-          profile,
+        // Persist queued state locally without triggering D1 push, resetting old output while preserving prompt.
+        const existingMeta = parseStoredAiNodeMeta(node.ai_meta_json);
+        const queuedMeta: StoredAiNodeMeta = {
+          providerId: profile.id,
           model,
-          queuedWritten: true,
-        });
+          status: "queued",
+          timestampLabel: existingMeta.timestampLabel,
+        };
+        await this.#storage.putEntity(
+          "nodes",
+          {
+            ...node,
+            prompt,
+            content: "",
+            ai_meta_json: JSON.stringify(queuedMeta),
+          },
+          { skipOutbox: true, now: this.#now() },
+        );
+
+        if (this.#abortedStartingNodeIds.has(input.nodeId) || this.#disposed) {
+          return await this.#finalizeStartingAbort({
+            requestId,
+            input,
+            node,
+            prompt,
+            profile,
+            model,
+            queuedWritten: true,
+          });
+        }
+
+        const job: InternalJob = {
+          requestId,
+          input,
+          profile,
+          adapter,
+          model,
+          prompt,
+          controller: new AbortController(),
+          resolveDone,
+          donePromise,
+          status: "queued",
+          content: "",
+          thinking: "",
+          checkpointTimer: null,
+          checkpointDirty: false,
+          checkpointInFlight: null,
+          abortedBeforeStart: false,
+        };
+
+        // Enqueue before releasing #startingNodeIds so there is zero re-entrancy gap.
+        this.#queue.push(job);
+        this.#startingNodeIds.delete(input.nodeId);
+        this.#abortedStartingNodeIds.delete(input.nodeId);
+        this.#emit({ type: "queued", nodeId: input.nodeId, requestId });
+        this.#pumpQueue();
+
+        return {
+          requestId,
+          nodeId: input.nodeId,
+          done: donePromise,
+          abort: () => this.abort(input.nodeId),
+        };
+      } finally {
+        this.#startingNodeIds.delete(input.nodeId);
+        this.#abortedStartingNodeIds.delete(input.nodeId);
       }
+    })();
 
-      const job: InternalJob = {
-        requestId,
-        input,
-        profile,
-        adapter,
-        model,
-        prompt,
-        controller: new AbortController(),
-        resolveDone,
-        donePromise,
-        status: "queued",
-        content: "",
-        thinking: "",
-        checkpointTimer: null,
-        checkpointDirty: false,
-        checkpointInFlight: null,
-        abortedBeforeStart: false,
-      };
-
-      // Enqueue before releasing #startingNodeIds so there is zero re-entrancy gap.
-      this.#queue.push(job);
-      this.#startingNodeIds.delete(input.nodeId);
-      this.#abortedStartingNodeIds.delete(input.nodeId);
-      this.#emit({ type: "queued", nodeId: input.nodeId, requestId });
-      this.#pumpQueue();
-
-      return {
-        requestId,
-        nodeId: input.nodeId,
-        done: donePromise,
-        abort: () => this.abort(input.nodeId),
-      };
-    } finally {
-      this.#startingNodeIds.delete(input.nodeId);
-      this.#abortedStartingNodeIds.delete(input.nodeId);
-    }
+    this.#startingPromises.set(input.nodeId, startupPromise);
+    void startupPromise.then(
+      () => {
+        if (this.#startingPromises.get(input.nodeId) === startupPromise) {
+          this.#startingPromises.delete(input.nodeId);
+        }
+      },
+      () => {
+        if (this.#startingPromises.get(input.nodeId) === startupPromise) {
+          this.#startingPromises.delete(input.nodeId);
+        }
+      },
+    );
+    return startupPromise;
   }
 
   /**
@@ -416,7 +444,11 @@ export class StreamCoordinator {
         queuedJob.controller.abort();
         // Synchronously mark finalizing before async persistence so re-start is cleanly gated.
         this.#finalizingNodeIds.add(queuedJob.input.nodeId);
-        void this.#finalizeQueuedAbort(queuedJob);
+        const finalizePromise = this.#finalizeQueuedAbort(queuedJob);
+        this.#finalizingPromises.add(finalizePromise);
+        void finalizePromise.finally(() => {
+          this.#finalizingPromises.delete(finalizePromise);
+        });
         return true;
       }
     }
@@ -439,6 +471,38 @@ export class StreamCoordinator {
     }
     for (const nodeId of Array.from(this.#activeJobs.keys())) {
       this.abort(nodeId);
+    }
+  }
+
+  /**
+   * Aborts all starting, queued, and active streams and awaits full settlement of every
+   * in-flight startup, streaming, checkpoint, queued-abort, and terminal persistence promise
+   * so no late stream write can land in storage after this method resolves.
+   */
+  async abortAllAndWait(): Promise<void> {
+    while (true) {
+      this.abortAll();
+      const pending: Promise<unknown>[] = [
+        ...this.#startingPromises.values(),
+        ...this.#inFlightRunPromises,
+        ...this.#finalizingPromises,
+        ...Array.from(this.#activeJobs.values(), (job) => job.donePromise),
+      ];
+      if (pending.length === 0) {
+        return;
+      }
+      await Promise.allSettled(pending);
+      if (
+        this.#startingNodeIds.size === 0 &&
+        this.#startingPromises.size === 0 &&
+        this.#queue.length === 0 &&
+        this.#activeJobs.size === 0 &&
+        this.#inFlightRunPromises.size === 0 &&
+        this.#finalizingPromises.size === 0 &&
+        this.#finalizingNodeIds.size === 0
+      ) {
+        return;
+      }
     }
   }
 
@@ -504,14 +568,40 @@ export class StreamCoordinator {
         continue;
       }
       this.#activeJobs.set(job.input.nodeId, job);
-      void this.#runJob(job);
+      const runPromise = this.#runJob(job);
+      this.#inFlightRunPromises.add(runPromise);
+      void runPromise.finally(() => {
+        this.#inFlightRunPromises.delete(runPromise);
+      });
     }
+  }
+
+  #resolveProxyUrl(overrideProxyUrl?: string): string | undefined {
+    if (overrideProxyUrl !== undefined) {
+      return overrideProxyUrl;
+    }
+    if (this.#getProxyUrl) {
+      return this.#getProxyUrl();
+    }
+    return this.#defaultProxyUrl;
+  }
+
+  #resolveAuthToken(): string | undefined {
+    if (this.#getAuthToken) {
+      const token = this.#getAuthToken();
+      if (typeof token === "string" && token.trim().length > 0) {
+        return token.trim();
+      }
+      return undefined;
+    }
+    return this.#authToken;
   }
 
   async #sanitizeJobError(
     rawMessage: string,
     profileId: string,
     knownSecret: string | null,
+    knownAuthToken?: string | null,
   ): Promise<string> {
     let secret = knownSecret;
     if (secret === null) {
@@ -521,7 +611,12 @@ export class StreamCoordinator {
         secret = null;
       }
     }
-    return sanitizeErrorMessage(rawMessage, [secret, this.#authToken]);
+    return sanitizeErrorMessage(rawMessage, [
+      secret,
+      knownAuthToken,
+      this.#resolveAuthToken(),
+      this.#authToken,
+    ]);
   }
 
   async #finalizeStartingAbort(params: {
@@ -758,6 +853,7 @@ export class StreamCoordinator {
     let retryable: boolean | undefined;
     let usage: StreamUsageSummary | undefined;
     let resolvedSecret: string | null = null;
+    let resolvedAuthToken: string | null = null;
 
     const trackedResolveSecret = async (profileId: string): Promise<string | null> => {
       const value = await this.#resolveSecret(profileId);
@@ -806,13 +902,15 @@ export class StreamCoordinator {
       const profileDomain = syncProviderProfileToDomain(job.profile);
       const proxyUrl =
         profileDomain.config.useProxy === true
-          ? (job.input.proxyUrl ?? this.#defaultProxyUrl)
+          ? this.#resolveProxyUrl(job.input.proxyUrl)
           : undefined;
+      const authToken = this.#resolveAuthToken();
+      resolvedAuthToken = authToken ?? null;
       const runtime: AdapterRuntimeContext = {
         profile: profileDomain,
         resolveSecret: trackedResolveSecret,
         ...(proxyUrl !== undefined ? { proxyUrl } : {}),
-        ...(this.#authToken !== undefined ? { authToken: this.#authToken } : {}),
+        ...(authToken !== undefined ? { authToken } : {}),
         ...(this.#fetchImpl !== undefined ? { fetchImpl: this.#fetchImpl } : {}),
       };
 
@@ -871,6 +969,7 @@ export class StreamCoordinator {
               chunk.message,
               job.profile.id,
               resolvedSecret,
+              resolvedAuthToken,
             );
             retryable = chunk.retryable;
             break;
@@ -887,7 +986,12 @@ export class StreamCoordinator {
       } else {
         errorCode = "PROVIDER_ERROR";
         const rawMsg = err instanceof Error ? err.message : "Unexpected streaming error.";
-        errorMessage = await this.#sanitizeJobError(rawMsg, job.profile.id, resolvedSecret);
+        errorMessage = await this.#sanitizeJobError(
+          rawMsg,
+          job.profile.id,
+          resolvedSecret,
+          resolvedAuthToken,
+        );
         retryable = true;
       }
     }
@@ -959,7 +1063,12 @@ export class StreamCoordinator {
       const rawMsg =
         err instanceof Error ? err.message : "Failed to persist terminal stream state.";
       errorCode = "PROVIDER_ERROR";
-      errorMessage = await this.#sanitizeJobError(rawMsg, job.profile.id, resolvedSecret);
+      errorMessage = await this.#sanitizeJobError(
+        rawMsg,
+        job.profile.id,
+        resolvedSecret,
+        resolvedAuthToken,
+      );
       retryable = true;
       if (terminalStatus !== "aborted") {
         terminalStatus = "error";
@@ -979,7 +1088,8 @@ export class StreamCoordinator {
         status: terminalStatus,
         content: job.content,
         thinking: job.thinking,
-        ...(errorCode !== undefined && (terminalStatus === "error" || errorMessage !== undefined)
+        ...(errorCode !== undefined &&
+        (terminalStatus === "error" || errorCode === "PROVIDER_ERROR")
           ? { errorCode }
           : {}),
         ...(errorMessage !== undefined &&

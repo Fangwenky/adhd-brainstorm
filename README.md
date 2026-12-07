@@ -1,27 +1,74 @@
 # ADHD-Brainstorm
 
-Infinite branching canvas and living knowledge network for parallel AI learning and time planning — Web + Desktop synced on your own Cloudflare.
+Infinite branching spatial canvas and living knowledge network for parallel AI learning and time planning — Local-First, BYOK multi-model streaming, and single-owner Cloudflare D1 sync.
 
-无限分支画布与活知识网络，面向并行 AI 学习与时间规划——Web 与桌面端，基于你自己的 Cloudflare 同步运行。
+面向并行 AI 学习与时间规划的黑白极简空间画布与活知识网络——Local-First 本地优先、多模型真并发流式分叉、单主人 Cloudflare D1 私有云同步。
 
-> **Status / 状态**: Early active development (monorepo and worker scaffold). / 早期积极开发中（当前为 Monorepo 与 Cloudflare Worker 基础脚手架）。
+---
+
+## Core Capabilities / 核心能力
+
+- **Pure B&W Spatial Canvas / 纯黑白物理空间画布**
+  - **Atlas Macro Overview**: Displacement-coupled spring network, hover proximity labels, drag wave propagation, and topological-lagged rotation.
+  - **Portal Flip Transition**: Smooth continuous transition into any topic's infinite child workspace (`Esc` or pinch-out over-pull returns to Atlas).
+  - **3-Layer Semantic Zoom (LOD)**: Near (reading & editing, physics locked for zero text jitter) ↔ Mid (title + summary + skeleton) ↔ Far (Canvas 2D shape-coded network: ● AI, ○ Note, ■ Timeline).
+  - **Paper Light & Starfield Dark Themes**: Strict 3-layer semantic token architecture with zero hardcoded colors.
+- **Parallel AI Branching & Real Multi-Model Streaming / 并行分叉与多模型并发流**
+  - Text-selection floating bar (`追问分支 1` / `另开问题 2` / `转待办 3`), `1-to-N` parallel forking, cross-branch weak links (`cross_link`), and DAG-validated multi-parent convergence (`Merge` with cycle detection and deduplicated ancestor context).
+  - Native BYOK streaming adapters (`openai_compat`, `anthropic`, `gemini`) + official **OpenRouter PKCE (S256) OAuth** + optional Worker CORS proxy (`/api/proxy/stream` with SSRF protection).
+  - 6-concurrent FIFO stream pool with independent per-card **Stop**, **Retry**, model switching, and collapsible reasoning (`thinking`).
+  - Zero-config **Demo** fallback mode on first visit so you can explore immediately before adding an API key.
+- **Local-First Persistence & Single-Owner Cloud Sync / 本地优先与个人私有云同步**
+  - Instant 0ms persistence in browser IndexedDB (with automatic in-memory fallback) and reload durability.
+  - Optional self-hosted Cloudflare Worker + D1 incremental sync (`/api/auth/*`, `/api/sync/push`, `/api/sync/pull`, `/api/sync/snapshot`) with deterministic LWW conflict resolution and tombstone non-resurrection.
+  - API keys stay local (`local_secrets`) by default; opt-in cross-device key sync uses client-side **PBKDF2-SHA256 + AES-256-GCM** encryption so Cloudflare D1 never sees plaintext secrets.
+- **Parallel Timeline Tasks & Markdown Export / 并行时间线任务与 Markdown 导出**
+  - Inline timeline task editing (add, edit title/ratios, cycle `todo → doing → done`, delete).
+  - Pure-frontend Obsidian-compatible `.md` export for both the active child workspace (deterministic DAG topological order) and the full macro atlas.
+
+> Desktop shell (Tauri v2 + native local CLI bridge) is planned for Phase 2 and is not part of this release.
+
+---
+
+## Self-Host Free on Cloudflare (Zero R2 / Zero Credit Card)
+
+- Step-by-step 3-minute Fork + Cloudflare Workers Builds guide: **[`docs/deploy-cloudflare.md`](./docs/deploy-cloudflare.md)**
+- One-paste prompt for Claude Code / Codex / Antigravity / Cursor: **[`docs/deploy-with-ai.md`](./docs/deploy-with-ai.md)**
+
+---
 
 ## Workspace Layout / 目录结构
 
-- `apps/web` — React 19 + TypeScript + Vite web application
-- `apps/api` — Cloudflare Worker API skeleton (Hono + TypeScript)
-- `packages/shared` — Shared types and version constants
-- `migrations` — Reserved directory for Cloudflare D1 SQL migrations
-- `wrangler.toml` — Cloudflare Worker + Static Assets + D1 configuration skeleton
+- `packages/shared` — Shared domain schema, DAG topology & prompt assembly, sync protocol, model contracts, and theme tokens
+- `apps/web` — React 19 + TypeScript + Vite SPA (spatial canvas, Local-First storage, SyncEngine, StreamCoordinator, drawers, Markdown export)
+- `apps/api` — Single Cloudflare Worker (Hono `/api/auth/*`, `/api/sync/*`, `/api/proxy/stream` + Static Assets SPA fallback)
+- `migrations/0001_init.sql` — Cloudflare D1 SQLite schema
+- `wrangler.toml` — Single-Worker Static Assets + D1 configuration (zero R2 bindings)
+- `.github/workflows/sync-upstream.yml` — Weekly & manual upstream sync workflow for personal forks
 
-## Commands / 常用命令
+---
 
-Requires Node.js >= 22 and pnpm (`packageManager` in `package.json`).
+## Local Development / 本地开发
+
+Requires **Node.js >= 22** and **pnpm** (`packageManager` in `package.json`).
 
 ```sh
 pnpm install
+pnpm --filter @adhd-brainstorm/web dev
+```
+
+### Verification Commands / 校验与构建命令
+
+```sh
 pnpm lint
 pnpm typecheck
 pnpm test
 pnpm build
+pnpm exec wrangler deploy --dry-run
 ```
+
+---
+
+## License
+
+[MIT](./LICENSE)

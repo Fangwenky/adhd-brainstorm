@@ -1,0 +1,445 @@
+import {
+  type CanvasEdge,
+  type CanvasNode,
+  createWorkspace,
+  createWorkspaceLink,
+  isThemeId,
+  MOTION_TOKENS,
+  type ProviderProfile,
+  type SyncEdgeRecord,
+  type SyncNodeRecord,
+  type SyncWorkspaceLinkRecord,
+  type SyncWorkspaceRecord,
+  type Workspace,
+  type WorkspaceLink,
+} from "@adhd-brainstorm/shared";
+import { IndexedDBStorage } from "../adapters/indexedDbStorage.js";
+import { MemoryStorage } from "../adapters/memoryStorage.js";
+import {
+  parseStoredAiNodeMeta,
+  type StorageAdapter,
+  type StoredAiNodeMeta,
+  type SyncEntityWriteInput,
+  syncEdgeRecordToCanvasEdge,
+  syncNodeRecordToCanvasNode,
+  syncProviderProfileToDomain,
+} from "../adapters/storage.js";
+import { createDemoDataset, type DemoDataset } from "../data/demoDataset.js";
+
+export interface HydratedSpatialState {
+  readonly isEmpty: boolean;
+  readonly workspaces: Workspace[];
+  readonly workspaceLinks: WorkspaceLink[];
+  readonly workspaceContent: Record<string, { nodes: CanvasNode[]; edges: CanvasEdge[] }>;
+  readonly providerProfiles: ProviderProfile[];
+  readonly localSecretProfileIds: string[];
+  readonly thinkingByNodeId: Record<string, string>;
+  readonly pendingOutboxCount: number;
+}
+
+export function createDefaultWebStorage(): StorageAdapter {
+  if (typeof globalThis.indexedDB !== "undefined") {
+    return new IndexedDBStorage();
+  }
+  return new MemoryStorage();
+}
+
+export function workspaceToSyncInput(ws: Workspace): SyncEntityWriteInput<"workspaces"> {
+  return {
+    id: ws.id,
+    title: ws.title,
+    summary: ws.summary,
+    x: ws.x,
+    y: ws.y,
+    theme_token: ws.themeToken,
+    pinned: ws.pinned ? 1 : 0,
+    viewport_json: JSON.stringify({
+      x: ws.viewport.x,
+      y: ws.viewport.y,
+      zoom: ws.viewport.zoom,
+      hub: ws.hub,
+    }),
+    created_at: ws.createdAt,
+    updated_at: ws.updatedAt,
+    deleted_at: ws.deletedAt,
+  };
+}
+
+export function syncWorkspaceToDomain(
+  record: SyncWorkspaceRecord,
+  activeNodeCount: number,
+  nowMs = Date.now(),
+): Workspace {
+  let viewport = { x: 0, y: 0, zoom: 0.78 };
+  let hub = record.pinned !== 0;
+
+  try {
+    const parsed: unknown = JSON.parse(record.viewport_json);
+    if (typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)) {
+      const rec = parsed as Record<string, unknown>;
+      viewport = {
+        x: typeof rec.x === "number" && Number.isFinite(rec.x) ? rec.x : 0,
+        y: typeof rec.y === "number" && Number.isFinite(rec.y) ? rec.y : 0,
+        zoom: typeof rec.zoom === "number" && Number.isFinite(rec.zoom) ? rec.zoom : 0.78,
+      };
+      if (typeof rec.hub === "boolean") {
+        hub = rec.hub;
+      }
+    }
+  } catch {
+    // Keep defaults on malformed viewport_json.
+  }
+
+  const ageDays = Math.max(0, (nowMs - record.updated_at) / (24 * 60 * 60 * 1000));
+
+  return createWorkspace({
+    id: record.id,
+    title: record.title.trim().length > 0 ? record.title : "未命名画布",
+    summary: record.summary,
+    x: record.x,
+    y: record.y,
+    themeToken: isThemeId(record.theme_token) ? record.theme_token : "paper",
+    pinned: record.pinned !== 0,
+    viewport,
+    hub,
+    cardCount: Math.max(1, activeNodeCount),
+    lastVisitedDaysAgo: Number.isFinite(ageDays) ? ageDays : 0,
+    streaming: false,
+    createdAt: record.created_at,
+    updatedAt: record.updated_at,
+    deletedAt: record.deleted_at,
+  });
+}
+
+export function workspaceLinkToSyncInput(
+  link: WorkspaceLink,
+): SyncEntityWriteInput<"workspace_links"> {
+  return {
+    id: link.id,
+    source_workspace_id: link.sourceWorkspaceId,
+    target_workspace_id: link.targetWorkspaceId,
+    label: link.label,
+    weight: link.weight,
+    created_at: link.createdAt,
+    updated_at: link.updatedAt,
+    deleted_at: link.deletedAt,
+  };
+}
+
+export function syncWorkspaceLinkToDomain(record: SyncWorkspaceLinkRecord): WorkspaceLink {
+  return createWorkspaceLink({
+    id: record.id,
+    sourceWorkspaceId: record.source_workspace_id,
+    targetWorkspaceId: record.target_workspace_id,
+    label: record.label,
+    weight: record.weight,
+    weak: record.weight <= MOTION_TOKENS.network.weakWeight + 0.15,
+    createdAt: record.created_at,
+    updatedAt: record.updated_at,
+    deletedAt: record.deleted_at,
+  });
+}
+
+export function canvasNodeToSyncInput(
+  node: CanvasNode,
+  extraAiMeta?: Partial<StoredAiNodeMeta>,
+): SyncEntityWriteInput<"nodes"> {
+  if (node.kind === "ai_branch") {
+    const aiMeta: StoredAiNodeMeta = {
+      ...node.aiMeta,
+      ...(extraAiMeta ?? {}),
+    };
+    return {
+      id: node.id,
+      workspace_id: node.workspaceId,
+      kind: "ai_branch",
+      parent_id: node.parentId,
+      x: node.x,
+      y: node.y,
+      width: node.width,
+      height: node.height,
+      title: node.title,
+      prompt: node.prompt,
+      content: node.content,
+      summary: node.summary,
+      source_selection_json: node.sourceSelection ? JSON.stringify(node.sourceSelection) : null,
+      timeline_json: null,
+      ai_meta_json: JSON.stringify(aiMeta),
+      collapsed: node.collapsed ? 1 : 0,
+      created_at: node.createdAt,
+      updated_at: node.updatedAt,
+      deleted_at: node.deletedAt,
+    };
+  }
+
+  if (node.kind === "timeline_task") {
+    return {
+      id: node.id,
+      workspace_id: node.workspaceId,
+      kind: "timeline_task",
+      parent_id: node.parentId,
+      x: node.x,
+      y: node.y,
+      width: node.width,
+      height: node.height,
+      title: node.title,
+      prompt: "",
+      content: node.content,
+      summary: node.summary,
+      source_selection_json: null,
+      timeline_json: JSON.stringify(node.timeline),
+      ai_meta_json: null,
+      collapsed: node.collapsed ? 1 : 0,
+      created_at: node.createdAt,
+      updated_at: node.updatedAt,
+      deleted_at: node.deletedAt,
+    };
+  }
+
+  return {
+    id: node.id,
+    workspace_id: node.workspaceId,
+    kind: "note",
+    parent_id: node.parentId,
+    x: node.x,
+    y: node.y,
+    width: node.width,
+    height: node.height,
+    title: node.title,
+    prompt: "",
+    content: node.content,
+    summary: node.summary,
+    source_selection_json: null,
+    timeline_json: null,
+    ai_meta_json: null,
+    collapsed: node.collapsed ? 1 : 0,
+    created_at: node.createdAt,
+    updated_at: node.updatedAt,
+    deleted_at: node.deletedAt,
+  };
+}
+
+export function canvasEdgeToSyncInput(edge: CanvasEdge): SyncEntityWriteInput<"edges"> {
+  return {
+    id: edge.id,
+    workspace_id: edge.workspaceId,
+    source_node_id: edge.sourceNodeId,
+    target_node_id: edge.targetNodeId,
+    kind: edge.kind,
+    label: edge.label,
+    created_at: edge.createdAt,
+    updated_at: edge.updatedAt,
+    deleted_at: edge.deletedAt,
+  };
+}
+
+export async function loadSpatialStateFromStorage(
+  storage: StorageAdapter,
+): Promise<HydratedSpatialState> {
+  const [
+    allWorkspacesWithDeleted,
+    rawLinks,
+    rawNodes,
+    rawEdges,
+    rawProfiles,
+    localSecretProfileIds,
+    pendingOutboxCount,
+  ] = await Promise.all([
+    storage.listEntities("workspaces", { includeDeleted: true }),
+    storage.listEntities("workspace_links"),
+    storage.listEntities("nodes"),
+    storage.listEntities("edges"),
+    storage.listEntities("provider_profiles"),
+    storage.listLocalSecretProfileIds(),
+    storage.countOutbox(),
+  ]);
+
+  if (allWorkspacesWithDeleted.length === 0) {
+    return {
+      isEmpty: true,
+      workspaces: [],
+      workspaceLinks: [],
+      workspaceContent: {},
+      providerProfiles: rawProfiles.map(syncProviderProfileToDomain),
+      localSecretProfileIds,
+      thinkingByNodeId: {},
+      pendingOutboxCount,
+    };
+  }
+
+  const activeWorkspacesRaw = allWorkspacesWithDeleted.filter((ws) => ws.deleted_at === null);
+  const workspaceContent: Record<string, { nodes: CanvasNode[]; edges: CanvasEdge[] }> = {};
+  const thinkingByNodeId: Record<string, string> = {};
+
+  for (const ws of activeWorkspacesRaw) {
+    workspaceContent[ws.id] = { nodes: [], edges: [] };
+  }
+
+  for (const rawNode of rawNodes) {
+    const bucket = workspaceContent[rawNode.workspace_id];
+    if (!bucket) continue;
+    bucket.nodes.push(syncNodeRecordToCanvasNode(rawNode));
+    if (rawNode.kind === "ai_branch" && rawNode.ai_meta_json) {
+      const meta = parseStoredAiNodeMeta(rawNode.ai_meta_json);
+      if (meta.thinking && meta.thinking.length > 0) {
+        thinkingByNodeId[rawNode.id] = meta.thinking;
+      }
+    }
+  }
+
+  for (const rawEdge of rawEdges) {
+    const bucket = workspaceContent[rawEdge.workspace_id];
+    if (!bucket) continue;
+    bucket.edges.push(syncEdgeRecordToCanvasEdge(rawEdge));
+  }
+
+  const nowMs = Date.now();
+  const workspaces = activeWorkspacesRaw.map((rawWs) =>
+    syncWorkspaceToDomain(rawWs, workspaceContent[rawWs.id]?.nodes.length ?? 0, nowMs),
+  );
+  const activeWsIds = new Set(workspaces.map((w) => w.id));
+  const workspaceLinks = rawLinks
+    .filter(
+      (link) =>
+        activeWsIds.has(link.source_workspace_id) && activeWsIds.has(link.target_workspace_id),
+    )
+    .map(syncWorkspaceLinkToDomain);
+
+  return {
+    isEmpty: false,
+    workspaces,
+    workspaceLinks,
+    workspaceContent,
+    providerProfiles: rawProfiles.map(syncProviderProfileToDomain),
+    localSecretProfileIds,
+    thinkingByNodeId,
+    pendingOutboxCount,
+  };
+}
+
+/**
+ * Seeds the Phase 0 demo dataset into an empty StorageAdapter with `skipOutbox: true`
+ * so initial demo browsing is 100% reload-durable without polluting cloud sync outbox.
+ */
+export async function seedDemoDatasetIntoStorage(
+  storage: StorageAdapter,
+  dataset: DemoDataset = createDemoDataset(),
+): Promise<DemoDataset> {
+  for (const ws of dataset.workspaces) {
+    await storage.putEntity("workspaces", workspaceToSyncInput(ws), { skipOutbox: true });
+  }
+  for (const link of dataset.workspaceLinks) {
+    await storage.putEntity("workspace_links", workspaceLinkToSyncInput(link), {
+      skipOutbox: true,
+    });
+  }
+  for (const bundle of Object.values(dataset.workspaceContent)) {
+    for (const node of bundle.nodes) {
+      await storage.putEntity("nodes", canvasNodeToSyncInput(node), { skipOutbox: true });
+    }
+    for (const edge of bundle.edges) {
+      await storage.putEntity("edges", canvasEdgeToSyncInput(edge), { skipOutbox: true });
+    }
+  }
+  return dataset;
+}
+
+/**
+ * Resets local canvas entities back to the fresh Phase 0 demo knowledge network while
+ * preserving existing provider profiles and local API secrets.
+ */
+export async function resetDemoDatasetInStorage(
+  storage: StorageAdapter,
+  dataset: DemoDataset = createDemoDataset(),
+): Promise<DemoDataset> {
+  const [meta, existingProfiles, outbox] = await Promise.all([
+    storage.getSyncMeta(),
+    storage.listEntities("provider_profiles", { includeDeleted: true }),
+    storage.listOutbox(),
+  ]);
+
+  let maxStamp = Date.now();
+  for (const entry of outbox) {
+    if (entry.updatedAt >= maxStamp) {
+      maxStamp = entry.updatedAt + 10;
+    }
+  }
+
+  const stamp = (offset: number) => maxStamp + offset;
+
+  const workspaces: SyncWorkspaceRecord[] = dataset.workspaces.map((ws, idx) => ({
+    ...workspaceToSyncInput(ws),
+    created_at: ws.createdAt,
+    updated_at: stamp(idx + 1),
+    deleted_at: null,
+    client_rev: 1,
+    client_id: meta.clientId,
+    seq: 0,
+  }));
+
+  const workspace_links: SyncWorkspaceLinkRecord[] = dataset.workspaceLinks.map((link, idx) => ({
+    ...workspaceLinkToSyncInput(link),
+    created_at: link.createdAt,
+    updated_at: stamp(idx + 1),
+    deleted_at: null,
+    client_rev: 1,
+    client_id: meta.clientId,
+    seq: 0,
+  }));
+
+  const nodes: SyncNodeRecord[] = [];
+  const edges: SyncEdgeRecord[] = [];
+  let counter = 1;
+  for (const bundle of Object.values(dataset.workspaceContent)) {
+    for (const node of bundle.nodes) {
+      nodes.push({
+        ...canvasNodeToSyncInput(node),
+        created_at: node.createdAt,
+        updated_at: stamp(counter++),
+        deleted_at: null,
+        client_rev: 1,
+        client_id: meta.clientId,
+        seq: 0,
+      });
+    }
+    for (const edge of bundle.edges) {
+      edges.push({
+        ...canvasEdgeToSyncInput(edge),
+        created_at: edge.createdAt,
+        updated_at: stamp(counter++),
+        deleted_at: null,
+        client_rev: 1,
+        client_id: meta.clientId,
+        seq: 0,
+      });
+    }
+  }
+
+  // Explicitly drain pending offline canvas mutations from local_outbox BEFORE replacing entities
+  // so `replaceAllSyncedEntities` never resurrects deleted/abandoned offline workspaces or edits.
+  const canvasOutboxAcks = outbox
+    .filter((entry) => entry.entity !== "provider_profiles")
+    .map((entry) => ({
+      opId: entry.opId,
+      entity: entry.entity,
+      id: entry.id,
+      updatedAt: entry.updatedAt,
+      clientRev: entry.clientRev,
+    }));
+  if (canvasOutboxAcks.length > 0) {
+    await storage.acknowledgeOutboxEntries(canvasOutboxAcks);
+  }
+
+  await storage.replaceAllSyncedEntities(
+    {
+      workspaces,
+      workspace_links,
+      nodes,
+      edges,
+      provider_profiles: existingProfiles,
+    },
+    { headSeq: meta.cursor },
+  );
+
+  return dataset;
+}
