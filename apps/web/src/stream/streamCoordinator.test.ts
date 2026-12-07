@@ -1,0 +1,567 @@
+import type {
+  AdapterKind,
+  AdapterRuntimeContext,
+  ContextMessage,
+  ModelAdapter,
+  StreamChunk,
+  StreamRequest,
+  SyncEdgeRecord,
+  SyncNodeRecord,
+  SyncProviderProfileRecord,
+} from "@adhd-brainstorm/shared";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { MemoryStorage } from "../adapters/memoryStorage.js";
+import { type PutEntityOptions, parseStoredAiNodeMeta } from "../adapters/storage.js";
+import { StreamCoordinator, type StreamCoordinatorEvent } from "./streamCoordinator.js";
+
+function makeNode(
+  id: string,
+  overrides: Partial<SyncNodeRecord> = {},
+): Omit<
+  SyncNodeRecord,
+  "created_at" | "updated_at" | "deleted_at" | "client_rev" | "client_id" | "seq"
+> &
+  Partial<SyncNodeRecord> {
+  return {
+    id,
+    workspace_id: "ws-stream",
+    kind: "ai_branch",
+    parent_id: null,
+    x: 0,
+    y: 0,
+    width: 360,
+    height: null,
+    title: `Node ${id}`,
+    prompt: `Prompt for ${id}`,
+    content: "",
+    summary: "",
+    source_selection_json: null,
+    timeline_json: null,
+    ai_meta_json: null,
+    collapsed: 0,
+    ...overrides,
+  };
+}
+
+function makeEdge(
+  id: string,
+  sourceNodeId: string,
+  targetNodeId: string,
+): Omit<
+  SyncEdgeRecord,
+  "created_at" | "updated_at" | "deleted_at" | "client_rev" | "client_id" | "seq"
+> {
+  return {
+    id,
+    workspace_id: "ws-stream",
+    source_node_id: sourceNodeId,
+    target_node_id: targetNodeId,
+    kind: "branch",
+    label: "",
+  };
+}
+
+function makeProfile(
+  id: string,
+  adapterKind: AdapterKind,
+  model: string,
+): Omit<
+  SyncProviderProfileRecord,
+  "created_at" | "updated_at" | "deleted_at" | "client_rev" | "client_id" | "seq"
+> {
+  return {
+    id,
+    name: `Profile ${id}`,
+    adapter_kind: adapterKind,
+    base_url: "https://mock.provider",
+    default_model: model,
+    config_json: "{}",
+    encrypted_secret: null,
+    sync_scope: "cloud",
+  };
+}
+
+class Deferred<T = void> {
+  readonly promise: Promise<T>;
+  resolve!: (value: T) => void;
+  constructor() {
+    this.promise = new Promise<T>((resolve) => {
+      this.resolve = resolve;
+    });
+  }
+}
+
+describe("StreamCoordinator concurrent orchestration", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it("runs 3 concurrent streams across different protocols simultaneously and FIFO-dequeues overflow beyond maxConcurrent", async () => {
+    const storage = new MemoryStorage({ clientId: "client-stream" });
+    await storage.putEntity(
+      "provider_profiles",
+      makeProfile("p-openai", "openai_compat", "gpt-4o"),
+    );
+    await storage.putEntity(
+      "provider_profiles",
+      makeProfile("p-claude", "anthropic", "claude-sonnet"),
+    );
+    await storage.putEntity(
+      "provider_profiles",
+      makeProfile("p-gemini", "gemini", "gemini-2.5-pro"),
+    );
+
+    for (const id of ["b1", "b2", "b3", "b4", "b5"]) {
+      await storage.putEntity("nodes", makeNode(id, { prompt: `Question ${id}` }), {
+        skipOutbox: true,
+      });
+    }
+
+    const startOrder: string[] = [];
+    const gates = new Map<string, Deferred<void>>();
+    const startedSignals = new Map<string, Deferred<void>>();
+    for (const id of ["b1", "b2", "b3", "b4", "b5"]) {
+      gates.set(id, new Deferred<void>());
+      startedSignals.set(id, new Deferred<void>());
+    }
+
+    const makeControllableAdapter = (kind: AdapterKind): ModelAdapter => ({
+      kind,
+      requiresDesktop: false,
+      async *stream(req: StreamRequest): AsyncIterable<StreamChunk> {
+        startOrder.push(`${req.nodeId}:${kind}`);
+        startedSignals.get(req.nodeId)?.resolve();
+        yield { type: "start", model: req.model, startedAt: Date.now() };
+        yield { type: "delta", text: `[${kind}] ` };
+        await gates.get(req.nodeId)?.promise;
+        yield { type: "delta", text: `done-${req.nodeId}` };
+        yield { type: "done", finishReason: "stop" };
+      },
+    });
+
+    const adapters = new Map<AdapterKind, ModelAdapter>([
+      ["openai_compat", makeControllableAdapter("openai_compat")],
+      ["anthropic", makeControllableAdapter("anthropic")],
+      ["gemini", makeControllableAdapter("gemini")],
+    ]);
+
+    let pushCount = 0;
+    const coordinator = new StreamCoordinator({
+      storage,
+      adapters,
+      maxConcurrent: 3,
+      onRequestSyncPush: () => {
+        pushCount += 1;
+      },
+    });
+
+    // Launch 5 requests with maxConcurrent = 3 -> b1, b2, b3 start immediately; b4, b5 queue FIFO
+    const h1 = await coordinator.startBranchStream({ nodeId: "b1", profileId: "p-openai" });
+    const h2 = await coordinator.startBranchStream({ nodeId: "b2", profileId: "p-claude" });
+    const h3 = await coordinator.startBranchStream({ nodeId: "b3", profileId: "p-gemini" });
+    const h4 = await coordinator.startBranchStream({ nodeId: "b4", profileId: "p-openai" });
+    const h5 = await coordinator.startBranchStream({ nodeId: "b5", profileId: "p-claude" });
+
+    await Promise.all([
+      startedSignals.get("b1")?.promise,
+      startedSignals.get("b2")?.promise,
+      startedSignals.get("b3")?.promise,
+    ]);
+
+    expect(coordinator.getActiveNodeIds().sort()).toEqual(["b1", "b2", "b3"]);
+    expect(coordinator.getQueuedNodeIds()).toEqual(["b4", "b5"]);
+
+    // Completing b2 immediately releases a slot and dequeues b4 (FIFO)
+    gates.get("b2")?.resolve();
+    const r2 = await h2.done;
+    expect(r2.status).toBe("completed");
+    expect(r2.content).toBe("[anthropic] done-b2");
+
+    await startedSignals.get("b4")?.promise;
+    expect(coordinator.getActiveNodeIds().sort()).toEqual(["b1", "b3", "b4"]);
+    expect(coordinator.getQueuedNodeIds()).toEqual(["b5"]);
+
+    // Completing b1 immediately dequeues b5
+    gates.get("b1")?.resolve();
+    await h1.done;
+    await startedSignals.get("b5")?.promise;
+    expect(coordinator.getQueuedNodeIds()).toEqual([]);
+
+    // Finish remaining active streams
+    gates.get("b3")?.resolve();
+    gates.get("b4")?.resolve();
+    gates.get("b5")?.resolve();
+
+    const [r3, r4, r5] = await Promise.all([h3.done, h4.done, h5.done]);
+    expect(r3.content).toBe("[gemini] done-b3");
+    expect(r4.content).toBe("[openai_compat] done-b4");
+    expect(r5.content).toBe("[anthropic] done-b5");
+    expect(startOrder).toEqual([
+      "b1:openai_compat",
+      "b2:anthropic",
+      "b3:gemini",
+      "b4:openai_compat",
+      "b5:anthropic",
+    ]);
+    expect(pushCount).toBe(5);
+  });
+
+  it("aborts a single branch via abort(nodeId) without affecting sibling concurrent streams", async () => {
+    const storage = new MemoryStorage({ clientId: "client-abort" });
+    await storage.putEntity("provider_profiles", makeProfile("p1", "openai_compat", "gpt-4o"));
+    await storage.putEntity("nodes", makeNode("n-abort", { prompt: "Cancel me" }), {
+      skipOutbox: true,
+    });
+    await storage.putEntity("nodes", makeNode("n-sibling", { prompt: "Keep running" }), {
+      skipOutbox: true,
+    });
+
+    const abortFirstChunk = new Deferred<void>();
+    const siblingGate = new Deferred<void>();
+    let siblingSignalAborted = false;
+
+    const adapter: ModelAdapter = {
+      kind: "openai_compat",
+      requiresDesktop: false,
+      async *stream(req: StreamRequest): AsyncIterable<StreamChunk> {
+        yield { type: "start", model: req.model, startedAt: Date.now() };
+        if (req.nodeId === "n-abort") {
+          yield { type: "delta", text: "partial-before-abort" };
+          abortFirstChunk.resolve();
+          await new Promise<void>((resolve) => {
+            if (req.signal.aborted) {
+              resolve();
+              return;
+            }
+            req.signal.addEventListener("abort", () => resolve(), { once: true });
+          });
+          yield { type: "error", code: "ABORTED", message: "aborted", retryable: false };
+          return;
+        }
+        yield { type: "delta", text: "sibling-part-1 " };
+        await siblingGate.promise;
+        siblingSignalAborted = req.signal.aborted;
+        yield { type: "delta", text: "sibling-part-2" };
+        yield { type: "done", finishReason: "stop" };
+      },
+    };
+
+    const pushCalls: string[] = [];
+    const coordinator = new StreamCoordinator({
+      storage,
+      adapters: new Map([["openai_compat", adapter]]),
+      onRequestSyncPush: async () => {
+        const outbox = await storage.listOutbox();
+        pushCalls.push(
+          outbox
+            .map((e) => e.id)
+            .sort()
+            .join(","),
+        );
+      },
+    });
+
+    const hAbort = await coordinator.startBranchStream({ nodeId: "n-abort", profileId: "p1" });
+    const hSibling = await coordinator.startBranchStream({ nodeId: "n-sibling", profileId: "p1" });
+
+    await abortFirstChunk.promise;
+    expect(coordinator.abort("n-abort")).toBe(true);
+
+    const abortResult = await hAbort.done;
+    expect(abortResult.status).toBe("aborted");
+    expect(abortResult.content).toBe("partial-before-abort");
+
+    // Sibling is completely unaffected and completes cleanly
+    siblingGate.resolve();
+    const siblingResult = await hSibling.done;
+    expect(siblingSignalAborted).toBe(false);
+    expect(siblingResult.status).toBe("completed");
+    expect(siblingResult.content).toBe("sibling-part-1 sibling-part-2");
+
+    // Both aborted and completed nodes persisted with outbox enabled and triggered sync pushes
+    expect(pushCalls).toHaveLength(2);
+    const savedAborted = await storage.getEntity("nodes", "n-abort");
+    expect(savedAborted?.content).toBe("partial-before-abort");
+    expect(parseStoredAiNodeMeta(savedAborted?.ai_meta_json ?? null).status).toBe("aborted");
+  });
+
+  it("assembles prompt context using @adhd-brainstorm/shared buildPromptMessages (LCA deduplication + multi-parent merge + sourceSelection)", async () => {
+    const storage = new MemoryStorage({ clientId: "client-ctx" });
+    await storage.putEntity("provider_profiles", makeProfile("p1", "openai_compat", "gpt-4o"));
+
+    // Diamond DAG: root -> branchA, root -> branchB, (branchA + branchB) -> mergeNode
+    await storage.putEntity(
+      "nodes",
+      makeNode("root", {
+        title: "Root Topic",
+        prompt: "What is our core goal?",
+        content: "Build a local-first spatial AI canvas.",
+        created_at: 100,
+      }),
+      { skipOutbox: true },
+    );
+    await storage.putEntity(
+      "nodes",
+      makeNode("branchA", {
+        parent_id: "root",
+        title: "Plan A",
+        prompt: "Explore Canvas 2D",
+        content: "Canvas 2D gives crisp typography.",
+        created_at: 200,
+      }),
+      { skipOutbox: true },
+    );
+    await storage.putEntity(
+      "nodes",
+      makeNode("branchB", {
+        parent_id: "root",
+        title: "Plan B",
+        prompt: "Explore WebGL",
+        content: "WebGL accelerates particles.",
+        created_at: 300,
+      }),
+      { skipOutbox: true },
+    );
+    await storage.putEntity(
+      "nodes",
+      makeNode("merge", {
+        parent_id: "branchA",
+        title: "Synthesis",
+        prompt: "Combine both plans.",
+        source_selection_json: JSON.stringify({
+          sourceNodeId: "branchA",
+          quote: "crisp typography",
+          startOffset: 16,
+          endOffset: 32,
+        }),
+        created_at: 400,
+      }),
+      { skipOutbox: true },
+    );
+
+    await storage.putEntity("edges", makeEdge("e1", "root", "branchA"), { skipOutbox: true });
+    await storage.putEntity("edges", makeEdge("e2", "root", "branchB"), { skipOutbox: true });
+    await storage.putEntity("edges", makeEdge("e3", "branchA", "merge"), { skipOutbox: true });
+    await storage.putEntity("edges", makeEdge("e4", "branchB", "merge"), { skipOutbox: true });
+
+    const capturedMessages: ContextMessage[][] = [];
+    const adapter: ModelAdapter = {
+      kind: "openai_compat",
+      requiresDesktop: false,
+      async *stream(req: StreamRequest): AsyncIterable<StreamChunk> {
+        capturedMessages.push(req.messages);
+        yield { type: "start", model: req.model, startedAt: Date.now() };
+        yield { type: "delta", text: "Hybrid Canvas 2D + DOM." };
+        yield { type: "done", finishReason: "stop" };
+      },
+    };
+
+    const coordinator = new StreamCoordinator({
+      storage,
+      adapters: new Map([["openai_compat", adapter]]),
+    });
+
+    const handle = await coordinator.startBranchStream({
+      nodeId: "merge",
+      profileId: "p1",
+      systemPrompt: "Synthesize thoughtfully.",
+    });
+    await handle.done;
+
+    expect(capturedMessages).toHaveLength(1);
+    const msgs = capturedMessages[0] ?? [];
+    expect(msgs[0]).toEqual({ role: "system", content: "Synthesize thoughtfully." });
+    // Shared LCA `root` must appear strictly ONCE across the entire message list
+    const rootOccurrences = msgs.filter((m) => m.content.includes("What is our core goal?")).length;
+    expect(rootOccurrences).toBe(1);
+    // Multi-parent merge block includes both Plan A and Plan B branches
+    const mergeBlock = msgs.find((m) => m.content.includes("<branch index="));
+    expect(mergeBlock?.content).toContain('title="Plan A"');
+    expect(mergeBlock?.content).toContain('title="Plan B"');
+    // Final target user message includes sourceSelection quote anchor
+    const lastMsg = msgs[msgs.length - 1];
+    expect(lastMsg?.role).toBe("user");
+    expect(lastMsg?.content).toContain("crisp typography");
+    expect(lastMsg?.content).toContain("Combine both plans.");
+  });
+
+  it("enforces zero D1 sync pushes during streaming with 1000ms-throttled skipOutbox local checkpoints and exactly 1 sync push on completion", async () => {
+    vi.useFakeTimers();
+    const storage = new MemoryStorage({ clientId: "client-throttle" });
+    await storage.putEntity("provider_profiles", makeProfile("p1", "openai_compat", "gpt-4o"), {
+      skipOutbox: true,
+    });
+    await storage.putEntity("nodes", makeNode("n-throttle", { prompt: "Stream slowly" }), {
+      skipOutbox: true,
+    });
+
+    const recordedWrites: Array<{ skipOutbox: boolean; content: string }> = [];
+    const origPut = storage.putEntity.bind(storage);
+    storage.putEntity = (async (entity, input, options?: PutEntityOptions) => {
+      if (entity === "nodes" && input.id === "n-throttle") {
+        recordedWrites.push({
+          skipOutbox: options?.skipOutbox === true,
+          content: "content" in input ? String(input.content) : "",
+        });
+      }
+      return origPut(entity, input, options);
+    }) as typeof storage.putEntity;
+
+    const step1 = new Deferred<void>();
+    const step2 = new Deferred<void>();
+    const step3 = new Deferred<void>();
+
+    const adapter: ModelAdapter = {
+      kind: "openai_compat",
+      requiresDesktop: false,
+      async *stream(req: StreamRequest): AsyncIterable<StreamChunk> {
+        yield { type: "start", model: req.model, startedAt: Date.now() };
+        yield { type: "delta", text: "A" };
+        yield { type: "delta", text: "B" };
+        yield { type: "delta", text: "C" };
+        await step1.promise;
+        yield { type: "delta", text: "D" };
+        await step2.promise;
+        yield { type: "delta", text: "E" };
+        await step3.promise;
+        yield { type: "done", finishReason: "stop" };
+      },
+    };
+
+    let syncPushCalls = 0;
+    const events: StreamCoordinatorEvent[] = [];
+    const coordinator = new StreamCoordinator({
+      storage,
+      adapters: new Map([["openai_compat", adapter]]),
+      checkpointIntervalMs: 1_000,
+      onRequestSyncPush: () => {
+        syncPushCalls += 1;
+      },
+    });
+    coordinator.subscribe((ev) => events.push(ev));
+
+    const handle = await coordinator.startBranchStream({ nodeId: "n-throttle", profileId: "p1" });
+
+    // Let first 3 deltas ("A", "B", "C") flush through microtasks
+    await vi.advanceTimersByTimeAsync(100);
+    // In-memory UI events emitted immediately for all 3 deltas
+    expect(events.filter((e) => e.type === "delta")).toHaveLength(3);
+    // Before 1000ms: ZERO checkpoint writes (only initial queued write) and ZERO sync pushes!
+    expect(recordedWrites).toEqual([{ skipOutbox: true, content: "" }]);
+    expect(syncPushCalls).toBe(0);
+    expect(await storage.countOutbox()).toBe(0);
+
+    // Advance past 1000ms -> exactly 1 local checkpoint write with skipOutbox: true, STILL 0 sync pushes!
+    await vi.advanceTimersByTimeAsync(950);
+    expect(recordedWrites).toEqual([
+      { skipOutbox: true, content: "" },
+      { skipOutbox: true, content: "ABC" },
+    ]);
+    expect(syncPushCalls).toBe(0);
+    expect(await storage.countOutbox()).toBe(0);
+
+    // Emit "D", advance 1000ms -> 2nd local checkpoint write with skipOutbox: true, STILL 0 sync pushes!
+    step1.resolve();
+    await vi.advanceTimersByTimeAsync(1_050);
+    expect(recordedWrites).toEqual([
+      { skipOutbox: true, content: "" },
+      { skipOutbox: true, content: "ABC" },
+      { skipOutbox: true, content: "ABCD" },
+    ]);
+    expect(syncPushCalls).toBe(0);
+    expect(await storage.countOutbox()).toBe(0);
+
+    // Emit "E" and complete -> final write with skipOutbox: false + EXACTLY 1 sync push!
+    step2.resolve();
+    await vi.advanceTimersByTimeAsync(50);
+    step3.resolve();
+    const result = await handle.done;
+
+    expect(result.status).toBe("completed");
+    expect(result.content).toBe("ABCDE");
+    expect(syncPushCalls).toBe(1);
+    expect(await storage.countOutbox()).toBe(1);
+    expect(recordedWrites[recordedWrites.length - 1]).toEqual({
+      skipOutbox: false,
+      content: "ABCDE",
+    });
+  });
+
+  it("preserves partial streamed prefix, StreamErrorCode, and original prompt on error and retries cleanly", async () => {
+    const storage = new MemoryStorage({ clientId: "client-retry" });
+    await storage.putEntity("provider_profiles", makeProfile("p1", "openai_compat", "gpt-4o"), {
+      skipOutbox: true,
+    });
+    await storage.putEntity("nodes", makeNode("n-flaky", { prompt: "Original important prompt" }), {
+      skipOutbox: true,
+    });
+
+    let attempt = 0;
+    const adapter: ModelAdapter = {
+      kind: "openai_compat",
+      requiresDesktop: false,
+      async *stream(
+        req: StreamRequest,
+        _runtime: AdapterRuntimeContext,
+      ): AsyncIterable<StreamChunk> {
+        attempt += 1;
+        yield { type: "start", model: req.model, startedAt: Date.now() };
+        if (attempt === 1) {
+          yield { type: "delta", text: "Partial answer before rate limit..." };
+          yield {
+            type: "error",
+            code: "RATE_LIMITED",
+            message: "HTTP 429: Too many requests",
+            retryable: true,
+          };
+          return;
+        }
+        yield { type: "delta", text: "Full clean answer on retry." };
+        yield { type: "done", finishReason: "stop" };
+      },
+    };
+
+    let syncPushCalls = 0;
+    const coordinator = new StreamCoordinator({
+      storage,
+      adapters: new Map([["openai_compat", adapter]]),
+      onRequestSyncPush: () => {
+        syncPushCalls += 1;
+      },
+    });
+
+    // Attempt 1 fails mid-stream
+    const firstHandle = await coordinator.startBranchStream({ nodeId: "n-flaky", profileId: "p1" });
+    const firstResult = await firstHandle.done;
+
+    expect(firstResult.status).toBe("error");
+    expect(firstResult.errorCode).toBe("RATE_LIMITED");
+    expect(firstResult.content).toBe("Partial answer before rate limit...");
+    expect(syncPushCalls).toBe(0);
+    expect(await storage.countOutbox()).toBe(0);
+
+    const savedAfterError = await storage.getEntity("nodes", "n-flaky");
+    expect(savedAfterError?.prompt).toBe("Original important prompt");
+    expect(savedAfterError?.content).toBe("Partial answer before rate limit...");
+    const errorMeta = parseStoredAiNodeMeta(savedAfterError?.ai_meta_json ?? null);
+    expect(errorMeta.status).toBe("error");
+    expect(errorMeta.errorCode).toBe("RATE_LIMITED");
+
+    // Retry cleanly without re-supplying prompt or profileId
+    const retryHandle = await coordinator.retry("n-flaky");
+    const retryResult = await retryHandle.done;
+
+    expect(retryResult.status).toBe("completed");
+    expect(retryResult.content).toBe("Full clean answer on retry.");
+    expect(syncPushCalls).toBe(1);
+    expect(await storage.countOutbox()).toBe(1);
+
+    const savedAfterRetry = await storage.getEntity("nodes", "n-flaky");
+    expect(savedAfterRetry?.prompt).toBe("Original important prompt");
+    expect(savedAfterRetry?.content).toBe("Full clean answer on retry.");
+    const doneMeta = parseStoredAiNodeMeta(savedAfterRetry?.ai_meta_json ?? null);
+    expect(doneMeta.status).toBe("completed");
+    expect(doneMeta.error).toBeUndefined();
+    expect(doneMeta.errorCode).toBeUndefined();
+  });
+});

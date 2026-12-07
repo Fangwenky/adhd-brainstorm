@@ -1,0 +1,157 @@
+import { isEncryptedSecretJson } from "@adhd-brainstorm/shared";
+import { describe, expect, it } from "vitest";
+import {
+  decryptSecret,
+  encryptSecret,
+  parseSecretEnvelope,
+  SECRET_VAULT_MAX_PASSPHRASE_LENGTH,
+  SecretVaultError,
+} from "./secretVault.js";
+
+function flipFirstBase64Byte(b64: string): string {
+  const binary = atob(b64);
+  const bytes = Uint8Array.from(binary, (c) => c.charCodeAt(0));
+  bytes[0] = (bytes[0] ?? 0) ^ 0xff;
+  return btoa(String.fromCharCode(...bytes));
+}
+
+describe("secretVault (PBKDF2-SHA256 + AES-256-GCM)", () => {
+  it("encrypts and decrypts ASCII and UTF-8 secrets round-trip", async () => {
+    const passphrase = "correct horse battery staple #42";
+    const asciiKey = "sk-proj-abc123XYZ_0987654321";
+    const utf8Key = "密钥-sk-中文-🔐-emoji-テスト";
+
+    const encAscii = await encryptSecret(asciiKey, passphrase);
+    const encUtf8 = await encryptSecret(utf8Key, passphrase);
+
+    expect(isEncryptedSecretJson(encAscii)).toBe(true);
+    expect(isEncryptedSecretJson(encUtf8)).toBe(true);
+    expect(encAscii).not.toContain(asciiKey);
+    expect(encAscii).not.toContain(passphrase);
+
+    expect(await decryptSecret(encAscii, passphrase)).toBe(asciiKey);
+    expect(await decryptSecret(encUtf8, passphrase)).toBe(utf8Key);
+  });
+
+  it("generates unique random salt, IV, and ciphertext on every call", async () => {
+    const passphrase = "unique-passphrase-test";
+    const secret = "sk-live-identical-secret-value";
+
+    const first = parseSecretEnvelope(await encryptSecret(secret, passphrase));
+    const second = parseSecretEnvelope(await encryptSecret(secret, passphrase));
+
+    expect(first.v).toBe(1);
+    expect(second.v).toBe(1);
+    expect(first.salt).not.toBe(second.salt);
+    expect(first.iv).not.toBe(second.iv);
+    expect(first.ct).not.toBe(second.ct);
+  });
+
+  it("rejects wrong passphrase without leaking passphrase or secret", async () => {
+    const secret = "sk-ant-super-sensitive-9999";
+    const correctPass = "owner-master-pass-1";
+    const wrongPass = "wrong-master-pass-2";
+    const encrypted = await encryptSecret(secret, correctPass);
+
+    let caught: unknown;
+    try {
+      await decryptSecret(encrypted, wrongPass);
+    } catch (err) {
+      caught = err;
+    }
+
+    expect(caught).toBeInstanceOf(SecretVaultError);
+    const vaultErr = caught as SecretVaultError;
+    expect(vaultErr.code).toBe("DECRYPTION_FAILED");
+    expect(vaultErr.message).not.toContain(secret);
+    expect(vaultErr.message).not.toContain(correctPass);
+    expect(vaultErr.message).not.toContain(wrongPass);
+  });
+
+  it("rejects tampered ciphertext, tampered IV, and tampered salt", async () => {
+    const passphrase = "tamper-detection-pass";
+    const secret = "sk-or-v1-tamper-proof";
+    const envelope = parseSecretEnvelope(await encryptSecret(secret, passphrase));
+
+    const tamperedCt = JSON.stringify({ ...envelope, ct: flipFirstBase64Byte(envelope.ct) });
+    const tamperedIv = JSON.stringify({ ...envelope, iv: flipFirstBase64Byte(envelope.iv) });
+    const tamperedSalt = JSON.stringify({ ...envelope, salt: flipFirstBase64Byte(envelope.salt) });
+
+    await expect(decryptSecret(tamperedCt, passphrase)).rejects.toMatchObject({
+      name: "SecretVaultError",
+      code: "DECRYPTION_FAILED",
+    });
+    await expect(decryptSecret(tamperedIv, passphrase)).rejects.toMatchObject({
+      name: "SecretVaultError",
+      code: "DECRYPTION_FAILED",
+    });
+    await expect(decryptSecret(tamperedSalt, passphrase)).rejects.toMatchObject({
+      name: "SecretVaultError",
+      code: "DECRYPTION_FAILED",
+    });
+  });
+
+  it("rejects unsupported versions, malformed JSON, wrong byte lengths, and invalid passphrases", async () => {
+    const valid = parseSecretEnvelope(await encryptSecret("sk-valid-key", "good-pass"));
+
+    const unsupportedV2 = JSON.stringify({ ...valid, v: 2 });
+    await expect(decryptSecret(unsupportedV2, "good-pass")).rejects.toMatchObject({
+      code: "UNSUPPORTED_VERSION",
+    });
+
+    await expect(decryptSecret("{not-json", "good-pass")).rejects.toMatchObject({
+      code: "INVALID_ENVELOPE",
+    });
+
+    const extraField = JSON.stringify({ ...valid, apiKey: "leaked" });
+    await expect(decryptSecret(extraField, "good-pass")).rejects.toMatchObject({
+      code: "INVALID_ENVELOPE",
+    });
+
+    const shortIv = JSON.stringify({ ...valid, iv: btoa("short") });
+    await expect(decryptSecret(shortIv, "good-pass")).rejects.toMatchObject({
+      code: "INVALID_ENVELOPE",
+    });
+
+    const shortSalt = JSON.stringify({ ...valid, salt: btoa("short") });
+    await expect(decryptSecret(shortSalt, "good-pass")).rejects.toMatchObject({
+      code: "INVALID_ENVELOPE",
+    });
+
+    await expect(encryptSecret("sk-secret", "")).rejects.toMatchObject({
+      code: "INVALID_PASSPHRASE",
+    });
+    await expect(encryptSecret("sk-secret", "   \t\n  ")).rejects.toMatchObject({
+      code: "INVALID_PASSPHRASE",
+    });
+    await expect(
+      encryptSecret("sk-secret", "a".repeat(SECRET_VAULT_MAX_PASSPHRASE_LENGTH + 1)),
+    ).rejects.toMatchObject({
+      code: "INVALID_PASSPHRASE",
+    });
+    await expect(encryptSecret("", "good-pass")).rejects.toMatchObject({
+      code: "INVALID_PLAINTEXT",
+    });
+  });
+
+  it("never includes plaintext secret or passphrase in any validation error message", async () => {
+    const secret = "sk-never-leak-this-secret-token";
+    const oversizedPass = `secret-pass-${"x".repeat(SECRET_VAULT_MAX_PASSPHRASE_LENGTH)}`;
+
+    for (const run of [
+      () => encryptSecret(secret, "   "),
+      () => encryptSecret(secret, oversizedPass),
+      () => decryptSecret("not-json", oversizedPass),
+    ]) {
+      try {
+        await run();
+        expect.unreachable("Expected SecretVaultError");
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        expect(message).not.toContain(secret);
+        expect(message).not.toContain(oversizedPass);
+        expect(message).not.toContain("secret-pass-");
+      }
+    }
+  });
+});

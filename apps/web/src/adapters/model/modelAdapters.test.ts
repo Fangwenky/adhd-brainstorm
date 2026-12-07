@@ -1,0 +1,586 @@
+import {
+  type AdapterRuntimeContext,
+  isStreamChunk,
+  type ProviderProfile,
+  type StreamChunk,
+  type StreamRequest,
+} from "@adhd-brainstorm/shared";
+import { describe, expect, it } from "vitest";
+import { MemoryStorage } from "../memoryStorage.js";
+import { AnthropicAdapter } from "./anthropicAdapter.js";
+import type { ProxyStreamEnvelope } from "./common.js";
+import { GeminiAdapter } from "./geminiAdapter.js";
+import { OpenAICompatAdapter } from "./openaiCompatAdapter.js";
+import {
+  beginOpenRouterOAuth,
+  derivePkceCodeChallengeS256,
+  handleOpenRouterOAuthCallback,
+  OPENROUTER_API_BASE_URL,
+  OPENROUTER_KEY_EXCHANGE_URL,
+  OPENROUTER_PKCE_STORAGE_KEY,
+  OPENROUTER_PKCE_VERIFIER_LENGTH,
+  OpenRouterOAuthAdapter,
+  OpenRouterOAuthError,
+  type PkceSessionStorage,
+} from "./openRouterOAuth.js";
+import { parseSseStream, type SseEvent } from "./sseParser.js";
+
+function streamFromChunks(chunks: Uint8Array[]): ReadableStream<Uint8Array> {
+  let index = 0;
+  return new ReadableStream<Uint8Array>({
+    pull(controller) {
+      const next = chunks[index];
+      index += 1;
+      if (next !== undefined) {
+        controller.enqueue(next);
+      } else {
+        controller.close();
+      }
+    },
+  });
+}
+
+function sseResponse(lines: string[], status = 200): Response {
+  const encoder = new TextEncoder();
+  const payload = encoder.encode(lines.join(""));
+  return new Response(streamFromChunks([payload]), {
+    status,
+    headers: { "Content-Type": "text/event-stream; charset=utf-8" },
+  });
+}
+
+function makeProfile(overrides: Partial<ProviderProfile> = {}): ProviderProfile {
+  return {
+    id: "prof-1",
+    name: "Test Provider",
+    adapterKind: "openai_compat",
+    baseUrl: "https://api.deepseek.com/v1",
+    defaultModel: "deepseek-reasoner",
+    config: {},
+    encryptedSecret: null,
+    syncScope: "cloud",
+    createdAt: 1_000,
+    updatedAt: 1_000,
+    deletedAt: null,
+    ...overrides,
+  };
+}
+
+function makeRequest(overrides: Partial<StreamRequest> = {}): StreamRequest {
+  return {
+    requestId: "req-1",
+    nodeId: "node-1",
+    profileId: "prof-1",
+    model: "deepseek-reasoner",
+    messages: [
+      { role: "system", content: "You are concise." },
+      { role: "user", content: "Explain DAGs." },
+      { role: "assistant", content: "A directed acyclic graph has no cycles." },
+      { role: "user", content: "Give one example." },
+    ],
+    signal: new AbortController().signal,
+    ...overrides,
+  };
+}
+
+async function collectChunks(iterable: AsyncIterable<StreamChunk>): Promise<StreamChunk[]> {
+  const out: StreamChunk[] = [];
+  for await (const chunk of iterable) {
+    expect(isStreamChunk(chunk)).toBe(true);
+    out.push(chunk);
+  }
+  return out;
+}
+
+class MemoryPkceSessionStorage implements PkceSessionStorage {
+  readonly store = new Map<string, string>();
+  getItem(key: string): string | null {
+    return this.store.get(key) ?? null;
+  }
+  setItem(key: string, value: string): void {
+    this.store.set(key, value);
+  }
+  removeItem(key: string): void {
+    this.store.delete(key);
+  }
+}
+
+describe("sseParser", () => {
+  it("decodes multi-byte UTF-8 Chinese and emoji characters split mid-codepoint across chunks", async () => {
+    const encoder = new TextEncoder();
+    const raw = encoder.encode("event: message\ndata: 你好世界🚀并行思维\n\n");
+    // Split every 2 bytes so every 3-byte CJK character and 4-byte emoji is cut mid-codepoint!
+    const splitChunks: Uint8Array[] = [];
+    for (let i = 0; i < raw.length; i += 2) {
+      splitChunks.push(raw.slice(i, i + 2));
+    }
+
+    const events: SseEvent[] = [];
+    for await (const ev of parseSseStream(streamFromChunks(splitChunks))) {
+      events.push(ev);
+    }
+
+    expect(events).toEqual([{ event: "message", data: "你好世界🚀并行思维" }]);
+  });
+
+  it("handles CRLF, LF, chunk-split CRLF, comments, multi-line data, event names, and [DONE]", async () => {
+    const encoder = new TextEncoder();
+    // Deliberately split \r and \n across chunks
+    const chunks = [
+      encoder.encode(": keep-alive comment\r"),
+      encoder.encode("\nevent: custom\r\ndata: line 1\r\ndata: line 2\r\n\r\n"),
+      encoder.encode("data: before-done\n\ndata: [DONE]\n\ndata: after-done-ignored\n\n"),
+    ];
+
+    const events: SseEvent[] = [];
+    for await (const ev of parseSseStream(streamFromChunks(chunks))) {
+      events.push(ev);
+    }
+
+    expect(events).toEqual([
+      { event: "custom", data: "line 1\nline 2" },
+      { event: "message", data: "before-done" },
+    ]);
+  });
+
+  it("immediately cancels underlying ReadableStream reader when AbortSignal fires", async () => {
+    const controller = new AbortController();
+    let cancelled = false;
+    const encoder = new TextEncoder();
+    let emittedFirst = false;
+
+    const hangingStream = new ReadableStream<Uint8Array>({
+      pull(streamCtrl) {
+        if (!emittedFirst) {
+          emittedFirst = true;
+          streamCtrl.enqueue(encoder.encode("data: first\n\n"));
+        }
+        // Intentionally never enqueue a second chunk or close until cancelled
+      },
+      cancel() {
+        cancelled = true;
+      },
+    });
+
+    const received: SseEvent[] = [];
+    const readerTask = (async () => {
+      for await (const ev of parseSseStream(hangingStream, { signal: controller.signal })) {
+        received.push(ev);
+        if (received.length === 1) {
+          // Abort while waiting for the next hanging read
+          setTimeout(() => controller.abort(), 5);
+        }
+      }
+    })();
+
+    await readerTask;
+    expect(received).toEqual([{ event: "message", data: "first" }]);
+    expect(cancelled).toBe(true);
+  });
+});
+
+describe("Native ModelAdapters (OpenAI-compat, Anthropic, Gemini) & Worker Proxy", () => {
+  it("OpenAICompatAdapter supports custom Base URL, reasoning_content -> thinking, delta, usage, and done", async () => {
+    let capturedUrl = "";
+    let capturedHeaders: Record<string, string> = {};
+    let capturedBody: Record<string, unknown> = {};
+
+    const fetchMock: typeof fetch = async (input, init) => {
+      capturedUrl = String(input);
+      capturedHeaders = (init?.headers ?? {}) as Record<string, string>;
+      capturedBody = JSON.parse(String(init?.body)) as Record<string, unknown>;
+      return sseResponse([
+        'data: {"choices":[{"delta":{"reasoning_content":"Let me think... "}}]}\n\n',
+        'data: {"choices":[{"delta":{"content":"Git commit history"}}]}\n\n',
+        'data: {"choices":[{"delta":{"content":" is a DAG."},"finish_reason":"stop"}]}\n\n',
+        'data: {"choices":[],"usage":{"prompt_tokens":42,"completion_tokens":18}}\n\n',
+        "data: [DONE]\n\n",
+      ]);
+    };
+
+    const adapter = new OpenAICompatAdapter();
+    const runtime: AdapterRuntimeContext = {
+      profile: makeProfile({ baseUrl: "https://api.deepseek.com/v1/" }),
+      resolveSecret: async () => "sk-deepseek-secret",
+      fetchImpl: fetchMock,
+    };
+
+    const chunks = await collectChunks(adapter.stream(makeRequest(), runtime));
+
+    expect(capturedUrl).toBe("https://api.deepseek.com/v1/chat/completions");
+    expect(capturedHeaders.Authorization).toBe("Bearer sk-deepseek-secret");
+    expect(capturedBody.stream).toBe(true);
+    expect(capturedBody.model).toBe("deepseek-reasoner");
+
+    expect(chunks.map((c) => c.type)).toEqual([
+      "start",
+      "thinking",
+      "delta",
+      "delta",
+      "usage",
+      "done",
+    ]);
+    expect(chunks[1]).toEqual({ type: "thinking", text: "Let me think... " });
+    expect(chunks[2]).toEqual({ type: "delta", text: "Git commit history" });
+    expect(chunks[3]).toEqual({ type: "delta", text: " is a DAG." });
+    expect(chunks[4]).toEqual({ type: "usage", inputTokens: 42, outputTokens: 18 });
+    expect(chunks[5]).toEqual({ type: "done", finishReason: "stop" });
+  });
+
+  it("AnthropicAdapter extracts top-level system, sends anthropic-version, and parses text/thinking deltas & usage", async () => {
+    let capturedUrl = "";
+    let capturedHeaders: Record<string, string> = {};
+    let capturedBody: Record<string, unknown> = {};
+
+    const fetchMock: typeof fetch = async (input, init) => {
+      capturedUrl = String(input);
+      capturedHeaders = (init?.headers ?? {}) as Record<string, string>;
+      capturedBody = JSON.parse(String(init?.body)) as Record<string, unknown>;
+      return sseResponse([
+        'event: message_start\ndata: {"type":"message_start","message":{"usage":{"input_tokens":100}}}\n\n',
+        'event: content_block_delta\ndata: {"type":"content_block_delta","delta":{"type":"thinking_delta","thinking":"Checking graph..."}}\n\n',
+        'event: content_block_delta\ndata: {"type":"content_block_delta","delta":{"type":"text_delta","text":"Build pipelines are DAGs."}}\n\n',
+        'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":27}}\n\n',
+        'event: message_stop\ndata: {"type":"message_stop"}\n\n',
+      ]);
+    };
+
+    const adapter = new AnthropicAdapter();
+    const runtime: AdapterRuntimeContext = {
+      profile: makeProfile({
+        adapterKind: "anthropic",
+        baseUrl: "https://api.anthropic.com",
+        defaultModel: "claude-sonnet-4-5",
+      }),
+      resolveSecret: async () => "sk-ant-secret",
+      fetchImpl: fetchMock,
+    };
+
+    const chunks = await collectChunks(
+      adapter.stream(makeRequest({ model: "claude-sonnet-4-5" }), runtime),
+    );
+
+    expect(capturedUrl).toBe("https://api.anthropic.com/v1/messages");
+    expect(capturedHeaders["anthropic-version"]).toBe("2023-06-01");
+    expect(capturedHeaders["x-api-key"]).toBe("sk-ant-secret");
+    expect(capturedBody.system).toBe("You are concise.");
+    expect(
+      (capturedBody.messages as Array<{ role: string }>).every((m) => m.role !== "system"),
+    ).toBe(true);
+
+    expect(chunks.map((c) => c.type)).toEqual(["start", "thinking", "delta", "usage", "done"]);
+    expect(chunks[1]).toEqual({ type: "thinking", text: "Checking graph..." });
+    expect(chunks[2]).toEqual({ type: "delta", text: "Build pipelines are DAGs." });
+    expect(chunks[3]).toEqual({ type: "usage", inputTokens: 100, outputTokens: 27 });
+    expect(chunks[4]).toEqual({ type: "done", finishReason: "stop" });
+  });
+
+  it("GeminiAdapter maps assistant -> model, system -> systemInstruction, x-goog-api-key header, parts & usageMetadata", async () => {
+    let capturedUrl = "";
+    let capturedHeaders: Record<string, string> = {};
+    let capturedBody: Record<string, unknown> = {};
+
+    const fetchMock: typeof fetch = async (input, init) => {
+      capturedUrl = String(input);
+      capturedHeaders = (init?.headers ?? {}) as Record<string, string>;
+      capturedBody = JSON.parse(String(init?.body)) as Record<string, unknown>;
+      return sseResponse([
+        'data: {"candidates":[{"content":{"parts":[{"text":"Step 1...","thought":true},{"text":"Task scheduling"}]}}]}\n\n',
+        'data: {"candidates":[{"content":{"parts":[{"text":" forms a DAG."}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":55,"candidatesTokenCount":12}}\n\n',
+      ]);
+    };
+
+    const adapter = new GeminiAdapter();
+    const runtime: AdapterRuntimeContext = {
+      profile: makeProfile({
+        adapterKind: "gemini",
+        baseUrl: "https://generativelanguage.googleapis.com",
+        defaultModel: "gemini-2.5-flash",
+      }),
+      resolveSecret: async () => "AIza-gemini-secret",
+      fetchImpl: fetchMock,
+    };
+
+    const chunks = await collectChunks(
+      adapter.stream(makeRequest({ model: "gemini-2.5-flash" }), runtime),
+    );
+
+    expect(capturedUrl).toBe(
+      "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse",
+    );
+    expect(capturedUrl).not.toContain("AIza-gemini-secret");
+    expect(capturedHeaders["x-goog-api-key"]).toBe("AIza-gemini-secret");
+    expect(capturedBody.systemInstruction).toEqual({
+      parts: [{ text: "You are concise." }],
+    });
+    expect(capturedBody.contents).toEqual([
+      { role: "user", parts: [{ text: "Explain DAGs." }] },
+      { role: "model", parts: [{ text: "A directed acyclic graph has no cycles." }] },
+      { role: "user", parts: [{ text: "Give one example." }] },
+    ]);
+
+    expect(chunks.map((c) => c.type)).toEqual([
+      "start",
+      "thinking",
+      "delta",
+      "delta",
+      "usage",
+      "done",
+    ]);
+    expect(chunks[1]).toEqual({ type: "thinking", text: "Step 1..." });
+    expect(chunks[2]).toEqual({ type: "delta", text: "Task scheduling" });
+    expect(chunks[3]).toEqual({ type: "delta", text: " forms a DAG." });
+    expect(chunks[4]).toEqual({ type: "usage", inputTokens: 55, outputTokens: 12 });
+    expect(chunks[5]).toEqual({ type: "done", finishReason: "stop" });
+  });
+
+  it("maps HTTP/network/CORS/abort errors to StreamErrorCode and NEVER leaks API keys", async () => {
+    const secretKey = "sk-top-secret-never-echo-999";
+    const adapter = new OpenAICompatAdapter();
+
+    // 401 with upstream echoing the secret back in error text
+    const authChunks = await collectChunks(
+      adapter.stream(makeRequest(), {
+        profile: makeProfile(),
+        resolveSecret: async () => secretKey,
+        fetchImpl: async () =>
+          new Response(JSON.stringify({ error: { message: `Invalid key ${secretKey}` } }), {
+            status: 401,
+          }),
+      }),
+    );
+    expect(authChunks).toHaveLength(1);
+    expect(authChunks[0]).toMatchObject({ type: "error", code: "AUTH_FAILED", retryable: false });
+    if (authChunks[0]?.type === "error") {
+      expect(authChunks[0].message).not.toContain(secretKey);
+      expect(authChunks[0].message).toContain("[REDACTED]");
+    }
+
+    // 429 Rate Limited
+    const rateChunks = await collectChunks(
+      adapter.stream(makeRequest(), {
+        profile: makeProfile(),
+        resolveSecret: async () => secretKey,
+        fetchImpl: async () => new Response("Too Many Requests", { status: 429 }),
+      }),
+    );
+    expect(rateChunks[0]).toMatchObject({ type: "error", code: "RATE_LIMITED", retryable: true });
+
+    // CORS blocked
+    const corsChunks = await collectChunks(
+      adapter.stream(makeRequest(), {
+        profile: makeProfile(),
+        resolveSecret: async () => secretKey,
+        fetchImpl: async () => {
+          throw new TypeError("Blocked by CORS policy: No Access-Control-Allow-Origin header");
+        },
+      }),
+    );
+    expect(corsChunks[0]).toMatchObject({ type: "error", code: "CORS_BLOCKED", retryable: false });
+
+    // Network failure
+    const netChunks = await collectChunks(
+      adapter.stream(makeRequest(), {
+        profile: makeProfile(),
+        resolveSecret: async () => secretKey,
+        fetchImpl: async () => {
+          throw new TypeError(`Network error contacting ${secretKey}`);
+        },
+      }),
+    );
+    expect(netChunks[0]).toMatchObject({ type: "error", code: "NETWORK_ERROR", retryable: true });
+    if (netChunks[0]?.type === "error") {
+      expect(netChunks[0].message).not.toContain(secretKey);
+    }
+
+    // Aborted before start
+    const abortCtrl = new AbortController();
+    abortCtrl.abort();
+    const abortChunks = await collectChunks(
+      adapter.stream(makeRequest({ signal: abortCtrl.signal }), {
+        profile: makeProfile(),
+        resolveSecret: async () => secretKey,
+        fetchImpl: async () => sseResponse([]),
+      }),
+    );
+    expect(abortChunks[0]).toMatchObject({ type: "error", code: "ABORTED", retryable: false });
+  });
+
+  it("routes through Worker /api/proxy/stream with { targetUrl, method, headers, body } envelope and zero key leakage", async () => {
+    const secretKey = "sk-ant-proxy-secret-777";
+    let capturedProxyUrl = "";
+    let capturedProxyHeaders: Record<string, string> = {};
+    const capturedEnvelopes: ProxyStreamEnvelope[] = [];
+
+    const adapter = new AnthropicAdapter();
+    const runtime: AdapterRuntimeContext = {
+      profile: makeProfile({
+        adapterKind: "anthropic",
+        baseUrl: "https://api.anthropic.com",
+        defaultModel: "claude-sonnet-4-5",
+        config: { useProxy: true },
+      }),
+      proxyUrl: "/api/proxy/stream",
+      authToken: "desktop-session-token-123",
+      resolveSecret: async () => secretKey,
+      fetchImpl: async (input, init) => {
+        capturedProxyUrl = String(input);
+        capturedProxyHeaders = (init?.headers ?? {}) as Record<string, string>;
+        capturedEnvelopes.push(JSON.parse(String(init?.body)) as ProxyStreamEnvelope);
+        return sseResponse([
+          'event: content_block_delta\ndata: {"type":"content_block_delta","delta":{"type":"text_delta","text":"Proxied OK"}}\n\n',
+          'event: message_stop\ndata: {"type":"message_stop"}\n\n',
+        ]);
+      },
+    };
+
+    const chunks = await collectChunks(
+      adapter.stream(makeRequest({ model: "claude-sonnet-4-5" }), runtime),
+    );
+
+    const capturedEnvelope = capturedEnvelopes[0];
+    expect(capturedProxyUrl).toBe("/api/proxy/stream");
+    expect(capturedProxyHeaders.Authorization).toBe("Bearer desktop-session-token-123");
+    expect(capturedEnvelope).toBeDefined();
+    expect(capturedEnvelope?.method).toBe("POST");
+    expect(capturedEnvelope?.targetUrl).toBe("https://api.anthropic.com/v1/messages");
+    expect(capturedEnvelope?.headers["x-api-key"]).toBe(secretKey);
+    expect(capturedEnvelope?.headers["anthropic-version"]).toBe("2023-06-01");
+    expect(chunks.some((c) => c.type === "delta" && c.text === "Proxied OK")).toBe(true);
+
+    // Proxy error must NEVER leak user API key or session authToken
+    const errChunks = await collectChunks(
+      adapter.stream(makeRequest({ model: "claude-sonnet-4-5" }), {
+        ...runtime,
+        fetchImpl: async () =>
+          new Response(
+            JSON.stringify({ error: `Proxy rejected ${secretKey} / desktop-session-token-123` }),
+            { status: 502 },
+          ),
+      }),
+    );
+    expect(errChunks[0]).toMatchObject({ type: "error", code: "PROVIDER_ERROR", retryable: true });
+    if (errChunks[0]?.type === "error") {
+      expect(errChunks[0].message).not.toContain(secretKey);
+      expect(errChunks[0].message).not.toContain("desktop-session-token-123");
+    }
+  });
+});
+
+describe("OpenRouter PKCE OAuth (S256)", () => {
+  it("generates a 64-char verifier whose SHA-256 base64url challenge matches authUrl, rejects CSRF state mismatch/missing, and exchanges valid callback into local_secrets only", async () => {
+    const sessionStorage = new MemoryPkceSessionStorage();
+    const storage = new MemoryStorage({ clientId: "client-oauth" });
+
+    const started = await beginOpenRouterOAuth({
+      callbackUrl: "https://brainstorm.example.workers.dev/oauth/openrouter",
+      profileId: "openrouter-main",
+      sessionStorage,
+    });
+
+    const storedRaw = sessionStorage.getItem(OPENROUTER_PKCE_STORAGE_KEY);
+    expect(storedRaw).not.toBeNull();
+    const stored = JSON.parse(storedRaw ?? "{}") as {
+      state: string;
+      codeVerifier: string;
+      profileId: string;
+    };
+
+    expect(stored.codeVerifier).toHaveLength(OPENROUTER_PKCE_VERIFIER_LENGTH);
+    expect(stored.codeVerifier).toMatch(/^[A-Za-z0-9_-]{64}$/);
+    const expectedChallenge = await derivePkceCodeChallengeS256(stored.codeVerifier);
+    expect(started.codeChallenge).toBe(expectedChallenge);
+
+    const parsedAuthUrl = new URL(started.authUrl);
+    expect(parsedAuthUrl.origin).toBe("https://openrouter.ai");
+    expect(parsedAuthUrl.pathname).toBe("/auth");
+    expect(parsedAuthUrl.searchParams.get("code_challenge")).toBe(expectedChallenge);
+    expect(parsedAuthUrl.searchParams.get("code_challenge_method")).toBe("S256");
+
+    const embeddedCallback = new URL(parsedAuthUrl.searchParams.get("callback_url") ?? "");
+    expect(embeddedCallback.searchParams.get("state")).toBe(started.state);
+
+    let exchangeCalls = 0;
+    const exchangeFetch: typeof fetch = async (input, init) => {
+      exchangeCalls += 1;
+      expect(String(input)).toBe(OPENROUTER_KEY_EXCHANGE_URL);
+      const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+      expect(body).toEqual({
+        code: "or-auth-code-xyz",
+        code_verifier: stored.codeVerifier,
+        code_challenge_method: "S256",
+      });
+      return new Response(JSON.stringify({ key: "sk-or-v1-scoped-oauth-key" }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    };
+
+    // Reject missing state (CSRF guard)
+    await expect(
+      handleOpenRouterOAuthCallback({
+        callbackUrlOrParams:
+          "https://brainstorm.example.workers.dev/oauth/openrouter?code=or-auth-code-xyz",
+        storage,
+        sessionStorage,
+        fetchImpl: exchangeFetch,
+      }),
+    ).rejects.toMatchObject({
+      name: "OpenRouterOAuthError",
+      code: "INVALID_STATE",
+    });
+
+    // Reject mismatched state (CSRF guard)
+    await expect(
+      handleOpenRouterOAuthCallback({
+        callbackUrlOrParams:
+          "https://brainstorm.example.workers.dev/oauth/openrouter?code=or-auth-code-xyz&state=forged-csrf-state",
+        storage,
+        sessionStorage,
+        fetchImpl: exchangeFetch,
+      }),
+    ).rejects.toBeInstanceOf(OpenRouterOAuthError);
+    expect(exchangeCalls).toBe(0);
+
+    // Valid callback exchanges code and stores key ONLY in local_secrets (0 outbox entries!)
+    const callbackUrl = `https://brainstorm.example.workers.dev/oauth/openrouter?state=${encodeURIComponent(started.state)}&code=or-auth-code-xyz`;
+    const result = await handleOpenRouterOAuthCallback({
+      callbackUrlOrParams: callbackUrl,
+      storage,
+      sessionStorage,
+      fetchImpl: exchangeFetch,
+    });
+
+    expect(result).toEqual({ profileId: "openrouter-main", apiKeyStored: true });
+    expect(exchangeCalls).toBe(1);
+    expect(await storage.getLocalSecret("openrouter-main")).toBe("sk-or-v1-scoped-oauth-key");
+    expect(await storage.countOutbox()).toBe(0);
+    // Ephemeral PKCE session cleared to prevent replay
+    expect(sessionStorage.getItem(OPENROUTER_PKCE_STORAGE_KEY)).toBeNull();
+
+    // Runtime OpenRouterOAuthAdapter reuses OpenAICompatAdapter targeting OpenRouter base URL
+    let runtimeUrl = "";
+    const oauthAdapter = new OpenRouterOAuthAdapter();
+    const runtimeChunks = await collectChunks(
+      oauthAdapter.stream(makeRequest({ model: "anthropic/claude-3.7-sonnet" }), {
+        profile: makeProfile({
+          id: "openrouter-main",
+          adapterKind: "openrouter_oauth",
+          baseUrl: "",
+          defaultModel: "anthropic/claude-3.7-sonnet",
+        }),
+        resolveSecret: (id) => storage.getLocalSecret(id),
+        fetchImpl: async (input) => {
+          runtimeUrl = String(input);
+          return sseResponse([
+            'data: {"choices":[{"delta":{"content":"Via OpenRouter"}}]}\n\n',
+            "data: [DONE]\n\n",
+          ]);
+        },
+      }),
+    );
+
+    expect(runtimeUrl).toBe(`${OPENROUTER_API_BASE_URL}/chat/completions`);
+    expect(runtimeChunks.some((c) => c.type === "delta" && c.text === "Via OpenRouter")).toBe(true);
+  });
+});

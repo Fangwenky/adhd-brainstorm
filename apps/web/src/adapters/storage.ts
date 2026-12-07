@@ -1,0 +1,693 @@
+import {
+  type AiNodeMeta,
+  type CanvasEdge,
+  type CanvasNode,
+  compareLwwStamp,
+  containsPlaintextSecretField,
+  deriveSummary,
+  isCloudSafeProviderProfile,
+  isCloudSafeProviderProfilePayload,
+  isEncryptedSecretJson,
+  isForbiddenSecretKey,
+  isSourceSelection,
+  nextMonotonicTimestamp,
+  type ProviderProfile,
+  type SourceSelection,
+  SYNC_ENTITY_NAMES,
+  type SyncConflict,
+  type SyncEdgeRecord,
+  type SyncEntityChanges,
+  type SyncEntityName,
+  type SyncEntityRecord,
+  type SyncEntityRecordMap,
+  type SyncMetadataColumns,
+  type SyncNodeRecord,
+  type SyncOp,
+  type SyncProviderProfileRecord,
+  type TimelineTask,
+} from "@adhd-brainstorm/shared";
+
+export interface LocalSecretRecord {
+  profileId: string;
+  secret: string;
+  updatedAt: number;
+}
+
+export interface SyncMetaState {
+  clientId: string;
+  cursor: number;
+  lastSyncAt: number | null;
+  lastPushAt: number | null;
+  lastPullAt: number | null;
+}
+
+export interface OutboxEntry<E extends SyncEntityName = SyncEntityName> {
+  key: `${E}:${string}`;
+  opId: string;
+  entity: E;
+  id: string;
+  record: SyncEntityRecordMap[E];
+  updatedAt: number;
+  clientRev: number;
+  deletedAt: number | null;
+  enqueuedAt: number;
+}
+
+export interface OutboxAck {
+  opId: string;
+  entity: SyncEntityName;
+  id: string;
+  updatedAt: number;
+  clientRev: number;
+  seq?: number;
+}
+
+export interface ListEntitiesOptions {
+  includeDeleted?: boolean;
+  workspaceId?: string;
+}
+
+export interface PutEntityOptions {
+  /**
+   * When true, writes locally without enqueuing into `local_outbox`.
+   * Used for mid-stream 1000ms checkpoints so active streaming never triggers D1 pushes.
+   */
+  skipOutbox?: boolean;
+  now?: number;
+}
+
+export interface DeleteEntityOptions {
+  skipOutbox?: boolean;
+  now?: number;
+}
+
+export interface ApplyRemoteOptions {
+  nextCursor?: number;
+  syncedAt?: number;
+}
+
+export interface ReplaceAllOptions {
+  headSeq: number;
+  syncedAt?: number;
+}
+
+export type SyncEntityWriteInput<E extends SyncEntityName> = Omit<
+  SyncEntityRecordMap[E],
+  keyof SyncMetadataColumns
+> &
+  Partial<SyncMetadataColumns>;
+
+export interface PutEntityResult<E extends SyncEntityName> {
+  record: SyncEntityRecordMap[E];
+  outboxEntry: OutboxEntry<E> | null;
+}
+
+export interface StorageAdapter {
+  getEntity<E extends SyncEntityName>(
+    entity: E,
+    id: string,
+  ): Promise<SyncEntityRecordMap[E] | null>;
+
+  listEntities<E extends SyncEntityName>(
+    entity: E,
+    options?: ListEntitiesOptions,
+  ): Promise<SyncEntityRecordMap[E][]>;
+
+  putEntity<E extends SyncEntityName>(
+    entity: E,
+    input: SyncEntityWriteInput<E>,
+    options?: PutEntityOptions,
+  ): Promise<PutEntityResult<E>>;
+
+  deleteEntity<E extends SyncEntityName>(
+    entity: E,
+    id: string,
+    options?: DeleteEntityOptions,
+  ): Promise<PutEntityResult<E> | null>;
+
+  getLocalSecret(profileId: string): Promise<string | null>;
+  setLocalSecret(profileId: string, secret: string, now?: number): Promise<void>;
+  deleteLocalSecret(profileId: string): Promise<void>;
+  listLocalSecretProfileIds(): Promise<string[]>;
+
+  getSyncMeta(): Promise<SyncMetaState>;
+  updateSyncMeta(patch: Partial<SyncMetaState>): Promise<SyncMetaState>;
+
+  listOutbox(limit?: number): Promise<OutboxEntry[]>;
+  countOutbox(): Promise<number>;
+  acknowledgeOutboxEntries(acks: readonly OutboxAck[]): Promise<number>;
+  applyConflictRecord(
+    conflict: SyncConflict,
+    sentEntry?: Pick<OutboxEntry, "opId" | "entity" | "id" | "updatedAt" | "clientRev">,
+  ): Promise<void>;
+
+  applyRemoteChanges(
+    changes: Partial<SyncEntityChanges>,
+    options?: ApplyRemoteOptions,
+  ): Promise<void>;
+
+  replaceAllSyncedEntities(changes: SyncEntityChanges, options: ReplaceAllOptions): Promise<void>;
+
+  close(): Promise<void>;
+}
+
+export class StorageSecurityError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "StorageSecurityError";
+  }
+}
+
+export function makeOutboxKey<E extends SyncEntityName>(entity: E, id: string): `${E}:${string}` {
+  return `${entity}:${id}`;
+}
+
+let fallbackCounter = 0;
+
+export function generateStorageId(prefix: string): string {
+  const webCrypto = globalThis.crypto;
+  if (webCrypto && typeof webCrypto.randomUUID === "function") {
+    return `${prefix}_${webCrypto.randomUUID()}`;
+  }
+  fallbackCounter += 1;
+  return `${prefix}_${Date.now().toString(36)}_${fallbackCounter.toString(36)}`;
+}
+
+export function createInitialSyncMeta(clientId?: string): SyncMetaState {
+  return {
+    clientId: clientId && clientId.trim().length > 0 ? clientId : generateStorageId("client"),
+    cursor: 0,
+    lastSyncAt: null,
+    lastPushAt: null,
+    lastPullAt: null,
+  };
+}
+
+export function outboxEntryToSyncOp(entry: OutboxEntry): SyncOp {
+  return {
+    opId: entry.opId,
+    entity: entry.entity,
+    id: entry.id,
+    record: { ...entry.record },
+    updatedAt: entry.updatedAt,
+    clientRev: entry.clientRev,
+    deletedAt: entry.deletedAt,
+  };
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function stripForbiddenKeysDeep(value: unknown, depth = 0): unknown {
+  if (depth > 8 || value === null || value === undefined || typeof value !== "object") {
+    return value;
+  }
+  if (Array.isArray(value)) {
+    return value.map((item) => stripForbiddenKeysDeep(item, depth + 1));
+  }
+  const clean: Record<string, unknown> = {};
+  for (const [key, fieldValue] of Object.entries(value as Record<string, unknown>)) {
+    if (isForbiddenSecretKey(key)) {
+      continue;
+    }
+    clean[key] = stripForbiddenKeysDeep(fieldValue, depth + 1);
+  }
+  return clean;
+}
+
+/**
+ * Strips any plaintext secret fields from a `provider_profiles` record (both top-level and inside
+ * `config_json`) and fail-closed validates `encrypted_secret`.
+ */
+export function sanitizeProviderProfileRecord(
+  raw: SyncProviderProfileRecord,
+): SyncProviderProfileRecord {
+  const strippedTop = stripForbiddenKeysDeep(raw) as Record<string, unknown>;
+
+  let cleanConfigJson = "{}";
+  if (typeof strippedTop.config_json === "string") {
+    let parsedConfig: unknown;
+    try {
+      parsedConfig = JSON.parse(strippedTop.config_json);
+    } catch {
+      throw new StorageSecurityError("Provider profile config_json must be valid JSON.");
+    }
+    if (!isPlainRecord(parsedConfig)) {
+      throw new StorageSecurityError("Provider profile config_json must be a JSON object.");
+    }
+    const strippedConfig = stripForbiddenKeysDeep(parsedConfig);
+    if (containsPlaintextSecretField(strippedConfig)) {
+      throw new StorageSecurityError(
+        "Provider profile config_json failed fail-closed plaintext secret check.",
+      );
+    }
+    cleanConfigJson = JSON.stringify(strippedConfig);
+  }
+
+  const encryptedSecret =
+    strippedTop.encrypted_secret === null || strippedTop.encrypted_secret === undefined
+      ? null
+      : strippedTop.encrypted_secret;
+  if (encryptedSecret !== null && !isEncryptedSecretJson(encryptedSecret)) {
+    throw new StorageSecurityError(
+      "Provider profile encrypted_secret must be null or a valid v1 encrypted envelope.",
+    );
+  }
+
+  const sanitized: SyncProviderProfileRecord = {
+    id: String(strippedTop.id),
+    name: String(strippedTop.name),
+    adapter_kind: strippedTop.adapter_kind as SyncProviderProfileRecord["adapter_kind"],
+    base_url: String(strippedTop.base_url ?? ""),
+    default_model: String(strippedTop.default_model ?? ""),
+    config_json: cleanConfigJson,
+    encrypted_secret: encryptedSecret,
+    sync_scope: strippedTop.sync_scope as SyncProviderProfileRecord["sync_scope"],
+    created_at: Number(strippedTop.created_at),
+    updated_at: Number(strippedTop.updated_at),
+    deleted_at:
+      strippedTop.deleted_at === null || strippedTop.deleted_at === undefined
+        ? null
+        : Number(strippedTop.deleted_at),
+    client_rev: Number(strippedTop.client_rev),
+    client_id: String(strippedTop.client_id),
+    seq: Number(strippedTop.seq),
+  };
+
+  if (containsPlaintextSecretField(sanitized)) {
+    throw new StorageSecurityError(
+      "Provider profile failed fail-closed plaintext secret verification.",
+    );
+  }
+
+  return sanitized;
+}
+
+export function syncProviderProfileToDomain(record: SyncProviderProfileRecord): ProviderProfile {
+  let config: Record<string, unknown> = {};
+  try {
+    const parsed: unknown = JSON.parse(record.config_json);
+    if (isPlainRecord(parsed)) {
+      config = parsed;
+    }
+  } catch {
+    config = {};
+  }
+
+  return {
+    id: record.id,
+    name: record.name,
+    adapterKind: record.adapter_kind,
+    baseUrl: record.base_url,
+    defaultModel: record.default_model,
+    config,
+    encryptedSecret: record.encrypted_secret,
+    syncScope: record.sync_scope,
+    createdAt: record.created_at,
+    updatedAt: record.updated_at,
+    deletedAt: record.deleted_at,
+  };
+}
+
+export function providerProfileToSyncRecord(
+  profile: ProviderProfile,
+  meta: Partial<SyncMetadataColumns> = {},
+): SyncProviderProfileRecord {
+  return {
+    id: profile.id,
+    name: profile.name,
+    adapter_kind: profile.adapterKind,
+    base_url: profile.baseUrl,
+    default_model: profile.defaultModel,
+    config_json: JSON.stringify(profile.config ?? {}),
+    encrypted_secret: profile.encryptedSecret,
+    sync_scope: profile.syncScope,
+    created_at: meta.created_at ?? profile.createdAt,
+    updated_at: meta.updated_at ?? profile.updatedAt,
+    deleted_at: meta.deleted_at !== undefined ? meta.deleted_at : profile.deletedAt,
+    client_rev: meta.client_rev ?? 1,
+    client_id: meta.client_id ?? "",
+    seq: meta.seq ?? 0,
+  };
+}
+
+/**
+ * Determines whether a local entity write is eligible for cloud outbox sync.
+ * Enforces fail-closed checks on `provider_profiles`:
+ * - Never enqueues `sync_scope === "local_only"` or `adapter_kind === "local_cli"`.
+ * - Verifies cloud safety with shared `containsPlaintextSecretField`,
+ *   `isCloudSafeProviderProfilePayload`, and `isCloudSafeProviderProfile`.
+ */
+export function isEligibleForCloudOutbox<E extends SyncEntityName>(
+  entity: E,
+  record: SyncEntityRecordMap[E],
+): boolean {
+  if (entity !== "provider_profiles") {
+    return true;
+  }
+
+  const profile = record as SyncProviderProfileRecord;
+  if (profile.adapter_kind === "local_cli" || profile.sync_scope === "local_only") {
+    return false;
+  }
+
+  if (
+    containsPlaintextSecretField(profile) ||
+    !isCloudSafeProviderProfilePayload(profile) ||
+    !isCloudSafeProviderProfile(syncProviderProfileToDomain(profile))
+  ) {
+    throw new StorageSecurityError(
+      "Provider profile rejected from cloud outbox: failed cloud-safety verification.",
+    );
+  }
+
+  return true;
+}
+
+export function prepareLocalEntityWrite<E extends SyncEntityName>(
+  entity: E,
+  input: SyncEntityWriteInput<E>,
+  existing: SyncEntityRecordMap[E] | undefined,
+  existingOutbox: OutboxEntry<E> | undefined,
+  clientId: string,
+  now: number,
+  skipOutbox: boolean,
+): {
+  record: SyncEntityRecordMap[E];
+  outboxEntry: OutboxEntry<E> | null;
+  removeExistingOutbox: boolean;
+} {
+  const prevUpdatedAt =
+    existing !== undefined || existingOutbox !== undefined
+      ? Math.max(existing?.updated_at ?? 0, existingOutbox?.updatedAt ?? 0)
+      : undefined;
+  const updatedAt = nextMonotonicTimestamp(now, prevUpdatedAt);
+  const prevClientRev = Math.max(existing?.client_rev ?? 0, existingOutbox?.clientRev ?? 0);
+  const clientRev = prevClientRev + 1;
+  const createdAt = input.created_at ?? existing?.created_at ?? updatedAt;
+  const deletedAt = input.deleted_at !== undefined ? input.deleted_at : null;
+  const seq = input.seq ?? existing?.seq ?? 0;
+
+  let record = {
+    ...input,
+    created_at: createdAt,
+    updated_at: updatedAt,
+    deleted_at: deletedAt,
+    client_rev: clientRev,
+    client_id: clientId,
+    seq,
+  } as SyncEntityRecordMap[E];
+
+  if (entity === "provider_profiles") {
+    record = sanitizeProviderProfileRecord(
+      record as SyncProviderProfileRecord,
+    ) as SyncEntityRecordMap[E];
+  }
+
+  if (skipOutbox) {
+    return { record, outboxEntry: null, removeExistingOutbox: false };
+  }
+
+  const eligible = isEligibleForCloudOutbox(entity, record);
+  if (!eligible) {
+    // If a profile transitioned from cloud -> local_only, drop any stale outbox entry.
+    return { record, outboxEntry: null, removeExistingOutbox: existingOutbox !== undefined };
+  }
+
+  const outboxEntry: OutboxEntry<E> = {
+    key: makeOutboxKey(entity, record.id),
+    opId: generateStorageId("op"),
+    entity,
+    id: record.id,
+    record: { ...record },
+    updatedAt,
+    clientRev,
+    deletedAt,
+    enqueuedAt: updatedAt,
+  };
+
+  return { record, outboxEntry, removeExistingOutbox: false };
+}
+
+export function shouldApplyRemoteRecord(
+  existing: SyncEntityRecord | undefined,
+  incoming: SyncEntityRecord,
+): boolean {
+  if (!existing) {
+    return true;
+  }
+
+  // Hard tombstone non-resurrection invariant: a deleted row can NEVER be resurrected.
+  if (existing.deleted_at !== null && incoming.deleted_at === null) {
+    return false;
+  }
+  if (existing.deleted_at === null && incoming.deleted_at !== null) {
+    return true;
+  }
+
+  const cmp = compareLwwStamp(
+    {
+      updatedAt: incoming.updated_at,
+      clientRev: incoming.client_rev,
+      clientId: incoming.client_id,
+    },
+    {
+      updatedAt: existing.updated_at,
+      clientRev: existing.client_rev,
+      clientId: existing.client_id,
+    },
+  );
+  // Apply when incoming is newer OR equal (equal updates server `seq` metadata).
+  return cmp >= 0;
+}
+
+export function shouldClearOutboxOnRemoteRecord(
+  outboxEntry: OutboxEntry | undefined,
+  incoming: SyncEntityRecord,
+  clientId: string,
+): boolean {
+  if (!outboxEntry) {
+    return false;
+  }
+  // A server tombstone always supersedes a non-deleted pending local mutation.
+  if (incoming.deleted_at !== null && outboxEntry.deletedAt === null) {
+    return true;
+  }
+  if (incoming.deleted_at === null && outboxEntry.deletedAt !== null) {
+    return false;
+  }
+  const cmp = compareLwwStamp(
+    {
+      updatedAt: incoming.updated_at,
+      clientRev: incoming.client_rev,
+      clientId: incoming.client_id,
+    },
+    {
+      updatedAt: outboxEntry.updatedAt,
+      clientRev: outboxEntry.clientRev,
+      clientId,
+    },
+  );
+  return cmp >= 0;
+}
+
+export function filterEntityMatchesOptions<E extends SyncEntityName>(
+  entity: E,
+  record: SyncEntityRecordMap[E],
+  options?: ListEntitiesOptions,
+): boolean {
+  if (!options?.includeDeleted && record.deleted_at !== null) {
+    return false;
+  }
+  if (options?.workspaceId !== undefined && (entity === "nodes" || entity === "edges")) {
+    const wsRecord = record as SyncNodeRecord | SyncEdgeRecord;
+    if (wsRecord.workspace_id !== options.workspaceId) {
+      return false;
+    }
+  }
+  return true;
+}
+
+export interface StoredAiNodeMeta extends AiNodeMeta {
+  errorCode?: string;
+  retryable?: boolean;
+  thinking?: string;
+  usage?: {
+    inputTokens?: number;
+    outputTokens?: number;
+  };
+}
+
+export function parseStoredAiNodeMeta(aiMetaJson: string | null): StoredAiNodeMeta {
+  const defaults: StoredAiNodeMeta = {
+    providerId: "",
+    model: "",
+    status: "draft",
+    timestampLabel: "",
+  };
+  if (!aiMetaJson) {
+    return defaults;
+  }
+  try {
+    const parsed: unknown = JSON.parse(aiMetaJson);
+    if (!isPlainRecord(parsed)) {
+      return defaults;
+    }
+    const statusRaw = parsed.status;
+    const status: AiNodeMeta["status"] =
+      statusRaw === "draft" ||
+      statusRaw === "queued" ||
+      statusRaw === "streaming" ||
+      statusRaw === "completed" ||
+      statusRaw === "aborted" ||
+      statusRaw === "error"
+        ? statusRaw
+        : "draft";
+
+    const usageObj = isPlainRecord(parsed.usage) ? parsed.usage : undefined;
+    const usage = usageObj
+      ? {
+          ...(typeof usageObj.inputTokens === "number"
+            ? { inputTokens: usageObj.inputTokens }
+            : {}),
+          ...(typeof usageObj.outputTokens === "number"
+            ? { outputTokens: usageObj.outputTokens }
+            : {}),
+        }
+      : undefined;
+
+    return {
+      providerId: typeof parsed.providerId === "string" ? parsed.providerId : "",
+      model: typeof parsed.model === "string" ? parsed.model : "",
+      status,
+      timestampLabel: typeof parsed.timestampLabel === "string" ? parsed.timestampLabel : "",
+      ...(typeof parsed.error === "string" ? { error: parsed.error } : {}),
+      ...(typeof parsed.errorCode === "string" ? { errorCode: parsed.errorCode } : {}),
+      ...(typeof parsed.retryable === "boolean" ? { retryable: parsed.retryable } : {}),
+      ...(typeof parsed.thinking === "string" ? { thinking: parsed.thinking } : {}),
+      ...(typeof parsed.completedAt === "number" ? { completedAt: parsed.completedAt } : {}),
+      ...(usage ? { usage } : {}),
+    };
+  } catch {
+    return defaults;
+  }
+}
+
+function parseSourceSelectionJson(raw: string | null): SourceSelection | null {
+  if (!raw) {
+    return null;
+  }
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    return isSourceSelection(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function parseTimelineJson(raw: string | null, fallbackTitle: string, now: number): TimelineTask {
+  if (raw) {
+    try {
+      const parsed: unknown = JSON.parse(raw);
+      if (isPlainRecord(parsed)) {
+        return {
+          lane: typeof parsed.lane === "string" ? parsed.lane : fallbackTitle,
+          startAt: typeof parsed.startAt === "number" ? parsed.startAt : now,
+          endAt: typeof parsed.endAt === "number" ? parsed.endAt : now + 7 * 24 * 60 * 60 * 1000,
+          status:
+            parsed.status === "todo" || parsed.status === "doing" || parsed.status === "done"
+              ? parsed.status
+              : "todo",
+          priority:
+            parsed.priority === "low" || parsed.priority === "medium" || parsed.priority === "high"
+              ? parsed.priority
+              : "medium",
+          nowRatio: typeof parsed.nowRatio === "number" ? parsed.nowRatio : 0.43,
+          axisLabels: Array.isArray(parsed.axisLabels)
+            ? parsed.axisLabels.filter((x): x is string => typeof x === "string")
+            : ["一", "二", "三", "四", "五", "六", "日"],
+          items: Array.isArray(parsed.items) ? (parsed.items as TimelineTask["items"]) : [],
+        };
+      }
+    } catch {
+      // Fall through to default timeline task.
+    }
+  }
+  return {
+    lane: fallbackTitle,
+    startAt: now,
+    endAt: now + 7 * 24 * 60 * 60 * 1000,
+    status: "todo",
+    priority: "medium",
+    nowRatio: 0.43,
+    axisLabels: ["一", "二", "三", "四", "五", "六", "日"],
+    items: [],
+  };
+}
+
+export function syncNodeRecordToCanvasNode(record: SyncNodeRecord): CanvasNode {
+  const base = {
+    id: record.id,
+    workspaceId: record.workspace_id,
+    parentId: record.parent_id,
+    x: record.x,
+    y: record.y,
+    width: record.width,
+    height: record.height,
+    title: record.title,
+    content: record.content,
+    summary: record.summary || deriveSummary(record.content || record.prompt || record.title),
+    collapsed: record.collapsed !== 0,
+    createdAt: record.created_at,
+    updatedAt: record.updated_at,
+    deletedAt: record.deleted_at,
+  };
+
+  if (record.kind === "ai_branch") {
+    const meta = parseStoredAiNodeMeta(record.ai_meta_json);
+    return {
+      ...base,
+      kind: "ai_branch",
+      prompt: record.prompt,
+      sourceSelection: parseSourceSelectionJson(record.source_selection_json),
+      aiMeta: {
+        providerId: meta.providerId,
+        model: meta.model,
+        status: meta.status,
+        timestampLabel: meta.timestampLabel,
+        ...(meta.error !== undefined ? { error: meta.error } : {}),
+        ...(meta.completedAt !== undefined ? { completedAt: meta.completedAt } : {}),
+      },
+    };
+  }
+
+  if (record.kind === "timeline_task") {
+    return {
+      ...base,
+      kind: "timeline_task",
+      timeline: parseTimelineJson(record.timeline_json, record.title, record.created_at),
+    };
+  }
+
+  return {
+    ...base,
+    kind: "note",
+  };
+}
+
+export function syncEdgeRecordToCanvasEdge(record: SyncEdgeRecord): CanvasEdge {
+  return {
+    id: record.id,
+    workspaceId: record.workspace_id,
+    sourceNodeId: record.source_node_id,
+    targetNodeId: record.target_node_id,
+    kind: record.kind,
+    label: record.label,
+    createdAt: record.created_at,
+    updatedAt: record.updated_at,
+    deletedAt: record.deleted_at,
+  };
+}
+
+export { SYNC_ENTITY_NAMES };
