@@ -25,13 +25,28 @@ describe("health contract", () => {
     });
   });
 
+  it("rejects empty or whitespace-only version strings", () => {
+    expect(() => createHealthResponse("")).toThrow(RangeError);
+    expect(() => createHealthResponse("   ")).toThrow(RangeError);
+    expect(() => createHealthResponse("\t\n")).toThrow(RangeError);
+  });
+
   it("validates well-formed health payloads and rejects invalid ones", () => {
+    const arrayWithHealthProps = Object.assign([], {
+      ok: true,
+      service: SERVICE_NAME,
+      version: APP_VERSION,
+    });
+
     expect(isHealthResponse(createHealthResponse())).toBe(true);
     expect(isHealthResponse({ ok: false, service: SERVICE_NAME, version: APP_VERSION })).toBe(
       false,
     );
     expect(isHealthResponse({ ok: true, service: "other", version: APP_VERSION })).toBe(false);
     expect(isHealthResponse({ ok: true, service: SERVICE_NAME, version: "" })).toBe(false);
+    expect(isHealthResponse({ ok: true, service: SERVICE_NAME, version: "   " })).toBe(false);
+    expect(isHealthResponse([])).toBe(false);
+    expect(isHealthResponse(arrayWithHealthProps)).toBe(false);
     expect(isHealthResponse(null)).toBe(false);
     expect(isHealthResponse("ok")).toBe(false);
   });

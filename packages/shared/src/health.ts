@@ -7,6 +7,10 @@ export interface HealthResponse {
 }
 
 export function createHealthResponse(version: string = APP_VERSION): HealthResponse {
+  if (version.trim().length === 0) {
+    throw new RangeError("Health response version must be a non-empty string.");
+  }
+
   return {
     ok: true,
     service: SERVICE_NAME,
@@ -15,7 +19,7 @@ export function createHealthResponse(version: string = APP_VERSION): HealthRespo
 }
 
 export function isHealthResponse(value: unknown): value is HealthResponse {
-  if (typeof value !== "object" || value === null) {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
     return false;
   }
 
@@ -24,6 +28,6 @@ export function isHealthResponse(value: unknown): value is HealthResponse {
     candidate.ok === true &&
     candidate.service === SERVICE_NAME &&
     typeof candidate.version === "string" &&
-    candidate.version.length > 0
+    candidate.version.trim().length > 0
   );
 }

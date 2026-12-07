@@ -6,6 +6,10 @@ on:
       - main
   pull_request:
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 permissions:
   contents: read
 
@@ -41,3 +45,6 @@ jobs:
 
       - name: Build
         run: pnpm build
+
+      - name: Wrangler deploy dry run
+        run: pnpm exec wrangler deploy --dry-run
