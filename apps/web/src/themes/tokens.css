@@ -1,0 +1,69 @@
+/* ===== 3-Layer Theme Tokens (Designer spec §1.7) =====
+ * Primitive colors live EXCLUSIVELY in this file (and packages/shared/src/theme/tokens.ts).
+ * Zero raw hex/rgb color values are allowed anywhere else in apps/web/src.
+ */
+
+:root {
+  --font-ui:
+    Inter, "SF Pro Text", -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB",
+    "Microsoft YaHei", "Noto Sans CJK SC", "Segoe UI", system-ui, sans-serif;
+  --font-mono:
+    "JetBrains Mono", "SF Mono", ui-monospace, Menlo, Consolas, "Noto Sans Mono CJK SC", monospace;
+  --font-reading: var(--font-ui);
+
+  --r-card: 12px;
+  --r-note: 4px;
+  --r-ctl: 8px;
+  --r-pill: 999px;
+}
+
+[data-theme="paper"] {
+  --surface-canvas: #faf9f6;
+  --surface-card: #ffffff;
+  --surface-sunken: #f2f1ec;
+
+  --ink-1: #1c1b19;
+  --ink-2: #4a4844;
+  --ink-3: #6f6c66;
+  --ink-4: #a6a39c;
+  --ink-rgb: 28, 27, 25;
+  --on-ink: #faf9f6;
+  --on-ink-rgb: 250, 249, 246;
+
+  --glow-a: 0.07;
+  --selbar-hover: rgba(250, 249, 246, 0.14);
+}
+
+[data-theme="star"] {
+  --surface-canvas: #0d0d0f;
+  --surface-card: #16161a;
+  --surface-sunken: #1e1e23;
+
+  --ink-1: #eceae4;
+  --ink-2: #b4b1aa;
+  --ink-3: #8c8982;
+  --ink-4: #5a5852;
+  --ink-rgb: 236, 234, 228;
+  --on-ink: #0d0d0f;
+  --on-ink-rgb: 13, 13, 15;
+
+  --glow-a: 0.12;
+  --selbar-hover: rgba(13, 13, 15, 0.14);
+}
+
+:root {
+  --line-1: rgba(var(--ink-rgb), 0.06);
+  --line-2: rgba(var(--ink-rgb), 0.1);
+  --line-3: rgba(var(--ink-rgb), 0.16);
+  --line-4: rgba(var(--ink-rgb), 0.28);
+  --line-5: rgba(var(--ink-rgb), 0.48);
+  --line-6: rgba(var(--ink-rgb), 0.8);
+
+  --tint-1: rgba(var(--ink-rgb), 0.04);
+  --tint-2: rgba(var(--ink-rgb), 0.08);
+  --tint-sel: rgba(var(--ink-rgb), 0.14);
+  --bar-fill: rgba(var(--ink-rgb), 0.72);
+
+  --shadow-lift: 0 1px 2px rgba(var(--ink-rgb), 0.06), 0 8px 24px rgba(var(--ink-rgb), 0.08);
+  --shadow-selbar: 0 6px 20px rgba(var(--ink-rgb), 0.18);
+}
