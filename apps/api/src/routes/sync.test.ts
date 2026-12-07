@@ -1,0 +1,1352 @@
+import type {
+  SyncPullResetResponse,
+  SyncPullResponse,
+  SyncPushResponse,
+  SyncSnapshotResponse,
+} from "@adhd-brainstorm/shared";
+import { afterEach, describe, expect, it } from "vitest";
+import { type Bindings, createApp } from "../app.js";
+import { createTestD1Database, type TestD1Handle } from "../test/sqlite-d1.js";
+
+describe("local-first incremental sync API (/api/sync/*)", () => {
+  const handles: TestD1Handle[] = [];
+
+  async function setupAuthedApi() {
+    const handle = createTestD1Database();
+    handles.push(handle);
+    let nowMs = 1_700_000_000_000;
+    const app = createApp({ now: () => nowMs });
+    const env: Bindings = {
+      DB: handle.db,
+      ALLOWED_ORIGINS: "tauri://localhost",
+    };
+
+    const setupRes = await app.request(
+      "https://worker.example/api/auth/setup",
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ password: "sync-owner-password", client: "desktop" }),
+      },
+      env,
+    );
+    const { token } = (await setupRes.json()) as { token: string };
+
+    const authHeaders = {
+      "content-type": "application/json",
+      authorization: `Bearer ${token}`,
+    };
+
+    return {
+      app,
+      env,
+      handle,
+      authHeaders,
+      tick: (ms = 1000) => {
+        nowMs += ms;
+        return nowMs;
+      },
+    };
+  }
+
+  afterEach(() => {
+    while (handles.length > 0) {
+      handles.pop()?.close();
+    }
+  });
+
+  it("rejects unauthenticated access to push, pull, and snapshot with 401", async () => {
+    const { app, env } = await setupAuthedApi();
+
+    expect(
+      (
+        await app.request(
+          "https://worker.example/api/sync/push",
+          { method: "POST", headers: { "content-type": "application/json" }, body: "{}" },
+          env,
+        )
+      ).status,
+    ).toBe(401);
+    expect((await app.request("https://worker.example/api/sync/pull", {}, env)).status).toBe(401);
+    expect((await app.request("https://worker.example/api/sync/snapshot", {}, env)).status).toBe(
+      401,
+    );
+  });
+
+  it("rejects batches > 100 operations with 400", async () => {
+    const { app, env, authHeaders } = await setupAuthedApi();
+
+    const ops = Array.from({ length: 101 }, (_, i) => ({
+      opId: `op-${i}`,
+      entity: "workspaces",
+      id: `ws-${i}`,
+      record: { title: `Workspace ${i}` },
+      updatedAt: 1000 + i,
+      clientRev: 1,
+      deletedAt: null,
+    }));
+
+    const res = await app.request(
+      "https://worker.example/api/sync/push",
+      {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({ clientId: "client-a", ops }),
+      },
+      env,
+    );
+    expect(res.status).toBe(400);
+  });
+
+  it("assigns strictly monotonic seq via DB.batch(), enforces idempotent opId, LWW arbitration, and tombstones", async () => {
+    const { app, env, authHeaders } = await setupAuthedApi();
+
+    const push1 = await app.request(
+      "https://worker.example/api/sync/push",
+      {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({
+          clientId: "client-a",
+          ops: [
+            {
+              opId: "op-ws-1",
+              entity: "workspaces",
+              id: "ws-1",
+              record: { title: "Initial Title", x: 10, y: 20 },
+              updatedAt: 2000,
+              clientRev: 1,
+              deletedAt: null,
+            },
+            {
+              opId: "op-node-1",
+              entity: "nodes",
+              id: "node-1",
+              record: {
+                workspace_id: "ws-1",
+                kind: "ai_branch",
+                title: "Root Branch",
+                prompt: "Hello",
+                content: "World",
+              },
+              updatedAt: 2001,
+              clientRev: 1,
+              deletedAt: null,
+            },
+          ],
+        }),
+      },
+      env,
+    );
+    expect(push1.status).toBe(200);
+    const body1 = (await push1.json()) as SyncPushResponse;
+    expect(body1.serverSeq).toBe(2);
+    expect(body1.accepted).toEqual([
+      { opId: "op-ws-1", seq: 1 },
+      { opId: "op-node-1", seq: 2 },
+    ]);
+    expect(body1.conflicts).toEqual([]);
+
+    // Re-submitting the exact same opId is idempotent and does NOT advance serverSeq
+    const replay = await app.request(
+      "https://worker.example/api/sync/push",
+      {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({
+          clientId: "client-a",
+          ops: [
+            {
+              opId: "op-ws-1",
+              entity: "workspaces",
+              id: "ws-1",
+              record: { title: "Should Not Reapply" },
+              updatedAt: 9999,
+              clientRev: 99,
+              deletedAt: null,
+            },
+          ],
+        }),
+      },
+      env,
+    );
+    expect(replay.status).toBe(200);
+    const replayBody = (await replay.json()) as SyncPushResponse;
+    expect(replayBody.serverSeq).toBe(2);
+    expect(replayBody.accepted).toEqual([{ opId: "op-ws-1", seq: 1 }]);
+    expect(replayBody.conflicts).toEqual([]);
+
+    // Stale update from client-b loses LWW and returns authoritative serverRecord in conflicts
+    const stalePush = await app.request(
+      "https://worker.example/api/sync/push",
+      {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({
+          clientId: "client-b",
+          ops: [
+            {
+              opId: "op-ws-stale",
+              entity: "workspaces",
+              id: "ws-1",
+              record: { title: "Stale Title" },
+              updatedAt: 1999,
+              clientRev: 5,
+              deletedAt: null,
+            },
+          ],
+        }),
+      },
+      env,
+    );
+    expect(stalePush.status).toBe(200);
+    const staleBody = (await stalePush.json()) as SyncPushResponse;
+    expect(staleBody.serverSeq).toBe(2);
+    expect(staleBody.accepted).toEqual([]);
+    expect(staleBody.conflicts).toHaveLength(1);
+    expect(staleBody.conflicts[0]?.opId).toBe("op-ws-stale");
+    expect(staleBody.conflicts[0]?.entity).toBe("workspaces");
+    expect((staleBody.conflicts[0]?.serverRecord as { title?: string } | undefined)?.title).toBe(
+      "Initial Title",
+    );
+
+    // Newer tombstone soft-deletes node-1 and propagates in pull (but excluded from snapshot)
+    const tombstonePush = await app.request(
+      "https://worker.example/api/sync/push",
+      {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({
+          clientId: "client-b",
+          ops: [
+            {
+              opId: "op-node-del",
+              entity: "nodes",
+              id: "node-1",
+              record: { workspace_id: "ws-1" },
+              updatedAt: 3000,
+              clientRev: 2,
+              deletedAt: 3000,
+            },
+          ],
+        }),
+      },
+      env,
+    );
+    expect(tombstonePush.status).toBe(200);
+    const tombstoneBody = (await tombstonePush.json()) as SyncPushResponse;
+    expect(tombstoneBody.serverSeq).toBe(3);
+
+    // Pull returns tombstone record
+    const pullRes = await app.request(
+      "https://worker.example/api/sync/pull?cursor=2&limit=50",
+      { headers: authHeaders },
+      env,
+    );
+    expect(pullRes.status).toBe(200);
+    const pullBody = (await pullRes.json()) as SyncPullResponse;
+    expect(pullBody.changes.nodes).toHaveLength(1);
+    expect(pullBody.changes.nodes[0]?.id).toBe("node-1");
+    expect(pullBody.changes.nodes[0]?.deleted_at).toBe(3000);
+
+    // Snapshot returns only active (non-deleted) records
+    const snapRes = await app.request(
+      "https://worker.example/api/sync/snapshot",
+      { headers: authHeaders },
+      env,
+    );
+    expect(snapRes.status).toBe(200);
+    const snapBody = (await snapRes.json()) as SyncSnapshotResponse;
+    expect(snapBody.headSeq).toBe(3);
+    expect(snapBody.changes.workspaces).toHaveLength(1);
+    expect(snapBody.changes.nodes).toHaveLength(0);
+  });
+
+  it("rejects cyclic branch edges while permitting cyclic cross_link edges", async () => {
+    const { app, env, handle, authHeaders } = await setupAuthedApi();
+
+    // Push valid chain A -> B -> C
+    const validRes = await app.request(
+      "https://worker.example/api/sync/push",
+      {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({
+          clientId: "client-a",
+          ops: [
+            {
+              opId: "op-e1",
+              entity: "edges",
+              id: "e1",
+              record: {
+                workspace_id: "ws-1",
+                source_node_id: "A",
+                target_node_id: "B",
+                kind: "branch",
+              },
+              updatedAt: 1000,
+              clientRev: 1,
+              deletedAt: null,
+            },
+            {
+              opId: "op-e2",
+              entity: "edges",
+              id: "e2",
+              record: {
+                workspace_id: "ws-1",
+                source_node_id: "B",
+                target_node_id: "C",
+                kind: "branch",
+              },
+              updatedAt: 1001,
+              clientRev: 1,
+              deletedAt: null,
+            },
+          ],
+        }),
+      },
+      env,
+    );
+    expect(validRes.status).toBe(200);
+
+    // Closing cycle C -> A as branch must fail with 400 and write nothing
+    const cyclicBranch = await app.request(
+      "https://worker.example/api/sync/push",
+      {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({
+          clientId: "client-a",
+          ops: [
+            {
+              opId: "op-e3-cycle",
+              entity: "edges",
+              id: "e3",
+              record: {
+                workspace_id: "ws-1",
+                source_node_id: "C",
+                target_node_id: "A",
+                kind: "branch",
+              },
+              updatedAt: 1002,
+              clientRev: 1,
+              deletedAt: null,
+            },
+          ],
+        }),
+      },
+      env,
+    );
+    expect(cyclicBranch.status).toBe(400);
+
+    // Intra-batch cycle X -> Y -> X must also be rejected atomically with zero writes
+    const intraBatchCycle = await app.request(
+      "https://worker.example/api/sync/push",
+      {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({
+          clientId: "client-a",
+          ops: [
+            {
+              opId: "op-xy",
+              entity: "edges",
+              id: "e-xy",
+              record: {
+                workspace_id: "ws-2",
+                source_node_id: "X",
+                target_node_id: "Y",
+                kind: "branch",
+              },
+              updatedAt: 1003,
+              clientRev: 1,
+              deletedAt: null,
+            },
+            {
+              opId: "op-yx",
+              entity: "edges",
+              id: "e-yx",
+              record: {
+                workspace_id: "ws-2",
+                source_node_id: "Y",
+                target_node_id: "X",
+                kind: "branch",
+              },
+              updatedAt: 1004,
+              clientRev: 1,
+              deletedAt: null,
+            },
+          ],
+        }),
+      },
+      env,
+    );
+    expect(intraBatchCycle.status).toBe(400);
+    const ws2Count = handle.sqlite
+      .prepare("SELECT COUNT(*) as cnt FROM edges WHERE workspace_id = 'ws-2'")
+      .get() as { cnt: number };
+    expect(ws2Count.cnt).toBe(0);
+
+    // Cyclic cross_link C -> A succeeds cleanly
+    const crossLinkCycle = await app.request(
+      "https://worker.example/api/sync/push",
+      {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({
+          clientId: "client-a",
+          ops: [
+            {
+              opId: "op-cross-cycle",
+              entity: "edges",
+              id: "e-cross",
+              record: {
+                workspace_id: "ws-1",
+                source_node_id: "C",
+                target_node_id: "A",
+                kind: "cross_link",
+                label: "related",
+              },
+              updatedAt: 1005,
+              clientRev: 1,
+              deletedAt: null,
+            },
+          ],
+        }),
+      },
+      env,
+    );
+    expect(crossLinkCycle.status).toBe(200);
+  });
+
+  it("hard-rejects local_only and plaintext secret provider_profiles and never stores them in D1", async () => {
+    const { app, env, handle, authHeaders } = await setupAuthedApi();
+
+    const forbiddenPayloads = [
+      {
+        name: "Local CLI",
+        adapter_kind: "local_cli",
+        sync_scope: "local_only",
+      },
+      {
+        name: "Local CLI camelCase",
+        adapter_kind: "local_cli",
+        syncScope: "local_only",
+      },
+      {
+        name: "Leak apiKey",
+        adapter_kind: "openai_compat",
+        sync_scope: "cloud",
+        apiKey: "sk-plaintext",
+      },
+      {
+        name: "Leak api_key",
+        adapter_kind: "openai_compat",
+        sync_scope: "cloud",
+        api_key: "sk-plaintext",
+      },
+      {
+        name: "Leak inside config_json",
+        adapter_kind: "openai_compat",
+        sync_scope: "cloud",
+        config_json: JSON.stringify({ accessToken: "tok-plaintext" }),
+      },
+      {
+        name: "Fake encrypted_secret",
+        adapter_kind: "openai_compat",
+        sync_scope: "cloud",
+        encrypted_secret: "sk-raw-key-not-json",
+      },
+    ];
+
+    for (let i = 0; i < forbiddenPayloads.length; i += 1) {
+      const res = await app.request(
+        "https://worker.example/api/sync/push",
+        {
+          method: "POST",
+          headers: authHeaders,
+          body: JSON.stringify({
+            clientId: "client-a",
+            ops: [
+              {
+                opId: `op-bad-prof-${i}`,
+                entity: "provider_profiles",
+                id: `prof-bad-${i}`,
+                record: forbiddenPayloads[i],
+                updatedAt: 2000 + i,
+                clientRev: 1,
+                deletedAt: null,
+              },
+            ],
+          }),
+        },
+        env,
+      );
+      expect(res.status).toBe(400);
+    }
+
+    const rowCount = handle.sqlite
+      .prepare("SELECT COUNT(*) as cnt FROM provider_profiles")
+      .get() as { cnt: number };
+    expect(rowCount.cnt).toBe(0);
+
+    // Valid cloud profile with properly formatted AES-GCM envelope succeeds
+    const validRes = await app.request(
+      "https://worker.example/api/sync/push",
+      {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({
+          clientId: "client-a",
+          ops: [
+            {
+              opId: "op-good-prof",
+              entity: "provider_profiles",
+              id: "prof-cloud-1",
+              record: {
+                name: "OpenAI Cloud",
+                adapter_kind: "openai_compat",
+                base_url: "https://api.openai.com/v1",
+                default_model: "gpt-4o-mini",
+                config_json: JSON.stringify({ temperature: 0.7 }),
+                encrypted_secret: JSON.stringify({
+                  v: 1,
+                  salt: "c2FsdA==",
+                  iv: "aXY=",
+                  ct: "Y2lwaGVydGV4dA==",
+                }),
+                sync_scope: "cloud",
+              },
+              updatedAt: 3000,
+              clientRev: 1,
+              deletedAt: null,
+            },
+          ],
+        }),
+      },
+      env,
+    );
+    expect(validRes.status).toBe(200);
+  });
+
+  it("paginates pull deterministically across tables and returns 410 Gone when cursor < min_valid_seq", async () => {
+    const { app, env, handle, authHeaders } = await setupAuthedApi();
+
+    // Push 5 records across 4 tables (seqs 1..5)
+    const pushRes = await app.request(
+      "https://worker.example/api/sync/push",
+      {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({
+          clientId: "client-a",
+          ops: [
+            {
+              opId: "p1",
+              entity: "workspaces",
+              id: "ws-1",
+              record: { title: "WS 1" },
+              updatedAt: 1001,
+              clientRev: 1,
+              deletedAt: null,
+            },
+            {
+              opId: "p2",
+              entity: "workspaces",
+              id: "ws-2",
+              record: { title: "WS 2" },
+              updatedAt: 1002,
+              clientRev: 1,
+              deletedAt: null,
+            },
+            {
+              opId: "p3",
+              entity: "workspace_links",
+              id: "wl-1",
+              record: { source_workspace_id: "ws-1", target_workspace_id: "ws-2" },
+              updatedAt: 1003,
+              clientRev: 1,
+              deletedAt: null,
+            },
+            {
+              opId: "p4",
+              entity: "nodes",
+              id: "n-1",
+              record: { workspace_id: "ws-1", kind: "note", title: "N1" },
+              updatedAt: 1004,
+              clientRev: 1,
+              deletedAt: null,
+            },
+            {
+              opId: "p5",
+              entity: "edges",
+              id: "e-1",
+              record: {
+                workspace_id: "ws-1",
+                source_node_id: "n-1",
+                target_node_id: "n-2",
+                kind: "branch",
+              },
+              updatedAt: 1005,
+              clientRev: 1,
+              deletedAt: null,
+            },
+          ],
+        }),
+      },
+      env,
+    );
+    expect(pushRes.status).toBe(200);
+
+    // Pull with limit=2 until hasMore=false -> expect exact seqs [1,2], [3,4], [5]
+    const collectedSeqs: number[] = [];
+    let cursor = 0;
+    let pages = 0;
+    while (true) {
+      const res = await app.request(
+        `https://worker.example/api/sync/pull?cursor=${cursor}&limit=2`,
+        { headers: authHeaders },
+        env,
+      );
+      expect(res.status).toBe(200);
+      const body = (await res.json()) as SyncPullResponse;
+      expect(body.headSeq).toBe(5);
+      pages += 1;
+
+      const pageSeqs = [
+        ...body.changes.workspaces,
+        ...body.changes.workspace_links,
+        ...body.changes.nodes,
+        ...body.changes.edges,
+        ...body.changes.provider_profiles,
+      ]
+        .map((r) => r.seq)
+        .sort((a, b) => a - b);
+
+      collectedSeqs.push(...pageSeqs);
+      cursor = body.nextCursor;
+      if (!body.hasMore) {
+        break;
+      }
+    }
+
+    expect(pages).toBe(3);
+    expect(collectedSeqs).toEqual([1, 2, 3, 4, 5]);
+    expect(cursor).toBe(5);
+
+    // Simulate tombstone compaction advancing min_valid_seq to 3 -> cursor=1 gets 410 Gone
+    handle.sqlite.exec("UPDATE sync_state SET min_valid_seq = 3 WHERE id = 1");
+    const goneRes = await app.request(
+      "https://worker.example/api/sync/pull?cursor=1&limit=200",
+      { headers: authHeaders },
+      env,
+    );
+    expect(goneRes.status).toBe(410);
+    const goneBody = (await goneRes.json()) as SyncPullResetResponse;
+    expect(goneBody).toEqual({ resetRequired: true, headSeq: 5 });
+  });
+
+  it("enforces tombstone non-resurrection even when incoming non-deleted op has a newer timestamp", async () => {
+    const { app, env, handle, authHeaders } = await setupAuthedApi();
+
+    // Create and then tombstone ws-tomb
+    const createAndDelete = await app.request(
+      "https://worker.example/api/sync/push",
+      {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({
+          clientId: "client-a",
+          ops: [
+            {
+              opId: "op-tomb-create",
+              entity: "workspaces",
+              id: "ws-tomb",
+              record: { title: "Ephemeral Workspace" },
+              updatedAt: 1000,
+              clientRev: 1,
+              deletedAt: null,
+            },
+            {
+              opId: "op-tomb-delete",
+              entity: "workspaces",
+              id: "ws-tomb",
+              record: { title: "Ephemeral Workspace" },
+              updatedAt: 2000,
+              clientRev: 2,
+              deletedAt: 2000,
+            },
+          ],
+        }),
+      },
+      env,
+    );
+    expect(createAndDelete.status).toBe(200);
+
+    // Newer non-deleted op MUST NOT resurrect the tombstoned workspace
+    const resurrectRes = await app.request(
+      "https://worker.example/api/sync/push",
+      {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({
+          clientId: "client-b",
+          ops: [
+            {
+              opId: "op-tomb-resurrect",
+              entity: "workspaces",
+              id: "ws-tomb",
+              record: { title: "Zombie Title" },
+              updatedAt: 9999,
+              clientRev: 99,
+              deletedAt: null,
+            },
+          ],
+        }),
+      },
+      env,
+    );
+    expect(resurrectRes.status).toBe(200);
+    const resurrectBody = (await resurrectRes.json()) as SyncPushResponse;
+    expect(resurrectBody.serverSeq).toBe(2);
+    expect(resurrectBody.accepted).toEqual([]);
+    expect(resurrectBody.conflicts).toHaveLength(1);
+    expect(resurrectBody.conflicts[0]?.opId).toBe("op-tomb-resurrect");
+    expect(resurrectBody.conflicts[0]?.serverRecord.deleted_at).toBe(2000);
+
+    // Verify DB row stayed deleted and sync_ops_seen was not polluted
+    const dbRow = handle.sqlite
+      .prepare("SELECT deleted_at, title FROM workspaces WHERE id = 'ws-tomb'")
+      .get() as { deleted_at: number | null; title: string };
+    expect(dbRow.deleted_at).toBe(2000);
+    expect(dbRow.title).toBe("Ephemeral Workspace");
+
+    const seenRow = handle.sqlite
+      .prepare("SELECT op_id FROM sync_ops_seen WHERE op_id = 'op-tomb-resurrect'")
+      .get();
+    expect(seenRow).toBeUndefined();
+  });
+
+  it("handles concurrent LWW-losing pushes (meta.changes === 0) without accepting, bumping last_seq, or polluting sync_ops_seen", async () => {
+    const { app, env, handle, authHeaders } = await setupAuthedApi();
+
+    // Seed ws-race at updatedAt = 1000 (seq = 1)
+    const seedRes = await app.request(
+      "https://worker.example/api/sync/push",
+      {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({
+          clientId: "client-a",
+          ops: [
+            {
+              opId: "op-race-seed",
+              entity: "workspaces",
+              id: "ws-race",
+              record: { title: "v1" },
+              updatedAt: 1000,
+              clientRev: 1,
+              deletedAt: null,
+            },
+          ],
+        }),
+      },
+      env,
+    );
+    expect(seedRes.status).toBe(200);
+
+    // Wrap env.DB so a concurrent winner commits right before the losing request's db.batch() executes!
+    let injectedConcurrentWinner = false;
+    const racingDb = {
+      prepare: (query: string) => handle.db.prepare(query),
+      exec: (query: string) => handle.db.exec(query),
+      withSession: () => handle.db.withSession(),
+      dump: () => handle.db.dump(),
+      batch: async <T = unknown>(statements: D1PreparedStatement[]) => {
+        if (!injectedConcurrentWinner) {
+          injectedConcurrentWinner = true;
+          // Concurrent winner updates ws-race to updatedAt=5000, seq=2 BEFORE losing batch runs
+          handle.sqlite.exec(
+            `UPDATE sync_state SET last_seq = 2 WHERE id = 1;
+             UPDATE workspaces SET title = 'Concurrent Winner', updated_at = 5000, client_rev = 5, client_id = 'client-win', seq = 2 WHERE id = 'ws-race';
+             INSERT INTO sync_ops_seen (op_id, applied_seq, created_at) VALUES ('op-concurrent-win', 2, 1700000000000);`,
+          );
+        }
+        return handle.db.batch<T>(statements);
+      },
+    } as unknown as D1Database;
+
+    // Losing op has updatedAt=2000 (beats v1=1000 in pre-check, but loses to concurrent winner=5000 in SQL)
+    const raceRes = await app.request(
+      "https://worker.example/api/sync/push",
+      {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({
+          clientId: "client-lose",
+          ops: [
+            {
+              opId: "op-concurrent-lose",
+              entity: "workspaces",
+              id: "ws-race",
+              record: { title: "Stale Concurrent Loser" },
+              updatedAt: 2000,
+              clientRev: 2,
+              deletedAt: null,
+            },
+          ],
+        }),
+      },
+      { ...env, DB: racingDb },
+    );
+
+    expect(raceRes.status).toBe(200);
+    const raceBody = (await raceRes.json()) as SyncPushResponse;
+    expect(raceBody.serverSeq).toBe(2);
+    expect(raceBody.accepted).toEqual([]);
+    expect(raceBody.conflicts).toHaveLength(1);
+    expect(raceBody.conflicts[0]?.opId).toBe("op-concurrent-lose");
+    expect((raceBody.conflicts[0]?.serverRecord as { title?: string } | undefined)?.title).toBe(
+      "Concurrent Winner",
+    );
+    expect(raceBody.conflicts[0]?.serverRecord.seq).toBe(2);
+
+    // sync_state.last_seq must NOT have been spuriously bumped to 3
+    const stateRow = handle.sqlite
+      .prepare("SELECT last_seq FROM sync_state WHERE id = 1")
+      .get() as { last_seq: number };
+    expect(stateRow.last_seq).toBe(2);
+
+    // sync_ops_seen must NOT be polluted with the losing opId
+    const seenLoser = handle.sqlite
+      .prepare("SELECT op_id FROM sync_ops_seen WHERE op_id = 'op-concurrent-lose'")
+      .get();
+    expect(seenLoser).toBeUndefined();
+
+    // Concurrent tombstone race: a tombstone commits between read and batch() -> SQL backstop blocks resurrection!
+    let injectedTombstone = false;
+    const tombstoneRacingDb = {
+      prepare: (query: string) => handle.db.prepare(query),
+      exec: (query: string) => handle.db.exec(query),
+      withSession: () => handle.db.withSession(),
+      dump: () => handle.db.dump(),
+      batch: async <T = unknown>(statements: D1PreparedStatement[]) => {
+        if (!injectedTombstone) {
+          injectedTombstone = true;
+          handle.sqlite.exec(
+            `UPDATE sync_state SET last_seq = 3 WHERE id = 1;
+             UPDATE workspaces SET deleted_at = 6000, updated_at = 6000, client_rev = 6, client_id = 'client-del', seq = 3 WHERE id = 'ws-race';
+             INSERT INTO sync_ops_seen (op_id, applied_seq, created_at) VALUES ('op-concurrent-tomb', 3, 1700000000000);`,
+          );
+        }
+        return handle.db.batch<T>(statements);
+      },
+    } as unknown as D1Database;
+
+    const tombRaceRes = await app.request(
+      "https://worker.example/api/sync/push",
+      {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({
+          clientId: "client-resurrect",
+          ops: [
+            {
+              opId: "op-concurrent-resurrect",
+              entity: "workspaces",
+              id: "ws-race",
+              record: { title: "Concurrent Zombie" },
+              updatedAt: 9999,
+              clientRev: 99,
+              deletedAt: null,
+            },
+          ],
+        }),
+      },
+      { ...env, DB: tombstoneRacingDb },
+    );
+    expect(tombRaceRes.status).toBe(200);
+    const tombRaceBody = (await tombRaceRes.json()) as SyncPushResponse;
+    expect(tombRaceBody.serverSeq).toBe(3);
+    expect(tombRaceBody.accepted).toEqual([]);
+    expect(tombRaceBody.conflicts).toHaveLength(1);
+    expect(tombRaceBody.conflicts[0]?.opId).toBe("op-concurrent-resurrect");
+    expect(tombRaceBody.conflicts[0]?.serverRecord.deleted_at).toBe(6000);
+
+    // Concurrent idempotent replay race: same opId commits between read and batch() -> accepted with original seq, last_seq NOT bumped
+    let injectedReplay = false;
+    const replayRacingDb = {
+      prepare: (query: string) => handle.db.prepare(query),
+      exec: (query: string) => handle.db.exec(query),
+      withSession: () => handle.db.withSession(),
+      dump: () => handle.db.dump(),
+      batch: async <T = unknown>(statements: D1PreparedStatement[]) => {
+        if (!injectedReplay) {
+          injectedReplay = true;
+          handle.sqlite.exec(
+            `UPDATE sync_state SET last_seq = 4 WHERE id = 1;
+             INSERT INTO workspaces (id, title, summary, x, y, theme_token, pinned, viewport_json, created_at, updated_at, deleted_at, client_rev, client_id, seq)
+             VALUES ('ws-replay-race', 'First', '', 0, 0, 'ink-mono', 0, '{"x":0,"y":0,"zoom":1}', 7000, 7000, NULL, 1, 'client-a', 4);
+             INSERT INTO sync_ops_seen (op_id, applied_seq, created_at) VALUES ('op-replay-race', 4, 1700000000000);`,
+          );
+        }
+        return handle.db.batch<T>(statements);
+      },
+    } as unknown as D1Database;
+
+    const replayRaceRes = await app.request(
+      "https://worker.example/api/sync/push",
+      {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({
+          clientId: "client-a",
+          ops: [
+            {
+              opId: "op-replay-race",
+              entity: "workspaces",
+              id: "ws-replay-race",
+              record: { title: "First" },
+              updatedAt: 7000,
+              clientRev: 1,
+              deletedAt: null,
+            },
+          ],
+        }),
+      },
+      { ...env, DB: replayRacingDb },
+    );
+    expect(replayRaceRes.status).toBe(200);
+    const replayRaceBody = (await replayRaceRes.json()) as SyncPushResponse;
+    expect(replayRaceBody.serverSeq).toBe(4);
+    expect(replayRaceBody.accepted).toEqual([{ opId: "op-replay-race", seq: 4 }]);
+    expect(replayRaceBody.conflicts).toEqual([]);
+  });
+
+  it("hard-rejects local_cli profiles omitting sync_scope and 9-level deeply nested provider_profiles", async () => {
+    const { app, env, handle, authHeaders } = await setupAuthedApi();
+
+    let deeplyNested: Record<string, unknown> = { benign: "value" };
+    for (let i = 0; i < 9; i += 1) {
+      deeplyNested = { nested: deeplyNested };
+    }
+
+    const rejectedRecords = [
+      // local_cli omitting sync_scope defaults to local_only -> rejected
+      {
+        name: "Local CLI Default Scope",
+        adapter_kind: "local_cli",
+      },
+      // local_cli explicitly claiming cloud -> still rejected
+      {
+        name: "Local CLI Spoofed Cloud",
+        adapter_kind: "local_cli",
+        sync_scope: "cloud",
+      },
+      // 9-level nested object fails closed in containsPlaintextSecretField -> rejected
+      {
+        name: "Deeply Nested Config",
+        adapter_kind: "openai_compat",
+        sync_scope: "cloud",
+        config: deeplyNested,
+      },
+    ];
+
+    for (let i = 0; i < rejectedRecords.length; i += 1) {
+      const res = await app.request(
+        "https://worker.example/api/sync/push",
+        {
+          method: "POST",
+          headers: authHeaders,
+          body: JSON.stringify({
+            clientId: "client-a",
+            ops: [
+              {
+                opId: `op-reject-p16-${i}`,
+                entity: "provider_profiles",
+                id: `prof-p16-${i}`,
+                record: rejectedRecords[i],
+                updatedAt: 5000 + i,
+                clientRev: 1,
+                deletedAt: null,
+              },
+            ],
+          }),
+        },
+        env,
+      );
+      expect(res.status).toBe(400);
+    }
+
+    const cntRow = handle.sqlite.prepare("SELECT COUNT(*) as cnt FROM provider_profiles").get() as {
+      cnt: number;
+    };
+    expect(cntRow.cnt).toBe(0);
+  });
+
+  it("enforces intra-batch invariants: record.id === op.id, JSON object shapes, sourceNodeId === parent_id, deduplicated accepted, and conflict seq backfill", async () => {
+    const { app, env, authHeaders } = await setupAuthedApi();
+
+    // 1. Non-JSON Content-Type rejected with 415
+    const badCt = await app.request(
+      "https://worker.example/api/sync/push",
+      {
+        method: "POST",
+        headers: {
+          authorization: authHeaders.authorization,
+          "content-type": "text/plain",
+        },
+        body: "{}",
+      },
+      env,
+    );
+    expect(badCt.status).toBe(415);
+
+    // 2. Mismatched record.id !== op.id rejected with 400
+    const badId = await app.request(
+      "https://worker.example/api/sync/push",
+      {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({
+          clientId: "client-a",
+          ops: [
+            {
+              opId: "op-bad-id",
+              entity: "workspaces",
+              id: "ws-expected",
+              record: { id: "ws-other", title: "Mismatch" },
+              updatedAt: 1000,
+              clientRev: 1,
+              deletedAt: null,
+            },
+          ],
+        }),
+      },
+      env,
+    );
+    expect(badId.status).toBe(400);
+
+    // 3. Scalar JSON payloads rejected where JSON object is required
+    for (const badJson of ['"hello"', "123", "true", "null", "[1,2,3]"]) {
+      const scalarRes = await app.request(
+        "https://worker.example/api/sync/push",
+        {
+          method: "POST",
+          headers: authHeaders,
+          body: JSON.stringify({
+            clientId: "client-a",
+            ops: [
+              {
+                opId: `op-scalar-${badJson}`,
+                entity: "workspaces",
+                id: "ws-scalar",
+                record: { title: "Bad Viewport", viewport_json: badJson },
+                updatedAt: 1000,
+                clientRev: 1,
+                deletedAt: null,
+              },
+            ],
+          }),
+        },
+        env,
+      );
+      expect(scalarRes.status).toBe(400);
+    }
+
+    // 4. source_selection_json.sourceNodeId !== parent_id rejected with 400
+    const badSelection = await app.request(
+      "https://worker.example/api/sync/push",
+      {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({
+          clientId: "client-a",
+          ops: [
+            {
+              opId: "op-bad-sel",
+              entity: "nodes",
+              id: "node-child",
+              record: {
+                workspace_id: "ws-1",
+                kind: "ai_branch",
+                parent_id: "node-parent-a",
+                source_selection_json: JSON.stringify({
+                  sourceNodeId: "node-parent-b",
+                  quote: "mismatch",
+                  startOffset: 0,
+                  endOffset: 8,
+                }),
+              },
+              updatedAt: 1000,
+              clientRev: 1,
+              deletedAt: null,
+            },
+          ],
+        }),
+      },
+      env,
+    );
+    expect(badSelection.status).toBe(400);
+
+    // 5. Intra-batch duplicate opId deduplicated & intra-batch conflict gets real assigned serverRecord.seq
+    const batchRes = await app.request(
+      "https://worker.example/api/sync/push",
+      {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({
+          clientId: "client-a",
+          ops: [
+            {
+              opId: "op-intra-win",
+              entity: "workspaces",
+              id: "ws-intra",
+              record: { id: "ws-intra", title: "Winning Intra-Batch" },
+              updatedAt: 3000,
+              clientRev: 2,
+              deletedAt: null,
+            },
+            // Duplicate of new opId in same batch
+            {
+              opId: "op-intra-win",
+              entity: "workspaces",
+              id: "ws-intra",
+              record: { id: "ws-intra", title: "Winning Intra-Batch" },
+              updatedAt: 3000,
+              clientRev: 2,
+              deletedAt: null,
+            },
+            // Stale op against ws-intra in the SAME batch -> must return backfilled real seq = 1
+            {
+              opId: "op-intra-lose",
+              entity: "workspaces",
+              id: "ws-intra",
+              record: { id: "ws-intra", title: "Losing Intra-Batch" },
+              updatedAt: 2000,
+              clientRev: 1,
+              deletedAt: null,
+            },
+          ],
+        }),
+      },
+      env,
+    );
+    expect(batchRes.status).toBe(200);
+    const batchBody = (await batchRes.json()) as SyncPushResponse;
+    expect(batchBody.serverSeq).toBe(1);
+    expect(batchBody.accepted).toEqual([{ opId: "op-intra-win", seq: 1 }]);
+    expect(batchBody.conflicts).toHaveLength(1);
+    expect(batchBody.conflicts[0]?.opId).toBe("op-intra-lose");
+    expect(batchBody.conflicts[0]?.serverRecord.seq).toBe(1);
+
+    // Replaying an ALREADY-seen opId twice inside a single batch also deduplicates accepted[]
+    const replayDupRes = await app.request(
+      "https://worker.example/api/sync/push",
+      {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({
+          clientId: "client-a",
+          ops: [
+            {
+              opId: "op-intra-win",
+              entity: "workspaces",
+              id: "ws-intra",
+              record: { title: "Winning Intra-Batch" },
+              updatedAt: 3000,
+              clientRev: 2,
+              deletedAt: null,
+            },
+            {
+              opId: "op-intra-win",
+              entity: "workspaces",
+              id: "ws-intra",
+              record: { title: "Winning Intra-Batch" },
+              updatedAt: 3000,
+              clientRev: 2,
+              deletedAt: null,
+            },
+          ],
+        }),
+      },
+      env,
+    );
+    expect(replayDupRes.status).toBe(200);
+    const replayDupBody = (await replayDupRes.json()) as SyncPushResponse;
+    expect(replayDupBody.accepted).toEqual([{ opId: "op-intra-win", seq: 1 }]);
+  });
+
+  it("preserves explicit snake_case null clears on nullable node fields without falling back to existing values", async () => {
+    const { app, env, handle, authHeaders } = await setupAuthedApi();
+
+    // 1. Seed a node with non-null parent_id, height, source_selection_json, timeline_json, ai_meta_json
+    const seedRes = await app.request(
+      "https://worker.example/api/sync/push",
+      {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({
+          clientId: "client-a",
+          ops: [
+            {
+              opId: "op-node-null-seed",
+              entity: "nodes",
+              id: "node-nullable-1",
+              record: {
+                workspace_id: "ws-1",
+                kind: "ai_branch",
+                parent_id: "p1",
+                height: 420,
+                title: "Seeded Child",
+                source_selection_json: JSON.stringify({
+                  sourceNodeId: "p1",
+                  quote: "selected text",
+                  startOffset: 0,
+                  endOffset: 13,
+                }),
+                timeline_json: JSON.stringify({ status: "in_progress", priority: "high" }),
+                ai_meta_json: JSON.stringify({ model: "gpt-4o", tokens: 120 }),
+              },
+              updatedAt: 1000,
+              clientRev: 1,
+              deletedAt: null,
+            },
+          ],
+        }),
+      },
+      env,
+    );
+    expect(seedRes.status).toBe(200);
+    const seedBody = (await seedRes.json()) as SyncPushResponse;
+    expect(seedBody.accepted).toEqual([{ opId: "op-node-null-seed", seq: 1 }]);
+
+    // 2. Reparent to "p2" and explicitly clear source_selection_json via snake_case null
+    //    (must NOT fall back to existing source_selection_json referencing "p1" and 400!)
+    const reparentRes = await app.request(
+      "https://worker.example/api/sync/push",
+      {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({
+          clientId: "client-a",
+          ops: [
+            {
+              opId: "op-node-reparent-clear-sel",
+              entity: "nodes",
+              id: "node-nullable-1",
+              record: {
+                parent_id: "p2",
+                source_selection_json: null,
+              },
+              updatedAt: 2000,
+              clientRev: 2,
+              deletedAt: null,
+            },
+          ],
+        }),
+      },
+      env,
+    );
+    expect(reparentRes.status).toBe(200);
+    const reparentBody = (await reparentRes.json()) as SyncPushResponse;
+    expect(reparentBody.accepted).toEqual([{ opId: "op-node-reparent-clear-sel", seq: 2 }]);
+
+    const afterReparent = handle.sqlite
+      .prepare(
+        "SELECT parent_id, height, source_selection_json, timeline_json, ai_meta_json FROM nodes WHERE id = 'node-nullable-1'",
+      )
+      .get() as {
+      parent_id: string | null;
+      height: number | null;
+      source_selection_json: string | null;
+      timeline_json: string | null;
+      ai_meta_json: string | null;
+    };
+    expect(afterReparent.parent_id).toBe("p2");
+    expect(afterReparent.source_selection_json).toBeNull();
+    // Omitted nullable fields remain preserved
+    expect(afterReparent.height).toBe(420);
+    expect(afterReparent.timeline_json).toBe(
+      JSON.stringify({ status: "in_progress", priority: "high" }),
+    );
+    expect(afterReparent.ai_meta_json).toBe(JSON.stringify({ model: "gpt-4o", tokens: 120 }));
+
+    // 3. Clear all nullable columns via explicit snake_case null
+    const clearAllRes = await app.request(
+      "https://worker.example/api/sync/push",
+      {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({
+          clientId: "client-a",
+          ops: [
+            {
+              opId: "op-node-clear-all-nulls",
+              entity: "nodes",
+              id: "node-nullable-1",
+              record: {
+                parent_id: null,
+                height: null,
+                source_selection_json: null,
+                timeline_json: null,
+                ai_meta_json: null,
+              },
+              updatedAt: 3000,
+              clientRev: 3,
+              deletedAt: null,
+            },
+          ],
+        }),
+      },
+      env,
+    );
+    expect(clearAllRes.status).toBe(200);
+    const clearAllBody = (await clearAllRes.json()) as SyncPushResponse;
+    expect(clearAllBody.accepted).toEqual([{ opId: "op-node-clear-all-nulls", seq: 3 }]);
+
+    const afterClearAll = handle.sqlite
+      .prepare(
+        "SELECT parent_id, height, source_selection_json, timeline_json, ai_meta_json FROM nodes WHERE id = 'node-nullable-1'",
+      )
+      .get() as {
+      parent_id: string | null;
+      height: number | null;
+      source_selection_json: string | null;
+      timeline_json: string | null;
+      ai_meta_json: string | null;
+    };
+    expect(afterClearAll).toEqual({
+      parent_id: null,
+      height: null,
+      source_selection_json: null,
+      timeline_json: null,
+      ai_meta_json: null,
+    });
+
+    // 4. Explicit null on non-nullable JSON object field (viewport_json) is rejected with 400 rather than swallowed
+    const nullViewportRes = await app.request(
+      "https://worker.example/api/sync/push",
+      {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({
+          clientId: "client-a",
+          ops: [
+            {
+              opId: "op-ws-null-viewport",
+              entity: "workspaces",
+              id: "ws-null-vp",
+              record: { title: "Null VP", viewport_json: null },
+              updatedAt: 4000,
+              clientRev: 1,
+              deletedAt: null,
+            },
+          ],
+        }),
+      },
+      env,
+    );
+    expect(nullViewportRes.status).toBe(400);
+  });
+});

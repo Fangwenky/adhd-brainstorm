@@ -1,0 +1,175 @@
+import { describe, expect, it } from "vitest";
+import {
+  containsPlaintextSecretField,
+  isAdapterKind,
+  isCloudSafeProviderProfile,
+  isContextMessage,
+  isEncryptedSecretJson,
+  isLocalCliBinary,
+  isProviderProfile,
+  isStreamChunk,
+  isStreamErrorCode,
+  type ProviderProfile,
+} from "./adapter.js";
+
+describe("model adapter & cloud-safe ProviderProfile contracts", () => {
+  const validEncryptedSecret = JSON.stringify({
+    v: 1,
+    salt: "c2FsdDE2Ynl0ZXM=",
+    iv: "aXYxMmJ5dGVz",
+    ct: "Y2lwaGVydGV4dA==",
+  });
+
+  const validCloudProfile: ProviderProfile = {
+    id: "prof-openai",
+    name: "OpenAI Primary",
+    adapterKind: "openai_compat",
+    baseUrl: "https://api.openai.com/v1",
+    defaultModel: "gpt-4o",
+    config: { temperature: 0.7 },
+    encryptedSecret: validEncryptedSecret,
+    syncScope: "cloud",
+    createdAt: 1000,
+    updatedAt: 1000,
+    deletedAt: null,
+  };
+
+  it("validates adapter kinds, local CLI binaries, context messages, and stream chunks", () => {
+    expect(isAdapterKind("openai_compat")).toBe(true);
+    expect(isAdapterKind("anthropic")).toBe(true);
+    expect(isAdapterKind("gemini")).toBe(true);
+    expect(isAdapterKind("openrouter_oauth")).toBe(true);
+    expect(isAdapterKind("local_cli")).toBe(true);
+    expect(isAdapterKind("unofficial_cookie_oauth")).toBe(false);
+
+    expect(isLocalCliBinary("claude")).toBe(true);
+    expect(isLocalCliBinary("codex")).toBe(true);
+    expect(isLocalCliBinary("agy")).toBe(true);
+    expect(isLocalCliBinary("gemini")).toBe(true);
+    expect(isLocalCliBinary("bash")).toBe(false);
+
+    expect(isContextMessage({ role: "user", content: "hello" })).toBe(true);
+    expect(isContextMessage({ role: "tool", content: "bad" })).toBe(false);
+
+    expect(isStreamErrorCode("RATE_LIMITED")).toBe(true);
+    expect(isStreamErrorCode("UNKNOWN_ERR")).toBe(false);
+
+    expect(isStreamChunk({ type: "start", model: "gpt-4o", startedAt: 123 })).toBe(true);
+    expect(isStreamChunk({ type: "delta", text: "hi" })).toBe(true);
+    expect(isStreamChunk({ type: "thinking", text: "step 1" })).toBe(true);
+    expect(isStreamChunk({ type: "usage", inputTokens: 10, outputTokens: 20 })).toBe(true);
+    expect(isStreamChunk({ type: "done", finishReason: "stop" })).toBe(true);
+    expect(
+      isStreamChunk({
+        type: "error",
+        code: "AUTH_FAILED",
+        message: "invalid key",
+        retryable: false,
+      }),
+    ).toBe(true);
+    expect(isStreamChunk({ type: "error", code: "BAD", message: "x", retryable: true })).toBe(
+      false,
+    );
+    expect(isStreamChunk({ type: "done", finishReason: "crash" })).toBe(false);
+  });
+
+  it("accepts valid cloud ProviderProfile with null or encryptedSecret envelope", () => {
+    expect(isEncryptedSecretJson(validEncryptedSecret)).toBe(true);
+    expect(isProviderProfile(validCloudProfile)).toBe(true);
+    expect(isCloudSafeProviderProfile(validCloudProfile)).toBe(true);
+    expect(isCloudSafeProviderProfile({ ...validCloudProfile, encryptedSecret: null })).toBe(true);
+  });
+
+  it("rejects local_only profiles from cloud sync while allowing them locally", () => {
+    const localCliProfile: ProviderProfile = {
+      id: "prof-claude-cli",
+      name: "Local Claude CLI",
+      adapterKind: "local_cli",
+      baseUrl: "",
+      defaultModel: "claude-sonnet",
+      config: { cliBinary: "claude" },
+      encryptedSecret: null,
+      syncScope: "local_only",
+      createdAt: 1000,
+      updatedAt: 1000,
+      deletedAt: null,
+    };
+
+    expect(isProviderProfile(localCliProfile)).toBe(true);
+    expect(isCloudSafeProviderProfile(localCliProfile)).toBe(false);
+    expect(
+      isProviderProfile({
+        ...localCliProfile,
+        config: { cliBinary: "sh" },
+      }),
+    ).toBe(false);
+  });
+
+  it("rejects any plaintext secret fields at top level or nested in config", () => {
+    const forbiddenFields = [
+      "apiKey",
+      "api_key",
+      "secret",
+      "token",
+      "accessToken",
+      "password",
+      "Authorization",
+      "x-api-key",
+    ];
+
+    for (const field of forbiddenFields) {
+      expect(containsPlaintextSecretField({ [field]: "sk-123" })).toBe(true);
+      expect(isProviderProfile({ ...validCloudProfile, [field]: "sk-123" })).toBe(false);
+      expect(isCloudSafeProviderProfile({ ...validCloudProfile, [field]: "sk-123" })).toBe(false);
+      expect(
+        isCloudSafeProviderProfile({
+          ...validCloudProfile,
+          config: { nested: { [field]: "sk-123" } },
+        }),
+      ).toBe(false);
+    }
+
+    // Reject raw plaintext stuffed into encryptedSecret
+    expect(
+      isCloudSafeProviderProfile({
+        ...validCloudProfile,
+        encryptedSecret: "sk-proj-raw-plaintext",
+      }),
+    ).toBe(false);
+    expect(
+      isCloudSafeProviderProfile({
+        ...validCloudProfile,
+        encryptedSecret: JSON.stringify({ v: 1, salt: "a", iv: "b", ct: "c", apiKey: "leak" }),
+      }),
+    ).toBe(false);
+  });
+
+  it("fails closed on 9-level deeply nested objects and rejects local_cli from cloud sync", () => {
+    let eightLevels: Record<string, unknown> = { ok: "safe" };
+    for (let i = 0; i < 7; i += 1) {
+      eightLevels = { nested: eightLevels };
+    }
+    expect(containsPlaintextSecretField(eightLevels)).toBe(false);
+
+    let nineLevelsBenign: Record<string, unknown> = { ok: "too-deep" };
+    for (let i = 0; i < 9; i += 1) {
+      nineLevelsBenign = { nested: nineLevelsBenign };
+    }
+    expect(containsPlaintextSecretField(nineLevelsBenign)).toBe(true);
+
+    let nineLevelsSecret: Record<string, unknown> = { apiKey: "sk-deep-bypass" };
+    for (let i = 0; i < 9; i += 1) {
+      nineLevelsSecret = { nested: nineLevelsSecret };
+    }
+    expect(containsPlaintextSecretField(nineLevelsSecret)).toBe(true);
+
+    // local_cli is rejected from cloud sync even if syncScope is erroneously set to "cloud"
+    expect(
+      isCloudSafeProviderProfile({
+        ...validCloudProfile,
+        adapterKind: "local_cli",
+        syncScope: "cloud",
+      }),
+    ).toBe(false);
+  });
+});
