@@ -184,9 +184,6 @@ export function useCloudAndModelRuntime({
   const [authStatus, setAuthStatus] = useState<CloudAuthStatus>(OFFLINE_AUTH_STATUS);
   const [syncSnapshot, setSyncSnapshot] = useState<SyncEngineSnapshot | null>(null);
   const [pendingOutboxCount, setPendingOutboxCount] = useState<number>(0);
-  const [crossOriginToken, setCrossOriginToken] = useState<string | null>(() =>
-    getCrossOriginAuthToken(resolveInitialApiBaseUrl(syncConfig?.apiBaseUrl)),
-  );
 
   const [providerProfiles, setProviderProfiles] = useState<ProviderProfile[]>([]);
   const [localSecretProfileIds, setLocalSecretProfileIds] = useState<ReadonlySet<string>>(
@@ -222,6 +219,15 @@ export function useCloudAndModelRuntime({
     setProviderProfiles(domainProfiles);
     setLocalSecretProfileIds(secretSet);
     setDefaultProfileIdState((prev) => resolveDefaultProfileId(domainProfiles, secretSet, prev));
+    if (syncEngineRef.current) {
+      const engine = syncEngineRef.current;
+      const enginePending = await engine.refreshPendingOutboxCount();
+      if (syncEngineRef.current === engine) {
+        setSyncSnapshot(engine.getSnapshot());
+        setPendingOutboxCount(enginePending);
+        return;
+      }
+    }
     setPendingOutboxCount(outboxCount);
   }, [storage]);
 
@@ -288,7 +294,6 @@ export function useCloudAndModelRuntime({
         if (event.type === "state_changed" && event.nextState === "auth_required") {
           if (crossOrigin) {
             clearCrossOriginAuthToken(normalizedUrl);
-            setCrossOriginToken(null);
           }
           setAuthStatus((prev) => (prev.authenticated ? { ...prev, authenticated: false } : prev));
         }
@@ -329,15 +334,19 @@ export function useCloudAndModelRuntime({
     ],
   );
 
-  // Lifecycle-managed StreamCoordinator (cleanly disposed on unmount or dependency change)
+  // Lifecycle-managed StreamCoordinator (cleanly disposed on unmount or storage/fetchImpl change).
+  // Resolves proxy URL and cross-origin auth token lazily at dispatch time so auth transitions,
+  // password changes, URL updates, or background 401s NEVER tear down active AI streams.
   useEffect(() => {
-    const proxyUrl = apiBaseUrl
-      ? `${apiBaseUrl}${DEFAULT_WORKER_PROXY_PATH}`
-      : DEFAULT_WORKER_PROXY_PATH;
     const coordinator = new StreamCoordinator({
       storage,
-      proxyUrl,
-      ...(crossOriginToken ? { authToken: crossOriginToken } : {}),
+      getProxyUrl: () => {
+        const currentBaseUrl = apiBaseUrlRef.current;
+        return currentBaseUrl
+          ? `${currentBaseUrl}${DEFAULT_WORKER_PROXY_PATH}`
+          : DEFAULT_WORKER_PROXY_PATH;
+      },
+      getAuthToken: () => getCrossOriginAuthToken(apiBaseUrlRef.current),
       ...(fetchImpl ? { fetchImpl } : {}),
       onRequestSyncPush: async () => {
         if (onFlushPendingPersistenceRef.current) {
@@ -362,7 +371,7 @@ export function useCloudAndModelRuntime({
         streamCoordinatorRef.current = null;
       }
     };
-  }, [apiBaseUrl, crossOriginToken, fetchImpl, storage]);
+  }, [fetchImpl, storage]);
 
   // Silent cloud auth probe on mount / apiBaseUrl change
   const probeAndMaybeStartSync = useCallback(
@@ -380,12 +389,11 @@ export function useCloudAndModelRuntime({
       if (signal?.aborted) {
         return nextStatus;
       }
-      setCrossOriginToken(getCrossOriginAuthToken(normalizedUrl));
       if (!sameAuthStatus(authStatusRef.current, nextStatus)) {
         setAuthStatus(nextStatus);
       }
       if (nextStatus.reachable && nextStatus.authenticated) {
-        await startSyncEngine(normalizedUrl);
+        await startSyncEngine(normalizedUrl, { triggerImmediateSync: true });
       } else {
         stopSyncEngine();
       }
@@ -398,7 +406,6 @@ export function useCloudAndModelRuntime({
     probeControllerRef.current?.abort();
     const controller = new AbortController();
     probeControllerRef.current = controller;
-    setCrossOriginToken(getCrossOriginAuthToken(apiBaseUrl));
     void probeAndMaybeStartSync(apiBaseUrl, controller.signal).catch((err: unknown) => {
       console.error("[useCloudAndModelRuntime] Auth probe failed:", err);
     });
@@ -633,7 +640,6 @@ export function useCloudAndModelRuntime({
       const currentBaseUrl = apiBaseUrlRef.current;
       const res = await setupOwnerPassword(password, currentBaseUrl, fetchImpl);
       if (res.ok) {
-        setCrossOriginToken(getCrossOriginAuthToken(currentBaseUrl));
         setAuthStatus({
           reachable: true,
           initialized: true,
@@ -652,7 +658,6 @@ export function useCloudAndModelRuntime({
       const currentBaseUrl = apiBaseUrlRef.current;
       const res = await loginOwnerPassword(password, currentBaseUrl, fetchImpl);
       if (res.ok) {
-        setCrossOriginToken(getCrossOriginAuthToken(currentBaseUrl));
         setAuthStatus((prev) => ({
           ...prev,
           reachable: true,
@@ -672,7 +677,6 @@ export function useCloudAndModelRuntime({
       await logoutOwnerSession(currentBaseUrl, fetchImpl);
     } finally {
       clearCrossOriginAuthToken(currentBaseUrl);
-      setCrossOriginToken(null);
       stopSyncEngine();
       setAuthStatus((prev) => ({ ...prev, authenticated: false }));
     }
@@ -681,16 +685,7 @@ export function useCloudAndModelRuntime({
   const handleChangePassword = useCallback(
     async (currentPassword: string, newPassword: string): Promise<AuthActionResult> => {
       const currentBaseUrl = apiBaseUrlRef.current;
-      const res = await changeOwnerPassword(
-        currentPassword,
-        newPassword,
-        currentBaseUrl,
-        fetchImpl,
-      );
-      if (res.ok) {
-        setCrossOriginToken(getCrossOriginAuthToken(currentBaseUrl));
-      }
-      return res;
+      return await changeOwnerPassword(currentPassword, newPassword, currentBaseUrl, fetchImpl);
     },
     [fetchImpl],
   );

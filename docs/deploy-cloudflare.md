@@ -125,6 +125,7 @@ npx wrangler secret put SESSION_SECRET
 ## Step 7: Optional Custom Domain & Auto-Sync Upstream Updates
 
 - **Custom Domain**: In Cloudflare Dashboard → Workers → `adhd-brainstorm` → **Settings → Domains & Routes**, bind your own domain (e.g., `brain.example.com`). Web access stays same-origin with zero CORS issues.
+- **Cross-Origin Custom Domain / Desktop Client (`ALLOWED_ORIGINS`)**: If you connect to your Worker from a separate cross-origin frontend domain or desktop client, add that origin (e.g., `https://app.example.com`) to the comma-separated `ALLOWED_ORIGINS` variable in `wrangler.toml` (or Cloudflare Dashboard → Workers → **Settings → Variables and Secrets**) so CORS preflight and cross-origin Bearer auth succeed.
 - **Keep Your Fork Updated**: In your Fork's GitHub **Actions** tab, enable the **Sync Upstream** workflow (`.github/workflows/sync-upstream.yml`). Also go to your Fork's **Settings → Actions → General → Workflow permissions** and check **Allow GitHub Actions to create and approve pull requests** (and grant **Read and write permissions**) so the workflow can automatically open a Pull Request whenever `wrangler.toml` conflicts or direct push to `main` is rejected. It runs weekly (or manually via **Run workflow**), cleanly merges `Fangwenky/adhd-brainstorm:main` without force-pushing, deduplicates open sync PRs, and automatically triggers Cloudflare Workers Builds to redeploy. (If upstream ever modifies `.github/workflows/*` files, optionally configure a PAT with `workflow` scope as `UPSTREAM_SYNC_TOKEN` in Fork Secrets.)
 
 ---

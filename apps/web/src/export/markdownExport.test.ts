@@ -306,6 +306,9 @@ describe("markdownExport", () => {
     expect(sanitizeMarkdownFilename("../../evil.md")).toBe("evil.md");
     expect(sanitizeMarkdownFilename("..\\..\\secret\\payload.MD")).toBe("secret-payload.md");
     expect(sanitizeMarkdownFilename("notes.md.md")).toBe("notes.md");
+    expect(sanitizeMarkdownFilename("foo.md..")).toBe("foo.md");
+    expect(sanitizeMarkdownFilename("foo.md..md.")).toBe("foo.md");
+    expect(sanitizeMarkdownFilename("notes.MD...")).toBe("notes.md");
     expect(sanitizeMarkdownFilename("..")).toBe("adhd-brainstorm.md");
     expect(sanitizeMarkdownFilename("bad\u0000name\nline.md")).toBe("bad-name-line.md");
     expect(sanitizeMarkdownFilename("a".repeat(200)).length).toBeLessThanOrEqual(123);

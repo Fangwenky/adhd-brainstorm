@@ -1100,4 +1100,187 @@ describe("StreamCoordinator concurrent orchestration", () => {
     expect(r2.status).toBe("completed");
     expect(observedBySecondListener).toEqual(["n-emit-1:completed", "n-emit-2:completed"]);
   });
+
+  it("abortAllAndWait awaits settlement of active, queued, and starting streams including slow terminal writes", async () => {
+    const storage = new MemoryStorage({ clientId: "client-abort-wait" });
+    await storage.putEntity("provider_profiles", makeProfile("p1", "openai_compat", "gpt-4o"), {
+      skipOutbox: true,
+    });
+    await storage.putEntity("nodes", makeNode("n-active", { prompt: "Active" }), {
+      skipOutbox: true,
+    });
+    await storage.putEntity("nodes", makeNode("n-queued", { prompt: "Queued" }), {
+      skipOutbox: true,
+    });
+    await storage.putEntity("nodes", makeNode("n-starting", { prompt: "Starting" }), {
+      skipOutbox: true,
+    });
+
+    const activeStarted = new Deferred<void>();
+    const activeTerminalWriteGate = new Deferred<void>();
+    const startingGetGate = new Deferred<void>();
+    const startingEntered = new Deferred<void>();
+    let activeTerminalFinished = false;
+    let queuedTerminalFinished = false;
+
+    const origGetEntity = storage.getEntity.bind(storage);
+    storage.getEntity = (async (entity, id) => {
+      if (entity === "nodes" && id === "n-starting") {
+        startingEntered.resolve();
+        await startingGetGate.promise;
+      }
+      return origGetEntity(entity, id);
+    }) as typeof storage.getEntity;
+
+    const origPutEntity = storage.putEntity.bind(storage);
+    storage.putEntity = (async (entity, input, options) => {
+      const aiMetaJson =
+        "ai_meta_json" in input && typeof input.ai_meta_json === "string" ? input.ai_meta_json : "";
+      if (entity === "nodes" && input.id === "n-active" && aiMetaJson.includes('"aborted"')) {
+        await activeTerminalWriteGate.promise;
+        const out = await origPutEntity(entity, input, options);
+        activeTerminalFinished = true;
+        return out;
+      }
+      if (entity === "nodes" && input.id === "n-queued" && aiMetaJson.includes('"aborted"')) {
+        const out = await origPutEntity(entity, input, options);
+        queuedTerminalFinished = true;
+        return out;
+      }
+      return origPutEntity(entity, input, options);
+    }) as typeof storage.putEntity;
+
+    const adapter: ModelAdapter = {
+      kind: "openai_compat",
+      requiresDesktop: false,
+      async *stream(req: StreamRequest): AsyncIterable<StreamChunk> {
+        yield { type: "start", model: req.model, startedAt: Date.now() };
+        activeStarted.resolve();
+        await new Promise<void>((resolve) => {
+          if (req.signal.aborted) {
+            resolve();
+            return;
+          }
+          req.signal.addEventListener("abort", () => resolve(), { once: true });
+        });
+        yield { type: "error", code: "ABORTED", message: "aborted", retryable: false };
+      },
+    };
+
+    const coordinator = new StreamCoordinator({
+      storage,
+      adapters: new Map([["openai_compat", adapter]]),
+      maxConcurrent: 1,
+    });
+
+    const hActive = await coordinator.startBranchStream({ nodeId: "n-active", profileId: "p1" });
+    await activeStarted.promise;
+    const hQueued = await coordinator.startBranchStream({ nodeId: "n-queued", profileId: "p1" });
+    const startingPromise = coordinator.startBranchStream({
+      nodeId: "n-starting",
+      profileId: "p1",
+    });
+    await startingEntered.promise;
+
+    let waitResolved = false;
+    const abortWaitPromise = coordinator.abortAllAndWait().then(() => {
+      waitResolved = true;
+    });
+
+    // Must NOT resolve while active terminal write & starting stream are still pending
+    await new Promise((r) => setTimeout(r, 20));
+    expect(waitResolved).toBe(false);
+
+    startingGetGate.resolve();
+    activeTerminalWriteGate.resolve();
+
+    await abortWaitPromise;
+    expect(waitResolved).toBe(true);
+    expect(activeTerminalFinished).toBe(true);
+    expect(queuedTerminalFinished).toBe(true);
+
+    const [rActive, rQueued, hStarting] = await Promise.all([
+      hActive.done,
+      hQueued.done,
+      startingPromise,
+    ]);
+    const rStarting = await hStarting.done;
+    expect(rActive.status).toBe("aborted");
+    expect(rActive.errorCode).toBeUndefined();
+    expect(rQueued.status).toBe("aborted");
+    expect(rStarting.status).toBe("aborted");
+    expect(coordinator.getActiveNodeIds()).toEqual([]);
+    expect(coordinator.getQueuedNodeIds()).toEqual([]);
+  });
+
+  it("resolves getAuthToken and getProxyUrl lazily per dispatch and redacts dynamic auth tokens from errors", async () => {
+    const storage = new MemoryStorage({ clientId: "client-dynamic-auth" });
+    await storage.putEntity(
+      "provider_profiles",
+      {
+        ...makeProfile("p-proxy", "openai_compat", "gpt-4o-mini"),
+        config_json: JSON.stringify({ useProxy: true }),
+      },
+      { skipOutbox: true },
+    );
+    await storage.putEntity("nodes", makeNode("n-1", { prompt: "One" }), { skipOutbox: true });
+    await storage.putEntity("nodes", makeNode("n-2", { prompt: "Two" }), { skipOutbox: true });
+
+    let currentToken: string | null = "tok-initial-secret";
+    let currentProxyUrl = "https://worker-a.example.com/api/proxy/stream";
+    const observed: Array<{ proxyUrl?: string; authToken?: string }> = [];
+
+    const adapter: ModelAdapter = {
+      kind: "openai_compat",
+      requiresDesktop: false,
+      async *stream(req, runtime): AsyncIterable<StreamChunk> {
+        observed.push({
+          ...(runtime.proxyUrl !== undefined ? { proxyUrl: runtime.proxyUrl } : {}),
+          ...(runtime.authToken !== undefined ? { authToken: runtime.authToken } : {}),
+        });
+        if (req.nodeId === "n-2") {
+          yield {
+            type: "error",
+            code: "AUTH_FAILED",
+            message: `Rejected bearer ${runtime.authToken ?? ""}`,
+            retryable: false,
+          };
+          return;
+        }
+        yield { type: "start", model: req.model, startedAt: Date.now() };
+        yield { type: "delta", text: "ok" };
+        yield { type: "done", finishReason: "stop" };
+      },
+    };
+
+    const coordinator = new StreamCoordinator({
+      storage,
+      adapters: new Map([["openai_compat", adapter]]),
+      getAuthToken: () => currentToken,
+      getProxyUrl: () => currentProxyUrl,
+    });
+
+    const h1 = await coordinator.startBranchStream({ nodeId: "n-1", profileId: "p-proxy" });
+    await h1.done;
+
+    currentToken = "tok-rotated-secret-999";
+    currentProxyUrl = "https://worker-b.example.com/api/proxy/stream";
+
+    const h2 = await coordinator.startBranchStream({ nodeId: "n-2", profileId: "p-proxy" });
+    const r2 = await h2.done;
+
+    expect(observed).toEqual([
+      {
+        proxyUrl: "https://worker-a.example.com/api/proxy/stream",
+        authToken: "tok-initial-secret",
+      },
+      {
+        proxyUrl: "https://worker-b.example.com/api/proxy/stream",
+        authToken: "tok-rotated-secret-999",
+      },
+    ]);
+    expect(r2.status).toBe("error");
+    expect(r2.errorMessage).toContain("[REDACTED]");
+    expect(r2.errorMessage).not.toContain("tok-rotated-secret-999");
+  });
 });

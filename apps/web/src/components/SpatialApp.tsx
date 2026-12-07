@@ -492,6 +492,16 @@ export function SpatialApp({
   thinkingByNodeIdRef.current = thinkingByNodeId;
   const draggingCardIdRef = useRef(draggingCardId);
   draggingCardIdRef.current = draggingCardId;
+  const cardDragRef = useRef<{
+    nodeId: string;
+    pointerId: number;
+    captureEl: HTMLElement | null;
+    startClientX: number;
+    startClientY: number;
+    startNodeX: number;
+    startNodeY: number;
+    moved: boolean;
+  } | null>(null);
   const streamCoordinatorLookupRef = useRef<{
     current: { getNodeStatus(nodeId: string): string | null } | null;
   } | null>(null);
@@ -593,6 +603,9 @@ export function SpatialApp({
       }
       if (draggingCardIdRef.current) {
         protectedIds.add(draggingCardIdRef.current);
+      }
+      if (cardDragRef.current?.nodeId) {
+        protectedIds.add(cardDragRef.current.nodeId);
       }
 
       const coordinator = streamCoordinatorLookupRef.current?.current ?? null;
@@ -726,19 +739,37 @@ export function SpatialApp({
   );
 
   const reloadStateFromStorage = useCallback(async () => {
+    const MAX_RELOAD_ATTEMPTS = 5;
     const seq = ++reloadSeqRef.current;
-    await persistQueueRef.current;
-    if (!isMountedRef.current || seq !== reloadSeqRef.current) {
+
+    for (let attempt = 0; attempt < MAX_RELOAD_ATTEMPTS; attempt += 1) {
+      await persistQueueRef.current;
+      if (!isMountedRef.current || seq !== reloadSeqRef.current) {
+        return;
+      }
+
+      const mutationSeqBeforeRead = localMutationSeqRef.current;
+      const persistQueueBeforeRead = persistQueueRef.current;
+      const hydrated = await loadSpatialStateFromStorage(storage);
+      if (!isMountedRef.current || seq !== reloadSeqRef.current) {
+        return;
+      }
+
+      // If any local mutation, stream terminal state, or queued persist happened during the
+      // async storage read window, loop to drain persistQueueRef and re-read a fresh snapshot.
+      if (
+        localMutationSeqRef.current !== mutationSeqBeforeRead ||
+        persistQueueRef.current !== persistQueueBeforeRead
+      ) {
+        continue;
+      }
+
+      if (hydrated.isEmpty) {
+        return;
+      }
+      applyHydratedStateSafely(hydrated, "reload");
       return;
     }
-    const hydrated = await loadSpatialStateFromStorage(storage);
-    if (!isMountedRef.current || seq !== reloadSeqRef.current) {
-      return;
-    }
-    if (hydrated.isEmpty) {
-      return;
-    }
-    applyHydratedStateSafely(hydrated, "reload");
   }, [applyHydratedStateSafely, storage]);
 
   const clearThinkingForNode = useCallback((nodeId: string) => {
@@ -767,6 +798,7 @@ export function SpatialApp({
       if (event.type === "queued" || event.type === "start") {
         clearThinkingForNode(event.nodeId);
       } else if (event.type === "terminal") {
+        localMutationSeqRef.current += 1;
         const res = event.result;
         if (res.thinking.length > 0) {
           setThinkingByNodeId((prev) => ({ ...prev, [res.nodeId]: res.thinking }));
@@ -775,20 +807,50 @@ export function SpatialApp({
         }
 
         // Flush deferred branch edges into local_outbox ONLY once the real stream finishes
-        // (`completed` or `aborted`), preventing dangling edges in D1 while streaming or on error.
-        if (res.status === "completed" || res.status === "aborted") {
-          const deferredEdges = pendingDeferredBranchEdgesRef.current.get(res.nodeId);
-          if (deferredEdges && deferredEdges.length > 0) {
-            pendingDeferredBranchEdgesRef.current.delete(res.nodeId);
-            void enqueuePersist(async () => {
-              for (const edge of deferredEdges) {
-                const latestEdge = await storage.getEntity("edges", edge.id);
-                if (latestEdge && latestEdge.deleted_at === null) {
-                  await storage.putEntity("edges", latestEdge, { skipOutbox: false });
+        // cleanly (`completed` or clean `aborted` without persistence `errorCode`), preventing
+        // dangling edges in D1 while streaming, on error, or when node persistence itself failed.
+        if (res.status === "completed" || (res.status === "aborted" && !res.errorCode)) {
+          const deferredEdges = pendingDeferredBranchEdgesRef.current.get(res.nodeId) ?? [];
+          pendingDeferredBranchEdgesRef.current.delete(res.nodeId);
+          void enqueuePersist(async () => {
+            const flushedEdgeIds = new Set<string>();
+            let enqueuedCount = 0;
+
+            for (const edge of deferredEdges) {
+              const latestEdge = await storage.getEntity("edges", edge.id);
+              if (latestEdge && latestEdge.deleted_at === null) {
+                await storage.putEntity("edges", latestEdge, { skipOutbox: false });
+                flushedEdgeIds.add(latestEdge.id);
+                enqueuedCount += 1;
+              }
+            }
+
+            // Recover any persisted `seq === 0` deferred branch edges targeting this node even
+            // across a failed stream -> page reload (which clears in-memory refs) -> retry cycle.
+            const targetNodeRecord = await storage.getEntity("nodes", res.nodeId);
+            if (targetNodeRecord && targetNodeRecord.deleted_at === null) {
+              const workspaceEdges = await storage.listEntities("edges", {
+                workspaceId: targetNodeRecord.workspace_id,
+              });
+              for (const edge of workspaceEdges) {
+                if (
+                  edge.deleted_at === null &&
+                  edge.target_node_id === res.nodeId &&
+                  edge.kind === "branch" &&
+                  edge.seq === 0 &&
+                  !flushedEdgeIds.has(edge.id)
+                ) {
+                  await storage.putEntity("edges", edge, { skipOutbox: false });
+                  flushedEdgeIds.add(edge.id);
+                  enqueuedCount += 1;
                 }
               }
-            });
-          }
+            }
+
+            if (enqueuedCount > 0) {
+              await notifyLocalMutationRef.current();
+            }
+          });
         }
       }
 
@@ -894,8 +956,8 @@ export function SpatialApp({
   // Hydrate persisted Local-First state on mount; seed demo dataset ONLY if storage is empty.
   useEffect(() => {
     let cancelled = false;
+    const seqBeforeHydration = localMutationSeqRef.current;
     void enqueuePersist(async () => {
-      const seqBeforeHydration = localMutationSeqRef.current;
       const hydrated = await loadSpatialStateFromStorage(storage);
       if (cancelled) return;
       if (hydrated.isEmpty) {
@@ -1013,16 +1075,6 @@ export function SpatialApp({
     camX: number;
     camY: number;
     history: PointerSample[];
-  } | null>(null);
-  const cardDragRef = useRef<{
-    nodeId: string;
-    pointerId: number;
-    captureEl: HTMLElement | null;
-    startClientX: number;
-    startClientY: number;
-    startNodeX: number;
-    startNodeY: number;
-    moved: boolean;
   } | null>(null);
   const safariGestureRef = useRef<{ scale: number; rotation: number } | null>(null);
   const selectionTimerRef = useRef<number | null>(null);
@@ -1530,6 +1582,10 @@ export function SpatialApp({
         }
         return changed ? next : prev;
       });
+
+      if (updates.some((u) => u.completed)) {
+        localMutationSeqRef.current += 1;
+      }
 
       for (const completed of completedNodesToPersist) {
         localMutationSeqRef.current += 1;
@@ -3733,10 +3789,18 @@ export function SpatialApp({
   );
 
   const handleResetDemoDataset = useCallback(async () => {
-    cloudRuntime.streamCoordinatorRef.current?.abortAll();
+    reloadSeqRef.current += 1;
     streamEngineRef.current.clear();
     demoPreviewStreamNodeIdsRef.current.clear();
     pendingDeferredBranchEdgesRef.current.clear();
+    localMutationSeqRef.current += 1;
+
+    const coordinator = cloudRuntime.streamCoordinatorRef.current;
+    if (coordinator) {
+      await coordinator.abortAllAndWait();
+    }
+    pendingDeferredBranchEdgesRef.current.clear();
+    reloadSeqRef.current += 1;
     localMutationSeqRef.current += 1;
 
     await enqueuePersist(async () => {

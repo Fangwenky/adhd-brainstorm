@@ -318,14 +318,24 @@ async function postAuthJson(
       if (crossOrigin && options?.clearTokenOnSuccess) {
         clearCrossOriginAuthToken(baseUrl);
       } else if (crossOrigin && options?.includeDesktopClientOnCrossOrigin) {
+        let parsed: unknown = null;
         try {
-          const parsed: unknown = await response.json();
-          if (isPlainRecord(parsed) && typeof parsed.token === "string" && parsed.token.trim()) {
-            setCrossOriginAuthToken(baseUrl, parsed.token.trim());
-          }
+          parsed = await response.json();
         } catch {
-          // Ignore non-JSON body on 200/201
+          return {
+            ok: false,
+            error:
+              "云端 Worker 未返回有效的跨源会话令牌（token），请检查 Worker 版本与 ALLOWED_ORIGINS 配置",
+          };
         }
+        if (!isPlainRecord(parsed) || typeof parsed.token !== "string" || !parsed.token.trim()) {
+          return {
+            ok: false,
+            error:
+              "云端 Worker 未返回有效的跨源会话令牌（token），请检查 Worker 版本与 ALLOWED_ORIGINS 配置",
+          };
+        }
+        setCrossOriginAuthToken(baseUrl, parsed.token.trim());
       }
       return { ok: true };
     }

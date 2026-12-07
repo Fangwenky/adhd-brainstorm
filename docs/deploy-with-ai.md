@@ -38,7 +38,7 @@ Follow these exact steps and confirm with me before any destructive or account-l
 6. Post-deploy verification & handover:
    - Probe `GET <my-worker-url>/api/auth/status` to confirm `initialized` and `authenticated` JSON responds cleanly.
    - Remind me to open `<my-worker-url>`, click 「同步」 to set my personal owner password (or offer `npx wrangler secret put OWNER_PASSWORD` / `SESSION_SECRET`), and click 「模型」 to configure my BYOK API key or OpenRouter PKCE OAuth.
-   - Remind me to enable `.github/workflows/sync-upstream.yml` in my GitHub fork's Actions tab if I want automatic weekly upstream updates.
+   - Remind me to enable `.github/workflows/sync-upstream.yml` in my GitHub fork's Actions tab, and under **Settings → Actions → General → Workflow permissions** enable **Read and write permissions** plus **Allow GitHub Actions to create and approve pull requests** if I want automatic weekly upstream updates (including conflict-fallback PRs).
 ```
 
 ---
@@ -47,4 +47,5 @@ Follow these exact steps and confirm with me before any destructive or account-l
 
 - Never paste your personal AI API keys or owner password into git commits or `wrangler.toml`.
 - Keep API keys inside the browser's local storage (`local_secrets`) or use the built-in optional AES-256-GCM E2EE sync toggle in the **模型 (Model)** drawer.
+- For automatic upstream sync PRs in your fork, enable **Settings → Actions → General → Workflow permissions → Allow GitHub Actions to create and approve pull requests**.
 - If you later want to connect Cloudflare Workers Builds for auto-deploy on git push, see [`docs/deploy-cloudflare.md`](./deploy-cloudflare.md).

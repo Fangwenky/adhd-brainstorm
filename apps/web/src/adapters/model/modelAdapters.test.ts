@@ -595,6 +595,23 @@ describe("Native ModelAdapters (OpenAI-compat, Anthropic, Gemini) & Worker Proxy
     );
     expect(capturedCredentials).toBe("include");
     expect(capturedHeaders.Authorization).toBeUndefined();
+
+    // Verify cross-origin proxyUrl WITHOUT authToken uses credentials: "omit" (never leaks cookies)
+    let crossOriginCreds: RequestCredentials | undefined;
+    await collectChunks(
+      adapter.stream(makeRequest(), {
+        profile: makeProfile({ config: { useProxy: true } }),
+        proxyUrl: "https://other-worker.example.com/api/proxy/stream",
+        fetchImpl: async (_input, init) => {
+          crossOriginCreds = init?.credentials;
+          return sseResponse([
+            'data: {"choices":[{"delta":{"content":"Cross-Origin Omit OK"}}]}\n\n',
+            "data: [DONE]\n\n",
+          ]);
+        },
+      }),
+    );
+    expect(crossOriginCreds).toBe("omit");
   });
 
   it("redacts whitespace-padded & URL-encoded secrets and redacts before 500-char truncation in readSafeErrorBody", async () => {

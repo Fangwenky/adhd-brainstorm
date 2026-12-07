@@ -429,6 +429,23 @@ export class SyncEngine {
   }
 
   /**
+   * Refreshes `pendingOutboxCount` from storage without scheduling a network sync.
+   * Useful after out-of-band storage resets such as `resetDemoDatasetInStorage`.
+   */
+  async refreshPendingOutboxCount(): Promise<number> {
+    const epoch = this.#startEpoch;
+    const pending = await this.#storage.countOutbox();
+    if (this.#isStaleEpoch(epoch)) {
+      return this.#pendingOutboxCount;
+    }
+    this.#pendingOutboxCount = pending;
+    if (pending === 0) {
+      this.#clearDebounceTimer();
+    }
+    return pending;
+  }
+
+  /**
    * Notifies the sync engine that local outbox mutations were persisted to `StorageAdapter`.
    * Schedules a 500ms debounced Push when online and authenticated.
    */

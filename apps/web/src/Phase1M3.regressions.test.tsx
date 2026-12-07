@@ -9,8 +9,15 @@ import { IndexedDBStorage } from "./adapters/indexedDbStorage.js";
 import { MemoryStorage } from "./adapters/memoryStorage.js";
 import { beginOpenRouterOAuth, OPENROUTER_KEY_EXCHANGE_URL } from "./adapters/model/index.js";
 import { ExportDrawer } from "./components/ExportDrawer.js";
+import { sanitizeMarkdownFilename } from "./export/markdownExport.js";
+import { StreamCoordinator } from "./stream/streamCoordinator.js";
 import {
+  changeOwnerPassword,
   clearAllCrossOriginAuthTokens,
+  getCrossOriginAuthToken,
+  loginOwnerPassword,
+  setCrossOriginAuthToken,
+  setupOwnerPassword,
   validateAndNormalizeApiBaseUrl,
 } from "./sync/authClient.js";
 import { SyncEngine, type SyncEngineEvent } from "./sync/syncEngine.js";
@@ -503,7 +510,7 @@ describe("PR #6 Round 2 regression suite (5 P0 + 9 P1 + P2)", () => {
     let activeSse: ReturnType<typeof createControlledSseStream> | null = null;
     let pullMode: "empty" | "remote_update" = "empty";
 
-    const mockFetch = vi.fn(async (input: RequestInfo | URL) => {
+    const mockFetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
       if (url.endsWith("/api/auth/status")) {
         return new Response(
@@ -519,10 +526,22 @@ describe("PR #6 Round 2 regression suite (5 P0 + 9 P1 + P2)", () => {
         });
       }
       if (url.includes("/api/sync/push")) {
-        return new Response(JSON.stringify({ serverSeq: 1, accepted: [], conflicts: [] }), {
-          status: 200,
-          headers: { "Content-Type": "application/json" },
-        });
+        const body = JSON.parse(String(init?.body ?? "{}")) as {
+          ops?: Array<{ opId: string; entity: string; id: string }>;
+        };
+        const accepted = (body.ops ?? []).map((op, i) => ({
+          opId: op.opId,
+          entity: op.entity,
+          id: op.id,
+          seq: i + 1,
+        }));
+        return new Response(
+          JSON.stringify({ serverSeq: accepted.length, accepted, conflicts: [] }),
+          {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          },
+        );
       }
       if (url.includes("/api/sync/pull")) {
         if (pullMode === "empty") {
@@ -1178,7 +1197,7 @@ describe("PR #6 Round 2 regression suite (5 P0 + 9 P1 + P2)", () => {
     mount2.unmount();
   });
 
-  it("[P1-9] hardens .github/workflows/sync-upstream.yml (push-gated merged=true, PR dedupe, UPSTREAM_SYNC_TOKEN, env GITHUB_RUN_ID)", () => {
+  it("[P1-9] hardens .github/workflows/sync-upstream.yml (push-gated merged=true, PR dedupe, GH_REPO/--repo, UPSTREAM_SYNC_TOKEN, env GITHUB_RUN_ID)", () => {
     const here = dirname(fileURLToPath(import.meta.url));
     const workflowPath = resolve(here, "../../../.github/workflows/sync-upstream.yml");
     const yaml = readFileSync(workflowPath, "utf8");
@@ -1186,9 +1205,14 @@ describe("PR #6 Round 2 regression suite (5 P0 + 9 P1 + P2)", () => {
     // 1. merged=true is written ONLY inside `if git push origin main; then`
     expect(yaml).toMatch(/if\s+git\s+push\s+origin\s+main;\s*then[\s\S]*?merged=true/);
     expect(yaml).toContain("git reset --hard");
-    // 2. Open PR deduplication before `gh pr create`
-    const listIdx = yaml.indexOf("gh pr list --state open");
-    const createIdx = yaml.indexOf("gh pr create");
+    // 2. Fallback PR step explicitly declares GH_REPO and passes --repo "$GH_REPO" to BOTH gh pr list and gh pr create
+    expect(yaml).toMatch(/GH_REPO:\s*\$\{\{\s*github\.repository\s*\}\}/);
+    const listMatch = yaml.match(/gh pr list[^\n]*--repo "\$GH_REPO"[^\n]*--state open/);
+    const createMatch = yaml.match(/gh pr create[\s\S]*?--repo "\$GH_REPO"/);
+    expect(listMatch).not.toBeNull();
+    expect(createMatch).not.toBeNull();
+    const listIdx = listMatch?.index ?? -1;
+    const createIdx = createMatch?.index ?? -1;
     expect(listIdx).toBeGreaterThan(-1);
     expect(createIdx).toBeGreaterThan(listIdx);
     // 3. Supports optional secrets.UPSTREAM_SYNC_TOKEN || secrets.GITHUB_TOKEN
@@ -1322,5 +1346,902 @@ describe("PR #6 Round 2 regression suite (5 P0 + 9 P1 + P2)", () => {
     fireEvent.click(screen.getByRole("button", { name: /同步/ }));
     expect((screen.getByLabelText("设置个人主密码") as HTMLInputElement).value).toBe("");
     app3.unmount();
+  });
+});
+
+describe("PR #6 Round 3 regression suite (5 P1 + 4 P2)", () => {
+  it("[R3 P1-2] reloadStateFromStorage async read window never rolls back a concurrently completed stream or drops a newly created/edited card", async () => {
+    const storage = new MemoryStorage({ clientId: "r3-reload-window" });
+    await storage.putEntity(
+      "provider_profiles",
+      {
+        id: "prof-r3-win",
+        name: "Window OpenAI",
+        adapter_kind: "openai_compat",
+        base_url: "https://api.openai.com/v1",
+        default_model: "gpt-4o-mini",
+        config_json: JSON.stringify({ isDefault: true }),
+        encrypted_secret: null,
+        sync_scope: "local_only",
+        created_at: 100,
+        updated_at: 100,
+        deleted_at: null,
+      },
+      { skipOutbox: true },
+    );
+    await storage.setLocalSecret("prof-r3-win", "sk-r3-win");
+
+    let activeSse: ReturnType<typeof createControlledSseStream> | null = null;
+    let pullMode: "empty" | "remote_update" = "empty";
+
+    const mockFetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith("/api/auth/status")) {
+        return new Response(
+          JSON.stringify({ initialized: true, authenticated: true, hasEnvPassword: false }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (url.includes("/chat/completions")) {
+        activeSse = createControlledSseStream();
+        return new Response(activeSse.stream, {
+          status: 200,
+          headers: { "Content-Type": "text/event-stream" },
+        });
+      }
+      if (url.includes("/api/sync/push")) {
+        const body = JSON.parse(String(init?.body ?? "{}")) as {
+          ops?: Array<{ opId: string; entity: string; id: string }>;
+        };
+        const accepted = (body.ops ?? []).map((op, i) => ({
+          opId: op.opId,
+          entity: op.entity,
+          id: op.id,
+          seq: i + 1,
+        }));
+        return new Response(
+          JSON.stringify({ serverSeq: accepted.length, accepted, conflicts: [] }),
+          {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          },
+        );
+      }
+      if (url.includes("/api/sync/pull")) {
+        if (pullMode === "empty") {
+          return new Response(
+            JSON.stringify({
+              headSeq: 0,
+              nextCursor: 0,
+              hasMore: false,
+              changes: {
+                workspaces: [],
+                workspace_links: [],
+                nodes: [],
+                edges: [],
+                provider_profiles: [],
+              },
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        const existingA = await storage.getEntity("nodes", "A");
+        return new Response(
+          JSON.stringify({
+            headSeq: 12,
+            nextCursor: 12,
+            hasMore: false,
+            changes: {
+              workspaces: [],
+              workspace_links: [],
+              nodes: existingA
+                ? [
+                    {
+                      ...existingA,
+                      content: "远端同步到达的卡片 A 更新",
+                      updated_at: Date.now() + 30_000,
+                      client_rev: existingA.client_rev + 5,
+                      client_id: "remote-device",
+                      seq: 12,
+                    },
+                  ]
+                : [],
+              edges: [],
+              provider_profiles: [],
+            },
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      return new Response("Not Found", { status: 404 });
+    }) as unknown as typeof fetch;
+
+    const app = render(
+      <App
+        initialWorkspaceId="ws-hub-0"
+        storage={storage}
+        fetchImpl={mockFetch}
+        syncConfig={{ pollIntervalMs: 0, debounceMs: 5000 }}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(document.querySelector("[data-sync-badge]")?.textContent).toBe("已同步");
+      expect(screen.queryAllByText("gpt-4o-mini").length).toBeGreaterThan(0);
+    });
+
+    // 1. Start a real AI stream and emit first delta so card is actively streaming
+    fireEvent.click(screen.getByRole("button", { name: "+ 提问" }));
+    await waitFor(() => {
+      expect(activeSse).not.toBeNull();
+    });
+    act(() => {
+      activeSse?.pushData({
+        choices: [{ delta: { content: "流式完成前的内容" } }],
+      });
+    });
+    await waitFor(() => {
+      expect(screen.getByText(/流式完成前的内容/)).toBeTruthy();
+    });
+
+    const streamingCard = document.querySelector(
+      '[data-node-kind="ai_branch"][data-ai-status="streaming"]',
+    ) as HTMLElement;
+    expect(streamingCard).toBeTruthy();
+    const streamingNodeId = streamingCard.dataset.nodeId ?? "";
+    expect(streamingNodeId.startsWith("branch_")).toBe(true);
+
+    // 2. Pause the NEXT `loadSpatialStateFromStorage` read mid-flight so we can deterministically
+    //    finish the stream AND create/edit a card inside the async read window!
+    let resolveReadGate!: () => void;
+    const readGate = new Promise<void>((resolve) => {
+      resolveReadGate = resolve;
+    });
+    let resolveReadEntered!: () => void;
+    const readEntered = new Promise<void>((resolve) => {
+      resolveReadEntered = resolve;
+    });
+    let armed = true;
+
+    const origListEntities = storage.listEntities.bind(storage);
+    const listSpy = vi.spyOn(storage, "listEntities").mockImplementation(async (entity, opts) => {
+      const result = await origListEntities(entity, opts);
+      if (armed && entity === "nodes" && !opts?.workspaceId) {
+        armed = false;
+        resolveReadEntered();
+        await readGate;
+      }
+      return result;
+    });
+
+    // 3. Trigger a real remote pull so `reloadStateFromStorage` enters `loadSpatialStateFromStorage`
+    pullMode = "remote_update";
+    act(() => {
+      window.dispatchEvent(new Event("focus"));
+    });
+    await readEntered;
+
+    // 4. WHILE `loadSpatialStateFromStorage` is holding a STALE snapshot (branch still streaming,
+    //    no new note yet), complete the stream AND create a brand-new note + edit existing note!
+    const noteCountBefore = document.querySelectorAll('[data-node-kind="note"]').length;
+    act(() => {
+      activeSse?.pushData({ choices: [{ delta: { content: " · 最终完成" } }] });
+      activeSse?.close();
+    });
+    await waitFor(() => {
+      const card = document.querySelector(`[data-node-id="${streamingNodeId}"]`);
+      expect(card?.getAttribute("data-ai-status")).toBe("completed");
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "+ 笔记" }));
+    const noteDTitleInput = document.querySelector(
+      '[data-node-id="D"] input[aria-label="笔记标题"]',
+    ) as HTMLInputElement;
+    expect(noteDTitleInput).toBeTruthy();
+    fireEvent.change(noteDTitleInput, {
+      target: { value: "读取窗口内新建并编辑的标题" },
+    });
+
+    // 5. Release the stale async read -> reloadStateFromStorage MUST detect the mutation,
+    //    drain persistQueueRef, and re-read instead of rolling back!
+    resolveReadGate();
+
+    await waitFor(() => {
+      expect(screen.getByText(/远端同步到达的卡片 A 更新/)).toBeTruthy();
+    });
+
+    // Branch card MUST remain "completed" (never rolled back to "streaming"), AND both new + edited notes survive!
+    const finalBranchCard = document.querySelector(`[data-node-id="${streamingNodeId}"]`);
+    expect(finalBranchCard?.getAttribute("data-ai-status")).toBe("completed");
+    expect(finalBranchCard?.textContent).toContain("最终完成");
+    expect(document.querySelectorAll('[data-node-kind="note"]').length).toBe(noteCountBefore + 1);
+    expect(screen.getByDisplayValue("读取窗口内新建并编辑的标题")).toBeTruthy();
+
+    listSpy.mockRestore();
+    app.unmount();
+  });
+
+  it("[R3 P1-3] recovers persisted seq=0 deferred branch edge into local_outbox after failed stream -> page reload -> retry (and excludes PROVIDER_ERROR)", async () => {
+    const storage = new MemoryStorage({ clientId: "r3-deferred-branch" });
+    await storage.putEntity(
+      "provider_profiles",
+      {
+        id: "prof-r3-retry",
+        name: "Retry OpenAI",
+        adapter_kind: "openai_compat",
+        base_url: "https://api.openai.com/v1",
+        default_model: "gpt-4o-mini",
+        config_json: JSON.stringify({ isDefault: true }),
+        encrypted_secret: null,
+        sync_scope: "local_only",
+        created_at: 100,
+        updated_at: 100,
+        deleted_at: null,
+      },
+      { skipOutbox: true },
+    );
+    await storage.setLocalSecret("prof-r3-retry", "sk-r3-retry");
+
+    let streamAttempt = 0;
+    let activeAbortSse: ReturnType<typeof createControlledSseStream> | null = null;
+    const mockFetch = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes("/chat/completions")) {
+        streamAttempt += 1;
+        if (streamAttempt === 1) {
+          // Attempt 1: provider failure (status: "error", PROVIDER_ERROR)
+          return new Response(JSON.stringify({ error: "Upstream 502 error" }), {
+            status: 502,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        if (streamAttempt === 2) {
+          // Attempt 2: aborted while node persistence itself throws -> status: "aborted", errorCode: "PROVIDER_ERROR"
+          activeAbortSse = createControlledSseStream();
+          return new Response(activeAbortSse.stream, {
+            status: 200,
+            headers: { "Content-Type": "text/event-stream" },
+          });
+        }
+        // Attempt 3: clean completion
+        const sse = createControlledSseStream();
+        queueMicrotask(() => {
+          sse.pushData({ choices: [{ delta: { content: "重载后重试成功" } }] });
+          sse.close();
+        });
+        return new Response(sse.stream, {
+          status: 200,
+          headers: { "Content-Type": "text/event-stream" },
+        });
+      }
+      return new Response("<html>offline</html>", {
+        status: 200,
+        headers: { "Content-Type": "text/html" },
+      });
+    }) as unknown as typeof fetch;
+
+    // Mount 1: spawn a child branch from A whose first stream fails!
+    const mount1 = render(
+      <App initialWorkspaceId="ws-hub-0" storage={storage} fetchImpl={mockFetch} />,
+    );
+    await waitFor(() => {
+      expect(screen.queryAllByText("gpt-4o-mini").length).toBeGreaterThan(0);
+    });
+
+    const cardA = document.querySelector('[data-node-id="A"]') as HTMLElement;
+    const followBtn = Array.from(cardA.querySelectorAll("button")).find(
+      (b) => b.textContent?.trim() === "追问",
+    );
+    fireEvent.click(followBtn as HTMLButtonElement);
+    fireEvent.change(cardA.querySelector("textarea") as HTMLTextAreaElement, {
+      target: { value: "失败后重载恢复分支边" },
+    });
+    const sendBtn = Array.from(cardA.querySelectorAll("button")).find(
+      (b) => b.textContent?.trim() === "发送",
+    );
+    fireEvent.click(sendBtn as HTMLButtonElement);
+
+    let failedBranchId = "";
+    let deferredEdgeId = "";
+    await waitFor(async () => {
+      const nodes = await storage.listEntities("nodes", { workspaceId: "ws-hub-0" });
+      const created = nodes.find((n) => n.id.startsWith("branch_"));
+      expect(created).toBeDefined();
+      expect(created?.ai_meta_json ?? "").toContain('"status":"error"');
+      failedBranchId = created?.id ?? "";
+      const edges = await storage.listEntities("edges", { workspaceId: "ws-hub-0" });
+      const branchEdge = edges.find(
+        (e) => e.target_node_id === failedBranchId && e.kind === "branch",
+      );
+      expect(branchEdge).toBeDefined();
+      expect(branchEdge?.seq).toBe(0);
+      deferredEdgeId = branchEdge?.id ?? "";
+    });
+
+    // Neither the failed node nor its branch edge entered local_outbox
+    const outboxAfterFail = await storage.listOutbox();
+    expect(outboxAfterFail.some((e) => e.id === failedBranchId)).toBe(false);
+    expect(outboxAfterFail.some((e) => e.id === deferredEdgeId)).toBe(false);
+
+    // Unmount completely -> simulates full page reload (clears all in-memory pendingDeferredBranchEdgesRef!)
+    mount1.unmount();
+
+    // Mount 2: reload from storage
+    const mount2 = render(
+      <App initialWorkspaceId="ws-hub-0" storage={storage} fetchImpl={mockFetch} />,
+    );
+    await waitFor(() => {
+      expect(document.querySelector(`[data-node-id="${failedBranchId}"]`)).toBeTruthy();
+    });
+
+    // Attempt 2: Retry -> abort while terminal node persistence throws (aborted + PROVIDER_ERROR)
+    // Branch edge MUST NOT be flushed when node persistence failed!
+    const origPut = storage.putEntity.bind(storage);
+    let failAbortedNodeWriteOnce = true;
+    const putSpy = vi
+      .spyOn(storage, "putEntity")
+      .mockImplementation(async (entity, input, opts) => {
+        const aiMetaJson =
+          "ai_meta_json" in input && typeof input.ai_meta_json === "string"
+            ? input.ai_meta_json
+            : "";
+        if (
+          failAbortedNodeWriteOnce &&
+          entity === "nodes" &&
+          input.id === failedBranchId &&
+          aiMetaJson.includes('"aborted"')
+        ) {
+          failAbortedNodeWriteOnce = false;
+          throw new Error("Simulated terminal node write failure");
+        }
+        return origPut(entity, input, opts);
+      });
+
+    const branchCard = document.querySelector(`[data-node-id="${failedBranchId}"]`) as HTMLElement;
+    const retryBtn1 = Array.from(branchCard.querySelectorAll("button")).find(
+      (b) => b.textContent?.trim() === "重试",
+    );
+    fireEvent.click(retryBtn1 as HTMLButtonElement);
+
+    await waitFor(() => {
+      expect(activeAbortSse).not.toBeNull();
+    });
+    act(() => {
+      activeAbortSse?.pushData({ choices: [{ delta: { content: "将被中止且持久化失败" } }] });
+    });
+    await waitFor(() => {
+      expect(branchCard.getAttribute("data-ai-status")).toBe("streaming");
+    });
+
+    const stopBtn = Array.from(branchCard.querySelectorAll("button")).find(
+      (b) => b.textContent?.trim() === "停止",
+    );
+    fireEvent.click(stopBtn as HTMLButtonElement);
+
+    await waitFor(() => {
+      expect(failAbortedNodeWriteOnce).toBe(false);
+      expect(branchCard.getAttribute("data-ai-status")).toBe("aborted");
+    });
+    // Wait a tick for any erroneous enqueuePersist -> branch edge MUST STILL NOT be in outbox!
+    await new Promise((r) => setTimeout(r, 30));
+    const outboxAfterAbortErr = await storage.listOutbox();
+    expect(outboxAfterAbortErr.some((e) => e.id === deferredEdgeId)).toBe(false);
+    putSpy.mockRestore();
+
+    // Attempt 3: Clean retry completion -> recovers persisted seq=0 branch edge into local_outbox!
+    const retryBtn2 = Array.from(branchCard.querySelectorAll("button")).find(
+      (b) => b.textContent?.trim() === "重试",
+    );
+    fireEvent.click(retryBtn2 as HTMLButtonElement);
+
+    await waitFor(async () => {
+      expect(branchCard.getAttribute("data-ai-status")).toBe("completed");
+      expect(branchCard.textContent).toContain("重载后重试成功");
+      const outbox = await storage.listOutbox();
+      expect(outbox.some((e) => e.entity === "nodes" && e.id === failedBranchId)).toBe(true);
+      expect(outbox.some((e) => e.entity === "edges" && e.id === deferredEdgeId)).toBe(true);
+    });
+    mount2.unmount();
+  });
+
+  it("[R3 P1-4] handleResetDemoDataset awaits abortAllAndWait so late stream terminal writes never pollute reset dataset and refreshes SyncEngine outbox count", async () => {
+    const storage = new MemoryStorage({ clientId: "r3-reset-abort-wait" });
+    await storage.putEntity(
+      "provider_profiles",
+      {
+        id: "prof-r3-reset",
+        name: "Reset OpenAI",
+        adapter_kind: "openai_compat",
+        base_url: "https://api.openai.com/v1",
+        default_model: "gpt-4o-mini",
+        config_json: JSON.stringify({ isDefault: true }),
+        encrypted_secret: null,
+        sync_scope: "local_only",
+        created_at: 100,
+        updated_at: 100,
+        deleted_at: null,
+      },
+      { skipOutbox: true },
+    );
+    await storage.setLocalSecret("prof-r3-reset", "sk-r3-reset");
+
+    let activeSse: ReturnType<typeof createControlledSseStream> | null = null;
+    const mockFetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith("/api/auth/status")) {
+        return new Response(
+          JSON.stringify({ initialized: true, authenticated: true, hasEnvPassword: false }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (url.includes("/chat/completions")) {
+        activeSse = createControlledSseStream();
+        return new Response(activeSse.stream, {
+          status: 200,
+          headers: { "Content-Type": "text/event-stream" },
+        });
+      }
+      if (url.includes("/api/sync/pull")) {
+        return new Response(
+          JSON.stringify({
+            headSeq: 0,
+            nextCursor: 0,
+            hasMore: false,
+            changes: {
+              workspaces: [],
+              workspace_links: [],
+              nodes: [],
+              edges: [],
+              provider_profiles: [],
+            },
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (url.includes("/api/sync/push")) {
+        const body = JSON.parse(String(init?.body ?? "{}")) as {
+          ops?: Array<{ opId: string; entity: string; id: string }>;
+        };
+        const accepted = (body.ops ?? []).map((op, i) => ({
+          opId: op.opId,
+          entity: op.entity,
+          id: op.id,
+          seq: i + 1,
+        }));
+        return new Response(
+          JSON.stringify({ serverSeq: accepted.length, accepted, conflicts: [] }),
+          {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          },
+        );
+      }
+      return new Response("Not Found", { status: 404 });
+    }) as unknown as typeof fetch;
+
+    const app = render(
+      <App
+        initialWorkspaceId="ws-hub-0"
+        storage={storage}
+        fetchImpl={mockFetch}
+        syncConfig={{ pollIntervalMs: 0, debounceMs: 60_000 }}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(document.querySelector("[data-sync-badge]")?.textContent).toBe("已同步");
+      expect(screen.queryAllByText("gpt-4o-mini").length).toBeGreaterThan(0);
+    });
+
+    // Make a local edit so SyncEngine tracks pendingOutboxCount > 0 (debounceMs=60s keeps it pending)
+    fireEvent.change(screen.getByRole("textbox", { name: "笔记标题" }), {
+      target: { value: "重置前未推送的本地修改" },
+    });
+    await waitFor(async () => {
+      expect(await storage.countOutbox()).toBeGreaterThan(0);
+    });
+
+    // Start a real AI stream
+    fireEvent.click(screen.getByRole("button", { name: "+ 提问" }));
+    await waitFor(() => {
+      expect(activeSse).not.toBeNull();
+    });
+    act(() => {
+      activeSse?.pushData({ choices: [{ delta: { content: "重置时的在途流" } }] });
+    });
+    await waitFor(() => {
+      expect(screen.getByText(/重置时的在途流/)).toBeTruthy();
+    });
+
+    const streamingNodeId =
+      document
+        .querySelector('[data-node-kind="ai_branch"][data-ai-status="streaming"]')
+        ?.getAttribute("data-node-id") ?? "";
+    expect(streamingNodeId.startsWith("branch_")).toBe(true);
+
+    // Delay the aborting stream's terminal storage write by 50ms to prove reset awaits abortAllAndWait()
+    const eventsOrder: string[] = [];
+    const origPutEntity = storage.putEntity.bind(storage);
+    const putSpy = vi
+      .spyOn(storage, "putEntity")
+      .mockImplementation(async (entity, input, opts) => {
+        const aiMetaJson =
+          "ai_meta_json" in input && typeof input.ai_meta_json === "string"
+            ? input.ai_meta_json
+            : "";
+        if (
+          entity === "nodes" &&
+          input.id === streamingNodeId &&
+          aiMetaJson.includes('"aborted"')
+        ) {
+          await new Promise((r) => setTimeout(r, 50));
+          const res = await origPutEntity(entity, input, opts);
+          eventsOrder.push("aborted-stream-terminal-write-done");
+          return res;
+        }
+        return origPutEntity(entity, input, opts);
+      });
+    const origReplaceAll = storage.replaceAllSyncedEntities.bind(storage);
+    const replaceSpy = vi
+      .spyOn(storage, "replaceAllSyncedEntities")
+      .mockImplementation(async (snapshot, opts) => {
+        eventsOrder.push("reset-replace-all");
+        return origReplaceAll(snapshot, opts);
+      });
+
+    // Trigger reset demo dataset
+    fireEvent.click(screen.getByRole("button", { name: "导出" }));
+    fireEvent.click(screen.getByRole("button", { name: "重置演示知识网络" }));
+
+    await waitFor(async () => {
+      expect(eventsOrder).toContain("reset-replace-all");
+      expect(await storage.getEntity("nodes", streamingNodeId)).toBeNull();
+      expect(await storage.countOutbox()).toBe(0);
+    });
+
+    // Aborted stream's terminal write MUST have finished BEFORE reset ran!
+    expect(eventsOrder.indexOf("aborted-stream-terminal-write-done")).toBeGreaterThan(-1);
+    expect(eventsOrder.indexOf("aborted-stream-terminal-write-done")).toBeLessThan(
+      eventsOrder.indexOf("reset-replace-all"),
+    );
+    expect(document.querySelector(`[data-node-id="${streamingNodeId}"]`)).toBeNull();
+
+    // Open SyncDrawer to verify SyncEngine snapshot / UI outbox badge was refreshed to 0!
+    fireEvent.click(screen.getByRole("button", { name: /同步/ }));
+    await waitFor(() => {
+      const pendingLabel = screen.getByText("待推变更");
+      expect(pendingLabel.nextElementSibling?.textContent).toBe("0");
+      expect(document.querySelector("[data-sync-badge]")?.textContent).toBe("已同步");
+    });
+
+    putSpy.mockRestore();
+    replaceSpy.mockRestore();
+    app.unmount();
+  });
+
+  it("[R3 P1-5 & P2-2] keeps StreamCoordinator alive across cross-origin 401/login/password-change, resolves latest token lazily, and triggers immediate sync on reload with cached token", async () => {
+    const workerUrl = "https://proxy-worker.example.com";
+    const storage = new MemoryStorage({ clientId: "r3-coordinator-stable" });
+    await storage.putEntity(
+      "provider_profiles",
+      {
+        id: "prof-r3-proxy",
+        name: "Proxied OpenAI",
+        adapter_kind: "openai_compat",
+        base_url: "https://api.openai.com/v1",
+        default_model: "gpt-4o-mini",
+        config_json: JSON.stringify({ isDefault: true, useProxy: true }),
+        encrypted_secret: null,
+        sync_scope: "local_only",
+        created_at: 100,
+        updated_at: 100,
+        deleted_at: null,
+      },
+      { skipOutbox: true },
+    );
+    await storage.setLocalSecret("prof-r3-proxy", "sk-r3-proxy-key");
+
+    // Pre-seed cached cross-origin token so P2-2 immediate pull on mount is also verified!
+    setCrossOriginAuthToken(workerUrl, "tok-v1");
+
+    const proxyStreams: Array<{
+      authHeader: string | null;
+      signal: AbortSignal | null | undefined;
+      sse: ReturnType<typeof createControlledSseStream>;
+    }> = [];
+    let pullReturns401 = false;
+    let pullCount = 0;
+
+    const mockFetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const headers = new Headers(init?.headers);
+
+      if (url === `${workerUrl}/api/auth/status`) {
+        const authed =
+          headers.get("Authorization") === "Bearer tok-v1" ||
+          headers.get("Authorization") === "Bearer tok-v2";
+        return new Response(
+          JSON.stringify({ initialized: true, authenticated: authed, hasEnvPassword: false }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (url === `${workerUrl}/api/auth/login`) {
+        pullReturns401 = false;
+        return new Response(
+          JSON.stringify({ ok: true, token: "tok-v2", expiresAt: Date.now() + 60_000 }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (url.startsWith(`${workerUrl}/api/sync/pull`)) {
+        pullCount += 1;
+        if (pullReturns401) {
+          return new Response(JSON.stringify({ error: "Session expired" }), {
+            status: 401,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        return new Response(
+          JSON.stringify({
+            headSeq: 0,
+            nextCursor: 0,
+            hasMore: false,
+            changes: {
+              workspaces: [],
+              workspace_links: [],
+              nodes: [],
+              edges: [],
+              provider_profiles: [],
+            },
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (url.startsWith(`${workerUrl}/api/sync/push`)) {
+        const body = JSON.parse(String(init?.body ?? "{}")) as {
+          ops?: Array<{ opId: string; entity: string; id: string }>;
+        };
+        const accepted = (body.ops ?? []).map((op, i) => ({
+          opId: op.opId,
+          entity: op.entity,
+          id: op.id,
+          seq: i + 1,
+        }));
+        return new Response(
+          JSON.stringify({ serverSeq: accepted.length, accepted, conflicts: [] }),
+          {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          },
+        );
+      }
+      if (url === `${workerUrl}/api/proxy/stream`) {
+        const sse = createControlledSseStream();
+        proxyStreams.push({
+          authHeader: headers.get("Authorization"),
+          signal: init?.signal,
+          sse,
+        });
+        return new Response(sse.stream, {
+          status: 200,
+          headers: { "Content-Type": "text/event-stream" },
+        });
+      }
+      return new Response("Not Found", { status: 404 });
+    }) as unknown as typeof fetch;
+
+    const disposeSpy = vi.spyOn(StreamCoordinator.prototype, "dispose");
+
+    const app = render(
+      <App
+        initialWorkspaceId="ws-hub-0"
+        storage={storage}
+        fetchImpl={mockFetch}
+        syncConfig={{ apiBaseUrl: workerUrl, pollIntervalMs: 60_000, debounceMs: 5000 }}
+      />,
+    );
+
+    // P2-2: Already-authenticated mount with cached token triggers immediate sync pull without waiting 60s!
+    await waitFor(() => {
+      expect(pullCount).toBeGreaterThanOrEqual(1);
+      expect(document.querySelector("[data-sync-badge]")?.textContent).toBe("已同步");
+      expect(screen.queryAllByText("gpt-4o-mini").length).toBeGreaterThan(0);
+    });
+
+    // Start Stream #1 via proxy -> uses tok-v1
+    fireEvent.click(screen.getByRole("button", { name: "+ 提问" }));
+    await waitFor(() => {
+      expect(proxyStreams).toHaveLength(1);
+    });
+    expect(proxyStreams[0]?.authHeader).toBe("Bearer tok-v1");
+    act(() => {
+      proxyStreams[0]?.sse.pushData({ choices: [{ delta: { content: "流一进行中…" } }] });
+    });
+    await waitFor(() => {
+      expect(screen.getByText(/流一进行中…/)).toBeTruthy();
+    });
+
+    // Trigger a background sync 401 -> clears cross-origin token and enters auth_required
+    pullReturns401 = true;
+    act(() => {
+      window.dispatchEvent(new Event("focus"));
+    });
+    await waitFor(() => {
+      expect(document.querySelector("[data-sync-badge]")?.textContent).toBe("需解锁");
+    });
+
+    // StreamCoordinator MUST NOT have been disposed and Stream #1 MUST NOT have been aborted!
+    expect(disposeSpy).not.toHaveBeenCalled();
+    expect(proxyStreams[0]?.signal?.aborted).toBe(false);
+
+    // Log back in with SyncDrawer -> receives new token tok-v2
+    fireEvent.click(screen.getByRole("button", { name: /同步/ }));
+    fireEvent.change(screen.getByLabelText("输入个人主密码"), {
+      target: { value: "owner-pass-123" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "解锁云端知识库" }));
+    await waitFor(() => {
+      expect(getCrossOriginAuthToken(workerUrl)).toBe("tok-v2");
+    });
+    fireEvent.click(screen.getByRole("button", { name: "关闭同步抽屉" }));
+
+    // StreamCoordinator STILL was NOT disposed and Stream #1 STILL completes cleanly!
+    expect(disposeSpy).not.toHaveBeenCalled();
+    expect(proxyStreams[0]?.signal?.aborted).toBe(false);
+    act(() => {
+      proxyStreams[0]?.sse.pushData({ choices: [{ delta: { content: "安全完成！" } }] });
+      proxyStreams[0]?.sse.close();
+    });
+    await waitFor(() => {
+      expect(screen.getAllByText(/流一进行中…安全完成！/).length).toBeGreaterThan(0);
+    });
+
+    // Start Stream #2 -> lazily picks up latest tok-v2 via getAuthToken()!
+    fireEvent.click(screen.getByRole("button", { name: "+ 提问" }));
+    await waitFor(() => {
+      expect(proxyStreams).toHaveLength(2);
+    });
+    expect(proxyStreams[1]?.authHeader).toBe("Bearer tok-v2");
+    act(() => {
+      proxyStreams[1]?.sse.pushData({ choices: [{ delta: { content: "流二新令牌成功" } }] });
+      proxyStreams[1]?.sse.close();
+    });
+    await waitFor(() => {
+      expect(screen.getAllByText(/流二新令牌成功/).length).toBeGreaterThan(0);
+    });
+
+    disposeSpy.mockRestore();
+    app.unmount();
+  });
+
+  it("[R3 Pure Updaters] preserves concurrent setWorkspaceContent updates (streaming delta + note edit + new card + timeline toggle) without clobbering", async () => {
+    const storage = new MemoryStorage({ clientId: "r3-pure-updaters" });
+    await storage.putEntity(
+      "provider_profiles",
+      {
+        id: "prof-r3-pure",
+        name: "Pure OpenAI",
+        adapter_kind: "openai_compat",
+        base_url: "https://api.openai.com/v1",
+        default_model: "gpt-4o-mini",
+        config_json: JSON.stringify({ isDefault: true }),
+        encrypted_secret: null,
+        sync_scope: "local_only",
+        created_at: 100,
+        updated_at: 100,
+        deleted_at: null,
+      },
+      { skipOutbox: true },
+    );
+    await storage.setLocalSecret("prof-r3-pure", "sk-r3-pure");
+
+    let activeSse: ReturnType<typeof createControlledSseStream> | null = null;
+    const mockFetch = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes("/chat/completions")) {
+        activeSse = createControlledSseStream();
+        return new Response(activeSse.stream, {
+          status: 200,
+          headers: { "Content-Type": "text/event-stream" },
+        });
+      }
+      return new Response("<html>offline</html>", {
+        status: 200,
+        headers: { "Content-Type": "text/html" },
+      });
+    }) as unknown as typeof fetch;
+
+    const app = render(
+      <App initialWorkspaceId="ws-hub-0" storage={storage} fetchImpl={mockFetch} />,
+    );
+    await waitFor(() => {
+      expect(screen.queryAllByText("gpt-4o-mini").length).toBeGreaterThan(0);
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "+ 提问" }));
+    await waitFor(() => {
+      expect(activeSse).not.toBeNull();
+    });
+
+    const initialNotes = document.querySelectorAll('[data-node-kind="note"]').length;
+    const noteTitleInput = screen.getByRole("textbox", { name: "笔记标题" });
+    const noteBodyInput = screen.getByRole("textbox", { name: "笔记正文" });
+    const addNoteBtn = screen.getByRole("button", { name: "+ 笔记" });
+    const timelineCheckbox = screen.getByRole("checkbox", {
+      name: /设计番茄钟对照实验/,
+    });
+    const statusBefore = timelineCheckbox.getAttribute("aria-checked");
+
+    // Queue 4 distinct setWorkspaceContent functional updaters in a single synchronous batch!
+    act(() => {
+      activeSse?.pushData({ choices: [{ delta: { content: "并发增量片段A" } }] });
+      fireEvent.change(noteTitleInput, { target: { value: "并发安全标题" } });
+      fireEvent.change(noteBodyInput, { target: { value: "并发安全正文内容" } });
+      fireEvent.click(addNoteBtn);
+      fireEvent.click(timelineCheckbox);
+    });
+
+    await waitFor(() => {
+      expect(screen.getAllByText(/并发增量片段A/).length).toBeGreaterThan(0);
+      expect(screen.getByDisplayValue("并发安全标题")).toBeTruthy();
+      expect(screen.getByDisplayValue("并发安全正文内容")).toBeTruthy();
+      expect(document.querySelectorAll('[data-node-kind="note"]').length).toBe(initialNotes + 1);
+      expect(
+        screen.getByRole("checkbox", { name: /设计番茄钟对照实验/ }).getAttribute("aria-checked"),
+      ).not.toBe(statusBefore);
+    });
+
+    act(() => {
+      activeSse?.close();
+    });
+    app.unmount();
+  });
+
+  it("[R3 P2-3 & P2-4] rejects cross-origin auth 200 without token and strips trailing dots before .md in sanitizeMarkdownFilename", async () => {
+    // 1. sanitizeMarkdownFilename edge cases
+    expect(sanitizeMarkdownFilename("foo.md..")).toBe("foo.md");
+    expect(sanitizeMarkdownFilename("foo.md..md.")).toBe("foo.md");
+    expect(sanitizeMarkdownFilename("bar.MD...")).toBe("bar.md");
+
+    // 2. Cross-origin setup / login / change-password returning HTTP 200 without a non-empty token MUST fail explicitly
+    const crossOriginUrl = "https://missing-token-worker.example.com";
+    const missingTokenFetch = vi.fn(
+      async () =>
+        new Response(JSON.stringify({ ok: true }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        }),
+    ) as unknown as typeof fetch;
+
+    const setupRes = await setupOwnerPassword("strong-pass-123", crossOriginUrl, missingTokenFetch);
+    expect(setupRes.ok).toBe(false);
+    expect(setupRes.error).toContain("token");
+    expect(getCrossOriginAuthToken(crossOriginUrl)).toBeNull();
+
+    const loginRes = await loginOwnerPassword("strong-pass-123", crossOriginUrl, missingTokenFetch);
+    expect(loginRes.ok).toBe(false);
+    expect(loginRes.error).toContain("token");
+    expect(getCrossOriginAuthToken(crossOriginUrl)).toBeNull();
+
+    const changeRes = await changeOwnerPassword(
+      "strong-pass-123",
+      "newer-pass-456",
+      crossOriginUrl,
+      missingTokenFetch,
+    );
+    expect(changeRes.ok).toBe(false);
+    expect(changeRes.error).toContain("token");
+    expect(getCrossOriginAuthToken(crossOriginUrl)).toBeNull();
+
+    // Also reject blank/whitespace token on HTTP 200
+    const blankTokenFetch = vi.fn(
+      async () =>
+        new Response(JSON.stringify({ ok: true, token: "   " }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        }),
+    ) as unknown as typeof fetch;
+    const blankRes = await loginOwnerPassword("strong-pass-123", crossOriginUrl, blankTokenFetch);
+    expect(blankRes.ok).toBe(false);
+    expect(getCrossOriginAuthToken(crossOriginUrl)).toBeNull();
   });
 });

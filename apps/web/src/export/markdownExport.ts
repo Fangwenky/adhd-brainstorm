@@ -439,12 +439,13 @@ export function exportAtlasToMarkdown(
 }
 
 export function sanitizeMarkdownFilename(rawName: string): string {
-  // Strip control characters and repeatedly strip trailing `.md` extensions (case-insensitive)
-  // before sanitizing traversal/separator sequences so `../../evil.md` and `notes.md.md` are safe.
+  // Strip control characters and repeatedly strip trailing dots and `.md` extensions
+  // (case-insensitive) before sanitizing traversal/separator sequences so `../../evil.md`,
+  // `notes.md.md`, and `foo.md..` all produce clean single-extension `.md` filenames.
   // biome-ignore lint/suspicious/noControlCharactersInRegex: Explicitly removing ASCII control characters for safe filenames.
   let base = rawName.replace(/[\u0000-\u001f\u007f]+/g, " ").trim();
-  while (/\.md$/i.test(base)) {
-    base = base.replace(/\.md$/i, "").trim();
+  while (/(\.md|\.+)$/i.test(base)) {
+    base = base.replace(/\.+$/, "").replace(/\.md$/i, "").trim();
   }
 
   let cleaned = base
