@@ -1,6 +1,7 @@
 export interface MockStreamHandle {
   readonly nodeId: string;
   readonly fullText: string;
+  readonly chars: readonly string[];
   cursor: number;
   status: "streaming" | "completed" | "aborted";
 }
@@ -21,13 +22,15 @@ export class MockStreamEngine {
   private readonly charsPerTick: number;
 
   constructor(charsPerTick = 3) {
-    this.charsPerTick = Math.max(1, charsPerTick);
+    this.charsPerTick = Number.isFinite(charsPerTick) ? Math.max(1, Math.floor(charsPerTick)) : 3;
   }
 
   start(nodeId: string, fullText: string): void {
+    const chars = Array.from(fullText);
     this.streams.set(nodeId, {
       nodeId,
       fullText,
+      chars,
       cursor: 0,
       status: "streaming",
     });
@@ -60,15 +63,16 @@ export class MockStreamEngine {
       if (handle.status !== "streaming") {
         continue;
       }
-      handle.cursor = Math.min(handle.fullText.length, handle.cursor + this.charsPerTick);
-      const completed = handle.cursor >= handle.fullText.length;
+      const safeCursor = Number.isFinite(handle.cursor) && handle.cursor >= 0 ? handle.cursor : 0;
+      handle.cursor = Math.min(handle.chars.length, safeCursor + this.charsPerTick);
+      const completed = handle.cursor >= handle.chars.length;
       if (completed) {
         handle.status = "completed";
         this.streams.delete(nodeId);
       }
       updates.push({
         nodeId,
-        content: handle.fullText.slice(0, handle.cursor),
+        content: handle.chars.slice(0, handle.cursor).join(""),
         completed,
       });
     }

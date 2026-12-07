@@ -1,9 +1,20 @@
 import { type AiBranchNode, staggeredPhaseDelaySec } from "@adhd-brainstorm/shared";
-import { type CSSProperties, type PointerEvent, type ReactNode, useState } from "react";
+import {
+  type CSSProperties,
+  memo,
+  type PointerEvent,
+  type ReactNode,
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+} from "react";
 
 export interface AnchorLinkTarget {
   readonly targetNodeId: string;
   readonly quote: string;
+  readonly startOffset?: number;
+  readonly endOffset?: number;
   readonly anchorIndex: number;
 }
 
@@ -16,6 +27,7 @@ export interface AiBranchCardProps {
   readonly dragging: boolean;
   readonly onSelect: (nodeId: string) => void;
   readonly onHoverChange: (nodeId: string, hovered: boolean) => void;
+  readonly onFocusChange: (nodeId: string, focused: boolean) => void;
   readonly onDragStart: (nodeId: string, event: PointerEvent<HTMLElement>) => void;
   readonly onJumpToNode: (nodeId: string) => void;
   readonly onHighlightEdge: (targetNodeId: string | null) => void;
@@ -24,12 +36,55 @@ export interface AiBranchCardProps {
   readonly onRegisterElement: (nodeId: string, element: HTMLDivElement | null) => void;
 }
 
+interface ParagraphSlice {
+  readonly key: string;
+  readonly text: string;
+  readonly startOffset: number;
+  readonly endOffset: number;
+  readonly isLast: boolean;
+}
+
+function splitParagraphsWithOffsets(nodeId: string, content: string): ParagraphSlice[] {
+  if (content.length === 0) {
+    return [{ key: `${nodeId}-offset-0`, text: "", startOffset: 0, endOffset: 0, isLast: true }];
+  }
+  const result: Array<{ text: string; startOffset: number; endOffset: number }> = [];
+  const separatorRegex = /\n{2,}/g;
+  let lastIndex = 0;
+  let match = separatorRegex.exec(content);
+  while (match !== null) {
+    result.push({
+      text: content.slice(lastIndex, match.index),
+      startOffset: lastIndex,
+      endOffset: match.index,
+    });
+    lastIndex = match.index + match[0].length;
+    match = separatorRegex.exec(content);
+  }
+  result.push({
+    text: content.slice(lastIndex),
+    startOffset: lastIndex,
+    endOffset: content.length,
+  });
+
+  return result.map((part, idx) => ({
+    key: `${nodeId}-offset-${part.startOffset}`,
+    text: part.text,
+    startOffset: part.startOffset,
+    endOffset: part.endOffset,
+    isLast: idx === result.length - 1,
+  }));
+}
+
 function renderParagraphWithAnchors(
-  text: string,
+  para: ParagraphSlice,
   anchors: readonly AnchorLinkTarget[],
+  exactMatchedIds: ReadonlySet<string>,
+  fallbackMatchedIds: Set<string>,
   onJumpToNode: (nodeId: string) => void,
   onHighlightEdge: (targetNodeId: string | null) => void,
 ): ReactNode {
+  const { text, startOffset: paraStart, endOffset: paraEnd } = para;
   if (anchors.length === 0 || text.length === 0) {
     return text;
   }
@@ -42,9 +97,27 @@ function renderParagraphWithAnchors(
 
   const matches: MatchSpan[] = [];
   for (const anchor of anchors) {
-    const idx = text.indexOf(anchor.quote);
-    if (idx >= 0) {
-      matches.push({ start: idx, end: idx + anchor.quote.length, anchor });
+    if (
+      anchor.startOffset !== undefined &&
+      anchor.endOffset !== undefined &&
+      anchor.startOffset >= paraStart &&
+      anchor.endOffset <= paraEnd
+    ) {
+      const localStart = anchor.startOffset - paraStart;
+      const localEnd = anchor.endOffset - paraStart;
+      if (text.slice(localStart, localEnd) === anchor.quote) {
+        matches.push({ start: localStart, end: localEnd, anchor });
+        continue;
+      }
+    }
+
+    // Fallback to first matching occurrence only if this anchor has no exact-span match anywhere.
+    if (!exactMatchedIds.has(anchor.targetNodeId) && !fallbackMatchedIds.has(anchor.targetNodeId)) {
+      const idx = text.indexOf(anchor.quote);
+      if (idx >= 0) {
+        matches.push({ start: idx, end: idx + anchor.quote.length, anchor });
+        fallbackMatchedIds.add(anchor.targetNodeId);
+      }
     }
   }
 
@@ -89,7 +162,7 @@ function renderParagraphWithAnchors(
   return segments;
 }
 
-export function AiBranchCard({
+export const AiBranchCard = memo(function AiBranchCard({
   node,
   childCount,
   anchors,
@@ -98,6 +171,7 @@ export function AiBranchCard({
   dragging,
   onSelect,
   onHoverChange,
+  onFocusChange,
   onDragStart,
   onJumpToNode,
   onHighlightEdge,
@@ -108,6 +182,23 @@ export function AiBranchCard({
   const [composerMode, setComposerMode] = useState<"closed" | "single" | "fork">("closed");
   const [draftText, setDraftText] = useState("");
   const [copied, setCopied] = useState(false);
+  const copyTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+        copyTimerRef.current = null;
+      }
+    };
+  }, []);
+
+  const setArticleRef = useCallback(
+    (el: HTMLElement | null) => {
+      onRegisterElement(node.id, el as HTMLDivElement | null);
+    },
+    [node.id, onRegisterElement],
+  );
 
   const isStreaming = node.aiMeta.status === "streaming";
   const isError = node.aiMeta.status === "error";
@@ -120,18 +211,25 @@ export function AiBranchCard({
     ["--phase" as string]: `${phaseDelay.toFixed(3)}s`,
   };
 
-  const rawParagraphs = node.content.length > 0 ? node.content.split(/\n{2,}/) : [""];
-  const paragraphs: Array<{ key: string; text: string; isLast: boolean }> = [];
-  let charOffset = 0;
-  for (let i = 0; i < rawParagraphs.length; i += 1) {
-    const text = rawParagraphs[i] ?? "";
-    paragraphs.push({
-      key: `${node.id}-offset-${charOffset}`,
-      text,
-      isLast: i === rawParagraphs.length - 1,
-    });
-    charOffset += text.length + 2;
+  const paragraphs = splitParagraphsWithOffsets(node.id, node.content);
+
+  // Pre-compute which anchors match their exact character offset span in any paragraph.
+  const exactMatchedIds = new Set<string>();
+  for (const anchor of anchors) {
+    if (anchor.startOffset !== undefined && anchor.endOffset !== undefined) {
+      for (const para of paragraphs) {
+        if (anchor.startOffset >= para.startOffset && anchor.endOffset <= para.endOffset) {
+          const localStart = anchor.startOffset - para.startOffset;
+          const localEnd = anchor.endOffset - para.startOffset;
+          if (para.text.slice(localStart, localEnd) === anchor.quote) {
+            exactMatchedIds.add(anchor.targetNodeId);
+            break;
+          }
+        }
+      }
+    }
   }
+  const fallbackMatchedIds = new Set<string>();
 
   const handleSubmitComposer = () => {
     const lines = draftText
@@ -145,6 +243,7 @@ export function AiBranchCard({
     onSpawnFollowUps(node.id, prompts);
     setDraftText("");
     setComposerMode("closed");
+    onFocusChange(node.id, false);
   };
 
   const handleCopy = () => {
@@ -152,12 +251,18 @@ export function AiBranchCard({
       void navigator.clipboard.writeText(`${node.prompt}\n\n${node.content}`);
     }
     setCopied(true);
-    setTimeout(() => setCopied(false), 1200);
+    if (copyTimerRef.current !== null) {
+      window.clearTimeout(copyTimerRef.current);
+    }
+    copyTimerRef.current = window.setTimeout(() => {
+      copyTimerRef.current = null;
+      setCopied(false);
+    }, 1200);
   };
 
   return (
     <article
-      ref={(el) => onRegisterElement(node.id, el as HTMLDivElement | null)}
+      ref={setArticleRef}
       data-node-id={node.id}
       data-node-kind="ai_branch"
       className={[
@@ -189,6 +294,7 @@ export function AiBranchCard({
             <button
               type="button"
               className="card__action-btn"
+              onPointerDown={(e) => e.stopPropagation()}
               onClick={(e) => {
                 e.stopPropagation();
                 onAbortStream(node.id);
@@ -219,7 +325,14 @@ export function AiBranchCard({
         <div className="card__body" data-card-body-id={node.id}>
           {paragraphs.map((para) => (
             <p key={para.key}>
-              {renderParagraphWithAnchors(para.text, anchors, onJumpToNode, onHighlightEdge)}
+              {renderParagraphWithAnchors(
+                para,
+                anchors,
+                exactMatchedIds,
+                fallbackMatchedIds,
+                onJumpToNode,
+                onHighlightEdge,
+              )}
               {para.isLast && isStreaming ? (
                 <span className="card__caret" aria-hidden="true" />
               ) : null}
@@ -265,6 +378,8 @@ export function AiBranchCard({
             <textarea
               className="card__composer-input"
               value={draftText}
+              onFocus={() => onFocusChange(node.id, true)}
+              onBlur={() => onFocusChange(node.id, false)}
               onChange={(e) => setDraftText(e.target.value)}
               placeholder={
                 composerMode === "fork"
@@ -276,7 +391,10 @@ export function AiBranchCard({
                   e.preventDefault();
                   handleSubmitComposer();
                 } else if (e.key === "Escape") {
+                  e.stopPropagation();
                   setComposerMode("closed");
+                  onFocusChange(node.id, false);
+                  e.currentTarget.blur();
                 }
               }}
             />
@@ -286,7 +404,10 @@ export function AiBranchCard({
                 <button
                   type="button"
                   className="card__action-btn"
-                  onClick={() => setComposerMode("closed")}
+                  onClick={() => {
+                    setComposerMode("closed");
+                    onFocusChange(node.id, false);
+                  }}
                 >
                   取消
                 </button>
@@ -314,4 +435,4 @@ export function AiBranchCard({
       </div>
     </article>
   );
-}
+});

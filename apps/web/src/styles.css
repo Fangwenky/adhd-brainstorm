@@ -53,6 +53,10 @@ body,
   touch-action: none;
 }
 
+.spatial-root[data-view-mode="atlas"] .workspace-layer {
+  display: none;
+}
+
 .world-container {
   position: absolute;
   left: 0;
@@ -91,7 +95,8 @@ body,
 }
 
 .card.is-error {
-  border: 1px dashed var(--line-5);
+  outline: 1px dashed var(--line-5);
+  outline-offset: -1px;
   box-shadow: none;
 }
 
@@ -823,4 +828,24 @@ body,
 
 .reduced-motion .selection-bar {
   animation: none;
+}
+
+.reduced-motion .card,
+.reduced-motion .card .card__foot,
+.reduced-motion .hud--overpull {
+  transition: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .card,
+  .card .card__foot,
+  .hud--overpull {
+    transition: none;
+  }
+
+  .card.is-streaming .card__dot,
+  .card__caret,
+  .selection-bar {
+    animation: none;
+  }
 }

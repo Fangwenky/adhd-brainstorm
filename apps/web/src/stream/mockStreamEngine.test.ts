@@ -26,4 +26,16 @@ describe("MockStreamEngine", () => {
     expect(tick2).toEqual([{ nodeId: "node-b", content: "12345678", completed: true }]);
     expect(engine.activeCount()).toBe(0);
   });
+
+  it("guards against NaN charsPerTick and never splits UTF-16 surrogate pairs", () => {
+    const engine = new MockStreamEngine(Number.NaN);
+    engine.start("emoji-node", "🧠🚀✨完成");
+
+    const tick1 = engine.tick();
+    expect(tick1).toEqual([{ nodeId: "emoji-node", content: "🧠🚀✨", completed: false }]);
+    expect(tick1[0]?.content.includes("\uFFFD")).toBe(false);
+
+    const tick2 = engine.tick();
+    expect(tick2).toEqual([{ nodeId: "emoji-node", content: "🧠🚀✨完成", completed: true }]);
+  });
 });

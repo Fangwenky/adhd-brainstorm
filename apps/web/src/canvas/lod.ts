@@ -45,7 +45,7 @@ export function computeLodMetrics(
   zoom: number,
   thresholds: LodThresholds = MOTION_TOKENS.lod,
 ): LodMetrics {
-  const safeZoom = Math.max(0.01, zoom);
+  const safeZoom = Number.isFinite(zoom) ? Math.max(0.01, zoom) : 1;
   const nearOpacity = smoothstep(thresholds.nearMin, thresholds.nearMax, safeZoom);
   const midOpacity = 1 - nearOpacity;
   const farProgress = 1 - smoothstep(thresholds.farMin, thresholds.farMax, safeZoom);

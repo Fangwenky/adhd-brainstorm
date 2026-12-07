@@ -198,4 +198,203 @@ describe("PhysicsEngine", () => {
     expect(free?.py).toBeCloseTo(244, 0);
     expect(maxFreeY).toBeLessThanOrEqual(244.5);
   });
+
+  it("returns settled avoidance coordinates from step() so coordinates survive subsequent loadGraph updates", () => {
+    const engine = new PhysicsEngine("workspace_near_mid");
+    const graphNodes = [
+      { id: "parent", x: 0, y: 0, radius: 10, width: 420, height: 220 },
+      { id: "neighbor", x: 520, y: 0, radius: 10, width: 400, height: 220 },
+    ];
+    engine.loadGraph(graphNodes, []);
+    engine.setFrozenNodes(["parent"]);
+
+    engine.requestAvoidanceBatch(
+      [{ candidateId: "new-1", x: 520, y: 0, width: 400, height: 220 }],
+      100,
+    );
+
+    const settledAll: Array<{ id: string; x: number; y: number }> = [];
+    for (let i = 0; i < 90; i += 1) {
+      const settled = engine.step(1 / 60, { nowMs: 100 + i * 16.67 });
+      settledAll.push(...settled);
+    }
+
+    expect(settledAll.length).toBe(1);
+    expect(settledAll[0]?.id).toBe("neighbor");
+    expect(settledAll[0]?.x).toBe(520);
+    expect(settledAll[0]?.y).toBeCloseTo(244, 1);
+
+    // Persisting settled coordinates back into loadGraph (as SpatialApp does) keeps neighbor at 244 across streaming ticks
+    const persistedY = settledAll[0]?.y ?? 0;
+    engine.loadGraph(
+      [
+        { id: "parent", x: 0, y: 0, radius: 10, width: 420, height: 220 },
+        { id: "neighbor", x: 520, y: persistedY, radius: 10, width: 400, height: 220 },
+        { id: "new-1", x: 520, y: 0, radius: 10, width: 400, height: 220 },
+      ],
+      [],
+    );
+    expect(engine.getNode("neighbor")?.px).toBe(520);
+    expect(engine.getNode("neighbor")?.py).toBeCloseTo(244, 1);
+  });
+
+  it("moves each non-frozen card at most once per branching batch and checks pending avoid targets", () => {
+    const engine = new PhysicsEngine("workspace_near_mid");
+    engine.loadGraph([{ id: "neighbor", x: 520, y: 0, radius: 10, width: 400, height: 220 }], []);
+
+    // Spawn 2 overlapping cards in one branching batch:
+    // card 1 overlaps (520, 0) -> pushes neighbor to y = 244;
+    // card 2 overlaps (520, 240) -> MUST NOT shove neighbor a second time in the same batch!
+    engine.requestAvoidanceBatch(
+      [
+        { candidateId: "fork-1", x: 520, y: 0, width: 400, height: 220 },
+        { candidateId: "fork-2", x: 520, y: 240, width: 400, height: 220 },
+      ],
+      100,
+    );
+
+    const neighbor = engine.getNode("neighbor");
+    expect(neighbor?.avoiding).toBe(true);
+    expect(neighbor?.avoidTargetX).toBe(520);
+    expect(neighbor?.avoidTargetY).toBe(244);
+  });
+
+  it("resets child far-LOD rotation to 0 with exact zero drift on world x/y when returning to near/mid LOD", () => {
+    const engine = new PhysicsEngine("workspace_far");
+    engine.loadGraph(
+      [
+        { id: "c1", x: 0, y: 0, radius: 10, width: 420, height: 220 },
+        { id: "c2", x: 520, y: -110, radius: 10, width: 400, height: 220 },
+        { id: "c3", x: 520, y: 230, radius: 10, width: 400, height: 220 },
+      ],
+      [
+        { sourceId: "c1", targetId: "c2", weight: 1 },
+        { sourceId: "c1", targetId: "c3", weight: 1 },
+      ],
+    );
+
+    // Rotate child workspace by 60° in Far LOD and step springs
+    engine.rotateStep(260, 60, Math.PI / 3, 100);
+    expect(Math.abs(engine.getRotationRad())).toBeGreaterThan(0.5);
+    for (let i = 0; i < 30; i += 1) {
+      engine.step(1 / 60, { nowMs: 100 + i * 16.67 });
+    }
+    expect(engine.getNode("c2")?.px).not.toBe(520);
+
+    // Zoom back into Mid/Near LOD -> rotation returns to 0 with EXACT 0 drift on world x/y
+    engine.setMode("workspace_near_mid");
+    expect(engine.getRotationRad()).toBe(0);
+    expect(engine.getNode("c1")?.px).toBe(0);
+    expect(engine.getNode("c1")?.py).toBe(0);
+    expect(engine.getNode("c2")?.px).toBe(520);
+    expect(engine.getNode("c2")?.py).toBe(-110);
+    expect(engine.getNode("c2")?.hx).toBe(520);
+    expect(engine.getNode("c2")?.hy).toBe(-110);
+    expect(engine.getNode("c3")?.px).toBe(520);
+    expect(engine.getNode("c3")?.py).toBe(230);
+  });
+
+  it("enforces 500ms-throttled downward-only streaming growth avoidance and 600ms frozen card cooldown", () => {
+    const engine = new PhysicsEngine("workspace_near_mid");
+    engine.loadGraph(
+      [
+        { id: "streaming-card", x: 0, y: 0, radius: 10, width: 400, height: 200 },
+        // Place target card mostly overlapping right & bottom so pushRight < pushDown;
+        // streaming growth MUST STILL push strictly downward (zero horizontal displacement)!
+        { id: "below-card", x: 350, y: 210, radius: 10, width: 400, height: 200 },
+        { id: "frozen-card", x: 0, y: 210, radius: 10, width: 400, height: 200 },
+      ],
+      [],
+    );
+
+    // Freeze frozen-card, then release it at t=1000ms -> remains protected during 600ms cooldown
+    engine.setFrozenNodes(["frozen-card"], 900);
+    engine.setFrozenNodes([], 1000);
+    expect(engine.isNodeFrozen("frozen-card", 1200)).toBe(true);
+
+    // First streaming height growth at t=1200ms: height grows from 200 -> 360
+    const applied1 = engine.requestStreamingGrowthAvoidance(
+      { candidateId: "streaming-card", x: 0, y: 0, width: 400, height: 360 },
+      1200,
+    );
+    expect(applied1).toBe(true);
+
+    // Second growth 200ms later is throttled (< 500ms)
+    const appliedTooSoon = engine.requestStreamingGrowthAvoidance(
+      { candidateId: "streaming-card", x: 0, y: 0, width: 400, height: 420 },
+      1400,
+    );
+    expect(appliedTooSoon).toBe(false);
+
+    // Frozen card in 600ms cooldown did NOT move
+    expect(engine.getNode("frozen-card")?.avoiding).toBe(false);
+    // Below card moved strictly downward (avoidTargetX unchanged at 350, avoidTargetY = 360 + 24 = 384)
+    expect(engine.getNode("below-card")?.avoiding).toBe(true);
+    expect(engine.getNode("below-card")?.avoidTargetX).toBe(350);
+    expect(engine.getNode("below-card")?.avoidTargetY).toBe(384);
+
+    // After 600ms cooldown expires (t=1750ms) and >= 500ms throttle elapsed, growth can move previously-frozen card downward
+    const applied2 = engine.requestStreamingGrowthAvoidance(
+      { candidateId: "streaming-card", x: 0, y: 0, width: 400, height: 420 },
+      1750,
+    );
+    expect(applied2).toBe(true);
+    expect(engine.getNode("frozen-card")?.avoidTargetX).toBe(0);
+    expect(engine.getNode("frozen-card")?.avoidTargetY).toBe(444);
+  });
+
+  it("preserves already-rotated Atlas macro graph pose when adding a new topic via loadGraph", () => {
+    const engine = new PhysicsEngine("atlas");
+    engine.loadGraph(
+      [
+        { id: "ws-0", x: 0, y: 0, radius: 14 },
+        { id: "ws-1", x: 200, y: 0, radius: 10 },
+      ],
+      [{ sourceId: "ws-0", targetId: "ws-1", weight: 1 }],
+    );
+
+    engine.rotateStep(0, 0, Math.PI / 2, 100);
+    const rotatedHx = engine.getNode("ws-1")?.hx ?? 0;
+    const rotatedHy = engine.getNode("ws-1")?.hy ?? 0;
+    expect(rotatedHx).toBeCloseTo(0, 4);
+    expect(rotatedHy).toBeCloseTo(200, 4);
+
+    // Adding a new topic calls loadGraph with original unrotated ws.x/ws.y for existing topics
+    engine.loadGraph(
+      [
+        { id: "ws-0", x: 0, y: 0, radius: 14 },
+        { id: "ws-1", x: 200, y: 0, radius: 10 },
+        { id: "ws-new", x: 100, y: 100, radius: 8 },
+      ],
+      [
+        { sourceId: "ws-0", targetId: "ws-1", weight: 1 },
+        { sourceId: "ws-0", targetId: "ws-new", weight: 0.3 },
+      ],
+    );
+
+    expect(engine.getNode("ws-1")?.hx).toBeCloseTo(rotatedHx, 4);
+    expect(engine.getNode("ws-1")?.hy).toBeCloseTo(rotatedHy, 4);
+  });
+
+  it("guards against NaN, Infinity, negative dt, and zoom <= 0 without producing NaN", () => {
+    const engine = new PhysicsEngine("atlas");
+    engine.loadGraph([{ id: "n1", x: 10, y: 20, radius: 10 }], []);
+
+    const badCam = { x: 0, y: 0, zoom: 0, vx: 0, vy: 0 };
+    const pointer = { x: 15, y: 25, velocityPxPerSec: 10, inside: true };
+
+    engine.step(Number.NaN, { nowMs: Number.NaN, camera: badCam, pointer });
+    engine.step(Number.POSITIVE_INFINITY, { nowMs: 100, camera: badCam, pointer });
+    engine.step(Number.NEGATIVE_INFINITY, { nowMs: 120, camera: { ...badCam, zoom: -2 }, pointer });
+    engine.step(-1, { nowMs: 140, camera: { ...badCam, zoom: Number.NaN }, pointer });
+    engine.step(1 / 60, { nowMs: 160, camera: badCam, pointer });
+
+    const n1 = engine.getNode("n1");
+    expect(Number.isFinite(n1?.px)).toBe(true);
+    expect(Number.isFinite(n1?.py)).toBe(true);
+    expect(Number.isFinite(n1?.vx)).toBe(true);
+    expect(Number.isFinite(n1?.vy)).toBe(true);
+    expect(Number.isFinite(n1?.ox)).toBe(true);
+    expect(Number.isFinite(n1?.oy)).toBe(true);
+  });
 });

@@ -1,5 +1,5 @@
 import type { TimelineTaskNode } from "@adhd-brainstorm/shared";
-import type { CSSProperties, PointerEvent } from "react";
+import { type CSSProperties, memo, type PointerEvent, useCallback } from "react";
 
 export interface TimelineTaskCardProps {
   readonly node: TimelineTaskNode;
@@ -18,7 +18,7 @@ const STATUS_LABELS = {
   done: "已完成",
 } as const;
 
-export function TimelineTaskCard({
+export const TimelineTaskCard = memo(function TimelineTaskCard({
   node,
   selected,
   dragging,
@@ -28,6 +28,13 @@ export function TimelineTaskCard({
   onToggleTaskStatus,
   onRegisterElement,
 }: TimelineTaskCardProps) {
+  const setArticleRef = useCallback(
+    (el: HTMLElement | null) => {
+      onRegisterElement(node.id, el as HTMLDivElement | null);
+    },
+    [node.id, onRegisterElement],
+  );
+
   const style: CSSProperties = {
     left: `${node.x}px`,
     top: `${node.y}px`,
@@ -36,7 +43,7 @@ export function TimelineTaskCard({
 
   return (
     <article
-      ref={(el) => onRegisterElement(node.id, el as HTMLDivElement | null)}
+      ref={setArticleRef}
       data-node-id={node.id}
       data-node-kind="timeline_task"
       className={[
@@ -128,4 +135,4 @@ export function TimelineTaskCard({
       </div>
     </article>
   );
-}
+});

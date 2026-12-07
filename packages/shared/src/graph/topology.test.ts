@@ -90,6 +90,27 @@ describe("graph topology & theme tokens", () => {
     expect(depths.get("isolated")).toBe(9);
   });
 
+  it("ignores edges with endpoints outside nodeIds in computeTopologicalDepths", () => {
+    const depths = computeTopologicalDepths(
+      ["hub", "n1", "n2"],
+      [
+        { sourceId: "hub", targetId: "n1" },
+        { sourceId: "n1", targetId: "ghost-node" },
+        { sourceId: "ghost-node", targetId: "n2" },
+        { sourceId: "external-a", targetId: "external-b" },
+      ],
+      "hub",
+    );
+
+    expect(Array.from(depths.keys())).toEqual(["hub", "n1", "n2"]);
+    expect(depths.has("ghost-node")).toBe(false);
+    expect(depths.has("external-a")).toBe(false);
+    expect(depths.get("hub")).toBe(0);
+    expect(depths.get("n1")).toBe(1);
+    // n2 is NOT reachable because the only path goes through excluded ghost-node
+    expect(depths.get("n2")).toBe(9);
+  });
+
   it("produces deterministic curve signs and staggered streaming phases", () => {
     expect(edgeCurveSign("A", "B")).toBe(edgeCurveSign("B", "A"));
     const phaseA = staggeredPhaseDelaySec("branch-1");

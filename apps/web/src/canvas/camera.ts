@@ -1,4 +1,4 @@
-import { clamp } from "./math.js";
+import { clamp, sanitizeZoom } from "./math.js";
 
 export interface CameraState {
   x: number;
@@ -34,20 +34,36 @@ export const DEFAULT_CAMERA_INERTIA: CameraInertiaParams = {
 };
 
 export function createCamera(x = 0, y = 0, zoom = 1): CameraState {
-  return { x, y, zoom, vx: 0, vy: 0 };
+  return {
+    x: Number.isFinite(x) ? x : 0,
+    y: Number.isFinite(y) ? y : 0,
+    zoom: sanitizeZoom(zoom, 1),
+    vx: 0,
+    vy: 0,
+  };
 }
 
 export function worldToScreen(cam: Readonly<CameraState>, wx: number, wy: number): Point2D {
+  const safeZoom = sanitizeZoom(cam.zoom, 1);
+  const cx = Number.isFinite(cam.x) ? cam.x : 0;
+  const cy = Number.isFinite(cam.y) ? cam.y : 0;
+  const x = Number.isFinite(wx) ? wx : 0;
+  const y = Number.isFinite(wy) ? wy : 0;
   return {
-    x: wx * cam.zoom + cam.x,
-    y: wy * cam.zoom + cam.y,
+    x: x * safeZoom + cx,
+    y: y * safeZoom + cy,
   };
 }
 
 export function screenToWorld(cam: Readonly<CameraState>, sx: number, sy: number): Point2D {
+  const safeZoom = sanitizeZoom(cam.zoom, 1);
+  const cx = Number.isFinite(cam.x) ? cam.x : 0;
+  const cy = Number.isFinite(cam.y) ? cam.y : 0;
+  const x = Number.isFinite(sx) ? sx : 0;
+  const y = Number.isFinite(sy) ? sy : 0;
   return {
-    x: (sx - cam.x) / cam.zoom,
-    y: (sy - cam.y) / cam.zoom,
+    x: (x - cx) / safeZoom,
+    y: (y - cy) / safeZoom,
   };
 }
 
@@ -62,10 +78,19 @@ export function zoomAtPoint(
   minZoom: number,
   maxZoom: number,
 ): number {
-  const nextZoom = clamp(cam.zoom * scaleFactor, minZoom, maxZoom);
-  const actualFactor = nextZoom / cam.zoom;
-  cam.x = screenX - (screenX - cam.x) * actualFactor;
-  cam.y = screenY - (screenY - cam.y) * actualFactor;
+  const safeMin = sanitizeZoom(minZoom, 1e-4);
+  const safeMax = Math.max(safeMin, sanitizeZoom(maxZoom, safeMin));
+  const safeZoom = sanitizeZoom(cam.zoom, 1);
+  const safeScale = Number.isFinite(scaleFactor) && scaleFactor > 0 ? scaleFactor : 1;
+  const safeSx = Number.isFinite(screenX) ? screenX : 0;
+  const safeSy = Number.isFinite(screenY) ? screenY : 0;
+  const cx = Number.isFinite(cam.x) ? cam.x : 0;
+  const cy = Number.isFinite(cam.y) ? cam.y : 0;
+
+  const nextZoom = clamp(safeZoom * safeScale, safeMin, safeMax);
+  const actualFactor = nextZoom / safeZoom;
+  cam.x = safeSx - (safeSx - cx) * actualFactor;
+  cam.y = safeSy - (safeSy - cy) * actualFactor;
   cam.zoom = nextZoom;
   return nextZoom;
 }
@@ -112,12 +137,23 @@ export function stepCameraInertia(
   dtSec: number,
   params: CameraInertiaParams = DEFAULT_CAMERA_INERTIA,
 ): boolean {
+  if (!Number.isFinite(dtSec) || dtSec <= 0) {
+    return false;
+  }
+  if (!Number.isFinite(cam.vx) || !Number.isFinite(cam.vy)) {
+    cam.vx = 0;
+    cam.vy = 0;
+    return false;
+  }
   if (cam.vx === 0 && cam.vy === 0) {
     return false;
   }
-  const decay = Math.exp(-dtSec / params.tauPanSec);
-  cam.x += cam.vx * dtSec;
-  cam.y += cam.vy * dtSec;
+  const safeDt = Math.min(dtSec, 0.25);
+  const safeTau =
+    Number.isFinite(params.tauPanSec) && params.tauPanSec > 0 ? params.tauPanSec : 0.35;
+  const decay = Math.exp(-safeDt / safeTau);
+  cam.x = (Number.isFinite(cam.x) ? cam.x : 0) + cam.vx * safeDt;
+  cam.y = (Number.isFinite(cam.y) ? cam.y : 0) + cam.vy * safeDt;
   cam.vx *= decay;
   cam.vy *= decay;
 
@@ -141,12 +177,19 @@ export function fitBoundsToCamera(
   viewportHeight: number,
   preferredZoom = 0.78,
 ): CameraState {
-  const centerX = (bounds.minX + bounds.maxX) / 2;
-  const centerY = (bounds.minY + bounds.maxY) / 2;
+  const safeZoom = sanitizeZoom(preferredZoom, 0.78);
+  const minX = Number.isFinite(bounds.minX) ? bounds.minX : 0;
+  const maxX = Number.isFinite(bounds.maxX) ? bounds.maxX : minX;
+  const minY = Number.isFinite(bounds.minY) ? bounds.minY : 0;
+  const maxY = Number.isFinite(bounds.maxY) ? bounds.maxY : minY;
+  const vw = Number.isFinite(viewportWidth) ? viewportWidth : 1280;
+  const vh = Number.isFinite(viewportHeight) ? viewportHeight : 800;
+  const centerX = (minX + maxX) / 2;
+  const centerY = (minY + maxY) / 2;
   return {
-    x: viewportWidth / 2 - centerX * preferredZoom,
-    y: viewportHeight / 2 - centerY * preferredZoom,
-    zoom: preferredZoom,
+    x: vw / 2 - centerX * safeZoom,
+    y: vh / 2 - centerY * safeZoom,
+    zoom: safeZoom,
     vx: 0,
     vy: 0,
   };

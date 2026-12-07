@@ -1,5 +1,5 @@
 import type { NoteNode } from "@adhd-brainstorm/shared";
-import type { CSSProperties, PointerEvent } from "react";
+import { type CSSProperties, memo, type PointerEvent, useCallback } from "react";
 
 export interface NoteCardProps {
   readonly node: NoteNode;
@@ -13,7 +13,7 @@ export interface NoteCardProps {
   readonly onRegisterElement: (nodeId: string, element: HTMLDivElement | null) => void;
 }
 
-export function NoteCard({
+export const NoteCard = memo(function NoteCard({
   node,
   selected,
   dragging,
@@ -24,6 +24,13 @@ export function NoteCard({
   onUpdateNote,
   onRegisterElement,
 }: NoteCardProps) {
+  const setArticleRef = useCallback(
+    (el: HTMLElement | null) => {
+      onRegisterElement(node.id, el as HTMLDivElement | null);
+    },
+    [node.id, onRegisterElement],
+  );
+
   const style: CSSProperties = {
     left: `${node.x}px`,
     top: `${node.y}px`,
@@ -32,7 +39,7 @@ export function NoteCard({
 
   return (
     <article
-      ref={(el) => onRegisterElement(node.id, el as HTMLDivElement | null)}
+      ref={setArticleRef}
       data-node-id={node.id}
       data-node-kind="note"
       className={[
@@ -63,6 +70,12 @@ export function NoteCard({
           placeholder="标题"
           onFocus={() => onFocusChange(node.id, true)}
           onBlur={() => onFocusChange(node.id, false)}
+          onKeyDown={(e) => {
+            if (e.key === "Escape") {
+              e.stopPropagation();
+              e.currentTarget.blur();
+            }
+          }}
           onChange={(e) => onUpdateNote(node.id, { title: e.target.value })}
         />
         <textarea
@@ -72,6 +85,12 @@ export function NoteCard({
           placeholder="写点什么…"
           onFocus={() => onFocusChange(node.id, true)}
           onBlur={() => onFocusChange(node.id, false)}
+          onKeyDown={(e) => {
+            if (e.key === "Escape") {
+              e.stopPropagation();
+              e.currentTarget.blur();
+            }
+          }}
           onChange={(e) => onUpdateNote(node.id, { content: e.target.value })}
         />
       </div>
@@ -88,4 +107,4 @@ export function NoteCard({
       </div>
     </article>
   );
-}
+});

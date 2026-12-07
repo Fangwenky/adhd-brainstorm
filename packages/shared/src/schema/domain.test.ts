@@ -169,4 +169,142 @@ describe("shared domain schema contracts", () => {
     expect(summary.length).toBe(16);
     expect(summary.endsWith("…")).toBe(true);
   });
+
+  it("falls back to prompt for summary when AI branch content is empty", () => {
+    const node = createAiBranchNode({
+      id: "empty-content",
+      workspaceId: "ws-1",
+      prompt: "为什么新奇感会提升启动动机？",
+      content: "",
+    });
+    expect(node.summary).toBe("为什么新奇感会提升启动动机？");
+  });
+
+  it("clamps createTimelineTaskItem ratios strictly within startRatio <= 0.95 and endRatio <= 1", () => {
+    const atEnd = createTimelineTaskItem({
+      id: "t-end",
+      title: "收尾",
+      startRatio: 0.99,
+      endRatio: 1.5,
+    });
+    expect(atEnd.startRatio).toBeLessThanOrEqual(0.95);
+    expect(atEnd.endRatio).toBeLessThanOrEqual(1);
+    expect(atEnd.endRatio).toBeGreaterThan(atEnd.startRatio);
+
+    const inverted = createTimelineTaskItem({
+      id: "t-inv",
+      title: "倒置区间",
+      startRatio: 0.7,
+      endRatio: 0.2,
+    });
+    expect(inverted.startRatio).toBe(0.7);
+    expect(inverted.endRatio).toBeGreaterThan(inverted.startRatio);
+    expect(inverted.endRatio).toBeLessThanOrEqual(1);
+
+    const nonFinite = createTimelineTaskItem({
+      id: "t-nan",
+      title: "非法数值",
+      startRatio: Number.NaN,
+      endRatio: Number.POSITIVE_INFINITY,
+    });
+    expect(Number.isFinite(nonFinite.startRatio)).toBe(true);
+    expect(Number.isFinite(nonFinite.endRatio)).toBe(true);
+    expect(nonFinite.startRatio).toBeLessThanOrEqual(0.95);
+    expect(nonFinite.endRatio).toBeLessThanOrEqual(1);
+  });
+
+  it("rejects malformed nodes, edges, and source selections in runtime guards", () => {
+    const validBranch = createAiBranchNode({
+      id: "node-1",
+      workspaceId: "ws-1",
+      prompt: "Prompt",
+      parentId: "parent-1",
+      sourceSelection: createSourceSelection({
+        sourceNodeId: "parent-1",
+        quote: "quote",
+        startOffset: 0,
+        endOffset: 5,
+      }),
+    });
+    const validTimeline = createTimelineTaskNode({
+      id: "tl-1",
+      workspaceId: "ws-1",
+      title: "Tasks",
+      timeline: {
+        items: [
+          createTimelineTaskItem({ id: "i-1", title: "Item", startRatio: 0.1, endRatio: 0.5 }),
+        ],
+      },
+    });
+    const validEdge = createCanvasEdge({
+      id: "e-1",
+      workspaceId: "ws-1",
+      sourceNodeId: "a",
+      targetNodeId: "b",
+      kind: "branch",
+    });
+
+    expect(isCanvasNode(validBranch)).toBe(true);
+    expect(isCanvasNode(validTimeline)).toBe(true);
+    expect(isCanvasEdge(validEdge)).toBe(true);
+
+    // Arrays & primitives must fail
+    expect(isCanvasNode([])).toBe(false);
+    expect(isCanvasEdge([])).toBe(false);
+    expect(isSourceSelection([])).toBe(false);
+    expect(isCanvasNode(null)).toBe(false);
+
+    // Non-finite numeric coords & missing required base fields must fail
+    expect(isCanvasNode({ ...validBranch, x: Number.NaN })).toBe(false);
+    expect(isCanvasNode({ ...validBranch, y: Number.POSITIVE_INFINITY })).toBe(false);
+    expect(isCanvasNode({ ...validBranch, width: 0 })).toBe(false);
+    expect(isCanvasNode({ ...validBranch, collapsed: "no" })).toBe(false);
+    expect(isCanvasNode({ ...validBranch, summary: undefined })).toBe(false);
+
+    // Mismatched sourceSelection.sourceNodeId !== parentId must fail
+    expect(
+      isCanvasNode({
+        ...validBranch,
+        parentId: "different-parent",
+      }),
+    ).toBe(false);
+
+    // Malformed aiMeta must fail
+    expect(
+      isCanvasNode({
+        ...validBranch,
+        aiMeta: { ...validBranch.aiMeta, status: "unknown-status" },
+      }),
+    ).toBe(false);
+    expect(isCanvasNode({ ...validBranch, aiMeta: [] })).toBe(false);
+
+    // Malformed timeline substructure must fail
+    expect(
+      isCanvasNode({
+        ...validTimeline,
+        timeline: { ...validTimeline.timeline, items: [{ id: "bad", title: "x" }] },
+      }),
+    ).toBe(false);
+    expect(
+      isCanvasNode({
+        ...validTimeline,
+        timeline: { ...validTimeline.timeline, nowRatio: Number.NaN },
+      }),
+    ).toBe(false);
+
+    // Non-finite offsets in SourceSelection must fail
+    expect(
+      isSourceSelection({
+        sourceNodeId: "node-a",
+        quote: "ok",
+        startOffset: Number.NaN,
+        endOffset: 5,
+      }),
+    ).toBe(false);
+
+    // Empty edge endpoints & non-finite timestamps must fail
+    expect(isCanvasEdge({ ...validEdge, sourceNodeId: "   " })).toBe(false);
+    expect(isCanvasEdge({ ...validEdge, targetNodeId: "" })).toBe(false);
+    expect(isCanvasEdge({ ...validEdge, createdAt: Number.NaN })).toBe(false);
+  });
 });

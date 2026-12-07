@@ -1,5 +1,5 @@
 import { MOTION_TOKENS, type PortalFlipConfig, type SpringConfig } from "@adhd-brainstorm/shared";
-import { clamp, lerp, smoothstep } from "./math.js";
+import { clamp, lerp, sanitizeDt, smoothstep } from "./math.js";
 
 export type PortalMode = "atlas" | "entering" | "workspace" | "exiting";
 export type PortalTransitionStyle = "portal" | "classic180";
@@ -33,14 +33,74 @@ export interface PortalStepResult {
   readonly pressFactor: number;
   readonly justLandedNodeId: string | null;
   readonly justEnteredNodeId: string | null;
+  readonly clearedPressNodeId: string | null;
 }
+
+/**
+ * Exact closed-form integration step for a 1D damped harmonic oscillator
+ * `m x'' + c x' + k (x - target) = 0`.
+ * Eliminates numerical Euler damping so spring settling matches exact analytical budgets.
+ */
+function stepAnalyticalSpring(
+  value: number,
+  velocity: number,
+  target: number,
+  spring: Readonly<SpringConfig>,
+  dtSec: number,
+): readonly [number, number] {
+  if (!Number.isFinite(dtSec) || dtSec <= 0) {
+    return [value, velocity];
+  }
+  const m = Number.isFinite(spring.m) && spring.m > 0 ? spring.m : 1;
+  const k = Number.isFinite(spring.k) && spring.k > 0 ? spring.k : 170;
+  const c = Number.isFinite(spring.c) && spring.c >= 0 ? spring.c : 26;
+
+  const x0 = value - target;
+  const wn = Math.sqrt(k / m);
+  const zeta = c / (2 * Math.sqrt(k * m));
+
+  let x: number;
+  let nextV: number;
+
+  if (zeta < 1 - 1e-6) {
+    const wd = wn * Math.sqrt(1 - zeta * zeta);
+    const decay = Math.exp(-zeta * wn * dtSec);
+    const cos = Math.cos(wd * dtSec);
+    const sin = Math.sin(wd * dtSec);
+    const a = x0;
+    const b = (velocity + zeta * wn * x0) / wd;
+    x = decay * (a * cos + b * sin);
+    nextV = decay * ((-zeta * wn * a + wd * b) * cos + (-zeta * wn * b - wd * a) * sin);
+  } else if (zeta > 1 + 1e-6) {
+    const r = Math.sqrt(zeta * zeta - 1);
+    const r1 = -wn * (zeta - r);
+    const r2 = -wn * (zeta + r);
+    const c1 = (velocity - r2 * x0) / (r1 - r2);
+    const c2 = x0 - c1;
+    const e1 = Math.exp(r1 * dtSec);
+    const e2 = Math.exp(r2 * dtSec);
+    x = c1 * e1 + c2 * e2;
+    nextV = c1 * r1 * e1 + c2 * r2 * e2;
+  } else {
+    const decay = Math.exp(-wn * dtSec);
+    const a = x0;
+    const b = velocity + wn * x0;
+    x = decay * (a + b * dtSec);
+    nextV = decay * (b - wn * (a + b * dtSec));
+  }
+
+  return [target + x, nextV];
+}
+
+const PORTAL_SETTLE_POSITION_EPS = 0.01;
+const PORTAL_SETTLE_VELOCITY_EPS = 0.15;
 
 /**
  * Pure deterministic Portal Flip state machine (Designer spec §3).
  *
  * Single `{ progress, velocity }` spring source:
- * - Forward enter: 90ms press anticipation, then spring (k=170, c=26) from p=0 -> 1
- * - Exit: spring (k=200, c=28) from p -> 0
+ * - Forward enter: 90ms press anticipation, then spring (k=170, c=26) from p=0 -> 1 (<= 600ms total)
+ * - Exit: spring (k=200, c=28) from p -> 0 (<= 480ms total)
  * - Mid-flight interruption & reversal: updates target while preserving current progress & velocity
  * - Reduced motion: 140ms linear cross-fade with zero rotation/scale/clip-path
  * - Supports `?lab=1` comparison between Portal Flip (56° relay) and 180° flip
@@ -53,11 +113,11 @@ export class PortalFlipController {
   private activeNodeId: string | null = null;
   private pressUntilMs = 0;
   private pressActive = false;
+  private pendingClearedPressNodeId: string | null = null;
   private style: PortalTransitionStyle = "portal";
   private reducedMotion = false;
   private springs: PortalSprings;
   private readonly config: PortalFlipConfig;
-  private readonly fixedHz: number;
 
   constructor(
     options?: Partial<{
@@ -79,7 +139,6 @@ export class PortalFlipController {
     };
     this.reducedMotion = options?.reducedMotion ?? false;
     this.style = options?.style ?? "portal";
-    this.fixedHz = options?.fixedHz ?? MOTION_TOKENS.network.fixedHz;
   }
 
   getMode(): PortalMode {
@@ -106,6 +165,10 @@ export class PortalFlipController {
     return this.reducedMotion;
   }
 
+  isPressActive(): boolean {
+    return this.pressActive;
+  }
+
   setStyle(style: PortalTransitionStyle): void {
     this.style = style;
   }
@@ -127,7 +190,9 @@ export class PortalFlipController {
   }
 
   startEnter(nodeId: string, nowMs: number): void {
-    if (this.mode === "workspace" && this.activeNodeId === nodeId) {
+    const safeNow = Number.isFinite(nowMs) ? nowMs : 0;
+
+    if ((this.mode === "workspace" || this.mode === "entering") && this.activeNodeId === nodeId) {
       return;
     }
 
@@ -139,6 +204,10 @@ export class PortalFlipController {
       return;
     }
 
+    if (this.pressActive && this.activeNodeId && this.activeNodeId !== nodeId) {
+      this.pendingClearedPressNodeId = this.activeNodeId;
+    }
+
     this.activeNodeId = nodeId;
     this.mode = "entering";
     this.target = 1;
@@ -147,10 +216,10 @@ export class PortalFlipController {
 
     if (this.reducedMotion) {
       this.pressActive = false;
-      this.pressUntilMs = nowMs;
+      this.pressUntilMs = safeNow;
     } else {
       this.pressActive = true;
-      this.pressUntilMs = nowMs + this.config.pressDelayMs;
+      this.pressUntilMs = safeNow + this.config.pressDelayMs;
     }
   }
 
@@ -164,35 +233,43 @@ export class PortalFlipController {
     this.progress = 1;
     this.velocity = 0;
     this.pressActive = false;
+    this.pendingClearedPressNodeId = null;
   }
 
   /**
    * Starts exit back to Atlas.
    * Works cleanly both from settled `workspace` AND mid-flight `entering` (smooth reversal).
+   * Returns the canceled press node ID if canceled during the 90ms preparation phase.
    */
-  startExit(): void {
+  startExit(): string | null {
     if (this.mode === "atlas") {
-      return;
+      return null;
     }
     if (this.mode === "entering" && this.pressActive) {
-      // Canceled during press anticipation before motion even began.
+      // Canceled during press anticipation before motion even began: record node to clear press state.
+      const canceledId = this.activeNodeId;
+      this.pendingClearedPressNodeId = canceledId;
       this.pressActive = false;
       this.progress = 0;
       this.velocity = 0;
       this.target = 0;
       this.mode = "atlas";
       this.activeNodeId = null;
-      return;
+      return canceledId;
     }
     this.pressActive = false;
     this.mode = "exiting";
     this.target = 0;
+    return null;
   }
 
   step(dtSec: number, nowMs: number): PortalStepResult {
-    const safeDt = clamp(dtSec, 0, MOTION_TOKENS.network.maxDtSec);
+    const safeDt = sanitizeDt(dtSec, MOTION_TOKENS.network.maxDtSec);
+    const safeNow = Number.isFinite(nowMs) ? nowMs : 0;
     let justLandedNodeId: string | null = null;
     let justEnteredNodeId: string | null = null;
+    const clearedPressNodeId = this.pendingClearedPressNodeId;
+    this.pendingClearedPressNodeId = null;
 
     if (this.mode === "atlas" || this.mode === "workspace") {
       return {
@@ -201,12 +278,13 @@ export class PortalFlipController {
         pressFactor: 0,
         justLandedNodeId,
         justEnteredNodeId,
+        clearedPressNodeId,
       };
     }
 
     if (this.pressActive) {
-      if (nowMs < this.pressUntilMs) {
-        const elapsed = this.config.pressDelayMs - (this.pressUntilMs - nowMs);
+      if (safeNow < this.pressUntilMs) {
+        const elapsed = this.config.pressDelayMs - (this.pressUntilMs - safeNow);
         const t = clamp(elapsed / Math.max(1, this.config.pressDelayMs), 0, 1);
         // Ease-out press anticipation (node shrinks toward 0.92x).
         const pressFactor = 1 - (1 - t) * (1 - t);
@@ -216,6 +294,7 @@ export class PortalFlipController {
           pressFactor,
           justLandedNodeId,
           justEnteredNodeId,
+          clearedPressNodeId,
         };
       }
       this.pressActive = false;
@@ -226,23 +305,23 @@ export class PortalFlipController {
       const direction = this.target === 1 ? 1 : -1;
       this.progress = clamp(this.progress + (direction * safeDt) / durationSec, 0, 1);
       this.velocity = 0;
-    } else {
+    } else if (safeDt > 0) {
       const spring = this.target === 1 ? this.springs.enter : this.springs.exit;
-      const h = 1 / this.fixedHz;
-      let remaining = safeDt;
-      while (remaining > 1e-7) {
-        const stepDt = Math.min(h, remaining);
-        const accel =
-          (-spring.k * (this.progress - this.target) - spring.c * this.velocity) / spring.m;
-        this.velocity += accel * stepDt;
-        this.progress += this.velocity * stepDt;
-        remaining -= stepDt;
-      }
+      const [nextP, nextV] = stepAnalyticalSpring(
+        this.progress,
+        this.velocity,
+        this.target,
+        spring,
+        safeDt,
+      );
+      this.progress = nextP;
+      this.velocity = nextV;
     }
 
     const settled = this.reducedMotion
       ? (this.target === 1 && this.progress >= 1) || (this.target === 0 && this.progress <= 0)
-      : Math.abs(this.progress - this.target) < 0.001 && Math.abs(this.velocity) < 0.01;
+      : Math.abs(this.progress - this.target) <= PORTAL_SETTLE_POSITION_EPS &&
+        Math.abs(this.velocity) <= PORTAL_SETTLE_VELOCITY_EPS;
 
     if (settled && this.target === 1 && this.mode === "entering") {
       this.progress = 1;
@@ -263,6 +342,7 @@ export class PortalFlipController {
       pressFactor: 0,
       justLandedNodeId,
       justEnteredNodeId,
+      clearedPressNodeId,
     };
   }
 
@@ -273,8 +353,14 @@ export class PortalFlipController {
     viewportWidth: number,
     viewportHeight: number,
   ): PortalVisualState {
+    const safeX = Number.isFinite(nodeScreenX) ? nodeScreenX : 0;
+    const safeY = Number.isFinite(nodeScreenY) ? nodeScreenY : 0;
+    const safeR = Number.isFinite(nodeScreenRadius) ? Math.max(0, nodeScreenRadius) : 12;
+    const safeVw = Number.isFinite(viewportWidth) ? Math.max(1, viewportWidth) : 1280;
+    const safeVh = Number.isFinite(viewportHeight) ? Math.max(1, viewportHeight) : 800;
+
     const p = clamp(this.progress, 0, 1);
-    const origin = `${nodeScreenX.toFixed(1)}px ${nodeScreenY.toFixed(1)}px`;
+    const origin = `${safeX.toFixed(1)}px ${safeY.toFixed(1)}px`;
 
     if (this.mode === "atlas") {
       return {
@@ -355,10 +441,10 @@ export class PortalFlipController {
 
     // Default frozen Portal Flip: 0° -> +28° handed off to -28° -> 0° + circular portal anchored at node
     const s = smoothstep(0.25, 1, p);
-    const screenDiag = Math.hypot(viewportWidth, viewportHeight);
+    const screenDiag = Math.hypot(safeVw, safeVh);
     const portalRadius = Math.max(
-      nodeScreenRadius * atlasDiveScale,
-      lerp(nodeScreenRadius, screenDiag, smoothstep(0.2, 0.9, p)),
+      safeR * atlasDiveScale,
+      lerp(safeR, screenDiag, smoothstep(0.2, 0.9, p)),
     );
 
     return {
@@ -372,9 +458,145 @@ export class PortalFlipController {
       workspaceRotateYDeg: -this.config.flipDeg * (1 - s),
       workspaceScale: 0.92 + 0.08 * s,
       atlasDiveScale,
-      portalClipPath: `circle(${portalRadius.toFixed(1)}px at ${nodeScreenX.toFixed(1)}px ${nodeScreenY.toFixed(1)}px)`,
+      portalClipPath: `circle(${portalRadius.toFixed(1)}px at ${safeX.toFixed(1)}px ${safeY.toFixed(1)}px)`,
       transformOrigin: origin,
       clearTransforms: false,
     };
+  }
+}
+
+/**
+ * Child-workspace pinch-out over-pull rubber spring controller (k=260, c=32).
+ * Rebounds smoothly to 0 when the pinch gesture ends or after 150ms without pinch input,
+ * hiding the "继续捏合 · 松开返回总图谱" hint banner automatically.
+ */
+export class OverPullController {
+  private value = 0;
+  private velocity = 0;
+  private lastInputAtMs = -Infinity;
+  private rebounding = false;
+  private readonly spring: SpringConfig;
+  private readonly idleReleaseMs: number;
+  private readonly hintThreshold: number;
+  private readonly commitThreshold: number;
+
+  constructor(
+    options?: Partial<{
+      spring: SpringConfig;
+      idleReleaseMs: number;
+      hintThreshold: number;
+      commitThreshold: number;
+    }>,
+  ) {
+    this.spring = options?.spring ?? { ...MOTION_TOKENS.springs.rubber };
+    this.idleReleaseMs = options?.idleReleaseMs ?? 150;
+    this.hintThreshold = options?.hintThreshold ?? MOTION_TOKENS.portal.overPullHintThreshold;
+    this.commitThreshold = options?.commitThreshold ?? MOTION_TOKENS.portal.overPullCommitThreshold;
+  }
+
+  getValue(): number {
+    return this.value;
+  }
+
+  getVelocity(): number {
+    return this.velocity;
+  }
+
+  getHintOpacity(): number {
+    return smoothstep(this.hintThreshold, 0.2, this.value);
+  }
+
+  /**
+   * Adds positive pinch-out over-pull delta. Returns true if the commit threshold is reached.
+   */
+  addInput(delta: number, nowMs: number): boolean {
+    if (!Number.isFinite(delta) || delta <= 0) {
+      return false;
+    }
+    const safeNow = Number.isFinite(nowMs) ? nowMs : 0;
+    this.value += delta;
+    this.velocity = 0;
+    this.lastInputAtMs = safeNow;
+    this.rebounding = false;
+    if (this.value >= this.commitThreshold) {
+      this.reset();
+      return true;
+    }
+    return false;
+  }
+
+  /**
+   * Reduces over-pull immediately when user pinches back inward.
+   */
+  relieve(amount = 0.04): void {
+    if (!Number.isFinite(amount) || amount <= 0) {
+      return;
+    }
+    this.value = Math.max(0, this.value - amount);
+    if (this.value === 0) {
+      this.velocity = 0;
+      this.rebounding = false;
+    }
+  }
+
+  /**
+   * Marks the pinch gesture as ended so the rubber spring immediately rebounds toward 0.
+   */
+  endGesture(): void {
+    if (this.value > 0) {
+      this.rebounding = true;
+    }
+  }
+
+  reset(): void {
+    this.value = 0;
+    this.velocity = 0;
+    this.lastInputAtMs = -Infinity;
+    this.rebounding = false;
+  }
+
+  step(dtSec: number, nowMs: number, reducedMotion = false): number {
+    const safeDt = sanitizeDt(dtSec, MOTION_TOKENS.network.maxDtSec);
+    const safeNow = Number.isFinite(nowMs) ? nowMs : 0;
+
+    if (this.value <= 0 && Math.abs(this.velocity) <= 1e-4) {
+      this.value = 0;
+      this.velocity = 0;
+      this.rebounding = false;
+      return 0;
+    }
+
+    if (!this.rebounding && safeNow - this.lastInputAtMs >= this.idleReleaseMs) {
+      this.rebounding = true;
+    }
+
+    if (!this.rebounding) {
+      return this.value;
+    }
+
+    if (reducedMotion) {
+      this.reset();
+      return 0;
+    }
+
+    if (safeDt > 0) {
+      const [nextVal, nextVel] = stepAnalyticalSpring(
+        this.value,
+        this.velocity,
+        0,
+        this.spring,
+        safeDt,
+      );
+      this.value = Math.max(0, nextVal);
+      this.velocity = nextVal <= 0 ? 0 : nextVel;
+    }
+
+    if (this.value < 1e-3 && Math.abs(this.velocity) < 1e-2) {
+      this.value = 0;
+      this.velocity = 0;
+      this.rebounding = false;
+    }
+
+    return this.value;
   }
 }

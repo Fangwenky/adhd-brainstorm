@@ -1,13 +1,16 @@
 import { describe, expect, it } from "vitest";
+import { atlasNodeHitRadius } from "../components/SpatialApp.js";
 import {
   computeReleaseVelocity,
   createCamera,
+  fitBoundsToCamera,
   screenToWorld,
   stepCameraInertia,
   worldToScreen,
   zoomAtPoint,
 } from "./camera.js";
 import { classifyPointerGesture, classifySafariGesture, classifyWheelGesture } from "./gestures.js";
+import { clamp, sanitizeDt, sanitizeZoom } from "./math.js";
 
 describe("Camera transforms & Gesture classifier", () => {
   it("round-trips world <-> screen coordinates accurately", () => {
@@ -104,5 +107,53 @@ describe("Camera transforms & Gesture classifier", () => {
     const safari = classifySafariGesture(1.0, 1.25, 10, 25);
     expect(safari.scaleFactor).toBeCloseTo(1.25, 6);
     expect(safari.rotationDeltaRad).toBeCloseTo((15 * Math.PI) / 180, 6);
+  });
+
+  it("guards clamp, camera transforms, zoomAtPoint, and inertia against NaN, Infinity, and zoom <= 0", () => {
+    expect(clamp(Number.NaN, 0, 10)).toBe(0);
+    expect(clamp(Number.POSITIVE_INFINITY, 0, 10)).toBe(10);
+    expect(clamp(Number.NEGATIVE_INFINITY, 0, 10)).toBe(0);
+    expect(sanitizeDt(Number.NaN, 0.05)).toBe(0);
+    expect(sanitizeDt(Number.POSITIVE_INFINITY, 0.05)).toBe(0);
+    expect(sanitizeDt(-0.2, 0.05)).toBe(0);
+    expect(sanitizeZoom(0)).toBeGreaterThan(0);
+    expect(sanitizeZoom(-5)).toBeGreaterThan(0);
+    expect(sanitizeZoom(Number.NaN)).toBe(1);
+
+    const zeroZoomCam = { x: 100, y: 50, zoom: 0, vx: 100, vy: 100 };
+    const worldPt = screenToWorld(zeroZoomCam, 200, 150);
+    expect(Number.isFinite(worldPt.x)).toBe(true);
+    expect(Number.isFinite(worldPt.y)).toBe(true);
+
+    const screenPt = worldToScreen({ ...zeroZoomCam, zoom: -3 }, 10, 20);
+    expect(Number.isFinite(screenPt.x)).toBe(true);
+    expect(Number.isFinite(screenPt.y)).toBe(true);
+
+    const zoomed = zoomAtPoint(zeroZoomCam, 300, 200, Number.NaN, 0.08, 2.5);
+    expect(Number.isFinite(zoomed)).toBe(true);
+    expect(zoomed).toBeGreaterThanOrEqual(0.08);
+    expect(Number.isFinite(zeroZoomCam.x)).toBe(true);
+    expect(Number.isFinite(zeroZoomCam.y)).toBe(true);
+
+    expect(stepCameraInertia(zeroZoomCam, Number.NaN)).toBe(false);
+    expect(stepCameraInertia(zeroZoomCam, Number.POSITIVE_INFINITY)).toBe(false);
+    expect(stepCameraInertia(zeroZoomCam, -0.1)).toBe(false);
+    expect(Number.isFinite(zeroZoomCam.x)).toBe(true);
+    expect(Number.isFinite(zeroZoomCam.vx)).toBe(true);
+
+    const fit = fitBoundsToCamera(
+      { minX: 0, minY: 0, maxX: 100, maxY: 100 },
+      1280,
+      800,
+      Number.NaN,
+    );
+    expect(Number.isFinite(fit.zoom)).toBe(true);
+    expect(fit.zoom).toBeGreaterThan(0);
+  });
+
+  it("aligns macro graph hit radius with sub-linear visual radius Math.max(r * sqrt(zoom) + 6, 14)", () => {
+    expect(atlasNodeHitRadius(10, 4)).toBeCloseTo(10 * Math.sqrt(4) + 6, 6);
+    expect(atlasNodeHitRadius(10, 0.25)).toBe(14);
+    expect(atlasNodeHitRadius(16, 0.64)).toBeCloseTo(16 * Math.sqrt(0.64) + 6, 6);
   });
 });

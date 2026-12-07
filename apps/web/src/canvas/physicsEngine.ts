@@ -6,7 +6,7 @@ import {
 } from "@adhd-brainstorm/shared";
 import type { CameraState, Point2D } from "./camera.js";
 import { worldToScreen } from "./camera.js";
-import { clamp, lerp } from "./math.js";
+import { clamp, lerp, sanitizeDt, sanitizeZoom } from "./math.js";
 
 export type PhysicsSimulationMode = "atlas" | "workspace_far" | "workspace_near_mid";
 
@@ -27,7 +27,10 @@ export interface PhysicsEdgeInput {
 
 export interface PhysicsNodeState {
   readonly id: string;
-  /** Anchor (home) position in world coordinates. */
+  /** True unrotated world coordinates (never polluted by child far-LOD rotation). */
+  baseX: number;
+  baseY: number;
+  /** Anchor (home) position in world coordinates (may be rotated in Atlas / far LOD). */
   hx: number;
   hy: number;
   /** Transient simulated position in world coordinates (never pushed into React state at 60fps). */
@@ -72,9 +75,21 @@ export interface AvoidanceRequest {
   readonly y: number;
   readonly width: number;
   readonly height: number;
+  /** Optional transaction key so multi-card spawns share a single movedOnce set. */
+  readonly transactionId?: string;
+}
+
+export interface SettledNodePosition {
+  readonly id: string;
+  readonly x: number;
+  readonly y: number;
 }
 
 const AVOID_GAP_PX = 24;
+
+function finiteOr(value: number, fallback = 0): number {
+  return Number.isFinite(value) ? value : fallback;
+}
 
 /**
  * Displacement-coupled spring network physics engine & near-view stability guard (Designer §4.5 & §5).
@@ -84,9 +99,11 @@ const AVOID_GAP_PX = 24;
  * - Uses 120Hz fixed-timestep accumulator (`dt` clamped to <= 50ms) for unconditional stability.
  * - Spring physics runs ONLY in `atlas` and `workspace_far` modes.
  * - In `workspace_near_mid`, spring forces are strictly zero (zero drift/wobble while reading/editing).
- * - Collision avoidance respects frozen card set (selecting/editing/hovering/selected/reading),
- *   defers until 600ms after selection clears, pushes each non-frozen card at most once with
- *   critically damped `avoid` spring (k=210, c=29, ζ=1.00, 0% overshoot).
+ * - Child far-LOD rotation never mutates true unrotated `baseX/baseY` coordinates.
+ * - Collision avoidance respects frozen card set (selecting/editing/hovering/selected/reading + 600ms cooldown),
+ *   defers until 600ms after selection clears, pushes each non-frozen card at most once per branching
+ *   batch with critically damped `avoid` spring (k=210, c=29, ζ=1.00, 0% overshoot), and returns settled
+ *   coordinates from `step()` so callers persist them once.
  */
 export class PhysicsEngine {
   private mode: PhysicsSimulationMode;
@@ -108,9 +125,12 @@ export class PhysicsEngine {
 
   // Near-view stability guardrails
   private frozenIds = new Set<string>();
+  private frozenCooldownUntilMs = new Map<string, number>();
   private hasActiveSelection = false;
   private selectionClearedAtMs: number | null = null;
   private pendingAvoidanceQueue: AvoidanceRequest[] = [];
+  private activeTransactionId: string | null = null;
+  private activeTransactionMoved = new Set<string>();
   private lastGrowthAvoidAtMs = -Infinity;
 
   constructor(mode: PhysicsSimulationMode = "atlas", config?: Partial<NetworkPhysicsConfig>) {
@@ -133,11 +153,19 @@ export class PhysicsEngine {
     }
     this.mode = mode;
     if (mode === "workspace_near_mid") {
-      // Snap transient spring wobble cleanly back to home when entering near/mid view.
+      // Child far-LOD rotation must never pollute near/mid world coordinates: reset angle & restore baseX/baseY.
+      this.rotating = false;
+      this.rotationRestoreAtMs = null;
+      this.currentRotationRad = 0;
       for (const node of this.nodes.values()) {
+        node.hx = node.baseX;
+        node.hy = node.baseY;
+        node.rotBaseX = node.baseX;
+        node.rotBaseY = node.baseY;
+        node.ka = this.config.ka;
         if (!node.avoiding) {
-          node.px = node.hx;
-          node.py = node.hy;
+          node.px = node.baseX;
+          node.py = node.baseY;
           node.vx = 0;
           node.vy = 0;
           node.ox = 0;
@@ -163,50 +191,101 @@ export class PhysicsEngine {
 
   loadGraph(nodes: readonly PhysicsNodeInput[], edges: readonly PhysicsEdgeInput[]): void {
     const nextNodes = new Map<string, PhysicsNodeState>();
+    const preserveAtlasRotation = this.mode === "atlas" && Math.abs(this.currentRotationRad) > 1e-4;
+    const cos = preserveAtlasRotation ? Math.cos(this.currentRotationRad) : 1;
+    const sin = preserveAtlasRotation ? Math.sin(this.currentRotationRad) : 0;
+
     for (const input of nodes) {
+      const ix = finiteOr(input.x, 0);
+      const iy = finiteOr(input.y, 0);
+      const ir = Math.max(1, finiteOr(input.radius, 8));
       const existing = this.nodes.get(input.id);
+
       if (existing) {
-        existing.hx = input.x;
-        existing.hy = input.y;
-        existing.radius = input.radius;
-        existing.width = input.width ?? existing.width;
-        existing.height = input.height ?? existing.height;
-        if (this.mode === "workspace_near_mid" && !existing.avoiding) {
-          existing.px = input.x;
-          existing.py = input.y;
-          existing.vx = 0;
-          existing.vy = 0;
+        const baseUnchanged =
+          Math.abs(ix - existing.baseX) < 1e-6 && Math.abs(iy - existing.baseY) < 1e-6;
+        existing.radius = ir;
+        existing.width =
+          input.width !== undefined && Number.isFinite(input.width) ? input.width : existing.width;
+        existing.height =
+          input.height !== undefined && Number.isFinite(input.height)
+            ? input.height
+            : existing.height;
+
+        if (preserveAtlasRotation && baseUnchanged) {
+          // Keep already-rotated macro graph pose intact when adding new topics/links.
+        } else {
+          existing.baseX = ix;
+          existing.baseY = iy;
+          if (this.mode === "workspace_far" && Math.abs(this.currentRotationRad) > 1e-4) {
+            const dx = ix - this.rotationPivotX;
+            const dy = iy - this.rotationPivotY;
+            const fc = Math.cos(this.currentRotationRad);
+            const fs = Math.sin(this.currentRotationRad);
+            existing.hx = this.rotationPivotX + dx * fc - dy * fs;
+            existing.hy = this.rotationPivotY + dx * fs + dy * fc;
+          } else {
+            existing.hx = ix;
+            existing.hy = iy;
+          }
+          if (this.mode === "workspace_near_mid" && !existing.avoiding) {
+            existing.px = ix;
+            existing.py = iy;
+            existing.vx = 0;
+            existing.vy = 0;
+          }
         }
         nextNodes.set(input.id, existing);
       } else {
+        let initialHx = ix;
+        let initialHy = iy;
+        if (preserveAtlasRotation) {
+          const dx = ix - this.rotationPivotX;
+          const dy = iy - this.rotationPivotY;
+          initialHx = this.rotationPivotX + dx * cos - dy * sin;
+          initialHy = this.rotationPivotY + dx * sin + dy * cos;
+        }
         nextNodes.set(input.id, {
           id: input.id,
-          hx: input.x,
-          hy: input.y,
-          px: input.x,
-          py: input.y,
+          baseX: ix,
+          baseY: iy,
+          hx: initialHx,
+          hy: initialHy,
+          px: initialHx,
+          py: initialHy,
           vx: 0,
           vy: 0,
           ox: 0,
           oy: 0,
           ka: this.config.ka,
           depth: 0,
-          radius: input.radius,
-          width: input.width ?? 0,
-          height: input.height ?? 0,
+          radius: ir,
+          width: input.width !== undefined && Number.isFinite(input.width) ? input.width : 0,
+          height: input.height !== undefined && Number.isFinite(input.height) ? input.height : 0,
           land: 0,
           landV: 0,
           press: 0,
-          rotBaseX: input.x,
-          rotBaseY: input.y,
-          avoidTargetX: input.x,
-          avoidTargetY: input.y,
+          rotBaseX: initialHx,
+          rotBaseY: initialHy,
+          avoidTargetX: ix,
+          avoidTargetY: iy,
           avoiding: false,
         });
       }
     }
     this.nodes = nextNodes;
-    this.edges = edges.map((e) => ({ ...e }));
+    this.edges = edges.map((e) => ({
+      sourceId: e.sourceId,
+      targetId: e.targetId,
+      weight: finiteOr(e.weight, 1),
+    }));
+  }
+
+  updateNodeHeight(nodeId: string, height: number): void {
+    const node = this.nodes.get(nodeId);
+    if (node && Number.isFinite(height) && height > 0) {
+      node.height = height;
+    }
   }
 
   getNode(id: string): PhysicsNodeState | undefined {
@@ -231,7 +310,7 @@ export class PhysicsEngine {
 
   moveDrag(nodeId: string, worldX: number, worldY: number): void {
     const node = this.nodes.get(nodeId);
-    if (!node) {
+    if (!node || !Number.isFinite(worldX) || !Number.isFinite(worldY)) {
       return;
     }
     this.draggedNodeId = nodeId;
@@ -242,6 +321,11 @@ export class PhysicsEngine {
     if (this.mode === "workspace_near_mid") {
       node.hx = worldX;
       node.hy = worldY;
+      node.baseX = worldX;
+      node.baseY = worldY;
+      node.avoidTargetX = worldX;
+      node.avoidTargetY = worldY;
+      node.avoiding = false;
     }
   }
 
@@ -257,6 +341,10 @@ export class PhysicsEngine {
     if (commitHome) {
       node.hx = node.px;
       node.hy = node.py;
+      if (this.mode !== "workspace_far") {
+        node.baseX = node.px;
+        node.baseY = node.py;
+      }
     }
     return { x: node.hx, y: node.hy };
   }
@@ -267,16 +355,18 @@ export class PhysicsEngine {
     if (this.mode === "workspace_near_mid") {
       return null;
     }
+    const safePivotX = finiteOr(pivotWorldX, 0);
+    const safePivotY = finiteOr(pivotWorldY, 0);
     this.rotating = true;
     this.rotationRestoreAtMs = null;
-    this.rotationPivotX = pivotWorldX;
-    this.rotationPivotY = pivotWorldY;
+    this.rotationPivotX = safePivotX;
+    this.rotationPivotY = safePivotY;
     this.rotationStartRad = this.currentRotationRad;
 
     let nearestId: string | null = null;
     let bestDist = Infinity;
     for (const node of this.nodes.values()) {
-      const dist = Math.hypot(node.hx - pivotWorldX, node.hy - pivotWorldY);
+      const dist = Math.hypot(node.hx - safePivotX, node.hy - safePivotY);
       if (dist < bestDist) {
         bestDist = dist;
         nearestId = node.id;
@@ -302,7 +392,7 @@ export class PhysicsEngine {
   }
 
   applyRotationDelta(deltaRad: number): void {
-    if (!this.rotating) {
+    if (!this.rotating || !Number.isFinite(deltaRad)) {
       return;
     }
     const cos = Math.cos(deltaRad);
@@ -320,7 +410,7 @@ export class PhysicsEngine {
    * Rotates anchors incrementally by `stepRad` (used for Safari gesturechange or keyboard `[`/`]`).
    */
   rotateStep(pivotWorldX: number, pivotWorldY: number, stepRad: number, nowMs: number): void {
-    if (this.mode === "workspace_near_mid") {
+    if (this.mode === "workspace_near_mid" || !Number.isFinite(stepRad)) {
       return;
     }
     this.beginRotation(pivotWorldX, pivotWorldY);
@@ -332,8 +422,10 @@ export class PhysicsEngine {
     if (!this.rotating) {
       return;
     }
+    const safeNow = finiteOr(nowMs, 0);
+    const safeTol = finiteOr(snapToleranceDeg, 4);
     this.rotating = false;
-    this.rotationRestoreAtMs = nowMs + this.config.rotationSettleDelayMs;
+    this.rotationRestoreAtMs = safeNow + this.config.rotationSettleDelayMs;
 
     // Snap to 0/90/180/270 deg if within ±snapToleranceDeg.
     const deg = ((this.currentRotationRad * 180) / Math.PI) % 360;
@@ -341,7 +433,7 @@ export class PhysicsEngine {
     const cardinals = [0, 90, 180, 270, 360];
     for (const cardinal of cardinals) {
       const diff = cardinal - normalizedDeg;
-      if (Math.abs(diff) <= snapToleranceDeg) {
+      if (Math.abs(diff) <= safeTol) {
         const snapRad = (diff * Math.PI) / 180;
         const cos = Math.cos(snapRad);
         const sin = Math.sin(snapRad);
@@ -358,6 +450,7 @@ export class PhysicsEngine {
   }
 
   resetRotationToNorth(pivotWorldX: number, pivotWorldY: number, nowMs: number): void {
+    const safeNow = finiteOr(nowMs, 0);
     if (Math.abs(this.currentRotationRad) < 1e-4) {
       this.currentRotationRad = 0;
       return;
@@ -367,12 +460,12 @@ export class PhysicsEngine {
     this.applyRotationDelta(delta);
     this.currentRotationRad = 0;
     this.rotating = false;
-    this.rotationRestoreAtMs = nowMs + this.config.rotationSettleDelayMs;
+    this.rotationRestoreAtMs = safeNow + this.config.rotationSettleDelayMs;
   }
 
   triggerLandingBounce(nodeId: string, impulse = 0.12): void {
     const node = this.nodes.get(nodeId);
-    if (!node) {
+    if (!node || !Number.isFinite(impulse)) {
       return;
     }
     node.land = impulse;
@@ -388,76 +481,152 @@ export class PhysicsEngine {
 
   // ===== Near-view Stability Guardrails & Collision Avoidance =====
 
-  setFrozenNodes(ids: Iterable<string>): void {
-    this.frozenIds = new Set(ids);
+  setFrozenNodes(ids: Iterable<string>, nowMs?: number): void {
+    const nextFrozen = new Set(ids);
+    if (nowMs !== undefined && Number.isFinite(nowMs)) {
+      for (const prevId of this.frozenIds) {
+        if (!nextFrozen.has(prevId)) {
+          this.frozenCooldownUntilMs.set(prevId, nowMs + this.config.postSelectionSettleMs);
+        }
+      }
+      for (const id of nextFrozen) {
+        this.frozenCooldownUntilMs.delete(id);
+      }
+    }
+    this.frozenIds = nextFrozen;
+  }
+
+  clearFrozenCooldowns(): void {
+    this.frozenCooldownUntilMs.clear();
+  }
+
+  isNodeFrozen(id: string, nowMs = 0): boolean {
+    if (this.frozenIds.has(id)) {
+      return true;
+    }
+    const until = this.frozenCooldownUntilMs.get(id);
+    if (until !== undefined) {
+      if (nowMs < until) {
+        return true;
+      }
+      this.frozenCooldownUntilMs.delete(id);
+    }
+    return false;
+  }
+
+  getFrozenNodeIds(): ReadonlySet<string> {
+    return this.frozenIds;
   }
 
   setSelectionActive(active: boolean, nowMs: number): void {
+    const safeNow = finiteOr(nowMs, 0);
     if (active) {
       this.hasActiveSelection = true;
       this.selectionClearedAtMs = null;
     } else if (this.hasActiveSelection) {
       this.hasActiveSelection = false;
-      this.selectionClearedAtMs = nowMs;
+      this.selectionClearedAtMs = safeNow;
     }
   }
 
   /**
-   * Schedules collision avoidance for a newly spawned card.
+   * Schedules collision avoidance for a single newly spawned card.
    * If text selection is active or within the 600ms post-selection cooldown, queues the work.
    */
   requestAvoidance(request: AvoidanceRequest, nowMs: number): boolean {
-    if (this.isAvoidanceDeferred(nowMs)) {
+    const safeNow = finiteOr(nowMs, 0);
+    if (this.isAvoidanceDeferred(safeNow)) {
       this.pendingAvoidanceQueue.push(request);
       return false;
     }
-    this.applyAvoidanceImmediate(request);
+    let movedOnce: Set<string>;
+    if (request.transactionId !== undefined) {
+      if (this.activeTransactionId !== request.transactionId) {
+        this.activeTransactionId = request.transactionId;
+        this.activeTransactionMoved = new Set<string>();
+      }
+      movedOnce = this.activeTransactionMoved;
+    } else {
+      movedOnce = new Set<string>();
+    }
+    this.applyAvoidanceImmediate(request, movedOnce, safeNow, false);
     return true;
   }
 
   /**
-   * Batches streaming height growth avoidance (at most once per 500ms, never touching frozen cards).
+   * Schedules collision avoidance for a batch of cards created in a single branching operation.
+   * Guarantees each non-frozen card moves at most once across the entire batch.
    */
-  requestStreamingGrowthAvoidance(request: AvoidanceRequest, nowMs: number): boolean {
-    if (this.isAvoidanceDeferred(nowMs) || nowMs - this.lastGrowthAvoidAtMs < 500) {
+  requestAvoidanceBatch(requests: readonly AvoidanceRequest[], nowMs: number): boolean {
+    if (requests.length === 0) {
+      return true;
+    }
+    const safeNow = finiteOr(nowMs, 0);
+    if (this.isAvoidanceDeferred(safeNow)) {
+      this.pendingAvoidanceQueue.push(...requests);
       return false;
     }
-    this.lastGrowthAvoidAtMs = nowMs;
-    this.applyAvoidanceImmediate(request);
+    const movedOnce = new Set<string>();
+    for (const req of requests) {
+      this.applyAvoidanceImmediate(req, movedOnce, safeNow, false);
+    }
+    return true;
+  }
+
+  /**
+   * Batches streaming height growth avoidance (at most once per 500ms, never touching frozen cards,
+   * strictly downward-only displacement with zero horizontal/rightward push).
+   */
+  requestStreamingGrowthAvoidance(request: AvoidanceRequest, nowMs: number): boolean {
+    const safeNow = finiteOr(nowMs, 0);
+    if (this.isAvoidanceDeferred(safeNow) || safeNow - this.lastGrowthAvoidAtMs < 500) {
+      return false;
+    }
+    this.lastGrowthAvoidAtMs = safeNow;
+    const movedOnce = new Set<string>();
+    this.applyAvoidanceImmediate(request, movedOnce, safeNow, true);
     return true;
   }
 
   isAvoidanceDeferred(nowMs: number): boolean {
+    const safeNow = finiteOr(nowMs, 0);
     if (this.hasActiveSelection) {
       return true;
     }
     if (
       this.selectionClearedAtMs !== null &&
-      nowMs - this.selectionClearedAtMs < this.config.postSelectionSettleMs
+      safeNow - this.selectionClearedAtMs < this.config.postSelectionSettleMs
     ) {
       return true;
     }
     return false;
   }
 
-  private applyAvoidanceImmediate(request: AvoidanceRequest): void {
-    const movedOnce = new Set<string>();
-    const rx1 = request.x;
-    const ry1 = request.y;
-    const rx2 = request.x + request.width;
-    const ry2 = request.y + request.height;
+  private applyAvoidanceImmediate(
+    request: AvoidanceRequest,
+    movedOnce: Set<string>,
+    nowMs: number,
+    downOnly: boolean,
+  ): void {
+    const rx1 = finiteOr(request.x, 0);
+    const ry1 = finiteOr(request.y, 0);
+    const rw = Math.max(0, finiteOr(request.width, 0));
+    const rh = Math.max(0, finiteOr(request.height, 0));
+    const rx2 = rx1 + rw;
+    const ry2 = ry1 + rh;
 
     for (const node of this.nodes.values()) {
       if (node.id === request.candidateId) {
         continue;
       }
-      if (this.frozenIds.has(node.id) || movedOnce.has(node.id)) {
+      if (this.isNodeFrozen(node.id, nowMs) || movedOnce.has(node.id)) {
         continue;
       }
       const nw = node.width > 0 ? node.width : 360;
       const nh = node.height > 0 ? node.height : 200;
-      const nx1 = node.hx;
-      const ny1 = node.hy;
+      // Evaluate overlap against pending target coordinates when already avoiding.
+      const nx1 = node.avoiding ? node.avoidTargetX : node.hx;
+      const ny1 = node.avoiding ? node.avoidTargetY : node.hy;
       const nx2 = nx1 + nw;
       const ny2 = ny1 + nh;
 
@@ -471,16 +640,24 @@ export class PhysicsEngine {
         continue;
       }
 
-      // Single-axis minimal displacement: push either right or down (smallest displacement).
-      const pushRight = rx2 + AVOID_GAP_PX - nx1;
-      const pushDown = ry2 + AVOID_GAP_PX - ny1;
+      const pushDown = Math.max(0, ry2 + AVOID_GAP_PX - ny1);
 
-      if (pushDown <= pushRight) {
-        node.avoidTargetX = node.hx;
-        node.avoidTargetY = node.hy + Math.max(0, pushDown);
+      if (downOnly) {
+        if (pushDown <= 0) {
+          continue;
+        }
+        // Streaming growth guardrail: downward-only displacement (zero horizontal/rightward shove).
+        node.avoidTargetX = nx1;
+        node.avoidTargetY = ny1 + pushDown;
       } else {
-        node.avoidTargetX = node.hx + Math.max(0, pushRight);
-        node.avoidTargetY = node.hy;
+        const pushRight = Math.max(0, rx2 + AVOID_GAP_PX - nx1);
+        if (pushDown <= pushRight) {
+          node.avoidTargetX = nx1;
+          node.avoidTargetY = ny1 + pushDown;
+        } else {
+          node.avoidTargetX = nx1 + pushRight;
+          node.avoidTargetY = ny1;
+        }
       }
       node.avoiding = true;
       movedOnce.add(node.id);
@@ -498,9 +675,9 @@ export class PhysicsEngine {
       reducedMotion?: boolean;
       panning?: boolean;
     },
-  ): void {
-    const safeDt = clamp(dtSec, 0, this.config.maxDtSec);
-    const nowMs = options?.nowMs ?? 0;
+  ): SettledNodePosition[] {
+    const safeDt = sanitizeDt(dtSec, this.config.maxDtSec);
+    const nowMs = finiteOr(options?.nowMs ?? 0, 0);
     const reducedMotion = options?.reducedMotion ?? false;
 
     if (this.rotationRestoreAtMs !== null && nowMs >= this.rotationRestoreAtMs) {
@@ -510,19 +687,24 @@ export class PhysicsEngine {
       }
     }
 
-    // Flush queued collision avoidance once post-selection 600ms delay has elapsed.
+    // Flush queued collision avoidance once post-selection 600ms delay has elapsed,
+    // sharing one movedOnce set across the entire flushed batch.
     if (this.pendingAvoidanceQueue.length > 0 && !this.isAvoidanceDeferred(nowMs)) {
       const batch = this.pendingAvoidanceQueue.splice(0, this.pendingAvoidanceQueue.length);
+      const movedOnce = new Set<string>();
       for (const req of batch) {
-        this.applyAvoidanceImmediate(req);
+        this.applyAvoidanceImmediate(req, movedOnce, nowMs, false);
       }
     }
 
     if (this.mode === "workspace_near_mid") {
       // STRICT GUARDRAIL: Zero network spring physics in near/mid view.
       // Only critically damped `avoid` springs for non-frozen cards run here.
-      this.stepAvoidanceSprings(safeDt, reducedMotion);
-      return;
+      return this.stepAvoidanceSprings(safeDt, nowMs, reducedMotion);
+    }
+
+    if (safeDt <= 0) {
+      return [];
     }
 
     // Update pointer proximity hover offsets (Atlas / Far LOD only).
@@ -532,11 +714,15 @@ export class PhysicsEngine {
       pointer !== undefined &&
       camera !== undefined &&
       pointer.inside &&
+      Number.isFinite(pointer.x) &&
+      Number.isFinite(pointer.y) &&
+      Number.isFinite(pointer.velocityPxPerSec) &&
       pointer.velocityPxPerSec < this.config.sweepVelocityThreshold &&
       !reducedMotion &&
       this.draggedNodeId === null &&
       !(options?.panning ?? false);
 
+    const safeZoom = camera ? sanitizeZoom(camera.zoom, 1) : 1;
     const hoverAlpha = 1 - Math.exp(-safeDt / 0.09);
     for (const node of this.nodes.values()) {
       let targetOx = 0;
@@ -548,7 +734,7 @@ export class PhysicsEngine {
         const dist = Math.hypot(dx, dy);
         if (dist < this.config.hoverRadiusPx && dist > 1) {
           const strength =
-            ((1 - dist / this.config.hoverRadiusPx) ** 2 * this.config.hoverMaxPx) / camera.zoom;
+            ((1 - dist / this.config.hoverRadiusPx) ** 2 * this.config.hoverMaxPx) / safeZoom;
           targetOx = (dx / dist) * strength;
           targetOy = (dy / dist) * strength;
         }
@@ -619,16 +805,24 @@ export class PhysicsEngine {
         }
       }
     }
+
+    return [];
   }
 
-  private stepAvoidanceSprings(dtSec: number, reducedMotion: boolean): void {
+  private stepAvoidanceSprings(
+    dtSec: number,
+    nowMs: number,
+    reducedMotion: boolean,
+  ): SettledNodePosition[] {
+    const settled: SettledNodePosition[] = [];
     const h = 1 / this.config.fixedHz;
+
     for (const node of this.nodes.values()) {
       if (!node.avoiding) {
         continue;
       }
-      if (this.frozenIds.has(node.id)) {
-        // Never move a card if it entered the frozen set!
+      if (this.isNodeFrozen(node.id, nowMs)) {
+        // Never continue moving a card if it entered the frozen set!
         node.avoiding = false;
         node.vx = 0;
         node.vy = 0;
@@ -636,6 +830,9 @@ export class PhysicsEngine {
         node.avoidTargetY = node.py;
         node.hx = node.px;
         node.hy = node.py;
+        node.baseX = node.px;
+        node.baseY = node.py;
+        settled.push({ id: node.id, x: node.hx, y: node.hy });
         continue;
       }
       if (reducedMotion) {
@@ -643,9 +840,12 @@ export class PhysicsEngine {
         node.py = node.avoidTargetY;
         node.hx = node.avoidTargetX;
         node.hy = node.avoidTargetY;
+        node.baseX = node.avoidTargetX;
+        node.baseY = node.avoidTargetY;
         node.vx = 0;
         node.vy = 0;
         node.avoiding = false;
+        settled.push({ id: node.id, x: node.hx, y: node.hy });
         continue;
       }
 
@@ -673,10 +873,15 @@ export class PhysicsEngine {
         node.py = node.avoidTargetY;
         node.hx = node.avoidTargetX;
         node.hy = node.avoidTargetY;
+        node.baseX = node.avoidTargetX;
+        node.baseY = node.avoidTargetY;
         node.vx = 0;
         node.vy = 0;
         node.avoiding = false;
+        settled.push({ id: node.id, x: node.hx, y: node.hy });
       }
     }
+
+    return settled;
   }
 }

@@ -259,6 +259,8 @@ export function createAiBranchNode(
     throw new RangeError("AiBranchNode parentId must match sourceSelection.sourceNodeId.");
   }
 
+  const content = input.content ?? "";
+
   return {
     id: input.id,
     workspaceId: input.workspaceId,
@@ -270,8 +272,8 @@ export function createAiBranchNode(
     height: input.height ?? null,
     title: input.title ?? input.prompt,
     prompt: input.prompt,
-    content: input.content ?? "",
-    summary: input.summary ?? deriveSummary(input.content ?? input.prompt),
+    content,
+    summary: input.summary ?? deriveSummary(content.trim().length > 0 ? content : input.prompt),
     sourceSelection,
     aiMeta: {
       providerId: input.aiMeta?.providerId ?? "mock-local",
@@ -317,8 +319,14 @@ export function createNoteNode(
 export function createTimelineTaskItem(
   input: Pick<TimelineTaskItem, "id" | "title"> & Partial<Omit<TimelineTaskItem, "id" | "title">>,
 ): TimelineTaskItem {
-  const startRatio = Math.max(0, Math.min(1, input.startRatio ?? 0));
-  const endRatio = Math.max(startRatio + 0.05, Math.min(1, input.endRatio ?? startRatio + 0.25));
+  const rawStart =
+    input.startRatio !== undefined && Number.isFinite(input.startRatio) ? input.startRatio : 0;
+  const startRatio = Math.max(0, Math.min(0.95, rawStart));
+  const rawEnd =
+    input.endRatio !== undefined && Number.isFinite(input.endRatio)
+      ? input.endRatio
+      : startRatio + 0.25;
+  const endRatio = Math.min(1, Math.max(startRatio + 0.05, rawEnd));
   return {
     id: input.id,
     title: input.title,
@@ -431,73 +439,165 @@ export function deriveSummary(text: string, maxChars = 24): string {
   return `${compact.slice(0, maxChars - 1)}…`;
 }
 
-export function isSourceSelection(value: unknown): value is SourceSelection {
-  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+const VALID_AI_NODE_STATUSES: ReadonlySet<string> = new Set<AiNodeStatus>([
+  "draft",
+  "queued",
+  "streaming",
+  "completed",
+  "aborted",
+  "error",
+]);
+
+const VALID_TIMELINE_STATUSES: ReadonlySet<string> = new Set<TimelineTaskStatus>([
+  "todo",
+  "doing",
+  "done",
+]);
+
+const VALID_TIMELINE_PRIORITIES: ReadonlySet<string> = new Set<TimelinePriority>([
+  "low",
+  "medium",
+  "high",
+]);
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function isFiniteNumber(value: unknown): value is number {
+  return typeof value === "number" && Number.isFinite(value);
+}
+
+function isNonEmptyString(value: unknown): value is string {
+  return typeof value === "string" && value.trim().length > 0;
+}
+
+function isAiNodeMeta(value: unknown): value is AiNodeMeta {
+  if (!isPlainRecord(value)) {
     return false;
   }
-  const c = value as Record<string, unknown>;
   return (
-    typeof c.sourceNodeId === "string" &&
-    c.sourceNodeId.trim().length > 0 &&
-    typeof c.quote === "string" &&
-    c.quote.trim().length > 0 &&
-    typeof c.startOffset === "number" &&
-    typeof c.endOffset === "number" &&
-    c.startOffset >= 0 &&
-    c.endOffset >= c.startOffset
+    typeof value.providerId === "string" &&
+    typeof value.model === "string" &&
+    typeof value.status === "string" &&
+    VALID_AI_NODE_STATUSES.has(value.status) &&
+    typeof value.timestampLabel === "string" &&
+    (value.error === undefined || typeof value.error === "string") &&
+    (value.completedAt === undefined || isFiniteNumber(value.completedAt))
+  );
+}
+
+function isTimelineTaskItem(value: unknown): value is TimelineTaskItem {
+  if (!isPlainRecord(value)) {
+    return false;
+  }
+  return (
+    isNonEmptyString(value.id) &&
+    typeof value.title === "string" &&
+    typeof value.status === "string" &&
+    VALID_TIMELINE_STATUSES.has(value.status) &&
+    typeof value.priority === "string" &&
+    VALID_TIMELINE_PRIORITIES.has(value.priority) &&
+    isFiniteNumber(value.startRatio) &&
+    isFiniteNumber(value.endRatio) &&
+    value.startRatio >= 0 &&
+    value.startRatio <= 0.95 &&
+    value.endRatio >= value.startRatio &&
+    value.endRatio <= 1
+  );
+}
+
+function isTimelineTask(value: unknown): value is TimelineTask {
+  if (!isPlainRecord(value)) {
+    return false;
+  }
+  return (
+    typeof value.lane === "string" &&
+    isFiniteNumber(value.startAt) &&
+    isFiniteNumber(value.endAt) &&
+    typeof value.status === "string" &&
+    VALID_TIMELINE_STATUSES.has(value.status) &&
+    typeof value.priority === "string" &&
+    VALID_TIMELINE_PRIORITIES.has(value.priority) &&
+    isFiniteNumber(value.nowRatio) &&
+    Array.isArray(value.axisLabels) &&
+    value.axisLabels.every((label) => typeof label === "string") &&
+    Array.isArray(value.items) &&
+    value.items.every((item) => isTimelineTaskItem(item))
+  );
+}
+
+export function isSourceSelection(value: unknown): value is SourceSelection {
+  if (!isPlainRecord(value)) {
+    return false;
+  }
+  return (
+    isNonEmptyString(value.sourceNodeId) &&
+    isNonEmptyString(value.quote) &&
+    isFiniteNumber(value.startOffset) &&
+    isFiniteNumber(value.endOffset) &&
+    value.startOffset >= 0 &&
+    value.endOffset >= value.startOffset &&
+    (value.anchorIndex === undefined ||
+      (isFiniteNumber(value.anchorIndex) && value.anchorIndex >= 0))
   );
 }
 
 export function isCanvasNode(value: unknown): value is CanvasNode {
-  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+  if (!isPlainRecord(value)) {
     return false;
   }
-  const c = value as Record<string, unknown>;
   const baseValid =
-    typeof c.id === "string" &&
-    c.id.length > 0 &&
-    typeof c.workspaceId === "string" &&
-    c.workspaceId.length > 0 &&
-    typeof c.x === "number" &&
-    typeof c.y === "number" &&
-    typeof c.width === "number" &&
-    typeof c.title === "string" &&
-    typeof c.content === "string";
+    isNonEmptyString(value.id) &&
+    isNonEmptyString(value.workspaceId) &&
+    (value.parentId === null || isNonEmptyString(value.parentId)) &&
+    isFiniteNumber(value.x) &&
+    isFiniteNumber(value.y) &&
+    isFiniteNumber(value.width) &&
+    value.width > 0 &&
+    (value.height === null || (isFiniteNumber(value.height) && value.height >= 0)) &&
+    typeof value.title === "string" &&
+    typeof value.content === "string" &&
+    typeof value.summary === "string" &&
+    typeof value.collapsed === "boolean" &&
+    isFiniteNumber(value.createdAt) &&
+    isFiniteNumber(value.updatedAt) &&
+    (value.deletedAt === null || isFiniteNumber(value.deletedAt));
 
   if (!baseValid) {
     return false;
   }
 
-  if (c.kind === "ai_branch") {
-    return (
-      typeof c.prompt === "string" &&
-      typeof c.aiMeta === "object" &&
-      c.aiMeta !== null &&
-      (c.sourceSelection === null || isSourceSelection(c.sourceSelection))
-    );
+  if (value.kind === "ai_branch") {
+    const selectionValid =
+      value.sourceSelection === null ||
+      (isSourceSelection(value.sourceSelection) &&
+        value.sourceSelection.sourceNodeId === value.parentId);
+    return typeof value.prompt === "string" && isAiNodeMeta(value.aiMeta) && selectionValid;
   }
-  if (c.kind === "note") {
+  if (value.kind === "note") {
     return true;
   }
-  if (c.kind === "timeline_task") {
-    return typeof c.timeline === "object" && c.timeline !== null;
+  if (value.kind === "timeline_task") {
+    return isTimelineTask(value.timeline);
   }
   return false;
 }
 
 export function isCanvasEdge(value: unknown): value is CanvasEdge {
-  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+  if (!isPlainRecord(value)) {
     return false;
   }
-  const c = value as Record<string, unknown>;
   return (
-    typeof c.id === "string" &&
-    c.id.length > 0 &&
-    typeof c.workspaceId === "string" &&
-    c.workspaceId.length > 0 &&
-    typeof c.sourceNodeId === "string" &&
-    typeof c.targetNodeId === "string" &&
-    c.sourceNodeId !== c.targetNodeId &&
-    (c.kind === "branch" || c.kind === "cross_link")
+    isNonEmptyString(value.id) &&
+    isNonEmptyString(value.workspaceId) &&
+    isNonEmptyString(value.sourceNodeId) &&
+    isNonEmptyString(value.targetNodeId) &&
+    value.sourceNodeId !== value.targetNodeId &&
+    (value.kind === "branch" || value.kind === "cross_link") &&
+    typeof value.label === "string" &&
+    isFiniteNumber(value.createdAt) &&
+    isFiniteNumber(value.updatedAt) &&
+    (value.deletedAt === null || isFiniteNumber(value.deletedAt))
   );
 }

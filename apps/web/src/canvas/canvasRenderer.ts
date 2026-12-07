@@ -222,6 +222,17 @@ export class Canvas2DRenderer implements CanvasRenderer {
       nodeById.set(node.id, node);
       neighbors.set(node.id, new Set());
     }
+    // Evict deleted nodes from renderer caches to prevent unbounded memory growth.
+    for (const id of this.nodeDimState.keys()) {
+      if (!nodeById.has(id)) {
+        this.nodeDimState.delete(id);
+      }
+    }
+    for (const id of this.nodeLabelAlpha.keys()) {
+      if (!nodeById.has(id)) {
+        this.nodeLabelAlpha.delete(id);
+      }
+    }
     for (const edge of frame.edges) {
       neighbors.get(edge.sourceId)?.add(edge.targetId);
       neighbors.get(edge.targetId)?.add(edge.sourceId);
@@ -321,7 +332,8 @@ export class Canvas2DRenderer implements CanvasRenderer {
       let radius = node.physics.radius * Math.sqrt(frame.camera.zoom) * diveFactor;
       radius *= (1 - 0.08 * node.physics.press) * (1 + node.physics.land);
       if (node.streaming && !frame.reducedMotion) {
-        radius *= 1 + 0.06 * Math.sin((frame.nowSec * Math.PI * 2) / 2.4);
+        const phaseOffset = staggeredPhaseDelaySec(node.id, 2.4);
+        radius *= 1 + 0.06 * Math.sin(((frame.nowSec + phaseOffset) * Math.PI * 2) / 2.4);
       }
 
       const dim = this.nodeDimState.get(node.id) ?? 1;
@@ -426,7 +438,10 @@ export class Canvas2DRenderer implements CanvasRenderer {
         continue;
       }
 
-      const r = item.node.physics.radius * Math.sqrt(frame.camera.zoom);
+      const r =
+        item.node.physics.radius *
+        Math.sqrt(frame.camera.zoom) *
+        (item.node.id === targetNode?.id ? diveFactor : 1);
       const lx = item.node.hub ? item.x : item.x + r + 8;
       const ly = item.node.hub ? item.y + r + 12 : item.y;
 
@@ -545,7 +560,7 @@ export class Canvas2DRenderer implements CanvasRenderer {
           b.cx,
           b.cy,
           edgeCurveSign(edge.sourceNodeId, edge.targetNodeId),
-          0.16,
+          0.18,
         );
         ctx.lineWidth = 1;
         ctx.strokeStyle = this.theme.inkAlpha(0.16 + 0.1 * m);

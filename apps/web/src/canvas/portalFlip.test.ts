@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { PortalFlipController } from "./portalFlip.js";
+import { OverPullController, PortalFlipController } from "./portalFlip.js";
 
 describe("PortalFlipController", () => {
   it("runs forward Portal Flip (90ms press -> 56° relay + circular portal -> clean settled transforms)", () => {
@@ -161,5 +161,149 @@ describe("PortalFlipController", () => {
 
     expect(sawFirstHalf).toBe(true);
     expect(sawSecondHalf).toBe(true);
+  });
+
+  it("settles enter within <= 600ms (including 90ms press) and exit within <= 480ms at 1% budget", () => {
+    const controller = new PortalFlipController();
+    controller.startEnter("ws-hub-0", 0);
+
+    let nowMs = 0;
+    const dtMs = 1000 / 60;
+    while (controller.getMode() !== "workspace" && nowMs < 1000) {
+      nowMs += dtMs;
+      controller.step(dtMs / 1000, nowMs);
+    }
+    expect(controller.getMode()).toBe("workspace");
+    expect(nowMs).toBeLessThanOrEqual(600);
+
+    const exitStartMs = nowMs;
+    controller.startExit();
+    while (controller.getMode() !== "atlas" && nowMs - exitStartMs < 1000) {
+      nowMs += dtMs;
+      controller.step(dtMs / 1000, nowMs);
+    }
+    expect(controller.getMode()).toBe("atlas");
+    expect(nowMs - exitStartMs).toBeLessThanOrEqual(480);
+  });
+
+  it("handles duplicate startEnter, cancel during 90ms prep, and exiting -> entering mid-flight reversal", () => {
+    const controller = new PortalFlipController();
+    controller.startEnter("ws-hub-0", 0);
+    controller.step(1 / 60, 45);
+    expect(controller.isPressActive()).toBe(true);
+
+    // Cancel during 90ms prep clears press state cleanly
+    const canceledNodeId = controller.startExit();
+    expect(canceledNodeId).toBe("ws-hub-0");
+    expect(controller.getMode()).toBe("atlas");
+    expect(controller.isPressActive()).toBe(false);
+    const postCancelStep = controller.step(1 / 60, 62);
+    expect(postCancelStep.clearedPressNodeId).toBe("ws-hub-0");
+    expect(postCancelStep.pressFactor).toBe(0);
+
+    // Advance into entering motion, then verify duplicate startEnter on same node is a no-op
+    controller.startEnter("ws-hub-0", 100);
+    let nowMs = 200;
+    for (let i = 0; i < 8; i += 1) {
+      nowMs += 16.67;
+      controller.step(1 / 60, nowMs);
+    }
+    const progressBeforeDup = controller.getProgress();
+    const velBeforeDup = controller.getVelocity();
+    expect(progressBeforeDup).toBeGreaterThan(0.15);
+
+    controller.startEnter("ws-hub-0", nowMs);
+    expect(controller.getProgress()).toBe(progressBeforeDup);
+    expect(controller.getVelocity()).toBe(velBeforeDup);
+    expect(controller.isPressActive()).toBe(false);
+
+    // Reverse entering -> exiting, then reverse exiting -> entering smoothly without snapping
+    controller.startExit();
+    expect(controller.getMode()).toBe("exiting");
+    for (let i = 0; i < 6; i += 1) {
+      nowMs += 16.67;
+      controller.step(1 / 60, nowMs);
+    }
+    const progressMidExit = controller.getProgress();
+    const velMidExit = controller.getVelocity();
+    expect(progressMidExit).toBeGreaterThan(0.05);
+
+    controller.startEnter("ws-hub-0", nowMs);
+    expect(controller.getMode()).toBe("entering");
+    expect(controller.getProgress()).toBe(progressMidExit);
+    expect(controller.getVelocity()).toBe(velMidExit);
+
+    for (let i = 0; i < 60 && controller.getMode() !== "workspace"; i += 1) {
+      nowMs += 16.67;
+      controller.step(1 / 60, nowMs);
+    }
+    expect(controller.getMode()).toBe("workspace");
+    expect(controller.getProgress()).toBe(1);
+  });
+
+  it("guards against NaN, Infinity, and negative dt without poisoning state", () => {
+    const controller = new PortalFlipController();
+    controller.startEnter("ws-hub-0", Number.NaN);
+    controller.step(Number.NaN, Number.NaN);
+    controller.step(Number.POSITIVE_INFINITY, 120);
+    controller.step(Number.NEGATIVE_INFINITY, 140);
+    controller.step(-0.5, 160);
+
+    expect(Number.isFinite(controller.getProgress())).toBe(true);
+    expect(Number.isFinite(controller.getVelocity())).toBe(true);
+    const vis = controller.computeVisualState(
+      Number.NaN,
+      Number.POSITIVE_INFINITY,
+      -5,
+      Number.NaN,
+      0,
+    );
+    expect(vis.portalClipPath.includes("NaN")).toBe(false);
+    expect(vis.transformOrigin.includes("NaN")).toBe(false);
+  });
+});
+
+describe("OverPullController rubber spring (k=260, c=32)", () => {
+  it("rebounds smoothly to 0 after gesture end and after 150ms idle, hiding the pinch-return hint", () => {
+    const ctrl = new OverPullController();
+
+    // Feed partial over-pull below commit threshold (0.35) -> hint becomes visible
+    expect(ctrl.addInput(0.18, 1000)).toBe(false);
+    expect(ctrl.getValue()).toBeCloseTo(0.18, 5);
+    expect(ctrl.getHintOpacity()).toBeGreaterThan(0.5);
+
+    // Before 150ms idle, holds value waiting for continued pinch
+    ctrl.step(1 / 60, 1100);
+    expect(ctrl.getValue()).toBeCloseTo(0.18, 5);
+
+    // After 150ms idle without pinch input, rubber spring drives overPull smoothly back to 0
+    let nowMs = 1150;
+    let prevVal = ctrl.getValue();
+    let sawSmoothDecay = false;
+    for (let i = 0; i < 45; i += 1) {
+      nowMs += 16.67;
+      const nextVal = ctrl.step(1 / 60, nowMs);
+      expect(nextVal).toBeGreaterThanOrEqual(0);
+      expect(nextVal).toBeLessThanOrEqual(prevVal + 1e-4);
+      if (nextVal > 0 && nextVal < 0.16) {
+        sawSmoothDecay = true;
+      }
+      prevVal = nextVal;
+    }
+    expect(sawSmoothDecay).toBe(true);
+    expect(ctrl.getValue()).toBe(0);
+    expect(ctrl.getHintOpacity()).toBe(0);
+
+    // Gesture end triggers immediate rebound without waiting 150ms
+    expect(ctrl.addInput(0.22, 2000)).toBe(false);
+    expect(ctrl.getHintOpacity()).toBeGreaterThan(0.8);
+    ctrl.endGesture();
+    const afterOneFrame = ctrl.step(1 / 60, 2016);
+    expect(afterOneFrame).toBeLessThan(0.22);
+    for (let i = 0; i < 45; i += 1) {
+      ctrl.step(1 / 60, 2032 + i * 16.67);
+    }
+    expect(ctrl.getValue()).toBe(0);
+    expect(ctrl.getHintOpacity()).toBe(0);
   });
 });

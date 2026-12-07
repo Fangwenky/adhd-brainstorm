@@ -430,7 +430,7 @@ export function createDemoDataset(): DemoDataset {
       x: Math.cos(angle) * radius,
       y: Math.sin(angle) * radius,
       lastVisitedDaysAgo: rnd() * 6,
-      streaming: hubIndex === 0,
+      streaming: false,
     });
     workspaces.push(hubWs);
 

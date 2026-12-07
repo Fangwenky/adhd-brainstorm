@@ -101,8 +101,12 @@ export function computeTopologicalDepths(
   }
 
   for (const edge of edges) {
-    adjacency.get(edge.sourceId)?.push(edge.targetId);
-    adjacency.get(edge.targetId)?.push(edge.sourceId);
+    const sourceNeighbors = adjacency.get(edge.sourceId);
+    const targetNeighbors = adjacency.get(edge.targetId);
+    if (sourceNeighbors && targetNeighbors) {
+      sourceNeighbors.push(edge.targetId);
+      targetNeighbors.push(edge.sourceId);
+    }
   }
 
   if (!depths.has(rootId)) {
