@@ -937,4 +937,167 @@ describe("StreamCoordinator concurrent orchestration", () => {
       disposable.startBranchStream({ nodeId: "n-disp", profileId: "p-old" }),
     ).rejects.toThrow(/disposed/);
   });
+
+  it("aborts in-flight startBranchStream during storage await via abort(nodeId) and abortAll() with zero upstream adapter calls", async () => {
+    const storage = new MemoryStorage({ clientId: "client-abort-starting" });
+    await storage.putEntity("provider_profiles", makeProfile("p1", "openai_compat", "gpt-4o"), {
+      skipOutbox: true,
+    });
+    await storage.putEntity("nodes", makeNode("n-start-1", { prompt: "Abort single" }), {
+      skipOutbox: true,
+    });
+    await storage.putEntity("nodes", makeNode("n-start-2", { prompt: "Abort all A" }), {
+      skipOutbox: true,
+    });
+    await storage.putEntity("nodes", makeNode("n-start-3", { prompt: "Abort all B" }), {
+      skipOutbox: true,
+    });
+
+    const gate1 = new Deferred<void>();
+    const gate2 = new Deferred<void>();
+    const getGates = new Map<string, Deferred<void>>([
+      ["n-start-1", gate1],
+      ["n-start-2", gate2],
+    ]);
+    const getEntered = new Map<string, Deferred<void>>([
+      ["n-start-1", new Deferred<void>()],
+      ["n-start-2", new Deferred<void>()],
+    ]);
+    const putEntered3 = new Deferred<void>();
+    const putGate3 = new Deferred<void>();
+    let pausedPut3Once = false;
+
+    const origGet = storage.getEntity.bind(storage);
+    storage.getEntity = (async (entity, id) => {
+      if (entity === "nodes" && getGates.has(id)) {
+        const gate = getGates.get(id);
+        getGates.delete(id);
+        getEntered.get(id)?.resolve();
+        await gate?.promise;
+      }
+      return origGet(entity, id);
+    }) as typeof storage.getEntity;
+
+    const origPut = storage.putEntity.bind(storage);
+    storage.putEntity = (async (entity, input, options?: PutEntityOptions) => {
+      if (
+        entity === "nodes" &&
+        input.id === "n-start-3" &&
+        options?.skipOutbox === true &&
+        !pausedPut3Once
+      ) {
+        pausedPut3Once = true;
+        putEntered3.resolve();
+        await putGate3.promise;
+      }
+      return origPut(entity, input, options);
+    }) as typeof storage.putEntity;
+
+    let adapterCalls = 0;
+    const adapter: ModelAdapter = {
+      kind: "openai_compat",
+      requiresDesktop: false,
+      async *stream(req: StreamRequest): AsyncIterable<StreamChunk> {
+        adapterCalls += 1;
+        yield { type: "start", model: req.model, startedAt: Date.now() };
+        yield { type: "delta", text: "should-never-run" };
+        yield { type: "done", finishReason: "stop" };
+      },
+    };
+
+    const terminalNodeIds: string[] = [];
+    const coordinator = new StreamCoordinator({
+      storage,
+      adapters: new Map([["openai_compat", adapter]]),
+    });
+    coordinator.subscribe((ev) => {
+      if (ev.type === "terminal") {
+        terminalNodeIds.push(`${ev.result.nodeId}:${ev.result.status}`);
+      }
+    });
+
+    // 1. abort(nodeId) while paused in getEntity await
+    const p1 = coordinator.startBranchStream({ nodeId: "n-start-1", profileId: "p1" });
+    await getEntered.get("n-start-1")?.promise;
+    expect(coordinator.abort("n-start-1")).toBe(true);
+    gate1.resolve();
+    const h1 = await p1;
+    const r1 = await h1.done;
+    expect(r1.status).toBe("aborted");
+    expect(coordinator.getNodeStatus("n-start-1")).toBeNull();
+
+    // 2. abortAll() while n-start-2 is paused in getEntity await and n-start-3 is paused in queued putEntity await
+    const p2 = coordinator.startBranchStream({ nodeId: "n-start-2", profileId: "p1" });
+    const p3 = coordinator.startBranchStream({ nodeId: "n-start-3", profileId: "p1" });
+    await Promise.all([getEntered.get("n-start-2")?.promise, putEntered3.promise]);
+    coordinator.abortAll();
+    gate2.resolve();
+    putGate3.resolve();
+
+    const [h2, h3] = await Promise.all([p2, p3]);
+    const [r2, r3] = await Promise.all([h2.done, h3.done]);
+    expect(r2.status).toBe("aborted");
+    expect(r3.status).toBe("aborted");
+    expect(adapterCalls).toBe(0);
+    expect(coordinator.getActiveNodeIds()).toEqual([]);
+    expect(coordinator.getQueuedNodeIds()).toEqual([]);
+    expect(coordinator.getNodeStatus("n-start-2")).toBeNull();
+    expect(coordinator.getNodeStatus("n-start-3")).toBeNull();
+    expect(terminalNodeIds.sort()).toEqual([
+      "n-start-1:aborted",
+      "n-start-2:aborted",
+      "n-start-3:aborted",
+    ]);
+    expect(
+      parseStoredAiNodeMeta((await storage.getEntity("nodes", "n-start-3"))?.ai_meta_json ?? null)
+        .status,
+    ).toBe("aborted");
+  });
+
+  it("isolates throwing subscribers inside #emit so sibling listeners, queue pumping, and handle.done are unaffected", async () => {
+    const storage = new MemoryStorage({ clientId: "client-emit-isolation" });
+    await storage.putEntity("provider_profiles", makeProfile("p1", "openai_compat", "gpt-4o"), {
+      skipOutbox: true,
+    });
+    await storage.putEntity("nodes", makeNode("n-emit-1", { prompt: "First" }), {
+      skipOutbox: true,
+    });
+    await storage.putEntity("nodes", makeNode("n-emit-2", { prompt: "Second" }), {
+      skipOutbox: true,
+    });
+
+    const adapter: ModelAdapter = {
+      kind: "openai_compat",
+      requiresDesktop: false,
+      async *stream(req: StreamRequest): AsyncIterable<StreamChunk> {
+        yield { type: "start", model: req.model, startedAt: Date.now() };
+        yield { type: "delta", text: `ok-${req.nodeId}` };
+        yield { type: "done", finishReason: "stop" };
+      },
+    };
+
+    const coordinator = new StreamCoordinator({
+      storage,
+      adapters: new Map([["openai_compat", adapter]]),
+      maxConcurrent: 1,
+    });
+
+    const observedBySecondListener: string[] = [];
+    coordinator.subscribe(() => {
+      throw new Error("Boom in first subscriber");
+    });
+    coordinator.subscribe((ev) => {
+      if (ev.type === "terminal") {
+        observedBySecondListener.push(`${ev.result.nodeId}:${ev.result.status}`);
+      }
+    });
+
+    const h1 = await coordinator.startBranchStream({ nodeId: "n-emit-1", profileId: "p1" });
+    const h2 = await coordinator.startBranchStream({ nodeId: "n-emit-2", profileId: "p1" });
+    const [r1, r2] = await Promise.all([h1.done, h2.done]);
+
+    expect(r1.status).toBe("completed");
+    expect(r2.status).toBe("completed");
+    expect(observedBySecondListener).toEqual(["n-emit-1:completed", "n-emit-2:completed"]);
+  });
 });

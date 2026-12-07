@@ -167,6 +167,7 @@ export class StreamCoordinator {
 
   readonly #activeJobs = new Map<string, InternalJob>();
   readonly #startingNodeIds = new Set<string>();
+  readonly #abortedStartingNodeIds = new Set<string>();
   readonly #finalizingNodeIds = new Set<string>();
   readonly #queue: InternalJob[] = [];
   readonly #listeners = new Set<StreamCoordinatorListener>();
@@ -234,12 +235,19 @@ export class StreamCoordinator {
       throw new Error(`Node "${input.nodeId}" already has an active or queued stream.`);
     }
 
+    const requestId = this.#generateRequestId();
+
     // Synchronously reserve nodeId across all setup awaits to prevent TOCTOU double-start races.
     this.#startingNodeIds.add(input.nodeId);
     try {
       const node = await this.#storage.getEntity("nodes", input.nodeId);
-      if (this.#disposed) {
-        throw new Error("StreamCoordinator has been disposed.");
+      if (this.#abortedStartingNodeIds.has(input.nodeId) || this.#disposed) {
+        return await this.#finalizeStartingAbort({
+          requestId,
+          input,
+          node,
+          queuedWritten: false,
+        });
       }
       if (!node || node.deleted_at !== null) {
         throw new RangeError(`Node "${input.nodeId}" was not found or is deleted.`);
@@ -251,8 +259,15 @@ export class StreamCoordinator {
       }
 
       const profile = await this.#storage.getEntity("provider_profiles", input.profileId);
-      if (this.#disposed) {
-        throw new Error("StreamCoordinator has been disposed.");
+      if (this.#abortedStartingNodeIds.has(input.nodeId) || this.#disposed) {
+        return await this.#finalizeStartingAbort({
+          requestId,
+          input,
+          node,
+          prompt,
+          profile,
+          queuedWritten: false,
+        });
       }
       if (!profile || profile.deleted_at !== null) {
         throw new RangeError(`Provider profile "${input.profileId}" was not found or is deleted.`);
@@ -266,7 +281,6 @@ export class StreamCoordinator {
       }
 
       const model = input.model?.trim() || profile.default_model;
-      const requestId = this.#generateRequestId();
 
       let resolveDone!: (result: StreamJobResult) => void;
       const donePromise = new Promise<StreamJobResult>((resolve) => {
@@ -292,8 +306,16 @@ export class StreamCoordinator {
         { skipOutbox: true, now: this.#now() },
       );
 
-      if (this.#disposed) {
-        throw new Error("StreamCoordinator has been disposed.");
+      if (this.#abortedStartingNodeIds.has(input.nodeId) || this.#disposed) {
+        return await this.#finalizeStartingAbort({
+          requestId,
+          input,
+          node,
+          prompt,
+          profile,
+          model,
+          queuedWritten: true,
+        });
       }
 
       const job: InternalJob = {
@@ -318,6 +340,7 @@ export class StreamCoordinator {
       // Enqueue before releasing #startingNodeIds so there is zero re-entrancy gap.
       this.#queue.push(job);
       this.#startingNodeIds.delete(input.nodeId);
+      this.#abortedStartingNodeIds.delete(input.nodeId);
       this.#emit({ type: "queued", nodeId: input.nodeId, requestId });
       this.#pumpQueue();
 
@@ -329,6 +352,7 @@ export class StreamCoordinator {
       };
     } finally {
       this.#startingNodeIds.delete(input.nodeId);
+      this.#abortedStartingNodeIds.delete(input.nodeId);
     }
   }
 
@@ -397,10 +421,18 @@ export class StreamCoordinator {
       }
     }
 
+    if (this.#startingNodeIds.has(nodeId)) {
+      this.#abortedStartingNodeIds.add(nodeId);
+      return true;
+    }
+
     return false;
   }
 
   abortAll(): void {
+    for (const nodeId of this.#startingNodeIds) {
+      this.#abortedStartingNodeIds.add(nodeId);
+    }
     const queuedIds = this.#queue.map((j) => j.input.nodeId);
     for (const nodeId of queuedIds) {
       this.abort(nodeId);
@@ -430,7 +462,11 @@ export class StreamCoordinator {
 
   #emit(event: StreamCoordinatorEvent): void {
     for (const listener of this.#listeners) {
-      listener(event);
+      try {
+        listener(event);
+      } catch {
+        // Isolate subscriber errors so one broken listener never skips siblings or coordinator lifecycle.
+      }
     }
   }
 
@@ -486,6 +522,80 @@ export class StreamCoordinator {
       }
     }
     return sanitizeErrorMessage(rawMessage, [secret, this.#authToken]);
+  }
+
+  async #finalizeStartingAbort(params: {
+    readonly requestId: string;
+    readonly input: StartBranchStreamInput;
+    readonly node: SyncNodeRecord | null;
+    readonly prompt?: string;
+    readonly profile?: SyncProviderProfileRecord | null;
+    readonly model?: string;
+    readonly queuedWritten: boolean;
+  }): Promise<StreamJobHandle> {
+    const { requestId, input, node, prompt, profile, model, queuedWritten } = params;
+    let shouldSync = false;
+    let errorCode: StreamErrorCode | undefined;
+    let errorMessage: string | undefined;
+    let retryable: boolean | undefined;
+
+    try {
+      const latestNode = queuedWritten
+        ? await this.#storage.getEntity("nodes", input.nodeId)
+        : node;
+      if (latestNode && latestNode.deleted_at === null) {
+        const meta = parseStoredAiNodeMeta(latestNode.ai_meta_json);
+        const resolvedProviderId = profile?.id ?? input.profileId;
+        const resolvedModel =
+          model ?? (input.model?.trim() || profile?.default_model || meta.model || "");
+        const finalMeta: StoredAiNodeMeta = {
+          providerId: resolvedProviderId,
+          model: resolvedModel,
+          status: "aborted",
+          timestampLabel: meta.timestampLabel,
+        };
+        await this.#storage.putEntity(
+          "nodes",
+          {
+            ...latestNode,
+            prompt: prompt ?? input.prompt?.trim() ?? latestNode.prompt,
+            content: queuedWritten ? "" : latestNode.content,
+            ai_meta_json: JSON.stringify(finalMeta),
+          },
+          { skipOutbox: this.#disposed, now: this.#now() },
+        );
+        shouldSync = !this.#disposed;
+      }
+    } catch (err) {
+      const rawMsg = err instanceof Error ? err.message : "Failed to persist aborted stream.";
+      errorCode = "PROVIDER_ERROR";
+      errorMessage = await this.#sanitizeJobError(rawMsg, input.profileId, null);
+      retryable = true;
+      shouldSync = false;
+    }
+
+    const result: StreamJobResult = {
+      requestId,
+      nodeId: input.nodeId,
+      status: "aborted",
+      content: "",
+      thinking: "",
+      ...(errorCode !== undefined ? { errorCode } : {}),
+      ...(errorMessage !== undefined ? { errorMessage } : {}),
+      ...(retryable !== undefined ? { retryable } : {}),
+    };
+
+    this.#emit({ type: "terminal", result });
+    if (shouldSync && !this.#disposed) {
+      void this.#triggerSyncPush().catch(() => {});
+    }
+
+    return {
+      requestId,
+      nodeId: input.nodeId,
+      done: Promise.resolve(result),
+      abort: () => false,
+    };
   }
 
   async #finalizeQueuedAbort(job: InternalJob): Promise<void> {

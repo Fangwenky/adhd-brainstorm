@@ -188,6 +188,12 @@ function resolveAndValidateCallbackUrl(rawCallbackUrl: string, baseOrigin?: stri
   if (trimmed.length === 0) {
     throw new OpenRouterOAuthError("INVALID_CALLBACK_URL", "callbackUrl must be a non-empty URL.");
   }
+  if (trimmed.startsWith("/\\")) {
+    throw new OpenRouterOAuthError(
+      "INVALID_CALLBACK_URL",
+      "callbackUrl must not use backslash protocol-relative paths.",
+    );
+  }
 
   let parsedCallback: URL;
   const isRelativePath = trimmed.startsWith("/") && !trimmed.startsWith("//");
@@ -200,7 +206,14 @@ function resolveAndValidateCallbackUrl(rawCallbackUrl: string, baseOrigin?: stri
           "Relative callbackUrl requires a valid origin/base URL.",
         );
       }
-      parsedCallback = new URL(trimmed, origin);
+      const parsedOrigin = new URL(origin);
+      parsedCallback = new URL(trimmed, parsedOrigin);
+      if (parsedCallback.origin !== parsedOrigin.origin) {
+        throw new OpenRouterOAuthError(
+          "INVALID_CALLBACK_URL",
+          "Relative callbackUrl must resolve to the same origin.",
+        );
+      }
     } else {
       parsedCallback = new URL(trimmed);
     }
@@ -275,10 +288,26 @@ function extractCallbackParams(input: string | URL | URLSearchParams): URLSearch
   if (trimmed.startsWith("?")) {
     return new URLSearchParams(trimmed.slice(1));
   }
+  if (trimmed.startsWith("/\\")) {
+    throw new OpenRouterOAuthError(
+      "INVALID_CALLBACK_URL",
+      "callbackUrl must not use backslash protocol-relative paths.",
+    );
+  }
   if (trimmed.startsWith("/") && !trimmed.startsWith("//")) {
     try {
-      return new URL(trimmed, "https://localhost").searchParams;
-    } catch {
+      const parsed = new URL(trimmed, "https://localhost");
+      if (parsed.origin !== "https://localhost") {
+        throw new OpenRouterOAuthError(
+          "INVALID_CALLBACK_URL",
+          "Relative callbackUrl must resolve to the same origin.",
+        );
+      }
+      return parsed.searchParams;
+    } catch (err) {
+      if (err instanceof OpenRouterOAuthError) {
+        throw err;
+      }
       throw new OpenRouterOAuthError(
         "INVALID_CALLBACK_URL",
         "Relative callbackUrl could not be parsed.",

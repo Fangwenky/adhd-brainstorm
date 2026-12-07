@@ -833,6 +833,24 @@ describe("OpenRouter PKCE OAuth (S256)", () => {
       }),
     ).rejects.toMatchObject({ code: "INVALID_CALLBACK_URL" });
 
+    // Rejects backslash protocol-relative trick ("/\\evil.com") in both start and callback
+    await expect(
+      beginOpenRouterOAuth({
+        callbackUrl: "/\\evil.com/cb",
+        baseOrigin: "https://app.example.dev",
+        profileId: "or-1",
+        sessionStorage,
+      }),
+    ).rejects.toMatchObject({ code: "INVALID_CALLBACK_URL" });
+
+    await expect(
+      handleOpenRouterOAuthCallback({
+        callbackUrlOrParams: "/\\evil.com/cb?state=abc&code=123",
+        storage,
+        sessionStorage,
+      }),
+    ).rejects.toMatchObject({ code: "INVALID_CALLBACK_URL" });
+
     // IPv6 loopback allowed
     const ipv6Start = await beginOpenRouterOAuth({
       callbackUrl: "http://[::1]:5173/cb",

@@ -1345,4 +1345,220 @@ describe("SyncEngine state machine", () => {
     expect(opsLog).toContain("push");
     debounceEngine.stop();
   });
+
+  it("preserves local_outbox intact and enters backoff on HTTP 403/404, and only quarantines 400/422 or single-op 413", async () => {
+    // 1. HTTP 403 and HTTP 404 MUST enter backoff and NEVER delete local_outbox entries
+    for (const status of [403, 404] as const) {
+      const storage = new MemoryStorage({ clientId: `client-${status}` });
+      await storage.putEntity("nodes", makeNodeInput("n-a", { content: "keep-a" }), { now: 1_000 });
+      await storage.putEntity("nodes", makeNodeInput("n-b", { content: "keep-b" }), { now: 2_000 });
+
+      let pushRequests = 0;
+      const engine = new SyncEngine({
+        storage,
+        fetchImpl: async () => {
+          pushRequests += 1;
+          return jsonResponse({ error: `Transient HTTP ${status}` }, status);
+        },
+        backoffBaseMs: 60_000,
+        pollIntervalMs: 0,
+        windowTarget: null,
+        documentTarget: null,
+      });
+
+      await engine.start();
+      await engine.flushNow();
+
+      expect(engine.getState()).toBe("backoff");
+      expect(pushRequests).toBe(1);
+      const remainingIds = (await storage.listOutbox()).map((e) => e.id).sort();
+      expect(remainingIds).toEqual(["n-a", "n-b"]);
+      engine.stop();
+    }
+
+    // 2. Multi-op batch returning 413 splits to single-op replay: normal ops succeed, single oversized op returning 413 is quarantined
+    const storage413 = new MemoryStorage({ clientId: "client-413" });
+    await storage413.putEntity("nodes", makeNodeInput("n-ok-1", { content: "small-1" }), {
+      now: 1_000,
+    });
+    await storage413.putEntity("nodes", makeNodeInput("n-huge", { content: "oversized" }), {
+      now: 2_000,
+    });
+    await storage413.putEntity("nodes", makeNodeInput("n-ok-2", { content: "small-2" }), {
+      now: 3_000,
+    });
+
+    const acceptedIds: string[] = [];
+    const errors: string[] = [];
+    const engine413 = new SyncEngine({
+      storage: storage413,
+      fetchImpl: async (input, init) => {
+        const url = String(input);
+        if (url.endsWith("/api/sync/push")) {
+          const body = JSON.parse(String(init?.body)) as SyncPushRequest;
+          if (body.ops.length > 1) {
+            return jsonResponse({ error: "Batch payload too large" }, 413);
+          }
+          if (body.ops[0]?.id === "n-huge") {
+            return jsonResponse({ error: "Single op payload too large" }, 413);
+          }
+          for (const op of body.ops) {
+            acceptedIds.push(op.id);
+          }
+          return jsonResponse({
+            serverSeq: acceptedIds.length,
+            accepted: body.ops.map((op) => ({ opId: op.opId, seq: acceptedIds.length })),
+            conflicts: [],
+          } satisfies SyncPushResponse);
+        }
+        return jsonResponse({
+          headSeq: acceptedIds.length,
+          nextCursor: acceptedIds.length,
+          hasMore: false,
+          changes: emptyChanges(),
+        } satisfies SyncPullResponse);
+      },
+      pollIntervalMs: 0,
+      windowTarget: null,
+      documentTarget: null,
+    });
+    engine413.subscribe((ev) => {
+      if (ev.type === "error") {
+        errors.push(ev.message);
+      }
+    });
+
+    await engine413.start();
+    await engine413.flushNow();
+
+    expect(acceptedIds.sort()).toEqual(["n-ok-1", "n-ok-2"]);
+    expect(await storage413.countOutbox()).toBe(0);
+    expect(engine413.getState()).toBe("idle");
+    expect(
+      errors.some((m) => m.includes("Quarantined") && m.includes("n-huge") && m.includes("413")),
+    ).toBe(true);
+    engine413.stop();
+  });
+
+  it("prevents stale cycles from clobbering state after stop() -> start() or handleOffline() during non-fetch storage awaits", async () => {
+    // Case A: handleOffline() mid-storage-await must not transition back to pushing/idle or fire fetch
+    const offlineStorage = new MemoryStorage({ clientId: "client-offline-await" });
+    await offlineStorage.putEntity("nodes", makeNodeInput("n-1", { content: "hello" }), {
+      now: 1_000,
+    });
+
+    let releaseListOutbox!: () => void;
+    let listOutboxEntered!: () => void;
+    const listOutboxEnteredPromise = new Promise<void>((resolve) => {
+      listOutboxEntered = resolve;
+    });
+    const listOutboxGate = new Promise<void>((resolve) => {
+      releaseListOutbox = resolve;
+    });
+    let pausedListOnce = false;
+    const origListOutbox = offlineStorage.listOutbox.bind(offlineStorage);
+    offlineStorage.listOutbox = async (limit?: number) => {
+      if (!pausedListOnce) {
+        pausedListOnce = true;
+        listOutboxEntered();
+        await listOutboxGate;
+      }
+      return origListOutbox(limit);
+    };
+
+    let offlineFetchCalls = 0;
+    let isOnline = true;
+    const offlineEngine = new SyncEngine({
+      storage: offlineStorage,
+      isOnline: () => isOnline,
+      fetchImpl: async () => {
+        offlineFetchCalls += 1;
+        return jsonResponse({
+          serverSeq: 1,
+          accepted: [],
+          conflicts: [],
+        } satisfies SyncPushResponse);
+      },
+      pollIntervalMs: 0,
+      windowTarget: null,
+      documentTarget: null,
+    });
+
+    await offlineEngine.start();
+    const pushPromise = offlineEngine.flushNow();
+    await listOutboxEnteredPromise;
+
+    isOnline = false;
+    offlineEngine.handleOffline();
+    expect(offlineEngine.getState()).toBe("offline");
+
+    releaseListOutbox();
+    await pushPromise;
+
+    expect(offlineEngine.getState()).toBe("offline");
+    expect(offlineFetchCalls).toBe(0);
+    offlineEngine.stop();
+
+    // Case B: stop() -> start() mid-storage-await must prevent the old epoch cycle from clobbering the new epoch
+    const restartStorage = new MemoryStorage({ clientId: "client-epoch-restart" });
+    await restartStorage.putEntity("nodes", makeNodeInput("n-2", { content: "epoch" }), {
+      now: 1_000,
+    });
+
+    let releaseFirstEpoch!: () => void;
+    let firstEpochEntered!: () => void;
+    const firstEpochEnteredPromise = new Promise<void>((resolve) => {
+      firstEpochEntered = resolve;
+    });
+    const firstEpochGate = new Promise<void>((resolve) => {
+      releaseFirstEpoch = resolve;
+    });
+    let blockedOnce = false;
+    const origRestartList = restartStorage.listOutbox.bind(restartStorage);
+    restartStorage.listOutbox = async (limit?: number) => {
+      if (!blockedOnce) {
+        blockedOnce = true;
+        firstEpochEntered();
+        await firstEpochGate;
+      }
+      return origRestartList(limit);
+    };
+
+    let restartFetchCalls = 0;
+    let restartOnline = true;
+    const restartEngine = new SyncEngine({
+      storage: restartStorage,
+      isOnline: () => restartOnline,
+      fetchImpl: async () => {
+        restartFetchCalls += 1;
+        return jsonResponse({
+          serverSeq: 1,
+          accepted: [],
+          conflicts: [],
+        } satisfies SyncPushResponse);
+      },
+      pollIntervalMs: 0,
+      debounceMs: 60_000,
+      windowTarget: null,
+      documentTarget: null,
+    });
+
+    await restartEngine.start();
+    const oldCyclePromise = restartEngine.flushNow();
+    await firstEpochEnteredPromise;
+
+    // Stop and restart in a new epoch (now offline so new epoch settles cleanly into "offline")
+    restartEngine.stop();
+    restartOnline = false;
+    await restartEngine.start();
+    expect(restartEngine.getState()).toBe("offline");
+
+    // Release the stale epoch's storage await — it must exit cleanly without fetching or altering state
+    releaseFirstEpoch();
+    await oldCyclePromise;
+
+    expect(restartEngine.getState()).toBe("offline");
+    expect(restartFetchCalls).toBe(0);
+    restartEngine.stop();
+  });
 });
