@@ -12,6 +12,7 @@ export const OPENROUTER_KEY_EXCHANGE_URL = "https://openrouter.ai/api/v1/auth/ke
 export const OPENROUTER_API_BASE_URL = "https://openrouter.ai/api/v1";
 export const OPENROUTER_PKCE_VERIFIER_LENGTH = 64;
 export const OPENROUTER_PKCE_STORAGE_KEY = "adhd_brainstorm_openrouter_pkce_v1";
+export const OPENROUTER_PKCE_TTL_MS = 10 * 60 * 1000;
 
 export type OpenRouterOAuthErrorCode =
   | "CRYPTO_UNAVAILABLE"
@@ -49,6 +50,7 @@ interface StoredPkceSession {
 export interface BeginOpenRouterOAuthOptions {
   readonly callbackUrl: string;
   readonly profileId: string;
+  readonly baseOrigin?: string;
   readonly sessionStorage?: PkceSessionStorage;
   readonly now?: () => number;
 }
@@ -65,6 +67,7 @@ export interface HandleOpenRouterCallbackOptions {
   readonly sessionStorage?: PkceSessionStorage;
   readonly fetchImpl?: typeof fetch;
   readonly now?: () => number;
+  readonly maxAgeMs?: number;
 }
 
 export interface HandleOpenRouterCallbackResult {
@@ -142,6 +145,76 @@ export function generateOAuthState(): string {
   return encodeBase64Url(bytes);
 }
 
+function isLoopbackHostname(hostname: string): boolean {
+  const normalized = hostname.toLowerCase();
+  return (
+    normalized === "localhost" ||
+    normalized === "127.0.0.1" ||
+    normalized === "::1" ||
+    normalized === "[::1]"
+  );
+}
+
+function assertAllowedCallbackProtocol(parsed: URL): void {
+  if (parsed.protocol === "https:") {
+    return;
+  }
+  if (parsed.protocol === "http:" && isLoopbackHostname(parsed.hostname)) {
+    return;
+  }
+  throw new OpenRouterOAuthError(
+    "INVALID_CALLBACK_URL",
+    "callbackUrl must use https:// (http:// is allowed only for localhost, 127.0.0.1, or [::1]).",
+  );
+}
+
+function resolveDefaultOrigin(override?: string): string | undefined {
+  if (typeof override === "string" && override.trim().length > 0) {
+    return override.trim();
+  }
+  if (
+    typeof globalThis.location !== "undefined" &&
+    typeof globalThis.location.origin === "string" &&
+    globalThis.location.origin !== "null" &&
+    globalThis.location.origin.trim().length > 0
+  ) {
+    return globalThis.location.origin;
+  }
+  return undefined;
+}
+
+function resolveAndValidateCallbackUrl(rawCallbackUrl: string, baseOrigin?: string): URL {
+  const trimmed = typeof rawCallbackUrl === "string" ? rawCallbackUrl.trim() : "";
+  if (trimmed.length === 0) {
+    throw new OpenRouterOAuthError("INVALID_CALLBACK_URL", "callbackUrl must be a non-empty URL.");
+  }
+
+  let parsedCallback: URL;
+  const isRelativePath = trimmed.startsWith("/") && !trimmed.startsWith("//");
+  try {
+    if (isRelativePath) {
+      const origin = resolveDefaultOrigin(baseOrigin);
+      if (!origin) {
+        throw new OpenRouterOAuthError(
+          "INVALID_CALLBACK_URL",
+          "Relative callbackUrl requires a valid origin/base URL.",
+        );
+      }
+      parsedCallback = new URL(trimmed, origin);
+    } else {
+      parsedCallback = new URL(trimmed);
+    }
+  } catch (err) {
+    if (err instanceof OpenRouterOAuthError) {
+      throw err;
+    }
+    throw new OpenRouterOAuthError("INVALID_CALLBACK_URL", "callbackUrl must be a valid URL.");
+  }
+
+  assertAllowedCallbackProtocol(parsedCallback);
+  return parsedCallback;
+}
+
 /**
  * Starts the official OpenRouter PKCE (`S256`) OAuth flow.
  * Persists ephemeral `code_verifier` and CSRF `state` in `sessionStorage` and returns the
@@ -154,19 +227,7 @@ export async function beginOpenRouterOAuth(
     throw new OpenRouterOAuthError("INVALID_CALLBACK_URL", "profileId must be non-empty.");
   }
 
-  let parsedCallback: URL;
-  try {
-    parsedCallback = new URL(options.callbackUrl);
-  } catch {
-    throw new OpenRouterOAuthError("INVALID_CALLBACK_URL", "callbackUrl must be a valid URL.");
-  }
-
-  if (parsedCallback.protocol !== "https:" && parsedCallback.protocol !== "http:") {
-    throw new OpenRouterOAuthError(
-      "INVALID_CALLBACK_URL",
-      "callbackUrl must use http:// or https://.",
-    );
-  }
+  const parsedCallback = resolveAndValidateCallbackUrl(options.callbackUrl, options.baseOrigin);
 
   const sessionStorage = resolveSessionStorage(options.sessionStorage);
   const codeVerifier = generatePkceCodeVerifier();
@@ -201,12 +262,50 @@ function extractCallbackParams(input: string | URL | URLSearchParams): URLSearch
     return input;
   }
   if (input instanceof URL) {
+    assertAllowedCallbackProtocol(input);
     return input.searchParams;
   }
-  if (input.startsWith("?") || !input.includes("://")) {
-    return new URLSearchParams(input.startsWith("?") ? input.slice(1) : input);
+  if (typeof input !== "string") {
+    throw new OpenRouterOAuthError("INVALID_CALLBACK_URL", "callbackUrlOrParams must be valid.");
   }
-  return new URL(input).searchParams;
+  const trimmed = input.trim();
+  if (trimmed.length === 0) {
+    return new URLSearchParams();
+  }
+  if (trimmed.startsWith("?")) {
+    return new URLSearchParams(trimmed.slice(1));
+  }
+  if (trimmed.startsWith("/") && !trimmed.startsWith("//")) {
+    try {
+      return new URL(trimmed, "https://localhost").searchParams;
+    } catch {
+      throw new OpenRouterOAuthError(
+        "INVALID_CALLBACK_URL",
+        "Relative callbackUrl could not be parsed.",
+      );
+    }
+  }
+  if (
+    trimmed.startsWith("//") ||
+    trimmed.includes("://") ||
+    /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(trimmed)
+  ) {
+    let parsed: URL;
+    try {
+      parsed = new URL(trimmed);
+    } catch {
+      throw new OpenRouterOAuthError("INVALID_CALLBACK_URL", "callbackUrl must be a valid URL.");
+    }
+    assertAllowedCallbackProtocol(parsed);
+    return parsed.searchParams;
+  }
+  if (!trimmed.includes("=")) {
+    throw new OpenRouterOAuthError(
+      "INVALID_CALLBACK_URL",
+      "callbackUrlOrParams must be a valid callback URL or query string.",
+    );
+  }
+  return new URLSearchParams(trimmed);
 }
 
 function readStoredPkceSession(sessionStorage: PkceSessionStorage): StoredPkceSession | null {
@@ -252,13 +351,25 @@ export async function handleOpenRouterOAuthCallback(
   options: HandleOpenRouterCallbackOptions,
 ): Promise<HandleOpenRouterCallbackResult> {
   const sessionStorage = resolveSessionStorage(options.sessionStorage);
+  // Consume ephemeral PKCE state immediately upon reading so EVERY failure/validation path
+  // (INVALID_CALLBACK_URL, INVALID_STATE, expired TTL, MISSING_CODE) prevents replay attacks.
+  const session = readStoredPkceSession(sessionStorage);
+  sessionStorage.removeItem(OPENROUTER_PKCE_STORAGE_KEY);
+
   const params = extractCallbackParams(options.callbackUrlOrParams);
   const callbackState = params.get("state");
   const code = params.get("code");
 
-  const session = readStoredPkceSession(sessionStorage);
+  const nowMs = (options.now ?? (() => Date.now()))();
+  const maxAgeMs = options.maxAgeMs ?? OPENROUTER_PKCE_TTL_MS;
+  if (!session || !Number.isFinite(session.createdAt) || nowMs - session.createdAt > maxAgeMs) {
+    throw new OpenRouterOAuthError(
+      "INVALID_STATE",
+      "OAuth callback PKCE session is missing or has expired.",
+    );
+  }
+
   if (
-    !session ||
     !callbackState ||
     callbackState.length === 0 ||
     !timingSafeStringEqual(callbackState, session.state)
@@ -272,9 +383,6 @@ export async function handleOpenRouterOAuthCallback(
   if (!code || code.trim().length === 0) {
     throw new OpenRouterOAuthError("MISSING_CODE", "OAuth callback did not include a code.");
   }
-
-  // Consume ephemeral PKCE state immediately after CSRF validation to prevent replay.
-  sessionStorage.removeItem(OPENROUTER_PKCE_STORAGE_KEY);
 
   const fetchImpl =
     options.fetchImpl ?? ((input: RequestInfo | URL, init?: RequestInit) => fetch(input, init));

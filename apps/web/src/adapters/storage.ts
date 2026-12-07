@@ -332,6 +332,10 @@ export function providerProfileToSyncRecord(
   };
 }
 
+export function isLocalOnlyProviderProfile(record: SyncProviderProfileRecord): boolean {
+  return record.sync_scope === "local_only" || record.adapter_kind === "local_cli";
+}
+
 /**
  * Determines whether a local entity write is eligible for cloud outbox sync.
  * Enforces fail-closed checks on `provider_profiles`:
@@ -348,7 +352,7 @@ export function isEligibleForCloudOutbox<E extends SyncEntityName>(
   }
 
   const profile = record as SyncProviderProfileRecord;
-  if (profile.adapter_kind === "local_cli" || profile.sync_scope === "local_only") {
+  if (isLocalOnlyProviderProfile(profile)) {
     return false;
   }
 
@@ -378,6 +382,32 @@ export function prepareLocalEntityWrite<E extends SyncEntityName>(
   outboxEntry: OutboxEntry<E> | null;
   removeExistingOutbox: boolean;
 } {
+  const requestedDeletedAt = input.deleted_at !== undefined ? input.deleted_at : null;
+  const existingDeletedAt =
+    existing !== undefined && existing.deleted_at !== null
+      ? existing.deleted_at
+      : existingOutbox !== undefined && existingOutbox.deletedAt !== null
+        ? existingOutbox.deletedAt
+        : null;
+
+  // Hard tombstone non-resurrection invariant: a lagging non-deleted local write must NEVER
+  // overwrite or resurrect a locally deleted entity or clobber its pending delete outbox entry.
+  if (existingDeletedAt !== null && requestedDeletedAt === null) {
+    const preservedTombstone = (
+      existing !== undefined && existing.deleted_at !== null
+        ? { ...existing }
+        : {
+            ...(existingOutbox?.record ?? existing),
+            deleted_at: existingDeletedAt,
+          }
+    ) as SyncEntityRecordMap[E];
+    return {
+      record: preservedTombstone,
+      outboxEntry: null,
+      removeExistingOutbox: false,
+    };
+  }
+
   const prevUpdatedAt =
     existing !== undefined || existingOutbox !== undefined
       ? Math.max(existing?.updated_at ?? 0, existingOutbox?.updatedAt ?? 0)
@@ -386,7 +416,7 @@ export function prepareLocalEntityWrite<E extends SyncEntityName>(
   const prevClientRev = Math.max(existing?.client_rev ?? 0, existingOutbox?.clientRev ?? 0);
   const clientRev = prevClientRev + 1;
   const createdAt = input.created_at ?? existing?.created_at ?? updatedAt;
-  const deletedAt = input.deleted_at !== undefined ? input.deleted_at : null;
+  const deletedAt = existingDeletedAt ?? requestedDeletedAt;
   const seq = input.seq ?? existing?.seq ?? 0;
 
   let record = {
@@ -490,6 +520,86 @@ export function shouldClearOutboxOnRemoteRecord(
     },
   );
   return cmp >= 0;
+}
+
+/**
+ * Determines whether a server conflict record should overwrite the local row in
+ * `applyConflictRecord`.
+ *
+ * Preserves strict tombstone non-resurrection for tombstones that already won on the server
+ * or newer in-flight local writes, while adopting an authoritative active `serverRecord` with
+ * a strictly higher LWW stamp when an unpushed local delete was rejected by the server
+ * (preventing permanent split-brain).
+ */
+export function shouldApplyConflictServerRecord(
+  existing: SyncEntityRecord | undefined,
+  serverRecord: SyncEntityRecord,
+  currentOutbox: OutboxEntry | undefined,
+  conflictOpId: string,
+  hasNewerInFlightLocalWrite: boolean,
+): boolean {
+  if (!existing) {
+    return true;
+  }
+  if (hasNewerInFlightLocalWrite) {
+    return shouldApplyRemoteRecord(existing, serverRecord);
+  }
+  if (
+    existing.deleted_at !== null &&
+    serverRecord.deleted_at === null &&
+    currentOutbox !== undefined &&
+    currentOutbox.opId === conflictOpId &&
+    currentOutbox.deletedAt !== null
+  ) {
+    const cmp = compareLwwStamp(
+      {
+        updatedAt: serverRecord.updated_at,
+        clientRev: serverRecord.client_rev,
+        clientId: serverRecord.client_id,
+      },
+      {
+        updatedAt: existing.updated_at,
+        clientRev: existing.client_rev,
+        clientId: existing.client_id,
+      },
+    );
+    return cmp > 0;
+  }
+  return shouldApplyRemoteRecord(existing, serverRecord);
+}
+
+/**
+ * Determines whether a pending `local_outbox` entry beats (and must overlay onto) a cloud
+ * snapshot row during `410 Gone` full resync.
+ *
+ * - Absent from snapshot: outbox entry wins (offline create/edit/delete preserved).
+ * - Snapshot tombstone vs non-deleted outbox: snapshot wins (tombstone non-resurrection).
+ * - Otherwise deterministic LWW (`compareLwwStamp`): outbox wins strictly when newer than snapshot.
+ */
+export function shouldOverlayOutboxOnSnapshot(
+  outboxEntry: OutboxEntry,
+  snapshotRecord: SyncEntityRecord | undefined,
+  clientId: string,
+): boolean {
+  if (!snapshotRecord) {
+    return true;
+  }
+  if (snapshotRecord.deleted_at !== null && outboxEntry.deletedAt === null) {
+    return false;
+  }
+  const cmp = compareLwwStamp(
+    {
+      updatedAt: outboxEntry.updatedAt,
+      clientRev: outboxEntry.clientRev,
+      clientId: outboxEntry.record.client_id || clientId,
+    },
+    {
+      updatedAt: snapshotRecord.updated_at,
+      clientRev: snapshotRecord.client_rev,
+      clientId: snapshotRecord.client_id,
+    },
+  );
+  return cmp > 0;
 }
 
 export function filterEntityMatchesOptions<E extends SyncEntityName>(

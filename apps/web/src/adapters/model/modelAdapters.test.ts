@@ -8,7 +8,12 @@ import {
 import { describe, expect, it } from "vitest";
 import { MemoryStorage } from "../memoryStorage.js";
 import { AnthropicAdapter } from "./anthropicAdapter.js";
-import type { ProxyStreamEnvelope } from "./common.js";
+import {
+  type ProxyStreamEnvelope,
+  readSafeErrorBody,
+  resolveProxyUrl,
+  sanitizeErrorMessage,
+} from "./common.js";
 import { GeminiAdapter } from "./geminiAdapter.js";
 import { OpenAICompatAdapter } from "./openaiCompatAdapter.js";
 import {
@@ -18,6 +23,7 @@ import {
   OPENROUTER_API_BASE_URL,
   OPENROUTER_KEY_EXCHANGE_URL,
   OPENROUTER_PKCE_STORAGE_KEY,
+  OPENROUTER_PKCE_TTL_MS,
   OPENROUTER_PKCE_VERIFIER_LENGTH,
   OpenRouterOAuthAdapter,
   OpenRouterOAuthError,
@@ -465,6 +471,155 @@ describe("Native ModelAdapters (OpenAI-compat, Anthropic, Gemini) & Worker Proxy
       expect(errChunks[0].message).not.toContain("desktop-session-token-123");
     }
   });
+
+  it("merges consecutive same-role turns in GeminiAdapter and AnthropicAdapter without sending adjacent user turns", async () => {
+    let geminiBody: Record<string, unknown> = {};
+    let anthropicBody: Record<string, unknown> = {};
+
+    const consecutiveMessages: StreamRequest["messages"] = [
+      { role: "system", content: "System rule." },
+      { role: "user", content: "Parent note context A" },
+      { role: "user", content: "Parent branch B" },
+      { role: "assistant", content: "First reply" },
+      { role: "assistant", content: "Second reply part" },
+      { role: "user", content: "Follow-up prompt 1" },
+      { role: "user", content: "Follow-up prompt 2" },
+    ];
+
+    const gemini = new GeminiAdapter();
+    await collectChunks(
+      gemini.stream(makeRequest({ model: "gemini-2.5-flash", messages: consecutiveMessages }), {
+        profile: makeProfile({
+          adapterKind: "gemini",
+          baseUrl: "https://generativelanguage.googleapis.com",
+          defaultModel: "gemini-2.5-flash",
+        }),
+        resolveSecret: async () => "AIza-test",
+        fetchImpl: async (_input, init) => {
+          geminiBody = JSON.parse(String(init?.body)) as Record<string, unknown>;
+          return sseResponse([
+            'data: {"candidates":[{"content":{"parts":[{"text":"OK"}]},"finishReason":"STOP"}]}\n\n',
+          ]);
+        },
+      }),
+    );
+
+    expect(geminiBody.contents).toEqual([
+      { role: "user", parts: [{ text: "Parent note context A" }, { text: "Parent branch B" }] },
+      { role: "model", parts: [{ text: "First reply" }, { text: "Second reply part" }] },
+      { role: "user", parts: [{ text: "Follow-up prompt 1" }, { text: "Follow-up prompt 2" }] },
+    ]);
+
+    const anthropic = new AnthropicAdapter();
+    await collectChunks(
+      anthropic.stream(makeRequest({ model: "claude-sonnet-4-5", messages: consecutiveMessages }), {
+        profile: makeProfile({
+          adapterKind: "anthropic",
+          baseUrl: "https://api.anthropic.com",
+          defaultModel: "claude-sonnet-4-5",
+        }),
+        resolveSecret: async () => "sk-ant-test",
+        fetchImpl: async (_input, init) => {
+          anthropicBody = JSON.parse(String(init?.body)) as Record<string, unknown>;
+          return sseResponse([
+            'event: content_block_delta\ndata: {"type":"content_block_delta","delta":{"type":"text_delta","text":"OK"}}\n\n',
+            'event: message_stop\ndata: {"type":"message_stop"}\n\n',
+          ]);
+        },
+      }),
+    );
+
+    expect(anthropicBody.messages).toEqual([
+      { role: "user", content: "Parent note context A\n\nParent branch B" },
+      { role: "assistant", content: "First reply\n\nSecond reply part" },
+      { role: "user", content: "Follow-up prompt 1\n\nFollow-up prompt 2" },
+    ]);
+  });
+
+  it("resolveProxyUrl respects profile.config.useProxy === false for local Ollama even with global proxyUrl, and preserves cookies on blank authToken", async () => {
+    const ollamaRuntime: AdapterRuntimeContext = {
+      profile: makeProfile({
+        baseUrl: "http://127.0.0.1:11434/v1",
+        defaultModel: "llama3.2",
+        config: { useProxy: false },
+      }),
+      proxyUrl: "/api/proxy/stream",
+    };
+    expect(resolveProxyUrl(ollamaRuntime)).toBeNull();
+    expect(resolveProxyUrl(ollamaRuntime, true)).toBe("/api/proxy/stream");
+
+    const undefinedUseProxyRuntime: AdapterRuntimeContext = {
+      profile: makeProfile({
+        baseUrl: "http://127.0.0.1:11434/v1",
+        defaultModel: "llama3.2",
+        config: {},
+      }),
+      proxyUrl: "/api/proxy/stream",
+    };
+    expect(resolveProxyUrl(undefinedUseProxyRuntime)).toBeNull();
+
+    // Verify OpenAICompatAdapter connects directly to local Ollama instead of proxy
+    let directUrl = "";
+    const adapter = new OpenAICompatAdapter();
+    await collectChunks(
+      adapter.stream(makeRequest({ model: "llama3.2" }), {
+        ...ollamaRuntime,
+        fetchImpl: async (input) => {
+          directUrl = String(input);
+          return sseResponse([
+            'data: {"choices":[{"delta":{"content":"Local OK"}}]}\n\n',
+            "data: [DONE]\n\n",
+          ]);
+        },
+      }),
+    );
+    expect(directUrl).toBe("http://127.0.0.1:11434/v1/chat/completions");
+
+    // Verify blank/whitespace authToken preserves credentials: "include" (same-origin cookies)
+    let capturedCredentials: RequestCredentials | undefined;
+    let capturedHeaders: Record<string, string> = {};
+    await collectChunks(
+      adapter.stream(makeRequest(), {
+        profile: makeProfile({ config: { useProxy: true } }),
+        proxyUrl: "/api/proxy/stream",
+        authToken: "   \t  ",
+        fetchImpl: async (_input, init) => {
+          capturedCredentials = init?.credentials;
+          capturedHeaders = (init?.headers ?? {}) as Record<string, string>;
+          return sseResponse([
+            'data: {"choices":[{"delta":{"content":"Cookie OK"}}]}\n\n',
+            "data: [DONE]\n\n",
+          ]);
+        },
+      }),
+    );
+    expect(capturedCredentials).toBe("include");
+    expect(capturedHeaders.Authorization).toBeUndefined();
+  });
+
+  it("redacts whitespace-padded & URL-encoded secrets and redacts before 500-char truncation in readSafeErrorBody", async () => {
+    const paddedSecret = "  sk-secret+key/value=123  ";
+    const trimmed = paddedSecret.trim();
+
+    const sanitized = sanitizeErrorMessage(
+      `raw=${paddedSecret} trimmed=${trimmed} encRaw=${encodeURIComponent(paddedSecret)} encTrim=${encodeURIComponent(trimmed)}`,
+      [paddedSecret, "   ", "", null, undefined],
+    );
+    expect(sanitized).toBe(
+      "raw=[REDACTED] trimmed=[REDACTED] encRaw=[REDACTED] encTrim=[REDACTED]",
+    );
+    expect(sanitized).not.toContain("sk-secret");
+
+    // Secret straddling the 500-char boundary must be redacted BEFORE truncation
+    const prefix = "x".repeat(492);
+    const bodyText = `${prefix}${trimmed}trailing-text`;
+    const safeBody = await readSafeErrorBody(new Response(bodyText, { status: 500 }), [
+      paddedSecret,
+    ]);
+    expect(safeBody).not.toContain("sk-secret");
+    expect(safeBody).not.toContain("sk-sec");
+    expect(safeBody).toContain("[REDAC");
+  });
 });
 
 describe("OpenRouter PKCE OAuth (S256)", () => {
@@ -516,7 +671,7 @@ describe("OpenRouter PKCE OAuth (S256)", () => {
       });
     };
 
-    // Reject missing state (CSRF guard)
+    // Reject missing state (CSRF guard) and immediately clear sessionStorage
     await expect(
       handleOpenRouterOAuthCallback({
         callbackUrlOrParams:
@@ -529,8 +684,14 @@ describe("OpenRouter PKCE OAuth (S256)", () => {
       name: "OpenRouterOAuthError",
       code: "INVALID_STATE",
     });
+    expect(sessionStorage.getItem(OPENROUTER_PKCE_STORAGE_KEY)).toBeNull();
 
-    // Reject mismatched state (CSRF guard)
+    // Start fresh PKCE session and reject mismatched state (CSRF guard) + clear sessionStorage
+    await beginOpenRouterOAuth({
+      callbackUrl: "https://brainstorm.example.workers.dev/oauth/openrouter",
+      profileId: "openrouter-main",
+      sessionStorage,
+    });
     await expect(
       handleOpenRouterOAuthCallback({
         callbackUrlOrParams:
@@ -540,15 +701,39 @@ describe("OpenRouter PKCE OAuth (S256)", () => {
         fetchImpl: exchangeFetch,
       }),
     ).rejects.toBeInstanceOf(OpenRouterOAuthError);
+    expect(sessionStorage.getItem(OPENROUTER_PKCE_STORAGE_KEY)).toBeNull();
     expect(exchangeCalls).toBe(0);
 
-    // Valid callback exchanges code and stores key ONLY in local_secrets (0 outbox entries!)
-    const callbackUrl = `https://brainstorm.example.workers.dev/oauth/openrouter?state=${encodeURIComponent(started.state)}&code=or-auth-code-xyz`;
+    // Start fresh PKCE session for valid callback exchange into local_secrets only (0 outbox entries!)
+    const validStart = await beginOpenRouterOAuth({
+      callbackUrl: "https://brainstorm.example.workers.dev/oauth/openrouter",
+      profileId: "openrouter-main",
+      sessionStorage,
+    });
+    const validStored = JSON.parse(sessionStorage.getItem(OPENROUTER_PKCE_STORAGE_KEY) ?? "{}") as {
+      codeVerifier: string;
+    };
+    const validExchangeFetch: typeof fetch = async (input, init) => {
+      exchangeCalls += 1;
+      expect(String(input)).toBe(OPENROUTER_KEY_EXCHANGE_URL);
+      const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+      expect(body).toEqual({
+        code: "or-auth-code-xyz",
+        code_verifier: validStored.codeVerifier,
+        code_challenge_method: "S256",
+      });
+      return new Response(JSON.stringify({ key: "sk-or-v1-scoped-oauth-key" }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    };
+
+    const callbackUrl = `https://brainstorm.example.workers.dev/oauth/openrouter?state=${encodeURIComponent(validStart.state)}&code=or-auth-code-xyz`;
     const result = await handleOpenRouterOAuthCallback({
       callbackUrlOrParams: callbackUrl,
       storage,
       sessionStorage,
-      fetchImpl: exchangeFetch,
+      fetchImpl: validExchangeFetch,
     });
 
     expect(result).toEqual({ profileId: "openrouter-main", apiKeyStored: true });
@@ -582,5 +767,117 @@ describe("OpenRouter PKCE OAuth (S256)", () => {
 
     expect(runtimeUrl).toBe(`${OPENROUTER_API_BASE_URL}/chat/completions`);
     expect(runtimeChunks.some((c) => c.type === "delta" && c.text === "Via OpenRouter")).toBe(true);
+  });
+
+  it("clears sessionStorage on MISSING_CODE & expired (>10m TTL), enforces https/loopback callback validation, and handles relative paths & invalid URLs", async () => {
+    const sessionStorage = new MemoryPkceSessionStorage();
+    const storage = new MemoryStorage({ clientId: "client-oauth-hardened" });
+
+    // 1. MISSING_CODE clears sessionStorage immediately
+    const s1 = await beginOpenRouterOAuth({
+      callbackUrl: "http://localhost:5173/oauth/cb",
+      profileId: "or-1",
+      sessionStorage,
+      now: () => 10_000,
+    });
+    expect(sessionStorage.getItem(OPENROUTER_PKCE_STORAGE_KEY)).not.toBeNull();
+    await expect(
+      handleOpenRouterOAuthCallback({
+        callbackUrlOrParams: `http://localhost:5173/oauth/cb?state=${encodeURIComponent(s1.state)}`,
+        storage,
+        sessionStorage,
+        now: () => 15_000,
+      }),
+    ).rejects.toMatchObject({ code: "MISSING_CODE" });
+    expect(sessionStorage.getItem(OPENROUTER_PKCE_STORAGE_KEY)).toBeNull();
+
+    // 2. Expired TTL (>10m) rejects and clears sessionStorage immediately
+    const s2 = await beginOpenRouterOAuth({
+      callbackUrl: "http://127.0.0.1:5173/oauth/cb",
+      profileId: "or-1",
+      sessionStorage,
+      now: () => 10_000,
+    });
+    await expect(
+      handleOpenRouterOAuthCallback({
+        callbackUrlOrParams: `http://127.0.0.1:5173/oauth/cb?state=${encodeURIComponent(s2.state)}&code=late-code`,
+        storage,
+        sessionStorage,
+        now: () => 10_000 + OPENROUTER_PKCE_TTL_MS + 1,
+      }),
+    ).rejects.toMatchObject({ code: "INVALID_STATE" });
+    expect(sessionStorage.getItem(OPENROUTER_PKCE_STORAGE_KEY)).toBeNull();
+
+    // 3. Rejects non-loopback http:// while allowing loopback http:// ([::1], localhost, 127.0.0.1) & https://
+    await expect(
+      beginOpenRouterOAuth({
+        callbackUrl: "http://example.com/cb",
+        profileId: "or-1",
+        sessionStorage,
+      }),
+    ).rejects.toMatchObject({ code: "INVALID_CALLBACK_URL" });
+
+    await expect(
+      beginOpenRouterOAuth({
+        callbackUrl: "javascript:alert(1)",
+        profileId: "or-1",
+        sessionStorage,
+      }),
+    ).rejects.toMatchObject({ code: "INVALID_CALLBACK_URL" });
+
+    await expect(
+      beginOpenRouterOAuth({
+        callbackUrl: "http://[::invalid",
+        profileId: "or-1",
+        sessionStorage,
+      }),
+    ).rejects.toMatchObject({ code: "INVALID_CALLBACK_URL" });
+
+    // IPv6 loopback allowed
+    const ipv6Start = await beginOpenRouterOAuth({
+      callbackUrl: "http://[::1]:5173/cb",
+      profileId: "or-1",
+      sessionStorage,
+    });
+    expect(ipv6Start.authUrl).toContain("http%3A%2F%2F%5B%3A%3A1%5D%3A5173%2Fcb");
+
+    // Relative path resolved cleanly against baseOrigin and relative callback path parsed cleanly
+    const relStart = await beginOpenRouterOAuth({
+      callbackUrl: "/oauth/openrouter",
+      baseOrigin: "https://app.example.dev",
+      profileId: "or-rel",
+      sessionStorage,
+      now: () => 50_000,
+    });
+    expect(relStart.authUrl).toContain("https%3A%2F%2Fapp.example.dev%2Foauth%2Fopenrouter");
+
+    const relResult = await handleOpenRouterOAuthCallback({
+      callbackUrlOrParams: `/oauth/openrouter?state=${encodeURIComponent(relStart.state)}&code=rel-code`,
+      storage,
+      sessionStorage,
+      now: () => 55_000,
+      fetchImpl: async () =>
+        new Response(JSON.stringify({ key: "sk-or-rel-key" }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        }),
+    });
+    expect(relResult).toEqual({ profileId: "or-rel", apiKeyStored: true });
+    expect(await storage.getLocalSecret("or-rel")).toBe("sk-or-rel-key");
+
+    // Invalid URL passed to handleOpenRouterOAuthCallback throws typed INVALID_CALLBACK_URL
+    await beginOpenRouterOAuth({
+      callbackUrl: "https://app.example.dev/cb",
+      profileId: "or-bad",
+      sessionStorage,
+    });
+    await expect(
+      handleOpenRouterOAuthCallback({
+        callbackUrlOrParams: "http://[not-a-valid-url",
+        storage,
+        sessionStorage,
+      }),
+    ).rejects.toMatchObject({ code: "INVALID_CALLBACK_URL" });
+    expect(sessionStorage.getItem(OPENROUTER_PKCE_STORAGE_KEY)).toBeNull();
   });
 });

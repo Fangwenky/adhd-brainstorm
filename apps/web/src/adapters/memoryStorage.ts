@@ -11,6 +11,7 @@ import {
   createInitialSyncMeta,
   type DeleteEntityOptions,
   filterEntityMatchesOptions,
+  isLocalOnlyProviderProfile,
   type ListEntitiesOptions,
   type LocalSecretRecord,
   makeOutboxKey,
@@ -23,8 +24,10 @@ import {
   type StorageAdapter,
   type SyncEntityWriteInput,
   type SyncMetaState,
+  shouldApplyConflictServerRecord,
   shouldApplyRemoteRecord,
   shouldClearOutboxOnRemoteRecord,
+  shouldOverlayOutboxOnSnapshot,
 } from "./storage.js";
 
 export interface MemoryStorageOptions {
@@ -131,7 +134,7 @@ export class MemoryStorage implements StorageAdapter {
       entity,
       {
         ...existing,
-        deleted_at: deleteStamp,
+        deleted_at: existing.deleted_at ?? deleteStamp,
       } as SyncEntityWriteInput<E>,
       {
         skipOutbox: options.skipOutbox,
@@ -236,18 +239,23 @@ export class MemoryStorage implements StorageAdapter {
 
     // If a newer local mutation was written while push was in flight, only overwrite if the server
     // record is a tombstone (non-resurrection) or strictly beats the newer local mutation.
+    if (
+      shouldApplyConflictServerRecord(
+        existing,
+        serverRecord,
+        currentOutbox,
+        conflict.opId,
+        hasNewerInFlightLocalWrite,
+      )
+    ) {
+      table.set(serverRecord.id, serverRecord);
+    }
+
     if (hasNewerInFlightLocalWrite) {
-      if (shouldApplyRemoteRecord(existing, serverRecord)) {
-        table.set(serverRecord.id, serverRecord);
-      }
       if (shouldClearOutboxOnRemoteRecord(currentOutbox, serverRecord, this.#syncMeta.clientId)) {
         this.#outbox.delete(key);
       }
       return;
-    }
-
-    if (shouldApplyRemoteRecord(existing, serverRecord)) {
-      table.set(serverRecord.id, serverRecord);
     }
 
     if (
@@ -295,6 +303,11 @@ export class MemoryStorage implements StorageAdapter {
     changes: SyncEntityChanges,
     options: ReplaceAllOptions,
   ): Promise<void> {
+    // Preserve local_only / local_cli provider profiles before clearing synced tables.
+    const preservedLocalProfiles = Array.from(this.#entities.provider_profiles.values())
+      .filter(isLocalOnlyProviderProfile)
+      .map((profile) => ({ ...profile }));
+
     for (const entity of SYNC_ENTITY_NAMES) {
       const table = this.#entities[entity] as Map<string, SyncEntityRecord>;
       table.clear();
@@ -303,7 +316,24 @@ export class MemoryStorage implements StorageAdapter {
         table.set(record.id, { ...record });
       }
     }
-    // Preserve `local_secrets` and `local_outbox` across snapshot rebuilds.
+
+    for (const localProfile of preservedLocalProfiles) {
+      this.#entities.provider_profiles.set(localProfile.id, localProfile);
+    }
+
+    // Overlay pending local_outbox entries that beat (or are absent from) the snapshot,
+    // and prune losing outbox entries so stale ops are never uselessly re-pushed.
+    for (const [key, entry] of Array.from(this.#outbox.entries())) {
+      const table = this.#entities[entry.entity] as Map<string, SyncEntityRecord>;
+      const snapshotRow = table.get(entry.id);
+      if (shouldOverlayOutboxOnSnapshot(entry, snapshotRow, this.#syncMeta.clientId)) {
+        table.set(entry.id, { ...entry.record });
+      } else {
+        this.#outbox.delete(key);
+      }
+    }
+
+    // Preserve `local_secrets` and winning `local_outbox` entries across snapshot rebuilds.
     this.#syncMeta.cursor = options.headSeq;
     const syncedAt = options.syncedAt ?? this.#now();
     this.#syncMeta.lastPullAt = syncedAt;

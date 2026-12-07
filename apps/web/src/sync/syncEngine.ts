@@ -10,6 +10,7 @@ import {
   type SyncEntityName,
   type SyncOp,
   type SyncPushRequest,
+  type SyncPushResponse,
 } from "@adhd-brainstorm/shared";
 import {
   type DeleteEntityOptions,
@@ -128,6 +129,32 @@ class SyncHttpError extends Error {
   }
 }
 
+class IntentionalAbortError extends Error {
+  readonly reason: "offline" | "stop";
+
+  constructor(reason: "offline" | "stop") {
+    super(`Sync request aborted (${reason}).`);
+    this.name = "IntentionalAbortError";
+    this.reason = reason;
+  }
+}
+
+interface ActiveFetchControl {
+  readonly controller: AbortController;
+  reason: "offline" | "stop" | null;
+}
+
+function isNonRetryableClientErrorStatus(status: number): boolean {
+  return (
+    status >= 400 &&
+    status < 500 &&
+    status !== 401 &&
+    status !== 408 &&
+    status !== 410 &&
+    status !== 429
+  );
+}
+
 function defaultTimers(): SyncTimerScheduler {
   return {
     setTimeout: (cb, ms) => globalThis.setTimeout(cb, ms),
@@ -196,12 +223,13 @@ export class SyncEngine {
 
   #started = false;
   #stopped = false;
+  #startEpoch = 0;
   #pullFirstPending = false;
 
   #debounceTimer: ReturnType<typeof setTimeout> | null = null;
   #backoffTimer: ReturnType<typeof setTimeout> | null = null;
   #pollTimer: ReturnType<typeof setInterval> | null = null;
-  #activeAbortController: AbortController | null = null;
+  #activeFetch: ActiveFetchControl | null = null;
 
   #activeCyclePromise: Promise<void> | null = null;
   #queuedIntent: CycleIntent | null = null;
@@ -310,8 +338,12 @@ export class SyncEngine {
     }
     this.#started = true;
     this.#stopped = false;
+    const epoch = ++this.#startEpoch;
 
     await this.#refreshMetaFromStorage();
+    if (this.#stopped || !this.#started || this.#startEpoch !== epoch) {
+      return;
+    }
 
     if (this.#windowTarget) {
       this.#windowTarget.addEventListener("online", this.#onOnlineBound);
@@ -326,6 +358,7 @@ export class SyncEngine {
       this.#pollTimer = this.#timers.setInterval(() => {
         if (
           this.#started &&
+          !this.#stopped &&
           this.#state === "idle" &&
           this.#isDocumentVisible() &&
           this.#isOnline()
@@ -349,15 +382,17 @@ export class SyncEngine {
   stop(): void {
     this.#started = false;
     this.#stopped = true;
+    this.#startEpoch += 1;
     this.#queuedIntent = null;
 
     this.#clearDebounceTimer();
     this.#clearBackoffTimer();
     this.#clearPollTimer();
 
-    if (this.#activeAbortController) {
-      this.#activeAbortController.abort();
-      this.#activeAbortController = null;
+    if (this.#activeFetch) {
+      this.#activeFetch.reason = "stop";
+      this.#activeFetch.controller.abort();
+      this.#activeFetch = null;
     }
 
     if (this.#windowTarget) {
@@ -430,7 +465,11 @@ export class SyncEngine {
       return;
     }
     this.#clearDebounceTimer();
+    const wasOffline = this.#state === "offline";
     this.#pendingOutboxCount = await this.#storage.countOutbox();
+    if (this.#stopped) {
+      return;
+    }
     if (!this.#isOnline()) {
       this.handleOffline();
       return;
@@ -439,6 +478,12 @@ export class SyncEngine {
       return;
     }
     this.#clearBackoffTimer();
+    if (wasOffline || this.#state === "offline") {
+      this.#pullFirstPending = true;
+      this.#transition("idle");
+    } else if (this.#state === "backoff") {
+      this.#transition("idle");
+    }
     if (this.#pullFirstPending) {
       await this.#requestCycle("pull_then_push");
       return;
@@ -448,7 +493,7 @@ export class SyncEngine {
 
   /**
    * Triggers an immediate sync cycle (Pull, followed by Push if outbox is non-empty).
-   * Also resumes cleanly from `auth_required` after re-authentication.
+   * Also resumes cleanly from `auth_required`, `offline`, or `backoff`.
    */
   async syncNow(): Promise<void> {
     if (this.#stopped) {
@@ -460,9 +505,10 @@ export class SyncEngine {
       this.handleOffline();
       return;
     }
-    if (this.#state === "auth_required") {
+    if (this.#state === "auth_required" || this.#state === "offline" || this.#state === "backoff") {
       this.#backoffAttempt = 0;
       this.#lastError = null;
+      this.#transition("idle");
     }
     await this.#requestCycle("pull_then_push");
   }
@@ -483,6 +529,9 @@ export class SyncEngine {
       this.#transition("offline");
       return;
     }
+    if (this.#state === "auth_required" || this.#state === "offline" || this.#state === "backoff") {
+      this.#transition("idle");
+    }
     await this.#requestCycle("pull_then_push");
   }
 
@@ -490,13 +539,17 @@ export class SyncEngine {
    * Transitions to `offline`, cancelling pending retry/debounce timers and aborting in-flight I/O.
    */
   handleOffline(): void {
+    if (this.#stopped) {
+      return;
+    }
     this.#clearDebounceTimer();
     this.#clearBackoffTimer();
     this.#queuedIntent = null;
     this.#nextRetryAt = null;
-    if (this.#activeAbortController) {
-      this.#activeAbortController.abort();
-      this.#activeAbortController = null;
+    if (this.#activeFetch) {
+      this.#activeFetch.reason = "offline";
+      this.#activeFetch.controller.abort();
+      this.#activeFetch = null;
     }
     if (this.#state !== "offline") {
       this.#transition("offline");
@@ -520,6 +573,9 @@ export class SyncEngine {
     this.#clearDebounceTimer();
     this.#clearBackoffTimer();
     this.#pullFirstPending = true;
+    if (this.#state === "offline" || this.#state === "backoff") {
+      this.#transition("idle");
+    }
     await this.#requestCycle("pull_then_push");
   }
 
@@ -626,33 +682,45 @@ export class SyncEngine {
     if (this.#activeCyclePromise) {
       this.#queuedIntent = this.#mergeIntent(this.#queuedIntent, intent);
       await this.#activeCyclePromise;
+      if (
+        !this.#stopped &&
+        this.#queuedIntent !== null &&
+        !this.#activeCyclePromise &&
+        this.#state !== "offline" &&
+        this.#state !== "auth_required" &&
+        this.#state !== "backoff"
+      ) {
+        const nextIntent = this.#queuedIntent;
+        this.#queuedIntent = null;
+        await this.#requestCycle(nextIntent);
+      }
       return;
     }
 
     const run = (async () => {
-      let currentIntent: CycleIntent | null = intent;
-      while (currentIntent !== null && !this.#stopped) {
-        await this.#executeCycle(currentIntent);
-        if (
-          this.#stopped ||
-          this.#state === "offline" ||
-          this.#state === "auth_required" ||
-          this.#state === "backoff"
-        ) {
+      try {
+        let currentIntent: CycleIntent | null = intent;
+        while (currentIntent !== null && !this.#stopped) {
+          await this.#executeCycle(currentIntent);
+          if (
+            this.#stopped ||
+            this.#state === "offline" ||
+            this.#state === "auth_required" ||
+            this.#state === "backoff"
+          ) {
+            this.#queuedIntent = null;
+            break;
+          }
+          currentIntent = this.#queuedIntent;
           this.#queuedIntent = null;
-          break;
         }
-        currentIntent = this.#queuedIntent;
-        this.#queuedIntent = null;
+      } finally {
+        this.#activeCyclePromise = null;
       }
     })();
 
     this.#activeCyclePromise = run;
-    try {
-      await run;
-    } finally {
-      this.#activeCyclePromise = null;
-    }
+    await run;
   }
 
   async #executeCycle(intent: CycleIntent): Promise<void> {
@@ -665,6 +733,9 @@ export class SyncEngine {
     }
 
     await this.#refreshMetaFromStorage();
+    if (this.#stopped) {
+      return;
+    }
 
     if (intent === "full_resync") {
       const ok = await this.#runFullResync();
@@ -673,6 +744,9 @@ export class SyncEngine {
       }
       this.#pullFirstPending = false;
       const count = await this.#storage.countOutbox();
+      if (this.#stopped) {
+        return;
+      }
       this.#pendingOutboxCount = count;
       if (count > 0) {
         await this.#runPush();
@@ -683,22 +757,30 @@ export class SyncEngine {
     }
 
     if (intent === "pull" || intent === "pull_then_push" || this.#pullFirstPending) {
+      const shouldPushImmediately = intent === "pull_then_push" || this.#pullFirstPending;
       const pullOutcome = await this.#runPull();
-      if (pullOutcome !== "ok") {
+      if (pullOutcome !== "ok" || this.#stopped) {
         return;
       }
       this.#pullFirstPending = false;
 
-      if (intent === "pull_then_push" || (await this.#storage.countOutbox()) > 0) {
-        const count = await this.#storage.countOutbox();
-        this.#pendingOutboxCount = count;
-        if (count > 0) {
-          await this.#runPush();
-          return;
-        }
+      const count = await this.#storage.countOutbox();
+      if (this.#stopped) {
+        return;
       }
+      this.#pendingOutboxCount = count;
+
+      if (shouldPushImmediately && count > 0) {
+        await this.#runPush();
+        return;
+      }
+
       if (!this.#stopped && this.#state !== "offline" && this.#state !== "auth_required") {
         this.#transition("idle");
+        // Periodic pull respects the 500ms push debounce rather than bypassing it.
+        if (count > 0 && this.#debounceTimer === null) {
+          this.#scheduleDebouncedPush();
+        }
       }
       return;
     }
@@ -716,19 +798,158 @@ export class SyncEngine {
   }
 
   async #fetchWithAbort(url: string, init: RequestInit): Promise<Response> {
-    const controller = new AbortController();
-    this.#activeAbortController = controller;
+    const activeFetch: ActiveFetchControl = {
+      controller: new AbortController(),
+      reason: null,
+    };
+    this.#activeFetch = activeFetch;
     try {
       return await this.#fetchImpl(url, {
         ...init,
         credentials: this.#credentials,
-        signal: controller.signal,
+        signal: activeFetch.controller.signal,
       });
+    } catch (err) {
+      if (activeFetch.reason !== null) {
+        throw new IntentionalAbortError(activeFetch.reason);
+      }
+      throw err;
     } finally {
-      if (this.#activeAbortController === controller) {
-        this.#activeAbortController = null;
+      if (this.#activeFetch === activeFetch) {
+        this.#activeFetch = null;
       }
     }
+  }
+
+  async #applyPushResponse(
+    json: SyncPushResponse,
+    sentByOpId: ReadonlyMap<string, OutboxEntry>,
+  ): Promise<{ acceptedCount: number; conflictCount: number; serverSeq: number }> {
+    this.#backoffAttempt = 0;
+    this.#lastError = null;
+    this.#nextRetryAt = null;
+
+    const acks: OutboxAck[] = [];
+    for (const acc of json.accepted) {
+      const sent = sentByOpId.get(acc.opId);
+      if (sent) {
+        acks.push({
+          opId: sent.opId,
+          entity: sent.entity,
+          id: sent.id,
+          updatedAt: sent.updatedAt,
+          clientRev: sent.clientRev,
+          seq: acc.seq,
+        });
+      }
+    }
+
+    if (acks.length > 0) {
+      await this.#storage.acknowledgeOutboxEntries(acks);
+    }
+
+    for (const conflict of json.conflicts) {
+      const sent = sentByOpId.get(conflict.opId);
+      await this.#storage.applyConflictRecord(conflict, sent);
+    }
+
+    return {
+      acceptedCount: acks.length,
+      conflictCount: json.conflicts.length,
+      serverSeq: json.serverSeq,
+    };
+  }
+
+  async #quarantineOutboxEntry(entry: OutboxEntry, status: number): Promise<void> {
+    await this.#storage.acknowledgeOutboxEntries([
+      {
+        opId: entry.opId,
+        entity: entry.entity,
+        id: entry.id,
+        updatedAt: entry.updatedAt,
+        clientRev: entry.clientRev,
+      },
+    ]);
+    if (this.#stopped) {
+      return;
+    }
+    this.#pendingOutboxCount = await this.#storage.countOutbox();
+    if (this.#stopped) {
+      return;
+    }
+    const message = `Quarantined non-retryable sync op ${entry.opId} (${entry.entity}:${entry.id}) after HTTP ${status}.`;
+    this.#lastError = message;
+    this.#emit({
+      type: "error",
+      message,
+      snapshot: this.getSnapshot(),
+    });
+  }
+
+  async #isolateAndQuarantineBatch(
+    clientId: string,
+    safeBatch: readonly OutboxEntry[],
+    batchStatus: number,
+  ): Promise<{
+    authRequired: boolean;
+    acceptedCount: number;
+    conflictCount: number;
+    serverSeq: number;
+  }> {
+    if (safeBatch.length === 1 && safeBatch[0]) {
+      await this.#quarantineOutboxEntry(safeBatch[0], batchStatus);
+      return { authRequired: false, acceptedCount: 0, conflictCount: 0, serverSeq: this.#cursor };
+    }
+
+    let acceptedCount = 0;
+    let conflictCount = 0;
+    let latestSeq = this.#cursor;
+
+    for (const entry of safeBatch) {
+      if (this.#stopped) {
+        break;
+      }
+      const headers = await this.#buildHeaders({ "Content-Type": "application/json" });
+      if (this.#stopped) {
+        break;
+      }
+      const singlePayload: SyncPushRequest = {
+        clientId,
+        ops: [outboxEntryToSyncOp(entry)],
+      };
+      const response = await this.#fetchWithAbort(`${this.#apiBaseUrl}/api/sync/push`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify(singlePayload),
+      });
+      if (this.#stopped) {
+        break;
+      }
+      if (response.status === 401) {
+        this.#enterAuthRequired();
+        return { authRequired: true, acceptedCount, conflictCount, serverSeq: latestSeq };
+      }
+      if (isNonRetryableClientErrorStatus(response.status)) {
+        await this.#quarantineOutboxEntry(entry, response.status);
+        continue;
+      }
+      if (!response.ok) {
+        throw new SyncHttpError(response.status, `Sync push failed with HTTP ${response.status}`);
+      }
+      const json: unknown = await response.json();
+      if (this.#stopped) {
+        break;
+      }
+      if (!isSyncPushResponse(json)) {
+        throw new Error("Invalid response schema from /api/sync/push");
+      }
+      const applied = await this.#applyPushResponse(json, new Map([[entry.opId, entry]]));
+      acceptedCount += applied.acceptedCount;
+      conflictCount += applied.conflictCount;
+      latestSeq = Math.max(latestSeq, applied.serverSeq);
+    }
+
+    return { authRequired: false, acceptedCount, conflictCount, serverSeq: latestSeq };
   }
 
   async #runPush(): Promise<void> {
@@ -736,6 +957,9 @@ export class SyncEngine {
       return;
     }
     const initialCount = await this.#storage.countOutbox();
+    if (this.#stopped) {
+      return;
+    }
     this.#pendingOutboxCount = initialCount;
     if (initialCount === 0) {
       this.#transition("idle");
@@ -744,6 +968,9 @@ export class SyncEngine {
 
     this.#transition("pushing");
     const meta = await this.#storage.getSyncMeta();
+    if (this.#stopped) {
+      return;
+    }
     const attemptedOpIds = new Set<string>();
     let latestServerSeq = this.#cursor;
     let totalAccepted = 0;
@@ -752,6 +979,9 @@ export class SyncEngine {
     try {
       while (!this.#stopped) {
         const batch = await this.#storage.listOutbox(this.#pushBatchSize);
+        if (this.#stopped) {
+          return;
+        }
         if (batch.length === 0) {
           break;
         }
@@ -786,65 +1016,81 @@ export class SyncEngine {
         };
 
         const headers = await this.#buildHeaders({ "Content-Type": "application/json" });
+        if (this.#stopped) {
+          return;
+        }
         const response = await this.#fetchWithAbort(`${this.#apiBaseUrl}/api/sync/push`, {
           method: "POST",
           headers,
           body: JSON.stringify(payload),
         });
+        if (this.#stopped) {
+          return;
+        }
 
         if (response.status === 401) {
           this.#enterAuthRequired();
           return;
         }
+
+        if (isNonRetryableClientErrorStatus(response.status)) {
+          const isolated = await this.#isolateAndQuarantineBatch(
+            meta.clientId,
+            safeBatch,
+            response.status,
+          );
+          if (isolated.authRequired || this.#stopped) {
+            return;
+          }
+          totalAccepted += isolated.acceptedCount;
+          totalConflicts += isolated.conflictCount;
+          latestServerSeq = Math.max(latestServerSeq, isolated.serverSeq);
+          const remainingAfterQuarantine = await this.#storage.countOutbox();
+          if (this.#stopped) {
+            return;
+          }
+          this.#pendingOutboxCount = remainingAfterQuarantine;
+          if (remainingAfterQuarantine === 0) {
+            break;
+          }
+          continue;
+        }
+
         if (!response.ok) {
           throw new SyncHttpError(response.status, `Sync push failed with HTTP ${response.status}`);
         }
 
         const json: unknown = await response.json();
+        if (this.#stopped) {
+          return;
+        }
         if (!isSyncPushResponse(json)) {
           throw new Error("Invalid response schema from /api/sync/push");
         }
-
-        this.#backoffAttempt = 0;
-        this.#lastError = null;
-        this.#nextRetryAt = null;
-        latestServerSeq = Math.max(latestServerSeq, json.serverSeq);
 
         const sentByOpId = new Map<string, OutboxEntry>();
         for (const entry of safeBatch) {
           sentByOpId.set(entry.opId, entry);
         }
 
-        const acks: OutboxAck[] = [];
-        for (const acc of json.accepted) {
-          const sent = sentByOpId.get(acc.opId);
-          if (sent) {
-            acks.push({
-              opId: sent.opId,
-              entity: sent.entity,
-              id: sent.id,
-              updatedAt: sent.updatedAt,
-              clientRev: sent.clientRev,
-              seq: acc.seq,
-            });
-          }
+        const applied = await this.#applyPushResponse(json, sentByOpId);
+        if (this.#stopped) {
+          return;
         }
-
-        if (acks.length > 0) {
-          await this.#storage.acknowledgeOutboxEntries(acks);
-          totalAccepted += acks.length;
-        }
-
-        for (const conflict of json.conflicts) {
-          const sent = sentByOpId.get(conflict.opId);
-          await this.#storage.applyConflictRecord(conflict, sent);
-          totalConflicts += 1;
-        }
+        totalAccepted += applied.acceptedCount;
+        totalConflicts += applied.conflictCount;
+        latestServerSeq = Math.max(latestServerSeq, applied.serverSeq);
 
         const pushedAt = this.#now();
         await this.#storage.updateSyncMeta({ lastPushAt: pushedAt, lastSyncAt: pushedAt });
+        if (this.#stopped) {
+          return;
+        }
         this.#lastSyncAt = pushedAt;
         this.#pendingOutboxCount = await this.#storage.countOutbox();
+        if (this.#stopped) {
+          return;
+        }
 
         if (this.#pendingOutboxCount === 0) {
           break;
@@ -856,8 +1102,14 @@ export class SyncEngine {
       }
 
       const currentMeta = await this.#storage.getSyncMeta();
+      if (this.#stopped) {
+        return;
+      }
       this.#cursor = currentMeta.cursor;
       this.#pendingOutboxCount = await this.#storage.countOutbox();
+      if (this.#stopped) {
+        return;
+      }
 
       this.#emit({
         type: "push_completed",
@@ -872,6 +1124,9 @@ export class SyncEngine {
         const pullOutcome = await this.#runPull();
         if (pullOutcome === "ok" && !this.#stopped) {
           const remaining = await this.#storage.countOutbox();
+          if (this.#stopped) {
+            return;
+          }
           this.#pendingOutboxCount = remaining;
           if (remaining > 0) {
             this.#queuedIntent = this.#mergeIntent(this.#queuedIntent, "push");
@@ -898,15 +1153,24 @@ export class SyncEngine {
     try {
       while (!this.#stopped) {
         const meta = await this.#storage.getSyncMeta();
+        if (this.#stopped) {
+          return "stopped";
+        }
         const cursor = meta.cursor;
         this.#cursor = cursor;
 
         const headers = await this.#buildHeaders();
+        if (this.#stopped) {
+          return "stopped";
+        }
         const url = `${this.#apiBaseUrl}/api/sync/pull?cursor=${cursor}&limit=${this.#pullLimit}`;
         const response = await this.#fetchWithAbort(url, {
           method: "GET",
           headers,
         });
+        if (this.#stopped) {
+          return "stopped";
+        }
 
         if (response.status === 401) {
           this.#enterAuthRequired();
@@ -915,7 +1179,7 @@ export class SyncEngine {
 
         if (response.status === 410) {
           const resyncOk = await this.#runFullResync();
-          return resyncOk ? "ok" : "failed";
+          return this.#stopped ? "stopped" : resyncOk ? "ok" : "failed";
         }
 
         if (!response.ok) {
@@ -923,6 +1187,9 @@ export class SyncEngine {
         }
 
         const json: unknown = await response.json();
+        if (this.#stopped) {
+          return "stopped";
+        }
         if (!isSyncPullResponse(json)) {
           throw new Error("Invalid response schema from /api/sync/pull");
         }
@@ -936,9 +1203,15 @@ export class SyncEngine {
           nextCursor: json.nextCursor,
           syncedAt: pulledAt,
         });
+        if (this.#stopped) {
+          return "stopped";
+        }
         this.#cursor = json.nextCursor;
         this.#lastSyncAt = pulledAt;
         this.#pendingOutboxCount = await this.#storage.countOutbox();
+        if (this.#stopped) {
+          return "stopped";
+        }
         pages += 1;
 
         if (!json.hasMore || json.nextCursor <= cursor) {
@@ -972,10 +1245,16 @@ export class SyncEngine {
 
     try {
       const headers = await this.#buildHeaders();
+      if (this.#stopped) {
+        return false;
+      }
       const response = await this.#fetchWithAbort(`${this.#apiBaseUrl}/api/sync/snapshot`, {
         method: "GET",
         headers,
       });
+      if (this.#stopped) {
+        return false;
+      }
 
       if (response.status === 401) {
         this.#enterAuthRequired();
@@ -989,6 +1268,9 @@ export class SyncEngine {
       }
 
       const json: unknown = await response.json();
+      if (this.#stopped) {
+        return false;
+      }
       if (!isSyncSnapshotResponse(json)) {
         throw new Error("Invalid response schema from /api/sync/snapshot");
       }
@@ -1002,9 +1284,15 @@ export class SyncEngine {
         headSeq: json.headSeq,
         syncedAt,
       });
+      if (this.#stopped) {
+        return false;
+      }
       this.#cursor = json.headSeq;
       this.#lastSyncAt = syncedAt;
       this.#pendingOutboxCount = await this.#storage.countOutbox();
+      if (this.#stopped) {
+        return false;
+      }
 
       this.#emit({
         type: "full_resync_completed",
@@ -1040,7 +1328,7 @@ export class SyncEngine {
   }
 
   #handleSyncFailure(err: unknown, failedOperation: "push" | "pull" | "full_resync"): void {
-    if (this.#stopped) {
+    if (this.#stopped || err instanceof IntentionalAbortError) {
       return;
     }
     if (isAbortError(err) && (this.#state === "offline" || this.#stopped)) {
@@ -1056,6 +1344,8 @@ export class SyncEngine {
     this.#backoffAttempt += 1;
 
     const delayMs = this.#computeBackoffDelayMs(this.#backoffAttempt);
+    // Clear any prior timer BEFORE assigning #nextRetryAt so #nextRetryAt is preserved in snapshot.
+    this.#clearBackoffTimer();
     this.#nextRetryAt = this.#now() + delayMs;
     this.#transition("backoff");
     this.#emit({
@@ -1064,7 +1354,6 @@ export class SyncEngine {
       snapshot: this.getSnapshot(),
     });
 
-    this.#clearBackoffTimer();
     this.#backoffTimer = this.#timers.setTimeout(() => {
       this.#backoffTimer = null;
       this.#nextRetryAt = null;
@@ -1085,6 +1374,9 @@ export class SyncEngine {
           return;
         }
         const pendingCount = await this.#storage.countOutbox();
+        if (this.#stopped || this.#state === "offline" || this.#state === "auth_required") {
+          return;
+        }
         this.#pendingOutboxCount = pendingCount;
         await this.#requestCycle(pendingCount > 0 ? "push" : "pull");
       })();

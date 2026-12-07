@@ -132,7 +132,14 @@ async function deriveAesGcmKey(
   );
 }
 
-export function parseSecretEnvelope(serializedEnvelope: string): EncryptedSecretEnvelope {
+interface DecodedSecretEnvelope {
+  readonly envelope: EncryptedSecretEnvelope;
+  readonly salt: Uint8Array<ArrayBuffer>;
+  readonly iv: Uint8Array<ArrayBuffer>;
+  readonly ciphertext: Uint8Array<ArrayBuffer>;
+}
+
+function parseAndDecodeSecretEnvelope(serializedEnvelope: string): DecodedSecretEnvelope {
   if (typeof serializedEnvelope !== "string" || serializedEnvelope.trim().length === 0) {
     throw new SecretVaultError(
       "INVALID_ENVELOPE",
@@ -169,7 +176,35 @@ export function parseSecretEnvelope(serializedEnvelope: string): EncryptedSecret
     );
   }
 
-  return parsed;
+  const salt = decodeBase64(parsed.salt, "salt");
+  if (salt.byteLength !== SECRET_VAULT_SALT_BYTES) {
+    throw new SecretVaultError(
+      "INVALID_ENVELOPE",
+      `Encrypted secret envelope salt must be exactly ${SECRET_VAULT_SALT_BYTES} bytes.`,
+    );
+  }
+
+  const iv = decodeBase64(parsed.iv, "iv");
+  if (iv.byteLength !== SECRET_VAULT_IV_BYTES) {
+    throw new SecretVaultError(
+      "INVALID_ENVELOPE",
+      `Encrypted secret envelope IV must be exactly ${SECRET_VAULT_IV_BYTES} bytes.`,
+    );
+  }
+
+  const ciphertext = decodeBase64(parsed.ct, "ct");
+  if (ciphertext.byteLength < SECRET_VAULT_GCM_TAG_BYTES) {
+    throw new SecretVaultError(
+      "INVALID_ENVELOPE",
+      "Encrypted secret envelope ciphertext is truncated.",
+    );
+  }
+
+  return { envelope: parsed, salt, iv, ciphertext };
+}
+
+export function parseSecretEnvelope(serializedEnvelope: string): EncryptedSecretEnvelope {
+  return parseAndDecodeSecretEnvelope(serializedEnvelope).envelope;
 }
 
 /**
@@ -215,32 +250,8 @@ export async function decryptSecret(
   passphrase: string,
 ): Promise<string> {
   const validPassphrase = validatePassphrase(passphrase);
-  const envelope = parseSecretEnvelope(serializedEnvelope);
+  const { salt, iv, ciphertext } = parseAndDecodeSecretEnvelope(serializedEnvelope);
   const webCrypto = requireWebCrypto();
-
-  const salt = decodeBase64(envelope.salt, "salt");
-  if (salt.byteLength !== SECRET_VAULT_SALT_BYTES) {
-    throw new SecretVaultError(
-      "INVALID_ENVELOPE",
-      `Encrypted secret envelope salt must be exactly ${SECRET_VAULT_SALT_BYTES} bytes.`,
-    );
-  }
-
-  const iv = decodeBase64(envelope.iv, "iv");
-  if (iv.byteLength !== SECRET_VAULT_IV_BYTES) {
-    throw new SecretVaultError(
-      "INVALID_ENVELOPE",
-      `Encrypted secret envelope IV must be exactly ${SECRET_VAULT_IV_BYTES} bytes.`,
-    );
-  }
-
-  const ciphertext = decodeBase64(envelope.ct, "ct");
-  if (ciphertext.byteLength < SECRET_VAULT_GCM_TAG_BYTES) {
-    throw new SecretVaultError(
-      "INVALID_ENVELOPE",
-      "Encrypted secret envelope ciphertext is truncated.",
-    );
-  }
 
   const key = await deriveAesGcmKey(webCrypto, validPassphrase, salt, "decrypt");
 

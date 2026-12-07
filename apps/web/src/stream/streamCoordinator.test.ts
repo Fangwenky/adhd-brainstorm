@@ -564,4 +564,377 @@ describe("StreamCoordinator concurrent orchestration", () => {
     expect(doneMeta.error).toBeUndefined();
     expect(doneMeta.errorCode).toBeUndefined();
   });
+
+  it("prevents concurrent double-click startBranchStream(sameNodeId) across awaits with zero duplicate slots or leaked AbortControllers", async () => {
+    const storage = new MemoryStorage({ clientId: "client-toctou" });
+    await storage.putEntity("provider_profiles", makeProfile("p1", "openai_compat", "gpt-4o"), {
+      skipOutbox: true,
+    });
+    await storage.putEntity("nodes", makeNode("n-dup", { prompt: "Double click test" }), {
+      skipOutbox: true,
+    });
+
+    const getEntityGate = new Deferred<void>();
+    let pausedOnce = false;
+    const origGet = storage.getEntity.bind(storage);
+    storage.getEntity = (async (entity, id) => {
+      if (entity === "nodes" && id === "n-dup" && !pausedOnce) {
+        pausedOnce = true;
+        await getEntityGate.promise;
+      }
+      return origGet(entity, id);
+    }) as typeof storage.getEntity;
+
+    let streamInvocations = 0;
+    const adapter: ModelAdapter = {
+      kind: "openai_compat",
+      requiresDesktop: false,
+      async *stream(req: StreamRequest): AsyncIterable<StreamChunk> {
+        streamInvocations += 1;
+        yield { type: "start", model: req.model, startedAt: Date.now() };
+        yield { type: "delta", text: "Single run" };
+        yield { type: "done", finishReason: "stop" };
+      },
+    };
+
+    const coordinator = new StreamCoordinator({
+      storage,
+      adapters: new Map([["openai_compat", adapter]]),
+    });
+
+    const firstStart = coordinator.startBranchStream({ nodeId: "n-dup", profileId: "p1" });
+    expect(coordinator.getNodeStatus("n-dup")).toBe("queued");
+
+    // Second concurrent call while first is suspended on getEntity must reject immediately
+    await expect(
+      coordinator.startBranchStream({ nodeId: "n-dup", profileId: "p1" }),
+    ).rejects.toThrow(/already has an active or queued stream/);
+
+    getEntityGate.resolve();
+    const handle = await firstStart;
+    const result = await handle.done;
+
+    expect(result.status).toBe("completed");
+    expect(streamInvocations).toBe(1);
+    expect(coordinator.getActiveNodeIds()).toEqual([]);
+    expect(coordinator.getNodeStatus("n-dup")).toBeNull();
+  });
+
+  it("releases concurrency slot, wakes next queued job, sanitizes errors, and resolves handle.done when terminal storage or sync throws", async () => {
+    const storage = new MemoryStorage({ clientId: "client-resilient" });
+    await storage.putEntity("provider_profiles", makeProfile("p1", "openai_compat", "gpt-4o"), {
+      skipOutbox: true,
+    });
+    await storage.putEntity("nodes", makeNode("n-1", { prompt: "First" }), { skipOutbox: true });
+    await storage.putEntity("nodes", makeNode("n-2", { prompt: "Second" }), { skipOutbox: true });
+    await storage.putEntity("nodes", makeNode("n-3", { prompt: "Queued abort" }), {
+      skipOutbox: true,
+    });
+
+    const paddedSecret = "  sk-super-secret-leak-999  ";
+    const job1Gate = new Deferred<void>();
+    const job1Started = new Deferred<void>();
+    const job2Started = new Deferred<void>();
+
+    const adapter: ModelAdapter = {
+      kind: "openai_compat",
+      requiresDesktop: false,
+      async *stream(req: StreamRequest): AsyncIterable<StreamChunk> {
+        yield { type: "start", model: req.model, startedAt: Date.now() };
+        if (req.nodeId === "n-1") {
+          job1Started.resolve();
+          yield { type: "delta", text: "partial-1" };
+          await job1Gate.promise;
+          yield { type: "done", finishReason: "stop" };
+          return;
+        }
+        job2Started.resolve();
+        yield { type: "delta", text: "job2-ok" };
+        yield { type: "done", finishReason: "stop" };
+      },
+    };
+
+    const origPut = storage.putEntity.bind(storage);
+    storage.putEntity = (async (entity, input, options?: PutEntityOptions) => {
+      // Fail terminal write (skipOutbox === false) for n-1 and n-3 with a message containing the secret
+      if (
+        entity === "nodes" &&
+        (input.id === "n-1" || input.id === "n-3") &&
+        options?.skipOutbox === false
+      ) {
+        throw new Error(`IndexedDB failure with ${paddedSecret.trim()}`);
+      }
+      return origPut(entity, input, options);
+    }) as typeof storage.putEntity;
+
+    const terminalEvents: StreamCoordinatorEvent[] = [];
+    const coordinator = new StreamCoordinator({
+      storage,
+      adapters: new Map([["openai_compat", adapter]]),
+      maxConcurrent: 1,
+      resolveSecret: async () => paddedSecret,
+      onRequestSyncPush: async () => {
+        throw new Error("Sync network failure");
+      },
+    });
+    coordinator.subscribe((ev) => {
+      if (ev.type === "terminal") {
+        terminalEvents.push(ev);
+      }
+    });
+
+    const h1 = await coordinator.startBranchStream({ nodeId: "n-1", profileId: "p1" });
+    await job1Started.promise;
+    const h2 = await coordinator.startBranchStream({ nodeId: "n-2", profileId: "p1" });
+    const h3 = await coordinator.startBranchStream({ nodeId: "n-3", profileId: "p1" });
+
+    // Abort queued n-3 while its terminal persistence throws -> must still resolve cleanly with sanitized error
+    expect(coordinator.abort("n-3")).toBe(true);
+    const r3 = await h3.done;
+    expect(r3.status).toBe("aborted");
+    expect(r3.errorMessage).toContain("[REDACTED]");
+    expect(r3.errorMessage).not.toContain("sk-super-secret-leak-999");
+
+    // Let n-1 finish; its terminal putEntity throws -> slot MUST still release and wake n-2!
+    job1Gate.resolve();
+    const r1 = await h1.done;
+    expect(r1.status).toBe("error");
+    expect(r1.errorCode).toBe("PROVIDER_ERROR");
+    expect(r1.errorMessage).toContain("[REDACTED]");
+    expect(r1.errorMessage).not.toContain("sk-super-secret-leak-999");
+
+    // n-2 MUST wake up and complete even though n-1's persistence threw and sync push throws
+    await job2Started.promise;
+    const r2 = await h2.done;
+    expect(r2.status).toBe("completed");
+    expect(r2.content).toBe("job2-ok");
+    expect(coordinator.getActiveNodeIds()).toEqual([]);
+    expect(terminalEvents).toHaveLength(3);
+  });
+
+  it("sanitizes caught adapter exceptions before persisting to storage or emitting to subscribers", async () => {
+    const storage = new MemoryStorage({ clientId: "client-sanitize" });
+    await storage.putEntity("provider_profiles", makeProfile("p1", "openai_compat", "gpt-4o"), {
+      skipOutbox: true,
+    });
+    await storage.putEntity("nodes", makeNode("n-err", { prompt: "Trigger error" }), {
+      skipOutbox: true,
+    });
+
+    const secret = "  sk-leak-adapter-err-42  ";
+    const adapter: ModelAdapter = {
+      kind: "openai_compat",
+      requiresDesktop: false,
+      async *stream(
+        req: StreamRequest,
+        runtime: AdapterRuntimeContext,
+      ): AsyncIterable<StreamChunk> {
+        yield { type: "start", model: req.model, startedAt: Date.now() };
+        const resolved = await runtime.resolveSecret?.(runtime.profile.id);
+        throw new Error(`Adapter crashed with key=${resolved?.trim()}`);
+      },
+    };
+
+    const events: StreamCoordinatorEvent[] = [];
+    const coordinator = new StreamCoordinator({
+      storage,
+      adapters: new Map([["openai_compat", adapter]]),
+      resolveSecret: async () => secret,
+    });
+    coordinator.subscribe((ev) => events.push(ev));
+
+    const handle = await coordinator.startBranchStream({ nodeId: "n-err", profileId: "p1" });
+    const result = await handle.done;
+
+    expect(result.status).toBe("error");
+    expect(result.errorMessage).toContain("[REDACTED]");
+    expect(result.errorMessage).not.toContain("sk-leak-adapter-err-42");
+
+    const saved = await storage.getEntity("nodes", "n-err");
+    expect(saved?.ai_meta_json).not.toContain("sk-leak-adapter-err-42");
+    expect(saved?.ai_meta_json).toContain("[REDACTED]");
+  });
+
+  it("gates re-starting the same nodeId during queued abort and terminal persistence until terminal event finishes", async () => {
+    const storage = new MemoryStorage({ clientId: "client-finalizing" });
+    await storage.putEntity("provider_profiles", makeProfile("p1", "openai_compat", "gpt-4o"), {
+      skipOutbox: true,
+    });
+    await storage.putEntity("nodes", makeNode("n-busy", { prompt: "Hold slot" }), {
+      skipOutbox: true,
+    });
+    await storage.putEntity("nodes", makeNode("n-q", { prompt: "Queued" }), { skipOutbox: true });
+
+    const busyGate = new Deferred<void>();
+    const busyStarted = new Deferred<void>();
+    const abortPersistStarted = new Deferred<void>();
+    const abortPersistGate = new Deferred<void>();
+    const pushStarted = new Deferred<void>();
+    const pushGate = new Deferred<void>();
+
+    const origPut = storage.putEntity.bind(storage);
+    storage.putEntity = (async (entity, input, options?: PutEntityOptions) => {
+      if (entity === "nodes" && input.id === "n-q" && options?.skipOutbox === false) {
+        abortPersistStarted.resolve();
+        await abortPersistGate.promise;
+      }
+      return origPut(entity, input, options);
+    }) as typeof storage.putEntity;
+
+    const adapter: ModelAdapter = {
+      kind: "openai_compat",
+      requiresDesktop: false,
+      async *stream(req: StreamRequest): AsyncIterable<StreamChunk> {
+        yield { type: "start", model: req.model, startedAt: Date.now() };
+        if (req.nodeId === "n-busy") {
+          busyStarted.resolve();
+          await busyGate.promise;
+        }
+        yield { type: "delta", text: "ok" };
+        yield { type: "done", finishReason: "stop" };
+      },
+    };
+
+    const eventOrder: string[] = [];
+    const coordinator = new StreamCoordinator({
+      storage,
+      adapters: new Map([["openai_compat", adapter]]),
+      maxConcurrent: 1,
+      onRequestSyncPush: async () => {
+        pushStarted.resolve();
+        await pushGate.promise;
+      },
+    });
+    coordinator.subscribe((ev) => {
+      if (ev.type === "terminal") {
+        eventOrder.push(`terminal:${ev.result.nodeId}:${ev.result.status}`);
+      } else if (ev.type === "queued") {
+        eventOrder.push(`queued:${ev.nodeId}`);
+      }
+    });
+
+    const hBusy = await coordinator.startBranchStream({ nodeId: "n-busy", profileId: "p1" });
+    await busyStarted.promise;
+    const hQ = await coordinator.startBranchStream({ nodeId: "n-q", profileId: "p1" });
+
+    // Abort queued n-q -> enters finalizing state while terminal persistence is in flight
+    expect(coordinator.abort("n-q")).toBe(true);
+    await abortPersistStarted.promise;
+    expect(coordinator.getNodeStatus("n-q")).toBe("streaming");
+
+    // Re-starting n-q during terminal persistence MUST be rejected
+    await expect(coordinator.startBranchStream({ nodeId: "n-q", profileId: "p1" })).rejects.toThrow(
+      /already has an active or queued stream/,
+    );
+
+    // Complete terminal persistence -> terminal event fires, guard releases, sync push runs async
+    abortPersistGate.resolve();
+    const abortResult = await hQ.done;
+    expect(abortResult.status).toBe("aborted");
+    await pushStarted.promise;
+
+    // Even while async sync push is still pending, finalizing guard is released so clean re-start succeeds!
+    expect(coordinator.getNodeStatus("n-q")).toBeNull();
+    const hQ2 = await coordinator.startBranchStream({ nodeId: "n-q", profileId: "p1" });
+
+    busyGate.resolve();
+    pushGate.resolve();
+    await hBusy.done;
+    const rQ2 = await hQ2.done;
+    expect(rQ2.status).toBe("completed");
+    expect(eventOrder.indexOf("terminal:n-q:aborted")).toBeLessThan(
+      eventOrder.lastIndexOf("queued:n-q"),
+    );
+  });
+
+  it("retry() falls back to new profile default_model when switching profileId, and dispose() stops timers/listeners/streams", async () => {
+    vi.useFakeTimers();
+    const storage = new MemoryStorage({ clientId: "client-p2-stream" });
+    await storage.putEntity("provider_profiles", makeProfile("p-old", "openai_compat", "gpt-old"), {
+      skipOutbox: true,
+    });
+    await storage.putEntity(
+      "provider_profiles",
+      makeProfile("p-new", "anthropic", "claude-new-default"),
+      { skipOutbox: true },
+    );
+    await storage.putEntity("nodes", makeNode("n-switch", { prompt: "Switch test" }), {
+      skipOutbox: true,
+    });
+
+    const observedModels: string[] = [];
+    const makeSimpleAdapter = (kind: AdapterKind): ModelAdapter => ({
+      kind,
+      requiresDesktop: false,
+      async *stream(req: StreamRequest): AsyncIterable<StreamChunk> {
+        observedModels.push(`${kind}:${req.model}`);
+        yield { type: "start", model: req.model, startedAt: Date.now() };
+        yield { type: "delta", text: `from-${req.model}` };
+        yield { type: "done", finishReason: "stop" };
+      },
+    });
+
+    const coordinator = new StreamCoordinator({
+      storage,
+      adapters: new Map([
+        ["openai_compat", makeSimpleAdapter("openai_compat")],
+        ["anthropic", makeSimpleAdapter("anthropic")],
+      ]),
+      checkpointIntervalMs: 1_000,
+    });
+
+    const h1 = await coordinator.startBranchStream({
+      nodeId: "n-switch",
+      profileId: "p-old",
+      model: "gpt-custom-old",
+    });
+    await h1.done;
+
+    // Switch profile without explicit model -> must use p-new's default_model, NOT gpt-custom-old
+    const h2 = await coordinator.retry("n-switch", { profileId: "p-new" });
+    await h2.done;
+    expect(observedModels).toEqual([
+      "openai_compat:gpt-custom-old",
+      "anthropic:claude-new-default",
+    ]);
+
+    // Verify dispose() aborts active streams, clears timers & listeners, and blocks new starts
+    await storage.putEntity("nodes", makeNode("n-disp", { prompt: "Dispose test" }), {
+      skipOutbox: true,
+    });
+    const hangingAdapter: ModelAdapter = {
+      kind: "openai_compat",
+      requiresDesktop: false,
+      async *stream(req: StreamRequest): AsyncIterable<StreamChunk> {
+        yield { type: "start", model: req.model, startedAt: Date.now() };
+        yield { type: "delta", text: "streaming..." };
+        await new Promise<void>((resolve) => {
+          req.signal.addEventListener("abort", () => resolve(), { once: true });
+        });
+      },
+    };
+    const disposable = new StreamCoordinator({
+      storage,
+      adapters: new Map([["openai_compat", hangingAdapter]]),
+      checkpointIntervalMs: 1_000,
+    });
+    let eventsAfterDispose = 0;
+    let disposed = false;
+    disposable.subscribe(() => {
+      if (disposed) {
+        eventsAfterDispose += 1;
+      }
+    });
+
+    const hDisp = await disposable.startBranchStream({ nodeId: "n-disp", profileId: "p-old" });
+    await vi.advanceTimersByTimeAsync(100);
+    disposed = true;
+    disposable.dispose();
+    const dispResult = await hDisp.done;
+    expect(dispResult.status).toBe("aborted");
+    expect(eventsAfterDispose).toBe(0);
+    await expect(
+      disposable.startBranchStream({ nodeId: "n-disp", profileId: "p-old" }),
+    ).rejects.toThrow(/disposed/);
+  });
 });

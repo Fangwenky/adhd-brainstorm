@@ -274,6 +274,310 @@ describe("StorageAdapter outbox & provider security invariants", () => {
     expect(createdStores.get("local_outbox")?.indexes).toContain("by_enqueued_at");
     await idb.close();
   });
+
+  it("410 Gone snapshot rebuild preserves local_only & local_cli profiles, overlays winning local_outbox edits, and prunes losing outbox entries (MemoryStorage & IndexedDBStorage)", async () => {
+    const buildFakeIdbFactory = (): { factory: IDBFactory; txCounts: Record<string, number> } => {
+      const storeMaps = new Map<string, Map<string, unknown>>();
+      const txCounts: Record<string, number> = {};
+
+      const makeReq = <T>(result: T) => {
+        const req: Record<string, unknown> = { result };
+        queueMicrotask(() => (req.onsuccess as (() => void) | undefined)?.());
+        return req as unknown as IDBRequest<T>;
+      };
+
+      const factory = {
+        open: () => {
+          const openReq: Record<string, unknown> = {};
+          queueMicrotask(() => {
+            const db = {
+              objectStoreNames: {
+                contains: (name: string) => storeMaps.has(name),
+              },
+              createObjectStore: (name: string) => {
+                if (!storeMaps.has(name)) {
+                  storeMaps.set(name, new Map());
+                }
+                return { createIndex: () => {} };
+              },
+              transaction: (storeNames: string[], mode: string) => {
+                const txKey = `${mode}:${[...storeNames].sort().join(",")}`;
+                txCounts[txKey] = (txCounts[txKey] ?? 0) + 1;
+                const tx: Record<string, unknown> = {};
+                let pendingOps = 0;
+                const scheduleComplete = () => {
+                  if (pendingOps === 0) {
+                    setTimeout(() => (tx.oncomplete as (() => void) | undefined)?.(), 0);
+                  }
+                };
+                const wrapReq = <T>(result: T) => {
+                  pendingOps += 1;
+                  const req: Record<string, unknown> = { result };
+                  queueMicrotask(() => {
+                    (req.onsuccess as (() => void) | undefined)?.();
+                    pendingOps -= 1;
+                    scheduleComplete();
+                  });
+                  return req as unknown as IDBRequest<T>;
+                };
+                tx.abort = () => {};
+                tx.objectStore = (name: string) => {
+                  let map = storeMaps.get(name);
+                  if (!map) {
+                    map = new Map();
+                    storeMaps.set(name, map);
+                  }
+                  const keyField =
+                    name === "local_secrets"
+                      ? "profileId"
+                      : name === "local_outbox" || name === "sync_meta"
+                        ? "key"
+                        : "id";
+                  return {
+                    indexNames: { contains: () => false },
+                    get: (k: string) => wrapReq(map?.get(k)),
+                    getAll: () => wrapReq(Array.from(map?.values() ?? [])),
+                    count: () => wrapReq(map?.size ?? 0),
+                    clear: () => {
+                      map?.clear();
+                      scheduleComplete();
+                    },
+                    put: (val: Record<string, unknown>) => {
+                      map?.set(String(val[keyField]), structuredClone(val));
+                      scheduleComplete();
+                      return makeReq(val[keyField]);
+                    },
+                    delete: (k: string) => {
+                      map?.delete(k);
+                      scheduleComplete();
+                      return makeReq(undefined);
+                    },
+                  };
+                };
+                return tx;
+              },
+              close: () => {},
+            };
+            openReq.result = db;
+            (openReq.onupgradeneeded as (() => void) | undefined)?.();
+            (openReq.onsuccess as (() => void) | undefined)?.();
+          });
+          return openReq as unknown as IDBOpenDBRequest;
+        },
+      } as unknown as IDBFactory;
+
+      return { factory, txCounts };
+    };
+
+    const runScenario = async (storage: MemoryStorage | IndexedDBStorage) => {
+      // Seed local_only and local_cli profiles (must NEVER be wiped on 410 snapshot rebuild)
+      await storage.putEntity(
+        "provider_profiles",
+        makeProfileInput("p-local-cli", { adapter_kind: "local_cli", sync_scope: "local_only" }),
+        { now: 1_000 },
+      );
+      await storage.putEntity(
+        "provider_profiles",
+        makeProfileInput("p-local-only", {
+          adapter_kind: "openai_compat",
+          sync_scope: "local_only",
+        }),
+        { now: 1_000 },
+      );
+
+      // Pending offline edits in local_outbox:
+      // 1) n-offline-new: absent from snapshot -> must be overlaid & kept in outbox
+      await storage.putEntity("nodes", makeNodeInput("n-offline-new", { content: "offline-new" }), {
+        now: 5_000,
+      });
+      // 2) n-offline-wins: newer than snapshot (10_000 > 4_000) -> must be overlaid & kept in outbox
+      await storage.putEntity(
+        "nodes",
+        makeNodeInput("n-offline-wins", { content: "local-newer" }),
+        { now: 10_000 },
+      );
+      // 3) n-snapshot-wins: older than snapshot (2_000 < 20_000) -> snapshot wins & outbox pruned
+      await storage.putEntity(
+        "nodes",
+        makeNodeInput("n-snapshot-wins", { content: "local-stale" }),
+        { now: 2_000 },
+      );
+      // 4) n-snapshot-tombstone: non-deleted local edit vs snapshot tombstone -> tombstone wins & outbox pruned
+      await storage.putEntity(
+        "nodes",
+        makeNodeInput("n-snapshot-tombstone", { content: "local-resurrect" }),
+        { now: 50_000 },
+      );
+
+      await storage.replaceAllSyncedEntities(
+        {
+          ...emptyChanges(),
+          nodes: [
+            {
+              ...makeNodeInput("n-offline-wins", { content: "snapshot-older" }),
+              created_at: 1_000,
+              updated_at: 4_000,
+              deleted_at: null,
+              client_rev: 1,
+              client_id: "server",
+              seq: 10,
+            },
+            {
+              ...makeNodeInput("n-snapshot-wins", { content: "snapshot-newer" }),
+              created_at: 1_000,
+              updated_at: 20_000,
+              deleted_at: null,
+              client_rev: 3,
+              client_id: "server",
+              seq: 11,
+            },
+            {
+              ...makeNodeInput("n-snapshot-tombstone", { content: "deleted" }),
+              created_at: 1_000,
+              updated_at: 3_000,
+              deleted_at: 3_000,
+              client_rev: 2,
+              client_id: "server",
+              seq: 12,
+            },
+          ],
+          provider_profiles: [
+            makeProfileInput("p-cloud-snap", { sync_scope: "cloud", updated_at: 5_000, seq: 13 }),
+          ],
+        },
+        { headSeq: 13, syncedAt: 99_000 },
+      );
+
+      // Local profiles survived!
+      expect((await storage.getEntity("provider_profiles", "p-local-cli"))?.adapter_kind).toBe(
+        "local_cli",
+      );
+      expect((await storage.getEntity("provider_profiles", "p-local-only"))?.sync_scope).toBe(
+        "local_only",
+      );
+      expect((await storage.getEntity("provider_profiles", "p-cloud-snap"))?.sync_scope).toBe(
+        "cloud",
+      );
+
+      // Winning outbox entries overlaid, losing outbox entries pruned
+      expect((await storage.getEntity("nodes", "n-offline-new"))?.content).toBe("offline-new");
+      expect((await storage.getEntity("nodes", "n-offline-wins"))?.content).toBe("local-newer");
+      expect((await storage.getEntity("nodes", "n-snapshot-wins"))?.content).toBe("snapshot-newer");
+      expect((await storage.getEntity("nodes", "n-snapshot-tombstone"))?.deleted_at).toBe(3_000);
+
+      const remainingOutboxIds = (await storage.listOutbox()).map((e) => e.id).sort();
+      expect(remainingOutboxIds).toEqual(["n-offline-new", "n-offline-wins"]);
+    };
+
+    const mem = new MemoryStorage({ clientId: "client-mem" });
+    await runScenario(mem);
+
+    const { factory, txCounts } = buildFakeIdbFactory();
+    const idb = new IndexedDBStorage({ indexedDB: factory, clientId: "client-idb" });
+    await runScenario(idb);
+
+    // Also verify IndexedDBStorage.deleteEntity runs in a single atomic readwrite transaction
+    const readCountBeforeDelete = Object.entries(txCounts)
+      .filter(([k]) => k.startsWith("readonly:"))
+      .reduce((acc, [, v]) => acc + v, 0);
+    const delResult = await idb.deleteEntity("nodes", "n-offline-new", { now: 12_000 });
+    expect(delResult?.record.deleted_at).not.toBeNull();
+    const readCountAfterDelete = Object.entries(txCounts)
+      .filter(([k]) => k.startsWith("readonly:"))
+      .reduce((acc, [, v]) => acc + v, 0);
+    expect(readCountAfterDelete).toBe(readCountBeforeDelete);
+    await idb.close();
+  });
+
+  it("prevents permanent split-brain when stale offline local delete is rejected by newer active server edit in applyConflictRecord", async () => {
+    const storage = new MemoryStorage({ clientId: "client-a" });
+    await storage.putEntity("nodes", makeNodeInput("n-split", { content: "initial" }), {
+      now: 1_000,
+      skipOutbox: true,
+    });
+    const deleted = await storage.deleteEntity("nodes", "n-split", { now: 10_000 });
+    expect(deleted?.record.deleted_at).toBe(10_000);
+    expect(deleted?.outboxEntry).not.toBeNull();
+
+    const newerActiveServerRecord: SyncNodeRecord = {
+      ...makeNodeInput("n-split", { content: "newer-active-remote-edit" }),
+      created_at: 1_000,
+      updated_at: 50_000,
+      deleted_at: null,
+      client_rev: 5,
+      client_id: "client-b",
+      seq: 20,
+    };
+
+    await storage.applyConflictRecord(
+      {
+        opId: deleted?.outboxEntry?.opId ?? "",
+        entity: "nodes",
+        serverRecord: newerActiveServerRecord,
+      },
+      deleted?.outboxEntry ?? undefined,
+    );
+
+    const converged = await storage.getEntity("nodes", "n-split");
+    expect(converged?.deleted_at).toBeNull();
+    expect(converged?.content).toBe("newer-active-remote-edit");
+    expect(await storage.countOutbox()).toBe(0);
+
+    // Tombstone that already won on server (not in outbox) MUST STILL resist resurrection
+    await storage.applyRemoteChanges({
+      nodes: [
+        {
+          ...makeNodeInput("n-server-del", { content: "gone" }),
+          created_at: 1_000,
+          updated_at: 2_000,
+          deleted_at: 2_000,
+          client_rev: 2,
+          client_id: "server",
+          seq: 21,
+        },
+      ],
+    });
+    await storage.applyConflictRecord({
+      opId: "op-unrelated",
+      entity: "nodes",
+      serverRecord: {
+        ...makeNodeInput("n-server-del", { content: "stale-active" }),
+        created_at: 1_000,
+        updated_at: 99_000,
+        deleted_at: null,
+        client_rev: 99,
+        client_id: "client-z",
+        seq: 22,
+      },
+    });
+    expect((await storage.getEntity("nodes", "n-server-del"))?.deleted_at).toBe(2_000);
+  });
+
+  it("refuses resurrection when a lagging non-deleted putEntity runs after local deleteEntity", async () => {
+    const storage = new MemoryStorage({ clientId: "client-a" });
+    await storage.putEntity("nodes", makeNodeInput("n-del", { content: "v1" }), { now: 1_000 });
+    const deleted = await storage.deleteEntity("nodes", "n-del", { now: 5_000 });
+    expect(deleted?.record.deleted_at).toBe(5_000);
+    const deleteOpId = deleted?.outboxEntry?.opId;
+
+    // Lagging debounced non-deleted write arrives later
+    const lagging = await storage.putEntity(
+      "nodes",
+      makeNodeInput("n-del", { content: "stale-debounced-edit", deleted_at: null }),
+      { now: 6_000 },
+    );
+
+    expect(lagging.record.deleted_at).toBe(5_000);
+    expect(lagging.record.content).toBe("v1");
+    expect(lagging.outboxEntry).toBeNull();
+
+    const stored = await storage.getEntity("nodes", "n-del");
+    expect(stored?.deleted_at).toBe(5_000);
+    const outbox = await storage.listOutbox();
+    expect(outbox).toHaveLength(1);
+    expect(outbox[0]?.opId).toBe(deleteOpId);
+    expect(outbox[0]?.deletedAt).toBe(5_000);
+  });
 });
 
 describe("SyncEngine state machine", () => {
@@ -758,5 +1062,287 @@ describe("SyncEngine state machine", () => {
     expect(activeIntervals.size).toBe(0);
     expect(windowTarget.totalListenerCount()).toBe(0);
     expect(documentTarget.totalListenerCount()).toBe(0);
+  });
+
+  it("never gets stuck in offline when handleOffline() is followed immediately by handleOnline() during an in-flight fetch", async () => {
+    const storage = new MemoryStorage({ clientId: "client-flap" });
+    await storage.putEntity("nodes", makeNodeInput("n-flap", { content: "pending" }));
+
+    let online = true;
+    let firstFetchStarted!: () => void;
+    const firstFetchStartedPromise = new Promise<void>((resolve) => {
+      firstFetchStarted = resolve;
+    });
+    const callOrder: string[] = [];
+    let attempt = 0;
+
+    const fetchMock: typeof fetch = async (input, init) => {
+      const url = String(input);
+      attempt += 1;
+      if (attempt === 1) {
+        firstFetchStarted();
+        // Wait for abort signal to reject asynchronously like real fetch
+        return await new Promise<Response>((_resolve, reject) => {
+          const onAbort = () => {
+            queueMicrotask(() => reject(new DOMException("Aborted", "AbortError")));
+          };
+          if (init?.signal?.aborted) {
+            onAbort();
+          } else {
+            init?.signal?.addEventListener("abort", onAbort, { once: true });
+          }
+        });
+      }
+      if (url.includes("/api/sync/pull")) {
+        callOrder.push("pull");
+        return jsonResponse({
+          headSeq: 1,
+          nextCursor: 1,
+          hasMore: false,
+          changes: emptyChanges(),
+        } satisfies SyncPullResponse);
+      }
+      if (url.endsWith("/api/sync/push")) {
+        callOrder.push("push");
+        const body = JSON.parse(String(init?.body)) as SyncPushRequest;
+        return jsonResponse({
+          serverSeq: 1,
+          accepted: body.ops.map((op) => ({ opId: op.opId, seq: 1 })),
+          conflicts: [],
+        } satisfies SyncPushResponse);
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    };
+
+    const engine = new SyncEngine({
+      storage,
+      fetchImpl: fetchMock,
+      isOnline: () => online,
+      pollIntervalMs: 0,
+      windowTarget: null,
+      documentTarget: null,
+    });
+    await engine.start();
+
+    const firstCycle = engine.syncNow();
+    await firstFetchStartedPromise;
+
+    // Rapid offline -> online flap BEFORE aborted fetch finishes unwinding
+    online = false;
+    engine.handleOffline();
+    expect(engine.getState()).toBe("offline");
+
+    online = true;
+    const onlineRecovery = engine.handleOnline();
+    await Promise.all([firstCycle, onlineRecovery]);
+
+    expect(engine.getState()).toBe("idle");
+    expect(callOrder).toEqual(["pull", "push"]);
+    expect(await storage.countOutbox()).toBe(0);
+    engine.stop();
+  });
+
+  it("leaves zero listeners and zero 30s timers when stop() is called mid-start() before internal await resolves", async () => {
+    const storage = new MemoryStorage({ clientId: "client-race" });
+    let releaseMeta!: () => void;
+    const metaGate = new Promise<void>((resolve) => {
+      releaseMeta = resolve;
+    });
+    const origGetMeta = storage.getSyncMeta.bind(storage);
+    storage.getSyncMeta = async () => {
+      await metaGate;
+      return origGetMeta();
+    };
+
+    const windowTarget = new MockEventTarget();
+    const documentTarget = new MockEventTarget();
+    const activeIntervals = new Set<ReturnType<typeof setInterval>>();
+    const timers = {
+      setTimeout: (cb: () => void, ms: number) => globalThis.setTimeout(cb, ms),
+      clearTimeout: (h: ReturnType<typeof setTimeout>) => globalThis.clearTimeout(h),
+      setInterval: (cb: () => void, ms: number) => {
+        const h = globalThis.setInterval(cb, ms);
+        activeIntervals.add(h);
+        return h;
+      },
+      clearInterval: (h: ReturnType<typeof setInterval>) => {
+        activeIntervals.delete(h);
+        globalThis.clearInterval(h);
+      },
+    };
+
+    const engine = new SyncEngine({
+      storage,
+      pollIntervalMs: 30_000,
+      windowTarget,
+      documentTarget,
+      timers,
+    });
+
+    const startPromise = engine.start();
+    engine.stop();
+    releaseMeta();
+    await startPromise;
+
+    expect(windowTarget.totalListenerCount()).toBe(0);
+    expect(documentTarget.totalListenerCount()).toBe(0);
+    expect(activeIntervals.size).toBe(0);
+  });
+
+  it("preserves non-null nextRetryAt during backoff, quarantines poison-pill 4xx ops without blocking outbox, executes pull_then_push on offline flushNow(), and respects 500ms debounce after periodic pull", async () => {
+    vi.useFakeTimers();
+
+    // 1. nextRetryAt is non-null during backoff
+    const backoffStorage = new MemoryStorage({ clientId: "client-backoff-ts" });
+    const backoffEngine = new SyncEngine({
+      storage: backoffStorage,
+      fetchImpl: async () => jsonResponse({ error: "Server error" }, 503),
+      backoffBaseMs: 1_000,
+      now: () => 50_000,
+      pollIntervalMs: 0,
+      windowTarget: null,
+      documentTarget: null,
+    });
+    await backoffEngine.start();
+    await backoffEngine.syncNow();
+    expect(backoffEngine.getState()).toBe("backoff");
+    expect(backoffEngine.getSnapshot().nextRetryAt).toBe(51_000);
+    backoffEngine.stop();
+
+    // 2. Poison-pill 4xx (HTTP 422) quarantine unblocks remaining healthy outbox entries
+    const poisonStorage = new MemoryStorage({ clientId: "client-poison" });
+    await poisonStorage.putEntity("nodes", makeNodeInput("n-poison", { content: "bad" }), {
+      now: 1_000,
+    });
+    await poisonStorage.putEntity("nodes", makeNodeInput("n-good", { content: "good" }), {
+      now: 2_000,
+    });
+
+    const acceptedIds: string[] = [];
+    const poisonErrors: string[] = [];
+    const poisonEngine = new SyncEngine({
+      storage: poisonStorage,
+      fetchImpl: async (input, init) => {
+        const url = String(input);
+        if (url.endsWith("/api/sync/push")) {
+          const body = JSON.parse(String(init?.body)) as SyncPushRequest;
+          if (body.ops.some((op) => op.id === "n-poison")) {
+            return jsonResponse({ error: "Unprocessable op" }, 422);
+          }
+          for (const op of body.ops) {
+            acceptedIds.push(op.id);
+          }
+          return jsonResponse({
+            serverSeq: 1,
+            accepted: body.ops.map((op) => ({ opId: op.opId, seq: 1 })),
+            conflicts: [],
+          } satisfies SyncPushResponse);
+        }
+        return jsonResponse({
+          headSeq: 1,
+          nextCursor: 1,
+          hasMore: false,
+          changes: emptyChanges(),
+        } satisfies SyncPullResponse);
+      },
+      pollIntervalMs: 0,
+      windowTarget: null,
+      documentTarget: null,
+    });
+    poisonEngine.subscribe((ev) => {
+      if (ev.type === "error") {
+        poisonErrors.push(ev.message);
+      }
+    });
+    await poisonEngine.start();
+    await poisonEngine.flushNow();
+
+    expect(acceptedIds).toEqual(["n-good"]);
+    expect(await poisonStorage.countOutbox()).toBe(0);
+    expect(poisonEngine.getState()).toBe("idle");
+    expect(poisonErrors.some((m) => m.includes("Quarantined") && m.includes("422"))).toBe(true);
+    poisonEngine.stop();
+
+    // 3. flushNow() recovering from offline executes pull_then_push (pull first, then push)
+    const recoverStorage = new MemoryStorage({ clientId: "client-recover" });
+    let isOnline = false;
+    const recoverOrder: string[] = [];
+    const recoverEngine = new SyncEngine({
+      storage: recoverStorage,
+      isOnline: () => isOnline,
+      fetchImpl: async (input, init) => {
+        const url = String(input);
+        if (url.includes("/api/sync/pull")) {
+          recoverOrder.push("pull");
+          return jsonResponse({
+            headSeq: 1,
+            nextCursor: 1,
+            hasMore: false,
+            changes: emptyChanges(),
+          } satisfies SyncPullResponse);
+        }
+        recoverOrder.push("push");
+        const body = JSON.parse(String(init?.body)) as SyncPushRequest;
+        return jsonResponse({
+          serverSeq: 1,
+          accepted: body.ops.map((op) => ({ opId: op.opId, seq: 1 })),
+          conflicts: [],
+        } satisfies SyncPushResponse);
+      },
+      pollIntervalMs: 0,
+      windowTarget: null,
+      documentTarget: null,
+    });
+    await recoverEngine.start();
+    expect(recoverEngine.getState()).toBe("offline");
+    await recoverEngine.putEntity("nodes", makeNodeInput("n-off"));
+    isOnline = true;
+    await recoverEngine.flushNow();
+    expect(recoverOrder).toEqual(["pull", "push"]);
+    expect(recoverEngine.getState()).toBe("idle");
+    recoverEngine.stop();
+
+    // 4. Periodic pull respects the 500ms push debounce rather than bypassing it
+    const debounceStorage = new MemoryStorage({ clientId: "client-debounce" });
+    const windowTarget = new MockEventTarget();
+    const opsLog: string[] = [];
+    const debounceEngine = new SyncEngine({
+      storage: debounceStorage,
+      debounceMs: 500,
+      pollIntervalMs: 0,
+      windowTarget,
+      documentTarget: null,
+      fetchImpl: async (input, init) => {
+        const url = String(input);
+        if (url.includes("/api/sync/pull")) {
+          opsLog.push("pull");
+          return jsonResponse({
+            headSeq: 0,
+            nextCursor: 0,
+            hasMore: false,
+            changes: emptyChanges(),
+          } satisfies SyncPullResponse);
+        }
+        opsLog.push("push");
+        const body = JSON.parse(String(init?.body)) as SyncPushRequest;
+        return jsonResponse({
+          serverSeq: 1,
+          accepted: body.ops.map((op) => ({ opId: op.opId, seq: 1 })),
+          conflicts: [],
+        } satisfies SyncPushResponse);
+      },
+    });
+    await debounceEngine.start();
+    // Write a mutation -> schedules 500ms debounced push
+    await debounceEngine.putEntity("nodes", makeNodeInput("n-deb"));
+    // Trigger focus (periodic pull) after 100ms -> should pull ONLY and NOT bypass 500ms push debounce!
+    await vi.advanceTimersByTimeAsync(100);
+    windowTarget.dispatch("focus");
+    await vi.advanceTimersByTimeAsync(100);
+    expect(opsLog).toEqual(["pull"]);
+    // After remaining 300ms (total 500ms), debounced push fires!
+    await vi.advanceTimersByTimeAsync(350);
+    expect(opsLog).toContain("push");
+    debounceEngine.stop();
   });
 });

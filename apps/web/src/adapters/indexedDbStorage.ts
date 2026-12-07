@@ -5,12 +5,14 @@ import {
   type SyncEntityName,
   type SyncEntityRecord,
   type SyncEntityRecordMap,
+  type SyncProviderProfileRecord,
 } from "@adhd-brainstorm/shared";
 import {
   type ApplyRemoteOptions,
   createInitialSyncMeta,
   type DeleteEntityOptions,
   filterEntityMatchesOptions,
+  isLocalOnlyProviderProfile,
   type ListEntitiesOptions,
   type LocalSecretRecord,
   makeOutboxKey,
@@ -23,8 +25,10 @@ import {
   type StorageAdapter,
   type SyncEntityWriteInput,
   type SyncMetaState,
+  shouldApplyConflictServerRecord,
   shouldApplyRemoteRecord,
   shouldClearOutboxOnRemoteRecord,
+  shouldOverlayOutboxOnSnapshot,
 } from "./storage.js";
 
 export const DEFAULT_IDB_NAME = "adhd-brainstorm-local";
@@ -243,23 +247,60 @@ export class IndexedDBStorage implements StorageAdapter {
     id: string,
     options: DeleteEntityOptions = {},
   ): Promise<PutEntityResult<E> | null> {
-    const existing = await this.getEntity(entity, id);
+    const db = await this.#openDb();
+    const tx = db.transaction([entity, STORE_LOCAL_OUTBOX, STORE_SYNC_META], "readwrite");
+    const entityStore = tx.objectStore(entity);
+    const outboxStore = tx.objectStore(STORE_LOCAL_OUTBOX);
+    const metaStore = tx.objectStore(STORE_SYNC_META);
+
+    const key = makeOutboxKey(entity, id);
+    const [meta, existing, existingOutbox] = await Promise.all([
+      this.#readOrInitSyncMetaInTx(metaStore),
+      idbRequestToPromise(entityStore.get(id) as IDBRequest<SyncEntityRecordMap[E] | undefined>),
+      idbRequestToPromise(outboxStore.get(key) as IDBRequest<OutboxEntry<E> | undefined>),
+    ]);
+
     if (!existing) {
+      await idbTransactionDone(tx);
       return null;
     }
+
     const now = options.now ?? this.#now();
     const deleteStamp = Math.max(now, existing.updated_at + 1);
-    return this.putEntity(
-      entity,
-      {
-        ...existing,
-        deleted_at: deleteStamp,
-      } as SyncEntityWriteInput<E>,
-      {
-        skipOutbox: options.skipOutbox,
-        now: deleteStamp,
-      },
-    );
+
+    let prepared: ReturnType<typeof prepareLocalEntityWrite<E>>;
+    try {
+      prepared = prepareLocalEntityWrite(
+        entity,
+        {
+          ...existing,
+          deleted_at: existing.deleted_at ?? deleteStamp,
+        } as SyncEntityWriteInput<E>,
+        existing,
+        existingOutbox,
+        meta.clientId,
+        deleteStamp,
+        options.skipOutbox === true,
+      );
+    } catch (err) {
+      tx.abort();
+      throw err;
+    }
+
+    entityStore.put(prepared.record);
+    if (prepared.outboxEntry) {
+      outboxStore.put(prepared.outboxEntry);
+    } else if (prepared.removeExistingOutbox) {
+      outboxStore.delete(key);
+    }
+
+    await idbTransactionDone(tx);
+    return {
+      record: { ...prepared.record },
+      outboxEntry: prepared.outboxEntry
+        ? { ...prepared.outboxEntry, record: { ...prepared.outboxEntry.record } }
+        : null,
+    };
   }
 
   async getLocalSecret(profileId: string): Promise<string | null> {
@@ -419,7 +460,15 @@ export class IndexedDBStorage implements StorageAdapter {
       currentOutbox !== undefined &&
       currentOutbox.opId !== sentEntry.opId;
 
-    if (shouldApplyRemoteRecord(existing, serverRecord)) {
+    if (
+      shouldApplyConflictServerRecord(
+        existing,
+        serverRecord,
+        currentOutbox,
+        conflict.opId,
+        hasNewerInFlightLocalWrite,
+      )
+    ) {
       entityStore.put(serverRecord);
     }
 
@@ -490,17 +539,50 @@ export class IndexedDBStorage implements StorageAdapter {
     options: ReplaceAllOptions,
   ): Promise<void> {
     const db = await this.#openDb();
-    const stores = [...SYNC_ENTITY_NAMES, STORE_SYNC_META];
+    const stores = [...SYNC_ENTITY_NAMES, STORE_LOCAL_OUTBOX, STORE_SYNC_META];
     const tx = db.transaction(stores, "readwrite");
     const metaStore = tx.objectStore(STORE_SYNC_META);
-    const meta = await this.#readOrInitSyncMetaInTx(metaStore);
+    const outboxStore = tx.objectStore(STORE_LOCAL_OUTBOX);
+    const profilesStore = tx.objectStore("provider_profiles");
 
+    const [meta, existingProfiles, outboxEntries] = await Promise.all([
+      this.#readOrInitSyncMetaInTx(metaStore),
+      idbRequestToPromise(profilesStore.getAll() as IDBRequest<SyncProviderProfileRecord[]>),
+      idbRequestToPromise(outboxStore.getAll() as IDBRequest<OutboxEntry[]>),
+    ]);
+
+    const preservedLocalProfiles = existingProfiles
+      .filter(isLocalOnlyProviderProfile)
+      .map((profile) => ({ ...profile }));
+
+    const snapshotByEntity = new Map<SyncEntityName, Map<string, SyncEntityRecord>>();
     for (const entity of SYNC_ENTITY_NAMES) {
       const entityStore = tx.objectStore(entity);
       entityStore.clear();
+      const snapshotMap = new Map<string, SyncEntityRecord>();
+      snapshotByEntity.set(entity, snapshotMap);
       const records = changes[entity] as SyncEntityRecord[];
       for (const record of records) {
-        entityStore.put({ ...record });
+        const cloned = { ...record };
+        entityStore.put(cloned);
+        snapshotMap.set(cloned.id, cloned);
+      }
+    }
+
+    const profileSnapshotMap = snapshotByEntity.get("provider_profiles");
+    for (const localProfile of preservedLocalProfiles) {
+      profilesStore.put(localProfile);
+      profileSnapshotMap?.set(localProfile.id, localProfile);
+    }
+
+    // Re-overlay pending local_outbox entries that beat (or are absent from) the snapshot,
+    // and prune losing outbox entries atomically in the same transaction.
+    for (const entry of outboxEntries) {
+      const snapshotRow = snapshotByEntity.get(entry.entity)?.get(entry.id);
+      if (shouldOverlayOutboxOnSnapshot(entry, snapshotRow, meta.clientId)) {
+        tx.objectStore(entry.entity).put({ ...entry.record });
+      } else {
+        outboxStore.delete(entry.key);
       }
     }
 

@@ -83,7 +83,12 @@ export class AnthropicAdapter implements ModelAdapter {
           systemParts.push(msg.content);
         }
       } else {
-        messages.push({ role: msg.role, content: msg.content });
+        const previousTurn = messages[messages.length - 1];
+        if (previousTurn && previousTurn.role === msg.role) {
+          previousTurn.content = `${previousTurn.content}\n\n${msg.content}`;
+        } else {
+          messages.push({ role: msg.role, content: msg.content });
+        }
       }
     }
 

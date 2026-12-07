@@ -118,6 +118,16 @@ describe("secretVault (PBKDF2-SHA256 + AES-256-GCM)", () => {
       code: "INVALID_ENVELOPE",
     });
 
+    // parseSecretEnvelope must upfront-validate base64 syntax and decoded byte lengths
+    expect(() =>
+      parseSecretEnvelope(JSON.stringify({ ...valid, salt: "not!valid@base64" })),
+    ).toThrow(SecretVaultError);
+    expect(() => parseSecretEnvelope(shortSalt)).toThrow(SecretVaultError);
+    expect(() => parseSecretEnvelope(shortIv)).toThrow(SecretVaultError);
+    expect(() => parseSecretEnvelope(JSON.stringify({ ...valid, ct: btoa("1234567890") }))).toThrow(
+      SecretVaultError,
+    );
+
     await expect(encryptSecret("sk-secret", "")).rejects.toMatchObject({
       code: "INVALID_PASSPHRASE",
     });

@@ -24,23 +24,34 @@ export function normalizeBaseUrl(rawUrl: string | undefined, fallback: string): 
 }
 
 /**
- * Redacts all known API secrets (raw and URL-encoded) from error messages so user keys
- * can NEVER leak into logs, UI errors, or thrown exceptions.
+ * Redacts all known API secrets (raw, trimmed, and URL-encoded forms) from error messages so user
+ * keys can NEVER leak into logs, UI errors, or thrown exceptions.
  */
 export function sanitizeErrorMessage(
   message: string,
   secrets: readonly (string | null | undefined)[],
 ): string {
   let sanitized = message;
+  const variants = new Set<string>();
+
   for (const secret of secrets) {
     if (!secret || secret.length === 0) {
       continue;
     }
-    sanitized = sanitized.split(secret).join("[REDACTED]");
-    const encoded = encodeURIComponent(secret);
-    if (encoded !== secret) {
-      sanitized = sanitized.split(encoded).join("[REDACTED]");
+    const trimmed = secret.trim();
+    if (trimmed.length === 0) {
+      continue;
     }
+    variants.add(secret);
+    variants.add(trimmed);
+    variants.add(encodeURIComponent(secret));
+    variants.add(encodeURIComponent(trimmed));
+  }
+
+  // Redact longest tokens first so padded or URL-encoded forms never leave fragments behind.
+  const ordered = Array.from(variants).sort((a, b) => b.length - a.length);
+  for (const token of ordered) {
+    sanitized = sanitized.split(token).join("[REDACTED]");
   }
   return sanitized;
 }
@@ -119,14 +130,25 @@ export function mapThrownErrorToStreamError(
   };
 }
 
-export function resolveProxyUrl(runtime: AdapterRuntimeContext): string | null {
+const MAX_ERROR_BODY_CHARS = 500;
+
+function truncateErrorBody(text: string, maxChars = MAX_ERROR_BODY_CHARS): string {
+  return text.length > maxChars ? `${text.slice(0, maxChars)}…` : text;
+}
+
+export function resolveProxyUrl(
+  runtime: AdapterRuntimeContext,
+  useProxyOverride?: boolean,
+): string | null {
+  const shouldUseProxy =
+    useProxyOverride !== undefined ? useProxyOverride : runtime.profile.config.useProxy === true;
+  if (!shouldUseProxy) {
+    return null;
+  }
   if (typeof runtime.proxyUrl === "string" && runtime.proxyUrl.trim().length > 0) {
     return runtime.proxyUrl.trim();
   }
-  if (runtime.profile.config.useProxy === true) {
-    return DEFAULT_WORKER_PROXY_PATH;
-  }
-  return null;
+  return DEFAULT_WORKER_PROXY_PATH;
 }
 
 export async function readSafeErrorBody(
@@ -135,33 +157,32 @@ export async function readSafeErrorBody(
 ): Promise<string> {
   try {
     const raw = await response.text();
-    const truncated = raw.length > 500 ? `${raw.slice(0, 500)}…` : raw;
     try {
       const parsed: unknown = JSON.parse(raw);
       if (typeof parsed === "object" && parsed !== null) {
         const rec = parsed as Record<string, unknown>;
         const nestedError = rec.error;
         if (typeof nestedError === "string" && nestedError.trim().length > 0) {
-          return sanitizeErrorMessage(nestedError, secrets);
+          return truncateErrorBody(sanitizeErrorMessage(nestedError, secrets));
         }
         if (
           typeof nestedError === "object" &&
           nestedError !== null &&
           typeof (nestedError as Record<string, unknown>).message === "string"
         ) {
-          return sanitizeErrorMessage(
-            String((nestedError as Record<string, unknown>).message),
-            secrets,
+          return truncateErrorBody(
+            sanitizeErrorMessage(String((nestedError as Record<string, unknown>).message), secrets),
           );
         }
         if (typeof rec.message === "string" && rec.message.trim().length > 0) {
-          return sanitizeErrorMessage(rec.message, secrets);
+          return truncateErrorBody(sanitizeErrorMessage(rec.message, secrets));
         }
       }
     } catch {
       // Plain text error body
     }
-    return sanitizeErrorMessage(truncated, secrets);
+    // Sanitize secrets FIRST, then truncate, so keys straddling the 500-char boundary never leak.
+    return truncateErrorBody(sanitizeErrorMessage(raw, secrets));
   } catch {
     return "";
   }
@@ -197,8 +218,9 @@ export async function executeStreamingFetch(
       const proxyHeaders: Record<string, string> = {
         "Content-Type": "application/json",
       };
-      if (runtime.authToken && runtime.authToken.trim().length > 0) {
-        proxyHeaders.Authorization = `Bearer ${runtime.authToken.trim()}`;
+      const trimmedAuthToken = runtime.authToken?.trim() ?? "";
+      if (trimmedAuthToken.length > 0) {
+        proxyHeaders.Authorization = `Bearer ${trimmedAuthToken}`;
       }
       const envelope: ProxyStreamEnvelope = {
         targetUrl,
@@ -210,7 +232,7 @@ export async function executeStreamingFetch(
         method: "POST",
         headers: proxyHeaders,
         body: JSON.stringify(envelope),
-        credentials: runtime.authToken ? "omit" : "include",
+        credentials: trimmedAuthToken.length > 0 ? "omit" : "include",
         signal,
       });
     } else {

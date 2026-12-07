@@ -85,10 +85,16 @@ export class GeminiAdapter implements ModelAdapter {
           systemParts.push(msg.content);
         }
       } else {
-        contents.push({
-          role: msg.role === "assistant" ? "model" : "user",
-          parts: [{ text: msg.content }],
-        });
+        const geminiRole: "user" | "model" = msg.role === "assistant" ? "model" : "user";
+        const previousTurn = contents[contents.length - 1];
+        if (previousTurn && previousTurn.role === geminiRole) {
+          previousTurn.parts.push({ text: msg.content });
+        } else {
+          contents.push({
+            role: geminiRole,
+            parts: [{ text: msg.content }],
+          });
+        }
       }
     }
 

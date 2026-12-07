@@ -9,6 +9,7 @@ import {
   type SyncNodeRecord,
   type SyncProviderProfileRecord,
 } from "@adhd-brainstorm/shared";
+import { sanitizeErrorMessage } from "../adapters/model/common.js";
 import { createDefaultWebModelAdapters } from "../adapters/model/index.js";
 import {
   generateStorageId,
@@ -165,8 +166,11 @@ export class StreamCoordinator {
   readonly #generateRequestId: () => string;
 
   readonly #activeJobs = new Map<string, InternalJob>();
+  readonly #startingNodeIds = new Set<string>();
+  readonly #finalizingNodeIds = new Set<string>();
   readonly #queue: InternalJob[] = [];
   readonly #listeners = new Set<StreamCoordinatorListener>();
+  #disposed = false;
 
   constructor(options: StreamCoordinatorOptions) {
     this.#storage = options.storage;
@@ -210,98 +214,122 @@ export class StreamCoordinator {
   }
 
   getNodeStatus(nodeId: string): "queued" | "streaming" | null {
-    if (this.#activeJobs.has(nodeId)) {
+    if (this.#activeJobs.has(nodeId) || this.#finalizingNodeIds.has(nodeId)) {
       return "streaming";
     }
-    if (this.#queue.some((job) => job.input.nodeId === nodeId)) {
+    if (
+      this.#startingNodeIds.has(nodeId) ||
+      this.#queue.some((job) => job.input.nodeId === nodeId)
+    ) {
       return "queued";
     }
     return null;
   }
 
   async startBranchStream(input: StartBranchStreamInput): Promise<StreamJobHandle> {
+    if (this.#disposed) {
+      throw new Error("StreamCoordinator has been disposed.");
+    }
     if (this.getNodeStatus(input.nodeId) !== null) {
       throw new Error(`Node "${input.nodeId}" already has an active or queued stream.`);
     }
 
-    const node = await this.#storage.getEntity("nodes", input.nodeId);
-    if (!node || node.deleted_at !== null) {
-      throw new RangeError(`Node "${input.nodeId}" was not found or is deleted.`);
-    }
+    // Synchronously reserve nodeId across all setup awaits to prevent TOCTOU double-start races.
+    this.#startingNodeIds.add(input.nodeId);
+    try {
+      const node = await this.#storage.getEntity("nodes", input.nodeId);
+      if (this.#disposed) {
+        throw new Error("StreamCoordinator has been disposed.");
+      }
+      if (!node || node.deleted_at !== null) {
+        throw new RangeError(`Node "${input.nodeId}" was not found or is deleted.`);
+      }
 
-    const prompt = (input.prompt ?? node.prompt).trim();
-    if (prompt.length === 0) {
-      throw new RangeError(`Node "${input.nodeId}" prompt must be non-empty.`);
-    }
+      const prompt = (input.prompt ?? node.prompt).trim();
+      if (prompt.length === 0) {
+        throw new RangeError(`Node "${input.nodeId}" prompt must be non-empty.`);
+      }
 
-    const profile = await this.#storage.getEntity("provider_profiles", input.profileId);
-    if (!profile || profile.deleted_at !== null) {
-      throw new RangeError(`Provider profile "${input.profileId}" was not found or is deleted.`);
-    }
+      const profile = await this.#storage.getEntity("provider_profiles", input.profileId);
+      if (this.#disposed) {
+        throw new Error("StreamCoordinator has been disposed.");
+      }
+      if (!profile || profile.deleted_at !== null) {
+        throw new RangeError(`Provider profile "${input.profileId}" was not found or is deleted.`);
+      }
 
-    const adapter = this.#adapters.get(profile.adapter_kind);
-    if (!adapter) {
-      throw new RangeError(
-        `No ModelAdapter registered for adapter_kind "${profile.adapter_kind}".`,
+      const adapter = this.#adapters.get(profile.adapter_kind);
+      if (!adapter) {
+        throw new RangeError(
+          `No ModelAdapter registered for adapter_kind "${profile.adapter_kind}".`,
+        );
+      }
+
+      const model = input.model?.trim() || profile.default_model;
+      const requestId = this.#generateRequestId();
+
+      let resolveDone!: (result: StreamJobResult) => void;
+      const donePromise = new Promise<StreamJobResult>((resolve) => {
+        resolveDone = resolve;
+      });
+
+      // Persist queued state locally without triggering D1 push, resetting old output while preserving prompt.
+      const existingMeta = parseStoredAiNodeMeta(node.ai_meta_json);
+      const queuedMeta: StoredAiNodeMeta = {
+        providerId: profile.id,
+        model,
+        status: "queued",
+        timestampLabel: existingMeta.timestampLabel,
+      };
+      await this.#storage.putEntity(
+        "nodes",
+        {
+          ...node,
+          prompt,
+          content: "",
+          ai_meta_json: JSON.stringify(queuedMeta),
+        },
+        { skipOutbox: true, now: this.#now() },
       );
-    }
 
-    const model = input.model?.trim() || profile.default_model;
-    const requestId = this.#generateRequestId();
+      if (this.#disposed) {
+        throw new Error("StreamCoordinator has been disposed.");
+      }
 
-    let resolveDone!: (result: StreamJobResult) => void;
-    const donePromise = new Promise<StreamJobResult>((resolve) => {
-      resolveDone = resolve;
-    });
-
-    // Persist queued state locally without triggering D1 push, resetting old output while preserving prompt.
-    const existingMeta = parseStoredAiNodeMeta(node.ai_meta_json);
-    const queuedMeta: StoredAiNodeMeta = {
-      providerId: profile.id,
-      model,
-      status: "queued",
-      timestampLabel: existingMeta.timestampLabel,
-    };
-    await this.#storage.putEntity(
-      "nodes",
-      {
-        ...node,
+      const job: InternalJob = {
+        requestId,
+        input,
+        profile,
+        adapter,
+        model,
         prompt,
+        controller: new AbortController(),
+        resolveDone,
+        donePromise,
+        status: "queued",
         content: "",
-        ai_meta_json: JSON.stringify(queuedMeta),
-      },
-      { skipOutbox: true, now: this.#now() },
-    );
+        thinking: "",
+        checkpointTimer: null,
+        checkpointDirty: false,
+        checkpointInFlight: null,
+        abortedBeforeStart: false,
+      };
 
-    const job: InternalJob = {
-      requestId,
-      input,
-      profile,
-      adapter,
-      model,
-      prompt,
-      controller: new AbortController(),
-      resolveDone,
-      donePromise,
-      status: "queued",
-      content: "",
-      thinking: "",
-      checkpointTimer: null,
-      checkpointDirty: false,
-      checkpointInFlight: null,
-      abortedBeforeStart: false,
-    };
+      // Enqueue before releasing #startingNodeIds so there is zero re-entrancy gap.
+      this.#queue.push(job);
+      this.#startingNodeIds.delete(input.nodeId);
+      this.#emit({ type: "queued", nodeId: input.nodeId, requestId });
+      this.#pumpQueue();
 
-    this.#emit({ type: "queued", nodeId: input.nodeId, requestId });
-    this.#queue.push(job);
-    this.#pumpQueue();
-
-    return {
-      requestId,
-      nodeId: input.nodeId,
-      done: donePromise,
-      abort: () => this.abort(input.nodeId),
-    };
+      return {
+        requestId,
+        nodeId: input.nodeId,
+        done: donePromise,
+        abort: () => this.abort(input.nodeId),
+      };
+    } finally {
+      this.#startingNodeIds.delete(input.nodeId);
+    }
   }
 
   /**
@@ -320,12 +348,16 @@ export class StreamCoordinator {
     if (!profileId || profileId.trim().length === 0) {
       throw new RangeError(`Cannot retry node "${nodeId}": no providerId recorded.`);
     }
+    // When switching to a different profile without explicitly passing `model`, fall back to the
+    // new profile's `default_model` instead of carrying over the old profile's model name.
+    const switchedProfile =
+      overrides.profileId !== undefined && overrides.profileId !== meta.providerId;
     return this.startBranchStream({
       nodeId,
       profileId,
       ...(overrides.model !== undefined
         ? { model: overrides.model }
-        : meta.model
+        : !switchedProfile && meta.model
           ? { model: meta.model }
           : {}),
       ...(overrides.prompt !== undefined ? { prompt: overrides.prompt } : { prompt: node.prompt }),
@@ -358,6 +390,8 @@ export class StreamCoordinator {
       if (queuedJob) {
         queuedJob.abortedBeforeStart = true;
         queuedJob.controller.abort();
+        // Synchronously mark finalizing before async persistence so re-start is cleanly gated.
+        this.#finalizingNodeIds.add(queuedJob.input.nodeId);
         void this.#finalizeQueuedAbort(queuedJob);
         return true;
       }
@@ -374,6 +408,24 @@ export class StreamCoordinator {
     for (const nodeId of Array.from(this.#activeJobs.keys())) {
       this.abort(nodeId);
     }
+  }
+
+  /**
+   * Cleanly tears down the coordinator: aborts all queued/active streams, clears all checkpoint
+   * timers, and removes all event subscribers.
+   */
+  dispose(): void {
+    this.#disposed = true;
+    this.abortAll();
+    for (const job of this.#activeJobs.values()) {
+      this.#clearCheckpointTimer(job);
+      job.checkpointDirty = false;
+    }
+    for (const job of this.#queue) {
+      this.#clearCheckpointTimer(job);
+      job.checkpointDirty = false;
+    }
+    this.#listeners.clear();
   }
 
   #emit(event: StreamCoordinatorEvent): void {
@@ -420,60 +472,113 @@ export class StreamCoordinator {
     }
   }
 
-  async #finalizeQueuedAbort(job: InternalJob): Promise<void> {
-    job.status = "aborted";
-    const latestNode = await this.#storage.getEntity("nodes", job.input.nodeId);
-    if (latestNode && latestNode.deleted_at === null) {
-      const meta = parseStoredAiNodeMeta(latestNode.ai_meta_json);
-      const finalMeta: StoredAiNodeMeta = {
-        providerId: job.profile.id,
-        model: job.model,
-        status: "aborted",
-        timestampLabel: meta.timestampLabel,
-      };
-      await this.#storage.putEntity(
-        "nodes",
-        {
-          ...latestNode,
-          prompt: job.prompt,
-          content: job.content,
-          ai_meta_json: JSON.stringify(finalMeta),
-        },
-        { skipOutbox: false, now: this.#now() },
-      );
-      await this.#triggerSyncPush();
+  async #sanitizeJobError(
+    rawMessage: string,
+    profileId: string,
+    knownSecret: string | null,
+  ): Promise<string> {
+    let secret = knownSecret;
+    if (secret === null) {
+      try {
+        secret = await this.#resolveSecret(profileId);
+      } catch {
+        secret = null;
+      }
     }
+    return sanitizeErrorMessage(rawMessage, [secret, this.#authToken]);
+  }
 
-    const result: StreamJobResult = {
-      requestId: job.requestId,
-      nodeId: job.input.nodeId,
-      status: "aborted",
-      content: job.content,
-      thinking: job.thinking,
-    };
-    this.#emit({ type: "terminal", result });
-    job.resolveDone(result);
+  async #finalizeQueuedAbort(job: InternalJob): Promise<void> {
+    this.#finalizingNodeIds.add(job.input.nodeId);
+    job.status = "aborted";
+    job.checkpointDirty = false;
+    this.#clearCheckpointTimer(job);
+
+    let shouldSync = false;
+    let errorCode: StreamErrorCode | undefined;
+    let errorMessage: string | undefined;
+    let retryable: boolean | undefined;
+
+    try {
+      const latestNode = await this.#storage.getEntity("nodes", job.input.nodeId);
+      if (latestNode && latestNode.deleted_at === null) {
+        const meta = parseStoredAiNodeMeta(latestNode.ai_meta_json);
+        const finalMeta: StoredAiNodeMeta = {
+          providerId: job.profile.id,
+          model: job.model,
+          status: "aborted",
+          timestampLabel: meta.timestampLabel,
+        };
+        await this.#storage.putEntity(
+          "nodes",
+          {
+            ...latestNode,
+            prompt: job.prompt,
+            content: job.content,
+            ai_meta_json: JSON.stringify(finalMeta),
+          },
+          { skipOutbox: false, now: this.#now() },
+        );
+        shouldSync = true;
+      }
+    } catch (err) {
+      const rawMsg = err instanceof Error ? err.message : "Failed to persist aborted stream.";
+      errorCode = "PROVIDER_ERROR";
+      errorMessage = await this.#sanitizeJobError(rawMsg, job.profile.id, null);
+      retryable = true;
+      shouldSync = false;
+    } finally {
+      const result: StreamJobResult = {
+        requestId: job.requestId,
+        nodeId: job.input.nodeId,
+        status: "aborted",
+        content: job.content,
+        thinking: job.thinking,
+        ...(errorCode !== undefined ? { errorCode } : {}),
+        ...(errorMessage !== undefined ? { errorMessage } : {}),
+        ...(retryable !== undefined ? { retryable } : {}),
+      };
+      try {
+        this.#emit({ type: "terminal", result });
+      } finally {
+        this.#finalizingNodeIds.delete(job.input.nodeId);
+        if (shouldSync && !this.#disposed) {
+          void this.#triggerSyncPush().catch(() => {});
+        }
+        job.resolveDone(result);
+      }
+    }
   }
 
   #scheduleCheckpoint(job: InternalJob): void {
+    if (this.#disposed || job.status !== "streaming") {
+      return;
+    }
     job.checkpointDirty = true;
-    if (job.checkpointTimer !== null || job.status !== "streaming") {
+    if (job.checkpointTimer !== null) {
       return;
     }
     job.checkpointTimer = setTimeout(() => {
       job.checkpointTimer = null;
-      if (job.status !== "streaming" || !job.checkpointDirty) {
+      if (this.#disposed || job.status !== "streaming" || !job.checkpointDirty) {
         return;
       }
       job.checkpointDirty = false;
-      const writePromise = this.#persistStreamingCheckpoint(job).finally(() => {
-        if (job.checkpointInFlight === writePromise) {
-          job.checkpointInFlight = null;
-        }
-        if (job.status === "streaming" && job.checkpointDirty && job.checkpointTimer === null) {
-          this.#scheduleCheckpoint(job);
-        }
-      });
+      const writePromise = this.#persistStreamingCheckpoint(job)
+        .catch(() => {})
+        .finally(() => {
+          if (job.checkpointInFlight === writePromise) {
+            job.checkpointInFlight = null;
+          }
+          if (
+            !this.#disposed &&
+            job.status === "streaming" &&
+            job.checkpointDirty &&
+            job.checkpointTimer === null
+          ) {
+            this.#scheduleCheckpoint(job);
+          }
+        });
       job.checkpointInFlight = writePromise;
     }, this.#checkpointIntervalMs);
   }
@@ -486,8 +591,16 @@ export class StreamCoordinator {
   }
 
   async #persistStreamingCheckpoint(job: InternalJob): Promise<void> {
+    if (this.#disposed || job.status !== "streaming") {
+      return;
+    }
     const latestNode = await this.#storage.getEntity("nodes", job.input.nodeId);
-    if (!latestNode || latestNode.deleted_at !== null || job.status !== "streaming") {
+    if (
+      this.#disposed ||
+      !latestNode ||
+      latestNode.deleted_at !== null ||
+      job.status !== "streaming"
+    ) {
       return;
     }
     const existingMeta = parseStoredAiNodeMeta(latestNode.ai_meta_json);
@@ -512,10 +625,18 @@ export class StreamCoordinator {
 
   async #triggerSyncPush(): Promise<void> {
     if (this.#syncEngine) {
-      await this.#syncEngine.flushNow();
+      try {
+        await this.#syncEngine.flushNow();
+      } catch {
+        // Sync failures are managed by SyncEngine backoff; never deadlock stream completion.
+      }
     }
     if (this.#onRequestSyncPush) {
-      await this.#onRequestSyncPush();
+      try {
+        await this.#onRequestSyncPush();
+      } catch {
+        // Callback errors must never leave dangling promises or block stream completion.
+      }
     }
   }
 
@@ -526,6 +647,13 @@ export class StreamCoordinator {
     let errorMessage: string | undefined;
     let retryable: boolean | undefined;
     let usage: StreamUsageSummary | undefined;
+    let resolvedSecret: string | null = null;
+
+    const trackedResolveSecret = async (profileId: string): Promise<string | null> => {
+      const value = await this.#resolveSecret(profileId);
+      resolvedSecret = value;
+      return value;
+    };
 
     try {
       const targetNode = await this.#storage.getEntity("nodes", job.input.nodeId);
@@ -565,10 +693,14 @@ export class StreamCoordinator {
         signal: job.controller.signal,
       };
 
-      const proxyUrl = job.input.proxyUrl ?? this.#defaultProxyUrl;
+      const profileDomain = syncProviderProfileToDomain(job.profile);
+      const proxyUrl =
+        profileDomain.config.useProxy === true
+          ? (job.input.proxyUrl ?? this.#defaultProxyUrl)
+          : undefined;
       const runtime: AdapterRuntimeContext = {
-        profile: syncProviderProfileToDomain(job.profile),
-        resolveSecret: this.#resolveSecret,
+        profile: profileDomain,
+        resolveSecret: trackedResolveSecret,
         ...(proxyUrl !== undefined ? { proxyUrl } : {}),
         ...(this.#authToken !== undefined ? { authToken: this.#authToken } : {}),
         ...(this.#fetchImpl !== undefined ? { fetchImpl: this.#fetchImpl } : {}),
@@ -625,7 +757,11 @@ export class StreamCoordinator {
             break;
           case "error":
             errorCode = chunk.code;
-            errorMessage = chunk.message;
+            errorMessage = await this.#sanitizeJobError(
+              chunk.message,
+              job.profile.id,
+              resolvedSecret,
+            );
             retryable = chunk.retryable;
             break;
         }
@@ -640,89 +776,123 @@ export class StreamCoordinator {
         retryable = false;
       } else {
         errorCode = "PROVIDER_ERROR";
-        errorMessage = err instanceof Error ? err.message : "Unexpected streaming error.";
+        const rawMsg = err instanceof Error ? err.message : "Unexpected streaming error.";
+        errorMessage = await this.#sanitizeJobError(rawMsg, job.profile.id, resolvedSecret);
         retryable = true;
-      }
-    } finally {
-      this.#clearCheckpointTimer(job);
-      if (job.checkpointInFlight) {
-        await job.checkpointInFlight.catch(() => {});
       }
     }
 
     const isAborted =
       job.controller.signal.aborted || finishReason === "aborted" || errorCode === "ABORTED";
-    const terminalStatus: "completed" | "aborted" | "error" = isAborted
+    let terminalStatus: "completed" | "aborted" | "error" = isAborted
       ? "aborted"
       : errorCode !== undefined
         ? "error"
         : "completed";
+
+    // Transition out of "streaming" and clear checkpointDirty BEFORE awaiting checkpointInFlight
+    // so no trailing 1000ms timer can re-arm or overwrite terminal persistence.
     job.status = terminalStatus;
+    job.checkpointDirty = false;
+    this.#clearCheckpointTimer(job);
+    this.#finalizingNodeIds.add(job.input.nodeId);
 
-    const latestNode = await this.#storage.getEntity("nodes", job.input.nodeId);
-    if (latestNode && latestNode.deleted_at === null) {
-      const existingMeta = parseStoredAiNodeMeta(latestNode.ai_meta_json);
-      const nowMs = this.#now();
+    let shouldSync = false;
 
-      const finalMeta: StoredAiNodeMeta = {
-        providerId: job.profile.id,
-        model: job.model,
-        status: terminalStatus,
-        timestampLabel: existingMeta.timestampLabel,
-        ...(job.thinking.length > 0 ? { thinking: job.thinking } : {}),
-        ...(usage ? { usage } : {}),
-        ...(terminalStatus === "completed" ? { completedAt: nowMs } : {}),
-        ...(terminalStatus === "error" && errorMessage !== undefined
-          ? { error: errorMessage }
-          : {}),
-        ...(terminalStatus === "error" && errorCode !== undefined ? { errorCode } : {}),
-        ...(terminalStatus === "error" && retryable !== undefined ? { retryable } : {}),
-      };
-
-      const updatedNode: SyncNodeRecord = {
-        ...latestNode,
-        prompt: job.prompt,
-        content: job.content,
-        summary:
-          terminalStatus === "completed" || job.content.trim().length > 0
-            ? deriveSummary(job.content.trim().length > 0 ? job.content : job.prompt)
-            : latestNode.summary,
-        ai_meta_json: JSON.stringify(finalMeta),
-      };
-
-      // Hard D1 invariant: ONLY `completed` and `aborted` enqueue into outbox & trigger 1 Sync Push.
-      // `error` persists partial prefix + errorCode + original prompt locally (`skipOutbox: true`).
-      const shouldSync = terminalStatus === "completed" || terminalStatus === "aborted";
-      await this.#storage.putEntity("nodes", updatedNode, {
-        skipOutbox: !shouldSync,
-        now: nowMs,
-      });
-
-      // Release slot and wake FIFO queue before awaiting network push so waiting streams never stall on D1!
-      this.#activeJobs.delete(job.input.nodeId);
-      this.#pumpQueue();
-
-      if (shouldSync) {
-        await this.#triggerSyncPush();
+    try {
+      if (job.checkpointInFlight) {
+        await job.checkpointInFlight.catch(() => {});
       }
-    } else {
+      this.#clearCheckpointTimer(job);
+
+      const latestNode = await this.#storage.getEntity("nodes", job.input.nodeId);
+      if (latestNode && latestNode.deleted_at === null) {
+        const existingMeta = parseStoredAiNodeMeta(latestNode.ai_meta_json);
+        const nowMs = this.#now();
+
+        const finalMeta: StoredAiNodeMeta = {
+          providerId: job.profile.id,
+          model: job.model,
+          status: terminalStatus,
+          timestampLabel: existingMeta.timestampLabel,
+          ...(job.thinking.length > 0 ? { thinking: job.thinking } : {}),
+          ...(usage ? { usage } : {}),
+          ...(terminalStatus === "completed" ? { completedAt: nowMs } : {}),
+          ...(terminalStatus === "error" && errorMessage !== undefined
+            ? { error: errorMessage }
+            : {}),
+          ...(terminalStatus === "error" && errorCode !== undefined ? { errorCode } : {}),
+          ...(terminalStatus === "error" && retryable !== undefined ? { retryable } : {}),
+        };
+
+        const updatedNode: SyncNodeRecord = {
+          ...latestNode,
+          prompt: job.prompt,
+          content: job.content,
+          summary:
+            terminalStatus === "completed" || job.content.trim().length > 0
+              ? deriveSummary(job.content.trim().length > 0 ? job.content : job.prompt)
+              : latestNode.summary,
+          ai_meta_json: JSON.stringify(finalMeta),
+        };
+
+        // Hard D1 invariant: ONLY `completed` and `aborted` enqueue into outbox & trigger 1 Sync Push.
+        // `error` persists partial prefix + errorCode + original prompt locally (`skipOutbox: true`).
+        const wantSync = terminalStatus === "completed" || terminalStatus === "aborted";
+        await this.#storage.putEntity("nodes", updatedNode, {
+          skipOutbox: !wantSync,
+          now: nowMs,
+        });
+        shouldSync = wantSync;
+      }
+    } catch (err) {
+      const rawMsg =
+        err instanceof Error ? err.message : "Failed to persist terminal stream state.";
+      errorCode = "PROVIDER_ERROR";
+      errorMessage = await this.#sanitizeJobError(rawMsg, job.profile.id, resolvedSecret);
+      retryable = true;
+      if (terminalStatus !== "aborted") {
+        terminalStatus = "error";
+        job.status = "error";
+      }
+      shouldSync = false;
+    } finally {
+      // ALWAYS release the concurrency slot and wake the next queued job.
       this.#activeJobs.delete(job.input.nodeId);
-      this.#pumpQueue();
+      if (!this.#disposed) {
+        this.#pumpQueue();
+      }
+
+      const result: StreamJobResult = {
+        requestId: job.requestId,
+        nodeId: job.input.nodeId,
+        status: terminalStatus,
+        content: job.content,
+        thinking: job.thinking,
+        ...(errorCode !== undefined && (terminalStatus === "error" || errorMessage !== undefined)
+          ? { errorCode }
+          : {}),
+        ...(errorMessage !== undefined &&
+        (terminalStatus === "error" || errorCode === "PROVIDER_ERROR")
+          ? { errorMessage }
+          : {}),
+        ...(retryable !== undefined &&
+        (terminalStatus === "error" || errorCode === "PROVIDER_ERROR")
+          ? { retryable }
+          : {}),
+        ...(usage ? { usage } : {}),
+      };
+
+      try {
+        this.#emit({ type: "terminal", result });
+      } finally {
+        this.#finalizingNodeIds.delete(job.input.nodeId);
+        // Fire Sync Push asynchronously AFTER releasing finalizing guard & emitting terminal event.
+        if (shouldSync && !this.#disposed) {
+          void this.#triggerSyncPush().catch(() => {});
+        }
+        job.resolveDone(result);
+      }
     }
-
-    const result: StreamJobResult = {
-      requestId: job.requestId,
-      nodeId: job.input.nodeId,
-      status: terminalStatus,
-      content: job.content,
-      thinking: job.thinking,
-      ...(terminalStatus === "error" && errorCode !== undefined ? { errorCode } : {}),
-      ...(terminalStatus === "error" && errorMessage !== undefined ? { errorMessage } : {}),
-      ...(terminalStatus === "error" && retryable !== undefined ? { retryable } : {}),
-      ...(usage ? { usage } : {}),
-    };
-
-    this.#emit({ type: "terminal", result });
-    job.resolveDone(result);
   }
 }

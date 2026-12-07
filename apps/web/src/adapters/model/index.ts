@@ -16,6 +16,7 @@ export {
   mapThrownErrorToStreamError,
   normalizeBaseUrl,
   type ProxyStreamEnvelope,
+  readSafeErrorBody,
   resolveProxyUrl,
   sanitizeErrorMessage,
 } from "./common.js";
@@ -35,6 +36,7 @@ export {
   OPENROUTER_AUTH_URL,
   OPENROUTER_KEY_EXCHANGE_URL,
   OPENROUTER_PKCE_STORAGE_KEY,
+  OPENROUTER_PKCE_TTL_MS,
   OPENROUTER_PKCE_VERIFIER_LENGTH,
   OpenRouterOAuthAdapter,
   OpenRouterOAuthError,
