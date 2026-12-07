@@ -20,6 +20,7 @@ const BLOCKED_IPV4_CIDRS: readonly Ipv4Cidr[] = [
   { base: ipv4FromOctets(172, 16, 0, 0), prefix: 12 }, // 172.16.0.0/12 private
   { base: ipv4FromOctets(192, 0, 0, 0), prefix: 24 }, // 192.0.0.0/24 IETF protocol assignments
   { base: ipv4FromOctets(192, 0, 2, 0), prefix: 24 }, // 192.0.2.0/24 TEST-NET-1
+  { base: ipv4FromOctets(192, 88, 99, 0), prefix: 24 }, // 192.88.99.0/24 6to4 relay anycast
   { base: ipv4FromOctets(192, 168, 0, 0), prefix: 16 }, // 192.168.0.0/16 private
   { base: ipv4FromOctets(198, 18, 0, 0), prefix: 15 }, // 198.18.0.0/15 benchmarking
   { base: ipv4FromOctets(198, 51, 100, 0), prefix: 24 }, // 198.51.100.0/24 TEST-NET-2
@@ -229,8 +230,8 @@ export function parseIpv6ToBigInt(rawHost: string): bigint | null {
 }
 
 export function isBlockedIpv6(ip: bigint): boolean {
-  // ::/128 unspecified & ::1/128 loopback
-  if (ip === 0n || ip === 1n) {
+  // ::/96 entire range (unspecified ::, loopback ::1, deprecated IPv4-compatible ::a.b.c.d)
+  if (ip >> 32n === 0n) {
     return true;
   }
   // fc00::/7 Unique Local Address (ULA)
@@ -253,6 +254,14 @@ export function isBlockedIpv6(ip: bigint): boolean {
   if (ip >> 64n === 0x0100000000000000n) {
     return true;
   }
+  // 2001::/23 IETF protocol assignments (includes Teredo 2001::/32 & benchmarking 2001:2::/48)
+  if (ip >> 105n === 0x100080n) {
+    return true;
+  }
+  // 2001:db8::/32 Documentation
+  if (ip >> 96n === 0x20010db8n) {
+    return true;
+  }
   // 2002::/16 6to4 (can embed arbitrary IPv4 private addresses)
   if (ip >> 112n === 0x2002n) {
     return true;
@@ -265,20 +274,26 @@ export function isBlockedIpv6(ip: bigint): boolean {
   if (ip >> 80n === 0x0064ff9b0001n) {
     return true;
   }
+  // ::ffff:0:0:0/96 IPv4-translated addresses
+  if (ip >> 32n === 0xffff0000n) {
+    return true;
+  }
   // ::ffff:0:0/96 IPv4-mapped IPv6
   if (ip >> 32n === 0xffffn) {
-    const embeddedV4 = Number(ip & 0xffffffffn) >>> 0;
-    return isBlockedIpv4(embeddedV4);
-  }
-  // ::/96 IPv4-compatible IPv6 (deprecated, e.g. ::127.0.0.1)
-  if (ip >> 32n === 0n) {
     const embeddedV4 = Number(ip & 0xffffffffn) >>> 0;
     return isBlockedIpv4(embeddedV4);
   }
   return false;
 }
 
-function extractRawAuthorityHost(rawUrl: string): string | null {
+interface RawAuthorityInfo {
+  readonly authority: string;
+  readonly host: string;
+  readonly port: string | null;
+  readonly hasAtSign: boolean;
+}
+
+function extractRawAuthority(rawUrl: string): RawAuthorityInfo | null {
   const schemeEnd = rawUrl.indexOf("://");
   if (schemeEnd === -1) {
     return null;
@@ -287,13 +302,28 @@ function extractRawAuthorityHost(rawUrl: string): string | null {
   const authorityEnd = afterScheme.search(/[/?#]/);
   const authority = authorityEnd === -1 ? afterScheme : afterScheme.slice(0, authorityEnd);
   const atIndex = authority.lastIndexOf("@");
-  const hostPort = atIndex === -1 ? authority : authority.slice(atIndex + 1);
+  const hasAtSign = atIndex !== -1;
+  const hostPort = hasAtSign ? authority.slice(atIndex + 1) : authority;
   if (hostPort.startsWith("[")) {
     const closeBracket = hostPort.indexOf("]");
-    return closeBracket === -1 ? hostPort : hostPort.slice(0, closeBracket + 1);
+    if (closeBracket === -1) {
+      return { authority, host: hostPort, port: null, hasAtSign };
+    }
+    const host = hostPort.slice(0, closeBracket + 1);
+    const rest = hostPort.slice(closeBracket + 1);
+    const port = rest.startsWith(":") ? rest.slice(1) : null;
+    return { authority, host, port, hasAtSign };
   }
   const colonIndex = hostPort.indexOf(":");
-  return colonIndex === -1 ? hostPort : hostPort.slice(0, colonIndex);
+  if (colonIndex === -1) {
+    return { authority, host: hostPort, port: null, hasAtSign };
+  }
+  return {
+    authority,
+    host: hostPort.slice(0, colonIndex),
+    port: hostPort.slice(colonIndex + 1),
+    hasAtSign,
+  };
 }
 
 function isBlockedHostname(rawHost: string): boolean {
@@ -305,7 +335,10 @@ function isBlockedHostname(rawHost: string): boolean {
     host === "localhost" ||
     host.endsWith(".localhost") ||
     host.endsWith(".local") ||
-    host.endsWith(".internal")
+    host.endsWith(".internal") ||
+    host === "metadata.goog" ||
+    host.endsWith(".metadata.goog") ||
+    host === "metadata.google.internal"
   ) {
     return true;
   }
@@ -316,22 +349,46 @@ function isBlockedHostname(rawHost: string): boolean {
   return false;
 }
 
+function hasInvalidDotLabels(host: string): boolean {
+  return host.startsWith(".") || host.includes("..");
+}
+
 /**
  * Pure SSRF validator for `/api/proxy/stream`:
- * - Allows ONLY `https:` URLs with no embedded user credentials.
- * - Blocks localhost, `.localhost`, `.local`, `.internal`, and single-label hostnames.
+ * - Rejects control characters, userinfo (including empty `@`), and explicit port `0`.
+ * - Allows ONLY `https:` URLs with valid non-empty DNS labels.
+ * - Blocks localhost, `.localhost`, `.local`, `.internal`, `metadata.goog`, and single-label hostnames.
  * - Blocks all private, loopback, CGNAT, link-local, metadata, unspecified, multicast,
  *   and reserved IPv4/IPv6 ranges (including decimal/hex/octal/shortened IPv4 and
- *   IPv4-mapped/IPv4-compatible/NAT64/6to4 IPv6 bypasses).
+ *   IPv4-mapped/IPv4-translated/IPv4-compatible/Teredo/NAT64/6to4 IPv6 bypasses).
  */
 export function validateProxyTargetUrl(rawUrl: string): SsrfValidationResult {
   if (typeof rawUrl !== "string" || rawUrl.trim().length === 0) {
     return { ok: false, reason: "Target URL must be a non-empty string" };
   }
 
+  // Reject ASCII control characters (C0 + DEL) before URL parsing strips or normalizes them.
+  // biome-ignore lint/suspicious/noControlCharactersInRegex: intentional SSRF control-char defense
+  if (/[\x00-\x1f\x7f]/.test(rawUrl)) {
+    return { ok: false, reason: "Control characters in target URL are forbidden" };
+  }
+
+  const trimmedRaw = rawUrl.trim();
+  const rawAuthority = extractRawAuthority(trimmedRaw);
+  if (rawAuthority?.hasAtSign) {
+    return { ok: false, reason: "Credentials or userinfo in target URL are forbidden" };
+  }
+  if (
+    rawAuthority?.port !== null &&
+    rawAuthority?.port !== undefined &&
+    /^0+$/.test(rawAuthority.port)
+  ) {
+    return { ok: false, reason: "Explicit port 0 is forbidden" };
+  }
+
   let parsed: URL;
   try {
-    parsed = new URL(rawUrl);
+    parsed = new URL(trimmedRaw);
   } catch {
     return { ok: false, reason: "Malformed target URL" };
   }
@@ -344,7 +401,11 @@ export function validateProxyTargetUrl(rawUrl: string): SsrfValidationResult {
     return { ok: false, reason: "Credentials in target URL are forbidden" };
   }
 
-  const rawAuthorityHost = extractRawAuthorityHost(rawUrl.trim());
+  if (parsed.port === "0") {
+    return { ok: false, reason: "Explicit port 0 is forbidden" };
+  }
+
+  const rawAuthorityHost = rawAuthority?.host ?? null;
   const candidates = [parsed.hostname];
   if (rawAuthorityHost && rawAuthorityHost.toLowerCase() !== parsed.hostname.toLowerCase()) {
     candidates.push(rawAuthorityHost);
@@ -366,6 +427,11 @@ export function validateProxyTargetUrl(rawUrl: string): SsrfValidationResult {
         return { ok: false, reason: "Target IPv6 address is in a blocked range" };
       }
       continue;
+    }
+
+    // Explicitly reject empty labels (`..`), leading dots (`.example.com`), and consecutive trailing dots (`127.0.0.1..`).
+    if (hasInvalidDotLabels(trimmed)) {
+      return { ok: false, reason: "Invalid hostname syntax" };
     }
 
     // Check IPv4 literal (including decimal, hex, octal, shortened forms)

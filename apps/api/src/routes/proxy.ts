@@ -1,5 +1,6 @@
 import { Hono } from "hono";
 import { requireOwnerAuth } from "../auth.js";
+import { hasJsonContentType } from "../middleware/security.js";
 import { validateProxyTargetUrl } from "../ssrf.js";
 import type { AppEnv } from "../types.js";
 
@@ -18,12 +19,96 @@ export const ALLOWED_PROXY_REQUEST_HEADERS: ReadonlySet<string> = new Set([
   "x-title",
 ]);
 
+export const MAX_PROXY_HEADER_COUNT = 32;
+export const MAX_PROXY_HEADER_VALUE_LENGTH = 8192;
+export const MAX_PROXY_BODY_BYTES = 2 * 1024 * 1024; // 2 MiB
+
+const VALID_HEADER_VALUE_REGEX = /^[\t\x20-\x7e]*$/;
+const PROXY_CSP_HEADER = "default-src 'none'; sandbox";
+const utf8Decoder = new TextDecoder();
+
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-function containsHeaderControlChars(value: string): boolean {
-  return /[\r\n\0]/.test(value);
+type BodyReadResult =
+  | { readonly ok: true; readonly text: string }
+  | { readonly ok: false; readonly status: 400 | 413; readonly error: string };
+
+async function readRequestTextWithLimit(
+  request: Request,
+  maxBytes: number,
+): Promise<BodyReadResult> {
+  const rawContentLength = request.headers.get("content-length");
+  if (rawContentLength !== null) {
+    const trimmed = rawContentLength.trim();
+    if (/^\d+$/.test(trimmed)) {
+      const declaredBytes = Number.parseInt(trimmed, 10);
+      if (!Number.isSafeInteger(declaredBytes) || declaredBytes > maxBytes) {
+        return {
+          ok: false,
+          status: 413,
+          error: `Request body exceeds maximum size of ${maxBytes} bytes`,
+        };
+      }
+    }
+  }
+
+  if (!request.body) {
+    return { ok: true, text: "" };
+  }
+
+  const reader = request.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let totalBytes = 0;
+
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) {
+        break;
+      }
+      if (!value) {
+        continue;
+      }
+      totalBytes += value.byteLength;
+      if (totalBytes > maxBytes) {
+        try {
+          await reader.cancel();
+        } catch {
+          // Ignore stream cancellation error when rejecting oversized payload.
+        }
+        return {
+          ok: false,
+          status: 413,
+          error: `Request body exceeds maximum size of ${maxBytes} bytes`,
+        };
+      }
+      chunks.push(value);
+    }
+  } catch {
+    return { ok: false, status: 400, error: "Failed to read request body" };
+  }
+
+  const combined = new Uint8Array(totalBytes);
+  let offset = 0;
+  for (const chunk of chunks) {
+    combined.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+
+  return { ok: true, text: utf8Decoder.decode(combined) };
+}
+
+async function cancelBodySafely(body: ReadableStream<Uint8Array> | null): Promise<void> {
+  if (!body) {
+    return;
+  }
+  try {
+    await body.cancel();
+  } catch {
+    // Ignore cancellation errors on aborted upstream bodies.
+  }
 }
 
 export function createProxyRoutes(now: () => number, fetchImpl: typeof fetch) {
@@ -31,9 +116,18 @@ export function createProxyRoutes(now: () => number, fetchImpl: typeof fetch) {
   proxy.use("*", requireOwnerAuth(now));
 
   proxy.post("/stream", async (c) => {
+    if (!hasJsonContentType(c.req.raw)) {
+      return c.json({ error: "Content-Type must be application/json" }, 415);
+    }
+
+    const bodyRead = await readRequestTextWithLimit(c.req.raw, MAX_PROXY_BODY_BYTES);
+    if (!bodyRead.ok) {
+      return c.json({ error: bodyRead.error }, bodyRead.status);
+    }
+
     let parsed: unknown;
     try {
-      parsed = await c.req.json();
+      parsed = JSON.parse(bodyRead.text);
     } catch {
       return c.json({ error: "Invalid JSON payload" }, 400);
     }
@@ -60,13 +154,33 @@ export function createProxyRoutes(now: () => number, fetchImpl: typeof fetch) {
       if (!isPlainRecord(parsed.headers)) {
         return c.json({ error: "headers must be a key-value string map" }, 400);
       }
-      for (const [rawKey, rawValue] of Object.entries(parsed.headers)) {
-        if (typeof rawValue !== "string" || containsHeaderControlChars(rawValue)) {
-          return c.json({ error: "Header values must be valid single-line strings" }, 400);
+      const headerEntries = Object.entries(parsed.headers);
+      if (headerEntries.length > MAX_PROXY_HEADER_COUNT) {
+        return c.json({ error: `Too many headers (maximum ${MAX_PROXY_HEADER_COUNT})` }, 400);
+      }
+      for (const [rawKey, rawValue] of headerEntries) {
+        if (typeof rawValue !== "string") {
+          return c.json({ error: "Header values must be strings" }, 400);
+        }
+        if (rawValue.length > MAX_PROXY_HEADER_VALUE_LENGTH) {
+          return c.json(
+            { error: `Header value exceeds maximum length of ${MAX_PROXY_HEADER_VALUE_LENGTH}` },
+            400,
+          );
+        }
+        if (!VALID_HEADER_VALUE_REGEX.test(rawValue)) {
+          return c.json(
+            { error: "Header values must contain only printable ASCII or tab characters" },
+            400,
+          );
         }
         const normalizedKey = rawKey.trim().toLowerCase();
         if (ALLOWED_PROXY_REQUEST_HEADERS.has(normalizedKey)) {
-          sanitizedHeaders.set(normalizedKey, rawValue);
+          try {
+            sanitizedHeaders.set(normalizedKey, rawValue);
+          } catch {
+            return c.json({ error: "Invalid header name or value" }, 400);
+          }
         }
       }
     }
@@ -94,22 +208,19 @@ export function createProxyRoutes(now: () => number, fetchImpl: typeof fetch) {
       return c.json({ error: "Upstream request failed" }, 502);
     }
 
-    // Block all 3xx redirects to prevent redirect-based SSRF into internal networks.
-    if (upstream.status >= 300 && upstream.status < 400) {
-      if (upstream.body) {
-        try {
-          await upstream.body.cancel();
-        } catch {
-          // Ignore cancellation errors on aborted redirect body.
-        }
-      }
+    // Block opaqueredirect and all 3xx redirects to prevent redirect-based SSRF into internal networks.
+    if (upstream.type === "opaqueredirect" || (upstream.status >= 300 && upstream.status < 400)) {
+      await cancelBodySafely(upstream.body);
       return c.json({ error: "Upstream redirects are blocked by SSRF policy" }, 403);
     }
 
-    const responseHeaders = new Headers();
-    const contentType = upstream.headers.get("content-type");
-    responseHeaders.set("Content-Type", contentType ?? "text/event-stream; charset=utf-8");
+    // Guard abnormal status codes that would throw in `new Response(...)`.
+    if (upstream.status < 200 || upstream.status > 599) {
+      await cancelBodySafely(upstream.body);
+      return c.json({ error: "Invalid upstream response status" }, 502);
+    }
 
+    const responseHeaders = new Headers();
     const retryAfter = upstream.headers.get("retry-after");
     if (retryAfter) {
       responseHeaders.set("Retry-After", retryAfter);
@@ -122,6 +233,19 @@ export function createProxyRoutes(now: () => number, fetchImpl: typeof fetch) {
     responseHeaders.set("Cache-Control", "no-store");
     responseHeaders.set("X-Content-Type-Options", "nosniff");
     responseHeaders.set("Referrer-Policy", "no-referrer");
+    responseHeaders.set("Content-Security-Policy", PROXY_CSP_HEADER);
+
+    // 204 / 205 responses must carry a null body per Fetch spec.
+    if (upstream.status === 204 || upstream.status === 205) {
+      await cancelBodySafely(upstream.body);
+      return new Response(null, {
+        status: upstream.status,
+        headers: responseHeaders,
+      });
+    }
+
+    const contentType = upstream.headers.get("content-type");
+    responseHeaders.set("Content-Type", contentType ?? "text/event-stream; charset=utf-8");
 
     // Pass ReadableStream directly through in memory without buffering the full response.
     return new Response(upstream.body, {

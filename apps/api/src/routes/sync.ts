@@ -26,6 +26,7 @@ import {
 } from "@adhd-brainstorm/shared";
 import { Hono } from "hono";
 import { requireOwnerAuth } from "../auth.js";
+import { hasJsonContentType } from "../middleware/security.js";
 import type { AppEnv } from "../types.js";
 
 const VALID_NODE_KINDS: ReadonlySet<string> = new Set<CanvasNodeKind>([
@@ -72,16 +73,16 @@ function asFlagInt(value: unknown, fallback: number): number {
   return fallback;
 }
 
-function asJsonString(value: unknown, fallback: string): string | null {
+function asJsonObjectString(value: unknown, fallback: string): string | null {
   if (typeof value === "string") {
     try {
-      JSON.parse(value);
-      return value;
+      const parsed: unknown = JSON.parse(value);
+      return isPlainRecord(parsed) ? value : null;
     } catch {
       return null;
     }
   }
-  if (isPlainRecord(value) || Array.isArray(value)) {
+  if (isPlainRecord(value)) {
     return JSON.stringify(value);
   }
   if (value === undefined) {
@@ -90,7 +91,10 @@ function asJsonString(value: unknown, fallback: string): string | null {
   return null;
 }
 
-function asNullableJsonString(value: unknown, fallback: string | null): string | null | undefined {
+function asNullableJsonObjectString(
+  value: unknown,
+  fallback: string | null,
+): string | null | undefined {
   if (value === undefined) {
     return fallback;
   }
@@ -99,13 +103,13 @@ function asNullableJsonString(value: unknown, fallback: string | null): string |
   }
   if (typeof value === "string") {
     try {
-      JSON.parse(value);
-      return value;
+      const parsed: unknown = JSON.parse(value);
+      return isPlainRecord(parsed) ? value : undefined;
     } catch {
       return undefined;
     }
   }
-  if (isPlainRecord(value) || Array.isArray(value)) {
+  if (isPlainRecord(value)) {
     return JSON.stringify(value);
   }
   return undefined;
@@ -124,7 +128,7 @@ function normalizeWorkspaceRow(
     return { ok: false, error: "Workspace title must be non-empty" };
   }
   const viewportRaw = rec.viewport_json ?? rec.viewport;
-  const viewportJson = asJsonString(
+  const viewportJson = asJsonObjectString(
     viewportRaw,
     existing?.viewport_json ?? '{"x":0,"y":0,"zoom":1}',
   );
@@ -215,15 +219,42 @@ function normalizeNodeRow(
     return { ok: false, error: "Invalid node kind" };
   }
 
-  const sourceSelectionJson = asNullableJsonString(
+  const parentId = asNullableString(rec.parent_id ?? rec.parentId, existing?.parent_id ?? null);
+
+  const sourceSelectionJson = asNullableJsonObjectString(
     rec.source_selection_json ?? rec.sourceSelection,
     existing?.source_selection_json ?? null,
   );
   if (sourceSelectionJson === undefined) {
     return { ok: false, error: "Invalid node source_selection_json" };
   }
+  if (sourceSelectionJson !== null) {
+    let parsedSelection: Record<string, unknown>;
+    try {
+      const parsed: unknown = JSON.parse(sourceSelectionJson);
+      if (!isPlainRecord(parsed)) {
+        return { ok: false, error: "Invalid node source_selection_json" };
+      }
+      parsedSelection = parsed;
+    } catch {
+      return { ok: false, error: "Invalid node source_selection_json" };
+    }
+    const sourceNodeId = parsedSelection.sourceNodeId;
+    if (typeof sourceNodeId !== "string" || sourceNodeId.trim().length === 0) {
+      return {
+        ok: false,
+        error: "Node source_selection_json.sourceNodeId must be a non-empty string",
+      };
+    }
+    if (parentId !== sourceNodeId) {
+      return {
+        ok: false,
+        error: "Node source_selection_json.sourceNodeId must match parent_id",
+      };
+    }
+  }
 
-  const timelineJson = asNullableJsonString(
+  const timelineJson = asNullableJsonObjectString(
     rec.timeline_json ?? rec.timeline,
     existing?.timeline_json ?? null,
   );
@@ -231,7 +262,7 @@ function normalizeNodeRow(
     return { ok: false, error: "Invalid node timeline_json" };
   }
 
-  const aiMetaJson = asNullableJsonString(
+  const aiMetaJson = asNullableJsonObjectString(
     rec.ai_meta_json ?? rec.aiMeta,
     existing?.ai_meta_json ?? null,
   );
@@ -245,7 +276,7 @@ function normalizeNodeRow(
       id: op.id,
       workspace_id: workspaceId,
       kind: rawKind as CanvasNodeKind,
-      parent_id: asNullableString(rec.parent_id ?? rec.parentId, existing?.parent_id ?? null),
+      parent_id: parentId,
       x: asFiniteNumber(rec.x, existing?.x ?? 0),
       y: asFiniteNumber(rec.y, existing?.y ?? 0),
       width: asFiniteNumber(rec.width, existing?.width ?? 360),
@@ -350,9 +381,19 @@ function normalizeProviderProfileRow(
   if (!isAdapterKind(rawAdapterKind)) {
     return { ok: false, error: "Invalid provider profile adapter_kind" };
   }
+  const rawSyncScope = rec.sync_scope ?? rec.syncScope;
+  const effectiveSyncScope =
+    rawSyncScope ??
+    (rawAdapterKind === "local_cli" ? "local_only" : (existing?.sync_scope ?? "cloud"));
+  if (rawAdapterKind === "local_cli" || effectiveSyncScope !== "cloud") {
+    return {
+      ok: false,
+      error: "Provider profile rejected: local_cli and local_only profiles cannot sync to cloud D1",
+    };
+  }
 
   const configRaw = rec.config_json ?? rec.config;
-  const configJson = asJsonString(configRaw, existing?.config_json ?? "{}");
+  const configJson = asJsonObjectString(configRaw, existing?.config_json ?? "{}");
   if (configJson === null) {
     return { ok: false, error: "Invalid provider profile config_json" };
   }
@@ -389,15 +430,19 @@ function normalizeProviderProfileRow(
 }
 
 function lwwUpsertWhere(table: SyncEntityName): string {
-  return `WHERE excluded.updated_at > ${table}.updated_at
-            OR (excluded.updated_at = ${table}.updated_at AND excluded.client_rev > ${table}.client_rev)
-            OR (excluded.updated_at = ${table}.updated_at AND excluded.client_rev = ${table}.client_rev AND excluded.client_id > ${table}.client_id)`;
+  return `WHERE (${table}.deleted_at IS NULL OR excluded.deleted_at IS NOT NULL)
+            AND (
+              excluded.updated_at > ${table}.updated_at
+              OR (excluded.updated_at = ${table}.updated_at AND excluded.client_rev > ${table}.client_rev)
+              OR (excluded.updated_at = ${table}.updated_at AND excluded.client_rev = ${table}.client_rev AND excluded.client_id > ${table}.client_id)
+            )`;
 }
 
 function buildUpsertStatement(
   db: D1Database,
   entity: SyncEntityName,
   row: SyncEntityRecord,
+  opId: string,
 ): D1PreparedStatement {
   const whereClause = lwwUpsertWhere(entity);
   switch (entity) {
@@ -408,7 +453,9 @@ function buildUpsertStatement(
           `INSERT INTO workspaces (
             id, title, summary, x, y, theme_token, pinned, viewport_json,
             created_at, updated_at, deleted_at, client_rev, client_id, seq
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, (SELECT last_seq FROM sync_state WHERE id = 1))
+          )
+          SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, (SELECT last_seq + 1 FROM sync_state WHERE id = 1)
+          WHERE NOT EXISTS (SELECT 1 FROM sync_ops_seen WHERE op_id = ?)
           ON CONFLICT(id) DO UPDATE SET
             title = excluded.title,
             summary = excluded.summary,
@@ -422,7 +469,7 @@ function buildUpsertStatement(
             deleted_at = excluded.deleted_at,
             client_rev = excluded.client_rev,
             client_id = excluded.client_id,
-            seq = (SELECT last_seq FROM sync_state WHERE id = 1)
+            seq = excluded.seq
           ${whereClause}`,
         )
         .bind(
@@ -439,6 +486,7 @@ function buildUpsertStatement(
           r.deleted_at,
           r.client_rev,
           r.client_id,
+          opId,
         );
     }
     case "workspace_links": {
@@ -448,7 +496,9 @@ function buildUpsertStatement(
           `INSERT INTO workspace_links (
             id, source_workspace_id, target_workspace_id, label, weight,
             created_at, updated_at, deleted_at, client_rev, client_id, seq
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, (SELECT last_seq FROM sync_state WHERE id = 1))
+          )
+          SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, (SELECT last_seq + 1 FROM sync_state WHERE id = 1)
+          WHERE NOT EXISTS (SELECT 1 FROM sync_ops_seen WHERE op_id = ?)
           ON CONFLICT(id) DO UPDATE SET
             source_workspace_id = excluded.source_workspace_id,
             target_workspace_id = excluded.target_workspace_id,
@@ -459,7 +509,7 @@ function buildUpsertStatement(
             deleted_at = excluded.deleted_at,
             client_rev = excluded.client_rev,
             client_id = excluded.client_id,
-            seq = (SELECT last_seq FROM sync_state WHERE id = 1)
+            seq = excluded.seq
           ${whereClause}`,
         )
         .bind(
@@ -473,6 +523,7 @@ function buildUpsertStatement(
           r.deleted_at,
           r.client_rev,
           r.client_id,
+          opId,
         );
     }
     case "nodes": {
@@ -483,7 +534,9 @@ function buildUpsertStatement(
             id, workspace_id, kind, parent_id, x, y, width, height,
             title, prompt, content, summary, source_selection_json, timeline_json, ai_meta_json,
             collapsed, created_at, updated_at, deleted_at, client_rev, client_id, seq
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, (SELECT last_seq FROM sync_state WHERE id = 1))
+          )
+          SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, (SELECT last_seq + 1 FROM sync_state WHERE id = 1)
+          WHERE NOT EXISTS (SELECT 1 FROM sync_ops_seen WHERE op_id = ?)
           ON CONFLICT(id) DO UPDATE SET
             workspace_id = excluded.workspace_id,
             kind = excluded.kind,
@@ -505,7 +558,7 @@ function buildUpsertStatement(
             deleted_at = excluded.deleted_at,
             client_rev = excluded.client_rev,
             client_id = excluded.client_id,
-            seq = (SELECT last_seq FROM sync_state WHERE id = 1)
+            seq = excluded.seq
           ${whereClause}`,
         )
         .bind(
@@ -530,6 +583,7 @@ function buildUpsertStatement(
           r.deleted_at,
           r.client_rev,
           r.client_id,
+          opId,
         );
     }
     case "edges": {
@@ -539,7 +593,9 @@ function buildUpsertStatement(
           `INSERT INTO edges (
             id, workspace_id, source_node_id, target_node_id, kind, label,
             created_at, updated_at, deleted_at, client_rev, client_id, seq
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, (SELECT last_seq FROM sync_state WHERE id = 1))
+          )
+          SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, (SELECT last_seq + 1 FROM sync_state WHERE id = 1)
+          WHERE NOT EXISTS (SELECT 1 FROM sync_ops_seen WHERE op_id = ?)
           ON CONFLICT(id) DO UPDATE SET
             workspace_id = excluded.workspace_id,
             source_node_id = excluded.source_node_id,
@@ -551,7 +607,7 @@ function buildUpsertStatement(
             deleted_at = excluded.deleted_at,
             client_rev = excluded.client_rev,
             client_id = excluded.client_id,
-            seq = (SELECT last_seq FROM sync_state WHERE id = 1)
+            seq = excluded.seq
           ${whereClause}`,
         )
         .bind(
@@ -566,6 +622,7 @@ function buildUpsertStatement(
           r.deleted_at,
           r.client_rev,
           r.client_id,
+          opId,
         );
     }
     case "provider_profiles": {
@@ -576,7 +633,9 @@ function buildUpsertStatement(
             id, name, adapter_kind, base_url, default_model, config_json,
             encrypted_secret, sync_scope, created_at, updated_at, deleted_at,
             client_rev, client_id, seq
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, (SELECT last_seq FROM sync_state WHERE id = 1))
+          )
+          SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, (SELECT last_seq + 1 FROM sync_state WHERE id = 1)
+          WHERE NOT EXISTS (SELECT 1 FROM sync_ops_seen WHERE op_id = ?)
           ON CONFLICT(id) DO UPDATE SET
             name = excluded.name,
             adapter_kind = excluded.adapter_kind,
@@ -590,7 +649,7 @@ function buildUpsertStatement(
             deleted_at = excluded.deleted_at,
             client_rev = excluded.client_rev,
             client_id = excluded.client_id,
-            seq = (SELECT last_seq FROM sync_state WHERE id = 1)
+            seq = excluded.seq
           ${whereClause}`,
         )
         .bind(
@@ -607,6 +666,7 @@ function buildUpsertStatement(
           r.deleted_at,
           r.client_rev,
           r.client_id,
+          opId,
         );
     }
   }
@@ -640,6 +700,10 @@ export function createSyncRoutes(now: () => number) {
   sync.use("*", requireOwnerAuth(now));
 
   sync.post("/push", async (c) => {
+    if (!hasJsonContentType(c.req.raw)) {
+      return c.json({ error: "Content-Type must be application/json" }, 415);
+    }
+
     let parsed: unknown;
     try {
       parsed = await c.req.json();
@@ -669,6 +733,9 @@ export function createSyncRoutes(now: () => number) {
       if (!isSyncOp(rawOp)) {
         return c.json({ error: "Invalid or forbidden sync operation in batch" }, 400);
       }
+      if ("id" in rawOp.record && rawOp.record.id !== undefined && rawOp.record.id !== rawOp.id) {
+        return c.json({ error: "Record id must match op.id", opId: rawOp.opId }, 400);
+      }
       ops.push(rawOp);
     }
 
@@ -691,6 +758,7 @@ export function createSyncRoutes(now: () => number) {
 
     // Track current entity state across the batch for deterministic LWW + intra-batch DAG validation.
     const currentRows = new Map<string, SyncEntityRecord | undefined>();
+    const pendingWinnerOpByEntity = new Map<string, string>();
     const workspaceBranchEdges = new Map<string, Map<string, BranchEdgeLike>>();
 
     const loadWorkspaceBranchEdges = async (
@@ -726,20 +794,22 @@ export function createSyncRoutes(now: () => number) {
     };
 
     const accepted: SyncAcceptedOp[] = [];
-    const conflicts: SyncConflict[] = [];
+    const trackedConflicts: Array<{ conflict: SyncConflict; pendingWinnerOpId?: string }> = [];
     const pendingWrites: Array<{ op: SyncOp; row: SyncEntityRecord }> = [];
     const batchSeen = new Set<string>();
 
     for (const op of ops) {
+      // Deduplicate identical opIds within a single push batch before checking seenOpSeq.
+      if (batchSeen.has(op.opId)) {
+        continue;
+      }
+      batchSeen.add(op.opId);
+
       const previouslyAppliedSeq = seenOpSeq.get(op.opId);
       if (previouslyAppliedSeq !== undefined) {
         accepted.push({ opId: op.opId, seq: previouslyAppliedSeq });
         continue;
       }
-      if (batchSeen.has(op.opId)) {
-        continue;
-      }
-      batchSeen.add(op.opId);
 
       const entityKey = `${op.entity}:${op.id}`;
       let existing: SyncEntityRecord | undefined;
@@ -786,21 +856,28 @@ export function createSyncRoutes(now: () => number) {
         return c.json({ error: normalized.error, opId: op.opId }, 400);
       }
 
-      // Deterministic LWW arbitration against current authoritative row.
+      // Enforce tombstone non-resurrection + deterministic LWW arbitration against current row.
       if (existing !== undefined) {
-        const incomingWins = isIncomingLwwWinner(
-          { updatedAt: op.updatedAt, clientRev: op.clientRev, clientId },
-          {
-            updatedAt: existing.updated_at,
-            clientRev: existing.client_rev,
-            clientId: existing.client_id,
-          },
-        );
+        const isResurrectionAttempt = existing.deleted_at !== null && op.deletedAt === null;
+        const incomingWins =
+          !isResurrectionAttempt &&
+          isIncomingLwwWinner(
+            { updatedAt: op.updatedAt, clientRev: op.clientRev, clientId },
+            {
+              updatedAt: existing.updated_at,
+              clientRev: existing.client_rev,
+              clientId: existing.client_id,
+            },
+          );
         if (!incomingWins) {
-          conflicts.push({
-            opId: op.opId,
-            entity: op.entity,
-            serverRecord: existing,
+          const winnerOpId = pendingWinnerOpByEntity.get(entityKey);
+          trackedConflicts.push({
+            conflict: {
+              opId: op.opId,
+              entity: op.entity,
+              serverRecord: existing,
+            },
+            ...(winnerOpId !== undefined ? { pendingWinnerOpId: winnerOpId } : {}),
           });
           continue;
         }
@@ -836,6 +913,7 @@ export function createSyncRoutes(now: () => number) {
       }
 
       currentRows.set(entityKey, normalized.row);
+      pendingWinnerOpByEntity.set(entityKey, op.opId);
       pendingWrites.push({ op, row: normalized.row });
     }
 
@@ -847,43 +925,130 @@ export function createSyncRoutes(now: () => number) {
         {
           serverSeq: stateRow?.last_seq ?? 0,
           accepted,
-          conflicts,
+          conflicts: trackedConflicts.map((item) => item.conflict),
         },
         200,
       );
     }
 
     const statements: D1PreparedStatement[] = [];
-    const seqResultIndices: Array<{ opId: string; resultIndex: number }> = [];
+    const batchWriteMeta: Array<{
+      op: SyncOp;
+      upsertIdx: number;
+      insertSeenIdx: number;
+      seqIdx: number;
+    }> = [];
 
     for (const write of pendingWrites) {
-      statements.push(db.prepare("UPDATE sync_state SET last_seq = last_seq + 1 WHERE id = 1"));
-      statements.push(buildUpsertStatement(db, write.op.entity, write.row));
+      const upsertIdx = statements.length;
+      statements.push(buildUpsertStatement(db, write.op.entity, write.row, write.op.opId));
+
+      const insertSeenIdx = statements.length;
       statements.push(
         db
           .prepare(
-            "INSERT OR IGNORE INTO sync_ops_seen (op_id, applied_seq, created_at) VALUES (?, (SELECT last_seq FROM sync_state WHERE id = 1), ?)",
+            `INSERT OR IGNORE INTO sync_ops_seen (op_id, applied_seq, created_at)
+             SELECT ?, (SELECT last_seq + 1 FROM sync_state WHERE id = 1), ?
+             WHERE NOT EXISTS (SELECT 1 FROM sync_ops_seen WHERE op_id = ?)
+               AND EXISTS (
+                 SELECT 1 FROM ${write.op.entity}
+                 WHERE id = ? AND seq = (SELECT last_seq + 1 FROM sync_state WHERE id = 1)
+               )`,
           )
-          .bind(write.op.opId, nowMs),
+          .bind(write.op.opId, nowMs, write.op.opId, write.op.id),
       );
+
+      statements.push(
+        db
+          .prepare(
+            `UPDATE sync_state
+             SET last_seq = last_seq + 1
+             WHERE id = 1
+               AND EXISTS (
+                 SELECT 1 FROM ${write.op.entity}
+                 WHERE id = ? AND seq = last_seq + 1
+               )`,
+          )
+          .bind(write.op.id),
+      );
+
       const seqIdx = statements.length;
       statements.push(
         db.prepare("SELECT applied_seq FROM sync_ops_seen WHERE op_id = ?").bind(write.op.opId),
       );
-      seqResultIndices.push({ opId: write.op.opId, resultIndex: seqIdx });
+
+      batchWriteMeta.push({ op: write.op, upsertIdx, insertSeenIdx, seqIdx });
     }
 
     const headSeqIdx = statements.length;
     statements.push(db.prepare("SELECT last_seq FROM sync_state WHERE id = 1"));
 
     const batchResults = await db.batch(statements);
+    const assignedSeqByOpId = new Map<string, number>();
 
-    for (const entry of seqResultIndices) {
-      const queryResult = batchResults[entry.resultIndex] as
+    for (const entry of batchWriteMeta) {
+      const upsertResult = batchResults[entry.upsertIdx];
+      const upsertChanges = upsertResult?.meta?.changes ?? 0;
+      const insertSeenResult = batchResults[entry.insertSeenIdx];
+      const insertSeenChanges = insertSeenResult?.meta?.changes ?? 0;
+      const queryResult = batchResults[entry.seqIdx] as
         | D1Result<{ applied_seq: number }>
         | undefined;
-      const appliedSeq = queryResult?.results?.[0]?.applied_seq ?? 0;
-      accepted.push({ opId: entry.opId, seq: appliedSeq });
+      const appliedSeq = queryResult?.results?.[0]?.applied_seq;
+
+      if (upsertChanges > 0 && appliedSeq !== undefined) {
+        accepted.push({ opId: entry.op.opId, seq: appliedSeq });
+        assignedSeqByOpId.set(entry.op.opId, appliedSeq);
+        continue;
+      }
+
+      // Concurrent idempotent replay: opId was already recorded in sync_ops_seen before this batch.
+      if (upsertChanges === 0 && insertSeenChanges === 0 && appliedSeq !== undefined) {
+        accepted.push({ opId: entry.op.opId, seq: appliedSeq });
+        assignedSeqByOpId.set(entry.op.opId, appliedSeq);
+        continue;
+      }
+
+      // Concurrent LWW loss or tombstone non-resurrection guard blocked the write:
+      // re-query the authoritative row and report as a conflict without accepting.
+      const authoritativeRow = await loadExistingRow(db, entry.op.entity, entry.op.id);
+      if (authoritativeRow) {
+        trackedConflicts.push({
+          conflict: {
+            opId: entry.op.opId,
+            entity: entry.op.entity,
+            serverRecord: authoritativeRow,
+          },
+        });
+      }
+    }
+
+    // Backfill real assigned seq onto intra-batch conflicts (or authoritative row if winner lost concurrently).
+    const conflicts: SyncConflict[] = [];
+    for (const item of trackedConflicts) {
+      if (item.pendingWinnerOpId !== undefined) {
+        const assignedSeq = assignedSeqByOpId.get(item.pendingWinnerOpId);
+        if (assignedSeq !== undefined) {
+          conflicts.push({
+            ...item.conflict,
+            serverRecord: { ...item.conflict.serverRecord, seq: assignedSeq },
+          });
+          continue;
+        }
+        const authoritativeRow = await loadExistingRow(
+          db,
+          item.conflict.entity,
+          item.conflict.serverRecord.id,
+        );
+        if (authoritativeRow) {
+          conflicts.push({
+            ...item.conflict,
+            serverRecord: authoritativeRow,
+          });
+          continue;
+        }
+      }
+      conflicts.push(item.conflict);
     }
 
     const headSeqResult = batchResults[headSeqIdx] as D1Result<{ last_seq: number }> | undefined;

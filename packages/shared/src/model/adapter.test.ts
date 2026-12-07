@@ -143,4 +143,33 @@ describe("model adapter & cloud-safe ProviderProfile contracts", () => {
       }),
     ).toBe(false);
   });
+
+  it("fails closed on 9-level deeply nested objects and rejects local_cli from cloud sync", () => {
+    let eightLevels: Record<string, unknown> = { ok: "safe" };
+    for (let i = 0; i < 7; i += 1) {
+      eightLevels = { nested: eightLevels };
+    }
+    expect(containsPlaintextSecretField(eightLevels)).toBe(false);
+
+    let nineLevelsBenign: Record<string, unknown> = { ok: "too-deep" };
+    for (let i = 0; i < 9; i += 1) {
+      nineLevelsBenign = { nested: nineLevelsBenign };
+    }
+    expect(containsPlaintextSecretField(nineLevelsBenign)).toBe(true);
+
+    let nineLevelsSecret: Record<string, unknown> = { apiKey: "sk-deep-bypass" };
+    for (let i = 0; i < 9; i += 1) {
+      nineLevelsSecret = { nested: nineLevelsSecret };
+    }
+    expect(containsPlaintextSecretField(nineLevelsSecret)).toBe(true);
+
+    // local_cli is rejected from cloud sync even if syncScope is erroneously set to "cloud"
+    expect(
+      isCloudSafeProviderProfile({
+        ...validCloudProfile,
+        adapterKind: "local_cli",
+        syncScope: "cloud",
+      }),
+    ).toBe(false);
+  });
 });

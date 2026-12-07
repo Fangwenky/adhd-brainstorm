@@ -63,11 +63,13 @@ describe("SSRF validator & stateless streaming proxy (/api/proxy/stream)", () =>
     "https://100.64.0.1/v1",
     "https://0.0.0.0/v1",
     "https://192.0.0.1/v1",
+    "https://192.88.99.1/v1",
     "https://198.18.0.1/v1",
     "https://224.0.0.1/v1",
     "https://240.0.0.1/v1",
     "https://[::1]/v1",
     "https://[::]/v1",
+    "https://[::1.1.1.1]/v1",
     "https://[fc00::1]/v1",
     "https://[fd12:3456::1]/v1",
     "https://[fe80::1]/v1",
@@ -76,9 +78,25 @@ describe("SSRF validator & stateless streaming proxy (/api/proxy/stream)", () =>
     "https://[::ffff:169.254.169.254]/v1",
     "https://[::ffff:7f00:1]/v1",
     "https://[::ffff:a9fe:a9fe]/v1",
+    "https://[::ffff:0:127.0.0.1]/v1",
+    "https://[::ffff:0:1.2.3.4]/v1",
     "https://[::127.0.0.1]/v1",
     "https://[64:ff9b::127.0.0.1]/v1",
+    "https://[2001::1]/v1",
+    "https://[2001:2::1]/v1",
+    "https://[2001:db8::1]/v1",
     "https://[2002:7f00:0001::]/v1",
+    "https://127.0.0.1../v1",
+    "https://.example.com/v1",
+    "https://a..b.com/v1",
+    "https://@api.openai.com/v1",
+    "https://api.openai.com:0/v1",
+    "https://metadata.goog/computeMetadata/v1/",
+    "https://sub.metadata.goog/computeMetadata/v1/",
+    "https://metadata.google.internal/computeMetadata/v1/",
+    "https://api.openai.com/v1\r\nX-Injected: 1",
+    "https://api.openai.com/v1\n",
+    "https://api.openai.com/v1\0",
   ];
 
   it("blocks every URL in the SSRF matrix both in unit validation and in /api/proxy/stream", async () => {
@@ -238,6 +256,7 @@ describe("SSRF validator & stateless streaming proxy (/api/proxy/stream)", () =>
     expect(res.headers.get("content-type")).toContain("text/event-stream");
     expect(res.headers.get("cache-control")).toBe("no-store");
     expect(res.headers.get("x-content-type-options")).toBe("nosniff");
+    expect(res.headers.get("content-security-policy")).toBe("default-src 'none'; sandbox");
 
     // Verify allowlist headers forwarded and dangerous headers stripped
     expect(capturedHeaders.authorization).toBe("Bearer sk-ephemeral-memory-only");
@@ -267,5 +286,201 @@ describe("SSRF validator & stateless streaming proxy (/api/proxy/stream)", () =>
     expect(fullSse).toContain('"content":"Hello"');
     expect(fullSse).toContain('"content":" world"');
     expect(fullSse).toContain("data: [DONE]");
+  });
+
+  it("allows valid public HTTPS hosts and public IPv6 addresses outside blocked ranges", () => {
+    expect(validateProxyTargetUrl("https://api.openai.com/v1/chat/completions").ok).toBe(true);
+    expect(validateProxyTargetUrl("https://[2606:4700:4700::1111]/v1").ok).toBe(true);
+    expect(validateProxyTargetUrl("https://[2001:4860:4860::8888]/v1").ok).toBe(true);
+  });
+
+  it("returns 400 for non-ASCII/control header values, >32 headers, >8 KiB headers, and 413 for >2 MiB bodies", async () => {
+    const fetchMock = vi.fn<typeof fetch>();
+    const { app, env, authHeaders } = await setupProxyApi(fetchMock);
+
+    // Non-ASCII header value must return 400 (never uncaught 500)
+    const nonAsciiRes = await app.request(
+      "https://worker.example/api/proxy/stream",
+      {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({
+          targetUrl: "https://api.openai.com/v1/chat/completions",
+          method: "POST",
+          headers: { Authorization: "Bearer 你好" },
+        }),
+      },
+      env,
+    );
+    expect(nonAsciiRes.status).toBe(400);
+
+    // C0/DEL control character in header value must return 400
+    for (const badChar of ["\x07", "\x1b", "\x7f", "\r", "\n"]) {
+      const ctrlRes = await app.request(
+        "https://worker.example/api/proxy/stream",
+        {
+          method: "POST",
+          headers: authHeaders,
+          body: JSON.stringify({
+            targetUrl: "https://api.openai.com/v1/chat/completions",
+            method: "POST",
+            headers: { authorization: `Bearer ok${badChar}tail` },
+          }),
+        },
+        env,
+      );
+      expect(ctrlRes.status).toBe(400);
+    }
+
+    // > 32 headers rejected with 400
+    const tooManyHeaders: Record<string, string> = {};
+    for (let i = 0; i < 33; i += 1) {
+      tooManyHeaders[`x-custom-${i}`] = "ok";
+    }
+    const countRes = await app.request(
+      "https://worker.example/api/proxy/stream",
+      {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({
+          targetUrl: "https://api.openai.com/v1/chat/completions",
+          method: "POST",
+          headers: tooManyHeaders,
+        }),
+      },
+      env,
+    );
+    expect(countRes.status).toBe(400);
+
+    // > 8 KiB single header value rejected with 400
+    const hugeHeaderRes = await app.request(
+      "https://worker.example/api/proxy/stream",
+      {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({
+          targetUrl: "https://api.openai.com/v1/chat/completions",
+          method: "POST",
+          headers: { authorization: `Bearer ${"a".repeat(8192)}` },
+        }),
+      },
+      env,
+    );
+    expect(hugeHeaderRes.status).toBe(400);
+
+    // > 2 MiB body rejected with 413 (even when Content-Length header is omitted/streamed)
+    const oversizedPayload = JSON.stringify({
+      targetUrl: "https://api.openai.com/v1/chat/completions",
+      method: "POST",
+      body: "x".repeat(2 * 1024 * 1024 + 64),
+    });
+    const encoder = new TextEncoder();
+    const oversizedBytes = encoder.encode(oversizedPayload);
+    const streamedBody = new ReadableStream<Uint8Array>({
+      start(controller) {
+        const chunkSize = 256 * 1024;
+        for (let offset = 0; offset < oversizedBytes.byteLength; offset += chunkSize) {
+          controller.enqueue(oversizedBytes.subarray(offset, offset + chunkSize));
+        }
+        controller.close();
+      },
+    });
+    const streamReq = new Request("https://worker.example/api/proxy/stream", {
+      method: "POST",
+      headers: authHeaders,
+      body: streamedBody,
+      // @ts-expect-error Node fetch requires duplex for ReadableStream request bodies
+      duplex: "half",
+    });
+    const oversizedStreamRes = await app.request(streamReq, undefined, env);
+    expect(oversizedStreamRes.status).toBe(413);
+
+    // Non-JSON Content-Type rejected with 415
+    const wrongContentType = await app.request(
+      "https://worker.example/api/proxy/stream",
+      {
+        method: "POST",
+        headers: {
+          authorization: authHeaders.authorization,
+          "content-type": "text/plain",
+        },
+        body: "{}",
+      },
+      env,
+    );
+    expect(wrongContentType.status).toBe(415);
+
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("handles opaqueredirect, abnormal statuses, and 204 null-body upstream responses cleanly", async () => {
+    const cancelSpy = vi.fn(async () => {});
+    const fetchMock = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce({
+        type: "opaqueredirect",
+        status: 0,
+        headers: new Headers(),
+        body: { cancel: cancelSpy } as unknown as ReadableStream<Uint8Array>,
+      } as unknown as Response)
+      .mockResolvedValueOnce({
+        type: "basic",
+        status: 101,
+        headers: new Headers(),
+        body: null,
+      } as unknown as Response)
+      .mockResolvedValueOnce(
+        new Response(null, {
+          status: 204,
+          headers: { "x-request-id": "req-204" },
+        }),
+      );
+
+    const { app, env, authHeaders } = await setupProxyApi(fetchMock);
+
+    const opaqueRes = await app.request(
+      "https://worker.example/api/proxy/stream",
+      {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({
+          targetUrl: "https://api.openai.com/v1/chat/completions",
+          method: "POST",
+        }),
+      },
+      env,
+    );
+    expect(opaqueRes.status).toBe(403);
+    expect(cancelSpy).toHaveBeenCalledTimes(1);
+
+    const abnormalRes = await app.request(
+      "https://worker.example/api/proxy/stream",
+      {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({
+          targetUrl: "https://api.openai.com/v1/chat/completions",
+          method: "POST",
+        }),
+      },
+      env,
+    );
+    expect(abnormalRes.status).toBe(502);
+
+    const noContentRes = await app.request(
+      "https://worker.example/api/proxy/stream",
+      {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({
+          targetUrl: "https://api.openai.com/v1/chat/completions",
+          method: "POST",
+        }),
+      },
+      env,
+    );
+    expect(noContentRes.status).toBe(204);
+    expect(noContentRes.headers.get("content-security-policy")).toBe("default-src 'none'; sandbox");
+    expect(noContentRes.headers.get("x-request-id")).toBe("req-204");
   });
 });

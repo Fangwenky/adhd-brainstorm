@@ -187,5 +187,48 @@ describe("sync protocol deterministic LWW & contracts", () => {
         record: { ...baseOp.record, encrypted_secret: "sk-plaintext-pretending" },
       }),
     ).toBe(false);
+
+    // Reject local_cli when sync_scope/syncScope is omitted (defaults to local_only) or forced to cloud
+    const { sync_scope: _omitScope, ...recordWithoutScope } = baseOp.record;
+    expect(
+      isCloudSafeProviderProfilePayload({
+        ...recordWithoutScope,
+        adapter_kind: "local_cli",
+      }),
+    ).toBe(false);
+    expect(
+      isSyncOp({
+        ...baseOp,
+        record: {
+          ...recordWithoutScope,
+          adapterKind: "local_cli",
+        },
+      }),
+    ).toBe(false);
+    expect(
+      isSyncOp({
+        ...baseOp,
+        record: {
+          ...baseOp.record,
+          adapter_kind: "local_cli",
+          sync_scope: "cloud",
+        },
+      }),
+    ).toBe(false);
+
+    // Reject 9-level deeply nested config payload (fail-closed depth guard)
+    let deepConfig: Record<string, unknown> = { ok: true };
+    for (let i = 0; i < 9; i += 1) {
+      deepConfig = { nested: deepConfig };
+    }
+    expect(
+      isSyncOp({
+        ...baseOp,
+        record: {
+          ...baseOp.record,
+          config_json: JSON.stringify(deepConfig),
+        },
+      }),
+    ).toBe(false);
   });
 });

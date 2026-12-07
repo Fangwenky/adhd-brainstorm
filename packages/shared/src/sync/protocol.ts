@@ -262,6 +262,20 @@ export function isCloudSafeProviderProfilePayload(record: unknown): boolean {
     return false;
   }
 
+  for (const rawAdapterKind of [record.adapter_kind, record.adapterKind]) {
+    if (rawAdapterKind !== undefined && !isAdapterKind(rawAdapterKind)) {
+      return false;
+    }
+  }
+  if (
+    record.adapter_kind !== undefined &&
+    record.adapterKind !== undefined &&
+    record.adapter_kind !== record.adapterKind
+  ) {
+    return false;
+  }
+  const adapterKind = record.adapter_kind ?? record.adapterKind;
+
   for (const rawScope of [record.sync_scope, record.syncScope]) {
     if (rawScope === "local_only") {
       return false;
@@ -270,11 +284,19 @@ export function isCloudSafeProviderProfilePayload(record: unknown): boolean {
       return false;
     }
   }
+  if (
+    record.sync_scope !== undefined &&
+    record.syncScope !== undefined &&
+    record.sync_scope !== record.syncScope
+  ) {
+    return false;
+  }
 
-  for (const rawAdapterKind of [record.adapter_kind, record.adapterKind]) {
-    if (rawAdapterKind !== undefined && !isAdapterKind(rawAdapterKind)) {
-      return false;
-    }
+  // `local_cli` defaults to `local_only` when sync_scope is omitted and is never allowed in cloud sync.
+  const rawScope = record.sync_scope ?? record.syncScope;
+  const effectiveScope = rawScope ?? (adapterKind === "local_cli" ? "local_only" : "cloud");
+  if (adapterKind === "local_cli" || effectiveScope !== "cloud") {
+    return false;
   }
 
   for (const rawEncrypted of [record.encrypted_secret, record.encryptedSecret]) {

@@ -26,9 +26,17 @@ type NodeRenderMode =
   | { readonly kind: "full" }
   | { readonly kind: "summary" }
   | { readonly kind: "dropped" }
-  | { readonly kind: "excerpt"; readonly maxChars: number };
+  | {
+      readonly kind: "excerpt";
+      readonly promptMaxChars: number;
+      readonly bodyMaxChars: number;
+    };
 
 const DEFAULT_EXCERPT_CHARS = 240;
+const MERGE_BRANCHES_HEADER = "以下是需要你综合对比/汇聚的并行探索分支：\n";
+const SUMMARY_PREFIX = "[摘要] ";
+const BRANCH_PROMPT_PREFIX = "[提问] ";
+const BRANCH_BODY_PREFIX = "[结论] ";
 
 /**
  * Checks whether adding a directed `branch` edge `sourceId -> targetId` would introduce a cycle.
@@ -109,15 +117,22 @@ function escapeAttribute(value: string): string {
 }
 
 function formatHeadTailExcerpt(text: string, maxChars: number): string {
+  const limit = Math.max(0, Math.floor(maxChars));
+  if (limit === 0) {
+    return "";
+  }
   const trimmed = text.trim();
-  if (trimmed.length <= maxChars) {
+  if (trimmed.length <= limit) {
     return trimmed;
   }
-  const marker = "\n…[已省略]…\n";
-  if (maxChars <= marker.length + 8) {
-    return `${trimmed.slice(0, Math.max(1, maxChars - 1))}…`;
+  if (limit === 1) {
+    return "…";
   }
-  const budget = maxChars - marker.length;
+  const marker = "\n…[已省略]…\n";
+  if (limit <= marker.length + 8) {
+    return `${trimmed.slice(0, limit - 1)}…`;
+  }
+  const budget = limit - marker.length;
   const headLen = Math.ceil(budget * 0.6);
   const tailLen = budget - headLen;
   return `${trimmed.slice(0, headLen)}${marker}${trimmed.slice(trimmed.length - tailLen)}`;
@@ -149,14 +164,21 @@ function resolveNodeBody(node: CanvasNode, mode: NodeRenderMode): string {
     return "";
   }
   if (mode.kind === "excerpt") {
-    return formatHeadTailExcerpt(fullBody, mode.maxChars);
+    return formatHeadTailExcerpt(fullBody, mode.bodyMaxChars);
   }
-  // mode.kind === "summary"
+  // mode.kind === "summary": cap output so the `[摘要] ` wrapper never inflates length above fullBody.
   const summary = node.summary.trim();
-  if (summary.length > 0 && summary.length < fullBody.length) {
-    return `[摘要] ${summary}`;
+  const maxAllowed = Math.min(fullBody.length, DEFAULT_EXCERPT_CHARS);
+  if (summary.length > 0 && maxAllowed > SUMMARY_PREFIX.length) {
+    const summaryExcerpt = formatHeadTailExcerpt(summary, maxAllowed - SUMMARY_PREFIX.length);
+    if (
+      summaryExcerpt.length > 0 &&
+      SUMMARY_PREFIX.length + summaryExcerpt.length <= fullBody.length
+    ) {
+      return `${SUMMARY_PREFIX}${summaryExcerpt}`;
+    }
   }
-  return formatHeadTailExcerpt(fullBody, DEFAULT_EXCERPT_CHARS);
+  return formatHeadTailExcerpt(fullBody, maxAllowed);
 }
 
 function resolveNodePrompt(node: CanvasNode, mode: NodeRenderMode): string {
@@ -164,13 +186,87 @@ function resolveNodePrompt(node: CanvasNode, mode: NodeRenderMode): string {
     return "";
   }
   const prompt = node.prompt.trim();
+  if (mode.kind === "dropped") {
+    return "";
+  }
   if (mode.kind === "summary") {
-    return formatHeadTailExcerpt(prompt, DEFAULT_EXCERPT_CHARS);
+    return formatHeadTailExcerpt(prompt, Math.min(prompt.length, DEFAULT_EXCERPT_CHARS));
   }
   if (mode.kind === "excerpt") {
-    return formatHeadTailExcerpt(prompt, Math.max(60, Math.floor(mode.maxChars * 0.35)));
+    return formatHeadTailExcerpt(prompt, mode.promptMaxChars);
   }
   return prompt;
+}
+
+function allocateParentExcerptMode(
+  node: CanvasNode,
+  contentBudget: number,
+  insideBranch: boolean,
+): NodeRenderMode {
+  const budget = Math.floor(contentBudget);
+  if (budget <= 0) {
+    return { kind: "dropped" };
+  }
+
+  if (node.kind === "ai_branch") {
+    const fullPrompt = node.prompt.trim();
+    const fullBody = node.content.trim();
+    const promptPrefixLen = insideBranch ? BRANCH_PROMPT_PREFIX.length : 0;
+    const bodyPrefixLen = insideBranch ? BRANCH_BODY_PREFIX.length : 0;
+    const sepLen = insideBranch ? 1 : 0;
+
+    if (fullPrompt.length > 0 && fullBody.length > 0) {
+      const bothOverhead = promptPrefixLen + sepLen + bodyPrefixLen;
+      if (budget >= bothOverhead + 2) {
+        const textBudget = budget - bothOverhead;
+        let promptMaxChars = Math.min(
+          fullPrompt.length,
+          Math.max(1, Math.floor(textBudget * 0.35)),
+        );
+        const bodyMaxChars = Math.min(fullBody.length, textBudget - promptMaxChars);
+        const leftover = textBudget - promptMaxChars - bodyMaxChars;
+        if (leftover > 0 && promptMaxChars < fullPrompt.length) {
+          promptMaxChars = Math.min(fullPrompt.length, promptMaxChars + leftover);
+        }
+        return { kind: "excerpt", promptMaxChars, bodyMaxChars };
+      }
+      if (budget >= bodyPrefixLen + 1) {
+        return { kind: "excerpt", promptMaxChars: 0, bodyMaxChars: budget - bodyPrefixLen };
+      }
+      if (budget >= promptPrefixLen + 1) {
+        return { kind: "excerpt", promptMaxChars: budget - promptPrefixLen, bodyMaxChars: 0 };
+      }
+      return { kind: "dropped" };
+    }
+
+    if (fullBody.length > 0) {
+      if (budget >= bodyPrefixLen + 1) {
+        return { kind: "excerpt", promptMaxChars: 0, bodyMaxChars: budget - bodyPrefixLen };
+      }
+      return { kind: "dropped" };
+    }
+
+    if (fullPrompt.length > 0) {
+      if (budget >= promptPrefixLen + 1) {
+        return { kind: "excerpt", promptMaxChars: budget - promptPrefixLen, bodyMaxChars: 0 };
+      }
+      return { kind: "dropped" };
+    }
+
+    return { kind: "dropped" };
+  }
+
+  // note or timeline_task parent
+  const title = node.title.trim() || node.id;
+  const headerLen = `[参考笔记/任务块: ${title}]`.length;
+  const fullBody = node.kind === "timeline_task" ? formatTimelineBody(node) : node.content.trim();
+  if (fullBody.length > 0 && budget >= headerLen + 2) {
+    return { kind: "excerpt", promptMaxChars: 0, bodyMaxChars: budget - headerLen - 1 };
+  }
+  if (budget >= headerLen) {
+    return { kind: "excerpt", promptMaxChars: 0, bodyMaxChars: 0 };
+  }
+  return { kind: "dropped" };
 }
 
 function kahnTopologicalSort(
@@ -228,6 +324,23 @@ function kahnTopologicalSort(
     if (pushed) {
       ready.sort(compareNodesDeterministic);
     }
+  }
+
+  if (ordered.length < nodeIds.size) {
+    // Dirty persisted graph contains a cycle: deterministically append unvisited nodes
+    // (`createdAt ASC, id ASC`) so direct parents and ancestors are never silently dropped.
+    const visited = new Set<string>(ordered.map((node) => node.id));
+    const remaining: CanvasNode[] = [];
+    for (const id of nodeIds) {
+      if (!visited.has(id)) {
+        const node = nodeById.get(id);
+        if (node) {
+          remaining.push(node);
+        }
+      }
+    }
+    remaining.sort(compareNodesDeterministic);
+    ordered.push(...remaining);
   }
 
   return ordered;
@@ -301,10 +414,10 @@ function formatNodeInsideBranch(node: CanvasNode, mode: NodeRenderMode): string 
     const body = resolveNodeBody(node, mode);
     const lines: string[] = [];
     if (prompt.length > 0) {
-      lines.push(`[提问] ${prompt}`);
+      lines.push(`${BRANCH_PROMPT_PREFIX}${prompt}`);
     }
     if (body.length > 0) {
-      lines.push(`[结论] ${body}`);
+      lines.push(`${BRANCH_BODY_PREFIX}${body}`);
     }
     return lines.length > 0 ? lines.join("\n") : null;
   }
@@ -556,7 +669,7 @@ export function buildPromptMessages(
       if (renderedBranches.length > 0) {
         out.push({
           role: "user",
-          content: `以下是需要你综合对比/汇聚的并行探索分支：\n${renderedBranches.join("\n")}`,
+          content: `${MERGE_BRANCHES_HEADER}${renderedBranches.join("\n")}`,
         });
       }
     }
@@ -607,14 +720,70 @@ export function buildPromptMessages(
   }
 
   // Stage 5: Last resort — excerpt Tier 2 (direct parents) without ever trimming Tier 1 target prompt/quote.
+  // Accurately deducts all merge/branch/label wrapper overhead so total chars stay strictly <= maxContextChars.
   if (directParents.length > 0 && countMessageChars(messages) > maxContextChars) {
     const fixedChars = targetMessage.content.length + (systemMessage?.content.length ?? 0);
-    const availableForParents = Math.max(80, maxContextChars - fixedChars - 120);
-    const perParentBudget = Math.max(60, Math.floor(availableForParents / directParents.length));
-    for (const parent of directParents) {
-      modes.set(parent.id, { kind: "excerpt", maxChars: perParentBudget });
+    const remainingBudget = maxContextChars - fixedChars;
+    const branchParentIds = new Set<string>(parallelBranches.map((branch) => branch.parent.id));
+
+    if (remainingBudget <= 0) {
+      for (const parent of directParents) {
+        modes.set(parent.id, { kind: "dropped" });
+      }
+      messages = render();
+    } else {
+      const activeParents = [...directParents];
+
+      while (activeParents.length > 0) {
+        const activeSet = new Set<string>(activeParents.map((p) => p.id));
+        for (const parent of directParents) {
+          if (!activeSet.has(parent.id)) {
+            modes.set(parent.id, { kind: "dropped" });
+          }
+        }
+
+        // Compute exact merge wrapper overhead for the currently active branch parents.
+        let branchWrapperOverhead = 0;
+        let activeBranchCount = 0;
+        if (isMerge && parallelBranches.length > 0) {
+          for (const branch of parallelBranches) {
+            if (!activeSet.has(branch.parent.id)) {
+              continue;
+            }
+            activeBranchCount += 1;
+            const title = escapeAttribute(branch.parent.title || branch.parent.id);
+            branchWrapperOverhead +=
+              `<branch index="${activeBranchCount}" title="${title}">\n\n</branch>`.length;
+          }
+          if (activeBranchCount > 0) {
+            branchWrapperOverhead += MERGE_BRANCHES_HEADER.length + (activeBranchCount - 1);
+          }
+        }
+
+        const totalContentBudget = remainingBudget - branchWrapperOverhead;
+        if (totalContentBudget > 0) {
+          const perParentBudget = Math.floor(totalContentBudget / activeParents.length);
+          for (const parent of activeParents) {
+            const insideBranch = isMerge && branchParentIds.has(parent.id);
+            modes.set(parent.id, allocateParentExcerptMode(parent, perParentBudget, insideBranch));
+          }
+          messages = render();
+          if (countMessageChars(messages) <= maxContextChars) {
+            break;
+          }
+        }
+
+        // Wrapper overhead alone exceeded remainingBudget: drop the oldest parent and retry.
+        activeParents.shift();
+      }
+
+      if (activeParents.length === 0) {
+        for (const parent of directParents) {
+          modes.set(parent.id, { kind: "dropped" });
+        }
+        messages = render();
+      }
     }
-    messages = render();
   }
 
   return messages;

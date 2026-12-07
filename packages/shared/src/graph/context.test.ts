@@ -462,4 +462,224 @@ describe("buildPromptMessages", () => {
     expect(() => buildPromptMessages({ nodes: [deleted], edges: [] }, "n-del")).toThrow(RangeError);
     expect(() => buildPromptMessages({ nodes: [], edges: [] }, "missing")).toThrow(RangeError);
   });
+
+  it("strictly respects maxContextChars under tight Stage 5 budgets for single-parent and multi-parent merge graphs", () => {
+    const parentA = createAiBranchNode({
+      id: "n-a",
+      workspaceId: "ws-1",
+      title: "并行分支方案 Alpha",
+      prompt: `分支A提问：${"细节A".repeat(120)}`,
+      content: `分支A结论：${"正文A".repeat(200)}`,
+      createdAt: 100,
+    });
+    const parentB = createAiBranchNode({
+      id: "n-b",
+      workspaceId: "ws-1",
+      title: "并行分支方案 Beta",
+      prompt: `分支B提问：${"细节B".repeat(120)}`,
+      content: `分支B结论：${"正文B".repeat(200)}`,
+      createdAt: 200,
+    });
+    const singleTarget = createAiBranchNode({
+      id: "n-single-target",
+      workspaceId: "ws-1",
+      parentId: "n-a",
+      prompt: "单父紧预算提问",
+      createdAt: 300,
+    });
+    const mergeTarget = createAiBranchNode({
+      id: "n-merge-target",
+      workspaceId: "ws-1",
+      parentId: "n-a",
+      prompt: "多父汇聚紧预算提问",
+      createdAt: 400,
+    });
+
+    const singleEdges: CanvasEdge[] = [
+      createCanvasEdge({
+        id: "e-single",
+        workspaceId: "ws-1",
+        sourceNodeId: "n-a",
+        targetNodeId: "n-single-target",
+        kind: "branch",
+      }),
+    ];
+    const mergeEdges: CanvasEdge[] = [
+      createCanvasEdge({
+        id: "e-ma",
+        workspaceId: "ws-1",
+        sourceNodeId: "n-a",
+        targetNodeId: "n-merge-target",
+        kind: "branch",
+      }),
+      createCanvasEdge({
+        id: "e-mb",
+        workspaceId: "ws-1",
+        sourceNodeId: "n-b",
+        targetNodeId: "n-merge-target",
+        kind: "branch",
+      }),
+    ];
+
+    for (const tightBudget of [60, 120, 180, 260, 400]) {
+      const singleMessages = buildPromptMessages(
+        { nodes: [parentA, singleTarget], edges: singleEdges },
+        "n-single-target",
+        { maxContextChars: tightBudget },
+      );
+      const singleTotal = singleMessages.reduce((sum, msg) => sum + msg.content.length, 0);
+      expect(singleTotal, `single-parent budget ${tightBudget}`).toBeLessThanOrEqual(tightBudget);
+      expect(singleMessages[singleMessages.length - 1]?.content).toBe("单父紧预算提问");
+
+      const mergeMessages = buildPromptMessages(
+        { nodes: [parentA, parentB, mergeTarget], edges: mergeEdges },
+        "n-merge-target",
+        { maxContextChars: tightBudget },
+      );
+      const mergeTotal = mergeMessages.reduce((sum, msg) => sum + msg.content.length, 0);
+      expect(mergeTotal, `multi-parent merge budget ${tightBudget}`).toBeLessThanOrEqual(
+        tightBudget,
+      );
+      expect(mergeMessages[mergeMessages.length - 1]?.content).toBe("多父汇聚紧预算提问");
+    }
+  });
+
+  it("recovers deterministically from dirty persisted cycles without dropping direct parents", () => {
+    const nodeA = createAiBranchNode({
+      id: "n-cycle-a",
+      workspaceId: "ws-1",
+      prompt: "Cycle A Prompt",
+      content: "CYCLE_A_CONTENT",
+      createdAt: 100,
+    });
+    const nodeB = createAiBranchNode({
+      id: "n-cycle-b",
+      workspaceId: "ws-1",
+      prompt: "Cycle B Prompt",
+      content: "CYCLE_B_DIRECT_PARENT_CONTENT",
+      createdAt: 200,
+    });
+    const target = createAiBranchNode({
+      id: "n-cycle-target",
+      workspaceId: "ws-1",
+      parentId: "n-cycle-b",
+      prompt: "Target after dirty cycle",
+      createdAt: 300,
+    });
+
+    // Dirty cycle: A -> B -> A and B -> target
+    const dirtyEdges: CanvasEdge[] = [
+      createCanvasEdge({
+        id: "e-ab",
+        workspaceId: "ws-1",
+        sourceNodeId: "n-cycle-a",
+        targetNodeId: "n-cycle-b",
+        kind: "branch",
+      }),
+      createCanvasEdge({
+        id: "e-ba",
+        workspaceId: "ws-1",
+        sourceNodeId: "n-cycle-b",
+        targetNodeId: "n-cycle-a",
+        kind: "branch",
+      }),
+      createCanvasEdge({
+        id: "e-bt",
+        workspaceId: "ws-1",
+        sourceNodeId: "n-cycle-b",
+        targetNodeId: "n-cycle-target",
+        kind: "branch",
+      }),
+    ];
+
+    const messages = buildPromptMessages(
+      { nodes: [target, nodeB, nodeA], edges: dirtyEdges },
+      "n-cycle-target",
+    );
+    const joined = messages.map((m) => m.content).join("\n");
+    expect(joined).toContain("CYCLE_A_CONTENT");
+    expect(joined).toContain("CYCLE_B_DIRECT_PARENT_CONTENT");
+    expect(joined.indexOf("CYCLE_A_CONTENT")).toBeLessThan(
+      joined.indexOf("CYCLE_B_DIRECT_PARENT_CONTENT"),
+    );
+    expect(messages[messages.length - 1]?.content).toBe("Target after dirty cycle");
+  });
+
+  it("never inflates ancestor length when downgrading to [摘要] summary mode", () => {
+    const root = createAiBranchNode({
+      id: "n-root",
+      workspaceId: "ws-1",
+      prompt: "Root",
+      content: "ROOT_BODY",
+      createdAt: 100,
+    });
+    // Intermediate node has short content (12 chars) and summary (10 chars) where `[摘要] ` + summary would be 15 > 12
+    const shortMid = createAiBranchNode({
+      id: "n-mid-short",
+      workspaceId: "ws-1",
+      prompt: "Mid",
+      content: "123456789012",
+      summary: "1234567890",
+      createdAt: 200,
+    });
+    const parent = createAiBranchNode({
+      id: "n-parent",
+      workspaceId: "ws-1",
+      prompt: "Parent",
+      content: "P".repeat(200),
+      createdAt: 300,
+    });
+    const target = createAiBranchNode({
+      id: "n-target",
+      workspaceId: "ws-1",
+      parentId: "n-parent",
+      prompt: "Target",
+      createdAt: 400,
+    });
+
+    const edges: CanvasEdge[] = [
+      createCanvasEdge({
+        id: "e1",
+        workspaceId: "ws-1",
+        sourceNodeId: "n-root",
+        targetNodeId: "n-mid-short",
+        kind: "branch",
+      }),
+      createCanvasEdge({
+        id: "e2",
+        workspaceId: "ws-1",
+        sourceNodeId: "n-mid-short",
+        targetNodeId: "n-parent",
+        kind: "branch",
+      }),
+      createCanvasEdge({
+        id: "e3",
+        workspaceId: "ws-1",
+        sourceNodeId: "n-parent",
+        targetNodeId: "n-target",
+        kind: "branch",
+      }),
+    ];
+
+    const fullMessages = buildPromptMessages(
+      { nodes: [root, shortMid, parent, target], edges },
+      "n-target",
+      { maxContextChars: 10_000 },
+    );
+    const fullChars = fullMessages.reduce((sum, m) => sum + m.content.length, 0);
+
+    // Budget 1 char below fullChars forces Stage 1 summary downgrade on shortMid
+    const trimmedMessages = buildPromptMessages(
+      { nodes: [root, shortMid, parent, target], edges },
+      "n-target",
+      { maxContextChars: fullChars - 1 },
+    );
+    const trimmedChars = trimmedMessages.reduce((sum, m) => sum + m.content.length, 0);
+    expect(trimmedChars).toBeLessThanOrEqual(fullChars - 1);
+    for (const msg of trimmedMessages) {
+      if (msg.content.startsWith("[摘要] ")) {
+        expect(msg.content.length).toBeLessThanOrEqual(shortMid.content.length);
+      }
+    }
+  });
 });

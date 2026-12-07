@@ -645,4 +645,535 @@ describe("local-first incremental sync API (/api/sync/*)", () => {
     const goneBody = (await goneRes.json()) as SyncPullResetResponse;
     expect(goneBody).toEqual({ resetRequired: true, headSeq: 5 });
   });
+
+  it("enforces tombstone non-resurrection even when incoming non-deleted op has a newer timestamp", async () => {
+    const { app, env, handle, authHeaders } = await setupAuthedApi();
+
+    // Create and then tombstone ws-tomb
+    const createAndDelete = await app.request(
+      "https://worker.example/api/sync/push",
+      {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({
+          clientId: "client-a",
+          ops: [
+            {
+              opId: "op-tomb-create",
+              entity: "workspaces",
+              id: "ws-tomb",
+              record: { title: "Ephemeral Workspace" },
+              updatedAt: 1000,
+              clientRev: 1,
+              deletedAt: null,
+            },
+            {
+              opId: "op-tomb-delete",
+              entity: "workspaces",
+              id: "ws-tomb",
+              record: { title: "Ephemeral Workspace" },
+              updatedAt: 2000,
+              clientRev: 2,
+              deletedAt: 2000,
+            },
+          ],
+        }),
+      },
+      env,
+    );
+    expect(createAndDelete.status).toBe(200);
+
+    // Newer non-deleted op MUST NOT resurrect the tombstoned workspace
+    const resurrectRes = await app.request(
+      "https://worker.example/api/sync/push",
+      {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({
+          clientId: "client-b",
+          ops: [
+            {
+              opId: "op-tomb-resurrect",
+              entity: "workspaces",
+              id: "ws-tomb",
+              record: { title: "Zombie Title" },
+              updatedAt: 9999,
+              clientRev: 99,
+              deletedAt: null,
+            },
+          ],
+        }),
+      },
+      env,
+    );
+    expect(resurrectRes.status).toBe(200);
+    const resurrectBody = (await resurrectRes.json()) as SyncPushResponse;
+    expect(resurrectBody.serverSeq).toBe(2);
+    expect(resurrectBody.accepted).toEqual([]);
+    expect(resurrectBody.conflicts).toHaveLength(1);
+    expect(resurrectBody.conflicts[0]?.opId).toBe("op-tomb-resurrect");
+    expect(resurrectBody.conflicts[0]?.serverRecord.deleted_at).toBe(2000);
+
+    // Verify DB row stayed deleted and sync_ops_seen was not polluted
+    const dbRow = handle.sqlite
+      .prepare("SELECT deleted_at, title FROM workspaces WHERE id = 'ws-tomb'")
+      .get() as { deleted_at: number | null; title: string };
+    expect(dbRow.deleted_at).toBe(2000);
+    expect(dbRow.title).toBe("Ephemeral Workspace");
+
+    const seenRow = handle.sqlite
+      .prepare("SELECT op_id FROM sync_ops_seen WHERE op_id = 'op-tomb-resurrect'")
+      .get();
+    expect(seenRow).toBeUndefined();
+  });
+
+  it("handles concurrent LWW-losing pushes (meta.changes === 0) without accepting, bumping last_seq, or polluting sync_ops_seen", async () => {
+    const { app, env, handle, authHeaders } = await setupAuthedApi();
+
+    // Seed ws-race at updatedAt = 1000 (seq = 1)
+    const seedRes = await app.request(
+      "https://worker.example/api/sync/push",
+      {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({
+          clientId: "client-a",
+          ops: [
+            {
+              opId: "op-race-seed",
+              entity: "workspaces",
+              id: "ws-race",
+              record: { title: "v1" },
+              updatedAt: 1000,
+              clientRev: 1,
+              deletedAt: null,
+            },
+          ],
+        }),
+      },
+      env,
+    );
+    expect(seedRes.status).toBe(200);
+
+    // Wrap env.DB so a concurrent winner commits right before the losing request's db.batch() executes!
+    let injectedConcurrentWinner = false;
+    const racingDb = {
+      prepare: (query: string) => handle.db.prepare(query),
+      exec: (query: string) => handle.db.exec(query),
+      withSession: () => handle.db.withSession(),
+      dump: () => handle.db.dump(),
+      batch: async <T = unknown>(statements: D1PreparedStatement[]) => {
+        if (!injectedConcurrentWinner) {
+          injectedConcurrentWinner = true;
+          // Concurrent winner updates ws-race to updatedAt=5000, seq=2 BEFORE losing batch runs
+          handle.sqlite.exec(
+            `UPDATE sync_state SET last_seq = 2 WHERE id = 1;
+             UPDATE workspaces SET title = 'Concurrent Winner', updated_at = 5000, client_rev = 5, client_id = 'client-win', seq = 2 WHERE id = 'ws-race';
+             INSERT INTO sync_ops_seen (op_id, applied_seq, created_at) VALUES ('op-concurrent-win', 2, 1700000000000);`,
+          );
+        }
+        return handle.db.batch<T>(statements);
+      },
+    } as unknown as D1Database;
+
+    // Losing op has updatedAt=2000 (beats v1=1000 in pre-check, but loses to concurrent winner=5000 in SQL)
+    const raceRes = await app.request(
+      "https://worker.example/api/sync/push",
+      {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({
+          clientId: "client-lose",
+          ops: [
+            {
+              opId: "op-concurrent-lose",
+              entity: "workspaces",
+              id: "ws-race",
+              record: { title: "Stale Concurrent Loser" },
+              updatedAt: 2000,
+              clientRev: 2,
+              deletedAt: null,
+            },
+          ],
+        }),
+      },
+      { ...env, DB: racingDb },
+    );
+
+    expect(raceRes.status).toBe(200);
+    const raceBody = (await raceRes.json()) as SyncPushResponse;
+    expect(raceBody.serverSeq).toBe(2);
+    expect(raceBody.accepted).toEqual([]);
+    expect(raceBody.conflicts).toHaveLength(1);
+    expect(raceBody.conflicts[0]?.opId).toBe("op-concurrent-lose");
+    expect((raceBody.conflicts[0]?.serverRecord as { title?: string } | undefined)?.title).toBe(
+      "Concurrent Winner",
+    );
+    expect(raceBody.conflicts[0]?.serverRecord.seq).toBe(2);
+
+    // sync_state.last_seq must NOT have been spuriously bumped to 3
+    const stateRow = handle.sqlite
+      .prepare("SELECT last_seq FROM sync_state WHERE id = 1")
+      .get() as { last_seq: number };
+    expect(stateRow.last_seq).toBe(2);
+
+    // sync_ops_seen must NOT be polluted with the losing opId
+    const seenLoser = handle.sqlite
+      .prepare("SELECT op_id FROM sync_ops_seen WHERE op_id = 'op-concurrent-lose'")
+      .get();
+    expect(seenLoser).toBeUndefined();
+
+    // Concurrent tombstone race: a tombstone commits between read and batch() -> SQL backstop blocks resurrection!
+    let injectedTombstone = false;
+    const tombstoneRacingDb = {
+      prepare: (query: string) => handle.db.prepare(query),
+      exec: (query: string) => handle.db.exec(query),
+      withSession: () => handle.db.withSession(),
+      dump: () => handle.db.dump(),
+      batch: async <T = unknown>(statements: D1PreparedStatement[]) => {
+        if (!injectedTombstone) {
+          injectedTombstone = true;
+          handle.sqlite.exec(
+            `UPDATE sync_state SET last_seq = 3 WHERE id = 1;
+             UPDATE workspaces SET deleted_at = 6000, updated_at = 6000, client_rev = 6, client_id = 'client-del', seq = 3 WHERE id = 'ws-race';
+             INSERT INTO sync_ops_seen (op_id, applied_seq, created_at) VALUES ('op-concurrent-tomb', 3, 1700000000000);`,
+          );
+        }
+        return handle.db.batch<T>(statements);
+      },
+    } as unknown as D1Database;
+
+    const tombRaceRes = await app.request(
+      "https://worker.example/api/sync/push",
+      {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({
+          clientId: "client-resurrect",
+          ops: [
+            {
+              opId: "op-concurrent-resurrect",
+              entity: "workspaces",
+              id: "ws-race",
+              record: { title: "Concurrent Zombie" },
+              updatedAt: 9999,
+              clientRev: 99,
+              deletedAt: null,
+            },
+          ],
+        }),
+      },
+      { ...env, DB: tombstoneRacingDb },
+    );
+    expect(tombRaceRes.status).toBe(200);
+    const tombRaceBody = (await tombRaceRes.json()) as SyncPushResponse;
+    expect(tombRaceBody.serverSeq).toBe(3);
+    expect(tombRaceBody.accepted).toEqual([]);
+    expect(tombRaceBody.conflicts).toHaveLength(1);
+    expect(tombRaceBody.conflicts[0]?.opId).toBe("op-concurrent-resurrect");
+    expect(tombRaceBody.conflicts[0]?.serverRecord.deleted_at).toBe(6000);
+
+    // Concurrent idempotent replay race: same opId commits between read and batch() -> accepted with original seq, last_seq NOT bumped
+    let injectedReplay = false;
+    const replayRacingDb = {
+      prepare: (query: string) => handle.db.prepare(query),
+      exec: (query: string) => handle.db.exec(query),
+      withSession: () => handle.db.withSession(),
+      dump: () => handle.db.dump(),
+      batch: async <T = unknown>(statements: D1PreparedStatement[]) => {
+        if (!injectedReplay) {
+          injectedReplay = true;
+          handle.sqlite.exec(
+            `UPDATE sync_state SET last_seq = 4 WHERE id = 1;
+             INSERT INTO workspaces (id, title, summary, x, y, theme_token, pinned, viewport_json, created_at, updated_at, deleted_at, client_rev, client_id, seq)
+             VALUES ('ws-replay-race', 'First', '', 0, 0, 'ink-mono', 0, '{"x":0,"y":0,"zoom":1}', 7000, 7000, NULL, 1, 'client-a', 4);
+             INSERT INTO sync_ops_seen (op_id, applied_seq, created_at) VALUES ('op-replay-race', 4, 1700000000000);`,
+          );
+        }
+        return handle.db.batch<T>(statements);
+      },
+    } as unknown as D1Database;
+
+    const replayRaceRes = await app.request(
+      "https://worker.example/api/sync/push",
+      {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({
+          clientId: "client-a",
+          ops: [
+            {
+              opId: "op-replay-race",
+              entity: "workspaces",
+              id: "ws-replay-race",
+              record: { title: "First" },
+              updatedAt: 7000,
+              clientRev: 1,
+              deletedAt: null,
+            },
+          ],
+        }),
+      },
+      { ...env, DB: replayRacingDb },
+    );
+    expect(replayRaceRes.status).toBe(200);
+    const replayRaceBody = (await replayRaceRes.json()) as SyncPushResponse;
+    expect(replayRaceBody.serverSeq).toBe(4);
+    expect(replayRaceBody.accepted).toEqual([{ opId: "op-replay-race", seq: 4 }]);
+    expect(replayRaceBody.conflicts).toEqual([]);
+  });
+
+  it("hard-rejects local_cli profiles omitting sync_scope and 9-level deeply nested provider_profiles", async () => {
+    const { app, env, handle, authHeaders } = await setupAuthedApi();
+
+    let deeplyNested: Record<string, unknown> = { benign: "value" };
+    for (let i = 0; i < 9; i += 1) {
+      deeplyNested = { nested: deeplyNested };
+    }
+
+    const rejectedRecords = [
+      // local_cli omitting sync_scope defaults to local_only -> rejected
+      {
+        name: "Local CLI Default Scope",
+        adapter_kind: "local_cli",
+      },
+      // local_cli explicitly claiming cloud -> still rejected
+      {
+        name: "Local CLI Spoofed Cloud",
+        adapter_kind: "local_cli",
+        sync_scope: "cloud",
+      },
+      // 9-level nested object fails closed in containsPlaintextSecretField -> rejected
+      {
+        name: "Deeply Nested Config",
+        adapter_kind: "openai_compat",
+        sync_scope: "cloud",
+        config: deeplyNested,
+      },
+    ];
+
+    for (let i = 0; i < rejectedRecords.length; i += 1) {
+      const res = await app.request(
+        "https://worker.example/api/sync/push",
+        {
+          method: "POST",
+          headers: authHeaders,
+          body: JSON.stringify({
+            clientId: "client-a",
+            ops: [
+              {
+                opId: `op-reject-p16-${i}`,
+                entity: "provider_profiles",
+                id: `prof-p16-${i}`,
+                record: rejectedRecords[i],
+                updatedAt: 5000 + i,
+                clientRev: 1,
+                deletedAt: null,
+              },
+            ],
+          }),
+        },
+        env,
+      );
+      expect(res.status).toBe(400);
+    }
+
+    const cntRow = handle.sqlite.prepare("SELECT COUNT(*) as cnt FROM provider_profiles").get() as {
+      cnt: number;
+    };
+    expect(cntRow.cnt).toBe(0);
+  });
+
+  it("enforces intra-batch invariants: record.id === op.id, JSON object shapes, sourceNodeId === parent_id, deduplicated accepted, and conflict seq backfill", async () => {
+    const { app, env, authHeaders } = await setupAuthedApi();
+
+    // 1. Non-JSON Content-Type rejected with 415
+    const badCt = await app.request(
+      "https://worker.example/api/sync/push",
+      {
+        method: "POST",
+        headers: {
+          authorization: authHeaders.authorization,
+          "content-type": "text/plain",
+        },
+        body: "{}",
+      },
+      env,
+    );
+    expect(badCt.status).toBe(415);
+
+    // 2. Mismatched record.id !== op.id rejected with 400
+    const badId = await app.request(
+      "https://worker.example/api/sync/push",
+      {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({
+          clientId: "client-a",
+          ops: [
+            {
+              opId: "op-bad-id",
+              entity: "workspaces",
+              id: "ws-expected",
+              record: { id: "ws-other", title: "Mismatch" },
+              updatedAt: 1000,
+              clientRev: 1,
+              deletedAt: null,
+            },
+          ],
+        }),
+      },
+      env,
+    );
+    expect(badId.status).toBe(400);
+
+    // 3. Scalar JSON payloads rejected where JSON object is required
+    for (const badJson of ['"hello"', "123", "true", "null", "[1,2,3]"]) {
+      const scalarRes = await app.request(
+        "https://worker.example/api/sync/push",
+        {
+          method: "POST",
+          headers: authHeaders,
+          body: JSON.stringify({
+            clientId: "client-a",
+            ops: [
+              {
+                opId: `op-scalar-${badJson}`,
+                entity: "workspaces",
+                id: "ws-scalar",
+                record: { title: "Bad Viewport", viewport_json: badJson },
+                updatedAt: 1000,
+                clientRev: 1,
+                deletedAt: null,
+              },
+            ],
+          }),
+        },
+        env,
+      );
+      expect(scalarRes.status).toBe(400);
+    }
+
+    // 4. source_selection_json.sourceNodeId !== parent_id rejected with 400
+    const badSelection = await app.request(
+      "https://worker.example/api/sync/push",
+      {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({
+          clientId: "client-a",
+          ops: [
+            {
+              opId: "op-bad-sel",
+              entity: "nodes",
+              id: "node-child",
+              record: {
+                workspace_id: "ws-1",
+                kind: "ai_branch",
+                parent_id: "node-parent-a",
+                source_selection_json: JSON.stringify({
+                  sourceNodeId: "node-parent-b",
+                  quote: "mismatch",
+                  startOffset: 0,
+                  endOffset: 8,
+                }),
+              },
+              updatedAt: 1000,
+              clientRev: 1,
+              deletedAt: null,
+            },
+          ],
+        }),
+      },
+      env,
+    );
+    expect(badSelection.status).toBe(400);
+
+    // 5. Intra-batch duplicate opId deduplicated & intra-batch conflict gets real assigned serverRecord.seq
+    const batchRes = await app.request(
+      "https://worker.example/api/sync/push",
+      {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({
+          clientId: "client-a",
+          ops: [
+            {
+              opId: "op-intra-win",
+              entity: "workspaces",
+              id: "ws-intra",
+              record: { id: "ws-intra", title: "Winning Intra-Batch" },
+              updatedAt: 3000,
+              clientRev: 2,
+              deletedAt: null,
+            },
+            // Duplicate of new opId in same batch
+            {
+              opId: "op-intra-win",
+              entity: "workspaces",
+              id: "ws-intra",
+              record: { id: "ws-intra", title: "Winning Intra-Batch" },
+              updatedAt: 3000,
+              clientRev: 2,
+              deletedAt: null,
+            },
+            // Stale op against ws-intra in the SAME batch -> must return backfilled real seq = 1
+            {
+              opId: "op-intra-lose",
+              entity: "workspaces",
+              id: "ws-intra",
+              record: { id: "ws-intra", title: "Losing Intra-Batch" },
+              updatedAt: 2000,
+              clientRev: 1,
+              deletedAt: null,
+            },
+          ],
+        }),
+      },
+      env,
+    );
+    expect(batchRes.status).toBe(200);
+    const batchBody = (await batchRes.json()) as SyncPushResponse;
+    expect(batchBody.serverSeq).toBe(1);
+    expect(batchBody.accepted).toEqual([{ opId: "op-intra-win", seq: 1 }]);
+    expect(batchBody.conflicts).toHaveLength(1);
+    expect(batchBody.conflicts[0]?.opId).toBe("op-intra-lose");
+    expect(batchBody.conflicts[0]?.serverRecord.seq).toBe(1);
+
+    // Replaying an ALREADY-seen opId twice inside a single batch also deduplicates accepted[]
+    const replayDupRes = await app.request(
+      "https://worker.example/api/sync/push",
+      {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({
+          clientId: "client-a",
+          ops: [
+            {
+              opId: "op-intra-win",
+              entity: "workspaces",
+              id: "ws-intra",
+              record: { title: "Winning Intra-Batch" },
+              updatedAt: 3000,
+              clientRev: 2,
+              deletedAt: null,
+            },
+            {
+              opId: "op-intra-win",
+              entity: "workspaces",
+              id: "ws-intra",
+              record: { title: "Winning Intra-Batch" },
+              updatedAt: 3000,
+              clientRev: 2,
+              deletedAt: null,
+            },
+          ],
+        }),
+      },
+      env,
+    );
+    expect(replayDupRes.status).toBe(200);
+    const replayDupBody = (await replayDupRes.json()) as SyncPushResponse;
+    expect(replayDupBody.accepted).toEqual([{ opId: "op-intra-win", seq: 1 }]);
+  });
 });

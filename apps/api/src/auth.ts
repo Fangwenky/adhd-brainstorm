@@ -8,6 +8,7 @@ export const SESSION_COOKIE_NAME = "ab_session";
 export const SESSION_TTL_SECONDS = 2_592_000; // 30 days
 export const MAX_FAILED_LOGIN_ATTEMPTS = 5;
 export const LOGIN_LOCKOUT_MS = 60_000;
+export const MAX_PASSWORD_INPUT_LENGTH = 1024;
 
 export const META_KEY_PASSWORD_HASH = "auth_password_hash";
 export const META_KEY_SESSION_SECRET = "auth_session_secret";
@@ -141,6 +142,9 @@ export async function hashPassword(password: string): Promise<string> {
  * Verifies a plaintext password against a stored `pbkdf2_sha256$...` hash in constant time.
  */
 export async function verifyPassword(password: string, storedHash: string): Promise<boolean> {
+  if (password.length > MAX_PASSWORD_INPUT_LENGTH) {
+    return false;
+  }
   const parts = storedHash.split("$");
   if (parts.length !== 4 || parts[0] !== "pbkdf2_sha256") {
     return false;
@@ -314,8 +318,7 @@ export async function getExistingSessionSecret(
   return getMetaValue(db, META_KEY_SESSION_SECRET);
 }
 
-export async function getLoginAttemptsState(db: D1Database): Promise<LoginAttemptsState> {
-  const raw = await getMetaValue(db, META_KEY_LOGIN_ATTEMPTS);
+function parseLoginAttemptsValue(raw: string | null): LoginAttemptsState {
   if (!raw) {
     return { count: 0, lockedUntil: 0 };
   }
@@ -333,15 +336,94 @@ export async function getLoginAttemptsState(db: D1Database): Promise<LoginAttemp
   }
 }
 
-export async function saveLoginAttemptsState(
+export async function getLoginAttemptsState(db: D1Database): Promise<LoginAttemptsState> {
+  const raw = await getMetaValue(db, META_KEY_LOGIN_ATTEMPTS);
+  return parseLoginAttemptsValue(raw);
+}
+
+/**
+ * Atomically increments the failed authentication counter in D1 using a single SQL
+ * `INSERT ... ON CONFLICT DO UPDATE ... RETURNING` statement so concurrent requests
+ * can never drop increments or bypass the 5-failure 60s lockout.
+ */
+export async function recordFailedLoginAttempt(
   db: D1Database,
-  state: LoginAttemptsState,
   nowMs: number,
-): Promise<void> {
-  await db
-    .prepare("INSERT OR REPLACE INTO meta (key, value, updated_at) VALUES (?, ?, ?)")
-    .bind(META_KEY_LOGIN_ATTEMPTS, JSON.stringify(state), nowMs)
-    .run();
+): Promise<LoginAttemptsState> {
+  const lockoutUntil = nowMs + LOGIN_LOCKOUT_MS;
+  const row = await db
+    .prepare(
+      `INSERT INTO meta (key, value, updated_at)
+       VALUES (
+         ?,
+         json_object(
+           'count', 1,
+           'lockedUntil', CASE WHEN 1 >= ? THEN ? ELSE 0 END
+         ),
+         ?
+       )
+       ON CONFLICT(key) DO UPDATE SET
+         value = CASE
+           WHEN json_valid(meta.value)
+                AND COALESCE(CAST(json_extract(meta.value, '$.lockedUntil') AS INTEGER), 0) > ? THEN
+             json_object(
+               'count', COALESCE(CAST(json_extract(meta.value, '$.count') AS INTEGER), 0) + 1,
+               'lockedUntil', COALESCE(CAST(json_extract(meta.value, '$.lockedUntil') AS INTEGER), 0)
+             )
+           WHEN json_valid(meta.value)
+                AND COALESCE(CAST(json_extract(meta.value, '$.lockedUntil') AS INTEGER), 0) > 0
+                AND COALESCE(CAST(json_extract(meta.value, '$.lockedUntil') AS INTEGER), 0) <= ? THEN
+             json_object(
+               'count', 1,
+               'lockedUntil', CASE WHEN 1 >= ? THEN ? ELSE 0 END
+             )
+           ELSE
+             json_object(
+               'count',
+               (CASE WHEN json_valid(meta.value) THEN COALESCE(CAST(json_extract(meta.value, '$.count') AS INTEGER), 0) ELSE 0 END) + 1,
+               'lockedUntil',
+               CASE
+                 WHEN (CASE WHEN json_valid(meta.value) THEN COALESCE(CAST(json_extract(meta.value, '$.count') AS INTEGER), 0) ELSE 0 END) + 1 >= ?
+                 THEN ?
+                 ELSE 0
+               END
+             )
+         END,
+         updated_at = ?
+       RETURNING value`,
+    )
+    .bind(
+      META_KEY_LOGIN_ATTEMPTS,
+      MAX_FAILED_LOGIN_ATTEMPTS,
+      lockoutUntil,
+      nowMs,
+      nowMs,
+      nowMs,
+      MAX_FAILED_LOGIN_ATTEMPTS,
+      lockoutUntil,
+      MAX_FAILED_LOGIN_ATTEMPTS,
+      lockoutUntil,
+      nowMs,
+    )
+    .first<{ value: string }>();
+
+  return parseLoginAttemptsValue(row?.value ?? null);
+}
+
+export function buildAtomicIncrementTokenVersionStatement(
+  db: D1Database,
+  nowMs: number,
+): D1PreparedStatement {
+  return db
+    .prepare(
+      `INSERT INTO meta (key, value, updated_at)
+       VALUES (?, '2', ?)
+       ON CONFLICT(key) DO UPDATE SET
+         value = CAST(MAX(1, CAST(meta.value AS INTEGER)) + 1 AS TEXT),
+         updated_at = excluded.updated_at
+       RETURNING value`,
+    )
+    .bind(META_KEY_TOKEN_VERSION, nowMs);
 }
 
 export async function resetLoginAttemptsState(db: D1Database): Promise<void> {

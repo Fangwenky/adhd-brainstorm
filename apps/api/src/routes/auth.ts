@@ -1,24 +1,24 @@
 import { Hono } from "hono";
 import {
+  buildAtomicIncrementTokenVersionStatement,
   buildClearSessionCookie,
   buildSessionCookie,
   getLoginAttemptsState,
   getMetaValue,
-  getTokenVersion,
   hashPassword,
   issueSessionToken,
-  LOGIN_LOCKOUT_MS,
-  MAX_FAILED_LOGIN_ATTEMPTS,
+  MAX_PASSWORD_INPUT_LENGTH,
   META_KEY_LOGIN_ATTEMPTS,
   META_KEY_PASSWORD_HASH,
   META_KEY_TOKEN_VERSION,
+  recordFailedLoginAttempt,
   requireOwnerAuth,
   resetLoginAttemptsState,
-  saveLoginAttemptsState,
   timingSafeEqualString,
   verifyOwnerRequest,
   verifyPassword,
 } from "../auth.js";
+import { hasJsonContentType } from "../middleware/security.js";
 import type { AppEnv } from "../types.js";
 
 const MIN_PASSWORD_LENGTH = 8;
@@ -66,6 +66,10 @@ export function createAuthRoutes(now: () => number) {
   });
 
   auth.post("/setup", async (c) => {
+    if (!hasJsonContentType(c.req.raw)) {
+      return c.json({ error: "Content-Type must be application/json" }, 415);
+    }
+
     const body = await readJsonBody(c.req.raw);
     if (!body || !isValidNewPassword(body.password)) {
       return c.json(
@@ -81,6 +85,12 @@ export function createAuthRoutes(now: () => number) {
     }
 
     const db = c.env.DB;
+    // Check initialization status BEFORE running PBKDF2 to prevent CPU amplification DoS.
+    const existingHash = await getMetaValue(db, META_KEY_PASSWORD_HASH);
+    if (existingHash !== null) {
+      return c.json({ error: "Owner password is already initialized" }, 409);
+    }
+
     const nowMs = now();
     const passwordHash = await hashPassword(body.password);
 
@@ -109,9 +119,19 @@ export function createAuthRoutes(now: () => number) {
   });
 
   auth.post("/login", async (c) => {
+    if (!hasJsonContentType(c.req.raw)) {
+      return c.json({ error: "Content-Type must be application/json" }, 415);
+    }
+
     const body = await readJsonBody(c.req.raw);
     if (!body || typeof body.password !== "string" || body.password.length === 0) {
       return c.json({ error: "Password is required" }, 400);
+    }
+    if (body.password.length > MAX_PASSWORD_INPUT_LENGTH) {
+      return c.json(
+        { error: `Password must not exceed ${MAX_PASSWORD_INPUT_LENGTH} characters` },
+        400,
+      );
     }
 
     const db = c.env.DB;
@@ -124,19 +144,13 @@ export function createAuthRoutes(now: () => number) {
       return c.json({ error: "Too many failed login attempts", retryAfterSeconds }, 429);
     }
 
-    const effectiveCount =
-      attempts.lockedUntil > 0 && attempts.lockedUntil <= nowMs ? 0 : attempts.count;
-
-    const recordFailedAttempt = async () => {
-      const nextCount = effectiveCount + 1;
-      if (nextCount >= MAX_FAILED_LOGIN_ATTEMPTS) {
-        const lockedUntil = nowMs + LOGIN_LOCKOUT_MS;
-        await saveLoginAttemptsState(db, { count: nextCount, lockedUntil }, nowMs);
-        const retryAfterSeconds = Math.ceil(LOGIN_LOCKOUT_MS / 1000);
+    const handleFailedAttempt = async () => {
+      const nextState = await recordFailedLoginAttempt(db, nowMs);
+      if (nextState.lockedUntil > nowMs) {
+        const retryAfterSeconds = Math.max(1, Math.ceil((nextState.lockedUntil - nowMs) / 1000));
         c.header("Retry-After", String(retryAfterSeconds));
         return c.json({ error: "Too many failed login attempts", retryAfterSeconds }, 429);
       }
-      await saveLoginAttemptsState(db, { count: nextCount, lockedUntil: 0 }, nowMs);
       return c.json({ error: "Invalid password" }, 401);
     };
 
@@ -149,7 +163,7 @@ export function createAuthRoutes(now: () => number) {
 
       const envMatches = await timingSafeEqualString(body.password, envPassword);
       if (!envMatches) {
-        return recordFailedAttempt();
+        return handleFailedAttempt();
       }
 
       const migratedHash = await hashPassword(body.password);
@@ -164,7 +178,7 @@ export function createAuthRoutes(now: () => number) {
     } else {
       const matches = await verifyPassword(body.password, storedHash);
       if (!matches) {
-        return recordFailedAttempt();
+        return handleFailedAttempt();
       }
     }
 
@@ -185,16 +199,21 @@ export function createAuthRoutes(now: () => number) {
   });
 
   auth.post("/change-password", requireOwnerAuth(now), async (c) => {
+    if (!hasJsonContentType(c.req.raw)) {
+      return c.json({ error: "Content-Type must be application/json" }, 415);
+    }
+
     const body = await readJsonBody(c.req.raw);
     if (
       !body ||
       typeof body.currentPassword !== "string" ||
       body.currentPassword.length === 0 ||
+      body.currentPassword.length > MAX_PASSWORD_INPUT_LENGTH ||
       !isValidNewPassword(body.newPassword)
     ) {
       return c.json(
         {
-          error: `currentPassword and newPassword (${MIN_PASSWORD_LENGTH}-${MAX_PASSWORD_LENGTH} chars) are required`,
+          error: `currentPassword (max ${MAX_PASSWORD_INPUT_LENGTH} chars) and newPassword (${MIN_PASSWORD_LENGTH}-${MAX_PASSWORD_LENGTH} chars) are required`,
         },
         400,
       );
@@ -202,6 +221,13 @@ export function createAuthRoutes(now: () => number) {
 
     const db = c.env.DB;
     const nowMs = now();
+    const attempts = await getLoginAttemptsState(db);
+    if (attempts.lockedUntil > nowMs) {
+      const retryAfterSeconds = Math.max(1, Math.ceil((attempts.lockedUntil - nowMs) / 1000));
+      c.header("Retry-After", String(retryAfterSeconds));
+      return c.json({ error: "Too many failed login attempts", retryAfterSeconds }, 429);
+    }
+
     const storedHash = await getMetaValue(db, META_KEY_PASSWORD_HASH);
     let currentValid = false;
 
@@ -212,21 +238,28 @@ export function createAuthRoutes(now: () => number) {
     }
 
     if (!currentValid) {
+      const nextState = await recordFailedLoginAttempt(db, nowMs);
+      if (nextState.lockedUntil > nowMs) {
+        const retryAfterSeconds = Math.max(1, Math.ceil((nextState.lockedUntil - nowMs) / 1000));
+        c.header("Retry-After", String(retryAfterSeconds));
+        return c.json({ error: "Too many failed login attempts", retryAfterSeconds }, 429);
+      }
       return c.json({ error: "Current password is incorrect" }, 401);
     }
 
     const nextHash = await hashPassword(body.newPassword);
-    const nextVersion = (await getTokenVersion(db)) + 1;
 
-    await db.batch([
+    const batchResults = await db.batch([
       db
         .prepare("INSERT OR REPLACE INTO meta (key, value, updated_at) VALUES (?, ?, ?)")
         .bind(META_KEY_PASSWORD_HASH, nextHash, nowMs),
-      db
-        .prepare("INSERT OR REPLACE INTO meta (key, value, updated_at) VALUES (?, ?, ?)")
-        .bind(META_KEY_TOKEN_VERSION, String(nextVersion), nowMs),
+      buildAtomicIncrementTokenVersionStatement(db, nowMs),
       db.prepare("DELETE FROM meta WHERE key = ?").bind(META_KEY_LOGIN_ATTEMPTS),
     ]);
+
+    const versionResult = batchResults[1] as D1Result<{ value: string }> | undefined;
+    const parsedVersion = Number.parseInt(versionResult?.results?.[0]?.value ?? "2", 10);
+    const nextVersion = Number.isInteger(parsedVersion) && parsedVersion >= 1 ? parsedVersion : 2;
 
     const { token, expiresAt } = await issueSessionToken(db, c.env, nowMs, nextVersion);
     if (body.client === "desktop") {

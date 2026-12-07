@@ -388,5 +388,263 @@ describe("single-owner auth, CORS allowlist & security headers", () => {
     );
     expect(disallowedRequest.status).toBe(403);
     expect(disallowedRequest.headers.get("access-control-allow-origin")).toBeNull();
+    expect(disallowedRequest.headers.get("vary")).toContain("Origin");
+  });
+
+  it("atomically increments failed login attempts under concurrency without dropping increments", async () => {
+    const { app, env, advanceMs } = setupTestEnv();
+
+    await app.request(
+      "https://worker.example/api/auth/setup",
+      {
+        method: "POST",
+        headers: { "content-type": "application/json; charset=utf-8" },
+        body: JSON.stringify({ password: "concurrent-owner-pass" }),
+      },
+      env,
+    );
+
+    // Fire 6 wrong-password logins concurrently: atomic SQL must never drop increments
+    const responses = await Promise.all(
+      Array.from({ length: 6 }, () =>
+        app.request(
+          "https://worker.example/api/auth/login",
+          {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ password: "wrong-concurrent-password" }),
+          },
+          env,
+        ),
+      ),
+    );
+
+    const statuses = responses.map((r) => r.status).sort((a, b) => a - b);
+    expect(statuses.filter((s) => s === 401)).toHaveLength(4);
+    expect(statuses.filter((s) => s === 429)).toHaveLength(2);
+
+    // Next attempt (even with correct password) is locked out with 429
+    const locked = await app.request(
+      "https://worker.example/api/auth/login",
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ password: "concurrent-owner-pass" }),
+      },
+      env,
+    );
+    expect(locked.status).toBe(429);
+
+    // After 60s lockout window expires, a wrong attempt cleanly resets count to 1 (401, not 429)
+    advanceMs(61_000);
+    const postWindowWrong = await app.request(
+      "https://worker.example/api/auth/login",
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ password: "still-wrong-password" }),
+      },
+      env,
+    );
+    expect(postWindowWrong.status).toBe(401);
+  });
+
+  it("enforces brute-force lockout on change-password and atomically increments auth_token_version", async () => {
+    const { app, env, handle, advanceMs } = setupTestEnv();
+
+    const setupRes = await app.request(
+      "https://worker.example/api/auth/setup",
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ password: "owner-pass-v1", client: "desktop" }),
+      },
+      env,
+    );
+    const { token } = (await setupRes.json()) as { token: string };
+
+    // 5 failed change-password attempts trigger 429 lockout
+    for (let i = 0; i < 4; i += 1) {
+      const res = await app.request(
+        "https://worker.example/api/auth/change-password",
+        {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify({ currentPassword: "wrong-pass", newPassword: "owner-pass-v2" }),
+        },
+        env,
+      );
+      expect(res.status).toBe(401);
+    }
+
+    const fifth = await app.request(
+      "https://worker.example/api/auth/change-password",
+      {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({ currentPassword: "wrong-pass", newPassword: "owner-pass-v2" }),
+      },
+      env,
+    );
+    expect(fifth.status).toBe(429);
+    expect(fifth.headers.get("retry-after")).toBe("60");
+
+    // Even valid currentPassword is blocked during lockout
+    const duringLockout = await app.request(
+      "https://worker.example/api/auth/change-password",
+      {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          currentPassword: "owner-pass-v1",
+          newPassword: "owner-pass-v2",
+          client: "desktop",
+        }),
+      },
+      env,
+    );
+    expect(duringLockout.status).toBe(429);
+
+    // After lockout expires, two successive rotations atomically increment auth_token_version 1 -> 2 -> 3
+    advanceMs(61_000);
+    const rot1 = await app.request(
+      "https://worker.example/api/auth/change-password",
+      {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          currentPassword: "owner-pass-v1",
+          newPassword: "owner-pass-v2",
+          client: "desktop",
+        }),
+      },
+      env,
+    );
+    expect(rot1.status).toBe(200);
+    const { token: token2 } = (await rot1.json()) as { token: string };
+
+    const rot2 = await app.request(
+      "https://worker.example/api/auth/change-password",
+      {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: `Bearer ${token2}`,
+        },
+        body: JSON.stringify({
+          currentPassword: "owner-pass-v2",
+          newPassword: "owner-pass-v3",
+          client: "desktop",
+        }),
+      },
+      env,
+    );
+    expect(rot2.status).toBe(200);
+
+    const verRow = handle.sqlite
+      .prepare("SELECT value FROM meta WHERE key = 'auth_token_version'")
+      .get() as { value: string } | undefined;
+    expect(verRow?.value).toBe("3");
+  });
+
+  it("enforces Content-Type, Sec-Fetch-Site CSRF guard, max password length, and Vary: Origin", async () => {
+    const { app, env } = setupTestEnv();
+
+    // Vary: Origin present even without Origin header
+    const healthRes = await app.request("https://worker.example/api/health", {}, env);
+    expect(healthRes.headers.get("vary")).toContain("Origin");
+
+    // Missing or wrong Content-Type on JSON POST rejected with 415
+    const missingCt = await app.request(
+      "https://worker.example/api/auth/setup",
+      {
+        method: "POST",
+        body: JSON.stringify({ password: "valid-owner-password" }),
+      },
+      env,
+    );
+    expect(missingCt.status).toBe(415);
+
+    const wrongCt = await app.request(
+      "https://worker.example/api/auth/login",
+      {
+        method: "POST",
+        headers: { "content-type": "text/plain" },
+        body: JSON.stringify({ password: "valid-owner-password" }),
+      },
+      env,
+    );
+    expect(wrongCt.status).toBe(415);
+
+    // Setup with cookie session
+    const setupRes = await app.request(
+      "https://worker.example/api/auth/setup",
+      {
+        method: "POST",
+        headers: { "content-type": "application/json; charset=utf-8" },
+        body: JSON.stringify({ password: "valid-owner-password" }),
+      },
+      env,
+    );
+    expect(setupRes.status).toBe(201);
+    const cookieToken = extractCookieValue(setupRes.headers.get("set-cookie"), "ab_session");
+    expect(cookieToken).toBeTruthy();
+
+    // Oversized password (> 1024 chars) rejected with 400 before PBKDF2
+    const hugePasswordRes = await app.request(
+      "https://worker.example/api/auth/login",
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ password: "x".repeat(1025) }),
+      },
+      env,
+    );
+    expect(hugePasswordRes.status).toBe(400);
+
+    // Cookie-bearing state-changing request missing Origin with Sec-Fetch-Site: cross-site / same-site rejected
+    for (const forbiddenFetchSite of ["cross-site", "same-site"]) {
+      const csrfRes = await app.request(
+        "https://worker.example/api/auth/logout",
+        {
+          method: "POST",
+          headers: {
+            cookie: `ab_session=${cookieToken}`,
+            "sec-fetch-site": forbiddenFetchSite,
+          },
+        },
+        env,
+      );
+      expect(csrfRes.status).toBe(403);
+      expect(csrfRes.headers.get("vary")).toContain("Origin");
+    }
+
+    // Sec-Fetch-Site: same-origin or none allowed
+    for (const allowedFetchSite of ["same-origin", "none"]) {
+      const okRes = await app.request(
+        "https://worker.example/api/auth/logout",
+        {
+          method: "POST",
+          headers: {
+            cookie: `ab_session=${cookieToken}`,
+            "sec-fetch-site": allowedFetchSite,
+          },
+        },
+        env,
+      );
+      expect(okRes.status).toBe(200);
+    }
   });
 });

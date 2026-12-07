@@ -168,11 +168,15 @@ export function containsPlaintextSecretField(value: unknown, maxDepth = 8): bool
   const seen = new Set<unknown>();
 
   const inspect = (current: unknown, depth: number): boolean => {
-    if (depth > maxDepth || current === null || current === undefined) {
+    if (current === null || current === undefined) {
       return false;
     }
     if (typeof current !== "object") {
       return false;
+    }
+    // Fail-closed: reject overly deeply nested unauditable payloads.
+    if (depth > maxDepth) {
+      return true;
     }
     if (seen.has(current)) {
       return false;
@@ -344,11 +348,14 @@ export function isProviderProfile(value: unknown): value is ProviderProfile {
 /**
  * Strict cloud-sync guard for `ProviderProfile`:
  * - Rejects any plaintext secret fields anywhere in the profile or its config.
- * - Rejects `syncScope === "local_only"`.
+ * - Rejects `adapterKind === "local_cli"` and `syncScope === "local_only"`.
  * - Requires `encryptedSecret` to be `null` or a valid encrypted JSON envelope `{ v: 1, salt, iv, ct }`.
  */
 export function isCloudSafeProviderProfile(value: unknown): value is ProviderProfile {
   if (!isProviderProfile(value)) {
+    return false;
+  }
+  if (value.adapterKind === "local_cli") {
     return false;
   }
   return value.syncScope === "cloud";
