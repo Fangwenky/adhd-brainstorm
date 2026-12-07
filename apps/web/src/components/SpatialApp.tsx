@@ -30,7 +30,7 @@ import {
   useRef,
   useState,
 } from "react";
-import type { StorageAdapter } from "../adapters/storage.js";
+import { generateStorageId, type StorageAdapter } from "../adapters/storage.js";
 import {
   type CameraState,
   computeReleaseVelocity,
@@ -326,19 +326,25 @@ export function SpatialApp({
   onNavigate,
 }: SpatialAppProps = {}) {
   const ownedStorageRef = useRef<boolean>(injectedStorage === undefined);
-  const storageRef = useRef<StorageAdapter>(injectedStorage ?? createDefaultWebStorage());
+  const storageRef = useRef<StorageAdapter | null>(null);
+  if (storageRef.current === null) {
+    storageRef.current = injectedStorage ?? createDefaultWebStorage();
+  }
   const storage = storageRef.current;
   const persistQueueRef = useRef<Promise<void>>(Promise.resolve());
+  const isMountedRef = useRef<boolean>(true);
 
   useEffect(() => {
+    isMountedRef.current = true;
     const owned = ownedStorageRef.current;
-    const currentStorage = storageRef.current;
+    const currentStorage = storage;
     return () => {
+      isMountedRef.current = false;
       if (owned) {
         void currentStorage.close();
       }
     };
-  }, []);
+  }, [storage]);
 
   const initialData = useMemo(() => createDemoDataset(), []);
   const initialViewport = useMemo(
@@ -451,7 +457,12 @@ export function SpatialApp({
   const farZoomIdleSinceMsRef = useRef<number | null>(null);
   const domMountedRef = useRef<boolean>(true);
   const visibleNodeIdsRef = useRef<ReadonlySet<string>>(visibleNodeIds);
-  const idCounterRef = useRef<number>(100);
+  const mockModelIndexRef = useRef<number>(0);
+  const reloadSeqRef = useRef<number>(0);
+  const localMutationSeqRef = useRef<number>(0);
+  const isFreshDemoSessionRef = useRef<boolean>(false);
+  const demoPreviewStreamNodeIdsRef = useRef<Set<string>>(new Set());
+  const pendingDeferredBranchEdgesRef = useRef<Map<string, CanvasEdge[]>>(new Map());
   const flashTimerRef = useRef<number | null>(null);
 
   // Latest React state mirrored in refs for the RAF loop without re-subscribing
@@ -479,6 +490,11 @@ export function SpatialApp({
   pendingEdgeLinkRef.current = pendingEdgeLink;
   const thinkingByNodeIdRef = useRef(thinkingByNodeId);
   thinkingByNodeIdRef.current = thinkingByNodeId;
+  const draggingCardIdRef = useRef(draggingCardId);
+  draggingCardIdRef.current = draggingCardId;
+  const streamCoordinatorLookupRef = useRef<{
+    current: { getNodeStatus(nodeId: string): string | null } | null;
+  } | null>(null);
   const bannerTimerRef = useRef<number | null>(null);
 
   const showCanvasBanner = useCallback((text: string, warning = false, autoDismissMs = 4000) => {
@@ -504,126 +520,360 @@ export function SpatialApp({
     };
   }, []);
 
-  const enqueuePersist = useCallback((task: () => Promise<void>) => {
-    persistQueueRef.current = persistQueueRef.current.then(task).catch(() => {
-      // Persistence errors must never poison subsequent queued writes.
-    });
-    return persistQueueRef.current;
+  const enqueuePersist = useCallback(
+    (task: () => Promise<void>) => {
+      const next = persistQueueRef.current.then(task).catch((err: unknown) => {
+        // Surface persistence failures visibly while keeping subsequent queued writes unblocked.
+        console.error("[SpatialApp] Local persistence error:", err);
+        if (isMountedRef.current) {
+          const detail =
+            err instanceof Error && err.message.trim().length > 0
+              ? err.message.trim()
+              : "未知本地存储错误";
+          showCanvasBanner(`本地保存失败：${detail}`, true, 0);
+        }
+      });
+      persistQueueRef.current = next;
+      return next;
+    },
+    [showCanvasBanner],
+  );
+
+  const flushPendingPersistence = useCallback(async () => {
+    await persistQueueRef.current;
   }, []);
 
+  const returnToAtlasImmediately = useCallback(() => {
+    hoveredCardIdsRef.current.clear();
+    focusedCardIdsRef.current.clear();
+    selectedNodeIdRef.current = null;
+    setSelectedNodeId(null);
+    pendingEdgeLinkRef.current = null;
+    setPendingEdgeLink(null);
+    activeSelectionRef.current = null;
+    setActiveSelection(null);
+    wsPhysicsRef.current.setSelectionActive(false, performance.now());
+    wsPhysicsRef.current.setFrozenNodes(new Set(), performance.now());
+    setDraggingCardId(null);
+    readingCardIdRef.current = null;
+    activeWorkspaceIdRef.current = null;
+    setActiveWorkspaceId(null);
+    const emptyVisible = new Set<string>();
+    visibleNodeIdsRef.current = emptyVisible;
+    setVisibleNodeIds(emptyVisible);
+    overPullCtrlRef.current.reset();
+    if (overPullRef.current) {
+      overPullRef.current.style.opacity = "0";
+    }
+    lastOverPullOpacityRef.current = 0;
+    portalRef.current.snapToAtlas();
+    setUiMode("atlas");
+  }, []);
+
+  const applyHydratedStateSafely = useCallback(
+    (
+      hydrated: Awaited<ReturnType<typeof loadSpatialStateFromStorage>>,
+      mode: "initial" | "reload",
+    ) => {
+      const protectedIds = new Set<string>();
+      for (const id of focusedCardIdsRef.current) {
+        protectedIds.add(id);
+      }
+      if (typeof document !== "undefined" && document.activeElement instanceof HTMLElement) {
+        const activeCardEl = document.activeElement.closest<HTMLElement>("[data-node-id]");
+        const activeCardId = activeCardEl?.dataset.nodeId;
+        if (
+          activeCardId &&
+          (document.activeElement.tagName === "INPUT" ||
+            document.activeElement.tagName === "TEXTAREA" ||
+            document.activeElement.isContentEditable)
+        ) {
+          protectedIds.add(activeCardId);
+        }
+      }
+      if (draggingCardIdRef.current) {
+        protectedIds.add(draggingCardIdRef.current);
+      }
+
+      const coordinator = streamCoordinatorLookupRef.current?.current ?? null;
+      const isNodeProtected = (nodeId: string, prevNode?: CanvasNode): boolean => {
+        if (protectedIds.has(nodeId)) {
+          return true;
+        }
+        if (coordinator && coordinator.getNodeStatus(nodeId) !== null) {
+          return true;
+        }
+        if (streamEngineRef.current.isStreaming(nodeId)) {
+          return true;
+        }
+        if (
+          prevNode?.kind === "ai_branch" &&
+          (prevNode.aiMeta.status === "streaming" || prevNode.aiMeta.status === "queued")
+        ) {
+          return true;
+        }
+        return false;
+      };
+
+      // Pre-compute merged snapshot for imperative refs while keeping React state updaters 100% pure.
+      const mergeContent = (
+        prev: Record<string, { nodes: CanvasNode[]; edges: CanvasEdge[] }>,
+      ): Record<string, { nodes: CanvasNode[]; edges: CanvasEdge[] }> => {
+        if (mode === "initial" && protectedIds.size === 0) {
+          return hydrated.workspaceContent;
+        }
+        const merged: Record<string, { nodes: CanvasNode[]; edges: CanvasEdge[] }> = {};
+        for (const [wsId, incomingBundle] of Object.entries(hydrated.workspaceContent)) {
+          const prevBundle = prev[wsId];
+          if (!prevBundle) {
+            merged[wsId] = incomingBundle;
+            continue;
+          }
+          const prevById = new Map<string, CanvasNode>();
+          for (const prevNode of prevBundle.nodes) {
+            prevById.set(prevNode.id, prevNode);
+          }
+          const nextNodes = incomingBundle.nodes.map((incomingNode) => {
+            const prevNode = prevById.get(incomingNode.id);
+            if (prevNode && isNodeProtected(incomingNode.id, prevNode)) {
+              return prevNode;
+            }
+            return incomingNode;
+          });
+          merged[wsId] = {
+            nodes: nextNodes,
+            edges: incomingBundle.edges,
+          };
+        }
+        return merged;
+      };
+
+      const mergeThinking = (prevThinking: Record<string, string>): Record<string, string> => {
+        const nextThinking: Record<string, string> = { ...hydrated.thinkingByNodeId };
+        const prevContent = workspaceContentRef.current;
+        for (const [nodeId, liveThinking] of Object.entries(prevThinking)) {
+          let prevNode: CanvasNode | undefined;
+          for (const bundle of Object.values(prevContent)) {
+            const found = bundle.nodes.find((n) => n.id === nodeId);
+            if (found) {
+              prevNode = found;
+              break;
+            }
+          }
+          if (isNodeProtected(nodeId, prevNode)) {
+            nextThinking[nodeId] = liveThinking;
+          }
+        }
+        return nextThinking;
+      };
+
+      const mergedSnapshot = mergeContent(workspaceContentRef.current);
+      const mergedThinkingSnapshot = mergeThinking(thinkingByNodeIdRef.current);
+
+      setWorkspaces(hydrated.workspaces);
+      setWorkspaceLinks(hydrated.workspaceLinks);
+      setWorkspaceContent(mergeContent);
+      setThinkingByNodeId(mergeThinking);
+
+      workspacesRef.current = hydrated.workspaces;
+      workspaceLinksRef.current = hydrated.workspaceLinks;
+      workspaceContentRef.current = mergedSnapshot;
+      thinkingByNodeIdRef.current = mergedThinkingSnapshot;
+
+      const currentWsId = activeWorkspaceIdRef.current;
+      if (currentWsId && !mergedSnapshot[currentWsId]) {
+        returnToAtlasImmediately();
+        return;
+      }
+
+      if (currentWsId && mergedSnapshot[currentWsId]) {
+        const activeNodes = mergedSnapshot[currentWsId].nodes;
+        if (
+          selectedNodeIdRef.current &&
+          !activeNodes.some((n) => n.id === selectedNodeIdRef.current)
+        ) {
+          selectedNodeIdRef.current = null;
+          setSelectedNodeId(null);
+        }
+        if (
+          pendingEdgeLinkRef.current &&
+          !activeNodes.some((n) => n.id === pendingEdgeLinkRef.current?.sourceNodeId)
+        ) {
+          pendingEdgeLinkRef.current = null;
+          setPendingEdgeLink(null);
+        }
+        const { width, height } = viewportSizeRef.current;
+        if (mode === "initial") {
+          wsCamRef.current = computeInitialWorkspaceCamera(
+            currentWsId,
+            mergedSnapshot,
+            width,
+            height,
+          );
+        }
+        const nextVisible = computeVisibleNodeIds(
+          activeNodes,
+          cardHeightsRef.current,
+          wsCamRef.current,
+          width,
+          height,
+        );
+        visibleNodeIdsRef.current = nextVisible;
+        setVisibleNodeIds(nextVisible);
+      }
+    },
+    [returnToAtlasImmediately],
+  );
+
   const reloadStateFromStorage = useCallback(async () => {
+    const seq = ++reloadSeqRef.current;
+    await persistQueueRef.current;
+    if (!isMountedRef.current || seq !== reloadSeqRef.current) {
+      return;
+    }
     const hydrated = await loadSpatialStateFromStorage(storage);
+    if (!isMountedRef.current || seq !== reloadSeqRef.current) {
+      return;
+    }
     if (hydrated.isEmpty) {
       return;
     }
-    setWorkspaces(hydrated.workspaces);
-    setWorkspaceLinks(hydrated.workspaceLinks);
-    setWorkspaceContent(hydrated.workspaceContent);
-    setThinkingByNodeId(hydrated.thinkingByNodeId);
-    workspacesRef.current = hydrated.workspaces;
-    workspaceLinksRef.current = hydrated.workspaceLinks;
-    workspaceContentRef.current = hydrated.workspaceContent;
-    thinkingByNodeIdRef.current = hydrated.thinkingByNodeId;
-    const currentWsId = activeWorkspaceIdRef.current;
-    if (currentWsId && hydrated.workspaceContent[currentWsId]) {
-      const { width, height } = viewportSizeRef.current;
-      const nextVisible = computeVisibleNodeIds(
-        hydrated.workspaceContent[currentWsId].nodes,
-        cardHeightsRef.current,
-        wsCamRef.current,
-        width,
-        height,
-      );
-      visibleNodeIdsRef.current = nextVisible;
-      setVisibleNodeIds(nextVisible);
+    applyHydratedStateSafely(hydrated, "reload");
+  }, [applyHydratedStateSafely, storage]);
+
+  const clearThinkingForNode = useCallback((nodeId: string) => {
+    if (nodeId in thinkingByNodeIdRef.current) {
+      const next = { ...thinkingByNodeIdRef.current };
+      delete next[nodeId];
+      thinkingByNodeIdRef.current = next;
     }
-  }, [storage]);
-
-  const handleStreamCoordinatorEvent = useCallback((event: StreamCoordinatorEvent) => {
-    if (event.type === "thinking") {
-      setThinkingByNodeId((prev) => ({ ...prev, [event.nodeId]: event.thinking }));
-      return;
-    }
-
-    const clock = formatCurrentClock();
-    setWorkspaceContent((prev) => {
-      let changed = false;
-      const next: typeof prev = { ...prev };
-      for (const [wsId, bundle] of Object.entries(prev)) {
-        let wsChanged = false;
-        const nextNodes = bundle.nodes.map((node) => {
-          if (node.kind !== "ai_branch") return node;
-          const targetId = event.type === "terminal" ? event.result.nodeId : event.nodeId;
-          if (node.id !== targetId) return node;
-          wsChanged = true;
-
-          if (event.type === "queued") {
-            return {
-              ...node,
-              content: "",
-              aiMeta: {
-                ...node.aiMeta,
-                status: "queued" as const,
-                timestampLabel: "排队中",
-                error: undefined,
-              },
-            };
-          }
-          if (event.type === "start") {
-            return {
-              ...node,
-              aiMeta: {
-                ...node.aiMeta,
-                model: event.model,
-                status: "streaming" as const,
-                timestampLabel: "生成中",
-                error: undefined,
-              },
-            };
-          }
-          if (event.type === "delta") {
-            return {
-              ...node,
-              content: event.content,
-              updatedAt: Date.now(),
-              aiMeta: {
-                ...node.aiMeta,
-                status: "streaming" as const,
-              },
-            };
-          }
-          if (event.type === "terminal") {
-            const res = event.result;
-            if (res.thinking.length > 0) {
-              setThinkingByNodeId((tPrev) => ({ ...tPrev, [res.nodeId]: res.thinking }));
-            }
-            return {
-              ...node,
-              content: res.content,
-              summary: deriveSummary(res.content || node.prompt),
-              updatedAt: Date.now(),
-              aiMeta: {
-                ...node.aiMeta,
-                status: res.status,
-                timestampLabel:
-                  res.status === "completed" ? clock : res.status === "aborted" ? "已停止" : "出错",
-                ...(res.errorMessage !== undefined
-                  ? { error: res.errorMessage }
-                  : { error: undefined }),
-                ...(res.status === "completed" ? { completedAt: Date.now() } : {}),
-              },
-            };
-          }
-          return node;
-        });
-        if (wsChanged) {
-          changed = true;
-          next[wsId] = { ...bundle, nodes: nextNodes };
-        }
+    setThinkingByNodeId((prev) => {
+      if (!(nodeId in prev)) {
+        return prev;
       }
-      return changed ? next : prev;
+      const next = { ...prev };
+      delete next[nodeId];
+      return next;
     });
   }, []);
+
+  const handleStreamCoordinatorEvent = useCallback(
+    (event: StreamCoordinatorEvent) => {
+      if (event.type === "thinking") {
+        setThinkingByNodeId((prev) => ({ ...prev, [event.nodeId]: event.thinking }));
+        return;
+      }
+
+      if (event.type === "queued" || event.type === "start") {
+        clearThinkingForNode(event.nodeId);
+      } else if (event.type === "terminal") {
+        const res = event.result;
+        if (res.thinking.length > 0) {
+          setThinkingByNodeId((prev) => ({ ...prev, [res.nodeId]: res.thinking }));
+        } else {
+          clearThinkingForNode(res.nodeId);
+        }
+
+        // Flush deferred branch edges into local_outbox ONLY once the real stream finishes
+        // (`completed` or `aborted`), preventing dangling edges in D1 while streaming or on error.
+        if (res.status === "completed" || res.status === "aborted") {
+          const deferredEdges = pendingDeferredBranchEdgesRef.current.get(res.nodeId);
+          if (deferredEdges && deferredEdges.length > 0) {
+            pendingDeferredBranchEdgesRef.current.delete(res.nodeId);
+            void enqueuePersist(async () => {
+              for (const edge of deferredEdges) {
+                const latestEdge = await storage.getEntity("edges", edge.id);
+                if (latestEdge && latestEdge.deleted_at === null) {
+                  await storage.putEntity("edges", latestEdge, { skipOutbox: false });
+                }
+              }
+            });
+          }
+        }
+      }
+
+      const clock = formatCurrentClock();
+      setWorkspaceContent((prev) => {
+        let changed = false;
+        const next: typeof prev = { ...prev };
+        for (const [wsId, bundle] of Object.entries(prev)) {
+          let wsChanged = false;
+          const nextNodes = bundle.nodes.map((node) => {
+            if (node.kind !== "ai_branch") return node;
+            const targetId = event.type === "terminal" ? event.result.nodeId : event.nodeId;
+            if (node.id !== targetId) return node;
+            wsChanged = true;
+
+            if (event.type === "queued") {
+              return {
+                ...node,
+                content: "",
+                aiMeta: {
+                  ...node.aiMeta,
+                  status: "queued" as const,
+                  timestampLabel: "排队中",
+                  error: undefined,
+                },
+              };
+            }
+            if (event.type === "start") {
+              return {
+                ...node,
+                aiMeta: {
+                  ...node.aiMeta,
+                  model: event.model,
+                  status: "streaming" as const,
+                  timestampLabel: "生成中",
+                  error: undefined,
+                },
+              };
+            }
+            if (event.type === "delta") {
+              return {
+                ...node,
+                content: event.content,
+                updatedAt: Date.now(),
+                aiMeta: {
+                  ...node.aiMeta,
+                  status: "streaming" as const,
+                },
+              };
+            }
+            if (event.type === "terminal") {
+              const res = event.result;
+              return {
+                ...node,
+                content: res.content,
+                summary: deriveSummary(res.content || node.prompt),
+                updatedAt: Date.now(),
+                aiMeta: {
+                  ...node.aiMeta,
+                  status: res.status,
+                  timestampLabel:
+                    res.status === "completed"
+                      ? clock
+                      : res.status === "aborted"
+                        ? "已停止"
+                        : "出错",
+                  ...(res.errorMessage !== undefined
+                    ? { error: res.errorMessage }
+                    : { error: undefined }),
+                  ...(res.status === "completed" ? { completedAt: Date.now() } : {}),
+                },
+              };
+            }
+            return node;
+          });
+          if (wsChanged) {
+            changed = true;
+            next[wsId] = { ...bundle, nodes: nextNodes };
+          }
+        }
+        return changed ? next : prev;
+      });
+    },
+    [clearThinkingForNode, enqueuePersist, storage],
+  );
 
   const cloudRuntime = useCloudAndModelRuntime({
     storage,
@@ -631,8 +881,10 @@ export function SpatialApp({
     syncConfig,
     onNavigate,
     onRemoteDataApplied: reloadStateFromStorage,
+    onFlushPendingPersistence: flushPendingPersistence,
     onStreamEvent: handleStreamCoordinatorEvent,
   });
+  streamCoordinatorLookupRef.current = cloudRuntime.streamCoordinatorRef;
 
   const activeProfileRef = useRef(cloudRuntime.activeProfile);
   activeProfileRef.current = cloudRuntime.activeProfile;
@@ -643,51 +895,39 @@ export function SpatialApp({
   useEffect(() => {
     let cancelled = false;
     void enqueuePersist(async () => {
+      const seqBeforeHydration = localMutationSeqRef.current;
       const hydrated = await loadSpatialStateFromStorage(storage);
       if (cancelled) return;
       if (hydrated.isEmpty) {
         await seedDemoDatasetIntoStorage(storage, initialData);
         if (cancelled) return;
-        if (hydrated.providerProfiles.length > 0 || hydrated.localSecretProfileIds.length > 0) {
-          await cloudRuntime.refreshProfilesAndOutbox();
+        if (localMutationSeqRef.current === seqBeforeHydration) {
+          isFreshDemoSessionRef.current = true;
         }
+        await cloudRuntime.refreshProfilesAndOutbox();
         return;
       }
-      setWorkspaces(hydrated.workspaces);
-      setWorkspaceLinks(hydrated.workspaceLinks);
-      setWorkspaceContent(hydrated.workspaceContent);
-      setThinkingByNodeId(hydrated.thinkingByNodeId);
-      workspacesRef.current = hydrated.workspaces;
-      workspaceLinksRef.current = hydrated.workspaceLinks;
-      workspaceContentRef.current = hydrated.workspaceContent;
-      thinkingByNodeIdRef.current = hydrated.thinkingByNodeId;
-      if (hydrated.providerProfiles.length > 0 || hydrated.localSecretProfileIds.length > 0) {
-        await cloudRuntime.refreshProfilesAndOutbox();
+      isFreshDemoSessionRef.current = false;
+      if (localMutationSeqRef.current === seqBeforeHydration) {
+        applyHydratedStateSafely(hydrated, "initial");
+      } else {
+        // User already mutated state before initial hydration finished: defer a post-queue reload
+        // so early local edits are never wiped by the pre-mutation storage snapshot.
+        void Promise.resolve().then(() => reloadStateFromStorage());
       }
-      const wsId = activeWorkspaceIdRef.current;
-      if (wsId && hydrated.workspaceContent[wsId]) {
-        const { width, height } = viewportSizeRef.current;
-        wsCamRef.current = computeInitialWorkspaceCamera(
-          wsId,
-          hydrated.workspaceContent,
-          width,
-          height,
-        );
-        const nextVisible = computeVisibleNodeIds(
-          hydrated.workspaceContent[wsId].nodes,
-          cardHeightsRef.current,
-          wsCamRef.current,
-          width,
-          height,
-        );
-        visibleNodeIdsRef.current = nextVisible;
-        setVisibleNodeIds(nextVisible);
-      }
+      await cloudRuntime.refreshProfilesAndOutbox();
     });
     return () => {
       cancelled = true;
     };
-  }, [cloudRuntime.refreshProfilesAndOutbox, enqueuePersist, initialData, storage]);
+  }, [
+    applyHydratedStateSafely,
+    cloudRuntime.refreshProfilesAndOutbox,
+    enqueuePersist,
+    initialData,
+    reloadStateFromStorage,
+    storage,
+  ]);
 
   const persistNodeToStorage = useCallback(
     (node: CanvasNode, options?: { skipOutbox?: boolean }) => {
@@ -695,7 +935,7 @@ export function SpatialApp({
       return enqueuePersist(async () => {
         await storage.putEntity(
           "nodes",
-          canvasNodeToSyncInput(node, thinking ? { thinking } : undefined),
+          canvasNodeToSyncInput(node, thinking && thinking.length > 0 ? { thinking } : undefined),
           options,
         );
         if (!options?.skipOutbox) {
@@ -1075,49 +1315,69 @@ export function SpatialApp({
     }
   }, [fitWorkspaceCamera, initialWorkspaceId, syncFrozenCards, syncVisibleNodeIds]);
 
-  const startDemoStreamsForWorkspace = useCallback((wsId: string) => {
-    if (wsId !== "ws-hub-0" || seededStreamWorkspacesRef.current.has(wsId)) {
-      return;
-    }
-    seededStreamWorkspacesRef.current.add(wsId);
-    const bundle = workspaceContentRef.current[wsId];
-    if (!bundle) {
-      return;
-    }
-    const targetIds = ["B", "C"];
-    const textsToStream = new Map<string, string>();
-    for (const node of bundle.nodes) {
-      if (node.kind === "ai_branch" && targetIds.includes(node.id) && node.content.length > 0) {
-        textsToStream.set(node.id, node.content);
+  const startDemoStreamsForWorkspace = useCallback(
+    (wsId: string) => {
+      // Only run preview streaming on an unmodified fresh initial demo dataset with no real model configured.
+      if (
+        !isFreshDemoSessionRef.current ||
+        activeProfileRef.current !== null ||
+        wsId !== "ws-hub-0" ||
+        seededStreamWorkspacesRef.current.has(wsId)
+      ) {
+        return;
       }
-    }
-    if (textsToStream.size === 0) {
-      return;
-    }
-    setWorkspaceContent((prev) => {
-      const current = prev[wsId];
-      if (!current) return prev;
-      return {
-        ...prev,
-        [wsId]: {
-          ...current,
-          nodes: current.nodes.map((node) => {
-            if (node.kind === "ai_branch" && textsToStream.has(node.id)) {
-              return {
-                ...node,
-                content: "",
-                aiMeta: { ...node.aiMeta, status: "streaming" },
-              };
-            }
-            return node;
-          }),
-        },
-      };
-    });
-    for (const [nodeId, fullText] of textsToStream.entries()) {
-      streamEngineRef.current.start(nodeId, fullText);
-    }
-  }, []);
+      seededStreamWorkspacesRef.current.add(wsId);
+      const bundle = workspaceContentRef.current[wsId];
+      const initialDemoBundle = initialData.workspaceContent[wsId];
+      if (!bundle || !initialDemoBundle) {
+        return;
+      }
+      const initialContentById = new Map<string, string>();
+      for (const n of initialDemoBundle.nodes) {
+        initialContentById.set(n.id, n.content);
+      }
+      const targetIds = ["B", "C"];
+      const textsToStream = new Map<string, string>();
+      for (const node of bundle.nodes) {
+        if (
+          node.kind === "ai_branch" &&
+          targetIds.includes(node.id) &&
+          node.content.length > 0 &&
+          node.content === initialContentById.get(node.id)
+        ) {
+          textsToStream.set(node.id, node.content);
+        }
+      }
+      if (textsToStream.size === 0) {
+        return;
+      }
+      setWorkspaceContent((prev) => {
+        const current = prev[wsId];
+        if (!current) return prev;
+        return {
+          ...prev,
+          [wsId]: {
+            ...current,
+            nodes: current.nodes.map((node) => {
+              if (node.kind === "ai_branch" && textsToStream.has(node.id)) {
+                return {
+                  ...node,
+                  content: "",
+                  aiMeta: { ...node.aiMeta, status: "streaming" },
+                };
+              }
+              return node;
+            }),
+          },
+        };
+      });
+      for (const [nodeId, fullText] of textsToStream.entries()) {
+        demoPreviewStreamNodeIdsRef.current.add(nodeId);
+        streamEngineRef.current.start(nodeId, fullText);
+      }
+    },
+    [initialData.workspaceContent],
+  );
 
   const enterWorkspace = useCallback(
     (wsId: string) => {
@@ -1216,44 +1476,63 @@ export function SpatialApp({
       }
       const updateMap = new Map(updates.map((u) => [u.nodeId, u]));
       const clock = formatCurrentClock();
+      const nowMs = Date.now();
 
-      const currentContent = workspaceContentRef.current;
       const completedNodesToPersist: AiBranchNode[] = [];
-      let changed = false;
-      const nextContent: typeof currentContent = { ...currentContent };
-      for (const [wsId, bundle] of Object.entries(currentContent)) {
-        let wsChanged = false;
-        const nextNodes = bundle.nodes.map((node) => {
-          if (node.kind !== "ai_branch") return node;
+      for (const bundle of Object.values(workspaceContentRef.current)) {
+        for (const node of bundle.nodes) {
+          if (node.kind !== "ai_branch") continue;
           const upd = updateMap.get(node.id);
-          if (!upd) return node;
-          wsChanged = true;
-          const updatedNode: AiBranchNode = {
+          if (!upd?.completed) continue;
+          if (demoPreviewStreamNodeIdsRef.current.delete(node.id)) {
+            continue;
+          }
+          completedNodesToPersist.push({
             ...node,
             content: upd.content,
-            summary: upd.completed ? deriveSummary(upd.content) : node.summary,
-            updatedAt: Date.now(),
+            summary: deriveSummary(upd.content),
+            updatedAt: nowMs,
             aiMeta: {
               ...node.aiMeta,
-              status: upd.completed ? ("completed" as const) : ("streaming" as const),
-              timestampLabel: upd.completed ? clock : node.aiMeta.timestampLabel,
+              status: "completed" as const,
+              timestampLabel: clock,
             },
-          };
-          if (upd.completed) {
-            completedNodesToPersist.push(updatedNode);
-          }
-          return updatedNode;
-        });
-        if (wsChanged) {
-          changed = true;
-          nextContent[wsId] = { ...bundle, nodes: nextNodes };
+          });
         }
       }
-      if (changed) {
-        workspaceContentRef.current = nextContent;
-        setWorkspaceContent(nextContent);
-      }
+
+      setWorkspaceContent((prev) => {
+        let changed = false;
+        const next: typeof prev = { ...prev };
+        for (const [wsId, bundle] of Object.entries(prev)) {
+          let wsChanged = false;
+          const nextNodes = bundle.nodes.map((node) => {
+            if (node.kind !== "ai_branch") return node;
+            const upd = updateMap.get(node.id);
+            if (!upd) return node;
+            wsChanged = true;
+            return {
+              ...node,
+              content: upd.content,
+              summary: upd.completed ? deriveSummary(upd.content) : node.summary,
+              updatedAt: nowMs,
+              aiMeta: {
+                ...node.aiMeta,
+                status: upd.completed ? ("completed" as const) : ("streaming" as const),
+                timestampLabel: upd.completed ? clock : node.aiMeta.timestampLabel,
+              },
+            };
+          });
+          if (wsChanged) {
+            changed = true;
+            next[wsId] = { ...bundle, nodes: nextNodes };
+          }
+        }
+        return changed ? next : prev;
+      });
+
       for (const completed of completedNodesToPersist) {
+        localMutationSeqRef.current += 1;
         void persistNodeToStorage(completed);
       }
     }, 45);
@@ -1568,26 +1847,37 @@ export function SpatialApp({
           const settledById = new Map(settledAvoidance.map((s) => [s.id, s]));
           const curBundle = workspaceContentRef.current[wsId];
           if (curBundle) {
+            const movedStamp = Date.now();
             const movedNodesToPersist: CanvasNode[] = [];
-            let changed = false;
-            const nextNodes = curBundle.nodes.map((node) => {
+            for (const node of curBundle.nodes) {
               const s = settledById.get(node.id);
-              if (!s) return node;
+              if (!s) continue;
               if (Math.abs(node.x - s.x) < 0.01 && Math.abs(node.y - s.y) < 0.01) {
-                return node;
+                continue;
               }
-              changed = true;
-              const moved = { ...node, x: s.x, y: s.y, updatedAt: Date.now() };
-              movedNodesToPersist.push(moved);
-              return moved;
-            });
-            if (changed) {
-              const nextContent = {
-                ...workspaceContentRef.current,
-                [wsId]: { ...curBundle, nodes: nextNodes },
-              };
-              workspaceContentRef.current = nextContent;
-              setWorkspaceContent(nextContent);
+              movedNodesToPersist.push({ ...node, x: s.x, y: s.y, updatedAt: movedStamp });
+            }
+            if (movedNodesToPersist.length > 0) {
+              localMutationSeqRef.current += 1;
+              setWorkspaceContent((prev) => {
+                const targetBundle = prev[wsId];
+                if (!targetBundle) return prev;
+                let wsChanged = false;
+                const nextNodes = targetBundle.nodes.map((node) => {
+                  const s = settledById.get(node.id);
+                  if (!s) return node;
+                  if (Math.abs(node.x - s.x) < 0.01 && Math.abs(node.y - s.y) < 0.01) {
+                    return node;
+                  }
+                  wsChanged = true;
+                  return { ...node, x: s.x, y: s.y, updatedAt: movedStamp };
+                });
+                if (!wsChanged) return prev;
+                return {
+                  ...prev,
+                  [wsId]: { ...targetBundle, nodes: nextNodes },
+                };
+              });
               for (const moved of movedNodesToPersist) {
                 void persistNodeToStorage(moved);
               }
@@ -1804,17 +2094,19 @@ export function SpatialApp({
       } else if (committed) {
         const targetWs = workspacesRef.current.find((ws) => ws.id === drag.nodeId);
         if (targetWs) {
+          const updatedAt = Date.now();
           const updatedWs: Workspace = {
             ...targetWs,
             x: committed.x,
             y: committed.y,
-            updatedAt: Date.now(),
+            updatedAt,
           };
-          const nextWorkspaces = workspacesRef.current.map((ws) =>
-            ws.id === drag.nodeId ? updatedWs : ws,
+          localMutationSeqRef.current += 1;
+          setWorkspaces((prev) =>
+            prev.map((ws) =>
+              ws.id === drag.nodeId ? { ...ws, x: committed.x, y: committed.y, updatedAt } : ws,
+            ),
           );
-          workspacesRef.current = nextWorkspaces;
-          setWorkspaces(nextWorkspaces);
           void persistWorkspaceToStorage(updatedWs);
         }
       }
@@ -2049,21 +2341,29 @@ export function SpatialApp({
         const bundle = workspaceContentRef.current[wsId];
         const targetNode = bundle?.nodes.find((node) => node.id === drag.nodeId);
         if (bundle && targetNode) {
+          const movedStamp = Date.now();
           const movedNode: CanvasNode = {
             ...targetNode,
             x: committed.x,
             y: committed.y,
-            updatedAt: Date.now(),
+            updatedAt: movedStamp,
           };
-          const nextContent = {
-            ...workspaceContentRef.current,
-            [wsId]: {
-              ...bundle,
-              nodes: bundle.nodes.map((node) => (node.id === drag.nodeId ? movedNode : node)),
-            },
-          };
-          workspaceContentRef.current = nextContent;
-          setWorkspaceContent(nextContent);
+          localMutationSeqRef.current += 1;
+          setWorkspaceContent((prev) => {
+            const cur = prev[wsId];
+            if (!cur) return prev;
+            return {
+              ...prev,
+              [wsId]: {
+                ...cur,
+                nodes: cur.nodes.map((node) =>
+                  node.id === drag.nodeId
+                    ? { ...node, x: committed.x, y: committed.y, updatedAt: movedStamp }
+                    : node,
+                ),
+              },
+            };
+          });
           void persistNodeToStorage(movedNode);
         }
       } else if (!commit && drag.moved) {
@@ -2212,11 +2512,6 @@ export function SpatialApp({
   );
 
   // ===== Domain Actions: Branching, Text Selection, Notes, Timeline, New Topics =====
-  const nextId = useCallback((prefix: string): string => {
-    idCounterRef.current += 1;
-    return `${prefix}-${idCounterRef.current}`;
-  }, []);
-
   const collectActivePhysicsTargets = useCallback((): Map<string, Point2D> => {
     const overrides = new Map<string, Point2D>();
     for (const pNode of wsPhysicsRef.current.getAllNodes()) {
@@ -2283,10 +2578,10 @@ export function SpatialApp({
         prompt: string;
       }> = [];
       const avoidanceRequests: AvoidanceRequest[] = [];
-      const txId = nextId("avoid-tx");
+      const txId = generateStorageId("avoid_tx");
 
       prompts.forEach((prompt, idx) => {
-        const nodeId = nextId("branch");
+        const nodeId = generateStorageId("branch");
         const pos = positions[idx] ?? { x: 0, y: 0 };
 
         const selectionObj =
@@ -2320,7 +2615,7 @@ export function SpatialApp({
               }
             : {
                 providerId: "mock-local",
-                model: pickMockModel(idCounterRef.current + idx),
+                model: pickMockModel(++mockModelIndexRef.current),
                 status: "streaming",
                 timestampLabel: "生成中",
               },
@@ -2330,7 +2625,7 @@ export function SpatialApp({
         if (parent) {
           newEdges.push(
             createCanvasEdge({
-              id: nextId("edge"),
+              id: generateStorageId("edge"),
               workspaceId: wsId,
               sourceNodeId: parent.id,
               targetNodeId: nodeId,
@@ -2363,6 +2658,7 @@ export function SpatialApp({
         });
       });
 
+      localMutationSeqRef.current += 1;
       // Single batched avoidance transaction: each non-frozen card moves at most once!
       wsPhysicsRef.current.requestAvoidanceBatch(avoidanceRequests, performance.now());
 
@@ -2384,20 +2680,34 @@ export function SpatialApp({
         ),
       );
 
-      // Persist newly spawned nodes & edges first, then launch real StreamCoordinator jobs (if configured).
+      const isRealStreamBatch = realStreamsToStart.length > 0;
+      if (isRealStreamBatch) {
+        for (const edge of newEdges) {
+          const list = pendingDeferredBranchEdgesRef.current.get(edge.targetNodeId) ?? [];
+          list.push(edge);
+          pendingDeferredBranchEdgesRef.current.set(edge.targetNodeId, list);
+        }
+      }
+
+      // Persist newly spawned nodes & edges first (skipping outbox for BOTH node and branch edge
+      // during real streams until terminal state prevents orphan edges in D1).
       void enqueuePersist(async () => {
         for (const node of newNodes) {
           await storage.putEntity("nodes", canvasNodeToSyncInput(node), {
-            skipOutbox: realStreamsToStart.length > 0,
+            skipOutbox: isRealStreamBatch,
           });
         }
         for (const edge of newEdges) {
-          await storage.putEntity("edges", canvasEdgeToSyncInput(edge));
+          await storage.putEntity("edges", canvasEdgeToSyncInput(edge), {
+            skipOutbox: isRealStreamBatch,
+          });
         }
-        await notifyLocalMutationRef.current();
+        if (!isRealStreamBatch) {
+          await notifyLocalMutationRef.current();
+        }
 
         const coordinator = cloudRuntime.streamCoordinatorRef.current;
-        if (coordinator && realStreamsToStart.length > 0) {
+        if (coordinator && isRealStreamBatch) {
           await Promise.all(
             realStreamsToStart.map((job) =>
               coordinator
@@ -2436,7 +2746,6 @@ export function SpatialApp({
       collectActivePhysicsTargets,
       enqueuePersist,
       handleStreamCoordinatorEvent,
-      nextId,
       storage,
     ],
   );
@@ -2473,10 +2782,10 @@ export function SpatialApp({
         if (bundle) {
           const existingTimeline = bundle.nodes.find((n) => n.kind === "timeline_task");
           let timelineNodeToPersist: CanvasNode;
-          let nextNodes: CanvasNode[];
+          const updatedAt = Date.now();
           if (existingTimeline && existingTimeline.kind === "timeline_task") {
             const newItem = createTimelineTaskItem({
-              id: nextId("task"),
+              id: generateStorageId("task"),
               title: taskTitle,
               status: "todo",
               startRatio: 0.45,
@@ -2486,12 +2795,30 @@ export function SpatialApp({
             timelineNodeToPersist = {
               ...existingTimeline,
               summary: summarizeTimelineTasks(updatedItems),
-              updatedAt: Date.now(),
+              updatedAt,
               timeline: { ...existingTimeline.timeline, items: updatedItems },
             };
-            nextNodes = bundle.nodes.map((n) =>
-              n.id === existingTimeline.id ? timelineNodeToPersist : n,
-            );
+            localMutationSeqRef.current += 1;
+            setWorkspaceContent((prev) => {
+              const cur = prev[wsId];
+              if (!cur) return prev;
+              return {
+                ...prev,
+                [wsId]: {
+                  ...cur,
+                  nodes: cur.nodes.map((n) =>
+                    n.id === existingTimeline.id && n.kind === "timeline_task"
+                      ? {
+                          ...n,
+                          summary: summarizeTimelineTasks([...n.timeline.items, newItem]),
+                          updatedAt,
+                          timeline: { ...n.timeline, items: [...n.timeline.items, newItem] },
+                        }
+                      : n,
+                  ),
+                },
+              };
+            });
           } else {
             const position = placeIndependentCard({
               existingNodes: bundle.nodes,
@@ -2503,7 +2830,7 @@ export function SpatialApp({
               viewportCenter,
             });
             timelineNodeToPersist = createTimelineTaskNode({
-              id: nextId("tl"),
+              id: generateStorageId("tl"),
               workspaceId: wsId,
               x: position.x,
               y: position.y,
@@ -2511,7 +2838,7 @@ export function SpatialApp({
               timeline: {
                 items: [
                   createTimelineTaskItem({
-                    id: nextId("task"),
+                    id: generateStorageId("task"),
                     title: taskTitle,
                     status: "todo",
                     startRatio: 0.35,
@@ -2520,14 +2847,16 @@ export function SpatialApp({
                 ],
               },
             });
-            nextNodes = [...bundle.nodes, timelineNodeToPersist];
+            localMutationSeqRef.current += 1;
+            setWorkspaceContent((prev) => {
+              const cur = prev[wsId];
+              if (!cur) return prev;
+              return {
+                ...prev,
+                [wsId]: { ...cur, nodes: [...cur.nodes, timelineNodeToPersist] },
+              };
+            });
           }
-          const nextContent = {
-            ...workspaceContentRef.current,
-            [wsId]: { ...bundle, nodes: nextNodes },
-          };
-          workspaceContentRef.current = nextContent;
-          setWorkspaceContent(nextContent);
           void persistNodeToStorage(timelineNodeToPersist);
         }
       }
@@ -2535,13 +2864,7 @@ export function SpatialApp({
       window.getSelection()?.removeAllRanges();
       clearActiveSelection();
     },
-    [
-      clearActiveSelection,
-      collectActivePhysicsTargets,
-      nextId,
-      persistNodeToStorage,
-      spawnAiBranches,
-    ],
+    [clearActiveSelection, collectActivePhysicsTargets, persistNodeToStorage, spawnAiBranches],
   );
 
   // Text selection detection inside AI card bodies
@@ -2629,11 +2952,14 @@ export function SpatialApp({
     const handleKeyDown = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null;
       const isEditingInput =
-        target?.tagName === "INPUT" || target?.tagName === "TEXTAREA" || target?.isContentEditable;
+        target?.tagName === "INPUT" ||
+        target?.tagName === "TEXTAREA" ||
+        target?.tagName === "SELECT" ||
+        target?.isContentEditable;
 
       if (e.key === "Escape") {
         // When focus is inside an input/textarea/select, ONLY blur / close drawer and NEVER exit child workspace!
-        if (isEditingInput || target?.tagName === "SELECT") {
+        if (isEditingInput) {
           target?.blur();
           return;
         }
@@ -2676,7 +3002,7 @@ export function SpatialApp({
         }
       }
 
-      if (isEditingInput) {
+      if (isEditingInput || openDrawerRef.current !== "none") {
         return;
       }
 
@@ -2754,13 +3080,14 @@ export function SpatialApp({
       viewportCenter: center,
     });
     const noteNode = createNoteNode({
-      id: nextId("note"),
+      id: generateStorageId("note"),
       workspaceId: wsId,
       x: position.x,
       y: position.y,
       title: "新自由笔记",
       content: "",
     });
+    localMutationSeqRef.current += 1;
     setWorkspaceContent((prev) => {
       const cur = prev[wsId];
       if (!cur) return prev;
@@ -2776,12 +3103,12 @@ export function SpatialApp({
     setSelectedNodeId(noteNode.id);
     syncFrozenCards(performance.now());
     void persistNodeToStorage(noteNode);
-  }, [collectActivePhysicsTargets, nextId, persistNodeToStorage, syncFrozenCards]);
+  }, [collectActivePhysicsTargets, persistNodeToStorage, syncFrozenCards]);
 
   const handleCreateTopic = useCallback(() => {
     const title = newTopicTitle.trim();
     if (!title) return;
-    const newWsId = nextId("ws-topic");
+    const newWsId = generateStorageId("ws_topic");
     const angle = (workspacesRef.current.length * 1.15) % (Math.PI * 2);
     const x = Math.cos(angle) * 260;
     const y = Math.sin(angle) * 220;
@@ -2795,11 +3122,12 @@ export function SpatialApp({
       lastVisitedDaysAgo: 0,
     });
     const nearestHub = workspacesRef.current.find((w) => w.hub);
+    localMutationSeqRef.current += 1;
     setWorkspaces((prev) => [...prev, newWs]);
     void persistWorkspaceToStorage(newWs);
     if (nearestHub) {
       const link = createWorkspaceLink({
-        id: nextId("wlink"),
+        id: generateStorageId("wlink"),
         sourceWorkspaceId: nearestHub.id,
         targetWorkspaceId: newWsId,
         weak: true,
@@ -2809,7 +3137,7 @@ export function SpatialApp({
       void persistWorkspaceLinkToStorage(link);
     }
     const starterNode = createAiBranchNode({
-      id: `${newWsId}-root`,
+      id: generateStorageId("branch"),
       workspaceId: newWsId,
       x: 0,
       y: 0,
@@ -2835,7 +3163,6 @@ export function SpatialApp({
     setCreatingTopic(false);
   }, [
     newTopicTitle,
-    nextId,
     persistNodeToStorage,
     persistWorkspaceLinkToStorage,
     persistWorkspaceToStorage,
@@ -2850,22 +3177,37 @@ export function SpatialApp({
       if (!bundle || !existing || existing.kind !== "note") return;
       const nextTitle = patch.title ?? existing.title;
       const nextContentText = patch.content ?? existing.content;
+      const updatedAt = Date.now();
       const updatedNote: CanvasNode = {
         ...existing,
         title: nextTitle,
         content: nextContentText,
         summary: deriveSummary(nextContentText || nextTitle),
-        updatedAt: Date.now(),
+        updatedAt,
       };
-      const nextContent = {
-        ...workspaceContentRef.current,
-        [wsId]: {
-          ...bundle,
-          nodes: bundle.nodes.map((node) => (node.id === nodeId ? updatedNote : node)),
-        },
-      };
-      workspaceContentRef.current = nextContent;
-      setWorkspaceContent(nextContent);
+      localMutationSeqRef.current += 1;
+      setWorkspaceContent((prev) => {
+        const cur = prev[wsId];
+        if (!cur) return prev;
+        return {
+          ...prev,
+          [wsId]: {
+            ...cur,
+            nodes: cur.nodes.map((node) => {
+              if (node.id !== nodeId || node.kind !== "note") return node;
+              const mergedTitle = patch.title ?? node.title;
+              const mergedContent = patch.content ?? node.content;
+              return {
+                ...node,
+                title: mergedTitle,
+                content: mergedContent,
+                summary: deriveSummary(mergedContent || mergedTitle),
+                updatedAt,
+              };
+            }),
+          },
+        };
+      });
       void persistNodeToStorage(updatedNote);
     },
     [persistNodeToStorage],
@@ -2878,24 +3220,41 @@ export function SpatialApp({
       const bundle = workspaceContentRef.current[wsId];
       const existing = bundle?.nodes.find((n) => n.id === nodeId && n.kind === "timeline_task");
       if (!bundle || !existing || existing.kind !== "timeline_task") return;
+      const updatedAt = Date.now();
       const nextItems = existing.timeline.items.map((item) =>
         item.id === taskId ? { ...item, status: cycleTimelineTaskStatus(item.status) } : item,
       );
       const updatedNode: CanvasNode = {
         ...existing,
         summary: summarizeTimelineTasks(nextItems),
-        updatedAt: Date.now(),
+        updatedAt,
         timeline: { ...existing.timeline, items: nextItems },
       };
-      const nextContent = {
-        ...workspaceContentRef.current,
-        [wsId]: {
-          ...bundle,
-          nodes: bundle.nodes.map((node) => (node.id === nodeId ? updatedNode : node)),
-        },
-      };
-      workspaceContentRef.current = nextContent;
-      setWorkspaceContent(nextContent);
+      localMutationSeqRef.current += 1;
+      setWorkspaceContent((prev) => {
+        const cur = prev[wsId];
+        if (!cur) return prev;
+        return {
+          ...prev,
+          [wsId]: {
+            ...cur,
+            nodes: cur.nodes.map((node) => {
+              if (node.id !== nodeId || node.kind !== "timeline_task") return node;
+              const items = node.timeline.items.map((item) =>
+                item.id === taskId
+                  ? { ...item, status: cycleTimelineTaskStatus(item.status) }
+                  : item,
+              );
+              return {
+                ...node,
+                summary: summarizeTimelineTasks(items),
+                updatedAt,
+                timeline: { ...node.timeline, items },
+              };
+            }),
+          },
+        };
+      });
       void persistNodeToStorage(updatedNode);
     },
     [persistNodeToStorage],
@@ -2911,8 +3270,9 @@ export function SpatialApp({
       const bundle = workspaceContentRef.current[wsId];
       const existing = bundle?.nodes.find((n) => n.id === nodeId && n.kind === "timeline_task");
       if (!bundle || !existing || existing.kind !== "timeline_task") return;
+      const updatedAt = Date.now();
       const newItem = createTimelineTaskItem({
-        id: nextId("task"),
+        id: generateStorageId("task"),
         title: input.title,
         status: "todo",
         startRatio: input.startRatio,
@@ -2922,21 +3282,33 @@ export function SpatialApp({
       const updatedNode: CanvasNode = {
         ...existing,
         summary: summarizeTimelineTasks(nextItems),
-        updatedAt: Date.now(),
+        updatedAt,
         timeline: { ...existing.timeline, items: nextItems },
       };
-      const nextContent = {
-        ...workspaceContentRef.current,
-        [wsId]: {
-          ...bundle,
-          nodes: bundle.nodes.map((node) => (node.id === nodeId ? updatedNode : node)),
-        },
-      };
-      workspaceContentRef.current = nextContent;
-      setWorkspaceContent(nextContent);
+      localMutationSeqRef.current += 1;
+      setWorkspaceContent((prev) => {
+        const cur = prev[wsId];
+        if (!cur) return prev;
+        return {
+          ...prev,
+          [wsId]: {
+            ...cur,
+            nodes: cur.nodes.map((node) => {
+              if (node.id !== nodeId || node.kind !== "timeline_task") return node;
+              const items = [...node.timeline.items, newItem];
+              return {
+                ...node,
+                summary: summarizeTimelineTasks(items),
+                updatedAt,
+                timeline: { ...node.timeline, items },
+              };
+            }),
+          },
+        };
+      });
       void persistNodeToStorage(updatedNode);
     },
-    [nextId, persistNodeToStorage],
+    [persistNodeToStorage],
   );
 
   const handleUpdateTimelineTask = useCallback(
@@ -2946,32 +3318,47 @@ export function SpatialApp({
       const bundle = workspaceContentRef.current[wsId];
       const existing = bundle?.nodes.find((n) => n.id === nodeId && n.kind === "timeline_task");
       if (!bundle || !existing || existing.kind !== "timeline_task") return;
-      const nextItems = existing.timeline.items.map((item) => {
-        if (item.id !== taskId) return item;
-        return createTimelineTaskItem({
-          id: item.id,
-          title: patch.title ?? item.title,
-          status: item.status,
-          priority: item.priority,
-          startRatio: patch.startRatio ?? item.startRatio,
-          endRatio: patch.endRatio ?? item.endRatio,
+      const updatedAt = Date.now();
+      const applyPatch = (items: typeof existing.timeline.items) =>
+        items.map((item) => {
+          if (item.id !== taskId) return item;
+          return createTimelineTaskItem({
+            id: item.id,
+            title: patch.title ?? item.title,
+            status: item.status,
+            priority: item.priority,
+            startRatio: patch.startRatio ?? item.startRatio,
+            endRatio: patch.endRatio ?? item.endRatio,
+          });
         });
-      });
+      const nextItems = applyPatch(existing.timeline.items);
       const updatedNode: CanvasNode = {
         ...existing,
         summary: summarizeTimelineTasks(nextItems),
-        updatedAt: Date.now(),
+        updatedAt,
         timeline: { ...existing.timeline, items: nextItems },
       };
-      const nextContent = {
-        ...workspaceContentRef.current,
-        [wsId]: {
-          ...bundle,
-          nodes: bundle.nodes.map((node) => (node.id === nodeId ? updatedNode : node)),
-        },
-      };
-      workspaceContentRef.current = nextContent;
-      setWorkspaceContent(nextContent);
+      localMutationSeqRef.current += 1;
+      setWorkspaceContent((prev) => {
+        const cur = prev[wsId];
+        if (!cur) return prev;
+        return {
+          ...prev,
+          [wsId]: {
+            ...cur,
+            nodes: cur.nodes.map((node) => {
+              if (node.id !== nodeId || node.kind !== "timeline_task") return node;
+              const items = applyPatch(node.timeline.items);
+              return {
+                ...node,
+                summary: summarizeTimelineTasks(items),
+                updatedAt,
+                timeline: { ...node.timeline, items },
+              };
+            }),
+          },
+        };
+      });
       void persistNodeToStorage(updatedNode);
     },
     [persistNodeToStorage],
@@ -2984,22 +3371,35 @@ export function SpatialApp({
       const bundle = workspaceContentRef.current[wsId];
       const existing = bundle?.nodes.find((n) => n.id === nodeId && n.kind === "timeline_task");
       if (!bundle || !existing || existing.kind !== "timeline_task") return;
+      const updatedAt = Date.now();
       const nextItems = existing.timeline.items.filter((item) => item.id !== taskId);
       const updatedNode: CanvasNode = {
         ...existing,
         summary: summarizeTimelineTasks(nextItems),
-        updatedAt: Date.now(),
+        updatedAt,
         timeline: { ...existing.timeline, items: nextItems },
       };
-      const nextContent = {
-        ...workspaceContentRef.current,
-        [wsId]: {
-          ...bundle,
-          nodes: bundle.nodes.map((node) => (node.id === nodeId ? updatedNode : node)),
-        },
-      };
-      workspaceContentRef.current = nextContent;
-      setWorkspaceContent(nextContent);
+      localMutationSeqRef.current += 1;
+      setWorkspaceContent((prev) => {
+        const cur = prev[wsId];
+        if (!cur) return prev;
+        return {
+          ...prev,
+          [wsId]: {
+            ...cur,
+            nodes: cur.nodes.map((node) => {
+              if (node.id !== nodeId || node.kind !== "timeline_task") return node;
+              const items = node.timeline.items.filter((item) => item.id !== taskId);
+              return {
+                ...node,
+                summary: summarizeTimelineTasks(items),
+                updatedAt,
+                timeline: { ...node.timeline, items },
+              };
+            }),
+          },
+        };
+      });
       void persistNodeToStorage(updatedNode);
     },
     [persistNodeToStorage],
@@ -3012,30 +3412,47 @@ export function SpatialApp({
         coordinator.abort(nodeId);
         return;
       }
+      demoPreviewStreamNodeIdsRef.current.delete(nodeId);
       streamEngineRef.current.abort(nodeId);
       const wsId = activeWorkspaceIdRef.current;
       if (!wsId) return;
       const bundle = workspaceContentRef.current[wsId];
       const existing = bundle?.nodes.find((n) => n.id === nodeId && n.kind === "ai_branch");
       if (!bundle || !existing || existing.kind !== "ai_branch") return;
+      const updatedAt = Date.now();
       const abortedNode: CanvasNode = {
         ...existing,
-        updatedAt: Date.now(),
+        updatedAt,
         aiMeta: {
           ...existing.aiMeta,
           status: "aborted",
           timestampLabel: "已停止",
         },
       };
-      const nextContent = {
-        ...workspaceContentRef.current,
-        [wsId]: {
-          ...bundle,
-          nodes: bundle.nodes.map((node) => (node.id === nodeId ? abortedNode : node)),
-        },
-      };
-      workspaceContentRef.current = nextContent;
-      setWorkspaceContent(nextContent);
+      localMutationSeqRef.current += 1;
+      setWorkspaceContent((prev) => {
+        const cur = prev[wsId];
+        if (!cur) return prev;
+        return {
+          ...prev,
+          [wsId]: {
+            ...cur,
+            nodes: cur.nodes.map((node) =>
+              node.id === nodeId && node.kind === "ai_branch"
+                ? {
+                    ...node,
+                    updatedAt,
+                    aiMeta: {
+                      ...node.aiMeta,
+                      status: "aborted",
+                      timestampLabel: "已停止",
+                    },
+                  }
+                : node,
+            ),
+          },
+        };
+      });
       void persistNodeToStorage(abortedNode);
     },
     [cloudRuntime.streamCoordinatorRef, persistNodeToStorage],
@@ -3048,6 +3465,10 @@ export function SpatialApp({
       const bundle = workspaceContentRef.current[wsId];
       const target = bundle?.nodes.find((n) => n.id === nodeId);
       if (target?.kind !== "ai_branch") return;
+
+      // Immediately clear stale thinking so previous model reasoning never leaks onto regeneration.
+      clearThinkingForNode(nodeId);
+      localMutationSeqRef.current += 1;
 
       const resolvedProfileId = overrideProfileId ?? activeProfileRef.current?.id;
       const coordinator = cloudRuntime.streamCoordinatorRef.current;
@@ -3106,7 +3527,7 @@ export function SpatialApp({
                   nodeId,
                   status: "error",
                   content: target.content,
-                  thinking: thinkingByNodeIdRef.current[nodeId] ?? "",
+                  thinking: "",
                   errorMessage: message,
                   retryable: true,
                 },
@@ -3117,6 +3538,7 @@ export function SpatialApp({
       }
 
       // Demo fallback retry
+      demoPreviewStreamNodeIdsRef.current.delete(nodeId);
       const answer = buildMockAiAnswer(target.prompt, target.sourceSelection?.quote);
       setWorkspaceContent((prev) => {
         const cur = prev[wsId];
@@ -3146,6 +3568,7 @@ export function SpatialApp({
       streamEngineRef.current.start(nodeId, answer);
     },
     [
+      clearThinkingForNode,
       cloudRuntime.providerProfiles,
       cloudRuntime.streamCoordinatorRef,
       enqueuePersist,
@@ -3163,6 +3586,10 @@ export function SpatialApp({
 
       cloudRuntime.streamCoordinatorRef.current?.abort(nodeId);
       streamEngineRef.current.abort(nodeId);
+      demoPreviewStreamNodeIdsRef.current.delete(nodeId);
+      pendingDeferredBranchEdgesRef.current.delete(nodeId);
+      clearThinkingForNode(nodeId);
+      localMutationSeqRef.current += 1;
 
       const incidentEdges = bundle.edges.filter(
         (e) => e.sourceNodeId === nodeId || e.targetNodeId === nodeId,
@@ -3188,6 +3615,10 @@ export function SpatialApp({
         selectedNodeIdRef.current = null;
         setSelectedNodeId(null);
       }
+      if (pendingEdgeLinkRef.current?.sourceNodeId === nodeId) {
+        pendingEdgeLinkRef.current = null;
+        setPendingEdgeLink(null);
+      }
 
       void enqueuePersist(async () => {
         await storage.deleteEntity("nodes", nodeId);
@@ -3197,7 +3628,7 @@ export function SpatialApp({
         await notifyLocalMutationRef.current();
       });
     },
-    [cloudRuntime.streamCoordinatorRef, enqueuePersist, storage],
+    [clearThinkingForNode, cloudRuntime.streamCoordinatorRef, enqueuePersist, storage],
   );
 
   const handleStartEdgeLink = useCallback((sourceNodeId: string, kind: "cross_link" | "branch") => {
@@ -3236,7 +3667,7 @@ export function SpatialApp({
       }
 
       const newEdge = createCanvasEdge({
-        id: nextId("edge"),
+        id: generateStorageId("edge"),
         workspaceId: wsId,
         sourceNodeId: pending.sourceNodeId,
         targetNodeId,
@@ -3244,6 +3675,7 @@ export function SpatialApp({
         label: pending.kind === "cross_link" ? "跨分支关联" : "",
       });
 
+      localMutationSeqRef.current += 1;
       setWorkspaceContent((prev) => {
         const cur = prev[wsId];
         if (!cur) return prev;
@@ -3263,13 +3695,13 @@ export function SpatialApp({
         false,
       );
     },
-    [nextId, persistEdgeToStorage, showCanvasBanner],
+    [persistEdgeToStorage, showCanvasBanner],
   );
 
   const handleCreateBlankWorkspace = useCallback(
     async (rawTitle?: string) => {
       const title = rawTitle?.trim() || `空白画布 ${workspacesRef.current.length + 1}`;
-      const newWsId = nextId("ws-blank");
+      const newWsId = generateStorageId("ws_blank");
       const angle = (workspacesRef.current.length * 1.15) % (Math.PI * 2);
       const newWs = createWorkspace({
         id: newWsId,
@@ -3281,42 +3713,56 @@ export function SpatialApp({
         lastVisitedDaysAgo: 0,
       });
 
-      const nextWorkspaces = [...workspacesRef.current, newWs];
-      const nextContent = {
+      localMutationSeqRef.current += 1;
+      setWorkspaces((prev) => [...prev, newWs]);
+      setWorkspaceContent((prev) => ({
+        ...prev,
+        [newWsId]: { nodes: [] as CanvasNode[], edges: [] as CanvasEdge[] },
+      }));
+      workspacesRef.current = [...workspacesRef.current, newWs];
+      workspaceContentRef.current = {
         ...workspaceContentRef.current,
         [newWsId]: { nodes: [] as CanvasNode[], edges: [] as CanvasEdge[] },
       };
-      setWorkspaces(nextWorkspaces);
-      setWorkspaceContent(nextContent);
-      workspacesRef.current = nextWorkspaces;
-      workspaceContentRef.current = nextContent;
 
       await persistWorkspaceToStorage(newWs);
       setOpenDrawer("none");
       enterWorkspace(newWsId);
     },
-    [enterWorkspace, nextId, persistWorkspaceToStorage],
+    [enterWorkspace, persistWorkspaceToStorage],
   );
 
   const handleResetDemoDataset = useCallback(async () => {
     cloudRuntime.streamCoordinatorRef.current?.abortAll();
-    const freshDemo = await resetDemoDatasetInStorage(storage);
-    setWorkspaces(freshDemo.workspaces);
-    setWorkspaceLinks(freshDemo.workspaceLinks);
-    setWorkspaceContent(freshDemo.workspaceContent);
-    setThinkingByNodeId({});
-    workspacesRef.current = freshDemo.workspaces;
-    workspaceLinksRef.current = freshDemo.workspaceLinks;
-    workspaceContentRef.current = freshDemo.workspaceContent;
-    thinkingByNodeIdRef.current = {};
-    seededStreamWorkspacesRef.current.clear();
-    if (activeWorkspaceIdRef.current && !freshDemo.workspaceContent[activeWorkspaceIdRef.current]) {
-      exitWorkspace();
-    } else if (activeWorkspaceIdRef.current) {
-      syncVisibleNodeIds();
-    }
-    await cloudRuntime.refreshProfilesAndOutbox();
-  }, [cloudRuntime, exitWorkspace, storage, syncVisibleNodeIds]);
+    streamEngineRef.current.clear();
+    demoPreviewStreamNodeIdsRef.current.clear();
+    pendingDeferredBranchEdgesRef.current.clear();
+    localMutationSeqRef.current += 1;
+
+    await enqueuePersist(async () => {
+      const freshDemo = await resetDemoDatasetInStorage(storage);
+      if (!isMountedRef.current) return;
+      setWorkspaces(freshDemo.workspaces);
+      setWorkspaceLinks(freshDemo.workspaceLinks);
+      setWorkspaceContent(freshDemo.workspaceContent);
+      setThinkingByNodeId({});
+      workspacesRef.current = freshDemo.workspaces;
+      workspaceLinksRef.current = freshDemo.workspaceLinks;
+      workspaceContentRef.current = freshDemo.workspaceContent;
+      thinkingByNodeIdRef.current = {};
+      seededStreamWorkspacesRef.current.clear();
+      isFreshDemoSessionRef.current = activeProfileRef.current === null;
+      if (
+        activeWorkspaceIdRef.current &&
+        !freshDemo.workspaceContent[activeWorkspaceIdRef.current]
+      ) {
+        returnToAtlasImmediately();
+      } else if (activeWorkspaceIdRef.current) {
+        syncVisibleNodeIds();
+      }
+      await cloudRuntime.refreshProfilesAndOutbox();
+    });
+  }, [cloudRuntime, enqueuePersist, returnToAtlasImmediately, storage, syncVisibleNodeIds]);
 
   const handleExportCurrentWorkspace = useCallback(() => {
     const wsId = activeWorkspaceIdRef.current;
@@ -3838,6 +4284,7 @@ export function SpatialApp({
 
       <ExportDrawer
         open={openDrawer === "export"}
+        hasActiveWorkspace={uiMode !== "atlas" && activeWorkspace !== null}
         activeWorkspaceTitle={uiMode === "atlas" ? null : (activeWorkspace?.title ?? null)}
         workspaceCount={workspaces.length}
         onClose={() => setOpenDrawer("none")}

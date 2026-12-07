@@ -94,7 +94,7 @@ export function syncWorkspaceToDomain(
 
   return createWorkspace({
     id: record.id,
-    title: record.title,
+    title: record.title.trim().length > 0 ? record.title : "未命名画布",
     summary: record.summary,
     x: record.x,
     y: record.y,
@@ -413,6 +413,21 @@ export async function resetDemoDatasetInStorage(
         seq: 0,
       });
     }
+  }
+
+  // Explicitly drain pending offline canvas mutations from local_outbox BEFORE replacing entities
+  // so `replaceAllSyncedEntities` never resurrects deleted/abandoned offline workspaces or edits.
+  const canvasOutboxAcks = outbox
+    .filter((entry) => entry.entity !== "provider_profiles")
+    .map((entry) => ({
+      opId: entry.opId,
+      entity: entry.entity,
+      id: entry.id,
+      updatedAt: entry.updatedAt,
+      clientRev: entry.clientRev,
+    }));
+  if (canvasOutboxAcks.length > 0) {
+    await storage.acknowledgeOutboxEntries(canvasOutboxAcks);
   }
 
   await storage.replaceAllSyncedEntities(

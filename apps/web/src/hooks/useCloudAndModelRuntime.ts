@@ -20,10 +20,14 @@ import {
   type AuthActionResult,
   type CloudAuthStatus,
   changeOwnerPassword,
+  clearCrossOriginAuthToken,
+  getCrossOriginAuthToken,
+  isCrossOriginApiBaseUrl,
   loginOwnerPassword,
   logoutOwnerSession,
   probeCloudAuthStatus,
   setupOwnerPassword,
+  validateAndNormalizeApiBaseUrl,
 } from "../sync/authClient.js";
 import { SyncEngine, type SyncEngineSnapshot } from "../sync/syncEngine.js";
 
@@ -33,12 +37,18 @@ export interface SyncRuntimeConfig {
   readonly debounceMs?: number;
 }
 
+export interface SyncNowResult {
+  readonly ok: boolean;
+  readonly error?: string;
+}
+
 export interface UseCloudAndModelRuntimeOptions {
   readonly storage: StorageAdapter;
   readonly fetchImpl?: typeof fetch;
   readonly syncConfig?: SyncRuntimeConfig;
   readonly onNavigate?: (url: string) => void;
   readonly onRemoteDataApplied: () => Promise<void>;
+  readonly onFlushPendingPersistence?: () => Promise<void>;
   readonly onStreamEvent: (event: StreamCoordinatorEvent) => void;
 }
 
@@ -49,11 +59,89 @@ const OFFLINE_AUTH_STATUS: CloudAuthStatus = {
   hasEnvPassword: false,
 };
 
-function normalizeBaseUrl(raw: string | undefined): string {
-  if (!raw) {
-    return "";
+type OpenRouterCallbackOutcome =
+  | { readonly ok: true; readonly profileId: string }
+  | { readonly ok: false; readonly error: string };
+
+/**
+ * Module-level cache keyed by `(StorageAdapter, rawSearch)` so React 19 `<StrictMode>`
+ * unmount/remount attaches to the EXACT same in-flight PKCE exchange Promise instead of
+ * cancelling it or re-running after `sessionStorage` was already consumed.
+ */
+const openRouterCallbackCache = new WeakMap<
+  StorageAdapter,
+  Map<string, Promise<OpenRouterCallbackOutcome>>
+>();
+
+function buildCleanedOAuthUrl(location: Location): string {
+  const params = new URLSearchParams(location.search);
+  params.delete("code");
+  params.delete("state");
+  const remaining = params.toString();
+  const searchPart = remaining.length > 0 ? `?${remaining}` : "";
+  const hashPart = location.hash || "";
+  return `/${searchPart}${hashPart}`;
+}
+
+function getOrStartOpenRouterCallback(
+  storage: StorageAdapter,
+  rawSearch: string,
+  fetchImpl?: typeof fetch,
+): Promise<OpenRouterCallbackOutcome> {
+  let bySearch = openRouterCallbackCache.get(storage);
+  if (!bySearch) {
+    bySearch = new Map<string, Promise<OpenRouterCallbackOutcome>>();
+    openRouterCallbackCache.set(storage, bySearch);
   }
-  return raw.trim().replace(/\/+$/, "");
+  const existing = bySearch.get(rawSearch);
+  if (existing) {
+    return existing;
+  }
+
+  const run: Promise<OpenRouterCallbackOutcome> = (async () => {
+    try {
+      const result = await handleOpenRouterOAuthCallback({
+        callbackUrlOrParams: rawSearch,
+        storage,
+        ...(fetchImpl ? { fetchImpl } : {}),
+      });
+
+      const existingProfile = await storage.getEntity("provider_profiles", result.profileId);
+      if (!existingProfile || existingProfile.deleted_at !== null) {
+        const now = Date.now();
+        await storage.putEntity("provider_profiles", {
+          id: result.profileId,
+          name: "OpenRouter",
+          adapter_kind: "openrouter_oauth",
+          base_url: OPENROUTER_API_BASE_URL,
+          default_model: "openai/gpt-4o-mini",
+          config_json: JSON.stringify({ isDefault: true }),
+          encrypted_secret: null,
+          sync_scope: "local_only",
+          created_at: now,
+          updated_at: now,
+          deleted_at: null,
+        });
+      }
+
+      return { ok: true, profileId: result.profileId } as const;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "OpenRouter 授权回调处理失败";
+      return { ok: false, error: msg } as const;
+    } finally {
+      if (typeof window !== "undefined" && window.location.pathname === "/oauth/openrouter") {
+        window.history.replaceState({}, "", buildCleanedOAuthUrl(window.location));
+      }
+    }
+  })();
+
+  bySearch.set(rawSearch, run);
+  return run;
+}
+
+function resolveInitialApiBaseUrl(raw: string | undefined): string {
+  const validated = validateAndNormalizeApiBaseUrl(raw);
+  return validated.ok ? validated.value : "";
 }
 
 function sameAuthStatus(a: CloudAuthStatus, b: CloudAuthStatus): boolean {
@@ -87,14 +175,18 @@ export function useCloudAndModelRuntime({
   syncConfig,
   onNavigate,
   onRemoteDataApplied,
+  onFlushPendingPersistence,
   onStreamEvent,
 }: UseCloudAndModelRuntimeOptions) {
-  const [apiBaseUrl, setApiBaseUrl] = useState<string>(() =>
-    normalizeBaseUrl(syncConfig?.apiBaseUrl),
+  const [apiBaseUrl, setApiBaseUrlState] = useState<string>(() =>
+    resolveInitialApiBaseUrl(syncConfig?.apiBaseUrl),
   );
   const [authStatus, setAuthStatus] = useState<CloudAuthStatus>(OFFLINE_AUTH_STATUS);
   const [syncSnapshot, setSyncSnapshot] = useState<SyncEngineSnapshot | null>(null);
   const [pendingOutboxCount, setPendingOutboxCount] = useState<number>(0);
+  const [crossOriginToken, setCrossOriginToken] = useState<string | null>(() =>
+    getCrossOriginAuthToken(resolveInitialApiBaseUrl(syncConfig?.apiBaseUrl)),
+  );
 
   const [providerProfiles, setProviderProfiles] = useState<ProviderProfile[]>([]);
   const [localSecretProfileIds, setLocalSecretProfileIds] = useState<ReadonlySet<string>>(
@@ -104,15 +196,20 @@ export function useCloudAndModelRuntime({
   const [oauthNotice, setOauthNotice] = useState<string | null>(null);
 
   const syncEngineRef = useRef<SyncEngine | null>(null);
+  const syncEngineBaseUrlRef = useRef<string | null>(null);
   const syncUnsubRef = useRef<(() => void) | null>(null);
   const streamCoordinatorRef = useRef<StreamCoordinator | null>(null);
-  const oauthHandledSearchRef = useRef<string | null>(null);
+  const probeControllerRef = useRef<AbortController | null>(null);
   const onRemoteDataAppliedRef = useRef(onRemoteDataApplied);
   onRemoteDataAppliedRef.current = onRemoteDataApplied;
+  const onFlushPendingPersistenceRef = useRef(onFlushPendingPersistence);
+  onFlushPendingPersistenceRef.current = onFlushPendingPersistence;
   const onStreamEventRef = useRef(onStreamEvent);
   onStreamEventRef.current = onStreamEvent;
   const authStatusRef = useRef(authStatus);
   authStatusRef.current = authStatus;
+  const apiBaseUrlRef = useRef(apiBaseUrl);
+  apiBaseUrlRef.current = apiBaseUrl;
 
   const refreshProfilesAndOutbox = useCallback(async () => {
     const [rawProfiles, secretIds, outboxCount] = await Promise.all([
@@ -137,18 +234,45 @@ export function useCloudAndModelRuntime({
       syncEngineRef.current.stop();
       syncEngineRef.current = null;
     }
+    syncEngineBaseUrlRef.current = null;
     setSyncSnapshot(null);
   }, []);
 
   const startSyncEngine = useCallback(
-    async (baseUrl: string) => {
-      if (syncEngineRef.current) {
-        await syncEngineRef.current.resumeAfterAuth();
+    async (baseUrl: string, options?: { readonly triggerImmediateSync?: boolean }) => {
+      const validated = validateAndNormalizeApiBaseUrl(baseUrl);
+      if (!validated.ok) {
+        stopSyncEngine();
         return;
       }
+      const normalizedUrl = validated.value;
+
+      if (syncEngineRef.current && syncEngineBaseUrlRef.current !== normalizedUrl) {
+        stopSyncEngine();
+      }
+
+      if (syncEngineRef.current) {
+        await syncEngineRef.current.resumeAfterAuth();
+        if (syncEngineRef.current) {
+          setSyncSnapshot(syncEngineRef.current.getSnapshot());
+          setPendingOutboxCount(syncEngineRef.current.getSnapshot().pendingOutboxCount);
+        }
+        return;
+      }
+
+      const crossOrigin = isCrossOriginApiBaseUrl(normalizedUrl);
       const engine = new SyncEngine({
         storage,
-        apiBaseUrl: baseUrl,
+        apiBaseUrl: normalizedUrl,
+        credentials: crossOrigin ? "omit" : "same-origin",
+        ...(crossOrigin
+          ? {
+              getAuthHeaders: (): Record<string, string> => {
+                const token = getCrossOriginAuthToken(normalizedUrl);
+                return token ? { Authorization: `Bearer ${token}` } : {};
+              },
+            }
+          : {}),
         ...(fetchImpl ? { fetchImpl } : {}),
         ...(syncConfig?.debounceMs !== undefined ? { debounceMs: syncConfig.debounceMs } : {}),
         ...(syncConfig?.pollIntervalMs !== undefined
@@ -156,31 +280,49 @@ export function useCloudAndModelRuntime({
           : {}),
       });
       syncEngineRef.current = engine;
+      syncEngineBaseUrlRef.current = normalizedUrl;
       setSyncSnapshot(engine.getSnapshot());
       syncUnsubRef.current = engine.subscribe((event) => {
         setSyncSnapshot(event.snapshot);
         setPendingOutboxCount(event.snapshot.pendingOutboxCount);
         if (event.type === "state_changed" && event.nextState === "auth_required") {
+          if (crossOrigin) {
+            clearCrossOriginAuthToken(normalizedUrl);
+            setCrossOriginToken(null);
+          }
           setAuthStatus((prev) => (prev.authenticated ? { ...prev, authenticated: false } : prev));
         }
         if (
-          event.type === "pull_completed" ||
+          (event.type === "pull_completed" && event.appliedCount > 0) ||
           event.type === "full_resync_completed" ||
           (event.type === "push_completed" && event.conflictCount > 0)
         ) {
-          void onRemoteDataAppliedRef.current();
-          void refreshProfilesAndOutbox();
+          void onRemoteDataAppliedRef.current().catch((err: unknown) => {
+            console.error("[useCloudAndModelRuntime] Failed to apply remote state:", err);
+          });
+          void refreshProfilesAndOutbox().catch((err: unknown) => {
+            console.error("[useCloudAndModelRuntime] Failed to refresh profiles/outbox:", err);
+          });
         }
       });
       await engine.start();
-      if (syncEngineRef.current === engine) {
-        setSyncSnapshot(engine.getSnapshot());
-        setPendingOutboxCount(engine.getSnapshot().pendingOutboxCount);
+      if (syncEngineRef.current !== engine) {
+        return;
+      }
+      setSyncSnapshot(engine.getSnapshot());
+      setPendingOutboxCount(engine.getSnapshot().pendingOutboxCount);
+      if (options?.triggerImmediateSync) {
+        await engine.syncNow();
+        if (syncEngineRef.current === engine) {
+          setSyncSnapshot(engine.getSnapshot());
+          setPendingOutboxCount(engine.getSnapshot().pendingOutboxCount);
+        }
       }
     },
     [
       fetchImpl,
       refreshProfilesAndOutbox,
+      stopSyncEngine,
       storage,
       syncConfig?.debounceMs,
       syncConfig?.pollIntervalMs,
@@ -195,8 +337,12 @@ export function useCloudAndModelRuntime({
     const coordinator = new StreamCoordinator({
       storage,
       proxyUrl,
+      ...(crossOriginToken ? { authToken: crossOriginToken } : {}),
       ...(fetchImpl ? { fetchImpl } : {}),
       onRequestSyncPush: async () => {
+        if (onFlushPendingPersistenceRef.current) {
+          await onFlushPendingPersistenceRef.current().catch(() => {});
+        }
         if (syncEngineRef.current) {
           await syncEngineRef.current.flushNow();
         } else {
@@ -216,27 +362,30 @@ export function useCloudAndModelRuntime({
         streamCoordinatorRef.current = null;
       }
     };
-  }, [apiBaseUrl, fetchImpl, storage]);
-
-  // Cleanly stop SyncEngine on unmount
-  useEffect(() => {
-    return () => {
-      stopSyncEngine();
-    };
-  }, [stopSyncEngine]);
+  }, [apiBaseUrl, crossOriginToken, fetchImpl, storage]);
 
   // Silent cloud auth probe on mount / apiBaseUrl change
   const probeAndMaybeStartSync = useCallback(
     async (baseUrl: string, signal?: AbortSignal) => {
-      const nextStatus = await probeCloudAuthStatus(baseUrl, fetchImpl, signal);
+      const validated = validateAndNormalizeApiBaseUrl(baseUrl);
+      if (!validated.ok) {
+        stopSyncEngine();
+        if (!sameAuthStatus(authStatusRef.current, OFFLINE_AUTH_STATUS)) {
+          setAuthStatus(OFFLINE_AUTH_STATUS);
+        }
+        return OFFLINE_AUTH_STATUS;
+      }
+      const normalizedUrl = validated.value;
+      const nextStatus = await probeCloudAuthStatus(normalizedUrl, fetchImpl, signal);
       if (signal?.aborted) {
         return nextStatus;
       }
+      setCrossOriginToken(getCrossOriginAuthToken(normalizedUrl));
       if (!sameAuthStatus(authStatusRef.current, nextStatus)) {
         setAuthStatus(nextStatus);
       }
       if (nextStatus.reachable && nextStatus.authenticated) {
-        await startSyncEngine(baseUrl);
+        await startSyncEngine(normalizedUrl);
       } else {
         stopSyncEngine();
       }
@@ -246,12 +395,21 @@ export function useCloudAndModelRuntime({
   );
 
   useEffect(() => {
+    probeControllerRef.current?.abort();
     const controller = new AbortController();
-    void probeAndMaybeStartSync(apiBaseUrl, controller.signal);
+    probeControllerRef.current = controller;
+    setCrossOriginToken(getCrossOriginAuthToken(apiBaseUrl));
+    void probeAndMaybeStartSync(apiBaseUrl, controller.signal).catch((err: unknown) => {
+      console.error("[useCloudAndModelRuntime] Auth probe failed:", err);
+    });
     return () => {
       controller.abort();
+      if (probeControllerRef.current === controller) {
+        probeControllerRef.current = null;
+      }
+      stopSyncEngine();
     };
-  }, [apiBaseUrl, probeAndMaybeStartSync]);
+  }, [apiBaseUrl, probeAndMaybeStartSync, stopSyncEngine]);
 
   // OpenRouter PKCE OAuth callback boot handler (`/oauth/openrouter?code=...&state=...`)
   useEffect(() => {
@@ -262,53 +420,34 @@ export function useCloudAndModelRuntime({
       return;
     }
     const rawSearch = window.location.search;
-    if (!rawSearch || oauthHandledSearchRef.current === rawSearch) {
+    if (!rawSearch) {
       return;
     }
-    oauthHandledSearchRef.current = rawSearch;
 
-    let cancelled = false;
-    void (async () => {
-      try {
-        const result = await handleOpenRouterOAuthCallback({
-          callbackUrlOrParams: rawSearch,
-          storage,
-          ...(fetchImpl ? { fetchImpl } : {}),
-        });
-        if (cancelled) return;
-
-        const existing = await storage.getEntity("provider_profiles", result.profileId);
-        if (!existing || existing.deleted_at !== null) {
-          const now = Date.now();
-          await storage.putEntity("provider_profiles", {
-            id: result.profileId,
-            name: "OpenRouter",
-            adapter_kind: "openrouter_oauth",
-            base_url: OPENROUTER_API_BASE_URL,
-            default_model: "openai/gpt-4o-mini",
-            config_json: JSON.stringify({ isDefault: true }),
-            encrypted_secret: null,
-            sync_scope: "local_only",
-            created_at: now,
-            updated_at: now,
-            deleted_at: null,
+    let active = true;
+    const callbackPromise = getOrStartOpenRouterCallback(storage, rawSearch, fetchImpl);
+    void callbackPromise
+      .then(async (outcome) => {
+        if (!active) return;
+        if (outcome.ok) {
+          await refreshProfilesAndOutbox().catch((err: unknown) => {
+            console.error("[useCloudAndModelRuntime] OAuth profile refresh failed:", err);
           });
+          if (!active) return;
+          setDefaultProfileIdState(outcome.profileId);
+          setOauthNotice("OpenRouter PKCE 授权成功，受限 API Key 已安全保存至本机。");
+        } else {
+          setOauthNotice(`OpenRouter 授权失败：${outcome.error}`);
         }
-        await refreshProfilesAndOutbox();
-        setDefaultProfileIdState(result.profileId);
-        setOauthNotice("OpenRouter PKCE 授权成功，受限 API Key 已安全保存至本机。");
-      } catch (err) {
-        if (!cancelled) {
-          const msg = err instanceof Error ? err.message : "OpenRouter 授权回调处理失败";
-          setOauthNotice(`OpenRouter 授权失败：${msg}`);
-        }
-      } finally {
-        window.history.replaceState({}, "", "/");
-      }
-    })();
+      })
+      .catch((err: unknown) => {
+        if (!active) return;
+        const msg = err instanceof Error ? err.message : "OpenRouter 授权回调处理失败";
+        setOauthNotice(`OpenRouter 授权失败：${msg}`);
+      });
 
     return () => {
-      cancelled = true;
+      active = false;
     };
   }, [fetchImpl, refreshProfilesAndOutbox, storage]);
 
@@ -323,60 +462,67 @@ export function useCloudAndModelRuntime({
 
   const saveProfile = useCallback(
     async (input: SaveProviderProfileInput): Promise<{ ok: boolean; error?: string }> => {
-      const profileId = input.id ?? generateStorageId("prof");
-      const existing = input.id ? await storage.getEntity("provider_profiles", input.id) : null;
-      const existingSecret = input.id ? await storage.getLocalSecret(input.id) : null;
-      const effectiveKey = input.apiKey.trim() || existingSecret || "";
+      try {
+        const profileId = input.id ?? generateStorageId("prof");
+        const existing = input.id ? await storage.getEntity("provider_profiles", input.id) : null;
+        const existingSecret = input.id ? await storage.getLocalSecret(input.id) : null;
+        const effectiveKey = input.apiKey.trim() || existingSecret || "";
 
-      if (input.enableE2eeSync && effectiveKey.length === 0) {
-        return { ok: false, error: "开启端到端加密同步前请先填写 API Key" };
-      }
-
-      let encryptedSecret: string | null = null;
-      let syncScope: "cloud" | "local_only" = "local_only";
-
-      if (input.enableE2eeSync) {
-        try {
-          encryptedSecret = await encryptSecret(effectiveKey, input.e2eePassphrase);
-          syncScope = "cloud";
-        } catch (err) {
-          return {
-            ok: false,
-            error: err instanceof Error ? err.message : "密钥加密失败",
-          };
+        if (input.enableE2eeSync && effectiveKey.length === 0) {
+          return { ok: false, error: "开启端到端加密同步前请先填写 API Key" };
         }
-      }
 
-      if (effectiveKey.length > 0) {
-        await storage.setLocalSecret(profileId, effectiveKey);
-      }
+        let encryptedSecret: string | null = null;
+        let syncScope: "cloud" | "local_only" = "local_only";
 
-      const now = Date.now();
-      const domainProfile: ProviderProfile = {
-        id: profileId,
-        name: input.name,
-        adapterKind: input.adapterKind,
-        baseUrl: input.baseUrl,
-        defaultModel: input.defaultModel,
-        config: {
-          useProxy: input.useProxy,
-          isDefault: input.setAsDefault,
-        },
-        encryptedSecret,
-        syncScope,
-        createdAt: existing?.created_at ?? now,
-        updatedAt: now,
-        deletedAt: null,
-      };
+        if (input.enableE2eeSync) {
+          try {
+            encryptedSecret = await encryptSecret(effectiveKey, input.e2eePassphrase);
+            syncScope = "cloud";
+          } catch (err) {
+            return {
+              ok: false,
+              error: err instanceof Error ? err.message : "密钥加密失败",
+            };
+          }
+        }
 
-      const record = providerProfileToSyncRecord(domainProfile);
-      await storage.putEntity("provider_profiles", record);
-      await refreshProfilesAndOutbox();
-      if (input.setAsDefault && effectiveKey.length > 0) {
-        setDefaultProfileIdState(profileId);
+        if (effectiveKey.length > 0) {
+          await storage.setLocalSecret(profileId, effectiveKey);
+        }
+
+        const now = Date.now();
+        const domainProfile: ProviderProfile = {
+          id: profileId,
+          name: input.name,
+          adapterKind: input.adapterKind,
+          baseUrl: input.baseUrl,
+          defaultModel: input.defaultModel,
+          config: {
+            useProxy: input.useProxy,
+            isDefault: input.setAsDefault,
+          },
+          encryptedSecret,
+          syncScope,
+          createdAt: existing?.created_at ?? now,
+          updatedAt: now,
+          deletedAt: null,
+        };
+
+        const record = providerProfileToSyncRecord(domainProfile);
+        await storage.putEntity("provider_profiles", record);
+        await refreshProfilesAndOutbox();
+        if (input.setAsDefault && effectiveKey.length > 0) {
+          setDefaultProfileIdState(profileId);
+        }
+        await notifyLocalMutation();
+        return { ok: true };
+      } catch (err) {
+        return {
+          ok: false,
+          error: err instanceof Error ? err.message : "保存模型配置失败",
+        };
       }
-      await notifyLocalMutation();
-      return { ok: true };
     },
     [notifyLocalMutation, refreshProfilesAndOutbox, storage],
   );
@@ -395,19 +541,23 @@ export function useCloudAndModelRuntime({
     (profileId: string) => {
       setDefaultProfileIdState(profileId);
       void (async () => {
-        const profiles = await storage.listEntities("provider_profiles");
-        for (const rec of profiles) {
-          const domain = syncProviderProfileToDomain(rec);
-          const shouldBeDefault = rec.id === profileId;
-          if ((domain.config.isDefault === true) !== shouldBeDefault) {
-            await storage.putEntity("provider_profiles", {
-              ...rec,
-              config_json: JSON.stringify({ ...domain.config, isDefault: shouldBeDefault }),
-            });
+        try {
+          const profiles = await storage.listEntities("provider_profiles");
+          for (const rec of profiles) {
+            const domain = syncProviderProfileToDomain(rec);
+            const shouldBeDefault = rec.id === profileId;
+            if ((domain.config.isDefault === true) !== shouldBeDefault) {
+              await storage.putEntity("provider_profiles", {
+                ...rec,
+                config_json: JSON.stringify({ ...domain.config, isDefault: shouldBeDefault }),
+              });
+            }
           }
+          await refreshProfilesAndOutbox();
+          await notifyLocalMutation();
+        } catch (err) {
+          console.error("[useCloudAndModelRuntime] Failed to update default profile:", err);
         }
-        await refreshProfilesAndOutbox();
-        await notifyLocalMutation();
       })();
     },
     [notifyLocalMutation, refreshProfilesAndOutbox, storage],
@@ -415,11 +565,11 @@ export function useCloudAndModelRuntime({
 
   const unlockEncryptedSecret = useCallback(
     async (profileId: string, passphrase: string): Promise<{ ok: boolean; error?: string }> => {
-      const rec = await storage.getEntity("provider_profiles", profileId);
-      if (!rec?.encrypted_secret) {
-        return { ok: false, error: "该配置档没有端到端加密密钥" };
-      }
       try {
+        const rec = await storage.getEntity("provider_profiles", profileId);
+        if (!rec?.encrypted_secret) {
+          return { ok: false, error: "该配置档没有端到端加密密钥" };
+        }
         const plaintext = await decryptSecret(rec.encrypted_secret, passphrase);
         await storage.setLocalSecret(profileId, plaintext);
         await refreshProfilesAndOutbox();
@@ -440,24 +590,24 @@ export function useCloudAndModelRuntime({
       readonly name: string;
       readonly defaultModel: string;
     }): Promise<{ ok: boolean; error?: string }> => {
-      const profileId = input.profileId ?? generateStorageId("prof_openrouter");
-      const now = Date.now();
-      await storage.putEntity("provider_profiles", {
-        id: profileId,
-        name: input.name || "OpenRouter",
-        adapter_kind: "openrouter_oauth",
-        base_url: OPENROUTER_API_BASE_URL,
-        default_model: input.defaultModel || "openai/gpt-4o-mini",
-        config_json: JSON.stringify({ isDefault: true }),
-        encrypted_secret: null,
-        sync_scope: "local_only",
-        created_at: now,
-        updated_at: now,
-        deleted_at: null,
-      });
-      await refreshProfilesAndOutbox();
-
       try {
+        const profileId = input.profileId ?? generateStorageId("prof_openrouter");
+        const now = Date.now();
+        await storage.putEntity("provider_profiles", {
+          id: profileId,
+          name: input.name || "OpenRouter",
+          adapter_kind: "openrouter_oauth",
+          base_url: OPENROUTER_API_BASE_URL,
+          default_model: input.defaultModel || "openai/gpt-4o-mini",
+          config_json: JSON.stringify({ isDefault: true }),
+          encrypted_secret: null,
+          sync_scope: "local_only",
+          created_at: now,
+          updated_at: now,
+          deleted_at: null,
+        });
+        await refreshProfilesAndOutbox();
+
         const result = await beginOpenRouterOAuth({
           callbackUrl: "/oauth/openrouter",
           profileId,
@@ -480,60 +630,133 @@ export function useCloudAndModelRuntime({
 
   const handleSetupPassword = useCallback(
     async (password: string): Promise<AuthActionResult> => {
-      const res = await setupOwnerPassword(password, apiBaseUrl, fetchImpl);
+      const currentBaseUrl = apiBaseUrlRef.current;
+      const res = await setupOwnerPassword(password, currentBaseUrl, fetchImpl);
       if (res.ok) {
+        setCrossOriginToken(getCrossOriginAuthToken(currentBaseUrl));
         setAuthStatus({
           reachable: true,
           initialized: true,
           authenticated: true,
           hasEnvPassword: false,
         });
-        await startSyncEngine(apiBaseUrl);
+        await startSyncEngine(currentBaseUrl, { triggerImmediateSync: true });
       }
       return res;
     },
-    [apiBaseUrl, fetchImpl, startSyncEngine],
+    [fetchImpl, startSyncEngine],
   );
 
   const handleLogin = useCallback(
     async (password: string): Promise<AuthActionResult> => {
-      const res = await loginOwnerPassword(password, apiBaseUrl, fetchImpl);
+      const currentBaseUrl = apiBaseUrlRef.current;
+      const res = await loginOwnerPassword(password, currentBaseUrl, fetchImpl);
       if (res.ok) {
+        setCrossOriginToken(getCrossOriginAuthToken(currentBaseUrl));
         setAuthStatus((prev) => ({
           ...prev,
           reachable: true,
           initialized: true,
           authenticated: true,
         }));
-        await startSyncEngine(apiBaseUrl);
+        await startSyncEngine(currentBaseUrl, { triggerImmediateSync: true });
       }
       return res;
     },
-    [apiBaseUrl, fetchImpl, startSyncEngine],
+    [fetchImpl, startSyncEngine],
   );
 
   const handleLogout = useCallback(async () => {
-    await logoutOwnerSession(apiBaseUrl, fetchImpl);
-    stopSyncEngine();
-    setAuthStatus((prev) => ({ ...prev, authenticated: false }));
-  }, [apiBaseUrl, fetchImpl, stopSyncEngine]);
+    const currentBaseUrl = apiBaseUrlRef.current;
+    try {
+      await logoutOwnerSession(currentBaseUrl, fetchImpl);
+    } finally {
+      clearCrossOriginAuthToken(currentBaseUrl);
+      setCrossOriginToken(null);
+      stopSyncEngine();
+      setAuthStatus((prev) => ({ ...prev, authenticated: false }));
+    }
+  }, [fetchImpl, stopSyncEngine]);
 
   const handleChangePassword = useCallback(
     async (currentPassword: string, newPassword: string): Promise<AuthActionResult> => {
-      return changeOwnerPassword(currentPassword, newPassword, apiBaseUrl, fetchImpl);
+      const currentBaseUrl = apiBaseUrlRef.current;
+      const res = await changeOwnerPassword(
+        currentPassword,
+        newPassword,
+        currentBaseUrl,
+        fetchImpl,
+      );
+      if (res.ok) {
+        setCrossOriginToken(getCrossOriginAuthToken(currentBaseUrl));
+      }
+      return res;
     },
-    [apiBaseUrl, fetchImpl],
+    [fetchImpl],
   );
 
-  const handleSyncNow = useCallback(async () => {
-    if (syncEngineRef.current) {
-      await syncEngineRef.current.syncNow();
+  const handleSyncNow = useCallback(async (): Promise<SyncNowResult> => {
+    const engine = syncEngineRef.current;
+    if (!engine) {
+      return { ok: false, error: "同步引擎尚未启动，请先连接并解锁云端服务" };
+    }
+    try {
+      await engine.syncNow();
+      const snapshot = engine.getSnapshot();
+      setSyncSnapshot(snapshot);
+      setPendingOutboxCount(snapshot.pendingOutboxCount);
+      if (snapshot.state === "auth_required") {
+        return { ok: false, error: "登录会话已失效，请重新解锁云端知识库" };
+      }
+      if (snapshot.state === "offline") {
+        return { ok: false, error: "当前处于离线状态，无法完成云端同步" };
+      }
+      if (snapshot.state === "backoff" || snapshot.lastError) {
+        return { ok: false, error: snapshot.lastError ?? "云端同步失败，已进入重试退避" };
+      }
+      return { ok: true };
+    } catch (err) {
+      return {
+        ok: false,
+        error: err instanceof Error ? err.message : "云端同步失败",
+      };
     }
   }, []);
 
-  const handleReprobe = useCallback(async () => {
-    await probeAndMaybeStartSync(apiBaseUrl);
-  }, [apiBaseUrl, probeAndMaybeStartSync]);
+  const setApiBaseUrl = useCallback(
+    (
+      nextUrl: string,
+    ): { readonly ok: boolean; readonly error?: string; readonly value?: string } => {
+      const validated = validateAndNormalizeApiBaseUrl(nextUrl);
+      if (!validated.ok) {
+        return { ok: false, error: validated.error };
+      }
+      if (validated.value !== apiBaseUrlRef.current) {
+        stopSyncEngine();
+        apiBaseUrlRef.current = validated.value;
+        setApiBaseUrlState(validated.value);
+      }
+      return { ok: true, value: validated.value };
+    },
+    [stopSyncEngine],
+  );
+
+  const handleReprobe = useCallback(
+    async (overrideBaseUrl?: string): Promise<CloudAuthStatus> => {
+      const targetUrl = overrideBaseUrl !== undefined ? overrideBaseUrl : apiBaseUrlRef.current;
+      probeControllerRef.current?.abort();
+      const controller = new AbortController();
+      probeControllerRef.current = controller;
+      try {
+        return await probeAndMaybeStartSync(targetUrl, controller.signal);
+      } finally {
+        if (probeControllerRef.current === controller) {
+          probeControllerRef.current = null;
+        }
+      }
+    },
+    [probeAndMaybeStartSync],
+  );
 
   const activeProfile = useMemo(() => {
     if (!defaultProfileId) {
@@ -558,7 +781,7 @@ export function useCloudAndModelRuntime({
 
   return {
     apiBaseUrl,
-    setApiBaseUrl: (nextUrl: string) => setApiBaseUrl(normalizeBaseUrl(nextUrl)),
+    setApiBaseUrl,
     authStatus,
     syncSnapshot,
     pendingOutboxCount,

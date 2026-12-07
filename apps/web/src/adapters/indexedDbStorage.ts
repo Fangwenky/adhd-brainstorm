@@ -76,7 +76,6 @@ export class IndexedDBStorage implements StorageAdapter {
   readonly #now: () => number;
   readonly #idbFactory: IDBFactory | undefined;
   #dbPromise: Promise<IDBDatabase> | null = null;
-  #closed = false;
 
   constructor(options: IndexedDBStorageOptions = {}) {
     this.#dbName = options.dbName ?? DEFAULT_IDB_NAME;
@@ -86,9 +85,6 @@ export class IndexedDBStorage implements StorageAdapter {
   }
 
   #openDb(): Promise<IDBDatabase> {
-    if (this.#closed) {
-      return Promise.reject(new Error("IndexedDBStorage has been closed."));
-    }
     if (this.#dbPromise) {
       return this.#dbPromise;
     }
@@ -97,7 +93,7 @@ export class IndexedDBStorage implements StorageAdapter {
       return Promise.reject(new Error("IndexedDB is not available in this environment."));
     }
 
-    this.#dbPromise = new Promise<IDBDatabase>((resolve, reject) => {
+    const openPromise = new Promise<IDBDatabase>((resolve, reject) => {
       const request = factory.open(this.#dbName, DEFAULT_IDB_VERSION);
       request.onupgradeneeded = () => {
         const db = request.result;
@@ -120,14 +116,31 @@ export class IndexedDBStorage implements StorageAdapter {
           outboxStore.createIndex("by_enqueued_at", "enqueuedAt", { unique: false });
         }
       };
-      request.onsuccess = () => resolve(request.result);
+      request.onsuccess = () => {
+        const db = request.result;
+        db.onversionchange = () => {
+          db.close();
+          if (this.#dbPromise === openPromise) {
+            this.#dbPromise = null;
+          }
+        };
+        db.onclose = () => {
+          if (this.#dbPromise === openPromise) {
+            this.#dbPromise = null;
+          }
+        };
+        resolve(db);
+      };
       request.onerror = () => {
-        this.#dbPromise = null;
+        if (this.#dbPromise === openPromise) {
+          this.#dbPromise = null;
+        }
         reject(request.error ?? new Error("Failed to open IndexedDB database."));
       };
     });
 
-    return this.#dbPromise;
+    this.#dbPromise = openPromise;
+    return openPromise;
   }
 
   async #readOrInitSyncMetaInTx(metaStore: IDBObjectStore): Promise<SyncMetaState> {
@@ -490,13 +503,14 @@ export class IndexedDBStorage implements StorageAdapter {
   async applyRemoteChanges(
     changes: Partial<SyncEntityChanges>,
     options: ApplyRemoteOptions = {},
-  ): Promise<void> {
+  ): Promise<number> {
     const db = await this.#openDb();
     const stores = [...SYNC_ENTITY_NAMES, STORE_LOCAL_OUTBOX, STORE_SYNC_META];
     const tx = db.transaction(stores, "readwrite");
     const outboxStore = tx.objectStore(STORE_LOCAL_OUTBOX);
     const metaStore = tx.objectStore(STORE_SYNC_META);
     const meta = await this.#readOrInitSyncMetaInTx(metaStore);
+    let appliedCount = 0;
 
     for (const entity of SYNC_ENTITY_NAMES) {
       const records = changes[entity] as SyncEntityRecord[] | undefined;
@@ -514,7 +528,16 @@ export class IndexedDBStorage implements StorageAdapter {
         ]);
 
         if (shouldApplyRemoteRecord(existing, incoming)) {
+          const isStateChange =
+            !existing ||
+            existing.updated_at !== incoming.updated_at ||
+            existing.client_rev !== incoming.client_rev ||
+            existing.client_id !== incoming.client_id ||
+            existing.deleted_at !== incoming.deleted_at;
           entityStore.put({ ...incoming });
+          if (isStateChange) {
+            appliedCount += 1;
+          }
         }
         if (shouldClearOutboxOnRemoteRecord(currentOutbox, incoming, meta.clientId)) {
           outboxStore.delete(key);
@@ -532,6 +555,7 @@ export class IndexedDBStorage implements StorageAdapter {
     metaStore.put({ key: SYNC_META_KEY, value: nextMeta } satisfies StoredSyncMetaRow);
 
     await idbTransactionDone(tx);
+    return appliedCount;
   }
 
   async replaceAllSyncedEntities(
@@ -599,15 +623,14 @@ export class IndexedDBStorage implements StorageAdapter {
   }
 
   async close(): Promise<void> {
-    this.#closed = true;
-    if (this.#dbPromise) {
+    const pending = this.#dbPromise;
+    this.#dbPromise = null;
+    if (pending) {
       try {
-        const db = await this.#dbPromise;
+        const db = await pending;
         db.close();
       } catch {
         // Ignore open failure on close.
-      } finally {
-        this.#dbPromise = null;
       }
     }
   }

@@ -96,16 +96,21 @@ export const TimelineTaskCard = memo(function TimelineTaskCard({
     setEditEndRatio(String(Number(item.endRatio.toFixed(2))));
   };
 
-  const handleSaveEdit = (e: FormEvent, taskId: string) => {
+  const handleSaveEdit = (
+    e: FormEvent,
+    item: { readonly id: string; readonly startRatio: number; readonly endRatio: number },
+  ) => {
     e.preventDefault();
     const trimmed = editTitle.trim();
     if (!trimmed || !onUpdateTask) {
       return;
     }
-    onUpdateTask(node.id, taskId, {
+    const parsedStart = Number.parseFloat(editStartRatio);
+    const parsedEnd = Number.parseFloat(editEndRatio);
+    onUpdateTask(node.id, item.id, {
       title: trimmed,
-      startRatio: Number.parseFloat(editStartRatio),
-      endRatio: Number.parseFloat(editEndRatio),
+      startRatio: Number.isFinite(parsedStart) ? parsedStart : item.startRatio,
+      endRatio: Number.isFinite(parsedEnd) ? parsedEnd : item.endRatio,
     });
     setEditingTaskId(null);
     onFocusChange?.(node.id, false);
@@ -117,10 +122,12 @@ export const TimelineTaskCard = memo(function TimelineTaskCard({
     if (!trimmed || !onAddTask) {
       return;
     }
+    const parsedStart = Number.parseFloat(newStartRatio);
+    const parsedEnd = Number.parseFloat(newEndRatio);
     onAddTask(node.id, {
       title: trimmed,
-      startRatio: Number.parseFloat(newStartRatio),
-      endRatio: Number.parseFloat(newEndRatio),
+      startRatio: Number.isFinite(parsedStart) ? parsedStart : 0.2,
+      endRatio: Number.isFinite(parsedEnd) ? parsedEnd : 0.6,
     });
     setNewTaskTitle("");
     setNewStartRatio("0.2");
@@ -309,7 +316,7 @@ export const TimelineTaskCard = memo(function TimelineTaskCard({
                     className="timeline__inline-form"
                     noValidate
                     onPointerDown={(e) => e.stopPropagation()}
-                    onSubmit={(e) => handleSaveEdit(e, item.id)}
+                    onSubmit={(e) => handleSaveEdit(e, item)}
                   >
                     <input
                       type="text"

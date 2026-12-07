@@ -275,9 +275,10 @@ body,
 
 .card__foot {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 4px;
-  height: 28px;
+  min-height: 28px;
   margin-top: 8px;
   opacity: 0;
   transition: opacity 0.14s ease;

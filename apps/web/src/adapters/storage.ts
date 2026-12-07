@@ -144,7 +144,7 @@ export interface StorageAdapter {
   applyRemoteChanges(
     changes: Partial<SyncEntityChanges>,
     options?: ApplyRemoteOptions,
-  ): Promise<void>;
+  ): Promise<number>;
 
   replaceAllSyncedEntities(changes: SyncEntityChanges, options: ReplaceAllOptions): Promise<void>;
 

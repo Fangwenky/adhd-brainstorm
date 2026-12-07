@@ -1,5 +1,10 @@
-import { type FormEvent, useState } from "react";
-import type { AuthActionResult, CloudAuthStatus } from "../sync/authClient.js";
+import { type FormEvent, useEffect, useState } from "react";
+import type { SyncNowResult } from "../hooks/useCloudAndModelRuntime.js";
+import {
+  type AuthActionResult,
+  type CloudAuthStatus,
+  validateAndNormalizeApiBaseUrl,
+} from "../sync/authClient.js";
 import type { SyncEngineSnapshot } from "../sync/syncEngine.js";
 
 export interface SyncDrawerProps {
@@ -9,8 +14,12 @@ export interface SyncDrawerProps {
   readonly pendingOutboxCount: number;
   readonly apiBaseUrl: string;
   readonly onClose: () => void;
-  readonly onChangeApiBaseUrl: (nextUrl: string) => void;
-  readonly onReprobe: () => Promise<void>;
+  readonly onChangeApiBaseUrl: (nextUrl: string) => {
+    readonly ok: boolean;
+    readonly error?: string;
+    readonly value?: string;
+  };
+  readonly onReprobe: (overrideBaseUrl?: string) => Promise<CloudAuthStatus>;
   readonly onSetupPassword: (password: string) => Promise<AuthActionResult>;
   readonly onLogin: (password: string) => Promise<AuthActionResult>;
   readonly onLogout: () => Promise<void>;
@@ -18,7 +27,7 @@ export interface SyncDrawerProps {
     currentPassword: string,
     newPassword: string,
   ) => Promise<AuthActionResult>;
-  readonly onSyncNow: () => Promise<void>;
+  readonly onSyncNow: () => Promise<SyncNowResult>;
 }
 
 function formatSyncStateLabel(
@@ -103,11 +112,30 @@ export function SyncDrawer({
   const [confirmPassword, setConfirmPassword] = useState("");
   const [currentPassword, setCurrentPassword] = useState("");
   const [newPassword, setNewPassword] = useState("");
+  const [confirmNewPassword, setConfirmNewPassword] = useState("");
   const [showChangePassword, setShowChangePassword] = useState(false);
   const [urlDraft, setUrlDraft] = useState(apiBaseUrl);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+
+  useEffect(() => {
+    setUrlDraft(apiBaseUrl);
+  }, [apiBaseUrl]);
+
+  useEffect(() => {
+    if (!open) {
+      setPassword("");
+      setConfirmPassword("");
+      setCurrentPassword("");
+      setNewPassword("");
+      setConfirmNewPassword("");
+      setShowChangePassword(false);
+      setError(null);
+      setNotice(null);
+      setUrlDraft(apiBaseUrl);
+    }
+  }, [apiBaseUrl, open]);
 
   if (!open) {
     return null;
@@ -123,8 +151,8 @@ export function SyncDrawer({
       setError("主密码至少需要 8 位字符");
       return;
     }
-    if (confirmPassword.length > 0 && password !== confirmPassword) {
-      setError("两次输入的主密码不一致");
+    if (confirmPassword.length === 0 || password !== confirmPassword) {
+      setError("请再次输入一致的确认主密码");
       return;
     }
     setBusy(true);
@@ -137,6 +165,8 @@ export function SyncDrawer({
         setConfirmPassword("");
         setNotice("主密码已设置，云端同步已启动");
       }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "初始化主密码失败");
     } finally {
       setBusy(false);
     }
@@ -159,6 +189,8 @@ export function SyncDrawer({
         setPassword("");
         setNotice("已解锁云端知识库");
       }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "密码验证失败");
     } finally {
       setBusy(false);
     }
@@ -172,6 +204,10 @@ export function SyncDrawer({
       setError("请填写当前密码，且新密码不少于 8 位");
       return;
     }
+    if (confirmNewPassword.length === 0 || newPassword !== confirmNewPassword) {
+      setError("请再次输入一致的新主密码");
+      return;
+    }
     setBusy(true);
     try {
       const res = await onChangePassword(currentPassword, newPassword);
@@ -180,9 +216,25 @@ export function SyncDrawer({
       } else {
         setCurrentPassword("");
         setNewPassword("");
+        setConfirmNewPassword("");
         setShowChangePassword(false);
         setNotice("主密码已更新，旧设备会话已吊销");
       }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "修改密码失败");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleLogoutClick = async () => {
+    setError(null);
+    setNotice(null);
+    setBusy(true);
+    try {
+      await onLogout();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "退出登录失败");
     } finally {
       setBusy(false);
     }
@@ -190,10 +242,17 @@ export function SyncDrawer({
 
   const handleSync = async () => {
     setError(null);
+    setNotice(null);
     setBusy(true);
     try {
-      await onSyncNow();
-      setNotice("已完成一次云端同步");
+      const res = await onSyncNow();
+      if (!res.ok) {
+        setError(res.error ?? "云端同步失败");
+      } else {
+        setNotice("已完成一次云端同步");
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "云端同步失败");
     } finally {
       setBusy(false);
     }
@@ -203,12 +262,29 @@ export function SyncDrawer({
     e.preventDefault();
     setError(null);
     setNotice(null);
-    onChangeApiBaseUrl(urlDraft.trim());
-    setBusy(true);
-    try {
-      await onReprobe();
-    } finally {
-      setBusy(false);
+    const validated = validateAndNormalizeApiBaseUrl(urlDraft);
+    if (!validated.ok) {
+      setError(validated.error);
+      return;
+    }
+    const normalized = validated.value;
+    const saved = onChangeApiBaseUrl(normalized);
+    if (!saved.ok) {
+      setError(saved.error ?? "无效的 Worker 地址");
+      return;
+    }
+    setUrlDraft(normalized);
+    // When the URL actually changed, the `apiBaseUrl` effect in `useCloudAndModelRuntime`
+    // cleanly stops the old SyncEngine and probes the new URL. When unchanged, probe explicitly.
+    if (normalized === apiBaseUrl) {
+      setBusy(true);
+      try {
+        await onReprobe(normalized);
+      } catch (err) {
+        setError(err instanceof Error ? err.message : "检测 Worker 连接失败");
+      } finally {
+        setBusy(false);
+      }
     }
   };
 
@@ -338,7 +414,7 @@ export function SyncDrawer({
               type="button"
               className="drawer__btn-ghost"
               disabled={busy}
-              onClick={() => void onLogout()}
+              onClick={() => void handleLogoutClick()}
             >
               退出登录
             </button>
@@ -362,6 +438,14 @@ export function SyncDrawer({
                 value={newPassword}
                 onChange={(e) => setNewPassword(e.target.value)}
               />
+              <input
+                type="password"
+                className="drawer__input"
+                aria-label="确认新主密码"
+                placeholder="再次输入新主密码"
+                value={confirmNewPassword}
+                onChange={(e) => setConfirmNewPassword(e.target.value)}
+              />
               <button type="submit" className="drawer__btn-primary" disabled={busy}>
                 确认修改密码
               </button>
@@ -381,7 +465,11 @@ export function SyncDrawer({
         </div>
       ) : null}
 
-      <form className="drawer__section drawer__form" onSubmit={(e) => void handleSaveWorkerUrl(e)}>
+      <form
+        className="drawer__section drawer__form"
+        noValidate
+        onSubmit={(e) => void handleSaveWorkerUrl(e)}
+      >
         <div className="drawer__section-head">Worker 服务地址（可选）</div>
         <label className="drawer__field">
           <span className="drawer__label">留空默认同源访问（推荐单 Worker 部署）</span>

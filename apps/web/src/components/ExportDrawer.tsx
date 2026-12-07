@@ -1,7 +1,8 @@
-import { type FormEvent, useState } from "react";
+import { type FormEvent, useEffect, useState } from "react";
 
 export interface ExportDrawerProps {
   readonly open: boolean;
+  readonly hasActiveWorkspace: boolean;
   readonly activeWorkspaceTitle: string | null;
   readonly workspaceCount: number;
   readonly onClose: () => void;
@@ -13,6 +14,7 @@ export interface ExportDrawerProps {
 
 export function ExportDrawer({
   open,
+  hasActiveWorkspace,
   activeWorkspaceTitle,
   workspaceCount,
   onClose,
@@ -23,7 +25,15 @@ export function ExportDrawer({
 }: ExportDrawerProps) {
   const [blankTitle, setBlankTitle] = useState("");
   const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!open) {
+      setError(null);
+      setNotice(null);
+    }
+  }, [open]);
 
   if (!open) {
     return null;
@@ -32,11 +42,14 @@ export function ExportDrawer({
   const handleCreateBlank = async (e: FormEvent) => {
     e.preventDefault();
     setBusy(true);
+    setError(null);
     setNotice(null);
     try {
       await onCreateBlankWorkspace(blankTitle.trim() || undefined);
       setBlankTitle("");
       setNotice("已创建全新空白子画布");
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "新建空白画布失败");
     } finally {
       setBusy(false);
     }
@@ -44,14 +57,19 @@ export function ExportDrawer({
 
   const handleResetDemo = async () => {
     setBusy(true);
+    setError(null);
     setNotice(null);
     try {
       await onResetDemoDataset();
       setNotice("已重置为默认演示知识网络");
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "重置演示知识网络失败");
     } finally {
       setBusy(false);
     }
   };
+
+  const workspaceDisplayTitle = activeWorkspaceTitle?.trim() || "未命名画布";
 
   return (
     <aside
@@ -84,10 +102,11 @@ export function ExportDrawer({
           <button
             type="button"
             className="drawer__btn-primary"
-            disabled={!activeWorkspaceTitle}
+            disabled={!hasActiveWorkspace}
             onClick={() => {
+              setError(null);
               onExportCurrentWorkspace();
-              setNotice(`已导出子画布「${activeWorkspaceTitle}」(.md)`);
+              setNotice(`已导出子画布「${workspaceDisplayTitle}」(.md)`);
             }}
           >
             导出当前子画布 (.md)
@@ -96,6 +115,7 @@ export function ExportDrawer({
             type="button"
             className="drawer__btn-ghost"
             onClick={() => {
+              setError(null);
               onExportAtlas();
               setNotice("已导出整个知识总图谱 (.md)");
             }}
@@ -135,6 +155,11 @@ export function ExportDrawer({
         </form>
       </section>
 
+      {error ? (
+        <div className="drawer__error" role="alert">
+          {error}
+        </div>
+      ) : null}
       {notice ? (
         <div className="drawer__notice" role="status">
           {notice}

@@ -7,7 +7,16 @@ import type {
   WorkspaceLink,
 } from "@adhd-brainstorm/shared";
 
+const MAX_MARKDOWN_FILENAME_BASE_LENGTH = 120;
+
 function compareNodesDeterministic(a: CanvasNode, b: CanvasNode): number {
+  if (a.createdAt !== b.createdAt) {
+    return a.createdAt - b.createdAt;
+  }
+  return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
+}
+
+function compareEdgesDeterministic(a: CanvasEdge, b: CanvasEdge): number {
   if (a.createdAt !== b.createdAt) {
     return a.createdAt - b.createdAt;
   }
@@ -21,6 +30,20 @@ function compareWorkspacesDeterministic(a: Workspace, b: Workspace): number {
   return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
 }
 
+function compareWorkspaceLinksDeterministic(a: WorkspaceLink, b: WorkspaceLink): number {
+  if (a.createdAt !== b.createdAt) {
+    return a.createdAt - b.createdAt;
+  }
+  return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
+}
+
+function flattenSingleLine(raw: string): string {
+  return raw
+    .replace(/\r\n?|\n/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
 function formatRatioPercent(ratio: number): string {
   const clamped = Math.max(0, Math.min(1, Number.isFinite(ratio) ? ratio : 0));
   return `${Math.round(clamped * 100)}%`;
@@ -28,13 +51,14 @@ function formatRatioPercent(ratio: number): string {
 
 function formatTimelineChecklistItem(item: TimelineTaskItem): string {
   const range = `${formatRatioPercent(item.startRatio)}–${formatRatioPercent(item.endRatio)}`;
+  const title = flattenSingleLine(item.title) || "未命名任务";
   if (item.status === "done") {
-    return `- [x] ${item.title} (${range})`;
+    return `- [x] ${title} (${range})`;
   }
   if (item.status === "doing") {
-    return `- [-] ${item.title} (进行中 · ${range})`;
+    return `- [-] ${title} (进行中 · ${range})`;
   }
-  return `- [ ] ${item.title} (${range})`;
+  return `- [ ] ${title} (${range})`;
 }
 
 /**
@@ -62,9 +86,10 @@ export function sortWorkspaceNodesTopologically(
     outgoing.set(node.id, []);
   }
 
-  // Deduplicate parallel branch edges between the same (source, target) pair
+  // Sort edges deterministically and deduplicate parallel branch edges between the same (source, target) pair
+  const sortedEdges = [...edges].sort(compareEdgesDeterministic);
   const seenPairs = new Set<string>();
-  for (const edge of edges) {
+  for (const edge of sortedEdges) {
     if (edge.deletedAt !== null || edge.kind !== "branch") {
       continue;
     }
@@ -131,9 +156,9 @@ export function sortWorkspaceNodesTopologically(
 
 function getNodeDisplayLabel(node: CanvasNode): string {
   if (node.kind === "ai_branch") {
-    return node.prompt.trim() || node.title.trim() || node.id;
+    return flattenSingleLine(node.prompt) || flattenSingleLine(node.title) || node.id;
   }
-  return node.title.trim() || node.id;
+  return flattenSingleLine(node.title) || node.id;
 }
 
 function renderAiBranchSection(
@@ -149,7 +174,7 @@ function renderAiBranchSection(
 
   const metaParts: string[] = [];
   if (node.aiMeta.model.trim().length > 0) {
-    metaParts.push(`模型：\`${node.aiMeta.model}\``);
+    metaParts.push(`模型：\`${flattenSingleLine(node.aiMeta.model)}\``);
   }
   if (node.aiMeta.status !== "completed") {
     metaParts.push(`状态：${node.aiMeta.status}`);
@@ -178,8 +203,12 @@ function renderAiBranchSection(
     const sourceLabel = sourceNode
       ? getNodeDisplayLabel(sourceNode)
       : node.sourceSelection.sourceNodeId;
+    const quoteLines = node.sourceSelection.quote.replace(/\r\n?/g, "\n").split("\n");
     lines.push("");
-    lines.push(`> 摘自「${sourceLabel}」：${node.sourceSelection.quote}`);
+    lines.push(`> 摘自「${sourceLabel}」：${quoteLines[0] ?? ""}`);
+    for (let i = 1; i < quoteLines.length; i += 1) {
+      lines.push(`> ${quoteLines[i] ?? ""}`);
+    }
   }
 
   if (node.content.trim().length > 0) {
@@ -193,7 +222,8 @@ function renderAiBranchSection(
       const otherId = link.sourceNodeId === node.id ? link.targetNodeId : link.sourceNodeId;
       const otherNode = nodeById.get(otherId);
       const otherLabel = otherNode ? getNodeDisplayLabel(otherNode) : otherId;
-      const suffix = link.label.trim().length > 0 ? `（${link.label.trim()}）` : "";
+      const cleanLabel = flattenSingleLine(link.label);
+      const suffix = cleanLabel.length > 0 ? `（${cleanLabel}）` : "";
       lines.push(`- 跨分支关联：[[${otherLabel}]]${suffix}`);
     }
   }
@@ -216,10 +246,14 @@ function renderWorkspaceMarkdownBody(
     nodeById.set(node.id, node);
   }
 
-  const activeEdges = edges.filter(
-    (edge) =>
-      edge.deletedAt === null && nodeById.has(edge.sourceNodeId) && nodeById.has(edge.targetNodeId),
-  );
+  const activeEdges = edges
+    .filter(
+      (edge) =>
+        edge.deletedAt === null &&
+        nodeById.has(edge.sourceNodeId) &&
+        nodeById.has(edge.targetNodeId),
+    )
+    .sort(compareEdgesDeterministic);
 
   const branchParentsByTarget = new Map<string, string[]>();
   const crossLinksByNode = new Map<string, CanvasEdge[]>();
@@ -240,8 +274,20 @@ function renderWorkspaceMarkdownBody(
     }
   }
 
+  for (const parentIds of branchParentsByTarget.values()) {
+    parentIds.sort((a, b) => {
+      const nodeA = nodeById.get(a);
+      const nodeB = nodeById.get(b);
+      if (nodeA && nodeB) {
+        return compareNodesDeterministic(nodeA, nodeB);
+      }
+      return a < b ? -1 : a > b ? 1 : 0;
+    });
+  }
+
   const sections: string[] = [];
-  const headerLines = [`${hRoot} ${workspace.title}`];
+  const wsTitle = flattenSingleLine(workspace.title) || "未命名画布";
+  const headerLines = [`${hRoot} ${wsTitle}`];
   if (workspace.summary.trim().length > 0) {
     headerLines.push("", workspace.summary.trim());
   }
@@ -258,7 +304,8 @@ function renderWorkspaceMarkdownBody(
     }
 
     if (node.kind === "note") {
-      const noteLines = [`${hSection} 笔记：${node.title.trim() || "自由笔记"}`];
+      const noteTitle = flattenSingleLine(node.title) || "自由笔记";
+      const noteLines = [`${hSection} 笔记：${noteTitle}`];
       if (node.content.trim().length > 0) {
         noteLines.push("", node.content.trim());
       }
@@ -267,7 +314,8 @@ function renderWorkspaceMarkdownBody(
         for (const link of nodeCrossLinks) {
           const target = nodeById.get(link.targetNodeId);
           const targetLabel = target ? getNodeDisplayLabel(target) : link.targetNodeId;
-          const suffix = link.label.trim().length > 0 ? `（${link.label.trim()}）` : "";
+          const cleanLabel = flattenSingleLine(link.label);
+          const suffix = cleanLabel.length > 0 ? `（${cleanLabel}）` : "";
           noteLines.push(`- 跨分支关联：[[${targetLabel}]]${suffix}`);
         }
       }
@@ -276,7 +324,9 @@ function renderWorkspaceMarkdownBody(
     }
 
     // timeline_task
-    const tlLines = [`${hSection} 时间线：${node.title.trim() || node.timeline.lane}`];
+    const tlTitle =
+      flattenSingleLine(node.title) || flattenSingleLine(node.timeline.lane) || "时间线";
+    const tlLines = [`${hSection} 时间线：${tlTitle}`];
     if (node.timeline.items.length > 0) {
       tlLines.push("");
       for (const item of node.timeline.items) {
@@ -288,7 +338,8 @@ function renderWorkspaceMarkdownBody(
       for (const link of nodeCrossLinks) {
         const target = nodeById.get(link.targetNodeId);
         const targetLabel = target ? getNodeDisplayLabel(target) : link.targetNodeId;
-        const suffix = link.label.trim().length > 0 ? `（${link.label.trim()}）` : "";
+        const cleanLabel = flattenSingleLine(link.label);
+        const suffix = cleanLabel.length > 0 ? `（${cleanLabel}）` : "";
         tlLines.push(`- 跨分支关联：[[${targetLabel}]]${suffix}`);
       }
     }
@@ -302,7 +353,8 @@ function renderWorkspaceMarkdownBody(
       const tgt = nodeById.get(link.targetNodeId);
       const srcLabel = src ? getNodeDisplayLabel(src) : link.sourceNodeId;
       const tgtLabel = tgt ? getNodeDisplayLabel(tgt) : link.targetNodeId;
-      const labelPart = link.label.trim().length > 0 ? `：${link.label.trim()}` : "";
+      const cleanLabel = flattenSingleLine(link.label);
+      const labelPart = cleanLabel.length > 0 ? `：${cleanLabel}` : "";
       linkLines.push(`- [[${srcLabel}]] ↔ [[${tgtLabel}]]${labelPart}`);
     }
     sections.push(linkLines.join("\n"));
@@ -347,25 +399,31 @@ export function exportAtlasToMarkdown(
       (n) => n.deletedAt === null,
     ).length;
     const tag = ws.hub ? "枢纽" : "子主题";
-    overviewLines.push(`- [[${ws.title}]]（${tag} · ${activeNodeCount} 节点）`);
+    const safeTitle = flattenSingleLine(ws.title) || "未命名画布";
+    overviewLines.push(`- [[${safeTitle}]]（${tag} · ${activeNodeCount} 节点）`);
   }
   sections.push(overviewLines.join("\n"));
 
-  const activeLinks = workspaceLinks.filter(
-    (link) =>
-      link.deletedAt === null &&
-      wsById.has(link.sourceWorkspaceId) &&
-      wsById.has(link.targetWorkspaceId),
-  );
+  const activeLinks = workspaceLinks
+    .filter(
+      (link) =>
+        link.deletedAt === null &&
+        wsById.has(link.sourceWorkspaceId) &&
+        wsById.has(link.targetWorkspaceId),
+    )
+    .sort(compareWorkspaceLinksDeterministic);
   if (activeLinks.length > 0) {
     const linkLines = ["## 跨主题关联", ""];
     for (const link of activeLinks) {
       const src = wsById.get(link.sourceWorkspaceId);
       const tgt = wsById.get(link.targetWorkspaceId);
       if (!src || !tgt) continue;
+      const srcTitle = flattenSingleLine(src.title) || "未命名画布";
+      const tgtTitle = flattenSingleLine(tgt.title) || "未命名画布";
       const relation = link.weak ? "弱关联" : "主关联";
-      const labelPart = link.label.trim().length > 0 ? ` · ${link.label.trim()}` : "";
-      linkLines.push(`- [[${src.title}]] ↔ [[${tgt.title}]]（${relation}${labelPart}）`);
+      const cleanLabel = flattenSingleLine(link.label);
+      const labelPart = cleanLabel.length > 0 ? ` · ${cleanLabel}` : "";
+      linkLines.push(`- [[${srcTitle}]] ↔ [[${tgtTitle}]]（${relation}${labelPart}）`);
     }
     sections.push(linkLines.join("\n"));
   }
@@ -381,23 +439,37 @@ export function exportAtlasToMarkdown(
 }
 
 export function sanitizeMarkdownFilename(rawName: string): string {
-  const cleaned = rawName
-    .trim()
+  // Strip control characters and repeatedly strip trailing `.md` extensions (case-insensitive)
+  // before sanitizing traversal/separator sequences so `../../evil.md` and `notes.md.md` are safe.
+  // biome-ignore lint/suspicious/noControlCharactersInRegex: Explicitly removing ASCII control characters for safe filenames.
+  let base = rawName.replace(/[\u0000-\u001f\u007f]+/g, " ").trim();
+  while (/\.md$/i.test(base)) {
+    base = base.replace(/\.md$/i, "").trim();
+  }
+
+  let cleaned = base
+    .replace(/\.{2,}/g, "-")
     .replace(/[\\/:*?"<>|]+/g, "-")
     .replace(/\s+/g, "-")
     .replace(/-+/g, "-")
-    .replace(/^-|-$/g, "");
+    .replace(/^[.-]+|[.-]+$/g, "");
+
+  if (cleaned.length > MAX_MARKDOWN_FILENAME_BASE_LENGTH) {
+    cleaned = cleaned.slice(0, MAX_MARKDOWN_FILENAME_BASE_LENGTH).replace(/[.-]+$/g, "");
+  }
+
   return `${cleaned.length > 0 ? cleaned : "adhd-brainstorm"}.md`;
 }
 
 /**
- * Triggers a pure-frontend browser `.md` download and revokes the temporary object URL cleanly.
+ * Triggers a pure-frontend browser `.md` download and defers object URL revocation
+ * for Safari/Firefox download reliability.
  */
 export function downloadMarkdownFile(filename: string, markdown: string): void {
   if (typeof document === "undefined" || typeof URL === "undefined") {
     return;
   }
-  const safeName = filename.endsWith(".md") ? filename : sanitizeMarkdownFilename(filename);
+  const safeName = sanitizeMarkdownFilename(filename);
   const blob = new Blob([markdown], { type: "text/markdown;charset=utf-8" });
   const objectUrl = URL.createObjectURL(blob);
   const link = document.createElement("a");
@@ -410,6 +482,6 @@ export function downloadMarkdownFile(filename: string, markdown: string): void {
     link.click();
   } finally {
     document.body.removeChild(link);
-    URL.revokeObjectURL(objectUrl);
+    setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
   }
 }

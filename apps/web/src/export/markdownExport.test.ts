@@ -272,10 +272,11 @@ describe("markdownExport", () => {
     expect(md).toContain("### 笔记：乙笔记");
   });
 
-  it("sanitizes filenames and revokes object URLs after triggering browser download", () => {
+  it("sanitizes filenames and defers revoking object URLs after triggering browser download", () => {
     expect(sanitizeMarkdownFilename("注意力 / ADHD: 测试")).toBe("注意力-ADHD-测试.md");
     expect(sanitizeMarkdownFilename("   ")).toBe("adhd-brainstorm.md");
 
+    vi.useFakeTimers();
     const createObjectUrlSpy = vi.fn().mockReturnValue("blob:mock-md-url");
     const revokeObjectUrlSpy = vi.fn();
     const clickSpy = vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => {});
@@ -289,11 +290,186 @@ describe("markdownExport", () => {
       downloadMarkdownFile("test-export", "# Hello");
       expect(createObjectUrlSpy).toHaveBeenCalledTimes(1);
       expect(clickSpy).toHaveBeenCalledTimes(1);
+      // Must NOT synchronously revoke before Safari/Firefox starts the download
+      expect(revokeObjectUrlSpy).not.toHaveBeenCalled();
+      vi.advanceTimersByTime(1000);
       expect(revokeObjectUrlSpy).toHaveBeenCalledWith("blob:mock-md-url");
     } finally {
       URL.createObjectURL = origCreate;
       URL.revokeObjectURL = origRevoke;
       clickSpy.mockRestore();
+      vi.useRealTimers();
     }
+  });
+
+  it("blocks .md filename traversal bypasses, double extensions, and control chars in sanitizeMarkdownFilename and downloadMarkdownFile", () => {
+    expect(sanitizeMarkdownFilename("../../evil.md")).toBe("evil.md");
+    expect(sanitizeMarkdownFilename("..\\..\\secret\\payload.MD")).toBe("secret-payload.md");
+    expect(sanitizeMarkdownFilename("notes.md.md")).toBe("notes.md");
+    expect(sanitizeMarkdownFilename("..")).toBe("adhd-brainstorm.md");
+    expect(sanitizeMarkdownFilename("bad\u0000name\nline.md")).toBe("bad-name-line.md");
+    expect(sanitizeMarkdownFilename("a".repeat(200)).length).toBeLessThanOrEqual(123);
+
+    vi.useFakeTimers();
+    const createObjectUrlSpy = vi.fn().mockReturnValue("blob:safe-url");
+    const revokeObjectUrlSpy = vi.fn();
+    let downloadedName = "";
+    const clickSpy = vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(function (
+      this: HTMLAnchorElement,
+    ) {
+      downloadedName = this.download;
+    });
+
+    const origCreate = URL.createObjectURL;
+    const origRevoke = URL.revokeObjectURL;
+    URL.createObjectURL = createObjectUrlSpy;
+    URL.revokeObjectURL = revokeObjectUrlSpy;
+
+    try {
+      downloadMarkdownFile("../../evil.md", "# Safe");
+      expect(downloadedName).toBe("evil.md");
+      expect(downloadedName).not.toContain("..");
+      expect(downloadedName).not.toContain("/");
+      expect(revokeObjectUrlSpy).not.toHaveBeenCalled();
+      vi.advanceTimersByTime(1000);
+      expect(revokeObjectUrlSpy).toHaveBeenCalledWith("blob:safe-url");
+    } finally {
+      URL.createObjectURL = origCreate;
+      URL.revokeObjectURL = origRevoke;
+      clickSpy.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
+  it("prefixes every line of multi-line quotes with '> ', flattens multi-line headings/wikilinks, and sorts edges/links deterministically", () => {
+    const ws1 = createWorkspace({
+      id: "ws-1",
+      title: "第一行标题\n第二行标题",
+      hub: true,
+      createdAt: 100,
+    });
+    const ws2 = createWorkspace({
+      id: "ws-2",
+      title: "目标主题\r\n副标题",
+      hub: false,
+      createdAt: 200,
+    });
+    const ws3 = createWorkspace({
+      id: "ws-3",
+      title: "第三主题",
+      hub: false,
+      createdAt: 300,
+    });
+
+    const parent = createAiBranchNode({
+      id: "p1",
+      workspaceId: ws1.id,
+      prompt: "多行问题\n第二行",
+      content: "第一段内容\n第二段内容",
+      aiMeta: { model: "gpt-4o", status: "completed", timestampLabel: "10:00" },
+      createdAt: 10,
+    });
+    const child = createAiBranchNode({
+      id: "c1",
+      workspaceId: ws1.id,
+      parentId: parent.id,
+      prompt: "子追问\n换行测试",
+      content: "结论",
+      sourceSelection: createSourceSelection({
+        sourceNodeId: parent.id,
+        quote: "第一行引文\n第二行引文\n第三行引文",
+        startOffset: 0,
+        endOffset: 10,
+        anchorIndex: 1,
+      }),
+      aiMeta: { model: "gpt-4o", status: "completed", timestampLabel: "10:01" },
+      createdAt: 20,
+    });
+    const note = createNoteNode({
+      id: "n1",
+      workspaceId: ws1.id,
+      title: "笔记\n多行名",
+      content: "正文",
+      createdAt: 30,
+    });
+
+    const edgeEarly = createCanvasEdge({
+      id: "e-early",
+      workspaceId: ws1.id,
+      sourceNodeId: parent.id,
+      targetNodeId: note.id,
+      kind: "cross_link",
+      label: "早关联\n换行",
+      createdAt: 100,
+    });
+    const edgeLate = createCanvasEdge({
+      id: "e-late",
+      workspaceId: ws1.id,
+      sourceNodeId: parent.id,
+      targetNodeId: child.id,
+      kind: "cross_link",
+      label: "晚关联",
+      createdAt: 200,
+    });
+    const branchEdge = createCanvasEdge({
+      id: "e-branch",
+      workspaceId: ws1.id,
+      sourceNodeId: parent.id,
+      targetNodeId: child.id,
+      kind: "branch",
+      createdAt: 50,
+    });
+
+    const mdOrderA = exportWorkspaceToMarkdown(
+      ws1,
+      [parent, child, note],
+      [edgeLate, branchEdge, edgeEarly],
+    );
+    const mdOrderB = exportWorkspaceToMarkdown(
+      ws1,
+      [note, child, parent],
+      [edgeEarly, edgeLate, branchEdge],
+    );
+
+    expect(mdOrderA).toBe(mdOrderB);
+    expect(mdOrderA).toContain("# 第一行标题 第二行标题");
+    expect(mdOrderA).toContain("## 多行问题 第二行");
+    expect(mdOrderA).toContain("## 笔记：笔记 多行名");
+    expect(mdOrderA).toContain("> 摘自「多行问题 第二行」：第一行引文\n> 第二行引文\n> 第三行引文");
+    expect(mdOrderA).toContain("- 跨分支关联：[[笔记 多行名]]（早关联 换行）");
+    expect(mdOrderA.indexOf("早关联 换行")).toBeLessThan(mdOrderA.indexOf("晚关联"));
+
+    const linkLate = createWorkspaceLink({
+      id: "wl-2",
+      sourceWorkspaceId: "ws-1",
+      targetWorkspaceId: "ws-3",
+      label: "晚主题关联",
+      createdAt: 500,
+    });
+    const linkEarly = createWorkspaceLink({
+      id: "wl-1",
+      sourceWorkspaceId: "ws-1",
+      targetWorkspaceId: "ws-2",
+      label: "早主题\n关联",
+      createdAt: 100,
+    });
+
+    const atlasA = exportAtlasToMarkdown(
+      [ws3, ws2, ws1],
+      [linkLate, linkEarly],
+      { "ws-1": [parent], "ws-2": [], "ws-3": [] },
+      { "ws-1": [], "ws-2": [], "ws-3": [] },
+    );
+    const atlasB = exportAtlasToMarkdown(
+      [ws1, ws2, ws3],
+      [linkEarly, linkLate],
+      { "ws-1": [parent], "ws-2": [], "ws-3": [] },
+      { "ws-1": [], "ws-2": [], "ws-3": [] },
+    );
+    expect(atlasA).toBe(atlasB);
+    expect(atlasA).toContain(
+      "- [[第一行标题 第二行标题]] ↔ [[目标主题 副标题]]（主关联 · 早主题 关联）",
+    );
+    expect(atlasA.indexOf("早主题 关联")).toBeLessThan(atlasA.indexOf("晚主题关联"));
   });
 });

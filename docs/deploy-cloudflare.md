@@ -70,13 +70,13 @@ Commit this change to your Fork's `main` branch.
 
 ## Step 4: Apply the Remote D1 Schema Migration
 
-Run the initial migration (`migrations/0001_init.sql`) against your remote D1 database:
+Run the initial migration (`migrations/0001_init.sql`) against your remote D1 database via Wrangler so D1's migration ledger (`d1_migrations`) stays cleanly tracked:
 
 ```sh
-npx wrangler d1 migrations apply DB --remote
+pnpm exec wrangler d1 migrations apply DB --remote
 ```
 
-_(Alternatively, in Cloudflare Dashboard → D1 → `adhd-brainstorm-db` → Console, you can paste and run `migrations/0001_init.sql` once, or include the migration command in your Workers Builds deploy command below.)_
+_(You can also include this exact command in your Workers Builds deploy command below so future migrations apply automatically on every deploy.)_
 
 ---
 
@@ -93,10 +93,10 @@ _(Alternatively, in Cloudflare Dashboard → D1 → `adhd-brainstorm-db` → Con
    - **Deploy command**:
 
      ```sh
-     npx wrangler d1 migrations apply DB --remote && npx wrangler deploy
+     pnpm exec wrangler d1 migrations apply DB --remote && pnpm exec wrangler deploy
      ```
 
-     _(If you already applied migrations manually in Step 4, `npx wrangler deploy` alone is also sufficient.)_
+     _(If you already applied migrations via `pnpm exec wrangler d1 migrations apply DB --remote` in Step 4, `pnpm exec wrangler deploy` alone is also sufficient.)_
 4. Click **Save and Deploy**. Cloudflare builds the frontend (`apps/web/dist`) and deploys the single Worker (`apps/api/src/index.ts`) + Static Assets at `https://adhd-brainstorm.<your-subdomain>.workers.dev`.
 
 ---
@@ -125,7 +125,7 @@ npx wrangler secret put SESSION_SECRET
 ## Step 7: Optional Custom Domain & Auto-Sync Upstream Updates
 
 - **Custom Domain**: In Cloudflare Dashboard → Workers → `adhd-brainstorm` → **Settings → Domains & Routes**, bind your own domain (e.g., `brain.example.com`). Web access stays same-origin with zero CORS issues.
-- **Keep Your Fork Updated**: In your Fork's GitHub **Actions** tab, enable the **Sync Upstream** workflow (`.github/workflows/sync-upstream.yml`). It runs weekly (or manually via **Run workflow**), cleanly merges `Fangwenky/adhd-brainstorm:main` without force-pushing, and automatically triggers Cloudflare Workers Builds to redeploy. If `wrangler.toml` conflicts, it automatically opens a Pull Request for safe manual review.
+- **Keep Your Fork Updated**: In your Fork's GitHub **Actions** tab, enable the **Sync Upstream** workflow (`.github/workflows/sync-upstream.yml`). Also go to your Fork's **Settings → Actions → General → Workflow permissions** and check **Allow GitHub Actions to create and approve pull requests** (and grant **Read and write permissions**) so the workflow can automatically open a Pull Request whenever `wrangler.toml` conflicts or direct push to `main` is rejected. It runs weekly (or manually via **Run workflow**), cleanly merges `Fangwenky/adhd-brainstorm:main` without force-pushing, deduplicates open sync PRs, and automatically triggers Cloudflare Workers Builds to redeploy. (If upstream ever modifies `.github/workflows/*` files, optionally configure a PAT with `workflow` scope as `UPSTREAM_SYNC_TOKEN` in Fork Secrets.)
 
 ---
 
@@ -134,9 +134,9 @@ npx wrangler secret put SESSION_SECRET
 1. **Fork 本仓库** `Fangwenky/adhd-brainstorm` 到你的 GitHub 账号。
 2. **创建免费 Cloudflare D1 数据库** `adhd-brainstorm-db`（Cloudflare 后台 → D1 → Create，或执行 `npx wrangler d1 create adhd-brainstorm-db`）。
 3. **修改根目录 `wrangler.toml`**：把 `database_id` 占位符替换为你刚创建的真实 D1 ID 并提交到 `main`。
-4. **执行远程 D1 迁移**：`npx wrangler d1 migrations apply DB --remote`（也可直接写进部署命令自动执行）。
+4. **执行远程 D1 迁移**：`pnpm exec wrangler d1 migrations apply DB --remote`（也可直接写进部署命令自动执行，请统一通过 Wrangler migrations 管理，不要手工在控制台粘贴 SQL）。
 5. **关联 Cloudflare Workers Builds**：
    - 构建命令：`pnpm install --frozen-lockfile && pnpm build`
-   - 部署命令：`npx wrangler d1 migrations apply DB --remote && npx wrangler deploy`
+   - 部署命令：`pnpm exec wrangler d1 migrations apply DB --remote && pnpm exec wrangler deploy`
 6. **首次打开网址**：点击左下角 **「同步」** 设置你的个人主密码即可开启跨设备增量同步；点击 **「模型」** 填入自己的 API Key 或使用 OpenRouter PKCE OAuth 即可开启多分支并发流式对话。
-7. **自动追更上游**：在你的 Fork 仓库 `Actions` 页面启用 `Sync Upstream` 工作流，后续一键或每周自动同步上游更新并触发 Cloudflare 重新部署。
+7. **自动追更上游**：在你的 Fork 仓库 `Actions` 页面启用 `Sync Upstream` 工作流，并在 Fork 的 **Settings → Actions → General → Workflow permissions** 中勾选 **Allow GitHub Actions to create and approve pull requests**（以及读写权限），确保合并冲突时能自动发起 PR，后续一键或每周自动同步上游更新并触发 Cloudflare 重新部署。

@@ -26,7 +26,7 @@ jobs:
         with:
           ref: main
           fetch-depth: 0
-          token: ${{ secrets.GITHUB_TOKEN }}
+          token: ${{ secrets.UPSTREAM_SYNC_TOKEN || secrets.GITHUB_TOKEN }}
 
       - name: Configure Git identity
         run: |
@@ -49,26 +49,40 @@ jobs:
         id: merge
         if: steps.check.outputs.behind != '0'
         run: |
+          ORIG_HEAD=$(git rev-parse HEAD)
           if git merge --no-edit upstream/main; then
-            echo "merged=true" >> "$GITHUB_OUTPUT"
-            git push origin main
-            echo "Cleanly merged upstream/main and pushed to origin/main."
+            if git push origin main; then
+              echo "merged=true" >> "$GITHUB_OUTPUT"
+              echo "Cleanly merged upstream/main and pushed to origin/main."
+            else
+              git reset --hard "$ORIG_HEAD"
+              echo "merged=false" >> "$GITHUB_OUTPUT"
+              echo "Direct push to origin/main failed (branch protection or workflow permissions); falling back to Pull Request."
+            fi
           else
-            echo "merged=false" >> "$GITHUB_OUTPUT"
             git merge --abort || true
+            git reset --hard "$ORIG_HEAD"
+            echo "merged=false" >> "$GITHUB_OUTPUT"
             echo "Merge conflict detected; will open a pull request instead of pushing to main."
           fi
 
-      - name: Open Pull Request on merge conflict
+      - name: Open Pull Request on merge conflict or push rejection
         if: steps.check.outputs.behind != '0' && steps.merge.outputs.merged == 'false'
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ secrets.UPSTREAM_SYNC_TOKEN || secrets.GITHUB_TOKEN }}
+          GITHUB_RUN_ID: ${{ github.run_id }}
         run: |
-          SYNC_BRANCH="sync/upstream-main-${{ github.run_id }}"
+          PR_TITLE="chore: sync upstream Fangwenky/adhd-brainstorm main"
+          EXISTING_PR=$(gh pr list --state open --base main --json number,headRefName,title --jq '[.[] | select((.headRefName | startswith("sync/upstream-main-")) or .title == "chore: sync upstream Fangwenky/adhd-brainstorm main")] | .[0].number // ""')
+          if [ -n "$EXISTING_PR" ]; then
+            echo "An open upstream sync PR (#$EXISTING_PR) already exists; skipping duplicate branch and PR creation."
+            exit 0
+          fi
+          SYNC_BRANCH="sync/upstream-main-${GITHUB_RUN_ID}"
           git checkout -b "$SYNC_BRANCH" upstream/main
           git push origin "$SYNC_BRANCH"
           gh pr create \
             --base main \
             --head "$SYNC_BRANCH" \
-            --title "chore: sync upstream Fangwenky/adhd-brainstorm main" \
-            --body "Automatic upstream merge hit conflicts (most commonly \`wrangler.toml\` \`database_id\`). Resolve conflicts and merge this PR to update your fork and trigger Cloudflare Workers Builds redeploy."
+            --title "$PR_TITLE" \
+            --body "Automatic upstream sync could not fast-forward/push directly to \`main\` (e.g., \`wrangler.toml\` \`database_id\` conflict, branch protection, or workflow permissions). Resolve conflicts and merge this PR to update your fork and trigger Cloudflare Workers Builds redeploy."

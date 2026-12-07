@@ -237,6 +237,20 @@ export class PortalFlipController {
   }
 
   /**
+   * Immediately settles back to the macro Atlas with zero animation (e.g., when the active
+   * workspace is deleted remotely via sync).
+   */
+  snapToAtlas(): void {
+    this.activeNodeId = null;
+    this.mode = "atlas";
+    this.target = 0;
+    this.progress = 0;
+    this.velocity = 0;
+    this.pressActive = false;
+    this.pendingClearedPressNodeId = null;
+  }
+
+  /**
    * Starts exit back to Atlas.
    * Works cleanly both from settled `workspace` AND mid-flight `entering` (smooth reversal).
    * Returns the canceled press node ID if canceled during the 90ms preparation phase.

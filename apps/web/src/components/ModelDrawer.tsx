@@ -105,6 +105,10 @@ export function ModelDrawer({
 
   useEffect(() => {
     if (!open) {
+      setApiKey("");
+      setE2eePassphrase("");
+      setUnlockTargetId(null);
+      setUnlockPassphrase("");
       setFormError(null);
       setFormSuccess(null);
       setUnlockError(null);
@@ -224,16 +228,38 @@ export function ModelDrawer({
     }
   };
 
+  const handleDeleteProfileClick = async (profileId: string) => {
+    setFormError(null);
+    setFormSuccess(null);
+    try {
+      await onDeleteProfile(profileId);
+      if (editingId === profileId) {
+        resetForm("openai_compat");
+      }
+      if (unlockTargetId === profileId) {
+        setUnlockTargetId(null);
+        setUnlockPassphrase("");
+        setUnlockError(null);
+      }
+    } catch (err) {
+      setFormError(err instanceof Error ? err.message : "删除模型配置失败");
+    }
+  };
+
   const handleUnlockSubmit = async (profileId: string) => {
     setUnlockError(null);
-    const res = await onUnlockEncryptedSecret(profileId, unlockPassphrase);
-    if (!res.ok) {
-      setUnlockError(res.error ?? "口令不正确或密文无效");
-      return;
+    try {
+      const res = await onUnlockEncryptedSecret(profileId, unlockPassphrase);
+      if (!res.ok) {
+        setUnlockError(res.error ?? "口令不正确或密文无效");
+        return;
+      }
+      setUnlockTargetId(null);
+      setUnlockPassphrase("");
+      setFormSuccess("端到端加密密钥已解锁至本机");
+    } catch (err) {
+      setUnlockError(err instanceof Error ? err.message : "解密失败，请核对口令");
     }
-    setUnlockTargetId(null);
-    setUnlockPassphrase("");
-    setFormSuccess("端到端加密密钥已解锁至本机");
   };
 
   return (
@@ -340,7 +366,7 @@ export function ModelDrawer({
                     <button
                       type="button"
                       className="drawer__btn-ghost"
-                      onClick={() => void onDeleteProfile(profile.id)}
+                      onClick={() => void handleDeleteProfileClick(profile.id)}
                     >
                       删除
                     </button>
