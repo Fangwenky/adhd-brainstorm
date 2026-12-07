@@ -397,4 +397,23 @@ describe("PhysicsEngine", () => {
     expect(Number.isFinite(n1?.ox)).toBe(true);
     expect(Number.isFinite(n1?.oy)).toBe(true);
   });
+
+  it("rolls back dragged node coordinates in workspace_near_mid when endDrag(false) cancels a drag", () => {
+    const engine = new PhysicsEngine("workspace_near_mid");
+    engine.loadGraph([{ id: "card-1", x: 120, y: 240, radius: 10, width: 400, height: 220 }], []);
+
+    engine.beginDrag("card-1");
+    engine.moveDrag("card-1", 500, 680);
+    expect(engine.getNode("card-1")?.px).toBe(500);
+    expect(engine.getNode("card-1")?.py).toBe(680);
+
+    engine.endDrag(false);
+    const rolledBack = engine.getNode("card-1");
+    expect(rolledBack?.px).toBe(120);
+    expect(rolledBack?.py).toBe(240);
+    expect(rolledBack?.hx).toBe(120);
+    expect(rolledBack?.hy).toBe(240);
+    expect(rolledBack?.baseX).toBe(120);
+    expect(rolledBack?.baseY).toBe(240);
+  });
 });

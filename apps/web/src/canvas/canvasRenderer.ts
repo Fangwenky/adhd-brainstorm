@@ -50,6 +50,8 @@ export interface AtlasRenderFrame {
 export interface WorkspaceNodeGeometry {
   readonly node: CanvasNode;
   readonly height: number;
+  readonly renderX?: number;
+  readonly renderY?: number;
   readonly offsetX: number;
   readonly offsetY: number;
   readonly textLength: number;
@@ -496,9 +498,9 @@ export class Canvas2DRenderer implements CanvasRenderer {
 
     const rectById = new Map<string, ScreenRect>();
     for (const geom of frame.nodes) {
-      // Far-view physics displacement is scaled by `u` so zooming back returns cards cleanly to exact world coordinates!
-      const worldX = geom.node.x + geom.offsetX * u;
-      const worldY = geom.node.y + geom.offsetY * u;
+      // Near-view avoidance & drag pass live renderX/renderY; far-view physics displacement scales by `u`.
+      const worldX = (geom.renderX ?? geom.node.x) + geom.offsetX * u;
+      const worldY = (geom.renderY ?? geom.node.y) + geom.offsetY * u;
       const pos = worldToScreen(frame.camera, worldX, worldY);
       const w = geom.node.width * z;
       const h = geom.height * z;

@@ -20,6 +20,7 @@ import {
   type ThemeId,
   type Workspace,
   type WorkspaceLink,
+  wouldCreateCycle,
 } from "@adhd-brainstorm/shared";
 import {
   type PointerEvent as ReactPointerEvent,
@@ -29,6 +30,7 @@ import {
   useRef,
   useState,
 } from "react";
+import type { StorageAdapter } from "../adapters/storage.js";
 import {
   type CameraState,
   computeReleaseVelocity,
@@ -69,17 +71,41 @@ import {
 } from "../canvas/placement.js";
 import { OverPullController, PortalFlipController, type PortalMode } from "../canvas/portalFlip.js";
 import { buildMockAiAnswer, createDemoDataset, pickMockModel } from "../data/demoDataset.js";
+import {
+  downloadMarkdownFile,
+  exportAtlasToMarkdown,
+  exportWorkspaceToMarkdown,
+  sanitizeMarkdownFilename,
+} from "../export/markdownExport.js";
 import { APP_METADATA } from "../health.js";
+import {
+  type SyncRuntimeConfig,
+  useCloudAndModelRuntime,
+} from "../hooks/useCloudAndModelRuntime.js";
+import {
+  canvasEdgeToSyncInput,
+  canvasNodeToSyncInput,
+  createDefaultWebStorage,
+  loadSpatialStateFromStorage,
+  resetDemoDatasetInStorage,
+  seedDemoDatasetIntoStorage,
+  workspaceLinkToSyncInput,
+  workspaceToSyncInput,
+} from "../persistence/spatialPersistence.js";
 import { MockStreamEngine } from "../stream/mockStreamEngine.js";
-import { AiBranchCard, type AnchorLinkTarget } from "./AiBranchCard.js";
+import type { StreamCoordinatorEvent } from "../stream/streamCoordinator.js";
+import { AiBranchCard, type AnchorLinkTarget, type PendingEdgeLinkState } from "./AiBranchCard.js";
+import { ExportDrawer } from "./ExportDrawer.js";
 import { LabPanel, type LabTuningParams } from "./LabPanel.js";
+import { ModelDrawer } from "./ModelDrawer.js";
 import { NoteCard } from "./NoteCard.js";
 import {
   type ActiveTextSelection,
   type SelectionBarAction,
   SelectionFloatingBar,
 } from "./SelectionFloatingBar.js";
-import { TimelineTaskCard } from "./TimelineTaskCard.js";
+import { getSyncMicroBadgeLabel, SyncDrawer } from "./SyncDrawer.js";
+import { TimelineTaskCard, type TimelineTaskEditPatch } from "./TimelineTaskCard.js";
 
 interface SafariGestureEvent extends UIEvent {
   readonly scale: number;
@@ -279,9 +305,41 @@ export interface SpatialAppProps {
   readonly forceLab?: boolean;
   /** Optional initial workspace ID to open directly (primarily for deterministic UI behavior tests). */
   readonly initialWorkspaceId?: string | null;
+  /** Optional injectable StorageAdapter for deterministic persistence/reload tests. */
+  readonly storage?: StorageAdapter;
+  /** Optional injectable fetch implementation for auth, sync, OAuth, and model streaming tests. */
+  readonly fetchImpl?: typeof fetch;
+  /** Optional cloud sync configuration override. */
+  readonly syncConfig?: SyncRuntimeConfig;
+  /** Optional navigation callback (used for OpenRouter OAuth redirect in tests). */
+  readonly onNavigate?: (url: string) => void;
 }
 
-export function SpatialApp({ forceLab, initialWorkspaceId = null }: SpatialAppProps = {}) {
+type OpenDrawerKind = "none" | "model" | "sync" | "export";
+
+export function SpatialApp({
+  forceLab,
+  initialWorkspaceId = null,
+  storage: injectedStorage,
+  fetchImpl,
+  syncConfig,
+  onNavigate,
+}: SpatialAppProps = {}) {
+  const ownedStorageRef = useRef<boolean>(injectedStorage === undefined);
+  const storageRef = useRef<StorageAdapter>(injectedStorage ?? createDefaultWebStorage());
+  const storage = storageRef.current;
+  const persistQueueRef = useRef<Promise<void>>(Promise.resolve());
+
+  useEffect(() => {
+    const owned = ownedStorageRef.current;
+    const currentStorage = storageRef.current;
+    return () => {
+      if (owned) {
+        void currentStorage.close();
+      }
+    };
+  }, []);
+
   const initialData = useMemo(() => createDemoDataset(), []);
   const initialViewport = useMemo(
     () => ({
@@ -326,6 +384,13 @@ export function SpatialApp({ forceLab, initialWorkspaceId = null }: SpatialAppPr
   const [creatingTopic, setCreatingTopic] = useState(false);
   const [newTopicTitle, setNewTopicTitle] = useState("");
   const [domMounted, setDomMounted] = useState(true);
+  const [openDrawer, setOpenDrawer] = useState<OpenDrawerKind>("none");
+  const [thinkingByNodeId, setThinkingByNodeId] = useState<Record<string, string>>({});
+  const [pendingEdgeLink, setPendingEdgeLink] = useState<PendingEdgeLinkState | null>(null);
+  const [canvasBanner, setCanvasBanner] = useState<{
+    readonly text: string;
+    readonly warning?: boolean;
+  } | null>(null);
   const [visibleNodeIds, setVisibleNodeIds] = useState<ReadonlySet<string>>(() => {
     if (!initialWorkspaceId) {
       return new Set();
@@ -408,6 +473,268 @@ export function SpatialApp({ forceLab, initialWorkspaceId = null }: SpatialAppPr
   activeSelectionRef.current = activeSelection;
   const themeRef = useRef(theme);
   themeRef.current = theme;
+  const openDrawerRef = useRef(openDrawer);
+  openDrawerRef.current = openDrawer;
+  const pendingEdgeLinkRef = useRef(pendingEdgeLink);
+  pendingEdgeLinkRef.current = pendingEdgeLink;
+  const thinkingByNodeIdRef = useRef(thinkingByNodeId);
+  thinkingByNodeIdRef.current = thinkingByNodeId;
+  const bannerTimerRef = useRef<number | null>(null);
+
+  const showCanvasBanner = useCallback((text: string, warning = false, autoDismissMs = 4000) => {
+    setCanvasBanner({ text, warning });
+    if (bannerTimerRef.current !== null) {
+      window.clearTimeout(bannerTimerRef.current);
+      bannerTimerRef.current = null;
+    }
+    if (autoDismissMs > 0) {
+      bannerTimerRef.current = window.setTimeout(() => {
+        bannerTimerRef.current = null;
+        setCanvasBanner(null);
+      }, autoDismissMs);
+    }
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (bannerTimerRef.current !== null) {
+        window.clearTimeout(bannerTimerRef.current);
+        bannerTimerRef.current = null;
+      }
+    };
+  }, []);
+
+  const enqueuePersist = useCallback((task: () => Promise<void>) => {
+    persistQueueRef.current = persistQueueRef.current.then(task).catch(() => {
+      // Persistence errors must never poison subsequent queued writes.
+    });
+    return persistQueueRef.current;
+  }, []);
+
+  const reloadStateFromStorage = useCallback(async () => {
+    const hydrated = await loadSpatialStateFromStorage(storage);
+    if (hydrated.isEmpty) {
+      return;
+    }
+    setWorkspaces(hydrated.workspaces);
+    setWorkspaceLinks(hydrated.workspaceLinks);
+    setWorkspaceContent(hydrated.workspaceContent);
+    setThinkingByNodeId(hydrated.thinkingByNodeId);
+    workspacesRef.current = hydrated.workspaces;
+    workspaceLinksRef.current = hydrated.workspaceLinks;
+    workspaceContentRef.current = hydrated.workspaceContent;
+    thinkingByNodeIdRef.current = hydrated.thinkingByNodeId;
+    const currentWsId = activeWorkspaceIdRef.current;
+    if (currentWsId && hydrated.workspaceContent[currentWsId]) {
+      const { width, height } = viewportSizeRef.current;
+      const nextVisible = computeVisibleNodeIds(
+        hydrated.workspaceContent[currentWsId].nodes,
+        cardHeightsRef.current,
+        wsCamRef.current,
+        width,
+        height,
+      );
+      visibleNodeIdsRef.current = nextVisible;
+      setVisibleNodeIds(nextVisible);
+    }
+  }, [storage]);
+
+  const handleStreamCoordinatorEvent = useCallback((event: StreamCoordinatorEvent) => {
+    if (event.type === "thinking") {
+      setThinkingByNodeId((prev) => ({ ...prev, [event.nodeId]: event.thinking }));
+      return;
+    }
+
+    const clock = formatCurrentClock();
+    setWorkspaceContent((prev) => {
+      let changed = false;
+      const next: typeof prev = { ...prev };
+      for (const [wsId, bundle] of Object.entries(prev)) {
+        let wsChanged = false;
+        const nextNodes = bundle.nodes.map((node) => {
+          if (node.kind !== "ai_branch") return node;
+          const targetId = event.type === "terminal" ? event.result.nodeId : event.nodeId;
+          if (node.id !== targetId) return node;
+          wsChanged = true;
+
+          if (event.type === "queued") {
+            return {
+              ...node,
+              content: "",
+              aiMeta: {
+                ...node.aiMeta,
+                status: "queued" as const,
+                timestampLabel: "排队中",
+                error: undefined,
+              },
+            };
+          }
+          if (event.type === "start") {
+            return {
+              ...node,
+              aiMeta: {
+                ...node.aiMeta,
+                model: event.model,
+                status: "streaming" as const,
+                timestampLabel: "生成中",
+                error: undefined,
+              },
+            };
+          }
+          if (event.type === "delta") {
+            return {
+              ...node,
+              content: event.content,
+              updatedAt: Date.now(),
+              aiMeta: {
+                ...node.aiMeta,
+                status: "streaming" as const,
+              },
+            };
+          }
+          if (event.type === "terminal") {
+            const res = event.result;
+            if (res.thinking.length > 0) {
+              setThinkingByNodeId((tPrev) => ({ ...tPrev, [res.nodeId]: res.thinking }));
+            }
+            return {
+              ...node,
+              content: res.content,
+              summary: deriveSummary(res.content || node.prompt),
+              updatedAt: Date.now(),
+              aiMeta: {
+                ...node.aiMeta,
+                status: res.status,
+                timestampLabel:
+                  res.status === "completed" ? clock : res.status === "aborted" ? "已停止" : "出错",
+                ...(res.errorMessage !== undefined
+                  ? { error: res.errorMessage }
+                  : { error: undefined }),
+                ...(res.status === "completed" ? { completedAt: Date.now() } : {}),
+              },
+            };
+          }
+          return node;
+        });
+        if (wsChanged) {
+          changed = true;
+          next[wsId] = { ...bundle, nodes: nextNodes };
+        }
+      }
+      return changed ? next : prev;
+    });
+  }, []);
+
+  const cloudRuntime = useCloudAndModelRuntime({
+    storage,
+    fetchImpl,
+    syncConfig,
+    onNavigate,
+    onRemoteDataApplied: reloadStateFromStorage,
+    onStreamEvent: handleStreamCoordinatorEvent,
+  });
+
+  const activeProfileRef = useRef(cloudRuntime.activeProfile);
+  activeProfileRef.current = cloudRuntime.activeProfile;
+  const notifyLocalMutationRef = useRef(cloudRuntime.notifyLocalMutation);
+  notifyLocalMutationRef.current = cloudRuntime.notifyLocalMutation;
+
+  // Hydrate persisted Local-First state on mount; seed demo dataset ONLY if storage is empty.
+  useEffect(() => {
+    let cancelled = false;
+    void enqueuePersist(async () => {
+      const hydrated = await loadSpatialStateFromStorage(storage);
+      if (cancelled) return;
+      if (hydrated.isEmpty) {
+        await seedDemoDatasetIntoStorage(storage, initialData);
+        if (cancelled) return;
+        if (hydrated.providerProfiles.length > 0 || hydrated.localSecretProfileIds.length > 0) {
+          await cloudRuntime.refreshProfilesAndOutbox();
+        }
+        return;
+      }
+      setWorkspaces(hydrated.workspaces);
+      setWorkspaceLinks(hydrated.workspaceLinks);
+      setWorkspaceContent(hydrated.workspaceContent);
+      setThinkingByNodeId(hydrated.thinkingByNodeId);
+      workspacesRef.current = hydrated.workspaces;
+      workspaceLinksRef.current = hydrated.workspaceLinks;
+      workspaceContentRef.current = hydrated.workspaceContent;
+      thinkingByNodeIdRef.current = hydrated.thinkingByNodeId;
+      if (hydrated.providerProfiles.length > 0 || hydrated.localSecretProfileIds.length > 0) {
+        await cloudRuntime.refreshProfilesAndOutbox();
+      }
+      const wsId = activeWorkspaceIdRef.current;
+      if (wsId && hydrated.workspaceContent[wsId]) {
+        const { width, height } = viewportSizeRef.current;
+        wsCamRef.current = computeInitialWorkspaceCamera(
+          wsId,
+          hydrated.workspaceContent,
+          width,
+          height,
+        );
+        const nextVisible = computeVisibleNodeIds(
+          hydrated.workspaceContent[wsId].nodes,
+          cardHeightsRef.current,
+          wsCamRef.current,
+          width,
+          height,
+        );
+        visibleNodeIdsRef.current = nextVisible;
+        setVisibleNodeIds(nextVisible);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [cloudRuntime.refreshProfilesAndOutbox, enqueuePersist, initialData, storage]);
+
+  const persistNodeToStorage = useCallback(
+    (node: CanvasNode, options?: { skipOutbox?: boolean }) => {
+      const thinking = thinkingByNodeIdRef.current[node.id];
+      return enqueuePersist(async () => {
+        await storage.putEntity(
+          "nodes",
+          canvasNodeToSyncInput(node, thinking ? { thinking } : undefined),
+          options,
+        );
+        if (!options?.skipOutbox) {
+          await notifyLocalMutationRef.current();
+        }
+      });
+    },
+    [enqueuePersist, storage],
+  );
+
+  const persistEdgeToStorage = useCallback(
+    (edge: CanvasEdge) => {
+      return enqueuePersist(async () => {
+        await storage.putEntity("edges", canvasEdgeToSyncInput(edge));
+        await notifyLocalMutationRef.current();
+      });
+    },
+    [enqueuePersist, storage],
+  );
+
+  const persistWorkspaceToStorage = useCallback(
+    (ws: Workspace) => {
+      return enqueuePersist(async () => {
+        await storage.putEntity("workspaces", workspaceToSyncInput(ws));
+        await notifyLocalMutationRef.current();
+      });
+    },
+    [enqueuePersist, storage],
+  );
+
+  const persistWorkspaceLinkToStorage = useCallback(
+    (link: WorkspaceLink) => {
+      return enqueuePersist(async () => {
+        await storage.putEntity("workspace_links", workspaceLinkToSyncInput(link));
+        await notifyLocalMutationRef.current();
+      });
+    },
+    [enqueuePersist, storage],
+  );
 
   // Atlas pointer interaction state
   const pointerFieldRef = useRef<PointerFieldState>({
@@ -890,39 +1217,49 @@ export function SpatialApp({ forceLab, initialWorkspaceId = null }: SpatialAppPr
       const updateMap = new Map(updates.map((u) => [u.nodeId, u]));
       const clock = formatCurrentClock();
 
-      setWorkspaceContent((prev) => {
-        let changed = false;
-        const next: typeof prev = { ...prev };
-        for (const [wsId, bundle] of Object.entries(prev)) {
-          let wsChanged = false;
-          const nextNodes = bundle.nodes.map((node) => {
-            if (node.kind !== "ai_branch") return node;
-            const upd = updateMap.get(node.id);
-            if (!upd) return node;
-            wsChanged = true;
-            return {
-              ...node,
-              content: upd.content,
-              summary: upd.completed ? deriveSummary(upd.content) : node.summary,
-              updatedAt: Date.now(),
-              aiMeta: {
-                ...node.aiMeta,
-                status: upd.completed ? ("completed" as const) : ("streaming" as const),
-                timestampLabel: upd.completed ? clock : node.aiMeta.timestampLabel,
-              },
-            };
-          });
-          if (wsChanged) {
-            changed = true;
-            next[wsId] = { ...bundle, nodes: nextNodes };
+      const currentContent = workspaceContentRef.current;
+      const completedNodesToPersist: AiBranchNode[] = [];
+      let changed = false;
+      const nextContent: typeof currentContent = { ...currentContent };
+      for (const [wsId, bundle] of Object.entries(currentContent)) {
+        let wsChanged = false;
+        const nextNodes = bundle.nodes.map((node) => {
+          if (node.kind !== "ai_branch") return node;
+          const upd = updateMap.get(node.id);
+          if (!upd) return node;
+          wsChanged = true;
+          const updatedNode: AiBranchNode = {
+            ...node,
+            content: upd.content,
+            summary: upd.completed ? deriveSummary(upd.content) : node.summary,
+            updatedAt: Date.now(),
+            aiMeta: {
+              ...node.aiMeta,
+              status: upd.completed ? ("completed" as const) : ("streaming" as const),
+              timestampLabel: upd.completed ? clock : node.aiMeta.timestampLabel,
+            },
+          };
+          if (upd.completed) {
+            completedNodesToPersist.push(updatedNode);
           }
+          return updatedNode;
+        });
+        if (wsChanged) {
+          changed = true;
+          nextContent[wsId] = { ...bundle, nodes: nextNodes };
         }
-        return changed ? next : prev;
-      });
+      }
+      if (changed) {
+        workspaceContentRef.current = nextContent;
+        setWorkspaceContent(nextContent);
+      }
+      for (const completed of completedNodesToPersist) {
+        void persistNodeToStorage(completed);
+      }
     }, 45);
 
     return () => window.clearInterval(timer);
-  }, []);
+  }, [persistNodeToStorage]);
 
   // ===== Canvas Initialization, Resize & 60fps Imperative RAF Loop =====
   useEffect(() => {
@@ -1226,24 +1563,36 @@ export function SpatialApp({ forceLab, initialWorkspaceId = null }: SpatialAppPr
           panning: wsPanRef.current !== null,
         });
 
-        // Persist newly settled avoidance coordinates once into workspaceContent so streaming never snaps them back
+        // Persist newly settled avoidance coordinates once into workspaceContent & StorageAdapter
         if (settledAvoidance.length > 0 && wsId) {
           const settledById = new Map(settledAvoidance.map((s) => [s.id, s]));
-          setWorkspaceContent((prev) => {
-            const cur = prev[wsId];
-            if (!cur) return prev;
+          const curBundle = workspaceContentRef.current[wsId];
+          if (curBundle) {
+            const movedNodesToPersist: CanvasNode[] = [];
             let changed = false;
-            const nextNodes = cur.nodes.map((node) => {
+            const nextNodes = curBundle.nodes.map((node) => {
               const s = settledById.get(node.id);
               if (!s) return node;
               if (Math.abs(node.x - s.x) < 0.01 && Math.abs(node.y - s.y) < 0.01) {
                 return node;
               }
               changed = true;
-              return { ...node, x: s.x, y: s.y };
+              const moved = { ...node, x: s.x, y: s.y, updatedAt: Date.now() };
+              movedNodesToPersist.push(moved);
+              return moved;
             });
-            return changed ? { ...prev, [wsId]: { ...cur, nodes: nextNodes } } : prev;
-          });
+            if (changed) {
+              const nextContent = {
+                ...workspaceContentRef.current,
+                [wsId]: { ...curBundle, nodes: nextNodes },
+              };
+              workspaceContentRef.current = nextContent;
+              setWorkspaceContent(nextContent);
+              for (const moved of movedNodesToPersist) {
+                void persistNodeToStorage(moved);
+              }
+            }
+          }
         }
 
         // Update single transformed DOM container imperatively (zero 60fps React re-renders)
@@ -1272,13 +1621,18 @@ export function SpatialApp({ forceLab, initialWorkspaceId = null }: SpatialAppPr
 
             const cachedH = cardHeightsRef.current.get(node.id) ?? node.height ?? 210;
             const anchorOffsetYByTargetId = cardAnchorsRef.current.get(node.id);
+            // PR #2 P2 #3: During near-view avoidance & card dragging, edges smoothly follow live pNode.px/py
+            const followLivePhysics =
+              pNode !== undefined && (pNode.avoiding || cardDragRef.current?.nodeId === node.id);
 
             renderGeoms.push({
               node,
               height: cachedH,
+              renderX: followLivePhysics ? pNode.px : node.x,
+              renderY: followLivePhysics ? pNode.py : node.y,
               // Far-LOD offset relative to true unrotated baseX/baseY (zero near-view drift!)
-              offsetX: pNode ? pNode.px - pNode.baseX : 0,
-              offsetY: pNode ? pNode.py - pNode.baseY : 0,
+              offsetX: pNode && !followLivePhysics ? pNode.px - pNode.baseX : 0,
+              offsetY: pNode && !followLivePhysics ? pNode.py - pNode.baseY : 0,
               textLength: node.content.length + node.title.length,
               streaming: node.kind === "ai_branch" && node.aiMeta.status === "streaming",
               anchorOffsetYByTargetId,
@@ -1312,7 +1666,7 @@ export function SpatialApp({ forceLab, initialWorkspaceId = null }: SpatialAppPr
       atlasRenderer.dispose();
       wsRenderer.dispose();
     };
-  }, [syncFrozenCards, syncVisibleNodeIds]);
+  }, [persistNodeToStorage, syncFrozenCards, syncVisibleNodeIds]);
 
   // ===== Atlas Pointer & Wheel/Gesture Handlers =====
   const pickAtlasNode = useCallback((clientX: number, clientY: number): string | null => {
@@ -1448,11 +1802,21 @@ export function SpatialApp({ forceLab, initialWorkspaceId = null }: SpatialAppPr
       if (!drag.moved) {
         enterWorkspace(drag.nodeId);
       } else if (committed) {
-        setWorkspaces((prev) =>
-          prev.map((ws) =>
-            ws.id === drag.nodeId ? { ...ws, x: committed.x, y: committed.y } : ws,
-          ),
-        );
+        const targetWs = workspacesRef.current.find((ws) => ws.id === drag.nodeId);
+        if (targetWs) {
+          const updatedWs: Workspace = {
+            ...targetWs,
+            x: committed.x,
+            y: committed.y,
+            updatedAt: Date.now(),
+          };
+          const nextWorkspaces = workspacesRef.current.map((ws) =>
+            ws.id === drag.nodeId ? updatedWs : ws,
+          );
+          workspacesRef.current = nextWorkspaces;
+          setWorkspaces(nextWorkspaces);
+          void persistWorkspaceToStorage(updatedWs);
+        }
       }
       return;
     }
@@ -1467,7 +1831,7 @@ export function SpatialApp({ forceLab, initialWorkspaceId = null }: SpatialAppPr
       atlasCamRef.current.vy = vel.y;
       atlasPanRef.current = null;
     }
-  }, [enterWorkspace]);
+  }, [enterWorkspace, persistWorkspaceToStorage]);
 
   const handleAtlasPointerCancel = useCallback(() => {
     if (atlasRotRef.current.active) {
@@ -1666,42 +2030,53 @@ export function SpatialApp({ forceLab, initialWorkspaceId = null }: SpatialAppPr
   }, [clearActiveSelection, exitWorkspace]);
 
   // ===== Workspace Pan & Card Drag Handlers =====
-  const finishCardDrag = useCallback((commit: boolean) => {
-    const drag = cardDragRef.current;
-    if (!drag) {
-      return;
-    }
-    cardDragRef.current = null;
-    try {
-      drag.captureEl?.releasePointerCapture?.(drag.pointerId);
-    } catch {
-      // Ignore if pointer capture was already released.
-    }
-    setDraggingCardId(null);
-    const committed = wsPhysicsRef.current.endDrag(commit && drag.moved);
-    const wsId = activeWorkspaceIdRef.current;
-    if (commit && drag.moved && committed && wsId) {
-      setWorkspaceContent((prev) => {
-        const bundle = prev[wsId];
-        if (!bundle) return prev;
-        return {
-          ...prev,
-          [wsId]: {
-            ...bundle,
-            nodes: bundle.nodes.map((node) =>
-              node.id === drag.nodeId ? { ...node, x: committed.x, y: committed.y } : node,
-            ),
-          },
-        };
-      });
-    } else if (!commit && drag.moved) {
-      const el = cardElementsRef.current.get(drag.nodeId);
-      if (el) {
-        el.style.left = `${drag.startNodeX}px`;
-        el.style.top = `${drag.startNodeY}px`;
+  const finishCardDrag = useCallback(
+    (commit: boolean) => {
+      const drag = cardDragRef.current;
+      if (!drag) {
+        return;
       }
-    }
-  }, []);
+      cardDragRef.current = null;
+      try {
+        drag.captureEl?.releasePointerCapture?.(drag.pointerId);
+      } catch {
+        // Ignore if pointer capture was already released.
+      }
+      setDraggingCardId(null);
+      const committed = wsPhysicsRef.current.endDrag(commit && drag.moved);
+      const wsId = activeWorkspaceIdRef.current;
+      if (commit && drag.moved && committed && wsId) {
+        const bundle = workspaceContentRef.current[wsId];
+        const targetNode = bundle?.nodes.find((node) => node.id === drag.nodeId);
+        if (bundle && targetNode) {
+          const movedNode: CanvasNode = {
+            ...targetNode,
+            x: committed.x,
+            y: committed.y,
+            updatedAt: Date.now(),
+          };
+          const nextContent = {
+            ...workspaceContentRef.current,
+            [wsId]: {
+              ...bundle,
+              nodes: bundle.nodes.map((node) => (node.id === drag.nodeId ? movedNode : node)),
+            },
+          };
+          workspaceContentRef.current = nextContent;
+          setWorkspaceContent(nextContent);
+          void persistNodeToStorage(movedNode);
+        }
+      } else if (!commit && drag.moved) {
+        // PR #2 P2 #1: Physics node coordinates already rolled back by endDrag(false); sync DOM style too.
+        const el = cardElementsRef.current.get(drag.nodeId);
+        if (el) {
+          el.style.left = `${drag.startNodeX}px`;
+          el.style.top = `${drag.startNodeY}px`;
+        }
+      }
+    },
+    [persistNodeToStorage],
+  );
 
   // Window-level pointerup/pointercancel fallback when dragging a card
   useEffect(() => {
@@ -1897,9 +2272,16 @@ export function SpatialApp({ forceLab, initialWorkspaceId = null }: SpatialAppPr
             cardHeight: CONSERVATIVE_CARD_HEIGHTS.ai_branch,
           });
 
+      const activeProfile = activeProfileRef.current;
       const newNodes: AiBranchNode[] = [];
       const newEdges: CanvasEdge[] = [];
-      const streamsToStart: Array<{ nodeId: string; text: string }> = [];
+      const mockStreamsToStart: Array<{ nodeId: string; text: string }> = [];
+      const realStreamsToStart: Array<{
+        nodeId: string;
+        profileId: string;
+        model: string;
+        prompt: string;
+      }> = [];
       const avoidanceRequests: AvoidanceRequest[] = [];
       const txId = nextId("avoid-tx");
 
@@ -1918,7 +2300,6 @@ export function SpatialApp({ forceLab, initialWorkspaceId = null }: SpatialAppPr
               })
             : null;
 
-        const fullAnswer = buildMockAiAnswer(prompt, sourceSelection?.quote);
         const branchNode = createAiBranchNode({
           id: nodeId,
           workspaceId: wsId,
@@ -1930,11 +2311,19 @@ export function SpatialApp({ forceLab, initialWorkspaceId = null }: SpatialAppPr
           content: "",
           summary: deriveSummary(prompt),
           sourceSelection: selectionObj,
-          aiMeta: {
-            model: pickMockModel(idCounterRef.current + idx),
-            status: "streaming",
-            timestampLabel: "生成中",
-          },
+          aiMeta: activeProfile
+            ? {
+                providerId: activeProfile.id,
+                model: activeProfile.defaultModel || activeProfile.name,
+                status: "queued",
+                timestampLabel: "排队中",
+              }
+            : {
+                providerId: "mock-local",
+                model: pickMockModel(idCounterRef.current + idx),
+                status: "streaming",
+                timestampLabel: "生成中",
+              },
         });
 
         newNodes.push(branchNode);
@@ -1949,7 +2338,20 @@ export function SpatialApp({ forceLab, initialWorkspaceId = null }: SpatialAppPr
             }),
           );
         }
-        streamsToStart.push({ nodeId, text: fullAnswer });
+
+        if (activeProfile) {
+          realStreamsToStart.push({
+            nodeId,
+            profileId: activeProfile.id,
+            model: activeProfile.defaultModel || activeProfile.name,
+            prompt,
+          });
+        } else {
+          mockStreamsToStart.push({
+            nodeId,
+            text: buildMockAiAnswer(prompt, sourceSelection?.quote),
+          });
+        }
 
         avoidanceRequests.push({
           candidateId: nodeId,
@@ -1982,11 +2384,61 @@ export function SpatialApp({ forceLab, initialWorkspaceId = null }: SpatialAppPr
         ),
       );
 
-      for (const item of streamsToStart) {
+      // Persist newly spawned nodes & edges first, then launch real StreamCoordinator jobs (if configured).
+      void enqueuePersist(async () => {
+        for (const node of newNodes) {
+          await storage.putEntity("nodes", canvasNodeToSyncInput(node), {
+            skipOutbox: realStreamsToStart.length > 0,
+          });
+        }
+        for (const edge of newEdges) {
+          await storage.putEntity("edges", canvasEdgeToSyncInput(edge));
+        }
+        await notifyLocalMutationRef.current();
+
+        const coordinator = cloudRuntime.streamCoordinatorRef.current;
+        if (coordinator && realStreamsToStart.length > 0) {
+          await Promise.all(
+            realStreamsToStart.map((job) =>
+              coordinator
+                .startBranchStream({
+                  nodeId: job.nodeId,
+                  profileId: job.profileId,
+                  model: job.model,
+                  prompt: job.prompt,
+                })
+                .catch((err) => {
+                  const message = err instanceof Error ? err.message : "启动流式生成失败";
+                  handleStreamCoordinatorEvent({
+                    type: "terminal",
+                    result: {
+                      requestId: "init-error",
+                      nodeId: job.nodeId,
+                      status: "error",
+                      content: "",
+                      thinking: "",
+                      errorMessage: message,
+                      retryable: true,
+                    },
+                  });
+                }),
+            ),
+          );
+        }
+      });
+
+      for (const item of mockStreamsToStart) {
         streamEngineRef.current.start(item.nodeId, item.text);
       }
     },
-    [collectActivePhysicsTargets, nextId],
+    [
+      cloudRuntime.streamCoordinatorRef,
+      collectActivePhysicsTargets,
+      enqueuePersist,
+      handleStreamCoordinatorEvent,
+      nextId,
+      storage,
+    ],
   );
 
   const handleSelectionBarAction = useCallback(
@@ -2017,10 +2469,11 @@ export function SpatialApp({ forceLab, initialWorkspaceId = null }: SpatialAppPr
           viewportHeight / 2,
         );
         const positionOverrides = collectActivePhysicsTargets();
-        setWorkspaceContent((prev) => {
-          const bundle = prev[wsId];
-          if (!bundle) return prev;
+        const bundle = workspaceContentRef.current[wsId];
+        if (bundle) {
           const existingTimeline = bundle.nodes.find((n) => n.kind === "timeline_task");
+          let timelineNodeToPersist: CanvasNode;
+          let nextNodes: CanvasNode[];
           if (existingTimeline && existingTimeline.kind === "timeline_task") {
             const newItem = createTimelineTaskItem({
               id: nextId("task"),
@@ -2030,64 +2483,65 @@ export function SpatialApp({ forceLab, initialWorkspaceId = null }: SpatialAppPr
               endRatio: 0.85,
             });
             const updatedItems = [...existingTimeline.timeline.items, newItem];
-            return {
-              ...prev,
-              [wsId]: {
-                ...bundle,
-                nodes: bundle.nodes.map((n) =>
-                  n.id === existingTimeline.id && n.kind === "timeline_task"
-                    ? {
-                        ...n,
-                        summary: summarizeTimelineTasks(updatedItems),
-                        timeline: { ...n.timeline, items: updatedItems },
-                      }
-                    : n,
-                ),
-              },
+            timelineNodeToPersist = {
+              ...existingTimeline,
+              summary: summarizeTimelineTasks(updatedItems),
+              updatedAt: Date.now(),
+              timeline: { ...existingTimeline.timeline, items: updatedItems },
             };
+            nextNodes = bundle.nodes.map((n) =>
+              n.id === existingTimeline.id ? timelineNodeToPersist : n,
+            );
+          } else {
+            const position = placeIndependentCard({
+              existingNodes: bundle.nodes,
+              measuredHeights: cardHeightsRef.current,
+              positionOverrides,
+              cardKind: "timeline_task",
+              cardWidth: DEFAULT_CARD_WIDTHS.timeline_task,
+              referenceNodeId: sel.sourceNodeId,
+              viewportCenter,
+            });
+            timelineNodeToPersist = createTimelineTaskNode({
+              id: nextId("tl"),
+              workspaceId: wsId,
+              x: position.x,
+              y: position.y,
+              title: "行动待办 · 时间线",
+              timeline: {
+                items: [
+                  createTimelineTaskItem({
+                    id: nextId("task"),
+                    title: taskTitle,
+                    status: "todo",
+                    startRatio: 0.35,
+                    endRatio: 0.78,
+                  }),
+                ],
+              },
+            });
+            nextNodes = [...bundle.nodes, timelineNodeToPersist];
           }
-
-          const position = placeIndependentCard({
-            existingNodes: bundle.nodes,
-            measuredHeights: cardHeightsRef.current,
-            positionOverrides,
-            cardKind: "timeline_task",
-            cardWidth: DEFAULT_CARD_WIDTHS.timeline_task,
-            referenceNodeId: sel.sourceNodeId,
-            viewportCenter,
-          });
-          const newTimeline = createTimelineTaskNode({
-            id: nextId("tl"),
-            workspaceId: wsId,
-            x: position.x,
-            y: position.y,
-            title: "行动待办 · 时间线",
-            timeline: {
-              items: [
-                createTimelineTaskItem({
-                  id: nextId("task"),
-                  title: taskTitle,
-                  status: "todo",
-                  startRatio: 0.35,
-                  endRatio: 0.78,
-                }),
-              ],
-            },
-          });
-          return {
-            ...prev,
-            [wsId]: {
-              ...bundle,
-              nodes: [...bundle.nodes, newTimeline],
-            },
+          const nextContent = {
+            ...workspaceContentRef.current,
+            [wsId]: { ...bundle, nodes: nextNodes },
           };
-        });
+          workspaceContentRef.current = nextContent;
+          setWorkspaceContent(nextContent);
+          void persistNodeToStorage(timelineNodeToPersist);
+        }
       }
 
       window.getSelection()?.removeAllRanges();
       clearActiveSelection();
     },
-    [clearActiveSelection, collectActivePhysicsTargets, nextId, spawnAiBranches],
+    [
+      clearActiveSelection,
+      collectActivePhysicsTargets,
+      nextId,
+      persistNodeToStorage,
+      spawnAiBranches,
+    ],
   );
 
   // Text selection detection inside AI card bodies
@@ -2178,9 +2632,17 @@ export function SpatialApp({ forceLab, initialWorkspaceId = null }: SpatialAppPr
         target?.tagName === "INPUT" || target?.tagName === "TEXTAREA" || target?.isContentEditable;
 
       if (e.key === "Escape") {
-        // When focus is inside an input/textarea, ONLY blur / exit edit mode and NEVER exit child workspace!
-        if (isEditingInput) {
+        // When focus is inside an input/textarea/select, ONLY blur / close drawer and NEVER exit child workspace!
+        if (isEditingInput || target?.tagName === "SELECT") {
           target?.blur();
+          return;
+        }
+        if (openDrawerRef.current !== "none") {
+          setOpenDrawer("none");
+          return;
+        }
+        if (pendingEdgeLinkRef.current !== null) {
+          setPendingEdgeLink(null);
           return;
         }
         if (activeSelectionRef.current) {
@@ -2313,7 +2775,8 @@ export function SpatialApp({ forceLab, initialWorkspaceId = null }: SpatialAppPr
     selectedNodeIdRef.current = noteNode.id;
     setSelectedNodeId(noteNode.id);
     syncFrozenCards(performance.now());
-  }, [collectActivePhysicsTargets, nextId, syncFrozenCards]);
+    void persistNodeToStorage(noteNode);
+  }, [collectActivePhysicsTargets, nextId, persistNodeToStorage, syncFrozenCards]);
 
   const handleCreateTopic = useCallback(() => {
     const title = newTopicTitle.trim();
@@ -2333,130 +2796,552 @@ export function SpatialApp({ forceLab, initialWorkspaceId = null }: SpatialAppPr
     });
     const nearestHub = workspacesRef.current.find((w) => w.hub);
     setWorkspaces((prev) => [...prev, newWs]);
+    void persistWorkspaceToStorage(newWs);
     if (nearestHub) {
-      setWorkspaceLinks((prev) => [
-        ...prev,
-        createWorkspaceLink({
-          id: nextId("wlink"),
-          sourceWorkspaceId: nearestHub.id,
-          targetWorkspaceId: newWsId,
-          weak: true,
-          weight: MOTION_TOKENS.network.weakWeight,
-        }),
-      ]);
+      const link = createWorkspaceLink({
+        id: nextId("wlink"),
+        sourceWorkspaceId: nearestHub.id,
+        targetWorkspaceId: newWsId,
+        weak: true,
+        weight: MOTION_TOKENS.network.weakWeight,
+      });
+      setWorkspaceLinks((prev) => [...prev, link]);
+      void persistWorkspaceLinkToStorage(link);
     }
+    const starterNode = createAiBranchNode({
+      id: `${newWsId}-root`,
+      workspaceId: newWsId,
+      x: 0,
+      y: 0,
+      prompt: `开启「${title}」的第一条思考线索`,
+      content: "选中任意词语即可划词分叉，或点击下方“分叉 ×N”同时展开多条并行分支。",
+      summary: `「${title}」起点卡片`,
+      aiMeta: {
+        providerId: "mock-local",
+        model: "claude-sonnet",
+        status: "completed",
+        timestampLabel: formatCurrentClock(),
+      },
+    });
     setWorkspaceContent((prev) => ({
       ...prev,
       [newWsId]: {
-        nodes: [
-          createAiBranchNode({
-            id: `${newWsId}-root`,
-            workspaceId: newWsId,
-            x: 0,
-            y: 0,
-            prompt: `开启「${title}」的第一条思考线索`,
-            content: "选中任意词语即可划词分叉，或点击下方“分叉 ×N”同时展开多条并行分支。",
-            summary: `「${title}」起点卡片`,
-            aiMeta: {
-              model: "claude-sonnet",
-              status: "completed",
-              timestampLabel: formatCurrentClock(),
-            },
-          }),
-        ],
+        nodes: [starterNode],
         edges: [],
       },
     }));
+    void persistNodeToStorage(starterNode);
     setNewTopicTitle("");
     setCreatingTopic(false);
-  }, [newTopicTitle, nextId]);
+  }, [
+    newTopicTitle,
+    nextId,
+    persistNodeToStorage,
+    persistWorkspaceLinkToStorage,
+    persistWorkspaceToStorage,
+  ]);
 
   const handleUpdateNote = useCallback(
     (nodeId: string, patch: { title?: string; content?: string }) => {
       const wsId = activeWorkspaceIdRef.current;
       if (!wsId) return;
+      const bundle = workspaceContentRef.current[wsId];
+      const existing = bundle?.nodes.find((n) => n.id === nodeId && n.kind === "note");
+      if (!bundle || !existing || existing.kind !== "note") return;
+      const nextTitle = patch.title ?? existing.title;
+      const nextContentText = patch.content ?? existing.content;
+      const updatedNote: CanvasNode = {
+        ...existing,
+        title: nextTitle,
+        content: nextContentText,
+        summary: deriveSummary(nextContentText || nextTitle),
+        updatedAt: Date.now(),
+      };
+      const nextContent = {
+        ...workspaceContentRef.current,
+        [wsId]: {
+          ...bundle,
+          nodes: bundle.nodes.map((node) => (node.id === nodeId ? updatedNote : node)),
+        },
+      };
+      workspaceContentRef.current = nextContent;
+      setWorkspaceContent(nextContent);
+      void persistNodeToStorage(updatedNote);
+    },
+    [persistNodeToStorage],
+  );
+
+  const handleToggleTaskStatus = useCallback(
+    (nodeId: string, taskId: string) => {
+      const wsId = activeWorkspaceIdRef.current;
+      if (!wsId) return;
+      const bundle = workspaceContentRef.current[wsId];
+      const existing = bundle?.nodes.find((n) => n.id === nodeId && n.kind === "timeline_task");
+      if (!bundle || !existing || existing.kind !== "timeline_task") return;
+      const nextItems = existing.timeline.items.map((item) =>
+        item.id === taskId ? { ...item, status: cycleTimelineTaskStatus(item.status) } : item,
+      );
+      const updatedNode: CanvasNode = {
+        ...existing,
+        summary: summarizeTimelineTasks(nextItems),
+        updatedAt: Date.now(),
+        timeline: { ...existing.timeline, items: nextItems },
+      };
+      const nextContent = {
+        ...workspaceContentRef.current,
+        [wsId]: {
+          ...bundle,
+          nodes: bundle.nodes.map((node) => (node.id === nodeId ? updatedNode : node)),
+        },
+      };
+      workspaceContentRef.current = nextContent;
+      setWorkspaceContent(nextContent);
+      void persistNodeToStorage(updatedNode);
+    },
+    [persistNodeToStorage],
+  );
+
+  const handleAddTimelineTask = useCallback(
+    (
+      nodeId: string,
+      input: { readonly title: string; readonly startRatio: number; readonly endRatio: number },
+    ) => {
+      const wsId = activeWorkspaceIdRef.current;
+      if (!wsId) return;
+      const bundle = workspaceContentRef.current[wsId];
+      const existing = bundle?.nodes.find((n) => n.id === nodeId && n.kind === "timeline_task");
+      if (!bundle || !existing || existing.kind !== "timeline_task") return;
+      const newItem = createTimelineTaskItem({
+        id: nextId("task"),
+        title: input.title,
+        status: "todo",
+        startRatio: input.startRatio,
+        endRatio: input.endRatio,
+      });
+      const nextItems = [...existing.timeline.items, newItem];
+      const updatedNode: CanvasNode = {
+        ...existing,
+        summary: summarizeTimelineTasks(nextItems),
+        updatedAt: Date.now(),
+        timeline: { ...existing.timeline, items: nextItems },
+      };
+      const nextContent = {
+        ...workspaceContentRef.current,
+        [wsId]: {
+          ...bundle,
+          nodes: bundle.nodes.map((node) => (node.id === nodeId ? updatedNode : node)),
+        },
+      };
+      workspaceContentRef.current = nextContent;
+      setWorkspaceContent(nextContent);
+      void persistNodeToStorage(updatedNode);
+    },
+    [nextId, persistNodeToStorage],
+  );
+
+  const handleUpdateTimelineTask = useCallback(
+    (nodeId: string, taskId: string, patch: TimelineTaskEditPatch) => {
+      const wsId = activeWorkspaceIdRef.current;
+      if (!wsId) return;
+      const bundle = workspaceContentRef.current[wsId];
+      const existing = bundle?.nodes.find((n) => n.id === nodeId && n.kind === "timeline_task");
+      if (!bundle || !existing || existing.kind !== "timeline_task") return;
+      const nextItems = existing.timeline.items.map((item) => {
+        if (item.id !== taskId) return item;
+        return createTimelineTaskItem({
+          id: item.id,
+          title: patch.title ?? item.title,
+          status: item.status,
+          priority: item.priority,
+          startRatio: patch.startRatio ?? item.startRatio,
+          endRatio: patch.endRatio ?? item.endRatio,
+        });
+      });
+      const updatedNode: CanvasNode = {
+        ...existing,
+        summary: summarizeTimelineTasks(nextItems),
+        updatedAt: Date.now(),
+        timeline: { ...existing.timeline, items: nextItems },
+      };
+      const nextContent = {
+        ...workspaceContentRef.current,
+        [wsId]: {
+          ...bundle,
+          nodes: bundle.nodes.map((node) => (node.id === nodeId ? updatedNode : node)),
+        },
+      };
+      workspaceContentRef.current = nextContent;
+      setWorkspaceContent(nextContent);
+      void persistNodeToStorage(updatedNode);
+    },
+    [persistNodeToStorage],
+  );
+
+  const handleDeleteTimelineTask = useCallback(
+    (nodeId: string, taskId: string) => {
+      const wsId = activeWorkspaceIdRef.current;
+      if (!wsId) return;
+      const bundle = workspaceContentRef.current[wsId];
+      const existing = bundle?.nodes.find((n) => n.id === nodeId && n.kind === "timeline_task");
+      if (!bundle || !existing || existing.kind !== "timeline_task") return;
+      const nextItems = existing.timeline.items.filter((item) => item.id !== taskId);
+      const updatedNode: CanvasNode = {
+        ...existing,
+        summary: summarizeTimelineTasks(nextItems),
+        updatedAt: Date.now(),
+        timeline: { ...existing.timeline, items: nextItems },
+      };
+      const nextContent = {
+        ...workspaceContentRef.current,
+        [wsId]: {
+          ...bundle,
+          nodes: bundle.nodes.map((node) => (node.id === nodeId ? updatedNode : node)),
+        },
+      };
+      workspaceContentRef.current = nextContent;
+      setWorkspaceContent(nextContent);
+      void persistNodeToStorage(updatedNode);
+    },
+    [persistNodeToStorage],
+  );
+
+  const handleAbortStream = useCallback(
+    (nodeId: string) => {
+      const coordinator = cloudRuntime.streamCoordinatorRef.current;
+      if (coordinator && coordinator.getNodeStatus(nodeId) !== null) {
+        coordinator.abort(nodeId);
+        return;
+      }
+      streamEngineRef.current.abort(nodeId);
+      const wsId = activeWorkspaceIdRef.current;
+      if (!wsId) return;
+      const bundle = workspaceContentRef.current[wsId];
+      const existing = bundle?.nodes.find((n) => n.id === nodeId && n.kind === "ai_branch");
+      if (!bundle || !existing || existing.kind !== "ai_branch") return;
+      const abortedNode: CanvasNode = {
+        ...existing,
+        updatedAt: Date.now(),
+        aiMeta: {
+          ...existing.aiMeta,
+          status: "aborted",
+          timestampLabel: "已停止",
+        },
+      };
+      const nextContent = {
+        ...workspaceContentRef.current,
+        [wsId]: {
+          ...bundle,
+          nodes: bundle.nodes.map((node) => (node.id === nodeId ? abortedNode : node)),
+        },
+      };
+      workspaceContentRef.current = nextContent;
+      setWorkspaceContent(nextContent);
+      void persistNodeToStorage(abortedNode);
+    },
+    [cloudRuntime.streamCoordinatorRef, persistNodeToStorage],
+  );
+
+  const handleRetryStream = useCallback(
+    (nodeId: string, overrideProfileId?: string, overrideModel?: string) => {
+      const wsId = activeWorkspaceIdRef.current;
+      if (!wsId) return;
+      const bundle = workspaceContentRef.current[wsId];
+      const target = bundle?.nodes.find((n) => n.id === nodeId);
+      if (target?.kind !== "ai_branch") return;
+
+      const resolvedProfileId = overrideProfileId ?? activeProfileRef.current?.id;
+      const coordinator = cloudRuntime.streamCoordinatorRef.current;
+
+      if (resolvedProfileId && coordinator) {
+        const resolvedModel =
+          overrideModel ??
+          (overrideProfileId
+            ? cloudRuntime.providerProfiles.find((p) => p.id === overrideProfileId)?.defaultModel
+            : activeProfileRef.current?.defaultModel) ??
+          target.aiMeta.model;
+
+        setWorkspaceContent((prev) => {
+          const cur = prev[wsId];
+          if (!cur) return prev;
+          return {
+            ...prev,
+            [wsId]: {
+              ...cur,
+              nodes: cur.nodes.map((n) =>
+                n.id === nodeId && n.kind === "ai_branch"
+                  ? {
+                      ...n,
+                      content: "",
+                      aiMeta: {
+                        ...n.aiMeta,
+                        providerId: resolvedProfileId,
+                        model: resolvedModel,
+                        status: "queued",
+                        timestampLabel: "排队中",
+                        error: undefined,
+                      },
+                    }
+                  : n,
+              ),
+            },
+          };
+        });
+
+        void enqueuePersist(async () => {
+          const existing = await storage.getEntity("nodes", nodeId);
+          if (!existing) {
+            await storage.putEntity("nodes", canvasNodeToSyncInput(target), { skipOutbox: true });
+          }
+          await coordinator
+            .retry(nodeId, {
+              profileId: resolvedProfileId,
+              ...(overrideModel ? { model: overrideModel } : {}),
+            })
+            .catch((err) => {
+              const message = err instanceof Error ? err.message : "重试失败";
+              handleStreamCoordinatorEvent({
+                type: "terminal",
+                result: {
+                  requestId: "retry-error",
+                  nodeId,
+                  status: "error",
+                  content: target.content,
+                  thinking: thinkingByNodeIdRef.current[nodeId] ?? "",
+                  errorMessage: message,
+                  retryable: true,
+                },
+              });
+            });
+        });
+        return;
+      }
+
+      // Demo fallback retry
+      const answer = buildMockAiAnswer(target.prompt, target.sourceSelection?.quote);
       setWorkspaceContent((prev) => {
-        const bundle = prev[wsId];
-        if (!bundle) return prev;
+        const cur = prev[wsId];
+        if (!cur) return prev;
         return {
           ...prev,
           [wsId]: {
-            ...bundle,
-            nodes: bundle.nodes.map((node) => {
-              if (node.id !== nodeId || node.kind !== "note") return node;
-              const nextTitle = patch.title ?? node.title;
-              const nextContent = patch.content ?? node.content;
-              return {
-                ...node,
-                title: nextTitle,
-                content: nextContent,
-                summary: deriveSummary(nextContent || nextTitle),
-                updatedAt: Date.now(),
-              };
-            }),
+            ...cur,
+            nodes: cur.nodes.map((n) =>
+              n.id === nodeId && n.kind === "ai_branch"
+                ? {
+                    ...n,
+                    content: "",
+                    aiMeta: {
+                      ...n.aiMeta,
+                      providerId: "mock-local",
+                      status: "streaming",
+                      timestampLabel: "生成中",
+                      error: undefined,
+                    },
+                  }
+                : n,
+            ),
           },
         };
       });
+      streamEngineRef.current.start(nodeId, answer);
     },
-    [],
+    [
+      cloudRuntime.providerProfiles,
+      cloudRuntime.streamCoordinatorRef,
+      enqueuePersist,
+      handleStreamCoordinatorEvent,
+      storage,
+    ],
   );
 
-  const handleToggleTaskStatus = useCallback((nodeId: string, taskId: string) => {
-    const wsId = activeWorkspaceIdRef.current;
-    if (!wsId) return;
-    setWorkspaceContent((prev) => {
-      const bundle = prev[wsId];
-      if (!bundle) return prev;
-      return {
-        ...prev,
-        [wsId]: {
-          ...bundle,
-          nodes: bundle.nodes.map((node) => {
-            if (node.id !== nodeId || node.kind !== "timeline_task") return node;
-            const nextItems = node.timeline.items.map((item) =>
-              item.id === taskId ? { ...item, status: cycleTimelineTaskStatus(item.status) } : item,
-            );
-            return {
-              ...node,
-              summary: summarizeTimelineTasks(nextItems),
-              updatedAt: Date.now(),
-              timeline: {
-                ...node.timeline,
-                items: nextItems,
-              },
-            };
-          }),
-        },
-      };
-    });
+  const handleDeleteNode = useCallback(
+    (nodeId: string) => {
+      const wsId = activeWorkspaceIdRef.current;
+      if (!wsId) return;
+      const bundle = workspaceContentRef.current[wsId];
+      if (!bundle) return;
+
+      cloudRuntime.streamCoordinatorRef.current?.abort(nodeId);
+      streamEngineRef.current.abort(nodeId);
+
+      const incidentEdges = bundle.edges.filter(
+        (e) => e.sourceNodeId === nodeId || e.targetNodeId === nodeId,
+      );
+
+      setWorkspaceContent((prev) => {
+        const cur = prev[wsId];
+        if (!cur) return prev;
+        return {
+          ...prev,
+          [wsId]: {
+            nodes: cur.nodes.filter((n) => n.id !== nodeId),
+            edges: cur.edges.filter((e) => e.sourceNodeId !== nodeId && e.targetNodeId !== nodeId),
+          },
+        };
+      });
+      setWorkspaces((prev) =>
+        prev.map((ws) =>
+          ws.id === wsId ? { ...ws, cardCount: Math.max(1, ws.cardCount - 1) } : ws,
+        ),
+      );
+      if (selectedNodeIdRef.current === nodeId) {
+        selectedNodeIdRef.current = null;
+        setSelectedNodeId(null);
+      }
+
+      void enqueuePersist(async () => {
+        await storage.deleteEntity("nodes", nodeId);
+        for (const edge of incidentEdges) {
+          await storage.deleteEntity("edges", edge.id);
+        }
+        await notifyLocalMutationRef.current();
+      });
+    },
+    [cloudRuntime.streamCoordinatorRef, enqueuePersist, storage],
+  );
+
+  const handleStartEdgeLink = useCallback((sourceNodeId: string, kind: "cross_link" | "branch") => {
+    setPendingEdgeLink({ sourceNodeId, kind });
+    setCanvasBanner(null);
   }, []);
 
-  const handleAbortStream = useCallback((nodeId: string) => {
-    streamEngineRef.current.abort(nodeId);
+  const handleCompleteEdgeLink = useCallback(
+    (targetNodeId: string) => {
+      const pending = pendingEdgeLinkRef.current;
+      const wsId = activeWorkspaceIdRef.current;
+      setPendingEdgeLink(null);
+      if (!pending || !wsId || pending.sourceNodeId === targetNodeId) {
+        return;
+      }
+      const bundle = workspaceContentRef.current[wsId];
+      if (!bundle) return;
+
+      const duplicate = bundle.edges.some(
+        (e) =>
+          e.deletedAt === null &&
+          e.kind === pending.kind &&
+          e.sourceNodeId === pending.sourceNodeId &&
+          e.targetNodeId === targetNodeId,
+      );
+      if (duplicate) {
+        showCanvasBanner("这两张卡片之间已存在相同类型的连线", false);
+        return;
+      }
+
+      if (pending.kind === "branch") {
+        if (wouldCreateCycle(bundle.edges, pending.sourceNodeId, targetNodeId)) {
+          showCanvasBanner("无法汇聚：该方向会形成有向环（分支图谱必须保持无环 DAG）", true, 5000);
+          return;
+        }
+      }
+
+      const newEdge = createCanvasEdge({
+        id: nextId("edge"),
+        workspaceId: wsId,
+        sourceNodeId: pending.sourceNodeId,
+        targetNodeId,
+        kind: pending.kind,
+        label: pending.kind === "cross_link" ? "跨分支关联" : "",
+      });
+
+      setWorkspaceContent((prev) => {
+        const cur = prev[wsId];
+        if (!cur) return prev;
+        return {
+          ...prev,
+          [wsId]: {
+            ...cur,
+            edges: [...cur.edges, newEdge],
+          },
+        };
+      });
+      void persistEdgeToStorage(newEdge);
+      showCanvasBanner(
+        pending.kind === "branch"
+          ? "已建立多父汇聚边（下游生成将自动注入多分支上下文）"
+          : "已建立跨分支弱关联",
+        false,
+      );
+    },
+    [nextId, persistEdgeToStorage, showCanvasBanner],
+  );
+
+  const handleCreateBlankWorkspace = useCallback(
+    async (rawTitle?: string) => {
+      const title = rawTitle?.trim() || `空白画布 ${workspacesRef.current.length + 1}`;
+      const newWsId = nextId("ws-blank");
+      const angle = (workspacesRef.current.length * 1.15) % (Math.PI * 2);
+      const newWs = createWorkspace({
+        id: newWsId,
+        title,
+        hub: true,
+        cardCount: 1,
+        x: Math.cos(angle) * 240,
+        y: Math.sin(angle) * 200,
+        lastVisitedDaysAgo: 0,
+      });
+
+      const nextWorkspaces = [...workspacesRef.current, newWs];
+      const nextContent = {
+        ...workspaceContentRef.current,
+        [newWsId]: { nodes: [] as CanvasNode[], edges: [] as CanvasEdge[] },
+      };
+      setWorkspaces(nextWorkspaces);
+      setWorkspaceContent(nextContent);
+      workspacesRef.current = nextWorkspaces;
+      workspaceContentRef.current = nextContent;
+
+      await persistWorkspaceToStorage(newWs);
+      setOpenDrawer("none");
+      enterWorkspace(newWsId);
+    },
+    [enterWorkspace, nextId, persistWorkspaceToStorage],
+  );
+
+  const handleResetDemoDataset = useCallback(async () => {
+    cloudRuntime.streamCoordinatorRef.current?.abortAll();
+    const freshDemo = await resetDemoDatasetInStorage(storage);
+    setWorkspaces(freshDemo.workspaces);
+    setWorkspaceLinks(freshDemo.workspaceLinks);
+    setWorkspaceContent(freshDemo.workspaceContent);
+    setThinkingByNodeId({});
+    workspacesRef.current = freshDemo.workspaces;
+    workspaceLinksRef.current = freshDemo.workspaceLinks;
+    workspaceContentRef.current = freshDemo.workspaceContent;
+    thinkingByNodeIdRef.current = {};
+    seededStreamWorkspacesRef.current.clear();
+    if (activeWorkspaceIdRef.current && !freshDemo.workspaceContent[activeWorkspaceIdRef.current]) {
+      exitWorkspace();
+    } else if (activeWorkspaceIdRef.current) {
+      syncVisibleNodeIds();
+    }
+    await cloudRuntime.refreshProfilesAndOutbox();
+  }, [cloudRuntime, exitWorkspace, storage, syncVisibleNodeIds]);
+
+  const handleExportCurrentWorkspace = useCallback(() => {
     const wsId = activeWorkspaceIdRef.current;
     if (!wsId) return;
-    setWorkspaceContent((prev) => {
-      const bundle = prev[wsId];
-      if (!bundle) return prev;
-      return {
-        ...prev,
-        [wsId]: {
-          ...bundle,
-          nodes: bundle.nodes.map((node) =>
-            node.id === nodeId && node.kind === "ai_branch"
-              ? {
-                  ...node,
-                  aiMeta: {
-                    ...node.aiMeta,
-                    status: "aborted",
-                    timestampLabel: "已停止",
-                  },
-                }
-              : node,
-          ),
-        },
-      };
-    });
+    const ws = workspacesRef.current.find((w) => w.id === wsId);
+    const bundle = workspaceContentRef.current[wsId];
+    if (!ws || !bundle) return;
+    const md = exportWorkspaceToMarkdown(ws, bundle.nodes, bundle.edges);
+    downloadMarkdownFile(sanitizeMarkdownFilename(ws.title), md);
+  }, []);
+
+  const handleExportAtlas = useCallback(() => {
+    const nodesByWs: Record<string, readonly CanvasNode[]> = {};
+    const edgesByWs: Record<string, readonly CanvasEdge[]> = {};
+    for (const [id, bundle] of Object.entries(workspaceContentRef.current)) {
+      nodesByWs[id] = bundle.nodes;
+      edgesByWs[id] = bundle.edges;
+    }
+    const md = exportAtlasToMarkdown(
+      workspacesRef.current,
+      workspaceLinksRef.current,
+      nodesByWs,
+      edgesByWs,
+    );
+    downloadMarkdownFile("adhd-brainstorm-atlas.md", md);
   }, []);
 
   const handleJumpToNode = useCallback(
@@ -2548,11 +3433,23 @@ export function SpatialApp({ forceLab, initialWorkspaceId = null }: SpatialAppPr
     return map;
   }, [currentBundle.edges, currentBundle.nodes]);
 
-  // Build map of source-selection anchor highlights per parent card with referentially stable arrays
+  // PR #2 P2 #2: Memoize anchorsByParentId strictly on actual sourceSelection signature so
+  // streaming delta ticks (every 45ms / SSE chunk) NEVER rebuild the Map or re-trigger anchor layout reads.
+  const currentNodesRef = useRef(currentBundle.nodes);
+  currentNodesRef.current = currentBundle.nodes;
+  let anchorSignature = "";
+  for (const node of currentBundle.nodes) {
+    if (node.kind === "ai_branch" && node.sourceSelection) {
+      const s = node.sourceSelection;
+      anchorSignature += `${node.id}\u001f${s.sourceNodeId}\u001f${s.startOffset}\u001f${s.endOffset}\u001f${s.anchorIndex ?? ""}\u001f${s.quote}\u001e`;
+    }
+  }
+
   const prevAnchorsCacheRef = useRef<Map<string, AnchorLinkTarget[]>>(new Map());
   const anchorsByParentId = useMemo(() => {
+    void anchorSignature;
     const rawMap = new Map<string, AnchorLinkTarget[]>();
-    for (const node of currentBundle.nodes) {
+    for (const node of currentNodesRef.current) {
       if (node.kind === "ai_branch" && node.sourceSelection) {
         const list = rawMap.get(node.sourceSelection.sourceNodeId) ?? [];
         list.push({
@@ -2587,7 +3484,7 @@ export function SpatialApp({ forceLab, initialWorkspaceId = null }: SpatialAppPr
     }
     prevAnchorsCacheRef.current = stableMap;
     return stableMap;
-  }, [currentBundle.nodes]);
+  }, [anchorSignature]);
 
   // Refresh cached anchor vertical positions whenever anchor targets change (outside RAF)
   useEffect(() => {
@@ -2680,6 +3577,10 @@ export function SpatialApp({ forceLab, initialWorkspaceId = null }: SpatialAppPr
                         selected={selectedNodeId === node.id}
                         flashing={flashingNodeId === node.id}
                         dragging={draggingCardId === node.id}
+                        isDemoMode={cloudRuntime.activeProfile === null}
+                        thinking={thinkingByNodeId[node.id]}
+                        availableModels={cloudRuntime.availableModels}
+                        pendingEdgeLink={pendingEdgeLink}
                         onSelect={handleSelectCard}
                         onHoverChange={handleCardHoverChange}
                         onFocusChange={handleCardFocusChange}
@@ -2688,6 +3589,10 @@ export function SpatialApp({ forceLab, initialWorkspaceId = null }: SpatialAppPr
                         onHighlightEdge={handleHighlightEdge}
                         onSpawnFollowUps={handleSpawnFollowUps}
                         onAbortStream={handleAbortStream}
+                        onRetryStream={handleRetryStream}
+                        onStartEdgeLink={handleStartEdgeLink}
+                        onCompleteEdgeLink={handleCompleteEdgeLink}
+                        onDeleteNode={handleDeleteNode}
                         onRegisterElement={handleRegisterElement}
                       />
                     );
@@ -2700,11 +3605,15 @@ export function SpatialApp({ forceLab, initialWorkspaceId = null }: SpatialAppPr
                         node={node}
                         selected={selectedNodeId === node.id}
                         dragging={draggingCardId === node.id}
+                        pendingEdgeLink={pendingEdgeLink}
                         onSelect={handleSelectCard}
                         onHoverChange={handleCardHoverChange}
                         onFocusChange={handleCardFocusChange}
                         onDragStart={handleCardDragStart}
                         onUpdateNote={handleUpdateNote}
+                        onStartEdgeLink={handleStartEdgeLink}
+                        onCompleteEdgeLink={handleCompleteEdgeLink}
+                        onDeleteNode={handleDeleteNode}
                         onRegisterElement={handleRegisterElement}
                       />
                     );
@@ -2716,10 +3625,18 @@ export function SpatialApp({ forceLab, initialWorkspaceId = null }: SpatialAppPr
                       node={node}
                       selected={selectedNodeId === node.id}
                       dragging={draggingCardId === node.id}
+                      pendingEdgeLink={pendingEdgeLink}
                       onSelect={handleSelectCard}
                       onHoverChange={handleCardHoverChange}
+                      onFocusChange={handleCardFocusChange}
                       onDragStart={handleCardDragStart}
                       onToggleTaskStatus={handleToggleTaskStatus}
+                      onAddTask={handleAddTimelineTask}
+                      onUpdateTask={handleUpdateTimelineTask}
+                      onDeleteTask={handleDeleteTimelineTask}
+                      onStartEdgeLink={handleStartEdgeLink}
+                      onCompleteEdgeLink={handleCompleteEdgeLink}
+                      onDeleteNode={handleDeleteNode}
                       onRegisterElement={handleRegisterElement}
                     />
                   );
@@ -2825,7 +3742,110 @@ export function SpatialApp({ forceLab, initialWorkspaceId = null }: SpatialAppPr
             </button>
           </>
         )}
+
+        <button
+          type="button"
+          className={`hud__pill ${openDrawer === "model" ? "is-active" : ""}`}
+          aria-expanded={openDrawer === "model"}
+          onClick={() => setOpenDrawer((prev) => (prev === "model" ? "none" : "model"))}
+        >
+          模型
+          <span className="hud__badge">
+            {cloudRuntime.activeProfile ? cloudRuntime.activeProfile.defaultModel : "Demo"}
+          </span>
+        </button>
+
+        <button
+          type="button"
+          className={`hud__pill ${openDrawer === "sync" ? "is-active" : ""}`}
+          aria-expanded={openDrawer === "sync"}
+          onClick={() => setOpenDrawer((prev) => (prev === "sync" ? "none" : "sync"))}
+        >
+          同步
+          <span className="hud__badge" data-sync-badge>
+            {getSyncMicroBadgeLabel(
+              cloudRuntime.authStatus,
+              cloudRuntime.syncSnapshot,
+              cloudRuntime.pendingOutboxCount,
+            )}
+          </span>
+        </button>
+
+        <button
+          type="button"
+          className={`hud__pill ${openDrawer === "export" ? "is-active" : ""}`}
+          aria-expanded={openDrawer === "export"}
+          onClick={() => setOpenDrawer((prev) => (prev === "export" ? "none" : "export"))}
+        >
+          导出
+        </button>
       </div>
+
+      {/* Edge Link Mode / DAG Cycle Warning Banner */}
+      {pendingEdgeLink ? (
+        <div className="hud hud--banner" role="status">
+          <span>
+            {pendingEdgeLink.kind === "branch"
+              ? "多父汇聚模式：请点击目标卡片上的「作为汇聚目标」"
+              : "跨分支关联模式：请点击目标卡片上的「连接到此」"}
+          </span>
+          <button type="button" className="hud__link" onClick={() => setPendingEdgeLink(null)}>
+            取消
+          </button>
+        </div>
+      ) : canvasBanner ? (
+        <div
+          className={`hud hud--banner ${canvasBanner.warning ? "is-warning" : ""}`}
+          role={canvasBanner.warning ? "alert" : "status"}
+        >
+          <span>{canvasBanner.text}</span>
+          <button type="button" className="hud__link" onClick={() => setCanvasBanner(null)}>
+            关闭
+          </button>
+        </div>
+      ) : null}
+
+      {/* Minimalist B&W Side Drawers (Collapsed by Default) */}
+      <ModelDrawer
+        open={openDrawer === "model"}
+        profiles={cloudRuntime.providerProfiles}
+        defaultProfileId={cloudRuntime.defaultProfileId}
+        localSecretProfileIds={cloudRuntime.localSecretProfileIds}
+        statusNotice={cloudRuntime.oauthNotice}
+        onClose={() => setOpenDrawer("none")}
+        onSaveProfile={cloudRuntime.saveProfile}
+        onDeleteProfile={cloudRuntime.deleteProfile}
+        onSetDefaultProfile={cloudRuntime.setDefaultProfile}
+        onUnlockEncryptedSecret={cloudRuntime.unlockEncryptedSecret}
+        onConnectOpenRouter={cloudRuntime.connectOpenRouter}
+      />
+
+      <SyncDrawer
+        open={openDrawer === "sync"}
+        authStatus={cloudRuntime.authStatus}
+        syncSnapshot={cloudRuntime.syncSnapshot}
+        pendingOutboxCount={cloudRuntime.pendingOutboxCount}
+        apiBaseUrl={cloudRuntime.apiBaseUrl}
+        onClose={() => setOpenDrawer("none")}
+        onChangeApiBaseUrl={cloudRuntime.setApiBaseUrl}
+        onReprobe={cloudRuntime.handleReprobe}
+        onSetupPassword={cloudRuntime.handleSetupPassword}
+        onLogin={cloudRuntime.handleLogin}
+        onLogout={cloudRuntime.handleLogout}
+        onChangePassword={cloudRuntime.handleChangePassword}
+        onSyncNow={cloudRuntime.handleSyncNow}
+      />
+
+      <ExportDrawer
+        open={openDrawer === "export"}
+        activeWorkspaceTitle={uiMode === "atlas" ? null : (activeWorkspace?.title ?? null)}
+        workspaceCount={workspaces.length}
+        onClose={() => setOpenDrawer("none")}
+        onExportCurrentWorkspace={handleExportCurrentWorkspace}
+        onExportAtlas={handleExportAtlas}
+        onCreateBlankWorkspace={handleCreateBlankWorkspace}
+        onResetDemoDataset={handleResetDemoDataset}
+      />
 
       {/* Bottom-right Subtle Gesture Hint */}
       <div className="hud hud--hint">
