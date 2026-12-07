@@ -1,0 +1,411 @@
+import {
+  type AdapterKind,
+  containsPlaintextSecretField,
+  isAdapterKind,
+  isEncryptedSecretJson,
+  type ProviderSyncScope,
+} from "../model/adapter.js";
+import type { CanvasEdgeKind, CanvasNodeKind } from "../schema/domain.js";
+
+export const SYNC_ENTITY_NAMES = [
+  "workspaces",
+  "workspace_links",
+  "nodes",
+  "edges",
+  "provider_profiles",
+] as const;
+
+export type SyncEntityName = (typeof SYNC_ENTITY_NAMES)[number];
+
+export const MAX_SYNC_PUSH_BATCH_SIZE = 100;
+export const DEFAULT_SYNC_PULL_LIMIT = 200;
+export const MAX_SYNC_PULL_LIMIT = 500;
+
+export interface LwwStamp {
+  updatedAt: number;
+  clientRev: number;
+  clientId: string;
+}
+
+export interface SyncMetadataColumns {
+  created_at: number;
+  updated_at: number;
+  deleted_at: number | null;
+  client_rev: number;
+  client_id: string;
+  seq: number;
+}
+
+export interface SyncWorkspaceRecord extends SyncMetadataColumns {
+  id: string;
+  title: string;
+  summary: string;
+  x: number;
+  y: number;
+  theme_token: string;
+  pinned: number;
+  viewport_json: string;
+}
+
+export interface SyncWorkspaceLinkRecord extends SyncMetadataColumns {
+  id: string;
+  source_workspace_id: string;
+  target_workspace_id: string;
+  label: string;
+  weight: number;
+}
+
+export interface SyncNodeRecord extends SyncMetadataColumns {
+  id: string;
+  workspace_id: string;
+  kind: CanvasNodeKind;
+  parent_id: string | null;
+  x: number;
+  y: number;
+  width: number;
+  height: number | null;
+  title: string;
+  prompt: string;
+  content: string;
+  summary: string;
+  source_selection_json: string | null;
+  timeline_json: string | null;
+  ai_meta_json: string | null;
+  collapsed: number;
+}
+
+export interface SyncEdgeRecord extends SyncMetadataColumns {
+  id: string;
+  workspace_id: string;
+  source_node_id: string;
+  target_node_id: string;
+  kind: CanvasEdgeKind;
+  label: string;
+}
+
+export interface SyncProviderProfileRecord extends SyncMetadataColumns {
+  id: string;
+  name: string;
+  adapter_kind: AdapterKind;
+  base_url: string;
+  default_model: string;
+  config_json: string;
+  encrypted_secret: string | null;
+  sync_scope: ProviderSyncScope;
+}
+
+export type SyncEntityRecord =
+  | SyncWorkspaceRecord
+  | SyncWorkspaceLinkRecord
+  | SyncNodeRecord
+  | SyncEdgeRecord
+  | SyncProviderProfileRecord;
+
+export interface SyncEntityRecordMap {
+  workspaces: SyncWorkspaceRecord;
+  workspace_links: SyncWorkspaceLinkRecord;
+  nodes: SyncNodeRecord;
+  edges: SyncEdgeRecord;
+  provider_profiles: SyncProviderProfileRecord;
+}
+
+export interface SyncEntityChanges {
+  workspaces: SyncWorkspaceRecord[];
+  workspace_links: SyncWorkspaceLinkRecord[];
+  nodes: SyncNodeRecord[];
+  edges: SyncEdgeRecord[];
+  provider_profiles: SyncProviderProfileRecord[];
+}
+
+export interface SyncOp<E extends SyncEntityName = SyncEntityName> {
+  opId: string;
+  entity: E;
+  id: string;
+  record: Record<string, unknown>;
+  updatedAt: number;
+  clientRev: number;
+  deletedAt: number | null;
+}
+
+export interface SyncPushRequest {
+  clientId: string;
+  ops: SyncOp[];
+}
+
+export interface SyncAcceptedOp {
+  opId: string;
+  seq: number;
+}
+
+export interface SyncConflict {
+  opId: string;
+  entity: SyncEntityName;
+  serverRecord: SyncEntityRecord;
+}
+
+export interface SyncPushResponse {
+  serverSeq: number;
+  accepted: SyncAcceptedOp[];
+  conflicts: SyncConflict[];
+}
+
+export interface SyncPullResponse {
+  headSeq: number;
+  nextCursor: number;
+  hasMore: boolean;
+  changes: SyncEntityChanges;
+}
+
+export interface SyncPullResetResponse {
+  resetRequired: true;
+  headSeq: number;
+}
+
+export interface SyncSnapshotResponse {
+  headSeq: number;
+  changes: SyncEntityChanges;
+}
+
+const VALID_SYNC_ENTITIES: ReadonlySet<string> = new Set<string>(SYNC_ENTITY_NAMES);
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function isFiniteNumber(value: unknown): value is number {
+  return typeof value === "number" && Number.isFinite(value);
+}
+
+function isNonNegativeFinite(value: unknown): value is number {
+  return isFiniteNumber(value) && value >= 0;
+}
+
+function isPositiveInteger(value: unknown): value is number {
+  return isFiniteNumber(value) && Number.isInteger(value) && value >= 1;
+}
+
+function isNonEmptyString(value: unknown): value is string {
+  return typeof value === "string" && value.trim().length > 0;
+}
+
+/**
+ * Deterministic total ordering over LWW stamps:
+ * 1. `updatedAt` (higher wins)
+ * 2. `clientRev` (higher wins)
+ * 3. `clientId` (lexicographically greater code-unit order wins)
+ */
+export function compareLwwStamp(a: LwwStamp, b: LwwStamp): -1 | 0 | 1 {
+  if (a.updatedAt !== b.updatedAt) {
+    return a.updatedAt > b.updatedAt ? 1 : -1;
+  }
+  if (a.clientRev !== b.clientRev) {
+    return a.clientRev > b.clientRev ? 1 : -1;
+  }
+  if (a.clientId !== b.clientId) {
+    return a.clientId > b.clientId ? 1 : -1;
+  }
+  return 0;
+}
+
+/**
+ * Returns true strictly when `incoming` beats `current` under deterministic LWW arbitration.
+ */
+export function isIncomingLwwWinner(incoming: LwwStamp, current: LwwStamp): boolean {
+  return compareLwwStamp(incoming, current) > 0;
+}
+
+/**
+ * Computes a strictly monotonic timestamp `Math.max(now, prevUpdatedAt + 1)` with safe
+ * finite-number handling to defend against minor client clock skew.
+ */
+export function nextMonotonicTimestamp(now: number, prevUpdatedAt?: number | null): number {
+  const hasValidNow = isFiniteNumber(now);
+  const hasValidPrev =
+    prevUpdatedAt !== undefined && prevUpdatedAt !== null && isFiniteNumber(prevUpdatedAt);
+
+  if (hasValidNow && hasValidPrev) {
+    return Math.max(now, prevUpdatedAt + 1);
+  }
+  if (hasValidNow) {
+    return now;
+  }
+  if (hasValidPrev) {
+    return prevUpdatedAt + 1;
+  }
+  return Date.now();
+}
+
+export function isSyncEntityName(value: unknown): value is SyncEntityName {
+  return typeof value === "string" && VALID_SYNC_ENTITIES.has(value);
+}
+
+export function isLwwStamp(value: unknown): value is LwwStamp {
+  if (!isPlainRecord(value)) {
+    return false;
+  }
+  return (
+    isNonNegativeFinite(value.updatedAt) &&
+    isPositiveInteger(value.clientRev) &&
+    typeof value.clientId === "string"
+  );
+}
+
+/**
+ * Validates that a cloud-bound `provider_profiles` sync record never leaks plaintext secrets
+ * and never attempts to sync a `local_only` profile.
+ */
+export function isCloudSafeProviderProfilePayload(record: unknown): boolean {
+  if (!isPlainRecord(record)) {
+    return false;
+  }
+  if (containsPlaintextSecretField(record)) {
+    return false;
+  }
+
+  for (const rawScope of [record.sync_scope, record.syncScope]) {
+    if (rawScope === "local_only") {
+      return false;
+    }
+    if (rawScope !== undefined && rawScope !== "cloud") {
+      return false;
+    }
+  }
+
+  for (const rawAdapterKind of [record.adapter_kind, record.adapterKind]) {
+    if (rawAdapterKind !== undefined && !isAdapterKind(rawAdapterKind)) {
+      return false;
+    }
+  }
+
+  for (const rawEncrypted of [record.encrypted_secret, record.encryptedSecret]) {
+    if (
+      rawEncrypted !== null &&
+      rawEncrypted !== undefined &&
+      !isEncryptedSecretJson(rawEncrypted)
+    ) {
+      return false;
+    }
+  }
+
+  if (record.config_json !== undefined) {
+    if (typeof record.config_json !== "string") {
+      return false;
+    }
+    try {
+      const parsed: unknown = JSON.parse(record.config_json);
+      if (!isPlainRecord(parsed) || containsPlaintextSecretField(parsed)) {
+        return false;
+      }
+    } catch {
+      return false;
+    }
+  }
+
+  if (record.config !== undefined) {
+    if (!isPlainRecord(record.config) || containsPlaintextSecretField(record.config)) {
+      return false;
+    }
+  }
+
+  return true;
+}
+
+export function isSyncOp(value: unknown): value is SyncOp {
+  if (!isPlainRecord(value)) {
+    return false;
+  }
+  if (
+    !isNonEmptyString(value.opId) ||
+    !isSyncEntityName(value.entity) ||
+    !isNonEmptyString(value.id) ||
+    !isPlainRecord(value.record) ||
+    !isNonNegativeFinite(value.updatedAt) ||
+    !isPositiveInteger(value.clientRev) ||
+    !(value.deletedAt === null || isNonNegativeFinite(value.deletedAt))
+  ) {
+    return false;
+  }
+  if (value.entity === "provider_profiles" && !isCloudSafeProviderProfilePayload(value.record)) {
+    return false;
+  }
+  return true;
+}
+
+export function isSyncPushRequest(
+  value: unknown,
+  maxOps: number = MAX_SYNC_PUSH_BATCH_SIZE,
+): value is SyncPushRequest {
+  if (!isPlainRecord(value)) {
+    return false;
+  }
+  if (!isNonEmptyString(value.clientId) || !Array.isArray(value.ops)) {
+    return false;
+  }
+  if (value.ops.length > maxOps) {
+    return false;
+  }
+  return value.ops.every((op) => isSyncOp(op));
+}
+
+function isSyncEntityChanges(value: unknown): value is SyncEntityChanges {
+  if (!isPlainRecord(value)) {
+    return false;
+  }
+  return (
+    Array.isArray(value.workspaces) &&
+    Array.isArray(value.workspace_links) &&
+    Array.isArray(value.nodes) &&
+    Array.isArray(value.edges) &&
+    Array.isArray(value.provider_profiles)
+  );
+}
+
+export function isSyncPushResponse(value: unknown): value is SyncPushResponse {
+  if (!isPlainRecord(value)) {
+    return false;
+  }
+  if (
+    !isNonNegativeFinite(value.serverSeq) ||
+    !Array.isArray(value.accepted) ||
+    !Array.isArray(value.conflicts)
+  ) {
+    return false;
+  }
+  const acceptedValid = value.accepted.every(
+    (item) => isPlainRecord(item) && isNonEmptyString(item.opId) && isNonNegativeFinite(item.seq),
+  );
+  const conflictsValid = value.conflicts.every(
+    (item) =>
+      isPlainRecord(item) &&
+      isNonEmptyString(item.opId) &&
+      isSyncEntityName(item.entity) &&
+      isPlainRecord(item.serverRecord),
+  );
+  return acceptedValid && conflictsValid;
+}
+
+export function isSyncPullResponse(value: unknown): value is SyncPullResponse {
+  if (!isPlainRecord(value)) {
+    return false;
+  }
+  return (
+    isNonNegativeFinite(value.headSeq) &&
+    isNonNegativeFinite(value.nextCursor) &&
+    typeof value.hasMore === "boolean" &&
+    isSyncEntityChanges(value.changes)
+  );
+}
+
+export function isSyncPullResetResponse(value: unknown): value is SyncPullResetResponse {
+  if (!isPlainRecord(value)) {
+    return false;
+  }
+  return value.resetRequired === true && isNonNegativeFinite(value.headSeq);
+}
+
+export function isSyncSnapshotResponse(value: unknown): value is SyncSnapshotResponse {
+  if (!isPlainRecord(value)) {
+    return false;
+  }
+  return isNonNegativeFinite(value.headSeq) && isSyncEntityChanges(value.changes);
+}

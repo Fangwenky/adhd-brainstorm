@@ -1,0 +1,1027 @@
+import {
+  type AdapterKind,
+  type BranchEdgeLike,
+  type CanvasEdgeKind,
+  type CanvasNodeKind,
+  DEFAULT_SYNC_PULL_LIMIT,
+  isAdapterKind,
+  isCloudSafeProviderProfilePayload,
+  isIncomingLwwWinner,
+  isSyncOp,
+  MAX_SYNC_PULL_LIMIT,
+  MAX_SYNC_PUSH_BATCH_SIZE,
+  SYNC_ENTITY_NAMES,
+  type SyncAcceptedOp,
+  type SyncConflict,
+  type SyncEdgeRecord,
+  type SyncEntityChanges,
+  type SyncEntityName,
+  type SyncEntityRecord,
+  type SyncNodeRecord,
+  type SyncOp,
+  type SyncProviderProfileRecord,
+  type SyncWorkspaceLinkRecord,
+  type SyncWorkspaceRecord,
+  wouldCreateCycle,
+} from "@adhd-brainstorm/shared";
+import { Hono } from "hono";
+import { requireOwnerAuth } from "../auth.js";
+import type { AppEnv } from "../types.js";
+
+const VALID_NODE_KINDS: ReadonlySet<string> = new Set<CanvasNodeKind>([
+  "ai_branch",
+  "note",
+  "timeline_task",
+]);
+
+const VALID_EDGE_KINDS: ReadonlySet<string> = new Set<CanvasEdgeKind>(["branch", "cross_link"]);
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function asString(value: unknown, fallback: string): string {
+  return typeof value === "string" ? value : fallback;
+}
+
+function asNullableString(value: unknown, fallback: string | null): string | null {
+  if (value === null) {
+    return null;
+  }
+  return typeof value === "string" ? value : fallback;
+}
+
+function asFiniteNumber(value: unknown, fallback: number): number {
+  return typeof value === "number" && Number.isFinite(value) ? value : fallback;
+}
+
+function asNullableFiniteNumber(value: unknown, fallback: number | null): number | null {
+  if (value === null) {
+    return null;
+  }
+  return typeof value === "number" && Number.isFinite(value) ? value : fallback;
+}
+
+function asFlagInt(value: unknown, fallback: number): number {
+  if (typeof value === "boolean") {
+    return value ? 1 : 0;
+  }
+  if (value === 0 || value === 1) {
+    return value;
+  }
+  return fallback;
+}
+
+function asJsonString(value: unknown, fallback: string): string | null {
+  if (typeof value === "string") {
+    try {
+      JSON.parse(value);
+      return value;
+    } catch {
+      return null;
+    }
+  }
+  if (isPlainRecord(value) || Array.isArray(value)) {
+    return JSON.stringify(value);
+  }
+  if (value === undefined) {
+    return fallback;
+  }
+  return null;
+}
+
+function asNullableJsonString(value: unknown, fallback: string | null): string | null | undefined {
+  if (value === undefined) {
+    return fallback;
+  }
+  if (value === null) {
+    return null;
+  }
+  if (typeof value === "string") {
+    try {
+      JSON.parse(value);
+      return value;
+    } catch {
+      return undefined;
+    }
+  }
+  if (isPlainRecord(value) || Array.isArray(value)) {
+    return JSON.stringify(value);
+  }
+  return undefined;
+}
+
+type NormalizeResult<T> = { ok: true; row: T } | { ok: false; error: string };
+
+function normalizeWorkspaceRow(
+  op: SyncOp,
+  clientId: string,
+  existing: SyncWorkspaceRecord | undefined,
+): NormalizeResult<SyncWorkspaceRecord> {
+  const rec = op.record;
+  const title = asString(rec.title, existing?.title ?? "");
+  if (op.deletedAt === null && title.trim().length === 0) {
+    return { ok: false, error: "Workspace title must be non-empty" };
+  }
+  const viewportRaw = rec.viewport_json ?? rec.viewport;
+  const viewportJson = asJsonString(
+    viewportRaw,
+    existing?.viewport_json ?? '{"x":0,"y":0,"zoom":1}',
+  );
+  if (viewportJson === null) {
+    return { ok: false, error: "Invalid workspace viewport_json" };
+  }
+
+  return {
+    ok: true,
+    row: {
+      id: op.id,
+      title,
+      summary: asString(rec.summary, existing?.summary ?? ""),
+      x: asFiniteNumber(rec.x, existing?.x ?? 0),
+      y: asFiniteNumber(rec.y, existing?.y ?? 0),
+      theme_token: asString(rec.theme_token ?? rec.themeToken, existing?.theme_token ?? "ink-mono"),
+      pinned: asFlagInt(rec.pinned, existing?.pinned ?? 0),
+      viewport_json: viewportJson,
+      created_at: asFiniteNumber(
+        rec.created_at ?? rec.createdAt,
+        existing?.created_at ?? op.updatedAt,
+      ),
+      updated_at: op.updatedAt,
+      deleted_at: op.deletedAt,
+      client_rev: op.clientRev,
+      client_id: clientId,
+      seq: existing?.seq ?? 0,
+    },
+  };
+}
+
+function normalizeWorkspaceLinkRow(
+  op: SyncOp,
+  clientId: string,
+  existing: SyncWorkspaceLinkRecord | undefined,
+): NormalizeResult<SyncWorkspaceLinkRecord> {
+  const rec = op.record;
+  const sourceWorkspaceId = asString(
+    rec.source_workspace_id ?? rec.sourceWorkspaceId,
+    existing?.source_workspace_id ?? "",
+  );
+  const targetWorkspaceId = asString(
+    rec.target_workspace_id ?? rec.targetWorkspaceId,
+    existing?.target_workspace_id ?? "",
+  );
+
+  if (sourceWorkspaceId.trim().length === 0 || targetWorkspaceId.trim().length === 0) {
+    return { ok: false, error: "Workspace link endpoints must be non-empty" };
+  }
+  if (sourceWorkspaceId === targetWorkspaceId) {
+    return { ok: false, error: "Workspace link cannot connect a workspace to itself" };
+  }
+
+  return {
+    ok: true,
+    row: {
+      id: op.id,
+      source_workspace_id: sourceWorkspaceId,
+      target_workspace_id: targetWorkspaceId,
+      label: asString(rec.label, existing?.label ?? ""),
+      weight: asFiniteNumber(rec.weight, existing?.weight ?? 1.0),
+      created_at: asFiniteNumber(
+        rec.created_at ?? rec.createdAt,
+        existing?.created_at ?? op.updatedAt,
+      ),
+      updated_at: op.updatedAt,
+      deleted_at: op.deletedAt,
+      client_rev: op.clientRev,
+      client_id: clientId,
+      seq: existing?.seq ?? 0,
+    },
+  };
+}
+
+function normalizeNodeRow(
+  op: SyncOp,
+  clientId: string,
+  existing: SyncNodeRecord | undefined,
+): NormalizeResult<SyncNodeRecord> {
+  const rec = op.record;
+  const workspaceId = asString(rec.workspace_id ?? rec.workspaceId, existing?.workspace_id ?? "");
+  if (op.deletedAt === null && workspaceId.trim().length === 0) {
+    return { ok: false, error: "Node workspace_id must be non-empty" };
+  }
+
+  const rawKind = rec.kind ?? existing?.kind ?? "note";
+  if (typeof rawKind !== "string" || !VALID_NODE_KINDS.has(rawKind)) {
+    return { ok: false, error: "Invalid node kind" };
+  }
+
+  const sourceSelectionJson = asNullableJsonString(
+    rec.source_selection_json ?? rec.sourceSelection,
+    existing?.source_selection_json ?? null,
+  );
+  if (sourceSelectionJson === undefined) {
+    return { ok: false, error: "Invalid node source_selection_json" };
+  }
+
+  const timelineJson = asNullableJsonString(
+    rec.timeline_json ?? rec.timeline,
+    existing?.timeline_json ?? null,
+  );
+  if (timelineJson === undefined) {
+    return { ok: false, error: "Invalid node timeline_json" };
+  }
+
+  const aiMetaJson = asNullableJsonString(
+    rec.ai_meta_json ?? rec.aiMeta,
+    existing?.ai_meta_json ?? null,
+  );
+  if (aiMetaJson === undefined) {
+    return { ok: false, error: "Invalid node ai_meta_json" };
+  }
+
+  return {
+    ok: true,
+    row: {
+      id: op.id,
+      workspace_id: workspaceId,
+      kind: rawKind as CanvasNodeKind,
+      parent_id: asNullableString(rec.parent_id ?? rec.parentId, existing?.parent_id ?? null),
+      x: asFiniteNumber(rec.x, existing?.x ?? 0),
+      y: asFiniteNumber(rec.y, existing?.y ?? 0),
+      width: asFiniteNumber(rec.width, existing?.width ?? 360),
+      height: asNullableFiniteNumber(rec.height, existing?.height ?? null),
+      title: asString(rec.title, existing?.title ?? ""),
+      prompt: asString(rec.prompt, existing?.prompt ?? ""),
+      content: asString(rec.content, existing?.content ?? ""),
+      summary: asString(rec.summary, existing?.summary ?? ""),
+      source_selection_json: sourceSelectionJson,
+      timeline_json: timelineJson,
+      ai_meta_json: aiMetaJson,
+      collapsed: asFlagInt(rec.collapsed, existing?.collapsed ?? 0),
+      created_at: asFiniteNumber(
+        rec.created_at ?? rec.createdAt,
+        existing?.created_at ?? op.updatedAt,
+      ),
+      updated_at: op.updatedAt,
+      deleted_at: op.deletedAt,
+      client_rev: op.clientRev,
+      client_id: clientId,
+      seq: existing?.seq ?? 0,
+    },
+  };
+}
+
+function normalizeEdgeRow(
+  op: SyncOp,
+  clientId: string,
+  existing: SyncEdgeRecord | undefined,
+): NormalizeResult<SyncEdgeRecord> {
+  const rec = op.record;
+  const workspaceId = asString(rec.workspace_id ?? rec.workspaceId, existing?.workspace_id ?? "");
+  const sourceNodeId = asString(
+    rec.source_node_id ?? rec.sourceNodeId,
+    existing?.source_node_id ?? "",
+  );
+  const targetNodeId = asString(
+    rec.target_node_id ?? rec.targetNodeId,
+    existing?.target_node_id ?? "",
+  );
+  const rawKind = rec.kind ?? existing?.kind ?? "branch";
+
+  if (typeof rawKind !== "string" || !VALID_EDGE_KINDS.has(rawKind)) {
+    return { ok: false, error: "Invalid edge kind" };
+  }
+  if (
+    workspaceId.trim().length === 0 ||
+    sourceNodeId.trim().length === 0 ||
+    targetNodeId.trim().length === 0
+  ) {
+    return {
+      ok: false,
+      error: "Edge workspace_id, source_node_id, and target_node_id are required",
+    };
+  }
+  if (sourceNodeId === targetNodeId) {
+    return { ok: false, error: "Edge cannot connect a node to itself" };
+  }
+
+  return {
+    ok: true,
+    row: {
+      id: op.id,
+      workspace_id: workspaceId,
+      source_node_id: sourceNodeId,
+      target_node_id: targetNodeId,
+      kind: rawKind as CanvasEdgeKind,
+      label: asString(rec.label, existing?.label ?? ""),
+      created_at: asFiniteNumber(
+        rec.created_at ?? rec.createdAt,
+        existing?.created_at ?? op.updatedAt,
+      ),
+      updated_at: op.updatedAt,
+      deleted_at: op.deletedAt,
+      client_rev: op.clientRev,
+      client_id: clientId,
+      seq: existing?.seq ?? 0,
+    },
+  };
+}
+
+function normalizeProviderProfileRow(
+  op: SyncOp,
+  clientId: string,
+  existing: SyncProviderProfileRecord | undefined,
+): NormalizeResult<SyncProviderProfileRecord> {
+  const rec = op.record;
+  if (!isCloudSafeProviderProfilePayload(rec)) {
+    return {
+      ok: false,
+      error:
+        "Provider profile rejected: local_only profiles and plaintext secrets are forbidden in cloud sync",
+    };
+  }
+
+  const name = asString(rec.name, existing?.name ?? "");
+  if (op.deletedAt === null && name.trim().length === 0) {
+    return { ok: false, error: "Provider profile name must be non-empty" };
+  }
+
+  const rawAdapterKind = rec.adapter_kind ?? rec.adapterKind ?? existing?.adapter_kind;
+  if (!isAdapterKind(rawAdapterKind)) {
+    return { ok: false, error: "Invalid provider profile adapter_kind" };
+  }
+
+  const configRaw = rec.config_json ?? rec.config;
+  const configJson = asJsonString(configRaw, existing?.config_json ?? "{}");
+  if (configJson === null) {
+    return { ok: false, error: "Invalid provider profile config_json" };
+  }
+
+  const encryptedSecret =
+    "encrypted_secret" in rec
+      ? asNullableString(rec.encrypted_secret, null)
+      : "encryptedSecret" in rec
+        ? asNullableString(rec.encryptedSecret, null)
+        : (existing?.encrypted_secret ?? null);
+
+  return {
+    ok: true,
+    row: {
+      id: op.id,
+      name,
+      adapter_kind: rawAdapterKind as AdapterKind,
+      base_url: asString(rec.base_url ?? rec.baseUrl, existing?.base_url ?? ""),
+      default_model: asString(rec.default_model ?? rec.defaultModel, existing?.default_model ?? ""),
+      config_json: configJson,
+      encrypted_secret: encryptedSecret,
+      sync_scope: "cloud",
+      created_at: asFiniteNumber(
+        rec.created_at ?? rec.createdAt,
+        existing?.created_at ?? op.updatedAt,
+      ),
+      updated_at: op.updatedAt,
+      deleted_at: op.deletedAt,
+      client_rev: op.clientRev,
+      client_id: clientId,
+      seq: existing?.seq ?? 0,
+    },
+  };
+}
+
+function lwwUpsertWhere(table: SyncEntityName): string {
+  return `WHERE excluded.updated_at > ${table}.updated_at
+            OR (excluded.updated_at = ${table}.updated_at AND excluded.client_rev > ${table}.client_rev)
+            OR (excluded.updated_at = ${table}.updated_at AND excluded.client_rev = ${table}.client_rev AND excluded.client_id > ${table}.client_id)`;
+}
+
+function buildUpsertStatement(
+  db: D1Database,
+  entity: SyncEntityName,
+  row: SyncEntityRecord,
+): D1PreparedStatement {
+  const whereClause = lwwUpsertWhere(entity);
+  switch (entity) {
+    case "workspaces": {
+      const r = row as SyncWorkspaceRecord;
+      return db
+        .prepare(
+          `INSERT INTO workspaces (
+            id, title, summary, x, y, theme_token, pinned, viewport_json,
+            created_at, updated_at, deleted_at, client_rev, client_id, seq
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, (SELECT last_seq FROM sync_state WHERE id = 1))
+          ON CONFLICT(id) DO UPDATE SET
+            title = excluded.title,
+            summary = excluded.summary,
+            x = excluded.x,
+            y = excluded.y,
+            theme_token = excluded.theme_token,
+            pinned = excluded.pinned,
+            viewport_json = excluded.viewport_json,
+            created_at = excluded.created_at,
+            updated_at = excluded.updated_at,
+            deleted_at = excluded.deleted_at,
+            client_rev = excluded.client_rev,
+            client_id = excluded.client_id,
+            seq = (SELECT last_seq FROM sync_state WHERE id = 1)
+          ${whereClause}`,
+        )
+        .bind(
+          r.id,
+          r.title,
+          r.summary,
+          r.x,
+          r.y,
+          r.theme_token,
+          r.pinned,
+          r.viewport_json,
+          r.created_at,
+          r.updated_at,
+          r.deleted_at,
+          r.client_rev,
+          r.client_id,
+        );
+    }
+    case "workspace_links": {
+      const r = row as SyncWorkspaceLinkRecord;
+      return db
+        .prepare(
+          `INSERT INTO workspace_links (
+            id, source_workspace_id, target_workspace_id, label, weight,
+            created_at, updated_at, deleted_at, client_rev, client_id, seq
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, (SELECT last_seq FROM sync_state WHERE id = 1))
+          ON CONFLICT(id) DO UPDATE SET
+            source_workspace_id = excluded.source_workspace_id,
+            target_workspace_id = excluded.target_workspace_id,
+            label = excluded.label,
+            weight = excluded.weight,
+            created_at = excluded.created_at,
+            updated_at = excluded.updated_at,
+            deleted_at = excluded.deleted_at,
+            client_rev = excluded.client_rev,
+            client_id = excluded.client_id,
+            seq = (SELECT last_seq FROM sync_state WHERE id = 1)
+          ${whereClause}`,
+        )
+        .bind(
+          r.id,
+          r.source_workspace_id,
+          r.target_workspace_id,
+          r.label,
+          r.weight,
+          r.created_at,
+          r.updated_at,
+          r.deleted_at,
+          r.client_rev,
+          r.client_id,
+        );
+    }
+    case "nodes": {
+      const r = row as SyncNodeRecord;
+      return db
+        .prepare(
+          `INSERT INTO nodes (
+            id, workspace_id, kind, parent_id, x, y, width, height,
+            title, prompt, content, summary, source_selection_json, timeline_json, ai_meta_json,
+            collapsed, created_at, updated_at, deleted_at, client_rev, client_id, seq
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, (SELECT last_seq FROM sync_state WHERE id = 1))
+          ON CONFLICT(id) DO UPDATE SET
+            workspace_id = excluded.workspace_id,
+            kind = excluded.kind,
+            parent_id = excluded.parent_id,
+            x = excluded.x,
+            y = excluded.y,
+            width = excluded.width,
+            height = excluded.height,
+            title = excluded.title,
+            prompt = excluded.prompt,
+            content = excluded.content,
+            summary = excluded.summary,
+            source_selection_json = excluded.source_selection_json,
+            timeline_json = excluded.timeline_json,
+            ai_meta_json = excluded.ai_meta_json,
+            collapsed = excluded.collapsed,
+            created_at = excluded.created_at,
+            updated_at = excluded.updated_at,
+            deleted_at = excluded.deleted_at,
+            client_rev = excluded.client_rev,
+            client_id = excluded.client_id,
+            seq = (SELECT last_seq FROM sync_state WHERE id = 1)
+          ${whereClause}`,
+        )
+        .bind(
+          r.id,
+          r.workspace_id,
+          r.kind,
+          r.parent_id,
+          r.x,
+          r.y,
+          r.width,
+          r.height,
+          r.title,
+          r.prompt,
+          r.content,
+          r.summary,
+          r.source_selection_json,
+          r.timeline_json,
+          r.ai_meta_json,
+          r.collapsed,
+          r.created_at,
+          r.updated_at,
+          r.deleted_at,
+          r.client_rev,
+          r.client_id,
+        );
+    }
+    case "edges": {
+      const r = row as SyncEdgeRecord;
+      return db
+        .prepare(
+          `INSERT INTO edges (
+            id, workspace_id, source_node_id, target_node_id, kind, label,
+            created_at, updated_at, deleted_at, client_rev, client_id, seq
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, (SELECT last_seq FROM sync_state WHERE id = 1))
+          ON CONFLICT(id) DO UPDATE SET
+            workspace_id = excluded.workspace_id,
+            source_node_id = excluded.source_node_id,
+            target_node_id = excluded.target_node_id,
+            kind = excluded.kind,
+            label = excluded.label,
+            created_at = excluded.created_at,
+            updated_at = excluded.updated_at,
+            deleted_at = excluded.deleted_at,
+            client_rev = excluded.client_rev,
+            client_id = excluded.client_id,
+            seq = (SELECT last_seq FROM sync_state WHERE id = 1)
+          ${whereClause}`,
+        )
+        .bind(
+          r.id,
+          r.workspace_id,
+          r.source_node_id,
+          r.target_node_id,
+          r.kind,
+          r.label,
+          r.created_at,
+          r.updated_at,
+          r.deleted_at,
+          r.client_rev,
+          r.client_id,
+        );
+    }
+    case "provider_profiles": {
+      const r = row as SyncProviderProfileRecord;
+      return db
+        .prepare(
+          `INSERT INTO provider_profiles (
+            id, name, adapter_kind, base_url, default_model, config_json,
+            encrypted_secret, sync_scope, created_at, updated_at, deleted_at,
+            client_rev, client_id, seq
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, (SELECT last_seq FROM sync_state WHERE id = 1))
+          ON CONFLICT(id) DO UPDATE SET
+            name = excluded.name,
+            adapter_kind = excluded.adapter_kind,
+            base_url = excluded.base_url,
+            default_model = excluded.default_model,
+            config_json = excluded.config_json,
+            encrypted_secret = excluded.encrypted_secret,
+            sync_scope = excluded.sync_scope,
+            created_at = excluded.created_at,
+            updated_at = excluded.updated_at,
+            deleted_at = excluded.deleted_at,
+            client_rev = excluded.client_rev,
+            client_id = excluded.client_id,
+            seq = (SELECT last_seq FROM sync_state WHERE id = 1)
+          ${whereClause}`,
+        )
+        .bind(
+          r.id,
+          r.name,
+          r.adapter_kind,
+          r.base_url,
+          r.default_model,
+          r.config_json,
+          r.encrypted_secret,
+          r.sync_scope,
+          r.created_at,
+          r.updated_at,
+          r.deleted_at,
+          r.client_rev,
+          r.client_id,
+        );
+    }
+  }
+}
+
+async function loadExistingRow(
+  db: D1Database,
+  entity: SyncEntityName,
+  id: string,
+): Promise<SyncEntityRecord | undefined> {
+  // entity is strictly validated against SYNC_ENTITY_NAMES allowlist.
+  const row = await db
+    .prepare(`SELECT * FROM ${entity} WHERE id = ?`)
+    .bind(id)
+    .first<SyncEntityRecord>();
+  return row ?? undefined;
+}
+
+function createEmptyChanges(): SyncEntityChanges {
+  return {
+    workspaces: [],
+    workspace_links: [],
+    nodes: [],
+    edges: [],
+    provider_profiles: [],
+  };
+}
+
+export function createSyncRoutes(now: () => number) {
+  const sync = new Hono<AppEnv>();
+  sync.use("*", requireOwnerAuth(now));
+
+  sync.post("/push", async (c) => {
+    let parsed: unknown;
+    try {
+      parsed = await c.req.json();
+    } catch {
+      return c.json({ error: "Invalid JSON payload" }, 400);
+    }
+
+    if (
+      !isPlainRecord(parsed) ||
+      typeof parsed.clientId !== "string" ||
+      parsed.clientId.trim().length === 0 ||
+      !Array.isArray(parsed.ops)
+    ) {
+      return c.json({ error: "Push payload must include non-empty clientId and ops array" }, 400);
+    }
+
+    if (parsed.ops.length > MAX_SYNC_PUSH_BATCH_SIZE) {
+      return c.json(
+        { error: `Batch exceeds maximum of ${MAX_SYNC_PUSH_BATCH_SIZE} operations` },
+        400,
+      );
+    }
+
+    const clientId = parsed.clientId;
+    const ops: SyncOp[] = [];
+    for (const rawOp of parsed.ops) {
+      if (!isSyncOp(rawOp)) {
+        return c.json({ error: "Invalid or forbidden sync operation in batch" }, 400);
+      }
+      ops.push(rawOp);
+    }
+
+    const db = c.env.DB;
+    const nowMs = now();
+
+    // Load already-seen opIds for idempotency.
+    const seenOpSeq = new Map<string, number>();
+    const uniqueOpIds = Array.from(new Set(ops.map((o) => o.opId)));
+    if (uniqueOpIds.length > 0) {
+      const placeholders = uniqueOpIds.map(() => "?").join(", ");
+      const seenResult = await db
+        .prepare(`SELECT op_id, applied_seq FROM sync_ops_seen WHERE op_id IN (${placeholders})`)
+        .bind(...uniqueOpIds)
+        .all<{ op_id: string; applied_seq: number }>();
+      for (const row of seenResult.results ?? []) {
+        seenOpSeq.set(row.op_id, row.applied_seq);
+      }
+    }
+
+    // Track current entity state across the batch for deterministic LWW + intra-batch DAG validation.
+    const currentRows = new Map<string, SyncEntityRecord | undefined>();
+    const workspaceBranchEdges = new Map<string, Map<string, BranchEdgeLike>>();
+
+    const loadWorkspaceBranchEdges = async (
+      workspaceId: string,
+    ): Promise<Map<string, BranchEdgeLike>> => {
+      const cached = workspaceBranchEdges.get(workspaceId);
+      if (cached) {
+        return cached;
+      }
+      const res = await db
+        .prepare(
+          "SELECT id, source_node_id, target_node_id, kind, deleted_at FROM edges WHERE workspace_id = ? AND kind = 'branch' AND deleted_at IS NULL",
+        )
+        .bind(workspaceId)
+        .all<{
+          id: string;
+          source_node_id: string;
+          target_node_id: string;
+          kind: CanvasEdgeKind;
+          deleted_at: number | null;
+        }>();
+      const map = new Map<string, BranchEdgeLike>();
+      for (const row of res.results ?? []) {
+        map.set(row.id, {
+          sourceNodeId: row.source_node_id,
+          targetNodeId: row.target_node_id,
+          kind: row.kind,
+          deletedAt: row.deleted_at,
+        });
+      }
+      workspaceBranchEdges.set(workspaceId, map);
+      return map;
+    };
+
+    const accepted: SyncAcceptedOp[] = [];
+    const conflicts: SyncConflict[] = [];
+    const pendingWrites: Array<{ op: SyncOp; row: SyncEntityRecord }> = [];
+    const batchSeen = new Set<string>();
+
+    for (const op of ops) {
+      const previouslyAppliedSeq = seenOpSeq.get(op.opId);
+      if (previouslyAppliedSeq !== undefined) {
+        accepted.push({ opId: op.opId, seq: previouslyAppliedSeq });
+        continue;
+      }
+      if (batchSeen.has(op.opId)) {
+        continue;
+      }
+      batchSeen.add(op.opId);
+
+      const entityKey = `${op.entity}:${op.id}`;
+      let existing: SyncEntityRecord | undefined;
+      if (currentRows.has(entityKey)) {
+        existing = currentRows.get(entityKey);
+      } else {
+        existing = await loadExistingRow(db, op.entity, op.id);
+        currentRows.set(entityKey, existing);
+      }
+
+      // Normalize and validate payload BEFORE checking or applying writes.
+      let normalized: NormalizeResult<SyncEntityRecord>;
+      switch (op.entity) {
+        case "workspaces":
+          normalized = normalizeWorkspaceRow(
+            op,
+            clientId,
+            existing as SyncWorkspaceRecord | undefined,
+          );
+          break;
+        case "workspace_links":
+          normalized = normalizeWorkspaceLinkRow(
+            op,
+            clientId,
+            existing as SyncWorkspaceLinkRecord | undefined,
+          );
+          break;
+        case "nodes":
+          normalized = normalizeNodeRow(op, clientId, existing as SyncNodeRecord | undefined);
+          break;
+        case "edges":
+          normalized = normalizeEdgeRow(op, clientId, existing as SyncEdgeRecord | undefined);
+          break;
+        case "provider_profiles":
+          normalized = normalizeProviderProfileRow(
+            op,
+            clientId,
+            existing as SyncProviderProfileRecord | undefined,
+          );
+          break;
+      }
+
+      if (!normalized.ok) {
+        return c.json({ error: normalized.error, opId: op.opId }, 400);
+      }
+
+      // Deterministic LWW arbitration against current authoritative row.
+      if (existing !== undefined) {
+        const incomingWins = isIncomingLwwWinner(
+          { updatedAt: op.updatedAt, clientRev: op.clientRev, clientId },
+          {
+            updatedAt: existing.updated_at,
+            clientRev: existing.client_rev,
+            clientId: existing.client_id,
+          },
+        );
+        if (!incomingWins) {
+          conflicts.push({
+            opId: op.opId,
+            entity: op.entity,
+            serverRecord: existing,
+          });
+          continue;
+        }
+      }
+
+      // Enforce strict DAG acyclicity on active branch edges.
+      if (op.entity === "edges") {
+        const edgeRow = normalized.row as SyncEdgeRecord;
+        const activeBranches = await loadWorkspaceBranchEdges(edgeRow.workspace_id);
+
+        if (edgeRow.deleted_at !== null || edgeRow.kind !== "branch") {
+          activeBranches.delete(edgeRow.id);
+        } else {
+          const otherEdges: BranchEdgeLike[] = [];
+          for (const [edgeId, edge] of activeBranches) {
+            if (edgeId !== edgeRow.id) {
+              otherEdges.push(edge);
+            }
+          }
+          if (wouldCreateCycle(otherEdges, edgeRow.source_node_id, edgeRow.target_node_id)) {
+            return c.json(
+              { error: "Branch edge would create a cycle in workspace DAG", opId: op.opId },
+              400,
+            );
+          }
+          activeBranches.set(edgeRow.id, {
+            sourceNodeId: edgeRow.source_node_id,
+            targetNodeId: edgeRow.target_node_id,
+            kind: edgeRow.kind,
+            deletedAt: null,
+          });
+        }
+      }
+
+      currentRows.set(entityKey, normalized.row);
+      pendingWrites.push({ op, row: normalized.row });
+    }
+
+    if (pendingWrites.length === 0) {
+      const stateRow = await db
+        .prepare("SELECT last_seq FROM sync_state WHERE id = 1")
+        .first<{ last_seq: number }>();
+      return c.json(
+        {
+          serverSeq: stateRow?.last_seq ?? 0,
+          accepted,
+          conflicts,
+        },
+        200,
+      );
+    }
+
+    const statements: D1PreparedStatement[] = [];
+    const seqResultIndices: Array<{ opId: string; resultIndex: number }> = [];
+
+    for (const write of pendingWrites) {
+      statements.push(db.prepare("UPDATE sync_state SET last_seq = last_seq + 1 WHERE id = 1"));
+      statements.push(buildUpsertStatement(db, write.op.entity, write.row));
+      statements.push(
+        db
+          .prepare(
+            "INSERT OR IGNORE INTO sync_ops_seen (op_id, applied_seq, created_at) VALUES (?, (SELECT last_seq FROM sync_state WHERE id = 1), ?)",
+          )
+          .bind(write.op.opId, nowMs),
+      );
+      const seqIdx = statements.length;
+      statements.push(
+        db.prepare("SELECT applied_seq FROM sync_ops_seen WHERE op_id = ?").bind(write.op.opId),
+      );
+      seqResultIndices.push({ opId: write.op.opId, resultIndex: seqIdx });
+    }
+
+    const headSeqIdx = statements.length;
+    statements.push(db.prepare("SELECT last_seq FROM sync_state WHERE id = 1"));
+
+    const batchResults = await db.batch(statements);
+
+    for (const entry of seqResultIndices) {
+      const queryResult = batchResults[entry.resultIndex] as
+        | D1Result<{ applied_seq: number }>
+        | undefined;
+      const appliedSeq = queryResult?.results?.[0]?.applied_seq ?? 0;
+      accepted.push({ opId: entry.opId, seq: appliedSeq });
+    }
+
+    const headSeqResult = batchResults[headSeqIdx] as D1Result<{ last_seq: number }> | undefined;
+    const serverSeq = headSeqResult?.results?.[0]?.last_seq ?? 0;
+
+    return c.json(
+      {
+        serverSeq,
+        accepted,
+        conflicts,
+      },
+      200,
+    );
+  });
+
+  sync.get("/pull", async (c) => {
+    const rawCursor = c.req.query("cursor") ?? "0";
+    const rawLimit = c.req.query("limit") ?? String(DEFAULT_SYNC_PULL_LIMIT);
+
+    if (!/^\d+$/.test(rawCursor)) {
+      return c.json({ error: "cursor must be a non-negative integer" }, 400);
+    }
+    if (!/^\d+$/.test(rawLimit)) {
+      return c.json({ error: "limit must be a positive integer" }, 400);
+    }
+
+    const cursor = Number.parseInt(rawCursor, 10);
+    const limit = Number.parseInt(rawLimit, 10);
+    if (!Number.isSafeInteger(cursor) || cursor < 0) {
+      return c.json({ error: "cursor must be a non-negative safe integer" }, 400);
+    }
+    if (!Number.isSafeInteger(limit) || limit < 1 || limit > MAX_SYNC_PULL_LIMIT) {
+      return c.json(
+        { error: `limit must be an integer between 1 and ${MAX_SYNC_PULL_LIMIT}` },
+        400,
+      );
+    }
+
+    const db = c.env.DB;
+    const stateRow = await db
+      .prepare("SELECT last_seq, min_valid_seq FROM sync_state WHERE id = 1")
+      .first<{ last_seq: number; min_valid_seq: number }>();
+
+    const headSeq = stateRow?.last_seq ?? 0;
+    const minValidSeq = stateRow?.min_valid_seq ?? 0;
+
+    if (cursor < minValidSeq) {
+      return c.json({ resetRequired: true, headSeq }, 410);
+    }
+
+    const fetchLimit = limit + 1;
+    const tableQueries = SYNC_ENTITY_NAMES.map((table) =>
+      db
+        .prepare(`SELECT * FROM ${table} WHERE seq > ? AND seq <= ? ORDER BY seq ASC LIMIT ?`)
+        .bind(cursor, headSeq, fetchLimit),
+    );
+    const tableResults = await db.batch(tableQueries);
+
+    const merged: Array<{ entity: SyncEntityName; row: SyncEntityRecord }> = [];
+    for (let i = 0; i < SYNC_ENTITY_NAMES.length; i += 1) {
+      const entity = SYNC_ENTITY_NAMES[i];
+      if (!entity) {
+        continue;
+      }
+      const res = tableResults[i] as D1Result<SyncEntityRecord> | undefined;
+      for (const row of res?.results ?? []) {
+        merged.push({ entity, row });
+      }
+    }
+
+    merged.sort((a, b) => a.row.seq - b.row.seq);
+
+    const hasMore = merged.length > limit;
+    const page = hasMore ? merged.slice(0, limit) : merged;
+    const lastItem = page[page.length - 1];
+    const nextCursor = hasMore && lastItem ? lastItem.row.seq : Math.max(cursor, headSeq);
+
+    const changes = createEmptyChanges();
+    for (const item of page) {
+      switch (item.entity) {
+        case "workspaces":
+          changes.workspaces.push(item.row as SyncWorkspaceRecord);
+          break;
+        case "workspace_links":
+          changes.workspace_links.push(item.row as SyncWorkspaceLinkRecord);
+          break;
+        case "nodes":
+          changes.nodes.push(item.row as SyncNodeRecord);
+          break;
+        case "edges":
+          changes.edges.push(item.row as SyncEdgeRecord);
+          break;
+        case "provider_profiles":
+          changes.provider_profiles.push(item.row as SyncProviderProfileRecord);
+          break;
+      }
+    }
+
+    return c.json(
+      {
+        headSeq,
+        nextCursor,
+        hasMore,
+        changes,
+      },
+      200,
+    );
+  });
+
+  sync.get("/snapshot", async (c) => {
+    const db = c.env.DB;
+    const batchResults = await db.batch([
+      db.prepare("SELECT last_seq FROM sync_state WHERE id = 1"),
+      ...SYNC_ENTITY_NAMES.map((table) =>
+        db.prepare(
+          `SELECT * FROM ${table} WHERE deleted_at IS NULL AND seq <= (SELECT last_seq FROM sync_state WHERE id = 1) ORDER BY seq ASC`,
+        ),
+      ),
+    ]);
+
+    const stateResult = batchResults[0] as D1Result<{ last_seq: number }> | undefined;
+    const headSeq = stateResult?.results?.[0]?.last_seq ?? 0;
+
+    const changes: SyncEntityChanges = {
+      workspaces: ((batchResults[1] as D1Result<SyncWorkspaceRecord> | undefined)?.results ??
+        []) as SyncWorkspaceRecord[],
+      workspace_links: ((batchResults[2] as D1Result<SyncWorkspaceLinkRecord> | undefined)
+        ?.results ?? []) as SyncWorkspaceLinkRecord[],
+      nodes: ((batchResults[3] as D1Result<SyncNodeRecord> | undefined)?.results ??
+        []) as SyncNodeRecord[],
+      edges: ((batchResults[4] as D1Result<SyncEdgeRecord> | undefined)?.results ??
+        []) as SyncEdgeRecord[],
+      provider_profiles: ((batchResults[5] as D1Result<SyncProviderProfileRecord> | undefined)
+        ?.results ?? []) as SyncProviderProfileRecord[],
+    };
+
+    return c.json({ headSeq, changes }, 200);
+  });
+
+  return sync;
+}

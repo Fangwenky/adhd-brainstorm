@@ -1,0 +1,392 @@
+import { afterEach, describe, expect, it } from "vitest";
+import { type Bindings, createApp } from "../app.js";
+import { createTestD1Database, type TestD1Handle } from "../test/sqlite-d1.js";
+
+function extractCookieValue(setCookieHeader: string | null, name: string): string | null {
+  if (!setCookieHeader) {
+    return null;
+  }
+  const match = new RegExp(`(?:^|;\\s*)${name}=([^;]+)`).exec(setCookieHeader);
+  return match?.[1] ?? null;
+}
+
+describe("single-owner auth, CORS allowlist & security headers", () => {
+  const handles: TestD1Handle[] = [];
+
+  function setupTestEnv(overrides: Partial<Bindings> = {}, initialTimeMs = 1_700_000_000_000) {
+    const handle = createTestD1Database();
+    handles.push(handle);
+    let currentTime = initialTimeMs;
+    const app = createApp({ now: () => currentTime });
+    const env: Bindings = {
+      DB: handle.db,
+      ALLOWED_ORIGINS: "tauri://localhost,http://tauri.localhost",
+      ...overrides,
+    };
+    return {
+      app,
+      env,
+      handle,
+      advanceMs: (delta: number) => {
+        currentTime += delta;
+      },
+    };
+  }
+
+  afterEach(() => {
+    while (handles.length > 0) {
+      handles.pop()?.close();
+    }
+  });
+
+  it("reports status before and after setup without leaking secrets and blocks second setup", async () => {
+    const { app, env, handle } = setupTestEnv();
+
+    const beforeRes = await app.request("https://worker.example/api/auth/status", {}, env);
+    expect(beforeRes.status).toBe(200);
+    expect(await beforeRes.json()).toEqual({
+      initialized: false,
+      authenticated: false,
+      hasEnvPassword: false,
+    });
+    expect(beforeRes.headers.get("x-content-type-options")).toBe("nosniff");
+    expect(beforeRes.headers.get("referrer-policy")).toBe("no-referrer");
+    expect(beforeRes.headers.get("cache-control")).toBe("no-store");
+
+    // Atomic first-time setup (Web cookie mode)
+    const setupRes = await app.request(
+      "https://worker.example/api/auth/setup",
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ password: "my-strong-owner-password" }),
+      },
+      env,
+    );
+    expect(setupRes.status).toBe(201);
+    const setCookie = setupRes.headers.get("set-cookie");
+    expect(setCookie).toContain("ab_session=");
+    expect(setCookie).toContain("HttpOnly");
+    expect(setCookie).toContain("Secure");
+    expect(setCookie).toContain("SameSite=Lax");
+    expect(setCookie).toContain("Path=/");
+
+    // Verify stored PBKDF2-SHA256 hash format in D1 meta
+    const storedHashRow = handle.sqlite
+      .prepare("SELECT value FROM meta WHERE key = 'auth_password_hash'")
+      .get() as { value: string } | undefined;
+    expect(storedHashRow?.value).toMatch(
+      /^pbkdf2_sha256\$100000\$[A-Za-z0-9+/=]+\$[A-Za-z0-9+/=]+$/,
+    );
+
+    // Authenticated status via returned cookie
+    const cookieToken = extractCookieValue(setCookie, "ab_session");
+    expect(cookieToken).toBeTruthy();
+    const afterRes = await app.request(
+      "https://worker.example/api/auth/status",
+      { headers: { cookie: `ab_session=${cookieToken}` } },
+      env,
+    );
+    expect(afterRes.status).toBe(200);
+    expect(await afterRes.json()).toEqual({
+      initialized: true,
+      authenticated: true,
+      hasEnvPassword: false,
+    });
+
+    // Second setup attempt must be atomically rejected with 409
+    const secondSetup = await app.request(
+      "https://worker.example/api/auth/setup",
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ password: "attacker-override-password" }),
+      },
+      env,
+    );
+    expect(secondSetup.status).toBe(409);
+  });
+
+  it("rejects /setup when OWNER_PASSWORD is set and auto-hashes OWNER_PASSWORD on first login", async () => {
+    const { app, env, handle } = setupTestEnv({ OWNER_PASSWORD: "env-bootstrap-password" });
+
+    const statusRes = await app.request("https://worker.example/api/auth/status", {}, env);
+    expect(statusRes.status).toBe(200);
+    expect(await statusRes.json()).toEqual({
+      initialized: true,
+      authenticated: false,
+      hasEnvPassword: true,
+    });
+
+    const setupRes = await app.request(
+      "https://worker.example/api/auth/setup",
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ password: "cannot-overwrite-env" }),
+      },
+      env,
+    );
+    expect(setupRes.status).toBe(409);
+
+    // Desktop login bootstraps and auto-hashes OWNER_PASSWORD into D1
+    const loginRes = await app.request(
+      "https://worker.example/api/auth/login",
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ password: "env-bootstrap-password", client: "desktop" }),
+      },
+      env,
+    );
+    expect(loginRes.status).toBe(200);
+    const body = (await loginRes.json()) as { ok: boolean; token: string; expiresAt: number };
+    expect(body.ok).toBe(true);
+    expect(typeof body.token).toBe("string");
+    expect(body.expiresAt).toBeGreaterThan(1_700_000_000_000);
+
+    // Confirm hash persisted to D1 meta
+    const storedHashRow = handle.sqlite
+      .prepare("SELECT value FROM meta WHERE key = 'auth_password_hash'")
+      .get() as { value: string } | undefined;
+    expect(storedHashRow?.value).toMatch(/^pbkdf2_sha256\$100000\$/);
+
+    // Confirm Bearer token authenticates protected endpoints
+    const authStatus = await app.request(
+      "https://worker.example/api/auth/status",
+      { headers: { authorization: `Bearer ${body.token}` } },
+      env,
+    );
+    expect(await authStatus.json()).toEqual({
+      initialized: true,
+      authenticated: true,
+      hasEnvPassword: true,
+    });
+  });
+
+  it("enforces 5-attempt 60s brute-force lockout persisted in D1 and resets on valid login", async () => {
+    const { app, env, advanceMs } = setupTestEnv();
+
+    await app.request(
+      "https://worker.example/api/auth/setup",
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ password: "correct-horse-battery" }),
+      },
+      env,
+    );
+
+    // Attempts 1-4 fail with 401
+    for (let i = 0; i < 4; i += 1) {
+      const res = await app.request(
+        "https://worker.example/api/auth/login",
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ password: "wrong-password" }),
+        },
+        env,
+      );
+      expect(res.status).toBe(401);
+    }
+
+    // 5th consecutive failure triggers 60s 429 lockout
+    const fifth = await app.request(
+      "https://worker.example/api/auth/login",
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ password: "wrong-password" }),
+      },
+      env,
+    );
+    expect(fifth.status).toBe(429);
+    expect(fifth.headers.get("retry-after")).toBe("60");
+
+    // Even the correct password is rejected during the 60s lockout window
+    advanceMs(30_000);
+    const duringLockout = await app.request(
+      "https://worker.example/api/auth/login",
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ password: "correct-horse-battery" }),
+      },
+      env,
+    );
+    expect(duringLockout.status).toBe(429);
+    expect(Number(duringLockout.headers.get("retry-after"))).toBe(30);
+
+    // After 60s window expires, valid login succeeds and resets the failure counter
+    advanceMs(31_000);
+    const unlockedLogin = await app.request(
+      "https://worker.example/api/auth/login",
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ password: "correct-horse-battery" }),
+      },
+      env,
+    );
+    expect(unlockedLogin.status).toBe(200);
+
+    // Counter was reset: a single wrong password returns 401, not 429
+    const freshWrong = await app.request(
+      "https://worker.example/api/auth/login",
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ password: "wrong-password" }),
+      },
+      env,
+    );
+    expect(freshWrong.status).toBe(401);
+  });
+
+  it("increments token version on change-password and immediately revokes all older tokens", async () => {
+    const { app, env } = setupTestEnv();
+
+    const setupRes = await app.request(
+      "https://worker.example/api/auth/setup",
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ password: "initial-owner-pass", client: "desktop" }),
+      },
+      env,
+    );
+    const { token: oldToken1 } = (await setupRes.json()) as { token: string };
+
+    const loginRes = await app.request(
+      "https://worker.example/api/auth/login",
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ password: "initial-owner-pass", client: "desktop" }),
+      },
+      env,
+    );
+    const { token: oldToken2 } = (await loginRes.json()) as { token: string };
+
+    // Both old tokens work before password change
+    const beforeSync = await app.request(
+      "https://worker.example/api/sync/snapshot",
+      { headers: { authorization: `Bearer ${oldToken2}` } },
+      env,
+    );
+    expect(beforeSync.status).toBe(200);
+
+    // Wrong current password rejected
+    const badChange = await app.request(
+      "https://worker.example/api/auth/change-password",
+      {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: `Bearer ${oldToken1}`,
+        },
+        body: JSON.stringify({ currentPassword: "wrong", newPassword: "rotated-owner-pass" }),
+      },
+      env,
+    );
+    expect(badChange.status).toBe(401);
+
+    // Valid password change issues new token with incremented ver
+    const changeRes = await app.request(
+      "https://worker.example/api/auth/change-password",
+      {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: `Bearer ${oldToken1}`,
+        },
+        body: JSON.stringify({
+          currentPassword: "initial-owner-pass",
+          newPassword: "rotated-owner-pass",
+          client: "desktop",
+        }),
+      },
+      env,
+    );
+    expect(changeRes.status).toBe(200);
+    const { token: newToken } = (await changeRes.json()) as { token: string };
+
+    // All previously issued tokens immediately fail with 401
+    for (const staleToken of [oldToken1, oldToken2]) {
+      const staleRes = await app.request(
+        "https://worker.example/api/sync/snapshot",
+        { headers: { authorization: `Bearer ${staleToken}` } },
+        env,
+      );
+      expect(staleRes.status).toBe(401);
+    }
+
+    // New token works immediately
+    const newRes = await app.request(
+      "https://worker.example/api/sync/snapshot",
+      { headers: { authorization: `Bearer ${newToken}` } },
+      env,
+    );
+    expect(newRes.status).toBe(200);
+
+    // Logout clears session cookie
+    const logoutRes = await app.request(
+      "https://worker.example/api/auth/logout",
+      { method: "POST" },
+      env,
+    );
+    expect(logoutRes.status).toBe(200);
+    expect(logoutRes.headers.get("set-cookie")).toContain("Max-Age=0");
+  });
+
+  it("enforces exact CORS origin allowlist and never emits wildcard with credentials", async () => {
+    const { app, env } = setupTestEnv({
+      ALLOWED_ORIGINS: "tauri://localhost, http://tauri.localhost, *",
+    });
+
+    // Allowed Tauri preflight
+    const preflightAllowed = await app.request(
+      "https://worker.example/api/sync/pull",
+      {
+        method: "OPTIONS",
+        headers: { origin: "tauri://localhost" },
+      },
+      env,
+    );
+    expect(preflightAllowed.status).toBe(204);
+    expect(preflightAllowed.headers.get("access-control-allow-origin")).toBe("tauri://localhost");
+    expect(preflightAllowed.headers.get("access-control-allow-credentials")).toBe("true");
+    expect(preflightAllowed.headers.get("vary")).toContain("Origin");
+
+    // Allowed actual request
+    const actualAllowed = await app.request(
+      "https://worker.example/api/auth/status",
+      { headers: { origin: "http://tauri.localhost" } },
+      env,
+    );
+    expect(actualAllowed.status).toBe(200);
+    expect(actualAllowed.headers.get("access-control-allow-origin")).toBe("http://tauri.localhost");
+    expect(actualAllowed.headers.get("access-control-allow-credentials")).toBe("true");
+
+    // Disallowed cross-origin rejected even though "*" was present in ALLOWED_ORIGINS
+    const disallowedPreflight = await app.request(
+      "https://worker.example/api/auth/login",
+      {
+        method: "OPTIONS",
+        headers: { origin: "https://evil.example" },
+      },
+      env,
+    );
+    expect(disallowedPreflight.status).toBe(403);
+    expect(disallowedPreflight.headers.get("access-control-allow-origin")).toBeNull();
+
+    const disallowedRequest = await app.request(
+      "https://worker.example/api/auth/status",
+      { headers: { origin: "https://evil.example" } },
+      env,
+    );
+    expect(disallowedRequest.status).toBe(403);
+    expect(disallowedRequest.headers.get("access-control-allow-origin")).toBeNull();
+  });
+});

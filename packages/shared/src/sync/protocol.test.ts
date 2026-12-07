@@ -1,0 +1,191 @@
+import { describe, expect, it } from "vitest";
+import {
+  compareLwwStamp,
+  isCloudSafeProviderProfilePayload,
+  isIncomingLwwWinner,
+  isSyncEntityName,
+  isSyncOp,
+  isSyncPullResetResponse,
+  isSyncPullResponse,
+  isSyncPushRequest,
+  isSyncPushResponse,
+  isSyncSnapshotResponse,
+  MAX_SYNC_PUSH_BATCH_SIZE,
+  nextMonotonicTimestamp,
+} from "./protocol.js";
+
+describe("sync protocol deterministic LWW & contracts", () => {
+  it("orders LWW stamps deterministically by (updatedAt, clientRev, clientId)", () => {
+    expect(
+      compareLwwStamp(
+        { updatedAt: 200, clientRev: 1, clientId: "a" },
+        { updatedAt: 100, clientRev: 9, clientId: "z" },
+      ),
+    ).toBe(1);
+
+    expect(
+      compareLwwStamp(
+        { updatedAt: 200, clientRev: 3, clientId: "a" },
+        { updatedAt: 200, clientRev: 2, clientId: "z" },
+      ),
+    ).toBe(1);
+
+    expect(
+      compareLwwStamp(
+        { updatedAt: 200, clientRev: 3, clientId: "client-b" },
+        { updatedAt: 200, clientRev: 3, clientId: "client-a" },
+      ),
+    ).toBe(1);
+
+    expect(
+      compareLwwStamp(
+        { updatedAt: 200, clientRev: 3, clientId: "client-a" },
+        { updatedAt: 200, clientRev: 3, clientId: "client-a" },
+      ),
+    ).toBe(0);
+
+    expect(
+      isIncomingLwwWinner(
+        { updatedAt: 200, clientRev: 3, clientId: "client-a" },
+        { updatedAt: 200, clientRev: 3, clientId: "client-a" },
+      ),
+    ).toBe(false);
+    expect(
+      isIncomingLwwWinner(
+        { updatedAt: 200, clientRev: 4, clientId: "client-a" },
+        { updatedAt: 200, clientRev: 3, clientId: "client-z" },
+      ),
+    ).toBe(true);
+  });
+
+  it("computes strictly monotonic timestamps with safe finite-number handling", () => {
+    expect(nextMonotonicTimestamp(1000, 500)).toBe(1000);
+    expect(nextMonotonicTimestamp(1000, 1000)).toBe(1001);
+    expect(nextMonotonicTimestamp(950, 1000)).toBe(1001);
+    expect(nextMonotonicTimestamp(1000, null)).toBe(1000);
+    expect(nextMonotonicTimestamp(1000, undefined)).toBe(1000);
+    expect(nextMonotonicTimestamp(Number.NaN, 1000)).toBe(1001);
+    expect(nextMonotonicTimestamp(1000, Number.POSITIVE_INFINITY)).toBe(1000);
+  });
+
+  it("validates sync entity names, ops, push requests, and responses", () => {
+    expect(isSyncEntityName("workspaces")).toBe(true);
+    expect(isSyncEntityName("workspace_links")).toBe(true);
+    expect(isSyncEntityName("nodes")).toBe(true);
+    expect(isSyncEntityName("edges")).toBe(true);
+    expect(isSyncEntityName("provider_profiles")).toBe(true);
+    expect(isSyncEntityName("users")).toBe(false);
+
+    const validOp = {
+      opId: "op-1",
+      entity: "workspaces" as const,
+      id: "ws-1",
+      record: { title: "Focus" },
+      updatedAt: 1000,
+      clientRev: 1,
+      deletedAt: null,
+    };
+
+    expect(isSyncOp(validOp)).toBe(true);
+    expect(isSyncOp({ ...validOp, clientRev: 0 })).toBe(false);
+    expect(isSyncOp({ ...validOp, updatedAt: Number.NaN })).toBe(false);
+    expect(isSyncOp({ ...validOp, opId: "  " })).toBe(false);
+
+    expect(isSyncPushRequest({ clientId: "web-1", ops: [validOp] })).toBe(true);
+    expect(
+      isSyncPushRequest({
+        clientId: "web-1",
+        ops: Array.from({ length: MAX_SYNC_PUSH_BATCH_SIZE + 1 }, (_, i) => ({
+          ...validOp,
+          opId: `op-${i}`,
+        })),
+      }),
+    ).toBe(false);
+
+    expect(
+      isSyncPushResponse({
+        serverSeq: 5,
+        accepted: [{ opId: "op-1", seq: 5 }],
+        conflicts: [],
+      }),
+    ).toBe(true);
+
+    const emptyChanges = {
+      workspaces: [],
+      workspace_links: [],
+      nodes: [],
+      edges: [],
+      provider_profiles: [],
+    };
+    expect(
+      isSyncPullResponse({
+        headSeq: 10,
+        nextCursor: 10,
+        hasMore: false,
+        changes: emptyChanges,
+      }),
+    ).toBe(true);
+    expect(isSyncPullResetResponse({ resetRequired: true, headSeq: 10 })).toBe(true);
+    expect(isSyncSnapshotResponse({ headSeq: 10, changes: emptyChanges })).toBe(true);
+  });
+
+  it("rejects local_only and plaintext secret provider_profiles sync ops", () => {
+    const encrypted = JSON.stringify({ v: 1, salt: "c2FsdA==", iv: "aXY=", ct: "Y3Q=" });
+    const baseOp = {
+      opId: "op-p1",
+      entity: "provider_profiles" as const,
+      id: "prof-1",
+      record: {
+        name: "OpenAI",
+        adapter_kind: "openai_compat",
+        base_url: "https://api.openai.com/v1",
+        default_model: "gpt-4o-mini",
+        config_json: JSON.stringify({ temperature: 0.7 }),
+        encrypted_secret: encrypted,
+        sync_scope: "cloud",
+      },
+      updatedAt: 2000,
+      clientRev: 1,
+      deletedAt: null,
+    };
+
+    expect(isSyncOp(baseOp)).toBe(true);
+    expect(isCloudSafeProviderProfilePayload(baseOp.record)).toBe(true);
+
+    // Reject local_only in both snake_case and camelCase
+    expect(isSyncOp({ ...baseOp, record: { ...baseOp.record, sync_scope: "local_only" } })).toBe(
+      false,
+    );
+    expect(isSyncOp({ ...baseOp, record: { ...baseOp.record, syncScope: "local_only" } })).toBe(
+      false,
+    );
+
+    // Reject plaintext secrets at top-level or inside config_json
+    for (const secretField of ["apiKey", "api_key", "secret", "token", "accessToken", "password"]) {
+      expect(
+        isSyncOp({
+          ...baseOp,
+          record: { ...baseOp.record, [secretField]: "sk-live-secret" },
+        }),
+      ).toBe(false);
+    }
+
+    expect(
+      isSyncOp({
+        ...baseOp,
+        record: {
+          ...baseOp.record,
+          config_json: JSON.stringify({ apiKey: "sk-hidden-in-config" }),
+        },
+      }),
+    ).toBe(false);
+
+    // Reject unencrypted string in encrypted_secret
+    expect(
+      isSyncOp({
+        ...baseOp,
+        record: { ...baseOp.record, encrypted_secret: "sk-plaintext-pretending" },
+      }),
+    ).toBe(false);
+  });
+});

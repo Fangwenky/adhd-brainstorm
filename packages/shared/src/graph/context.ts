@@ -1,0 +1,621 @@
+import type { ContextMessage } from "../model/adapter.js";
+import type { CanvasEdge, CanvasEdgeKind, CanvasNode, TimelineTaskNode } from "../schema/domain.js";
+
+export const DEFAULT_MAX_ANCESTOR_DEPTH = 32;
+export const DEFAULT_MAX_CONTEXT_CHARS = 24_000;
+
+export interface BranchEdgeLike {
+  readonly sourceNodeId: string;
+  readonly targetNodeId: string;
+  readonly kind: CanvasEdgeKind;
+  readonly deletedAt?: number | null;
+}
+
+export interface PromptGraph {
+  readonly nodes: readonly CanvasNode[];
+  readonly edges: readonly CanvasEdge[];
+}
+
+export interface BuildPromptOptions {
+  maxDepth?: number;
+  maxContextChars?: number;
+  systemPrompt?: string;
+}
+
+type NodeRenderMode =
+  | { readonly kind: "full" }
+  | { readonly kind: "summary" }
+  | { readonly kind: "dropped" }
+  | { readonly kind: "excerpt"; readonly maxChars: number };
+
+const DEFAULT_EXCERPT_CHARS = 240;
+
+/**
+ * Checks whether adding a directed `branch` edge `sourceId -> targetId` would introduce a cycle.
+ *
+ * - Rejects self-loops (`sourceId === targetId`) and cycles of any length.
+ * - Ignores `kind === "cross_link"` edges and soft-deleted edges.
+ */
+export function wouldCreateCycle(
+  edges: readonly BranchEdgeLike[],
+  sourceId: string,
+  targetId: string,
+): boolean {
+  if (sourceId === targetId) {
+    return true;
+  }
+
+  const outgoing = new Map<string, string[]>();
+  for (const edge of edges) {
+    if (edge.kind !== "branch" || (edge.deletedAt !== null && edge.deletedAt !== undefined)) {
+      continue;
+    }
+    const targets = outgoing.get(edge.sourceNodeId);
+    if (targets) {
+      targets.push(edge.targetNodeId);
+    } else {
+      outgoing.set(edge.sourceNodeId, [edge.targetNodeId]);
+    }
+  }
+
+  const visited = new Set<string>();
+  const queue: string[] = [targetId];
+  let head = 0;
+
+  while (head < queue.length) {
+    const current = queue[head];
+    head += 1;
+    if (current === undefined) {
+      break;
+    }
+    if (current === sourceId) {
+      return true;
+    }
+    if (visited.has(current)) {
+      continue;
+    }
+    visited.add(current);
+    const nextNodes = outgoing.get(current);
+    if (nextNodes) {
+      for (const next of nextNodes) {
+        if (!visited.has(next)) {
+          queue.push(next);
+        }
+      }
+    }
+  }
+
+  return false;
+}
+
+function compareNodesDeterministic(a: CanvasNode, b: CanvasNode): number {
+  if (a.createdAt !== b.createdAt) {
+    return a.createdAt - b.createdAt;
+  }
+  if (a.id < b.id) {
+    return -1;
+  }
+  if (a.id > b.id) {
+    return 1;
+  }
+  return 0;
+}
+
+function escapeAttribute(value: string): string {
+  return value
+    .replace(/"/g, "'")
+    .replace(/[\r\n]+/g, " ")
+    .trim();
+}
+
+function formatHeadTailExcerpt(text: string, maxChars: number): string {
+  const trimmed = text.trim();
+  if (trimmed.length <= maxChars) {
+    return trimmed;
+  }
+  const marker = "\n…[已省略]…\n";
+  if (maxChars <= marker.length + 8) {
+    return `${trimmed.slice(0, Math.max(1, maxChars - 1))}…`;
+  }
+  const budget = maxChars - marker.length;
+  const headLen = Math.ceil(budget * 0.6);
+  const tailLen = budget - headLen;
+  return `${trimmed.slice(0, headLen)}${marker}${trimmed.slice(trimmed.length - tailLen)}`;
+}
+
+function formatTimelineBody(node: TimelineTaskNode): string {
+  const parts: string[] = [];
+  if (node.content.trim().length > 0) {
+    parts.push(node.content.trim());
+  }
+  if (node.timeline.items.length > 0) {
+    const itemLines = node.timeline.items.map(
+      (item) => `- [${item.status}] ${item.title} (${item.priority})`,
+    );
+    parts.push(itemLines.join("\n"));
+  } else if (parts.length === 0 && node.summary.trim().length > 0) {
+    parts.push(node.summary.trim());
+  }
+  return parts.join("\n");
+}
+
+function resolveNodeBody(node: CanvasNode, mode: NodeRenderMode): string {
+  const fullBody = node.kind === "timeline_task" ? formatTimelineBody(node) : node.content.trim();
+
+  if (mode.kind === "full") {
+    return fullBody;
+  }
+  if (mode.kind === "dropped") {
+    return "";
+  }
+  if (mode.kind === "excerpt") {
+    return formatHeadTailExcerpt(fullBody, mode.maxChars);
+  }
+  // mode.kind === "summary"
+  const summary = node.summary.trim();
+  if (summary.length > 0 && summary.length < fullBody.length) {
+    return `[摘要] ${summary}`;
+  }
+  return formatHeadTailExcerpt(fullBody, DEFAULT_EXCERPT_CHARS);
+}
+
+function resolveNodePrompt(node: CanvasNode, mode: NodeRenderMode): string {
+  if (node.kind !== "ai_branch") {
+    return "";
+  }
+  const prompt = node.prompt.trim();
+  if (mode.kind === "summary") {
+    return formatHeadTailExcerpt(prompt, DEFAULT_EXCERPT_CHARS);
+  }
+  if (mode.kind === "excerpt") {
+    return formatHeadTailExcerpt(prompt, Math.max(60, Math.floor(mode.maxChars * 0.35)));
+  }
+  return prompt;
+}
+
+function kahnTopologicalSort(
+  nodeIds: ReadonlySet<string>,
+  nodeById: ReadonlyMap<string, CanvasNode>,
+  parentsOf: ReadonlyMap<string, readonly string[]>,
+  childrenOf: ReadonlyMap<string, readonly string[]>,
+): CanvasNode[] {
+  const inDegree = new Map<string, number>();
+  const ready: CanvasNode[] = [];
+
+  for (const id of nodeIds) {
+    const parents = parentsOf.get(id) ?? [];
+    let deg = 0;
+    for (const parentId of parents) {
+      if (nodeIds.has(parentId)) {
+        deg += 1;
+      }
+    }
+    inDegree.set(id, deg);
+    if (deg === 0) {
+      const node = nodeById.get(id);
+      if (node) {
+        ready.push(node);
+      }
+    }
+  }
+
+  ready.sort(compareNodesDeterministic);
+  const ordered: CanvasNode[] = [];
+
+  while (ready.length > 0) {
+    const current = ready.shift();
+    if (!current) {
+      break;
+    }
+    ordered.push(current);
+
+    const children = childrenOf.get(current.id) ?? [];
+    let pushed = false;
+    for (const childId of children) {
+      if (!nodeIds.has(childId)) {
+        continue;
+      }
+      const nextDeg = (inDegree.get(childId) ?? 0) - 1;
+      inDegree.set(childId, nextDeg);
+      if (nextDeg === 0) {
+        const childNode = nodeById.get(childId);
+        if (childNode) {
+          ready.push(childNode);
+          pushed = true;
+        }
+      }
+    }
+    if (pushed) {
+      ready.sort(compareNodesDeterministic);
+    }
+  }
+
+  return ordered;
+}
+
+function collectReachableAncestors(
+  startIds: readonly string[],
+  allowedSet: ReadonlySet<string>,
+  parentsOf: ReadonlyMap<string, readonly string[]>,
+): Set<string> {
+  const result = new Set<string>();
+  const queue: string[] = [];
+  for (const id of startIds) {
+    if (allowedSet.has(id) && !result.has(id)) {
+      result.add(id);
+      queue.push(id);
+    }
+  }
+  let head = 0;
+  while (head < queue.length) {
+    const current = queue[head];
+    head += 1;
+    if (current === undefined) {
+      break;
+    }
+    const parents = parentsOf.get(current) ?? [];
+    for (const parentId of parents) {
+      if (allowedSet.has(parentId) && !result.has(parentId)) {
+        result.add(parentId);
+        queue.push(parentId);
+      }
+    }
+  }
+  return result;
+}
+
+function appendNormalTurn(
+  messages: ContextMessage[],
+  node: CanvasNode,
+  mode: NodeRenderMode,
+): void {
+  if (mode.kind === "dropped") {
+    return;
+  }
+  if (node.kind === "ai_branch") {
+    const prompt = resolveNodePrompt(node, mode);
+    const body = resolveNodeBody(node, mode);
+    if (prompt.length > 0) {
+      messages.push({ role: "user", content: prompt });
+    }
+    if (body.length > 0) {
+      messages.push({ role: "assistant", content: body });
+    }
+    return;
+  }
+
+  // note or timeline_task ancestor
+  const title = node.title.trim() || node.id;
+  const body = resolveNodeBody(node, mode);
+  const content =
+    body.length > 0 ? `[参考笔记/任务块: ${title}]\n${body}` : `[参考笔记/任务块: ${title}]`;
+  messages.push({ role: "user", content });
+}
+
+function formatNodeInsideBranch(node: CanvasNode, mode: NodeRenderMode): string | null {
+  if (mode.kind === "dropped") {
+    return null;
+  }
+  if (node.kind === "ai_branch") {
+    const prompt = resolveNodePrompt(node, mode);
+    const body = resolveNodeBody(node, mode);
+    const lines: string[] = [];
+    if (prompt.length > 0) {
+      lines.push(`[提问] ${prompt}`);
+    }
+    if (body.length > 0) {
+      lines.push(`[结论] ${body}`);
+    }
+    return lines.length > 0 ? lines.join("\n") : null;
+  }
+
+  const title = node.title.trim() || node.id;
+  const body = resolveNodeBody(node, mode);
+  return body.length > 0 ? `[参考笔记/任务块: ${title}]\n${body}` : `[参考笔记/任务块: ${title}]`;
+}
+
+function buildTargetUserMessage(targetNode: CanvasNode): ContextMessage {
+  if (targetNode.kind === "ai_branch") {
+    const prompt = targetNode.prompt;
+    if (targetNode.sourceSelection) {
+      return {
+        role: "user",
+        content: `> 针对上一节点中划选的片段：「${targetNode.sourceSelection.quote}」\n\n${prompt}`,
+      };
+    }
+    return { role: "user", content: prompt };
+  }
+
+  const body =
+    targetNode.kind === "timeline_task" ? formatTimelineBody(targetNode) : targetNode.content;
+  const content = body.trim().length > 0 ? body : targetNode.title;
+  return { role: "user", content };
+}
+
+function countMessageChars(messages: readonly ContextMessage[]): number {
+  let total = 0;
+  for (const msg of messages) {
+    total += msg.content.length;
+  }
+  return total;
+}
+
+/**
+ * Builds deterministic prompt messages for `targetNodeId` from the active `branch` DAG:
+ * - Collects reachable `branch` ancestors up to `maxDepth` (default 32), ignoring `cross_link` edges.
+ * - Runs Kahn topological sort (`createdAt ASC, id ASC`) so shared ancestors (LCA) appear strictly once.
+ * - Formats single-parent chains (including `note` / `timeline_task` references) and multi-parent
+ *   convergence merges (`<branch index="..." title="...">`).
+ * - Prepends `sourceSelection` anchor focus instruction on the target prompt when present.
+ * - Applies priority-ordered character budget trimming (default `maxContextChars = 24_000`),
+ *   downgrading intermediate ancestors first while preserving target prompt, quote, and direct parents.
+ */
+export function buildPromptMessages(
+  graph: PromptGraph,
+  targetNodeId: string,
+  options: BuildPromptOptions = {},
+): ContextMessage[] {
+  const maxDepth =
+    options.maxDepth !== undefined && Number.isFinite(options.maxDepth) && options.maxDepth >= 0
+      ? Math.floor(options.maxDepth)
+      : DEFAULT_MAX_ANCESTOR_DEPTH;
+  const maxContextChars =
+    options.maxContextChars !== undefined &&
+    Number.isFinite(options.maxContextChars) &&
+    options.maxContextChars > 0
+      ? Math.floor(options.maxContextChars)
+      : DEFAULT_MAX_CONTEXT_CHARS;
+
+  const nodeById = new Map<string, CanvasNode>();
+  for (const node of graph.nodes) {
+    if (node.deletedAt === null) {
+      nodeById.set(node.id, node);
+    }
+  }
+
+  const targetNode = nodeById.get(targetNodeId);
+  if (!targetNode) {
+    throw new RangeError(`Target node "${targetNodeId}" was not found or is deleted.`);
+  }
+
+  const parentsOf = new Map<string, string[]>();
+  const childrenOf = new Map<string, string[]>();
+
+  for (const edge of graph.edges) {
+    if (edge.kind !== "branch" || edge.deletedAt !== null) {
+      continue;
+    }
+    if (!nodeById.has(edge.sourceNodeId) || !nodeById.has(edge.targetNodeId)) {
+      continue;
+    }
+    if (edge.sourceNodeId === edge.targetNodeId) {
+      continue;
+    }
+
+    const pList = parentsOf.get(edge.targetNodeId);
+    if (pList) {
+      if (!pList.includes(edge.sourceNodeId)) {
+        pList.push(edge.sourceNodeId);
+      }
+    } else {
+      parentsOf.set(edge.targetNodeId, [edge.sourceNodeId]);
+    }
+
+    const cList = childrenOf.get(edge.sourceNodeId);
+    if (cList) {
+      if (!cList.includes(edge.targetNodeId)) {
+        cList.push(edge.targetNodeId);
+      }
+    } else {
+      childrenOf.set(edge.sourceNodeId, [edge.targetNodeId]);
+    }
+  }
+
+  // Reverse BFS from targetNodeId with maxDepth guard.
+  const depthFromTarget = new Map<string, number>([[targetNodeId, 0]]);
+  const ancestorIds = new Set<string>();
+  const bfsQueue: string[] = [targetNodeId];
+  let bfsHead = 0;
+
+  while (bfsHead < bfsQueue.length) {
+    const currentId = bfsQueue[bfsHead];
+    bfsHead += 1;
+    if (currentId === undefined) {
+      break;
+    }
+    const currentDepth = depthFromTarget.get(currentId) ?? 0;
+    if (currentDepth >= maxDepth) {
+      continue;
+    }
+    const parents = parentsOf.get(currentId) ?? [];
+    for (const parentId of parents) {
+      if (parentId === targetNodeId || depthFromTarget.has(parentId)) {
+        continue;
+      }
+      depthFromTarget.set(parentId, currentDepth + 1);
+      ancestorIds.add(parentId);
+      bfsQueue.push(parentId);
+    }
+  }
+
+  const directParentIds = (parentsOf.get(targetNodeId) ?? []).filter((id) => ancestorIds.has(id));
+  const directParents = directParentIds
+    .map((id) => nodeById.get(id))
+    .filter((node): node is CanvasNode => node !== undefined)
+    .sort(compareNodesDeterministic);
+  const directParentSet = new Set<string>(directParents.map((n) => n.id));
+
+  const isMerge = directParents.length >= 2;
+  const topoAncestors = kahnTopologicalSort(ancestorIds, nodeById, parentsOf, childrenOf);
+
+  // Partition into shared ancestors and disjoint parallel branches when merging (>= 2 direct parents).
+  let sharedOrdered: CanvasNode[] = topoAncestors;
+  const parallelBranches: Array<{ readonly parent: CanvasNode; readonly nodes: CanvasNode[] }> = [];
+
+  if (isMerge) {
+    const parentReachCounts = new Map<string, number>();
+    const branchAncestorSets = new Map<string, Set<string>>();
+
+    for (const parent of directParents) {
+      const reachable = collectReachableAncestors([parent.id], ancestorIds, parentsOf);
+      branchAncestorSets.set(parent.id, reachable);
+      for (const id of reachable) {
+        parentReachCounts.set(id, (parentReachCounts.get(id) ?? 0) + 1);
+      }
+    }
+
+    const sharedSet = new Set<string>();
+    for (const [id, count] of parentReachCounts) {
+      if (count >= 2) {
+        sharedSet.add(id);
+      }
+    }
+
+    sharedOrdered = topoAncestors.filter((node) => sharedSet.has(node.id));
+
+    for (const parent of directParents) {
+      const reachable = branchAncestorSets.get(parent.id);
+      if (!reachable) {
+        continue;
+      }
+      const exclusiveNodes = topoAncestors.filter(
+        (node) => reachable.has(node.id) && !sharedSet.has(node.id),
+      );
+      if (exclusiveNodes.length > 0) {
+        parallelBranches.push({ parent, nodes: exclusiveNodes });
+      }
+    }
+  }
+
+  // Classify ancestor protection tiers:
+  // Tier 2: direct parents (depth === 1)
+  // Tier 3: root nodes in ancestor subgraph (in-degree 0 inside ancestorIds, excluding direct parents)
+  // Tier 4: intermediate ancestors (trimmed first)
+  const rootAncestorIds = new Set<string>();
+  for (const node of topoAncestors) {
+    if (directParentSet.has(node.id)) {
+      continue;
+    }
+    const parentsInSubgraph = (parentsOf.get(node.id) ?? []).filter((pid) => ancestorIds.has(pid));
+    if (parentsInSubgraph.length === 0) {
+      rootAncestorIds.add(node.id);
+    }
+  }
+
+  const intermediateAncestors = topoAncestors
+    .filter((node) => !directParentSet.has(node.id) && !rootAncestorIds.has(node.id))
+    .sort((a, b) => {
+      const depthDiff = (depthFromTarget.get(b.id) ?? 0) - (depthFromTarget.get(a.id) ?? 0);
+      return depthDiff !== 0 ? depthDiff : compareNodesDeterministic(a, b);
+    });
+
+  const rootAncestors = topoAncestors
+    .filter((node) => rootAncestorIds.has(node.id))
+    .sort(compareNodesDeterministic);
+
+  const modes = new Map<string, NodeRenderMode>();
+  for (const node of topoAncestors) {
+    modes.set(node.id, { kind: "full" });
+  }
+
+  const targetMessage = buildTargetUserMessage(targetNode);
+  const systemMessage: ContextMessage | null =
+    options.systemPrompt && options.systemPrompt.trim().length > 0
+      ? { role: "system", content: options.systemPrompt }
+      : null;
+
+  const render = (): ContextMessage[] => {
+    const out: ContextMessage[] = [];
+    if (systemMessage) {
+      out.push(systemMessage);
+    }
+
+    for (const node of sharedOrdered) {
+      appendNormalTurn(out, node, modes.get(node.id) ?? { kind: "full" });
+    }
+
+    if (isMerge && parallelBranches.length > 0) {
+      const renderedBranches: string[] = [];
+      let branchIndex = 1;
+      for (const branch of parallelBranches) {
+        const blocks: string[] = [];
+        for (const node of branch.nodes) {
+          const formatted = formatNodeInsideBranch(node, modes.get(node.id) ?? { kind: "full" });
+          if (formatted) {
+            blocks.push(formatted);
+          }
+        }
+        if (blocks.length > 0) {
+          const title = escapeAttribute(branch.parent.title || branch.parent.id);
+          renderedBranches.push(
+            `<branch index="${branchIndex}" title="${title}">\n${blocks.join("\n\n")}\n</branch>`,
+          );
+          branchIndex += 1;
+        }
+      }
+      if (renderedBranches.length > 0) {
+        out.push({
+          role: "user",
+          content: `以下是需要你综合对比/汇聚的并行探索分支：\n${renderedBranches.join("\n")}`,
+        });
+      }
+    }
+
+    out.push(targetMessage);
+    return out;
+  };
+
+  let messages = render();
+  if (countMessageChars(messages) <= maxContextChars) {
+    return messages;
+  }
+
+  // Stage 1: Downgrade Tier 4 (intermediate ancestors) to summary/excerpt first.
+  for (const node of intermediateAncestors) {
+    modes.set(node.id, { kind: "summary" });
+    messages = render();
+    if (countMessageChars(messages) <= maxContextChars) {
+      return messages;
+    }
+  }
+
+  // Stage 2: Drop Tier 4 (intermediate ancestors) farthest/oldest first.
+  for (const node of intermediateAncestors) {
+    modes.set(node.id, { kind: "dropped" });
+    messages = render();
+    if (countMessageChars(messages) <= maxContextChars) {
+      return messages;
+    }
+  }
+
+  // Stage 3: Downgrade Tier 3 (root context) to summary/excerpt.
+  for (const node of rootAncestors) {
+    modes.set(node.id, { kind: "summary" });
+    messages = render();
+    if (countMessageChars(messages) <= maxContextChars) {
+      return messages;
+    }
+  }
+
+  // Stage 4: Drop Tier 3 (root context) if still over budget.
+  for (const node of rootAncestors) {
+    modes.set(node.id, { kind: "dropped" });
+    messages = render();
+    if (countMessageChars(messages) <= maxContextChars) {
+      return messages;
+    }
+  }
+
+  // Stage 5: Last resort — excerpt Tier 2 (direct parents) without ever trimming Tier 1 target prompt/quote.
+  if (directParents.length > 0 && countMessageChars(messages) > maxContextChars) {
+    const fixedChars = targetMessage.content.length + (systemMessage?.content.length ?? 0);
+    const availableForParents = Math.max(80, maxContextChars - fixedChars - 120);
+    const perParentBudget = Math.max(60, Math.floor(availableForParents / directParents.length));
+    for (const parent of directParents) {
+      modes.set(parent.id, { kind: "excerpt", maxChars: perParentBudget });
+    }
+    messages = render();
+  }
+
+  return messages;
+}
