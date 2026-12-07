@@ -127,7 +127,7 @@ function normalizeWorkspaceRow(
   if (op.deletedAt === null && title.trim().length === 0) {
     return { ok: false, error: "Workspace title must be non-empty" };
   }
-  const viewportRaw = rec.viewport_json ?? rec.viewport;
+  const viewportRaw = "viewport_json" in rec ? rec.viewport_json : rec.viewport;
   const viewportJson = asJsonObjectString(
     viewportRaw,
     existing?.viewport_json ?? '{"x":0,"y":0,"zoom":1}',
@@ -219,10 +219,13 @@ function normalizeNodeRow(
     return { ok: false, error: "Invalid node kind" };
   }
 
-  const parentId = asNullableString(rec.parent_id ?? rec.parentId, existing?.parent_id ?? null);
+  const parentId = asNullableString(
+    "parent_id" in rec ? rec.parent_id : rec.parentId,
+    existing?.parent_id ?? null,
+  );
 
   const sourceSelectionJson = asNullableJsonObjectString(
-    rec.source_selection_json ?? rec.sourceSelection,
+    "source_selection_json" in rec ? rec.source_selection_json : rec.sourceSelection,
     existing?.source_selection_json ?? null,
   );
   if (sourceSelectionJson === undefined) {
@@ -255,7 +258,7 @@ function normalizeNodeRow(
   }
 
   const timelineJson = asNullableJsonObjectString(
-    rec.timeline_json ?? rec.timeline,
+    "timeline_json" in rec ? rec.timeline_json : rec.timeline,
     existing?.timeline_json ?? null,
   );
   if (timelineJson === undefined) {
@@ -263,7 +266,7 @@ function normalizeNodeRow(
   }
 
   const aiMetaJson = asNullableJsonObjectString(
-    rec.ai_meta_json ?? rec.aiMeta,
+    "ai_meta_json" in rec ? rec.ai_meta_json : rec.aiMeta,
     existing?.ai_meta_json ?? null,
   );
   if (aiMetaJson === undefined) {
@@ -392,7 +395,7 @@ function normalizeProviderProfileRow(
     };
   }
 
-  const configRaw = rec.config_json ?? rec.config;
+  const configRaw = "config_json" in rec ? rec.config_json : rec.config;
   const configJson = asJsonObjectString(configRaw, existing?.config_json ?? "{}");
   if (configJson === null) {
     return { ok: false, error: "Invalid provider profile config_json" };

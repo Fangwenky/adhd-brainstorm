@@ -374,6 +374,9 @@ export function validateProxyTargetUrl(rawUrl: string): SsrfValidationResult {
   }
 
   const trimmedRaw = rawUrl.trim();
+  if (!/^https:\/\/[^/\\]/i.test(trimmedRaw)) {
+    return { ok: false, reason: "Only https:// target URLs are allowed" };
+  }
   const rawAuthority = extractRawAuthority(trimmedRaw);
   if (rawAuthority?.hasAtSign) {
     return { ok: false, reason: "Credentials or userinfo in target URL are forbidden" };

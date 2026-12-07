@@ -1176,4 +1176,177 @@ describe("local-first incremental sync API (/api/sync/*)", () => {
     const replayDupBody = (await replayDupRes.json()) as SyncPushResponse;
     expect(replayDupBody.accepted).toEqual([{ opId: "op-intra-win", seq: 1 }]);
   });
+
+  it("preserves explicit snake_case null clears on nullable node fields without falling back to existing values", async () => {
+    const { app, env, handle, authHeaders } = await setupAuthedApi();
+
+    // 1. Seed a node with non-null parent_id, height, source_selection_json, timeline_json, ai_meta_json
+    const seedRes = await app.request(
+      "https://worker.example/api/sync/push",
+      {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({
+          clientId: "client-a",
+          ops: [
+            {
+              opId: "op-node-null-seed",
+              entity: "nodes",
+              id: "node-nullable-1",
+              record: {
+                workspace_id: "ws-1",
+                kind: "ai_branch",
+                parent_id: "p1",
+                height: 420,
+                title: "Seeded Child",
+                source_selection_json: JSON.stringify({
+                  sourceNodeId: "p1",
+                  quote: "selected text",
+                  startOffset: 0,
+                  endOffset: 13,
+                }),
+                timeline_json: JSON.stringify({ status: "in_progress", priority: "high" }),
+                ai_meta_json: JSON.stringify({ model: "gpt-4o", tokens: 120 }),
+              },
+              updatedAt: 1000,
+              clientRev: 1,
+              deletedAt: null,
+            },
+          ],
+        }),
+      },
+      env,
+    );
+    expect(seedRes.status).toBe(200);
+    const seedBody = (await seedRes.json()) as SyncPushResponse;
+    expect(seedBody.accepted).toEqual([{ opId: "op-node-null-seed", seq: 1 }]);
+
+    // 2. Reparent to "p2" and explicitly clear source_selection_json via snake_case null
+    //    (must NOT fall back to existing source_selection_json referencing "p1" and 400!)
+    const reparentRes = await app.request(
+      "https://worker.example/api/sync/push",
+      {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({
+          clientId: "client-a",
+          ops: [
+            {
+              opId: "op-node-reparent-clear-sel",
+              entity: "nodes",
+              id: "node-nullable-1",
+              record: {
+                parent_id: "p2",
+                source_selection_json: null,
+              },
+              updatedAt: 2000,
+              clientRev: 2,
+              deletedAt: null,
+            },
+          ],
+        }),
+      },
+      env,
+    );
+    expect(reparentRes.status).toBe(200);
+    const reparentBody = (await reparentRes.json()) as SyncPushResponse;
+    expect(reparentBody.accepted).toEqual([{ opId: "op-node-reparent-clear-sel", seq: 2 }]);
+
+    const afterReparent = handle.sqlite
+      .prepare(
+        "SELECT parent_id, height, source_selection_json, timeline_json, ai_meta_json FROM nodes WHERE id = 'node-nullable-1'",
+      )
+      .get() as {
+      parent_id: string | null;
+      height: number | null;
+      source_selection_json: string | null;
+      timeline_json: string | null;
+      ai_meta_json: string | null;
+    };
+    expect(afterReparent.parent_id).toBe("p2");
+    expect(afterReparent.source_selection_json).toBeNull();
+    // Omitted nullable fields remain preserved
+    expect(afterReparent.height).toBe(420);
+    expect(afterReparent.timeline_json).toBe(
+      JSON.stringify({ status: "in_progress", priority: "high" }),
+    );
+    expect(afterReparent.ai_meta_json).toBe(JSON.stringify({ model: "gpt-4o", tokens: 120 }));
+
+    // 3. Clear all nullable columns via explicit snake_case null
+    const clearAllRes = await app.request(
+      "https://worker.example/api/sync/push",
+      {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({
+          clientId: "client-a",
+          ops: [
+            {
+              opId: "op-node-clear-all-nulls",
+              entity: "nodes",
+              id: "node-nullable-1",
+              record: {
+                parent_id: null,
+                height: null,
+                source_selection_json: null,
+                timeline_json: null,
+                ai_meta_json: null,
+              },
+              updatedAt: 3000,
+              clientRev: 3,
+              deletedAt: null,
+            },
+          ],
+        }),
+      },
+      env,
+    );
+    expect(clearAllRes.status).toBe(200);
+    const clearAllBody = (await clearAllRes.json()) as SyncPushResponse;
+    expect(clearAllBody.accepted).toEqual([{ opId: "op-node-clear-all-nulls", seq: 3 }]);
+
+    const afterClearAll = handle.sqlite
+      .prepare(
+        "SELECT parent_id, height, source_selection_json, timeline_json, ai_meta_json FROM nodes WHERE id = 'node-nullable-1'",
+      )
+      .get() as {
+      parent_id: string | null;
+      height: number | null;
+      source_selection_json: string | null;
+      timeline_json: string | null;
+      ai_meta_json: string | null;
+    };
+    expect(afterClearAll).toEqual({
+      parent_id: null,
+      height: null,
+      source_selection_json: null,
+      timeline_json: null,
+      ai_meta_json: null,
+    });
+
+    // 4. Explicit null on non-nullable JSON object field (viewport_json) is rejected with 400 rather than swallowed
+    const nullViewportRes = await app.request(
+      "https://worker.example/api/sync/push",
+      {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({
+          clientId: "client-a",
+          ops: [
+            {
+              opId: "op-ws-null-viewport",
+              entity: "workspaces",
+              id: "ws-null-vp",
+              record: { title: "Null VP", viewport_json: null },
+              updatedAt: 4000,
+              clientRev: 1,
+              deletedAt: null,
+            },
+          ],
+        }),
+      },
+      env,
+    );
+    expect(nullViewportRes.status).toBe(400);
+  });
 });
