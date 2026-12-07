@@ -506,4 +506,100 @@ describe("Phase 0 Spatial Prototype UI behaviors", () => {
 
     expect(violations).toEqual([]);
   });
+
+  it("places '追问分支', '另开问题', and new note cards with zero intersection against A, C, and all existing cards after cooldown and streaming", () => {
+    const offsetHeightSpy = vi
+      .spyOn(HTMLElement.prototype, "offsetHeight", "get")
+      .mockImplementation(function (this: HTMLElement) {
+        const kind = this.dataset?.nodeKind;
+        if (kind === "ai_branch") return 290;
+        if (kind === "note") return 200;
+        if (kind === "timeline_task") return 240;
+        return 24;
+      });
+
+    try {
+      render(<App initialWorkspaceId="ws-hub-0" />);
+
+      const readCardRects = () => {
+        const elements = Array.from(document.querySelectorAll<HTMLElement>("[data-node-id]"));
+        return elements.map((el) => {
+          const x = Number.parseFloat(el.style.left);
+          const y = Number.parseFloat(el.style.top);
+          const width = Number.parseFloat(el.style.width);
+          const height = el.offsetHeight;
+          return { id: el.dataset.nodeId ?? "", x, y, width, height };
+        });
+      };
+
+      const intersectionArea = (
+        a: { x: number; y: number; width: number; height: number },
+        b: { x: number; y: number; width: number; height: number },
+      ) => {
+        const dx = Math.min(a.x + a.width, b.x + b.width) - Math.max(a.x, b.x);
+        const dy = Math.min(a.y + a.height, b.y + b.height) - Math.max(a.y, b.y);
+        return dx > 0 && dy > 0 ? dx * dy : 0;
+      };
+
+      const initialIds = new Set(readCardRects().map((r) => r.id));
+      expect(initialIds.has("A")).toBe(true);
+      expect(initialIds.has("C")).toBe(true);
+
+      const cardBody = document.querySelector('[data-card-body-id="A"]');
+      const paragraph = cardBody?.querySelector("p") as Node;
+      expect(paragraph).toBeTruthy();
+
+      // 1. Trigger 「追问分支」 (parent = A)
+      mockBrowserSelection(paragraph, "启动阈值");
+      fireEvent.mouseUp(paragraph);
+      act(() => {
+        vi.advanceTimersByTime(140);
+      });
+      fireEvent.click(screen.getByRole("button", { name: /追问分支/ }));
+
+      // Advance past 600ms post-selection cooldown and streaming completion
+      act(() => {
+        vi.advanceTimersByTime(3000);
+      });
+
+      // 2. Trigger 「另开问题」 (parent = null, reference = A)
+      mockBrowserSelection(paragraph, "新奇事物");
+      fireEvent.mouseUp(paragraph);
+      act(() => {
+        vi.advanceTimersByTime(140);
+      });
+      fireEvent.click(screen.getByRole("button", { name: /另开问题/ }));
+
+      act(() => {
+        vi.advanceTimersByTime(3000);
+      });
+
+      // 3. Trigger 「+ 笔记」 (viewport-centered independent free note)
+      fireEvent.click(screen.getByRole("button", { name: "+ 笔记" }));
+      act(() => {
+        vi.advanceTimersByTime(700);
+      });
+
+      const allRects = readCardRects();
+      const newRects = allRects.filter((r) => !initialIds.has(r.id));
+      const newBranches = newRects.filter((r) => r.id.startsWith("branch-"));
+      const newNotes = newRects.filter((r) => r.id.startsWith("note-"));
+      expect(newBranches).toHaveLength(2);
+      expect(newNotes).toHaveLength(1);
+      expect(allRects.some((r) => r.id === "A")).toBe(true);
+      expect(allRects.some((r) => r.id === "C")).toBe(true);
+
+      for (const spawned of newRects) {
+        for (const other of allRects) {
+          if (spawned.id === other.id) continue;
+          expect(
+            intersectionArea(spawned, other),
+            `Spawned card ${spawned.id} (${spawned.x},${spawned.y},${spawned.width}x${spawned.height}) overlapped ${other.id} (${other.x},${other.y},${other.width}x${other.height})`,
+          ).toBe(0);
+        }
+      }
+    } finally {
+      offsetHeightSpy.mockRestore();
+    }
+  });
 });

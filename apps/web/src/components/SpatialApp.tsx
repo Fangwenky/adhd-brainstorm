@@ -11,6 +11,7 @@ import {
   createWorkspace,
   createWorkspaceLink,
   cycleTimelineTaskStatus,
+  DEFAULT_CARD_WIDTHS,
   deriveSummary,
   getBranchChildCount,
   MOTION_TOKENS,
@@ -33,6 +34,7 @@ import {
   computeReleaseVelocity,
   createCamera,
   fitBoundsToCamera,
+  type Point2D,
   type PointerSample,
   screenToWorld,
   stepCameraInertia,
@@ -58,6 +60,13 @@ import {
   PhysicsEngine,
   type PointerFieldState,
 } from "../canvas/physicsEngine.js";
+import {
+  CONSERVATIVE_CARD_HEIGHTS,
+  placeIndependentCard,
+  placeIndependentCards,
+  placeParentedBranches,
+  SPAWN_AI_BRANCH_WIDTH_PX,
+} from "../canvas/placement.js";
 import { OverPullController, PortalFlipController, type PortalMode } from "../canvas/portalFlip.js";
 import { buildMockAiAnswer, createDemoDataset, pickMockModel } from "../data/demoDataset.js";
 import { APP_METADATA } from "../health.js";
@@ -1833,11 +1842,22 @@ export function SpatialApp({ forceLab, initialWorkspaceId = null }: SpatialAppPr
     return `${prefix}-${idCounterRef.current}`;
   }, []);
 
+  const collectActivePhysicsTargets = useCallback((): Map<string, Point2D> => {
+    const overrides = new Map<string, Point2D>();
+    for (const pNode of wsPhysicsRef.current.getAllNodes()) {
+      if (pNode.avoiding) {
+        overrides.set(pNode.id, { x: pNode.avoidTargetX, y: pNode.avoidTargetY });
+      }
+    }
+    return overrides;
+  }, []);
+
   const spawnAiBranches = useCallback(
     (
       parentNodeId: string | null,
       prompts: string[],
       sourceSelection?: { quote: string; startOffset: number; endOffset: number },
+      referenceNodeId?: string | null,
     ) => {
       const wsId = activeWorkspaceIdRef.current;
       if (!wsId || prompts.length === 0) return;
@@ -1851,6 +1871,32 @@ export function SpatialApp({ forceLab, initialWorkspaceId = null }: SpatialAppPr
         ? getBranchChildCount(bundle.edges, parent.id)
         : bundle.nodes.length;
 
+      const positionOverrides = collectActivePhysicsTargets();
+      const { width: viewportWidth, height: viewportHeight } = viewportSizeRef.current;
+      const viewportCenter = screenToWorld(wsCamRef.current, viewportWidth / 2, viewportHeight / 2);
+
+      const positions = parent
+        ? placeParentedBranches({
+            parent,
+            existingNodes: bundle.nodes,
+            count: prompts.length,
+            measuredHeights: cardHeightsRef.current,
+            positionOverrides,
+            cardWidth: SPAWN_AI_BRANCH_WIDTH_PX,
+            cardHeight: CONSERVATIVE_CARD_HEIGHTS.ai_branch,
+          })
+        : placeIndependentCards({
+            existingNodes: bundle.nodes,
+            count: prompts.length,
+            cardKind: "ai_branch",
+            measuredHeights: cardHeightsRef.current,
+            positionOverrides,
+            referenceNodeId: referenceNodeId ?? null,
+            viewportCenter,
+            cardWidth: SPAWN_AI_BRANCH_WIDTH_PX,
+            cardHeight: CONSERVATIVE_CARD_HEIGHTS.ai_branch,
+          });
+
       const newNodes: AiBranchNode[] = [];
       const newEdges: CanvasEdge[] = [];
       const streamsToStart: Array<{ nodeId: string; text: string }> = [];
@@ -1859,8 +1905,7 @@ export function SpatialApp({ forceLab, initialWorkspaceId = null }: SpatialAppPr
 
       prompts.forEach((prompt, idx) => {
         const nodeId = nextId("branch");
-        const baseX = parent ? parent.x + parent.width + 96 : 120 + idx * 440;
-        const baseY = parent ? parent.y + (existingSiblingCount + idx - 0.5) * 240 : 80 + idx * 240;
+        const pos = positions[idx] ?? { x: 0, y: 0 };
 
         const selectionObj =
           parent && sourceSelection
@@ -1878,9 +1923,9 @@ export function SpatialApp({ forceLab, initialWorkspaceId = null }: SpatialAppPr
           id: nodeId,
           workspaceId: wsId,
           parentId: parent?.id ?? null,
-          x: baseX,
-          y: baseY,
-          width: 400,
+          x: pos.x,
+          y: pos.y,
+          width: SPAWN_AI_BRANCH_WIDTH_PX,
           prompt,
           content: "",
           summary: deriveSummary(prompt),
@@ -1908,10 +1953,10 @@ export function SpatialApp({ forceLab, initialWorkspaceId = null }: SpatialAppPr
 
         avoidanceRequests.push({
           candidateId: nodeId,
-          x: baseX,
-          y: baseY,
+          x: pos.x,
+          y: pos.y,
           width: branchNode.width,
-          height: 220,
+          height: CONSERVATIVE_CARD_HEIGHTS.ai_branch,
           transactionId: txId,
         });
       });
@@ -1941,7 +1986,7 @@ export function SpatialApp({ forceLab, initialWorkspaceId = null }: SpatialAppPr
         streamEngineRef.current.start(item.nodeId, item.text);
       }
     },
-    [nextId],
+    [collectActivePhysicsTargets, nextId],
   );
 
   const handleSelectionBarAction = useCallback(
@@ -1957,9 +2002,21 @@ export function SpatialApp({ forceLab, initialWorkspaceId = null }: SpatialAppPr
           endOffset: sel.endOffset,
         });
       } else if (action === "new") {
-        spawnAiBranches(null, [`围绕「${sel.quote}」另开一个独立视角`]);
+        spawnAiBranches(
+          null,
+          [`围绕「${sel.quote}」另开一个独立视角`],
+          undefined,
+          sel.sourceNodeId,
+        );
       } else if (action === "todo") {
         const taskTitle = sel.quote.slice(0, 28);
+        const { width: viewportWidth, height: viewportHeight } = viewportSizeRef.current;
+        const viewportCenter = screenToWorld(
+          wsCamRef.current,
+          viewportWidth / 2,
+          viewportHeight / 2,
+        );
+        const positionOverrides = collectActivePhysicsTargets();
         setWorkspaceContent((prev) => {
           const bundle = prev[wsId];
           if (!bundle) return prev;
@@ -1990,11 +2047,20 @@ export function SpatialApp({ forceLab, initialWorkspaceId = null }: SpatialAppPr
             };
           }
 
+          const position = placeIndependentCard({
+            existingNodes: bundle.nodes,
+            measuredHeights: cardHeightsRef.current,
+            positionOverrides,
+            cardKind: "timeline_task",
+            cardWidth: DEFAULT_CARD_WIDTHS.timeline_task,
+            referenceNodeId: sel.sourceNodeId,
+            viewportCenter,
+          });
           const newTimeline = createTimelineTaskNode({
             id: nextId("tl"),
             workspaceId: wsId,
-            x: 40,
-            y: 620,
+            x: position.x,
+            y: position.y,
             title: "行动待办 · 时间线",
             timeline: {
               items: [
@@ -2021,7 +2087,7 @@ export function SpatialApp({ forceLab, initialWorkspaceId = null }: SpatialAppPr
       window.getSelection()?.removeAllRanges();
       clearActiveSelection();
     },
-    [clearActiveSelection, nextId, spawnAiBranches],
+    [clearActiveSelection, collectActivePhysicsTargets, nextId, spawnAiBranches],
   );
 
   // Text selection detection inside AI card bodies
@@ -2213,13 +2279,23 @@ export function SpatialApp({ forceLab, initialWorkspaceId = null }: SpatialAppPr
   const handleCreateNote = useCallback(() => {
     const wsId = activeWorkspaceIdRef.current;
     if (!wsId) return;
+    const bundle = workspaceContentRef.current[wsId];
+    if (!bundle) return;
     const { width, height } = viewportSizeRef.current;
     const center = screenToWorld(wsCamRef.current, width / 2, height / 2);
+    const position = placeIndependentCard({
+      existingNodes: bundle.nodes,
+      measuredHeights: cardHeightsRef.current,
+      positionOverrides: collectActivePhysicsTargets(),
+      cardKind: "note",
+      cardWidth: DEFAULT_CARD_WIDTHS.note,
+      viewportCenter: center,
+    });
     const noteNode = createNoteNode({
       id: nextId("note"),
       workspaceId: wsId,
-      x: Math.round(center.x - 170),
-      y: Math.round(center.y - 80),
+      x: position.x,
+      y: position.y,
       title: "新自由笔记",
       content: "",
     });
@@ -2237,7 +2313,7 @@ export function SpatialApp({ forceLab, initialWorkspaceId = null }: SpatialAppPr
     selectedNodeIdRef.current = noteNode.id;
     setSelectedNodeId(noteNode.id);
     syncFrozenCards(performance.now());
-  }, [nextId, syncFrozenCards]);
+  }, [collectActivePhysicsTargets, nextId, syncFrozenCards]);
 
   const handleCreateTopic = useCallback(() => {
     const title = newTopicTitle.trim();
