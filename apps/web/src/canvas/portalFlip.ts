@@ -189,7 +189,11 @@ export class PortalFlipController {
     }
   }
 
-  startEnter(nodeId: string, nowMs: number): void {
+  startEnter(
+    nodeId: string,
+    nowMs: number,
+    options?: { readonly initialVelocity?: number; readonly skipPress?: boolean },
+  ): void {
     const safeNow = Number.isFinite(nowMs) ? nowMs : 0;
 
     if ((this.mode === "workspace" || this.mode === "entering") && this.activeNodeId === nodeId) {
@@ -212,9 +216,12 @@ export class PortalFlipController {
     this.mode = "entering";
     this.target = 1;
     this.progress = 0;
-    this.velocity = 0;
+    this.velocity =
+      options?.initialVelocity !== undefined && Number.isFinite(options.initialVelocity)
+        ? options.initialVelocity
+        : 0;
 
-    if (this.reducedMotion) {
+    if (this.reducedMotion || options?.skipPress) {
       this.pressActive = false;
       this.pressUntilMs = safeNow;
     } else {
@@ -366,6 +373,13 @@ export class PortalFlipController {
     nodeScreenRadius: number,
     viewportWidth: number,
     viewportHeight: number,
+    cardRect?: {
+      readonly x: number;
+      readonly y: number;
+      readonly w: number;
+      readonly h: number;
+      readonly r: number;
+    },
   ): PortalVisualState {
     const safeX = Number.isFinite(nodeScreenX) ? nodeScreenX : 0;
     const safeY = Number.isFinite(nodeScreenY) ? nodeScreenY : 0;
@@ -453,13 +467,32 @@ export class PortalFlipController {
       };
     }
 
-    // Default frozen Portal Flip: 0° -> +28° handed off to -28° -> 0° + circular portal anchored at node
+    // Default frozen Portal Flip: 0° -> +28° handed off to -28° -> 0°
+    // When `cardRect` is supplied (v0.1.1 floating document cards), portal expands from the card's
+    // rounded rectangle via `inset(... round r)`. Otherwise preserves circular portal fallback.
     const s = smoothstep(0.25, 1, p);
-    const screenDiag = Math.hypot(safeVw, safeVh);
-    const portalRadius = Math.max(
-      safeR * atlasDiveScale,
-      lerp(safeR, screenDiag, smoothstep(0.2, 0.9, p)),
-    );
+    let portalClipPath: string;
+    if (
+      cardRect &&
+      Number.isFinite(cardRect.x) &&
+      Number.isFinite(cardRect.y) &&
+      Number.isFinite(cardRect.w) &&
+      Number.isFinite(cardRect.h)
+    ) {
+      const top = clamp(cardRect.y, 0, safeVh) * (1 - p);
+      const right = clamp(safeVw - cardRect.x - cardRect.w, 0, safeVw) * (1 - p);
+      const bottom = clamp(safeVh - cardRect.y - cardRect.h, 0, safeVh) * (1 - p);
+      const left = clamp(cardRect.x, 0, safeVw) * (1 - p);
+      const radius = lerp(Number.isFinite(cardRect.r) ? Math.max(0, cardRect.r) : 10, 0, p);
+      portalClipPath = `inset(${top.toFixed(1)}px ${right.toFixed(1)}px ${bottom.toFixed(1)}px ${left.toFixed(1)}px round ${radius.toFixed(1)}px)`;
+    } else {
+      const screenDiag = Math.hypot(safeVw, safeVh);
+      const portalRadius = Math.max(
+        safeR * atlasDiveScale,
+        lerp(safeR, screenDiag, smoothstep(0.2, 0.9, p)),
+      );
+      portalClipPath = `circle(${portalRadius.toFixed(1)}px at ${safeX.toFixed(1)}px ${safeY.toFixed(1)}px)`;
+    }
 
     return {
       mode: this.mode,
@@ -472,7 +505,7 @@ export class PortalFlipController {
       workspaceRotateYDeg: -this.config.flipDeg * (1 - s),
       workspaceScale: 0.92 + 0.08 * s,
       atlasDiveScale,
-      portalClipPath: `circle(${portalRadius.toFixed(1)}px at ${safeX.toFixed(1)}px ${safeY.toFixed(1)}px)`,
+      portalClipPath,
       transformOrigin: origin,
       clearTransforms: false,
     };

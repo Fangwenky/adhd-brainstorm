@@ -15,6 +15,29 @@
   --r-note: 4px;
   --r-ctl: 8px;
   --r-pill: 999px;
+
+  /* v0.1.1 geometry tokens (screen pixels, zoom-invariant) */
+  --edge-w: 1px;
+  --edge-hot-w: 2.5px;
+  --band-in: 4px;
+  --band-out: 8px;
+  --magnet: 24px;
+  --line-w: 1.25px;
+  --line-hover-w: 2px;
+  --rubber-w: 1.5px;
+  --line-hit: 6px;
+  --x-size: 20px;
+  --x-hit: 14px;
+  --x-halo: 2px;
+  --doc-radius: 10px;
+  --doc-min-w: 148px;
+  --doc-max-w: 240px;
+  --doc-h: 64px;
+  --dive-start: 1.8;
+  --dive-commit: 2.4;
+  --dive-return-cap: 1.4;
+  --drift-amp: 1.5px;
+  --drift-freeze: 160px;
 }
 
 [data-theme="paper"] {
@@ -59,11 +82,15 @@
   --line-5: rgba(var(--ink-rgb), 0.48);
   --line-6: rgba(var(--ink-rgb), 0.8);
 
+  --link: rgba(var(--ink-rgb), 0.32);
+  --link-hover: rgba(var(--ink-rgb), 0.8);
+
   --tint-1: rgba(var(--ink-rgb), 0.04);
   --tint-2: rgba(var(--ink-rgb), 0.08);
   --tint-sel: rgba(var(--ink-rgb), 0.14);
   --bar-fill: rgba(var(--ink-rgb), 0.72);
 
   --shadow-lift: 0 1px 2px rgba(var(--ink-rgb), 0.06), 0 8px 24px rgba(var(--ink-rgb), 0.08);
+  --shadow-menu: 0 8px 24px rgba(var(--ink-rgb), 0.1);
   --shadow-selbar: 0 6px 20px rgba(var(--ink-rgb), 0.18);
 }

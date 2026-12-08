@@ -24,7 +24,12 @@ import {
   syncNodeRecordToCanvasNode,
   syncProviderProfileToDomain,
 } from "../adapters/storage.js";
-import { createDemoDataset, DEMO_SEED_TIMESTAMP, type DemoDataset } from "../data/demoDataset.js";
+import {
+  createDemoDataset,
+  DEMO_SEED_TIMESTAMP,
+  DEMO_WORKSPACE_AGE_DAYS,
+  type DemoDataset,
+} from "../data/demoDataset.js";
 
 export interface HydratedSpatialState {
   readonly isEmpty: boolean;
@@ -90,7 +95,12 @@ export function syncWorkspaceToDomain(
     // Keep defaults on malformed viewport_json.
   }
 
-  const ageDays = Math.max(0, (nowMs - record.updated_at) / (24 * 60 * 60 * 1000));
+  const demoAge =
+    record.updated_at === DEMO_SEED_TIMESTAMP ? DEMO_WORKSPACE_AGE_DAYS[record.id] : undefined;
+  const ageDays =
+    demoAge !== undefined
+      ? demoAge
+      : Math.max(0, (nowMs - record.updated_at) / (24 * 60 * 60 * 1000));
 
   return createWorkspace({
     id: record.id,
@@ -102,7 +112,7 @@ export function syncWorkspaceToDomain(
     pinned: record.pinned !== 0,
     viewport,
     hub,
-    cardCount: Math.max(1, activeNodeCount),
+    cardCount: Math.max(0, activeNodeCount),
     lastVisitedDaysAgo: Number.isFinite(ageDays) ? ageDays : 0,
     streaming: false,
     createdAt: record.created_at,
@@ -231,6 +241,52 @@ export function canvasEdgeToSyncInput(edge: CanvasEdge): SyncEntityWriteInput<"e
     updated_at: edge.updatedAt,
     deleted_at: edge.deletedAt,
   };
+}
+
+const LEGACY_DEMO_SATELLITE_ID_RE = /^ws-\d+-\d+$/;
+const LEGACY_WEAK_LINK_ID_RE = /^weak-link-\d+$/;
+
+/**
+ * v0.1.1 migration (Designer spec §2.2):
+ * Soft-deletes unedited legacy demo satellites (`ws-<i>-<j>` whose `updated_at === DEMO_SEED_TIMESTAMP`)
+ * and their associated links / legacy weak links while preserving any satellite the user touched.
+ */
+export async function migrateLegacyDemoSatellites(storage: StorageAdapter): Promise<number> {
+  const [activeWorkspaces, activeLinks] = await Promise.all([
+    storage.listEntities("workspaces"),
+    storage.listEntities("workspace_links"),
+  ]);
+
+  const removedWorkspaceIds = new Set<string>();
+  for (const ws of activeWorkspaces) {
+    if (
+      LEGACY_DEMO_SATELLITE_ID_RE.test(ws.id) &&
+      ws.updated_at === DEMO_SEED_TIMESTAMP &&
+      ws.deleted_at === null
+    ) {
+      removedWorkspaceIds.add(ws.id);
+    }
+  }
+
+  let deletedCount = 0;
+  for (const wsId of removedWorkspaceIds) {
+    await storage.deleteEntity("workspaces", wsId);
+    deletedCount += 1;
+  }
+
+  for (const link of activeLinks) {
+    const touchesRemoved =
+      removedWorkspaceIds.has(link.source_workspace_id) ||
+      removedWorkspaceIds.has(link.target_workspace_id);
+    const isLegacyWeakDemoLink =
+      LEGACY_WEAK_LINK_ID_RE.test(link.id) && link.updated_at === DEMO_SEED_TIMESTAMP;
+    if (touchesRemoved || isLegacyWeakDemoLink) {
+      await storage.deleteEntity("workspace_links", link.id);
+      deletedCount += 1;
+    }
+  }
+
+  return deletedCount;
 }
 
 export async function loadSpatialStateFromStorage(

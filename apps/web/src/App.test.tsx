@@ -78,25 +78,26 @@ describe("Phase 0 Spatial Prototype UI behaviors", () => {
     expect(screen.getByRole("complementary", { name: "手感实验调参面板" })).toBeTruthy();
   });
 
-  it("toggles Paper Light and Starfield Dark themes cleanly via document data-theme", () => {
+  it("toggles Paper Light and Starfield Dark themes cleanly via system ··· menu and document data-theme", () => {
     render(<App />);
     expect(document.documentElement.dataset.theme).toBe("paper");
 
-    const toggleBtn = screen.getByRole("button", { name: "纸白 / 星图" });
-    fireEvent.click(toggleBtn);
+    fireEvent.click(screen.getByRole("button", { name: "系统菜单" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: /主题/ }));
     expect(document.documentElement.dataset.theme).toBe("star");
 
-    fireEvent.click(screen.getByRole("button", { name: "星图 / 纸白" }));
+    fireEvent.click(screen.getByRole("button", { name: "系统菜单" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: /主题/ }));
     expect(document.documentElement.dataset.theme).toBe("paper");
   });
 
-  it("creates a new topic node in the Atlas macro overview", () => {
+  it("creates a new floating document-card canvas inline in the Atlas macro overview", () => {
     render(<App />);
 
-    fireEvent.click(screen.getByRole("button", { name: "+ 新主题" }));
-    const input = screen.getByRole("textbox", { name: "新主题名称" });
+    fireEvent.click(screen.getByRole("button", { name: "+ 新画布" }));
+    const input = screen.getByRole("textbox", { name: "新画布名称" });
     fireEvent.change(input, { target: { value: "具身认知实验" } });
-    fireEvent.click(screen.getByRole("button", { name: "创建" }));
+    fireEvent.keyDown(input, { key: "Enter" });
 
     expect(screen.getByRole("treeitem", { name: "具身认知实验" })).toBeTruthy();
   });
@@ -164,9 +165,12 @@ describe("Phase 0 Spatial Prototype UI behaviors", () => {
   it("runs concurrent mock streaming across multiple forked branches simultaneously", () => {
     render(<App initialWorkspaceId="ws-hub-0" />);
 
-    const cardA = document.querySelector('[data-node-id="A"]');
+    const cardA = document.querySelector('[data-node-id="A"]') as HTMLElement;
     expect(cardA).toBeTruthy();
-    const forkButton = Array.from(cardA?.querySelectorAll("button") ?? []).find((btn) =>
+    const moreBtn = cardA.querySelector('button[aria-label="卡片更多操作"]') as HTMLButtonElement;
+    expect(moreBtn).toBeTruthy();
+    fireEvent.click(moreBtn);
+    const forkButton = Array.from(cardA.querySelectorAll('[role="menuitem"]')).find((btn) =>
       btn.textContent?.includes("分叉 ×N"),
     );
     expect(forkButton).toBeTruthy();
