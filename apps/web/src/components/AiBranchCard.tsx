@@ -1,14 +1,20 @@
-import { type AiBranchNode, staggeredPhaseDelaySec } from "@adhd-brainstorm/shared";
+import {
+  AI_META_BOUNDS,
+  type AiBranchNode,
+  extractFallbackKeyPoints,
+  staggeredPhaseDelaySec,
+} from "@adhd-brainstorm/shared";
 import {
   type CSSProperties,
   memo,
   type PointerEvent,
-  type ReactNode,
   useCallback,
   useEffect,
+  useMemo,
   useRef,
   useState,
 } from "react";
+import { SafeMarkdown } from "./SafeMarkdown.js";
 
 export interface AnchorLinkTarget {
   readonly targetNodeId: string;
@@ -43,6 +49,11 @@ export interface AiBranchCardProps {
   readonly onSpawnFollowUps: (parentNodeId: string, prompts: string[]) => void;
   readonly onAbortStream: (nodeId: string) => void;
   readonly onRetryStream?: (nodeId: string, profileId?: string, model?: string) => void;
+  readonly onToggleCollapsed?: (nodeId: string, collapsed: boolean) => void;
+  readonly onUpdateKeyPoints?: (nodeId: string, keyPoints: string[]) => void;
+  readonly onSubmitDraftPrompt?: (nodeId: string, prompt: string) => void;
+  readonly onResendPrompt?: (nodeId: string, prompt: string) => void;
+  readonly onForkEditedPrompt?: (nodeId: string, prompt: string) => void;
   readonly onDeleteNode?: (nodeId: string) => void;
   readonly onMenuOpenChange?: (nodeId: string, open: boolean) => void;
   readonly onRegisterElement: (nodeId: string, element: HTMLDivElement | null) => void;
@@ -59,131 +70,6 @@ function isImeComposingEvent(e: {
       e.keyCode === 229 ||
       e.nativeEvent?.keyCode === 229,
   );
-}
-
-interface ParagraphSlice {
-  readonly key: string;
-  readonly text: string;
-  readonly startOffset: number;
-  readonly endOffset: number;
-  readonly isLast: boolean;
-}
-
-function splitParagraphsWithOffsets(nodeId: string, content: string): ParagraphSlice[] {
-  if (content.length === 0) {
-    return [{ key: `${nodeId}-offset-0`, text: "", startOffset: 0, endOffset: 0, isLast: true }];
-  }
-  const result: Array<{ text: string; startOffset: number; endOffset: number }> = [];
-  const separatorRegex = /\n{2,}/g;
-  let lastIndex = 0;
-  let match = separatorRegex.exec(content);
-  while (match !== null) {
-    result.push({
-      text: content.slice(lastIndex, match.index),
-      startOffset: lastIndex,
-      endOffset: match.index,
-    });
-    lastIndex = match.index + match[0].length;
-    match = separatorRegex.exec(content);
-  }
-  result.push({
-    text: content.slice(lastIndex),
-    startOffset: lastIndex,
-    endOffset: content.length,
-  });
-
-  return result.map((part, idx) => ({
-    key: `${nodeId}-offset-${part.startOffset}`,
-    text: part.text,
-    startOffset: part.startOffset,
-    endOffset: part.endOffset,
-    isLast: idx === result.length - 1,
-  }));
-}
-
-function renderParagraphWithAnchors(
-  para: ParagraphSlice,
-  anchors: readonly AnchorLinkTarget[],
-  exactMatchedIds: ReadonlySet<string>,
-  fallbackMatchedIds: Set<string>,
-  onJumpToNode: (nodeId: string) => void,
-  onHighlightEdge: (targetNodeId: string | null) => void,
-): ReactNode {
-  const { text, startOffset: paraStart, endOffset: paraEnd } = para;
-  if (anchors.length === 0 || text.length === 0) {
-    return text;
-  }
-
-  interface MatchSpan {
-    start: number;
-    end: number;
-    anchor: AnchorLinkTarget;
-  }
-
-  const matches: MatchSpan[] = [];
-  for (const anchor of anchors) {
-    if (
-      anchor.startOffset !== undefined &&
-      anchor.endOffset !== undefined &&
-      anchor.startOffset >= paraStart &&
-      anchor.endOffset <= paraEnd
-    ) {
-      const localStart = anchor.startOffset - paraStart;
-      const localEnd = anchor.endOffset - paraStart;
-      if (text.slice(localStart, localEnd) === anchor.quote) {
-        matches.push({ start: localStart, end: localEnd, anchor });
-        continue;
-      }
-    }
-
-    if (!exactMatchedIds.has(anchor.targetNodeId) && !fallbackMatchedIds.has(anchor.targetNodeId)) {
-      const idx = text.indexOf(anchor.quote);
-      if (idx >= 0) {
-        matches.push({ start: idx, end: idx + anchor.quote.length, anchor });
-        fallbackMatchedIds.add(anchor.targetNodeId);
-      }
-    }
-  }
-
-  if (matches.length === 0) {
-    return text;
-  }
-
-  matches.sort((a, b) => a.start - b.start);
-  const segments: ReactNode[] = [];
-  let cursor = 0;
-
-  for (const match of matches) {
-    if (match.start < cursor) {
-      continue;
-    }
-    if (match.start > cursor) {
-      segments.push(text.slice(cursor, match.start));
-    }
-    segments.push(
-      <button
-        key={`${match.anchor.targetNodeId}-${match.start}`}
-        type="button"
-        className="card__anchor"
-        data-anchor-to={match.anchor.targetNodeId}
-        onMouseEnter={() => onHighlightEdge(match.anchor.targetNodeId)}
-        onMouseLeave={() => onHighlightEdge(null)}
-        onClick={(e) => {
-          e.stopPropagation();
-          onJumpToNode(match.anchor.targetNodeId);
-        }}
-      >
-        {match.anchor.quote}
-        <sup>{match.anchor.anchorIndex}</sup>
-      </button>,
-    );
-    cursor = match.end;
-  }
-
-  if (cursor < text.length) {
-    segments.push(text.slice(cursor));
-  }
-  return segments;
 }
 
 export const AiBranchCard = memo(function AiBranchCard({
@@ -205,12 +91,23 @@ export const AiBranchCard = memo(function AiBranchCard({
   onSpawnFollowUps,
   onAbortStream,
   onRetryStream,
+  onToggleCollapsed,
+  onUpdateKeyPoints,
+  onSubmitDraftPrompt,
+  onResendPrompt,
+  onForkEditedPrompt,
   onDeleteNode,
   onMenuOpenChange,
   onRegisterElement,
 }: AiBranchCardProps) {
   const [composerMode, setComposerMode] = useState<"closed" | "single" | "fork">("closed");
   const [draftText, setDraftText] = useState("");
+  const [draftPrompt, setDraftPrompt] = useState(node.prompt);
+  const [editingPrompt, setEditingPrompt] = useState(false);
+  const [editedPrompt, setEditedPrompt] = useState(node.prompt);
+  const [editingKeyPoints, setEditingKeyPoints] = useState(false);
+  const [keyPointsDraft, setKeyPointsDraft] = useState("");
+  const [localCollapsed, setLocalCollapsed] = useState(node.collapsed);
   const [copied, setCopied] = useState(false);
   const [thinkingExpanded, setThinkingExpanded] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
@@ -218,7 +115,10 @@ export const AiBranchCard = memo(function AiBranchCard({
   const copyTimerRef = useRef<number | null>(null);
   const menuWrapRef = useRef<HTMLDivElement | null>(null);
   const composerInputRef = useRef<HTMLTextAreaElement | null>(null);
+  const promptEditorRef = useRef<HTMLTextAreaElement | null>(null);
+  const keyPointsEditorRef = useRef<HTMLTextAreaElement | null>(null);
 
+  const isDraft = node.aiMeta.status === "draft";
   const isStreaming = node.aiMeta.status === "streaming";
   const isQueued = node.aiMeta.status === "queued";
   const isActiveRun = isStreaming || isQueued;
@@ -227,6 +127,74 @@ export const AiBranchCard = memo(function AiBranchCard({
     node.aiMeta.status === "completed" ||
     node.aiMeta.status === "aborted" ||
     node.aiMeta.status === "error";
+  const isCollapsed = onToggleCollapsed ? node.collapsed : localCollapsed;
+  const hasCacheHit = (node.aiMeta.usage?.cacheReadInputTokens ?? 0) > 0;
+  const canEditPrompt = !isDraft && Boolean(onResendPrompt || onForkEditedPrompt);
+
+  const prevCollapsedRef = useRef(node.collapsed);
+  useEffect(() => {
+    if (node.collapsed !== prevCollapsedRef.current) {
+      prevCollapsedRef.current = node.collapsed;
+      setLocalCollapsed(node.collapsed);
+    }
+  }, [node.collapsed]);
+
+  const prevDraftPromptRef = useRef(node.prompt);
+  useEffect(() => {
+    if (isDraft && node.prompt !== prevDraftPromptRef.current) {
+      prevDraftPromptRef.current = node.prompt;
+      setDraftPrompt(node.prompt);
+    } else if (!isDraft) {
+      prevDraftPromptRef.current = node.prompt;
+    }
+  }, [isDraft, node.prompt]);
+
+  useEffect(() => {
+    if (editingPrompt) {
+      promptEditorRef.current?.focus();
+    }
+  }, [editingPrompt]);
+
+  useEffect(() => {
+    if (editingKeyPoints) {
+      keyPointsEditorRef.current?.focus();
+    }
+  }, [editingKeyPoints]);
+
+  const effectiveKeyPoints = useMemo(() => {
+    if (node.aiMeta.keyPoints && node.aiMeta.keyPoints.length > 0) {
+      return node.aiMeta.keyPoints;
+    }
+    if (node.content.trim().length > 0) {
+      return extractFallbackKeyPoints(node.content, 4);
+    }
+    return [];
+  }, [node.aiMeta.keyPoints, node.content]);
+
+  const keyedKeyPoints = useMemo(() => {
+    const counts = new Map<string, number>();
+    return effectiveKeyPoints.map((text) => {
+      const seen = counts.get(text) ?? 0;
+      counts.set(text, seen + 1);
+      return { key: `${node.id}-kp-${text}-${seen}`, text };
+    });
+  }, [effectiveKeyPoints, node.id]);
+
+  const answerCharCount = node.content.trim().length;
+
+  const setCollapsedState = useCallback(
+    (next: boolean) => {
+      if (next === false) {
+        setEditingKeyPoints(false);
+      }
+      if (onToggleCollapsed) {
+        onToggleCollapsed(node.id, next);
+      } else {
+        setLocalCollapsed(next);
+      }
+    },
+    [node.id, onToggleCollapsed],
+  );
 
   const closeMenu = useCallback(() => {
     setMenuOpen(false);
@@ -325,7 +293,7 @@ export const AiBranchCard = memo(function AiBranchCard({
         return;
       }
       const lower = e.key.toLowerCase();
-      if (lower === "f") {
+      if (lower === "f" && !isDraft) {
         e.preventDefault();
         closeMenu();
         setComposerMode("fork");
@@ -337,7 +305,16 @@ export const AiBranchCard = memo(function AiBranchCard({
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [closeMenu, handleCopy, isTerminal, node.id, onRetryStream, selected, shortcutsDisabled]);
+  }, [
+    closeMenu,
+    handleCopy,
+    isDraft,
+    isTerminal,
+    node.id,
+    onRetryStream,
+    selected,
+    shortcutsDisabled,
+  ]);
 
   const setArticleRef = useCallback(
     (el: HTMLElement | null) => {
@@ -355,25 +332,6 @@ export const AiBranchCard = memo(function AiBranchCard({
     ["--phase" as string]: `${phaseDelay.toFixed(3)}s`,
   };
 
-  const paragraphs = splitParagraphsWithOffsets(node.id, node.content);
-
-  const exactMatchedIds = new Set<string>();
-  for (const anchor of anchors) {
-    if (anchor.startOffset !== undefined && anchor.endOffset !== undefined) {
-      for (const para of paragraphs) {
-        if (anchor.startOffset >= para.startOffset && anchor.endOffset <= para.endOffset) {
-          const localStart = anchor.startOffset - para.startOffset;
-          const localEnd = anchor.endOffset - para.startOffset;
-          if (para.text.slice(localStart, localEnd) === anchor.quote) {
-            exactMatchedIds.add(anchor.targetNodeId);
-            break;
-          }
-        }
-      }
-    }
-  }
-  const fallbackMatchedIds = new Set<string>();
-
   const handleSubmitComposer = () => {
     const lines = draftText
       .split("\n")
@@ -389,17 +347,97 @@ export const AiBranchCard = memo(function AiBranchCard({
     onFocusChange(node.id, false);
   };
 
-  const statusText = isQueued
-    ? "排队中"
-    : isStreaming
-      ? "生成中"
-      : isError
-        ? "出错"
-        : node.aiMeta.status === "aborted"
-          ? "已停止"
-          : node.aiMeta.timestampLabel;
+  const handleSubmitDraft = useCallback(() => {
+    const trimmed = draftPrompt.trim();
+    if (trimmed.length === 0 || !onSubmitDraftPrompt) {
+      return;
+    }
+    onSubmitDraftPrompt(node.id, trimmed);
+    onFocusChange(node.id, false);
+  }, [draftPrompt, node.id, onFocusChange, onSubmitDraftPrompt]);
+
+  const startPromptEdit = useCallback(() => {
+    if (!canEditPrompt) {
+      return;
+    }
+    setEditedPrompt(node.prompt);
+    setEditingPrompt(true);
+    onFocusChange(node.id, true);
+  }, [canEditPrompt, node.id, node.prompt, onFocusChange]);
+
+  const cancelPromptEdit = useCallback(() => {
+    setEditingPrompt(false);
+    setEditedPrompt(node.prompt);
+    onFocusChange(node.id, false);
+  }, [node.id, node.prompt, onFocusChange]);
+
+  const submitInPlaceResend = useCallback(() => {
+    const trimmed = editedPrompt.trim();
+    if (trimmed.length === 0 || !onResendPrompt) {
+      return;
+    }
+    setEditingPrompt(false);
+    onFocusChange(node.id, false);
+    onResendPrompt(node.id, trimmed);
+  }, [editedPrompt, node.id, onFocusChange, onResendPrompt]);
+
+  const submitForkEdited = useCallback(() => {
+    const trimmed = editedPrompt.trim();
+    if (trimmed.length === 0 || !onForkEditedPrompt) {
+      return;
+    }
+    setEditingPrompt(false);
+    onFocusChange(node.id, false);
+    onForkEditedPrompt(node.id, trimmed);
+  }, [editedPrompt, node.id, onFocusChange, onForkEditedPrompt]);
+
+  const startKeyPointsEdit = useCallback(() => {
+    setKeyPointsDraft(effectiveKeyPoints.join("\n"));
+    setEditingKeyPoints(true);
+    onFocusChange(node.id, true);
+  }, [effectiveKeyPoints, node.id, onFocusChange]);
+
+  const cancelKeyPointsEdit = useCallback(() => {
+    setEditingKeyPoints(false);
+    onFocusChange(node.id, false);
+  }, [node.id, onFocusChange]);
+
+  const saveKeyPointsEdit = useCallback(() => {
+    if (!onUpdateKeyPoints) {
+      setEditingKeyPoints(false);
+      onFocusChange(node.id, false);
+      return;
+    }
+    const nextPoints = keyPointsDraft
+      .split("\n")
+      .map((line) => line.replace(/^[-*+•]\s*/, "").trim())
+      .filter((line) => line.length > 0)
+      .slice(0, AI_META_BOUNDS.maxKeyPoints)
+      .map((line) => line.slice(0, AI_META_BOUNDS.maxKeyPointChars));
+    onUpdateKeyPoints(node.id, nextPoints);
+    setEditingKeyPoints(false);
+    onFocusChange(node.id, false);
+  }, [keyPointsDraft, node.id, onFocusChange, onUpdateKeyPoints]);
+
+  const statusText = isDraft
+    ? node.aiMeta.timestampLabel || "草稿"
+    : isQueued
+      ? "排队中"
+      : isStreaming
+        ? "生成中"
+        : isError
+          ? "出错"
+          : node.aiMeta.status === "aborted"
+            ? "已停止"
+            : node.aiMeta.timestampLabel;
 
   const hasModels = Boolean(availableModels && availableModels.length > 0);
+  const showStreamingPointsInExpanded =
+    !isDraft &&
+    !isCollapsed &&
+    isActiveRun &&
+    answerCharCount === 0 &&
+    effectiveKeyPoints.length > 0;
 
   return (
     <article
@@ -407,9 +445,11 @@ export const AiBranchCard = memo(function AiBranchCard({
       data-node-id={node.id}
       data-node-kind="ai_branch"
       data-ai-status={node.aiMeta.status}
+      data-ai-collapsed={isCollapsed ? "true" : "false"}
       className={[
         "card",
         "card--ai",
+        isDraft ? "is-draft" : "",
         isActiveRun ? "is-streaming" : "",
         isError ? "is-error" : "",
         selected ? "is-selected" : "",
@@ -431,6 +471,7 @@ export const AiBranchCard = memo(function AiBranchCard({
             <span className="card__dot" aria-hidden="true" />
             <span>
               {node.aiMeta.model} · {statusText}
+              {hasCacheHit ? " · 已缓存" : ""}
             </span>
           </span>
         </div>
@@ -450,9 +491,114 @@ export const AiBranchCard = memo(function AiBranchCard({
           </button>
         ) : null}
 
-        <div className="card__question">{node.prompt}</div>
+        {isDraft ? (
+          <div className="card__draft-wrap" onPointerDown={(e) => e.stopPropagation()}>
+            <textarea
+              className="card__draft-input"
+              data-draft-prompt-input={node.id}
+              aria-label="输入 AI 问题"
+              value={draftPrompt}
+              placeholder="输入问题，⌘↵ 发送"
+              onFocus={() => onFocusChange(node.id, true)}
+              onBlur={() => onFocusChange(node.id, false)}
+              onChange={(e) => setDraftPrompt(e.target.value)}
+              onKeyDown={(e) => {
+                if (isImeComposingEvent(e)) {
+                  return;
+                }
+                if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
+                  e.preventDefault();
+                  handleSubmitDraft();
+                } else if (e.key === "Escape") {
+                  e.stopPropagation();
+                  onFocusChange(node.id, false);
+                  e.currentTarget.blur();
+                }
+              }}
+            />
+          </div>
+        ) : editingPrompt ? (
+          <div className="card__prompt-editor" onPointerDown={(e) => e.stopPropagation()}>
+            <textarea
+              ref={promptEditorRef}
+              className="card__prompt-input"
+              data-prompt-editor={node.id}
+              aria-label="编辑问题"
+              value={editedPrompt}
+              onFocus={() => onFocusChange(node.id, true)}
+              onBlur={() => onFocusChange(node.id, false)}
+              onChange={(e) => setEditedPrompt(e.target.value)}
+              onKeyDown={(e) => {
+                if (isImeComposingEvent(e)) {
+                  return;
+                }
+                if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
+                  e.preventDefault();
+                  submitInPlaceResend();
+                } else if (e.key === "Escape") {
+                  e.stopPropagation();
+                  cancelPromptEdit();
+                  e.currentTarget.blur();
+                }
+              }}
+            />
+            <div className="card__prompt-actions">
+              <button
+                type="button"
+                className="card__action-btn"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  cancelPromptEdit();
+                }}
+              >
+                取消
+              </button>
+              {onForkEditedPrompt ? (
+                <button
+                  type="button"
+                  className="card__action-btn"
+                  disabled={editedPrompt.trim().length === 0}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    submitForkEdited();
+                  }}
+                >
+                  分叉新答
+                </button>
+              ) : null}
+              {onResendPrompt ? (
+                <button
+                  type="button"
+                  className="card__action-btn card__action-btn--primary"
+                  disabled={editedPrompt.trim().length === 0}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    submitInPlaceResend();
+                  }}
+                >
+                  原地重发
+                </button>
+              ) : null}
+            </div>
+          </div>
+        ) : canEditPrompt ? (
+          <button
+            type="button"
+            className="card__question card__question--editable"
+            title="点击编辑问题"
+            onPointerDown={(e) => e.stopPropagation()}
+            onClick={(e) => {
+              e.stopPropagation();
+              startPromptEdit();
+            }}
+          >
+            {node.prompt}
+          </button>
+        ) : (
+          <div className="card__question">{node.prompt}</div>
+        )}
 
-        {thinking && thinking.trim().length > 0 ? (
+        {!isDraft && thinking && thinking.trim().length > 0 ? (
           <div className="card__thinking" onPointerDown={(e) => e.stopPropagation()}>
             <button
               type="button"
@@ -469,23 +615,147 @@ export const AiBranchCard = memo(function AiBranchCard({
           </div>
         ) : null}
 
-        <div className="card__body" data-card-body-id={node.id}>
-          {paragraphs.map((para) => (
-            <p key={para.key}>
-              {renderParagraphWithAnchors(
-                para,
-                anchors,
-                exactMatchedIds,
-                fallbackMatchedIds,
-                onJumpToNode,
-                onHighlightEdge,
-              )}
-              {para.isLast && isActiveRun ? (
-                <span className="card__caret" aria-hidden="true" />
-              ) : null}
-            </p>
-          ))}
-        </div>
+        {!isDraft && isCollapsed ? (
+          <div className="card__keypoints" data-card-keypoints={node.id}>
+            {editingKeyPoints ? (
+              <div className="card__keypoints-edit-wrap" onPointerDown={(e) => e.stopPropagation()}>
+                <textarea
+                  ref={keyPointsEditorRef}
+                  className="card__keypoints-editor"
+                  aria-label="编辑要点"
+                  value={keyPointsDraft}
+                  onFocus={() => onFocusChange(node.id, true)}
+                  onBlur={() => onFocusChange(node.id, false)}
+                  onChange={(e) => setKeyPointsDraft(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (isImeComposingEvent(e)) {
+                      return;
+                    }
+                    if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
+                      e.preventDefault();
+                      saveKeyPointsEdit();
+                    } else if (e.key === "Escape") {
+                      e.stopPropagation();
+                      cancelKeyPointsEdit();
+                      e.currentTarget.blur();
+                    }
+                  }}
+                />
+                <div className="card__prompt-actions">
+                  <button
+                    type="button"
+                    className="card__action-btn"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      cancelKeyPointsEdit();
+                    }}
+                  >
+                    取消
+                  </button>
+                  <button
+                    type="button"
+                    className="card__action-btn card__action-btn--primary"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      saveKeyPointsEdit();
+                    }}
+                  >
+                    保存要点
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <>
+                {keyedKeyPoints.length > 0 ? (
+                  <ul className="card__keypoints-list">
+                    {keyedKeyPoints.map((item, idx) => (
+                      <li key={item.key}>
+                        <span>{item.text}</span>
+                        {isActiveRun &&
+                        answerCharCount === 0 &&
+                        idx === keyedKeyPoints.length - 1 ? (
+                          <span className="card__caret" aria-hidden="true" />
+                        ) : null}
+                      </li>
+                    ))}
+                  </ul>
+                ) : isActiveRun ? (
+                  <div className="card__keypoints-streaming">
+                    <span className="card__caret" aria-hidden="true" />
+                  </div>
+                ) : null}
+
+                {!isActiveRun && onUpdateKeyPoints ? (
+                  <button
+                    type="button"
+                    className="card__keypoints-edit-btn"
+                    onPointerDown={(e) => e.stopPropagation()}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      startKeyPointsEdit();
+                    }}
+                  >
+                    编辑要点
+                  </button>
+                ) : null}
+              </>
+            )}
+
+            <button
+              type="button"
+              className="card__expand-toggle"
+              disabled={isActiveRun && answerCharCount === 0}
+              onPointerDown={(e) => e.stopPropagation()}
+              onClick={(e) => {
+                e.stopPropagation();
+                setCollapsedState(false);
+              }}
+            >
+              {isActiveRun && answerCharCount === 0
+                ? "完整回答生成中…"
+                : `展开完整回答 · ${answerCharCount.toLocaleString("en-US")} 字`}
+            </button>
+          </div>
+        ) : !isDraft ? (
+          <>
+            {showStreamingPointsInExpanded ? (
+              <div className="card__keypoints" data-card-keypoints={node.id}>
+                <ul className="card__keypoints-list">
+                  {keyedKeyPoints.map((item, idx) => (
+                    <li key={`live-${item.key}`}>
+                      <span>{item.text}</span>
+                      {idx === keyedKeyPoints.length - 1 ? (
+                        <span className="card__caret" aria-hidden="true" />
+                      ) : null}
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            ) : null}
+            <div className="card__body" data-card-body-id={node.id}>
+              <SafeMarkdown
+                content={node.content}
+                anchors={anchors}
+                showCaret={isActiveRun && !showStreamingPointsInExpanded}
+                onJumpToNode={onJumpToNode}
+                onHighlightEdge={onHighlightEdge}
+              />
+            </div>
+            {!isActiveRun && (effectiveKeyPoints.length > 0 || answerCharCount > 0) ? (
+              <button
+                type="button"
+                className="card__expand-toggle"
+                onPointerDown={(e) => e.stopPropagation()}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setCollapsedState(true);
+                }}
+              >
+                收起为要点
+              </button>
+            ) : null}
+          </>
+        ) : null}
 
         {isError ? (
           <div className="card__error-line" role="status">
@@ -505,13 +775,26 @@ export const AiBranchCard = memo(function AiBranchCard({
           </div>
         ) : null}
 
-        {/* Strict v0.1.1 2-button footer: [追问 / 停止] + [···] */}
+        {/* Strict 2-button footer: [发送 ⌘↵ / 追问 / 停止] + [···] */}
         <div
           ref={menuWrapRef}
           className={`card__foot ${menuOpen ? "is-open" : ""}`}
           data-card-footer={node.id}
         >
-          {isActiveRun ? (
+          {isDraft ? (
+            <button
+              type="button"
+              className="card__action-btn card__action-btn--primary"
+              disabled={draftPrompt.trim().length === 0 || !onSubmitDraftPrompt}
+              onPointerDown={(e) => e.stopPropagation()}
+              onClick={(e) => {
+                e.stopPropagation();
+                handleSubmitDraft();
+              }}
+            >
+              发送 ⌘↵
+            </button>
+          ) : isActiveRun ? (
             <button
               type="button"
               className="card__action-btn"
@@ -567,6 +850,7 @@ export const AiBranchCard = memo(function AiBranchCard({
                 type="button"
                 role="menuitem"
                 className="popover-menu__item"
+                disabled={isDraft}
                 onClick={(e) => {
                   e.stopPropagation();
                   closeMenu();
@@ -714,7 +998,7 @@ export const AiBranchCard = memo(function AiBranchCard({
       </div>
 
       <div className="card__mid" aria-hidden="true">
-        <div className="card__mid-title">{node.prompt}</div>
+        <div className="card__mid-title">{node.prompt || "新建 AI 问答"}</div>
         <div className="card__mid-summary">
           {node.summary}
           {childCount > 0 ? ` · ${childCount} 分支` : ""}

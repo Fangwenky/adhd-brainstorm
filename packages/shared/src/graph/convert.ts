@@ -535,11 +535,17 @@ function cloneTimelineTask(timeline: TimelineTask): TimelineTask {
 }
 
 function cloneAiNodeMeta(meta: AiNodeMeta): AiNodeMeta {
-  const normalizedStatus: AiNodeMeta["status"] =
-    meta.status === "queued" || meta.status === "streaming" ? "aborted" : meta.status;
+  const wasTransient = meta.status === "queued" || meta.status === "streaming";
+  const normalizedStatus: AiNodeMeta["status"] = wasTransient ? "aborted" : meta.status;
+  const trimmedLabel = meta.timestampLabel.trim();
+  const normalizedTimestampLabel =
+    wasTransient && (trimmedLabel === "生成中" || trimmedLabel === "排队中" || trimmedLabel === "")
+      ? "已停止"
+      : meta.timestampLabel;
   return {
     ...meta,
     status: normalizedStatus,
+    timestampLabel: normalizedTimestampLabel,
     ...(meta.keyPoints !== undefined ? { keyPoints: [...meta.keyPoints] } : {}),
     ...(meta.usage !== undefined ? { usage: { ...meta.usage } } : {}),
   };
@@ -552,6 +558,21 @@ function timelineItemsMatch(
   return (
     a.length === b.length &&
     a.every((item, idx) => item.title === b[idx]?.title && item.status === b[idx]?.status)
+  );
+}
+
+function timelineItemsMatchFull(
+  a: readonly TimelineTaskItem[],
+  b: readonly TimelineTaskItem[],
+): boolean {
+  return (
+    a.length === b.length &&
+    a.every(
+      (item, idx) =>
+        item.title === b[idx]?.title &&
+        item.status === b[idx]?.status &&
+        item.priority === b[idx]?.priority,
+    )
   );
 }
 
@@ -809,21 +830,35 @@ export function convertNodeKind<K extends CanvasNodeKind>(
   if (targetKind === "table") {
     let table: TableData;
     if (preservedTable !== undefined) {
-      // Restore preserved sidecar losslessly unless text content was explicitly modified while in note/ai_branch.
-      const serializedPreserved = serializeTableToMarkdown(preservedTable).trim();
-      const currentTrimmed = node.content.trim();
-      const projectedFromText = currentTrimmed.length > 0 ? buildTableFromText(node.content) : null;
-      const isUnmodifiedText =
-        node.kind === "timeline_task" ||
-        currentTrimmed.length === 0 ||
-        currentTrimmed === serializedPreserved ||
-        (projectedFromText !== null &&
-          (tablesStructurallyEqual(preservedTable, projectedFromText) ||
-            tableValuesEqual(preservedTable, projectedFromText)));
+      if (node.kind === "timeline_task") {
+        // Restore preserved table sidecar losslessly ONLY if timeline items were not edited relative
+        // to the preserved table (or the timeline-derived table).
+        const projectedTimelineFromPreservedTable = buildTimelineFromNode(
+          { ...node, kind: "table", table: preservedTable } as TableNode,
+          node.timeline.startAt,
+        );
+        const projectedTableFromTimeline = buildTableFromTimeline(node.timeline);
+        const isUnmodifiedTimeline =
+          timelineItemsMatchFull(node.timeline.items, projectedTimelineFromPreservedTable.items) ||
+          tableValuesEqual(preservedTable, projectedTableFromTimeline);
+        table = isUnmodifiedTimeline ? preservedTable : projectedTableFromTimeline;
+      } else {
+        // Restore preserved sidecar losslessly unless text content was explicitly modified while in note/ai_branch.
+        const serializedPreserved = serializeTableToMarkdown(preservedTable).trim();
+        const currentTrimmed = node.content.trim();
+        const projectedFromText =
+          currentTrimmed.length > 0 ? buildTableFromText(node.content) : null;
+        const isUnmodifiedText =
+          currentTrimmed.length === 0 ||
+          currentTrimmed === serializedPreserved ||
+          (projectedFromText !== null &&
+            (tablesStructurallyEqual(preservedTable, projectedFromText) ||
+              tableValuesEqual(preservedTable, projectedFromText)));
 
-      table = isUnmodifiedText
-        ? preservedTable
-        : (projectedFromText ?? buildTableFromText(node.content));
+        table = isUnmodifiedText
+          ? preservedTable
+          : (projectedFromText ?? buildTableFromText(node.content));
+      }
     } else if (node.kind === "timeline_task") {
       table = buildTableFromTimeline(node.timeline);
     } else {
@@ -853,7 +888,12 @@ export function convertNodeKind<K extends CanvasNodeKind>(
   let timeline: TimelineTask;
   if (preservedTimeline !== undefined) {
     if (node.kind === "table") {
-      timeline = preservedTimeline;
+      const projectedTableFromPreserved = buildTableFromTimeline(preservedTimeline);
+      const projectedTimelineFromCurrent = buildTimelineFromNode(node, preservedTimeline.startAt);
+      const isUnmodifiedTable =
+        tableValuesEqual(node.table, projectedTableFromPreserved) ||
+        timelineItemsMatchFull(projectedTimelineFromCurrent.items, preservedTimeline.items);
+      timeline = isUnmodifiedTable ? preservedTimeline : buildTimelineFromNode(node, updatedAt);
     } else {
       const currentTrimmed = node.content.trim();
       const serializedChecklist = serializeTimelineToChecklist(preservedTimeline).trim();

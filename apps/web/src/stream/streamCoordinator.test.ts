@@ -370,7 +370,10 @@ describe("StreamCoordinator concurrent orchestration", () => {
 
     expect(capturedMessages).toHaveLength(1);
     const msgs = capturedMessages[0] ?? [];
-    expect(msgs[0]).toEqual({ role: "system", content: "Synthesize thoughtfully." });
+    expect(msgs[0]?.role).toBe("system");
+    expect(msgs[0]?.content).toContain("<!--POINTS-->");
+    expect(msgs[0]?.content).toContain("<!--DETAIL-->");
+    expect(msgs[0]?.content).toContain("Synthesize thoughtfully.");
     // Shared LCA `root` must appear strictly ONCE across the entire message list
     const rootOccurrences = msgs.filter((m) => m.content.includes("What is our core goal?")).length;
     expect(rootOccurrences).toBe(1);
@@ -1382,5 +1385,167 @@ describe("StreamCoordinator concurrent orchestration", () => {
     const abortMeta = parseStoredAiNodeMeta(persistedAbort?.ai_meta_json ?? null);
     expect(abortMeta.status).toBe("aborted");
     expect(abortMeta.timestampLabel).toBe("15:29");
+  });
+
+  it("[v0.2-M2] streams Plan-A keyPoints incrementally with zero marker flicker, persists clean Markdown + usage.cacheReadInputTokens, degrades on FallbackRaw, and respects keyPointsSource === 'manual'", async () => {
+    const storage = new MemoryStorage({ clientId: "client-plan-a" });
+    await storage.putEntity(
+      "provider_profiles",
+      makeProfile("p-ant", "anthropic", "claude-sonnet"),
+    );
+    await storage.putEntity("nodes", makeNode("n-plan-a", { prompt: "Explain Plan-A" }), {
+      skipOutbox: true,
+    });
+    await storage.putEntity("nodes", makeNode("n-fallback", { prompt: "Ignore markers" }), {
+      skipOutbox: true,
+    });
+    await storage.putEntity(
+      "nodes",
+      makeNode("n-manual", {
+        prompt: "Original prompt",
+        content: "Old answer",
+        ai_meta_json: JSON.stringify({
+          providerId: "p-ant",
+          model: "claude-sonnet",
+          status: "completed",
+          timestampLabel: "10:00",
+          keyPoints: ["User hand-edited point 1", "User hand-edited point 2"],
+          keyPointsSource: "manual",
+        }),
+      }),
+      { skipOutbox: true },
+    );
+
+    const capturedReqs: StreamRequest[] = [];
+    const adapter: ModelAdapter = {
+      kind: "anthropic",
+      requiresDesktop: false,
+      async *stream(req: StreamRequest): AsyncIterable<StreamChunk> {
+        capturedReqs.push(req);
+        yield { type: "start", model: req.model, startedAt: Date.now() };
+        if (req.nodeId === "n-plan-a") {
+          // Deliberately split <!--POINTS--> and <!--DETAIL--> across tiny chunks
+          const raw = [
+            "<!--POI",
+            "NTS-->\n- ",
+            "First takeaway\n- Sec",
+            "ond takeaway\n<!--DE",
+            "TAIL-->\n## Full ",
+            "Markdown\n\nBody **detail**.",
+          ];
+          for (const piece of raw) {
+            yield { type: "delta", text: piece };
+          }
+          yield {
+            type: "usage",
+            inputTokens: 1400,
+            outputTokens: 85,
+            cacheReadInputTokens: 1120,
+            cacheCreationInputTokens: 180,
+          };
+          yield { type: "done", finishReason: "stop" };
+          return;
+        }
+        if (req.nodeId === "n-fallback") {
+          yield {
+            type: "delta",
+            text: "Direct answer without protocol tags.\n\nSecond sentence here.",
+          };
+          yield { type: "done", finishReason: "stop" };
+          return;
+        }
+        // n-manual resend emits new Plan-A output
+        yield {
+          type: "delta",
+          text: "<!--POINTS-->\n- Model generated point\n<!--DETAIL-->\nFresh regenerated body.",
+        };
+        yield { type: "done", finishReason: "stop" };
+      },
+    };
+
+    const events: StreamCoordinatorEvent[] = [];
+    const coordinator = new StreamCoordinator({
+      storage,
+      adapters: new Map([["anthropic", adapter]]),
+    });
+    coordinator.subscribe((ev) => events.push(ev));
+
+    // 1. Plan-A streaming with split markers and prompt cache telemetry
+    const hPlanA = await coordinator.startBranchStream({
+      nodeId: "n-plan-a",
+      profileId: "p-ant",
+    });
+    const resPlanA = await hPlanA.done;
+
+    const planADeltas = events.filter(
+      (e): e is Extract<StreamCoordinatorEvent, { type: "delta" }> =>
+        e.type === "delta" && e.nodeId === "n-plan-a",
+    );
+    expect(planADeltas.length).toBeGreaterThanOrEqual(3);
+    // ZERO protocol marker leakage in any live delta event
+    for (const d of planADeltas) {
+      expect(d.content).not.toContain("<!--POINTS");
+      expect(d.content).not.toContain("<!--DETAIL");
+      expect(d.delta).not.toContain("<!--POINTS");
+      expect(d.delta).not.toContain("<!--DETAIL");
+    }
+    // Live keyPoints streamed incrementally BEFORE detail arrived
+    expect(planADeltas.some((d) => d.keyPoints?.length === 1 && d.content === "")).toBe(true);
+    expect(resPlanA.content).toBe("## Full Markdown\n\nBody **detail**.");
+    expect(resPlanA.keyPoints).toEqual(["First takeaway", "Second takeaway"]);
+    expect(resPlanA.keyPointsSource).toBe("stream");
+    expect(resPlanA.usage).toEqual({
+      inputTokens: 1400,
+      outputTokens: 85,
+      cacheReadInputTokens: 1120,
+      cacheCreationInputTokens: 180,
+    });
+
+    const savedPlanA = await storage.getEntity("nodes", "n-plan-a");
+    expect(savedPlanA?.content).toBe("## Full Markdown\n\nBody **detail**.");
+    const savedPlanAMeta = parseStoredAiNodeMeta(savedPlanA?.ai_meta_json ?? null);
+    expect(savedPlanAMeta.keyPoints).toEqual(["First takeaway", "Second takeaway"]);
+    expect(savedPlanAMeta.keyPointsSource).toBe("stream");
+    expect(savedPlanAMeta.usage).toEqual({
+      inputTokens: 1400,
+      outputTokens: 85,
+      cacheReadInputTokens: 1120,
+      cacheCreationInputTokens: 180,
+    });
+    expect(capturedReqs[0]?.enablePromptCache).toBe(true);
+
+    // 2. FallbackRaw degradation for non-compliant response
+    const hFallback = await coordinator.startBranchStream({
+      nodeId: "n-fallback",
+      profileId: "p-ant",
+    });
+    const resFallback = await hFallback.done;
+    expect(resFallback.content).toBe(
+      "Direct answer without protocol tags.\n\nSecond sentence here.",
+    );
+    expect(resFallback.keyPointsSource).toBe("fallback");
+    expect(resFallback.keyPoints).toEqual([
+      "Direct answer without protocol tags.",
+      "Second sentence here.",
+    ]);
+
+    // 3. In-place resend preserves manual keyPoints (keyPointsSource === "manual") per Planner §3.2
+    const hManual = await coordinator.startBranchStream({
+      nodeId: "n-manual",
+      profileId: "p-ant",
+      prompt: "Updated prompt",
+    });
+    const resManual = await hManual.done;
+    expect(resManual.content).toBe("Fresh regenerated body.");
+    expect(resManual.keyPoints).toEqual(["User hand-edited point 1", "User hand-edited point 2"]);
+    expect(resManual.keyPointsSource).toBe("manual");
+
+    const savedManual = await storage.getEntity("nodes", "n-manual");
+    const savedManualMeta = parseStoredAiNodeMeta(savedManual?.ai_meta_json ?? null);
+    expect(savedManualMeta.keyPoints).toEqual([
+      "User hand-edited point 1",
+      "User hand-edited point 2",
+    ]);
+    expect(savedManualMeta.keyPointsSource).toBe("manual");
   });
 });

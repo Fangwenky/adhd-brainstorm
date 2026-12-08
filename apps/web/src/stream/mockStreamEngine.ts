@@ -1,7 +1,15 @@
+import {
+  createStructuredOutputParser,
+  type KeyPointsSource,
+  type StructuredOutputParser,
+  type StructuredParserPhase,
+} from "@adhd-brainstorm/shared";
+
 export interface MockStreamHandle {
   readonly nodeId: string;
   readonly fullText: string;
   readonly chars: readonly string[];
+  readonly parser: StructuredOutputParser;
   cursor: number;
   status: "streaming" | "completed" | "aborted";
 }
@@ -10,12 +18,16 @@ export interface MockStreamTickUpdate {
   readonly nodeId: string;
   readonly content: string;
   readonly completed: boolean;
+  readonly keyPoints?: readonly string[];
+  readonly keyPointsSource?: KeyPointsSource;
+  readonly structuredPhase?: StructuredParserPhase;
 }
 
 /**
- * Pure concurrent mock streaming scheduler for Phase 0 playable prototype.
+ * Pure concurrent mock streaming scheduler for Demo mode.
  * Supports multiple nodes streaming simultaneously without blocking one another,
- * and allows independent aborting of any single branch.
+ * allows independent aborting of any single branch, and pipes every chunk through
+ * the exact same Plan-A `createStructuredOutputParser()` state machine used by live models.
  */
 export class MockStreamEngine {
   private readonly streams = new Map<string, MockStreamHandle>();
@@ -31,6 +43,7 @@ export class MockStreamEngine {
       nodeId,
       fullText,
       chars,
+      parser: createStructuredOutputParser(),
       cursor: 0,
       status: "streaming",
     });
@@ -55,7 +68,8 @@ export class MockStreamEngine {
   }
 
   /**
-   * Advances every active stream by one staggered tick and returns updated node payloads.
+   * Advances every active stream by one staggered tick and returns clean marker-free payloads
+   * (with live incremental `keyPoints` for Plan-A formatted responses).
    */
   tick(): MockStreamTickUpdate[] {
     const updates: MockStreamTickUpdate[] = [];
@@ -64,16 +78,30 @@ export class MockStreamEngine {
         continue;
       }
       const safeCursor = Number.isFinite(handle.cursor) && handle.cursor >= 0 ? handle.cursor : 0;
-      handle.cursor = Math.min(handle.chars.length, safeCursor + this.charsPerTick);
+      const nextCursor = Math.min(handle.chars.length, safeCursor + this.charsPerTick);
+      const chunk = handle.chars.slice(safeCursor, nextCursor).join("");
+      handle.cursor = nextCursor;
       const completed = handle.cursor >= handle.chars.length;
+
+      let snap = handle.parser.push(chunk);
       if (completed) {
+        snap = handle.parser.finish();
         handle.status = "completed";
         this.streams.delete(nodeId);
       }
+
+      const isPlanAStructured = !snap.usedFallback;
       updates.push({
         nodeId,
-        content: handle.chars.slice(0, handle.cursor).join(""),
+        content: snap.detailMarkdown,
         completed,
+        ...(isPlanAStructured
+          ? {
+              keyPoints: [...snap.keyPoints],
+              keyPointsSource: snap.keyPointsSource,
+              structuredPhase: snap.phase,
+            }
+          : {}),
       });
     }
     return updates;

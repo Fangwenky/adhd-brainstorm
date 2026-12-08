@@ -174,12 +174,32 @@ export class OpenAICompatAdapter implements ModelAdapter {
               : typeof payload.usage.output_tokens === "number"
                 ? payload.usage.output_tokens
                 : undefined;
-          if (inputTokens !== undefined || outputTokens !== undefined) {
+          const promptDetails = isPlainRecord(payload.usage.prompt_tokens_details)
+            ? payload.usage.prompt_tokens_details
+            : null;
+          const cacheReadInputTokens =
+            typeof promptDetails?.cached_tokens === "number"
+              ? promptDetails.cached_tokens
+              : typeof payload.usage.prompt_cache_hit_tokens === "number"
+                ? payload.usage.prompt_cache_hit_tokens
+                : undefined;
+          const cacheCreationInputTokens =
+            typeof payload.usage.cache_creation_input_tokens === "number"
+              ? payload.usage.cache_creation_input_tokens
+              : undefined;
+          if (
+            inputTokens !== undefined ||
+            outputTokens !== undefined ||
+            cacheReadInputTokens !== undefined ||
+            cacheCreationInputTokens !== undefined
+          ) {
             sawUsage = true;
             yield {
               type: "usage",
               ...(inputTokens !== undefined ? { inputTokens } : {}),
               ...(outputTokens !== undefined ? { outputTokens } : {}),
+              ...(cacheReadInputTokens !== undefined ? { cacheReadInputTokens } : {}),
+              ...(cacheCreationInputTokens !== undefined ? { cacheCreationInputTokens } : {}),
             };
           }
         }

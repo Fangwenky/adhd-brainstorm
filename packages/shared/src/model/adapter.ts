@@ -22,6 +22,8 @@ export interface StreamRequest {
   messages: ContextMessage[];
   temperature?: number;
   maxTokens?: number;
+  /** Enables provider prompt caching pass-through (defaults to `true` when omitted). */
+  enablePromptCache?: boolean;
   signal: AbortSignal;
 }
 
@@ -39,7 +41,13 @@ export type StreamChunk =
   | { type: "start"; model: string; startedAt: number }
   | { type: "delta"; text: string }
   | { type: "thinking"; text: string }
-  | { type: "usage"; inputTokens?: number; outputTokens?: number }
+  | {
+      type: "usage";
+      inputTokens?: number;
+      outputTokens?: number;
+      cacheReadInputTokens?: number;
+      cacheCreationInputTokens?: number;
+    }
   | { type: "done"; finishReason: "stop" | "length" | "aborted" }
   | { type: "error"; code: StreamErrorCode; message: string; retryable: boolean };
 
@@ -258,7 +266,11 @@ export function isStreamChunk(value: unknown): value is StreamChunk {
         (value.inputTokens === undefined ||
           (isFiniteNumber(value.inputTokens) && value.inputTokens >= 0)) &&
         (value.outputTokens === undefined ||
-          (isFiniteNumber(value.outputTokens) && value.outputTokens >= 0))
+          (isFiniteNumber(value.outputTokens) && value.outputTokens >= 0)) &&
+        (value.cacheReadInputTokens === undefined ||
+          (isFiniteNumber(value.cacheReadInputTokens) && value.cacheReadInputTokens >= 0)) &&
+        (value.cacheCreationInputTokens === undefined ||
+          (isFiniteNumber(value.cacheCreationInputTokens) && value.cacheCreationInputTokens >= 0))
       );
     case "done":
       return (

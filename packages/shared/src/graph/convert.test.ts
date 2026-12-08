@@ -458,4 +458,103 @@ describe("lossless 4-kind card conversion & GFM pipe-table serialization", () =>
     expect(reprojectedTable.table.rows[0]?.cells["col-2"]).toBe("更新值");
     expect(reprojectedTable.table.rows[2]?.cells).toEqual({ "col-1": "维度C", "col-2": "新增行" });
   });
+
+  it("[PR11 R2 P2 follow-up] normalizes transient timestampLabel on streaming/queued abort and detects edits across table <-> timeline_task conversions", () => {
+    // 1. cloneAiNodeMeta replaces transient timestampLabel ("生成中" / "排队中" -> "已停止") when normalizing status to "aborted"
+    for (const [status, label] of [
+      ["streaming", "生成中"],
+      ["queued", "排队中"],
+    ] as const) {
+      const activeAi = createAiBranchNode({
+        id: `ai-${status}`,
+        workspaceId: "ws-1",
+        prompt: "正在生成的问题",
+        content: "部分输出",
+        aiMeta: {
+          providerId: "anthropic",
+          model: "claude-sonnet",
+          status,
+          timestampLabel: label,
+        },
+      });
+      const asNote = convertNodeKind(activeAi, "note", { now: 2000 });
+      expect(asNote.aiMeta?.status).toBe("aborted");
+      expect(asNote.aiMeta?.timestampLabel).toBe("已停止");
+    }
+
+    // 2. timeline_task -> table -> (edit table cells/rows) -> timeline_task reflects table edits instead of restoring stale sidecar
+    const originalTimeline = createTimelineTaskNode({
+      id: "tl-tbl-edit",
+      workspaceId: "ws-1",
+      title: "里程碑",
+      timeline: {
+        items: [
+          createTimelineTaskItem({ id: "t1", title: "初始任务", status: "todo", priority: "low" }),
+        ],
+      },
+    });
+    const asTable = convertNodeKind(originalTimeline, "table", { now: 2000 });
+    const editedTable = {
+      ...asTable,
+      table: {
+        ...asTable.table,
+        rows: [
+          {
+            id: "row-1",
+            cells: { "col-1": "改名后的任务", "col-2": "已完成", "col-3": "高" },
+          },
+          {
+            id: "row-2",
+            cells: { "col-1": "新增表格行任务", "col-2": "进行中", "col-3": "中" },
+          },
+        ],
+      },
+    };
+    const backToTimeline = convertNodeKind(editedTable, "timeline_task", { now: 3000 });
+    expect(
+      backToTimeline.timeline.items.map((i) => ({
+        title: i.title,
+        status: i.status,
+        priority: i.priority,
+      })),
+    ).toEqual([
+      { title: "改名后的任务", status: "done", priority: "high" },
+      { title: "新增表格行任务", status: "doing", priority: "medium" },
+    ]);
+
+    // 3. table -> timeline_task -> (edit timeline items) -> table reflects timeline edits instead of restoring stale table sidecar
+    const originalTable = createTableNode({
+      id: "tbl-tl-edit",
+      workspaceId: "ws-1",
+      title: "任务表",
+      table: {
+        columns: [
+          { id: "c1", label: "任务" },
+          { id: "c2", label: "状态" },
+        ],
+        rows: [{ id: "r1", cells: { c1: "原始项", c2: "待办" } }],
+      },
+    });
+    const tblAsTimeline = convertNodeKind(originalTable, "timeline_task", { now: 2000 });
+    const editedTimeline = {
+      ...tblAsTimeline,
+      timeline: {
+        ...tblAsTimeline.timeline,
+        items: [
+          ...tblAsTimeline.timeline.items,
+          createTimelineTaskItem({
+            id: "t-added",
+            title: "新加时间线任务",
+            status: "done",
+            priority: "high",
+          }),
+        ],
+      },
+    };
+    const backToTable = convertNodeKind(editedTimeline, "table", { now: 3000 });
+    expect(backToTable.table.rows).toHaveLength(2);
+    expect(backToTable.table.rows[1]?.cells["col-1"]).toBe("新加时间线任务");
+    expect(backToTable.table.rows[1]?.cells["col-2"]).toBe("已完成");
+    expect(backToTable.table.rows[1]?.cells["col-3"]).toBe("高");
+  });
 });

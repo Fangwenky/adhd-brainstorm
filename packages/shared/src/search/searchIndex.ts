@@ -286,14 +286,27 @@ function buildHighlightedSnippet(
     start = Math.max(0, end - budget);
   }
 
-  const prefix = start > 0 ? "…" : "";
-  const suffix = end < clean.length ? "…" : "";
-  const sliceMax = Math.max(1, budget - prefix.length - suffix.length);
+  let prefix = start > 0 ? "…" : "";
+  let suffix = end < clean.length ? "…" : "";
+  let sliceMax = Math.max(1, budget - prefix.length - suffix.length);
 
   if (end - start > sliceMax) {
     if (suffix === "") {
-      // Match is near/at end of text: advance `start` instead of chopping off the trailing match!
-      start = Math.max(0, end - sliceMax);
+      // Match is near/at end of text: advance `start` instead of chopping off the trailing match,
+      // while clamping `start <= firstMatch.start` so the first match is never pushed off the left edge.
+      const candidateStart = Math.max(0, end - sliceMax);
+      if (candidateStart <= firstMatch.start) {
+        start = candidateStart;
+      } else {
+        start = Math.min(start, firstMatch.start);
+        prefix = start > 0 ? "…" : "";
+        suffix = "…";
+        sliceMax = Math.max(1, budget - prefix.length - suffix.length);
+        end = Math.min(clean.length, start + sliceMax);
+        if (end >= clean.length) {
+          suffix = "";
+        }
+      }
     } else {
       end = Math.min(clean.length, start + sliceMax);
     }

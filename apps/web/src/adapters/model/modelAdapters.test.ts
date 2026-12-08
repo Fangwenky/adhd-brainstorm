@@ -269,10 +269,27 @@ describe("Native ModelAdapters (OpenAI-compat, Anthropic, Gemini) & Worker Proxy
     expect(capturedUrl).toBe("https://api.anthropic.com/v1/messages");
     expect(capturedHeaders["anthropic-version"]).toBe("2023-06-01");
     expect(capturedHeaders["x-api-key"]).toBe("sk-ant-secret");
-    expect(capturedBody.system).toBe("You are concise.");
-    expect(
-      (capturedBody.messages as Array<{ role: string }>).every((m) => m.role !== "system"),
-    ).toBe(true);
+    // Default enablePromptCache emits cache_control breakpoints on system block array AND messages[length - 2]
+    expect(capturedBody.system).toEqual([
+      {
+        type: "text",
+        text: "You are concise.",
+        cache_control: { type: "ephemeral" },
+      },
+    ]);
+    const sentMessages = capturedBody.messages as Array<{ role: string; content: unknown }>;
+    expect(sentMessages.every((m) => m.role !== "system")).toBe(true);
+    expect(sentMessages).toHaveLength(3);
+    expect(sentMessages[1]).toEqual({
+      role: "assistant",
+      content: [
+        {
+          type: "text",
+          text: "A directed acyclic graph has no cycles.",
+          cache_control: { type: "ephemeral" },
+        },
+      ],
+    });
 
     expect(chunks.map((c) => c.type)).toEqual(["start", "thinking", "delta", "usage", "done"]);
     expect(chunks[1]).toEqual({ type: "thinking", text: "Checking graph..." });
@@ -531,7 +548,16 @@ describe("Native ModelAdapters (OpenAI-compat, Anthropic, Gemini) & Worker Proxy
 
     expect(anthropicBody.messages).toEqual([
       { role: "user", content: "Parent note context A\n\nParent branch B" },
-      { role: "assistant", content: "First reply\n\nSecond reply part" },
+      {
+        role: "assistant",
+        content: [
+          {
+            type: "text",
+            text: "First reply\n\nSecond reply part",
+            cache_control: { type: "ephemeral" },
+          },
+        ],
+      },
       { role: "user", content: "Follow-up prompt 1\n\nFollow-up prompt 2" },
     ]);
   });
@@ -914,5 +940,199 @@ describe("OpenRouter PKCE OAuth (S256)", () => {
       }),
     ).rejects.toMatchObject({ code: "INVALID_CALLBACK_URL" });
     expect(sessionStorage.getItem(OPENROUTER_PKCE_STORAGE_KEY)).toBeNull();
+  });
+});
+
+describe("Provider Prompt Caching Pass-Through & Cache Hit Telemetry (v0.2-M2)", () => {
+  it("AnthropicAdapter emits dual ephemeral cache_control breakpoints by default, merges message_start + message_delta cache usage, and omits cache_control when enablePromptCache is false", async () => {
+    const capturedBodies: Array<Record<string, unknown>> = [];
+    const fetchMock: typeof fetch = async (_input, init) => {
+      capturedBodies.push(JSON.parse(String(init?.body)) as Record<string, unknown>);
+      return sseResponse([
+        'event: message_start\ndata: {"type":"message_start","message":{"usage":{"input_tokens":1200,"cache_read_input_tokens":950,"cache_creation_input_tokens":120}}}\n\n',
+        'event: content_block_delta\ndata: {"type":"content_block_delta","delta":{"type":"text_delta","text":"Cached reply"}}\n\n',
+        'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":44}}\n\n',
+        'event: message_stop\ndata: {"type":"message_stop"}\n\n',
+      ]);
+    };
+
+    const adapter = new AnthropicAdapter();
+    const runtime: AdapterRuntimeContext = {
+      profile: makeProfile({
+        adapterKind: "anthropic",
+        baseUrl: "https://api.anthropic.com",
+        defaultModel: "claude-sonnet-4-5",
+      }),
+      resolveSecret: async () => "sk-ant-cache",
+      fetchImpl: fetchMock,
+    };
+
+    // 1. Default (enablePromptCache omitted -> true) with 3 turns (system + user + assistant + user)
+    const defaultChunks = await collectChunks(
+      adapter.stream(makeRequest({ model: "claude-sonnet-4-5" }), runtime),
+    );
+    expect(capturedBodies[0]?.system).toEqual([
+      {
+        type: "text",
+        text: "You are concise.",
+        cache_control: { type: "ephemeral" },
+      },
+    ]);
+    const defaultMsgs = capturedBodies[0]?.messages as Array<{ role: string; content: unknown }>;
+    expect(defaultMsgs).toHaveLength(3);
+    expect(defaultMsgs[0]?.content).toBe("Explain DAGs.");
+    expect(defaultMsgs[1]?.content).toEqual([
+      {
+        type: "text",
+        text: "A directed acyclic graph has no cycles.",
+        cache_control: { type: "ephemeral" },
+      },
+    ]);
+    expect(defaultMsgs[2]?.content).toBe("Give one example.");
+    expect(defaultChunks.find((c) => c.type === "usage")).toEqual({
+      type: "usage",
+      inputTokens: 1200,
+      outputTokens: 44,
+      cacheReadInputTokens: 950,
+      cacheCreationInputTokens: 120,
+    });
+
+    // 2. Short single-turn request (< 3 messages): marks system ONLY, leaves messages[0] plain string
+    await collectChunks(
+      adapter.stream(
+        makeRequest({
+          model: "claude-sonnet-4-5",
+          messages: [
+            { role: "system", content: "Sys" },
+            { role: "user", content: "Root question" },
+          ],
+        }),
+        runtime,
+      ),
+    );
+    expect(capturedBodies[1]?.system).toEqual([
+      { type: "text", text: "Sys", cache_control: { type: "ephemeral" } },
+    ]);
+    expect(capturedBodies[1]?.messages).toEqual([{ role: "user", content: "Root question" }]);
+
+    // 3. enablePromptCache: false omits cache_control completely on both system and messages
+    await collectChunks(
+      adapter.stream(
+        makeRequest({ model: "claude-sonnet-4-5", enablePromptCache: false }),
+        runtime,
+      ),
+    );
+    expect(capturedBodies[2]?.system).toBe("You are concise.");
+    expect(capturedBodies[2]?.messages).toEqual([
+      { role: "user", content: "Explain DAGs." },
+      { role: "assistant", content: "A directed acyclic graph has no cycles." },
+      { role: "user", content: "Give one example." },
+    ]);
+    expect(JSON.stringify(capturedBodies[2])).not.toContain("cache_control");
+  });
+
+  it("OpenAICompatAdapter parses OpenAI/OpenRouter cached_tokens AND DeepSeek prompt_cache_hit_tokens into cacheReadInputTokens", async () => {
+    const adapter = new OpenAICompatAdapter();
+
+    // OpenAI / OpenRouter format: usage.prompt_tokens_details.cached_tokens
+    const openaiChunks = await collectChunks(
+      adapter.stream(makeRequest({ model: "gpt-4o" }), {
+        profile: makeProfile({ baseUrl: "https://api.openai.com/v1", defaultModel: "gpt-4o" }),
+        resolveSecret: async () => "sk-openai",
+        fetchImpl: async () =>
+          sseResponse([
+            'data: {"choices":[{"delta":{"content":"OpenAI cached"}}]}\n\n',
+            'data: {"choices":[],"usage":{"prompt_tokens":800,"completion_tokens":35,"prompt_tokens_details":{"cached_tokens":640}}}\n\n',
+            "data: [DONE]\n\n",
+          ]),
+      }),
+    );
+    expect(openaiChunks.find((c) => c.type === "usage")).toEqual({
+      type: "usage",
+      inputTokens: 800,
+      outputTokens: 35,
+      cacheReadInputTokens: 640,
+    });
+
+    // DeepSeek format: usage.prompt_cache_hit_tokens
+    const deepseekChunks = await collectChunks(
+      adapter.stream(makeRequest({ model: "deepseek-chat" }), {
+        profile: makeProfile({
+          baseUrl: "https://api.deepseek.com/v1",
+          defaultModel: "deepseek-chat",
+        }),
+        resolveSecret: async () => "sk-deepseek",
+        fetchImpl: async () =>
+          sseResponse([
+            'data: {"choices":[{"delta":{"content":"DeepSeek cached"}}]}\n\n',
+            'data: {"choices":[],"usage":{"prompt_tokens":900,"completion_tokens":50,"prompt_cache_hit_tokens":720,"prompt_cache_miss_tokens":180}}\n\n',
+            "data: [DONE]\n\n",
+          ]),
+      }),
+    );
+    expect(deepseekChunks.find((c) => c.type === "usage")).toEqual({
+      type: "usage",
+      inputTokens: 900,
+      outputTokens: 50,
+      cacheReadInputTokens: 720,
+    });
+  });
+
+  it("GeminiAdapter maintains byte-identical prefix serialization and parses usageMetadata.cachedContentTokenCount", async () => {
+    const capturedBodies: string[] = [];
+    const fetchMock: typeof fetch = async (_input, init) => {
+      capturedBodies.push(String(init?.body));
+      return sseResponse([
+        'data: {"candidates":[{"content":{"parts":[{"text":"Gemini cached answer."}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":1500,"candidatesTokenCount":60,"cachedContentTokenCount":1100}}\n\n',
+      ]);
+    };
+
+    const adapter = new GeminiAdapter();
+    const runtime: AdapterRuntimeContext = {
+      profile: makeProfile({
+        adapterKind: "gemini",
+        baseUrl: "https://generativelanguage.googleapis.com",
+        defaultModel: "gemini-2.5-pro",
+      }),
+      resolveSecret: async () => "AIza-test",
+      fetchImpl: fetchMock,
+    };
+
+    const reqA = makeRequest({ model: "gemini-2.5-pro" });
+    const reqB = makeRequest({
+      model: "gemini-2.5-pro",
+      messages: [
+        { role: "system", content: "You are concise." },
+        { role: "user", content: "Explain DAGs." },
+        { role: "assistant", content: "A directed acyclic graph has no cycles." },
+        { role: "user", content: "Give a second example." },
+      ],
+    });
+
+    const chunksA = await collectChunks(adapter.stream(reqA, runtime));
+    await collectChunks(adapter.stream(reqB, runtime));
+
+    expect(chunksA.find((c) => c.type === "usage")).toEqual({
+      type: "usage",
+      inputTokens: 1500,
+      outputTokens: 60,
+      cacheReadInputTokens: 1100,
+    });
+
+    // Byte-identical systemInstruction and shared ancestor contents prefix across sibling branches
+    const parsedA = JSON.parse(capturedBodies[0] ?? "{}") as {
+      systemInstruction: unknown;
+      contents: unknown[];
+    };
+    const parsedB = JSON.parse(capturedBodies[1] ?? "{}") as {
+      systemInstruction: unknown;
+      contents: unknown[];
+    };
+    expect(JSON.stringify(parsedA.systemInstruction)).toBe(
+      JSON.stringify(parsedB.systemInstruction),
+    );
+    expect(JSON.stringify(parsedA.contents.slice(0, 2))).toBe(
+      JSON.stringify(parsedB.contents.slice(0, 2)),
+    );
   });
 });

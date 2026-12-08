@@ -2,10 +2,18 @@ import {
   type AdapterKind,
   type AdapterRuntimeContext,
   buildPromptMessages,
+  createStructuredOutputParser,
   deriveSummary,
+  type KeyPointsSource,
   type ModelAdapter,
+  STRUCTURED_DETAIL_MARKER,
+  STRUCTURED_OUTPUT_SYSTEM_PROMPT,
+  STRUCTURED_POINTS_MARKER,
   type StreamErrorCode,
   type StreamRequest,
+  type StreamUsageStats,
+  type StructuredOutputParser,
+  type StructuredParserPhase,
   type SyncNodeRecord,
   type SyncProviderProfileRecord,
 } from "@adhd-brainstorm/shared";
@@ -38,11 +46,17 @@ export interface StartBranchStreamInput {
   readonly maxContextChars?: number;
   readonly maxAncestorDepth?: number;
   readonly proxyUrl?: string;
+  /** Enables Plan-A single-pass structured key points + Markdown output (defaults to `true`). */
+  readonly enableStructuredSummary?: boolean;
+  /** Enables provider prompt caching pass-through (defaults to `true`). */
+  readonly enablePromptCache?: boolean;
 }
 
-export interface StreamUsageSummary {
+export interface StreamUsageSummary extends StreamUsageStats {
   readonly inputTokens?: number;
   readonly outputTokens?: number;
+  readonly cacheReadInputTokens?: number;
+  readonly cacheCreationInputTokens?: number;
 }
 
 export interface StreamJobResult {
@@ -51,6 +65,8 @@ export interface StreamJobResult {
   readonly status: "completed" | "aborted" | "error";
   readonly content: string;
   readonly thinking: string;
+  readonly keyPoints?: readonly string[];
+  readonly keyPointsSource?: KeyPointsSource;
   readonly timestampLabel?: string;
   readonly completedAt?: number;
   readonly errorCode?: StreamErrorCode;
@@ -85,6 +101,9 @@ export type StreamCoordinatorEvent =
       readonly requestId: string;
       readonly delta: string;
       readonly content: string;
+      readonly keyPoints?: readonly string[];
+      readonly keyPointsSource?: KeyPointsSource;
+      readonly structuredPhase?: StructuredParserPhase;
     }
   | {
       readonly type: "thinking";
@@ -99,6 +118,8 @@ export type StreamCoordinatorEvent =
       readonly requestId: string;
       readonly inputTokens?: number;
       readonly outputTokens?: number;
+      readonly cacheReadInputTokens?: number;
+      readonly cacheCreationInputTokens?: number;
     }
   | {
       readonly type: "terminal";
@@ -135,13 +156,50 @@ interface InternalJob {
   readonly controller: AbortController;
   readonly resolveDone: (result: StreamJobResult) => void;
   readonly donePromise: Promise<StreamJobResult>;
+  readonly structuredParser: StructuredOutputParser;
+  readonly manualKeyPoints: string[] | null;
   status: "queued" | "streaming" | "completed" | "aborted" | "error";
   content: string;
   thinking: string;
+  keyPoints: string[];
+  keyPointsSource: KeyPointsSource | undefined;
+  usage: StreamUsageSummary | undefined;
   checkpointTimer: ReturnType<typeof setTimeout> | null;
   checkpointDirty: boolean;
   checkpointInFlight: Promise<void> | null;
   abortedBeforeStart: boolean;
+}
+
+function buildEffectiveSystemPrompt(
+  userSystemPrompt: string | undefined,
+  enableStructuredSummary: boolean,
+): string | undefined {
+  const trimmedUser = userSystemPrompt?.trim() ?? "";
+  if (!enableStructuredSummary) {
+    return trimmedUser.length > 0 ? trimmedUser : undefined;
+  }
+  if (trimmedUser.length === 0) {
+    return STRUCTURED_OUTPUT_SYSTEM_PROMPT;
+  }
+  if (
+    trimmedUser.includes(STRUCTURED_POINTS_MARKER) &&
+    trimmedUser.includes(STRUCTURED_DETAIL_MARKER)
+  ) {
+    return trimmedUser;
+  }
+  return `${STRUCTURED_OUTPUT_SYSTEM_PROMPT}\n\n${trimmedUser}`;
+}
+
+function stringArraysEqual(a: readonly string[], b: readonly string[]): boolean {
+  if (a.length !== b.length) {
+    return false;
+  }
+  for (let i = 0; i < a.length; i += 1) {
+    if (a[i] !== b[i]) {
+      return false;
+    }
+  }
+  return true;
 }
 
 /**
@@ -177,6 +235,7 @@ export class StreamCoordinator {
   readonly #abortedStartingNodeIds = new Set<string>();
   readonly #startingPromises = new Map<string, Promise<unknown>>();
   readonly #finalizingNodeIds = new Set<string>();
+  readonly #finalizingPromiseByNodeId = new Map<string, Promise<void>>();
   readonly #inFlightRunPromises = new Set<Promise<void>>();
   readonly #finalizingPromises = new Set<Promise<void>>();
   readonly #queue: InternalJob[] = [];
@@ -296,18 +355,27 @@ export class StreamCoordinator {
         }
 
         const model = input.model?.trim() || profile.default_model;
+        const prevMeta = parseStoredAiNodeMeta(node.ai_meta_json);
+        const manualKeyPoints =
+          prevMeta.keyPointsSource === "manual" && Array.isArray(prevMeta.keyPoints)
+            ? [...prevMeta.keyPoints]
+            : null;
 
         let resolveDone!: (result: StreamJobResult) => void;
         const donePromise = new Promise<StreamJobResult>((resolve) => {
           resolveDone = resolve;
         });
 
-        // Persist queued state locally without triggering D1 push, resetting old output while preserving prompt.
+        // Persist queued state locally without triggering D1 push, resetting old output while preserving prompt
+        // and any user-edited manual keyPoints (Planner §3.2 / §3.3).
         const queuedMeta: StoredAiNodeMeta = {
           providerId: profile.id,
           model,
           status: "queued",
           timestampLabel: "排队中",
+          ...(manualKeyPoints !== null
+            ? { keyPoints: [...manualKeyPoints], keyPointsSource: "manual" as const }
+            : {}),
         };
         await this.#storage.putEntity(
           "nodes",
@@ -342,9 +410,14 @@ export class StreamCoordinator {
           controller: new AbortController(),
           resolveDone,
           donePromise,
+          structuredParser: createStructuredOutputParser(),
+          manualKeyPoints,
           status: "queued",
           content: "",
           thinking: "",
+          keyPoints: manualKeyPoints !== null ? [...manualKeyPoints] : [],
+          keyPointsSource: manualKeyPoints !== null ? "manual" : undefined,
+          usage: undefined,
           checkpointTimer: null,
           checkpointDirty: false,
           checkpointInFlight: null,
@@ -425,6 +498,12 @@ export class StreamCoordinator {
         ? { maxAncestorDepth: overrides.maxAncestorDepth }
         : {}),
       ...(overrides.proxyUrl !== undefined ? { proxyUrl: overrides.proxyUrl } : {}),
+      ...(overrides.enableStructuredSummary !== undefined
+        ? { enableStructuredSummary: overrides.enableStructuredSummary }
+        : {}),
+      ...(overrides.enablePromptCache !== undefined
+        ? { enablePromptCache: overrides.enablePromptCache }
+        : {}),
     });
   }
 
@@ -448,8 +527,12 @@ export class StreamCoordinator {
         this.#finalizingNodeIds.add(queuedJob.input.nodeId);
         const finalizePromise = this.#finalizeQueuedAbort(queuedJob);
         this.#finalizingPromises.add(finalizePromise);
+        this.#finalizingPromiseByNodeId.set(queuedJob.input.nodeId, finalizePromise);
         void finalizePromise.finally(() => {
           this.#finalizingPromises.delete(finalizePromise);
+          if (this.#finalizingPromiseByNodeId.get(queuedJob.input.nodeId) === finalizePromise) {
+            this.#finalizingPromiseByNodeId.delete(queuedJob.input.nodeId);
+          }
         });
         return true;
       }
@@ -461,6 +544,31 @@ export class StreamCoordinator {
     }
 
     return false;
+  }
+
+  /**
+   * Aborts a single node's stream (if starting, queued, active, or finalizing) and awaits full
+   * settlement so an immediate in-place resend can safely start a new stream on the same nodeId.
+   */
+  async abortAndWait(nodeId: string): Promise<void> {
+    while (true) {
+      this.abort(nodeId);
+      const pending: Promise<unknown>[] = [];
+      const startP = this.#startingPromises.get(nodeId);
+      if (startP) pending.push(startP);
+      const activeJob = this.#activeJobs.get(nodeId);
+      if (activeJob) pending.push(activeJob.donePromise);
+      const finP = this.#finalizingPromiseByNodeId.get(nodeId);
+      if (finP) pending.push(finP);
+      if (pending.length === 0 && this.getNodeStatus(nodeId) === null) {
+        return;
+      }
+      if (pending.length > 0) {
+        await Promise.allSettled(pending);
+      } else {
+        await Promise.resolve();
+      }
+    }
   }
 
   abortAll(): void {
@@ -653,6 +761,9 @@ export class StreamCoordinator {
           model: resolvedModel,
           status: "aborted",
           timestampLabel: terminalTimestampLabel,
+          ...(meta.keyPointsSource === "manual" && Array.isArray(meta.keyPoints)
+            ? { keyPoints: [...meta.keyPoints], keyPointsSource: "manual" as const }
+            : {}),
         };
         await this.#storage.putEntity(
           "nodes",
@@ -721,6 +832,9 @@ export class StreamCoordinator {
           model: job.model,
           status: "aborted",
           timestampLabel: terminalTimestampLabel,
+          ...(job.manualKeyPoints !== null
+            ? { keyPoints: [...job.manualKeyPoints], keyPointsSource: "manual" as const }
+            : {}),
         };
         await this.#storage.putEntity(
           "nodes",
@@ -747,6 +861,9 @@ export class StreamCoordinator {
         status: "aborted",
         content: job.content,
         thinking: job.thinking,
+        ...(job.manualKeyPoints !== null
+          ? { keyPoints: [...job.manualKeyPoints], keyPointsSource: "manual" as const }
+          : {}),
         timestampLabel: terminalTimestampLabel,
         ...(errorCode !== undefined ? { errorCode } : {}),
         ...(errorMessage !== undefined ? { errorMessage } : {}),
@@ -823,6 +940,13 @@ export class StreamCoordinator {
       status: "streaming",
       timestampLabel: "生成中",
       ...(job.thinking.length > 0 ? { thinking: job.thinking } : {}),
+      ...(job.keyPoints.length > 0 || job.manualKeyPoints !== null
+        ? {
+            keyPoints: [...job.keyPoints],
+            ...(job.keyPointsSource !== undefined ? { keyPointsSource: job.keyPointsSource } : {}),
+          }
+        : {}),
+      ...(job.usage !== undefined ? { usage: job.usage } : {}),
     };
     await this.#storage.putEntity(
       "nodes",
@@ -882,6 +1006,11 @@ export class StreamCoordinator {
 
       const canvasNodes = rawNodes.map((n) => syncNodeRecordToCanvasNode(n));
       const canvasEdges = rawEdges.map((e) => syncEdgeRecordToCanvasEdge(e));
+      const enableStructuredSummary = job.input.enableStructuredSummary !== false;
+      const effectiveSystemPrompt = buildEffectiveSystemPrompt(
+        job.input.systemPrompt,
+        enableStructuredSummary,
+      );
       const messages = buildPromptMessages(
         { nodes: canvasNodes, edges: canvasEdges },
         job.input.nodeId,
@@ -892,22 +1021,25 @@ export class StreamCoordinator {
           ...(job.input.maxContextChars !== undefined
             ? { maxContextChars: job.input.maxContextChars }
             : {}),
-          ...(job.input.systemPrompt !== undefined ? { systemPrompt: job.input.systemPrompt } : {}),
+          ...(effectiveSystemPrompt !== undefined ? { systemPrompt: effectiveSystemPrompt } : {}),
         },
       );
 
+      const profileDomain = syncProviderProfileToDomain(job.profile);
+      const enablePromptCache =
+        job.input.enablePromptCache ?? profileDomain.config.enablePromptCache !== false;
       const streamReq: StreamRequest = {
         requestId: job.requestId,
         nodeId: job.input.nodeId,
         profileId: job.profile.id,
         model: job.model,
         messages,
+        enablePromptCache,
         ...(job.input.temperature !== undefined ? { temperature: job.input.temperature } : {}),
         ...(job.input.maxTokens !== undefined ? { maxTokens: job.input.maxTokens } : {}),
         signal: job.controller.signal,
       };
 
-      const profileDomain = syncProviderProfileToDomain(job.profile);
       const proxyUrl =
         profileDomain.config.useProxy === true
           ? this.#resolveProxyUrl(job.input.proxyUrl)
@@ -933,17 +1065,41 @@ export class StreamCoordinator {
               startedAt: chunk.startedAt,
             });
             break;
-          case "delta":
-            job.content += chunk.text;
-            this.#emit({
-              type: "delta",
-              nodeId: job.input.nodeId,
-              requestId: job.requestId,
-              delta: chunk.text,
-              content: job.content,
-            });
-            this.#scheduleCheckpoint(job);
+          case "delta": {
+            const snap = job.structuredParser.push(chunk.text);
+            job.content = snap.detailMarkdown;
+            const nextKeyPoints =
+              job.manualKeyPoints !== null ? [...job.manualKeyPoints] : [...snap.keyPoints];
+            const keyPointsChanged = !stringArraysEqual(job.keyPoints, nextKeyPoints);
+            job.keyPoints = nextKeyPoints;
+            job.keyPointsSource =
+              job.manualKeyPoints !== null
+                ? "manual"
+                : nextKeyPoints.length > 0
+                  ? snap.keyPointsSource
+                  : undefined;
+
+            if (snap.detailDelta.length > 0 || keyPointsChanged) {
+              this.#emit({
+                type: "delta",
+                nodeId: job.input.nodeId,
+                requestId: job.requestId,
+                delta: snap.detailDelta,
+                content: job.content,
+                ...(job.keyPoints.length > 0 || job.manualKeyPoints !== null
+                  ? {
+                      keyPoints: [...job.keyPoints],
+                      ...(job.keyPointsSource !== undefined
+                        ? { keyPointsSource: job.keyPointsSource }
+                        : {}),
+                    }
+                  : {}),
+                structuredPhase: snap.phase,
+              });
+              this.#scheduleCheckpoint(job);
+            }
             break;
+          }
           case "thinking":
             job.thinking += chunk.text;
             this.#emit({
@@ -957,15 +1113,29 @@ export class StreamCoordinator {
             break;
           case "usage":
             usage = {
+              ...(usage ?? {}),
               ...(chunk.inputTokens !== undefined ? { inputTokens: chunk.inputTokens } : {}),
               ...(chunk.outputTokens !== undefined ? { outputTokens: chunk.outputTokens } : {}),
+              ...(chunk.cacheReadInputTokens !== undefined
+                ? { cacheReadInputTokens: chunk.cacheReadInputTokens }
+                : {}),
+              ...(chunk.cacheCreationInputTokens !== undefined
+                ? { cacheCreationInputTokens: chunk.cacheCreationInputTokens }
+                : {}),
             };
+            job.usage = usage;
             this.#emit({
               type: "usage",
               nodeId: job.input.nodeId,
               requestId: job.requestId,
-              ...(chunk.inputTokens !== undefined ? { inputTokens: chunk.inputTokens } : {}),
-              ...(chunk.outputTokens !== undefined ? { outputTokens: chunk.outputTokens } : {}),
+              ...(usage.inputTokens !== undefined ? { inputTokens: usage.inputTokens } : {}),
+              ...(usage.outputTokens !== undefined ? { outputTokens: usage.outputTokens } : {}),
+              ...(usage.cacheReadInputTokens !== undefined
+                ? { cacheReadInputTokens: usage.cacheReadInputTokens }
+                : {}),
+              ...(usage.cacheCreationInputTokens !== undefined
+                ? { cacheCreationInputTokens: usage.cacheCreationInputTokens }
+                : {}),
             });
             break;
           case "done":
@@ -1002,6 +1172,16 @@ export class StreamCoordinator {
         );
         retryable = true;
       }
+    }
+
+    const finalSnap = job.structuredParser.finish();
+    job.content = finalSnap.detailMarkdown;
+    if (job.manualKeyPoints !== null) {
+      job.keyPoints = [...job.manualKeyPoints];
+      job.keyPointsSource = "manual";
+    } else if (finalSnap.keyPoints.length > 0) {
+      job.keyPoints = [...finalSnap.keyPoints];
+      job.keyPointsSource = finalSnap.keyPointsSource;
     }
 
     const isAborted =
@@ -1041,6 +1221,14 @@ export class StreamCoordinator {
           status: terminalStatus,
           timestampLabel: terminalTimestampLabel,
           ...(job.thinking.length > 0 ? { thinking: job.thinking } : {}),
+          ...(job.keyPoints.length > 0 || job.manualKeyPoints !== null
+            ? {
+                keyPoints: [...job.keyPoints],
+                ...(job.keyPointsSource !== undefined
+                  ? { keyPointsSource: job.keyPointsSource }
+                  : {}),
+              }
+            : {}),
           ...(usage ? { usage } : {}),
           ...(terminalStatus === "completed" ? { completedAt: terminalNowMs } : {}),
           ...(terminalStatus === "error" && errorMessage !== undefined
@@ -1103,6 +1291,14 @@ export class StreamCoordinator {
         status: terminalStatus,
         content: job.content,
         thinking: job.thinking,
+        ...(job.keyPoints.length > 0 || job.manualKeyPoints !== null
+          ? {
+              keyPoints: [...job.keyPoints],
+              ...(job.keyPointsSource !== undefined
+                ? { keyPointsSource: job.keyPointsSource }
+                : {}),
+            }
+          : {}),
         timestampLabel: resolvedTerminalLabel,
         ...(terminalStatus === "completed" ? { completedAt: terminalNowMs } : {}),
         ...(errorCode !== undefined &&

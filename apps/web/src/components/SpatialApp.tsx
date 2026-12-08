@@ -96,6 +96,7 @@ import {
   type SyncRuntimeConfig,
   useCloudAndModelRuntime,
 } from "../hooks/useCloudAndModelRuntime.js";
+import { resolveMarkdownSelectionRange } from "../markdown/safeMarkdown.js";
 import {
   canvasEdgeToSyncInput,
   canvasNodeToSyncInput,
@@ -604,7 +605,7 @@ export function SpatialApp({
   const diveCtrlRef = useRef<ZoomToDiveController>(new ZoomToDiveController());
   const overPullCtrlRef = useRef<OverPullController>(new OverPullController());
   const lastOverPullOpacityRef = useRef<number>(0);
-  const streamEngineRef = useRef<MockStreamEngine>(new MockStreamEngine(3));
+  const streamEngineRef = useRef<MockStreamEngine>(new MockStreamEngine(10));
 
   const atlasCamRef = useRef<CameraState>(createCamera(640, 420, 1));
   const wsCamRef = useRef<CameraState>(initialWsCamera);
@@ -1177,6 +1178,7 @@ export function SpatialApp({
             wsChanged = true;
 
             if (event.type === "queued") {
+              const preserveManual = node.aiMeta.keyPointsSource === "manual";
               return {
                 ...node,
                 content: "",
@@ -1185,6 +1187,8 @@ export function SpatialApp({
                   status: "queued" as const,
                   timestampLabel: "排队中",
                   error: undefined,
+                  ...(preserveManual ? {} : { keyPoints: undefined, keyPointsSource: undefined }),
+                  usage: undefined,
                 },
               };
             }
@@ -1201,6 +1205,7 @@ export function SpatialApp({
               };
             }
             if (event.type === "delta") {
+              const preserveManual = node.aiMeta.keyPointsSource === "manual";
               return {
                 ...node,
                 content: event.content,
@@ -1208,6 +1213,35 @@ export function SpatialApp({
                 aiMeta: {
                   ...node.aiMeta,
                   status: "streaming" as const,
+                  ...(!preserveManual && event.keyPoints !== undefined
+                    ? {
+                        keyPoints: [...event.keyPoints],
+                        ...(event.keyPointsSource !== undefined
+                          ? { keyPointsSource: event.keyPointsSource }
+                          : {}),
+                      }
+                    : {}),
+                },
+              };
+            }
+            if (event.type === "usage") {
+              return {
+                ...node,
+                aiMeta: {
+                  ...node.aiMeta,
+                  usage: {
+                    ...(node.aiMeta.usage ?? {}),
+                    ...(event.inputTokens !== undefined ? { inputTokens: event.inputTokens } : {}),
+                    ...(event.outputTokens !== undefined
+                      ? { outputTokens: event.outputTokens }
+                      : {}),
+                    ...(event.cacheReadInputTokens !== undefined
+                      ? { cacheReadInputTokens: event.cacheReadInputTokens }
+                      : {}),
+                    ...(event.cacheCreationInputTokens !== undefined
+                      ? { cacheCreationInputTokens: event.cacheCreationInputTokens }
+                      : {}),
+                  },
                 },
               };
             }
@@ -1215,6 +1249,7 @@ export function SpatialApp({
               const res = event.result;
               const terminalClock = res.timestampLabel || clock;
               const terminalTimestamp = res.completedAt ?? Date.now();
+              const preserveManual = node.aiMeta.keyPointsSource === "manual";
               return {
                 ...node,
                 content: res.content,
@@ -1229,6 +1264,15 @@ export function SpatialApp({
                     ? { error: res.errorMessage }
                     : { error: undefined }),
                   ...(res.status === "completed" ? { completedAt: terminalTimestamp } : {}),
+                  ...(!preserveManual && res.keyPoints !== undefined
+                    ? {
+                        keyPoints: [...res.keyPoints],
+                        ...(res.keyPointsSource !== undefined
+                          ? { keyPointsSource: res.keyPointsSource }
+                          : {}),
+                      }
+                    : {}),
+                  ...(res.usage !== undefined ? { usage: { ...res.usage } } : {}),
                 },
               };
             }
@@ -2409,15 +2453,24 @@ export function SpatialApp({
           if (demoPreviewStreamNodeIdsRef.current.delete(node.id)) {
             continue;
           }
+          const preserveManual = node.aiMeta.keyPointsSource === "manual";
           completedNodesToPersist.push({
             ...node,
             content: upd.content,
-            summary: deriveSummary(upd.content),
+            summary: deriveSummary(upd.content || node.prompt),
             updatedAt: nowMs,
             aiMeta: {
               ...node.aiMeta,
               status: "completed" as const,
               timestampLabel: clock,
+              ...(!preserveManual && upd.keyPoints !== undefined
+                ? {
+                    keyPoints: [...upd.keyPoints],
+                    ...(upd.keyPointsSource !== undefined
+                      ? { keyPointsSource: upd.keyPointsSource }
+                      : {}),
+                  }
+                : {}),
             },
           });
         }
@@ -2433,15 +2486,24 @@ export function SpatialApp({
             const upd = updateMap.get(node.id);
             if (!upd) return node;
             wsChanged = true;
+            const preserveManual = node.aiMeta.keyPointsSource === "manual";
             return {
               ...node,
               content: upd.content,
-              summary: upd.completed ? deriveSummary(upd.content) : node.summary,
+              summary: upd.completed ? deriveSummary(upd.content || node.prompt) : node.summary,
               updatedAt: nowMs,
               aiMeta: {
                 ...node.aiMeta,
                 status: upd.completed ? ("completed" as const) : ("streaming" as const),
                 timestampLabel: upd.completed ? clock : node.aiMeta.timestampLabel,
+                ...(!preserveManual && upd.keyPoints !== undefined
+                  ? {
+                      keyPoints: [...upd.keyPoints],
+                      ...(upd.keyPointsSource !== undefined
+                        ? { keyPointsSource: upd.keyPointsSource }
+                        : {}),
+                    }
+                  : {}),
               },
             };
           });
@@ -4648,12 +4710,20 @@ export function SpatialApp({
         Math.max(8, width - barWidth - 8),
       );
 
-      const startOffset = computeSelectionStartOffset(bodyEl, range, text);
-      const endOffset = startOffset + text.length;
+      const activeWsId = activeWorkspaceIdRef.current;
+      const sourceNode = activeWsId
+        ? workspaceContentRef.current[activeWsId]?.nodes.find((n) => n.id === sourceNodeId)
+        : undefined;
+      const resolvedSelection = sourceNode
+        ? resolveMarkdownSelectionRange(bodyEl, range, sourceNode.content, text)
+        : null;
+      const startOffset =
+        resolvedSelection?.startOffset ?? computeSelectionStartOffset(bodyEl, range, text);
+      const endOffset = resolvedSelection?.endOffset ?? startOffset + text.length;
       const now = performance.now();
       const nextSelection: ActiveTextSelection = {
         sourceNodeId,
-        quote: text,
+        quote: resolvedSelection?.quote ?? text,
         startOffset,
         endOffset,
         x,
@@ -5323,6 +5393,220 @@ export function SpatialApp({
     [cloudRuntime.streamCoordinatorRef, persistNodeToStorage],
   );
 
+  const handleToggleAiCollapsed = useCallback(
+    (nodeId: string, collapsed: boolean) => {
+      const wsId = activeWorkspaceIdRef.current;
+      if (!wsId) return;
+      const bundle = workspaceContentRef.current[wsId];
+      const target = bundle?.nodes.find((n) => n.id === nodeId);
+      if (target?.kind !== "ai_branch") return;
+
+      const updatedAt = Date.now();
+      const updatedNode: AiBranchNode = {
+        ...target,
+        collapsed,
+        updatedAt,
+      };
+      localMutationSeqRef.current += 1;
+      setWorkspaceContent((prev) => {
+        const cur = prev[wsId];
+        if (!cur) return prev;
+        return {
+          ...prev,
+          [wsId]: {
+            ...cur,
+            nodes: cur.nodes.map((n) => (n.id === nodeId ? updatedNode : n)),
+          },
+        };
+      });
+      void persistNodeToStorage(updatedNode);
+    },
+    [persistNodeToStorage],
+  );
+
+  const handleUpdateAiKeyPoints = useCallback(
+    (nodeId: string, keyPoints: string[]) => {
+      const wsId = activeWorkspaceIdRef.current;
+      if (!wsId) return;
+      const bundle = workspaceContentRef.current[wsId];
+      const target = bundle?.nodes.find((n) => n.id === nodeId);
+      if (target?.kind !== "ai_branch") return;
+
+      const updatedAt = Date.now();
+      const updatedNode: AiBranchNode = {
+        ...target,
+        updatedAt,
+        aiMeta: {
+          ...target.aiMeta,
+          keyPoints: [...keyPoints],
+          keyPointsSource: "manual",
+        },
+      };
+      localMutationSeqRef.current += 1;
+      setWorkspaceContent((prev) => {
+        const cur = prev[wsId];
+        if (!cur) return prev;
+        return {
+          ...prev,
+          [wsId]: {
+            ...cur,
+            nodes: cur.nodes.map((n) => (n.id === nodeId ? updatedNode : n)),
+          },
+        };
+      });
+      void persistNodeToStorage(updatedNode);
+    },
+    [persistNodeToStorage],
+  );
+
+  const handleResendPrompt = useCallback(
+    (nodeId: string, nextPrompt: string) => {
+      const trimmed = nextPrompt.trim();
+      if (trimmed.length === 0) return;
+      const wsId = activeWorkspaceIdRef.current;
+      if (!wsId) return;
+      const bundle = workspaceContentRef.current[wsId];
+      const target = bundle?.nodes.find((n) => n.id === nodeId);
+      if (target?.kind !== "ai_branch") return;
+
+      // Abort any active/queued stream cleanly first without touching incoming or outgoing edges.
+      demoPreviewStreamNodeIdsRef.current.delete(nodeId);
+      streamEngineRef.current.abort(nodeId);
+      clearThinkingForNode(nodeId);
+      localMutationSeqRef.current += 1;
+
+      const preserveManual = target.aiMeta.keyPointsSource === "manual";
+      const activeProfile = activeProfileRef.current;
+      const coordinator = cloudRuntime.streamCoordinatorRef.current;
+      const updatedAt = Date.now();
+
+      if (activeProfile && coordinator) {
+        const resolvedModel = activeProfile.defaultModel || activeProfile.name;
+        const queuedNode: AiBranchNode = {
+          ...target,
+          prompt: trimmed,
+          title: trimmed,
+          content: "",
+          summary: deriveSummary(trimmed),
+          updatedAt,
+          aiMeta: {
+            ...target.aiMeta,
+            providerId: activeProfile.id,
+            model: resolvedModel,
+            status: "queued",
+            timestampLabel: "排队中",
+            error: undefined,
+            ...(preserveManual ? {} : { keyPoints: undefined, keyPointsSource: undefined }),
+            usage: undefined,
+          },
+        };
+
+        setWorkspaceContent((prev) => {
+          const cur = prev[wsId];
+          if (!cur) return prev;
+          return {
+            ...prev,
+            [wsId]: {
+              ...cur,
+              nodes: cur.nodes.map((n) => (n.id === nodeId ? queuedNode : n)),
+            },
+          };
+        });
+
+        void enqueuePersist(async () => {
+          await coordinator.abortAndWait(nodeId);
+          await storage.putEntity("nodes", canvasNodeToSyncInput(queuedNode), {
+            skipOutbox: true,
+            now: updatedAt,
+          });
+          await coordinator
+            .startBranchStream({
+              nodeId,
+              profileId: activeProfile.id,
+              model: resolvedModel,
+              prompt: trimmed,
+            })
+            .catch((err) => {
+              const message = err instanceof Error ? err.message : "重发失败";
+              handleStreamCoordinatorEvent({
+                type: "terminal",
+                result: {
+                  requestId: "resend-error",
+                  nodeId,
+                  status: "error",
+                  content: "",
+                  thinking: "",
+                  errorMessage: message,
+                  retryable: true,
+                },
+              });
+            });
+        });
+        return;
+      }
+
+      // Demo mode fallback: persist prompt immediately and run Plan-A MockStreamEngine
+      const answer = buildMockAiAnswer(trimmed, target.sourceSelection?.quote);
+      const streamingNode: AiBranchNode = {
+        ...target,
+        prompt: trimmed,
+        title: trimmed,
+        content: "",
+        summary: deriveSummary(trimmed),
+        updatedAt,
+        aiMeta: {
+          ...target.aiMeta,
+          providerId: "mock-local",
+          model: target.aiMeta.model || pickMockModel(++mockModelIndexRef.current),
+          status: "streaming",
+          timestampLabel: "生成中",
+          error: undefined,
+          ...(preserveManual ? {} : { keyPoints: undefined, keyPointsSource: undefined }),
+          usage: undefined,
+        },
+      };
+
+      setWorkspaceContent((prev) => {
+        const cur = prev[wsId];
+        if (!cur) return prev;
+        return {
+          ...prev,
+          [wsId]: {
+            ...cur,
+            nodes: cur.nodes.map((n) => (n.id === nodeId ? streamingNode : n)),
+          },
+        };
+      });
+
+      void persistNodeToStorage(streamingNode);
+      streamEngineRef.current.start(nodeId, answer);
+    },
+    [
+      clearThinkingForNode,
+      cloudRuntime.streamCoordinatorRef,
+      enqueuePersist,
+      handleStreamCoordinatorEvent,
+      persistNodeToStorage,
+      storage,
+    ],
+  );
+
+  const handleForkEditedPrompt = useCallback(
+    (sourceNodeId: string, nextPrompt: string) => {
+      const trimmed = nextPrompt.trim();
+      if (trimmed.length === 0) return;
+      const wsId = activeWorkspaceIdRef.current;
+      if (!wsId) return;
+      const bundle = workspaceContentRef.current[wsId];
+      const sourceNode = bundle?.nodes.find((n) => n.id === sourceNodeId);
+      if (sourceNode?.kind !== "ai_branch") return;
+
+      // Preserve the original card untouched and spawn a collision-free sibling under the same parentId.
+      spawnAiBranches(sourceNode.parentId, [trimmed], undefined, sourceNode.id);
+    },
+    [spawnAiBranches],
+  );
+
   const handleRetryStream = useCallback(
     (nodeId: string, overrideProfileId?: string, overrideModel?: string) => {
       const wsId = activeWorkspaceIdRef.current;
@@ -5335,6 +5619,7 @@ export function SpatialApp({
       clearThinkingForNode(nodeId);
       localMutationSeqRef.current += 1;
 
+      const preserveManual = target.aiMeta.keyPointsSource === "manual";
       const resolvedProfileId = overrideProfileId ?? activeProfileRef.current?.id;
       const coordinator = cloudRuntime.streamCoordinatorRef.current;
 
@@ -5365,6 +5650,10 @@ export function SpatialApp({
                         status: "queued",
                         timestampLabel: "排队中",
                         error: undefined,
+                        ...(preserveManual
+                          ? {}
+                          : { keyPoints: undefined, keyPointsSource: undefined }),
+                        usage: undefined,
                       },
                     }
                   : n,
@@ -5423,6 +5712,10 @@ export function SpatialApp({
                       status: "streaming",
                       timestampLabel: "生成中",
                       error: undefined,
+                      ...(preserveManual
+                        ? {}
+                        : { keyPoints: undefined, keyPointsSource: undefined }),
+                      usage: undefined,
                     },
                   }
                 : n,
@@ -6087,6 +6380,11 @@ export function SpatialApp({
                         onSpawnFollowUps={handleSpawnFollowUps}
                         onAbortStream={handleAbortStream}
                         onRetryStream={handleRetryStream}
+                        onToggleCollapsed={handleToggleAiCollapsed}
+                        onUpdateKeyPoints={handleUpdateAiKeyPoints}
+                        onSubmitDraftPrompt={handleResendPrompt}
+                        onResendPrompt={handleResendPrompt}
+                        onForkEditedPrompt={handleForkEditedPrompt}
                         onDeleteNode={handleDeleteNode}
                         onMenuOpenChange={handleCardMenuOpenChange}
                         onRegisterElement={handleRegisterElement}

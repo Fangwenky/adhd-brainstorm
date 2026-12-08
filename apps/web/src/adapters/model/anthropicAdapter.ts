@@ -75,22 +75,41 @@ export class AnthropicAdapter implements ModelAdapter {
       headers["anthropic-beta"] = runtime.profile.config.anthropicBeta.trim();
     }
 
+    const enablePromptCache = req.enablePromptCache !== false;
     const systemParts: string[] = [];
-    const messages: Array<{ role: "user" | "assistant"; content: string }> = [];
+    const mergedMessages: Array<{ role: "user" | "assistant"; content: string }> = [];
     for (const msg of req.messages) {
       if (msg.role === "system") {
         if (msg.content.trim().length > 0) {
           systemParts.push(msg.content);
         }
       } else {
-        const previousTurn = messages[messages.length - 1];
+        const previousTurn = mergedMessages[mergedMessages.length - 1];
         if (previousTurn && previousTurn.role === msg.role) {
           previousTurn.content = `${previousTurn.content}\n\n${msg.content}`;
         } else {
-          messages.push({ role: msg.role, content: msg.content });
+          mergedMessages.push({ role: msg.role, content: msg.content });
         }
       }
     }
+
+    const cacheBreakpointIdx =
+      enablePromptCache && mergedMessages.length >= 3 ? mergedMessages.length - 2 : -1;
+    const messages = mergedMessages.map((msg, idx) => {
+      if (idx === cacheBreakpointIdx) {
+        return {
+          role: msg.role,
+          content: [
+            {
+              type: "text",
+              text: msg.content,
+              cache_control: { type: "ephemeral" },
+            },
+          ],
+        };
+      }
+      return msg;
+    });
 
     const configuredMaxTokens =
       typeof runtime.profile.config.maxTokens === "number" &&
@@ -106,7 +125,16 @@ export class AnthropicAdapter implements ModelAdapter {
       stream: true,
     };
     if (systemParts.length > 0) {
-      body.system = systemParts.join("\n\n");
+      const systemText = systemParts.join("\n\n");
+      body.system = enablePromptCache
+        ? [
+            {
+              type: "text",
+              text: systemText,
+              cache_control: { type: "ephemeral" },
+            },
+          ]
+        : systemText;
     }
     if (req.temperature !== undefined) {
       body.temperature = req.temperature;
@@ -131,6 +159,8 @@ export class AnthropicAdapter implements ModelAdapter {
     let finishReason: "stop" | "length" | "aborted" = "stop";
     let inputTokens: number | undefined;
     let outputTokens: number | undefined;
+    let cacheReadInputTokens: number | undefined;
+    let cacheCreationInputTokens: number | undefined;
 
     try {
       for await (const event of parseSseStream(
@@ -174,8 +204,19 @@ export class AnthropicAdapter implements ModelAdapter {
 
         if (eventType === "message_start" && isPlainRecord(payload.message)) {
           const usage = isPlainRecord(payload.message.usage) ? payload.message.usage : null;
-          if (usage && typeof usage.input_tokens === "number") {
-            inputTokens = usage.input_tokens;
+          if (usage) {
+            if (typeof usage.input_tokens === "number") {
+              inputTokens = usage.input_tokens;
+            }
+            if (typeof usage.output_tokens === "number") {
+              outputTokens = usage.output_tokens;
+            }
+            if (typeof usage.cache_read_input_tokens === "number") {
+              cacheReadInputTokens = usage.cache_read_input_tokens;
+            }
+            if (typeof usage.cache_creation_input_tokens === "number") {
+              cacheCreationInputTokens = usage.cache_creation_input_tokens;
+            }
           }
           continue;
         }
@@ -209,6 +250,12 @@ export class AnthropicAdapter implements ModelAdapter {
             if (typeof payload.usage.output_tokens === "number") {
               outputTokens = payload.usage.output_tokens;
             }
+            if (typeof payload.usage.cache_read_input_tokens === "number") {
+              cacheReadInputTokens = payload.usage.cache_read_input_tokens;
+            }
+            if (typeof payload.usage.cache_creation_input_tokens === "number") {
+              cacheCreationInputTokens = payload.usage.cache_creation_input_tokens;
+            }
           }
         }
       }
@@ -227,11 +274,18 @@ export class AnthropicAdapter implements ModelAdapter {
       return;
     }
 
-    if (inputTokens !== undefined || outputTokens !== undefined) {
+    if (
+      inputTokens !== undefined ||
+      outputTokens !== undefined ||
+      cacheReadInputTokens !== undefined ||
+      cacheCreationInputTokens !== undefined
+    ) {
       yield {
         type: "usage",
         ...(inputTokens !== undefined ? { inputTokens } : {}),
         ...(outputTokens !== undefined ? { outputTokens } : {}),
+        ...(cacheReadInputTokens !== undefined ? { cacheReadInputTokens } : {}),
+        ...(cacheCreationInputTokens !== undefined ? { cacheCreationInputTokens } : {}),
       };
     }
 

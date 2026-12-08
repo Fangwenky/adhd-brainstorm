@@ -383,4 +383,63 @@ describe("Plan-A streaming structured output parser (<!--POINTS--> / <!--DETAIL-
       expect(single.usedFallback, `spaces=${spaces} fallback expectation`).toBe(spaces > 51);
     }
   });
+
+  it("[PR11 R2 P2 follow-up] enforces CommonMark 0-3 leading spaces on fences, filters truncated <!--POINTS in DoneRepair, and splits Chinese semicolon ；", () => {
+    // 1. CommonMark 0-3 leading spaces on ``` / ~~~ fences ARE recognized; 4+ spaces are NOT fences
+    const indentedFence = [
+      "<!--POINTS-->",
+      "- Indented fence rule",
+      "<!--DETAIL-->",
+      "   ```html",
+      "<!--DETAIL-->",
+      "   ```",
+      "   ~~~md",
+      "<!--POINTS-->",
+      "   ~~~",
+      "    ```",
+      "<!--DETAIL-->",
+      "After 4-space non-fence.",
+    ].join("\n");
+    const singleFence = parseStructuredOutput(indentedFence);
+    const streamFenceParser = createStructuredOutputParser();
+    let streamedAcc = "";
+    for (const ch of indentedFence) {
+      streamedAcc += streamFenceParser.push(ch).detailDelta;
+    }
+    const streamedFence = streamFenceParser.finish();
+    streamedAcc += streamedFence.detailDelta;
+
+    const expectedFenceDetail = [
+      "   ```html",
+      "<!--DETAIL-->",
+      "   ```",
+      "   ~~~md",
+      "<!--POINTS-->",
+      "   ~~~",
+      "    ```",
+      "After 4-space non-fence.",
+    ].join("\n");
+    expect(singleFence.detailMarkdown).toBe(expectedFenceDetail);
+    expect(streamedFence.detailMarkdown).toBe(expectedFenceDetail);
+    expect(streamedAcc).toBe(expectedFenceDetail);
+
+    // Also verify extractFallbackKeyPoints respects 0-3 space fences (ignores lines inside 3-space fence, does not swallow after 4-space)
+    const fallbackWithIndentedFence = [
+      "   ```ts",
+      "- inside-3-space-fence-ignored",
+      "   ```",
+      "第一条关键结论；第二条补充说明；第三条落地动作。",
+    ].join("\n");
+    expect(extractFallbackKeyPoints(fallbackWithIndentedFence, 4)).toEqual([
+      "第一条关键结论；",
+      "第二条补充说明；",
+      "第三条落地动作。",
+    ]);
+
+    // 2. DoneRepair filters truncated `<!--POINTS` prefixes identically to `<!--DETAIL`
+    const truncatedPointsTail = "<!--POINTS-->\n- Keep point one\n<!--POIN";
+    const repaired = parseStructuredOutput(truncatedPointsTail);
+    expect(repaired.keyPoints).toEqual(["Keep point one"]);
+    expect(repaired.detailMarkdown).not.toContain("<!--POIN");
+  });
 });

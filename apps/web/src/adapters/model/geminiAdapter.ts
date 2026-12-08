@@ -137,6 +137,7 @@ export class GeminiAdapter implements ModelAdapter {
     let finishReason: "stop" | "length" | "aborted" = "stop";
     let inputTokens: number | undefined;
     let outputTokens: number | undefined;
+    let cacheReadInputTokens: number | undefined;
 
     try {
       for await (const event of parseSseStream(
@@ -202,6 +203,9 @@ export class GeminiAdapter implements ModelAdapter {
           if (typeof payload.usageMetadata.candidatesTokenCount === "number") {
             outputTokens = payload.usageMetadata.candidatesTokenCount;
           }
+          if (typeof payload.usageMetadata.cachedContentTokenCount === "number") {
+            cacheReadInputTokens = payload.usageMetadata.cachedContentTokenCount;
+          }
         }
       }
     } catch (err) {
@@ -219,11 +223,16 @@ export class GeminiAdapter implements ModelAdapter {
       return;
     }
 
-    if (inputTokens !== undefined || outputTokens !== undefined) {
+    if (
+      inputTokens !== undefined ||
+      outputTokens !== undefined ||
+      cacheReadInputTokens !== undefined
+    ) {
       yield {
         type: "usage",
         ...(inputTokens !== undefined ? { inputTokens } : {}),
         ...(outputTokens !== undefined ? { outputTokens } : {}),
+        ...(cacheReadInputTokens !== undefined ? { cacheReadInputTokens } : {}),
       };
     }
 
