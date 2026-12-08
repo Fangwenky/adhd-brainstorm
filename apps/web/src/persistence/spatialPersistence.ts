@@ -24,7 +24,7 @@ import {
   syncNodeRecordToCanvasNode,
   syncProviderProfileToDomain,
 } from "../adapters/storage.js";
-import { createDemoDataset, type DemoDataset } from "../data/demoDataset.js";
+import { createDemoDataset, DEMO_SEED_TIMESTAMP, type DemoDataset } from "../data/demoDataset.js";
 
 export interface HydratedSpatialState {
   readonly isEmpty: boolean;
@@ -318,27 +318,38 @@ export async function loadSpatialStateFromStorage(
 }
 
 /**
- * Seeds the Phase 0 demo dataset into an empty StorageAdapter with `skipOutbox: true`
- * so initial demo browsing is 100% reload-durable without polluting cloud sync outbox.
+ * Seeds the Phase 0 demo dataset into a StorageAdapter using strict insert-if-absent semantics
+ * with `skipOutbox: true` and fixed historical `DEMO_SEED_TIMESTAMP` so:
+ * 1. Initial demo browsing is reload-durable without polluting `local_outbox`.
+ * 2. Real user edits on any device ALWAYS beat unedited demo seeds in LWW.
+ * 3. Pre-existing cloud rows or tombstones are NEVER overwritten or resurrected.
  */
 export async function seedDemoDatasetIntoStorage(
   storage: StorageAdapter,
   dataset: DemoDataset = createDemoDataset(),
 ): Promise<DemoDataset> {
+  const seedOptions = { skipOutbox: true, now: DEMO_SEED_TIMESTAMP } as const;
+
   for (const ws of dataset.workspaces) {
-    await storage.putEntity("workspaces", workspaceToSyncInput(ws), { skipOutbox: true });
+    if ((await storage.getEntity("workspaces", ws.id)) === null) {
+      await storage.putEntity("workspaces", workspaceToSyncInput(ws), seedOptions);
+    }
   }
   for (const link of dataset.workspaceLinks) {
-    await storage.putEntity("workspace_links", workspaceLinkToSyncInput(link), {
-      skipOutbox: true,
-    });
+    if ((await storage.getEntity("workspace_links", link.id)) === null) {
+      await storage.putEntity("workspace_links", workspaceLinkToSyncInput(link), seedOptions);
+    }
   }
   for (const bundle of Object.values(dataset.workspaceContent)) {
     for (const node of bundle.nodes) {
-      await storage.putEntity("nodes", canvasNodeToSyncInput(node), { skipOutbox: true });
+      if ((await storage.getEntity("nodes", node.id)) === null) {
+        await storage.putEntity("nodes", canvasNodeToSyncInput(node), seedOptions);
+      }
     }
     for (const edge of bundle.edges) {
-      await storage.putEntity("edges", canvasEdgeToSyncInput(edge), { skipOutbox: true });
+      if ((await storage.getEntity("edges", edge.id)) === null) {
+        await storage.putEntity("edges", canvasEdgeToSyncInput(edge), seedOptions);
+      }
     }
   }
   return dataset;
@@ -347,6 +358,8 @@ export async function seedDemoDatasetIntoStorage(
 /**
  * Resets local canvas entities back to the fresh Phase 0 demo knowledge network while
  * preserving existing provider profiles and local API secrets.
+ * Stamps reset demo records with `DEMO_SEED_TIMESTAMP` (never enqueued into `local_outbox`)
+ * so real user edits on any device always win LWW over unedited demo seeds.
  */
 export async function resetDemoDatasetInStorage(
   storage: StorageAdapter,
@@ -358,29 +371,20 @@ export async function resetDemoDatasetInStorage(
     storage.listOutbox(),
   ]);
 
-  let maxStamp = Date.now();
-  for (const entry of outbox) {
-    if (entry.updatedAt >= maxStamp) {
-      maxStamp = entry.updatedAt + 10;
-    }
-  }
-
-  const stamp = (offset: number) => maxStamp + offset;
-
-  const workspaces: SyncWorkspaceRecord[] = dataset.workspaces.map((ws, idx) => ({
+  const workspaces: SyncWorkspaceRecord[] = dataset.workspaces.map((ws) => ({
     ...workspaceToSyncInput(ws),
-    created_at: ws.createdAt,
-    updated_at: stamp(idx + 1),
+    created_at: DEMO_SEED_TIMESTAMP,
+    updated_at: DEMO_SEED_TIMESTAMP,
     deleted_at: null,
     client_rev: 1,
     client_id: meta.clientId,
     seq: 0,
   }));
 
-  const workspace_links: SyncWorkspaceLinkRecord[] = dataset.workspaceLinks.map((link, idx) => ({
+  const workspace_links: SyncWorkspaceLinkRecord[] = dataset.workspaceLinks.map((link) => ({
     ...workspaceLinkToSyncInput(link),
-    created_at: link.createdAt,
-    updated_at: stamp(idx + 1),
+    created_at: DEMO_SEED_TIMESTAMP,
+    updated_at: DEMO_SEED_TIMESTAMP,
     deleted_at: null,
     client_rev: 1,
     client_id: meta.clientId,
@@ -389,13 +393,12 @@ export async function resetDemoDatasetInStorage(
 
   const nodes: SyncNodeRecord[] = [];
   const edges: SyncEdgeRecord[] = [];
-  let counter = 1;
   for (const bundle of Object.values(dataset.workspaceContent)) {
     for (const node of bundle.nodes) {
       nodes.push({
         ...canvasNodeToSyncInput(node),
-        created_at: node.createdAt,
-        updated_at: stamp(counter++),
+        created_at: DEMO_SEED_TIMESTAMP,
+        updated_at: DEMO_SEED_TIMESTAMP,
         deleted_at: null,
         client_rev: 1,
         client_id: meta.clientId,
@@ -405,8 +408,8 @@ export async function resetDemoDatasetInStorage(
     for (const edge of bundle.edges) {
       edges.push({
         ...canvasEdgeToSyncInput(edge),
-        created_at: edge.createdAt,
-        updated_at: stamp(counter++),
+        created_at: DEMO_SEED_TIMESTAMP,
+        updated_at: DEMO_SEED_TIMESTAMP,
         deleted_at: null,
         client_rev: 1,
         client_id: meta.clientId,

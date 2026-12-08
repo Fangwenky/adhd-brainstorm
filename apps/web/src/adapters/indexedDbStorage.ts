@@ -233,6 +233,7 @@ export class IndexedDBStorage implements StorageAdapter {
         meta.clientId,
         options.now ?? this.#now(),
         options.skipOutbox === true,
+        options.now !== undefined,
       );
     } catch (err) {
       tx.abort();

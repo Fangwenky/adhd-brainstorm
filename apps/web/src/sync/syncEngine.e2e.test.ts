@@ -1,7 +1,18 @@
 // @vitest-environment node
-import type { SyncNodeRecord } from "@adhd-brainstorm/shared";
+import {
+  createTimelineTaskItem,
+  type SyncNodeRecord,
+  type TimelineTaskNode,
+} from "@adhd-brainstorm/shared";
 import { afterEach, describe, expect, it } from "vitest";
 import { MemoryStorage } from "../adapters/memoryStorage.js";
+import { syncNodeRecordToCanvasNode } from "../adapters/storage.js";
+import { DEMO_SEED_TIMESTAMP } from "../data/demoDataset.js";
+import {
+  canvasNodeToSyncInput,
+  resetDemoDatasetInStorage,
+  seedDemoDatasetIntoStorage,
+} from "../persistence/spatialPersistence.js";
 import { SyncEngine } from "./syncEngine.js";
 
 interface ApiAppLike {
@@ -233,5 +244,132 @@ describe("SyncEngine real end-to-end integration against apps/api + SQLite D1", 
     clientA.stop();
     clientB.stop();
     clientC.stop();
+  });
+
+  it("preserves Device A's cloud edits to pre-seeded demo node E when Device B seeds demo later and logs in (two-device LWW E2E)", async () => {
+    const { createApp, createTestD1Database } = await loadRealApiHarness();
+    const d1 = createTestD1Database();
+    openHandles.push(d1);
+
+    const T1 = 1_770_000_000_000;
+    const T2 = T1 + 10_000;
+    let serverClock = T1;
+    const app = createApp({ now: () => serverClock });
+    const env = { DB: d1.db };
+    const apiFetch = createApiFetchBridge(app, env);
+
+    // 1. Setup owner account on real apps/api + SQLite D1 (0001_init.sql)
+    const setupRes = await apiFetch("https://sync.test/api/auth/setup", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ password: "two-device-demo-password-123", client: "desktop" }),
+    });
+    expect(setupRes.status).toBe(201);
+    const setupJson = (await setupRes.json()) as { ok: boolean; token: string };
+    expect(setupJson.ok).toBe(true);
+
+    // 2. Device A seeds demo at T1, edits pre-seeded timeline node E (adds 4th "doing" task), and pushes to D1
+    const clockA = T1;
+    const storageA = new MemoryStorage({ clientId: "device-a", now: () => clockA });
+    await seedDemoDatasetIntoStorage(storageA);
+
+    const seededEOnA = await storageA.getEntity("nodes", "E");
+    expect(seededEOnA).not.toBeNull();
+    expect(seededEOnA?.updated_at).toBe(DEMO_SEED_TIMESTAMP);
+    expect(await storageA.countOutbox()).toBe(0);
+
+    const domainEOnA = syncNodeRecordToCanvasNode(seededEOnA as SyncNodeRecord) as TimelineTaskNode;
+    expect(domainEOnA.kind).toBe("timeline_task");
+    expect(domainEOnA.timeline.items).toHaveLength(3);
+
+    const fourthTask = createTimelineTaskItem({
+      id: "task-4",
+      title: "双设备 LWW 同步回归验证",
+      status: "doing",
+      startRatio: 0.4,
+      endRatio: 0.85,
+    });
+    const editedE: TimelineTaskNode = {
+      ...domainEOnA,
+      updatedAt: clockA,
+      timeline: {
+        ...domainEOnA.timeline,
+        items: [...domainEOnA.timeline.items, fourthTask],
+      },
+    };
+    const editResult = await storageA.putEntity("nodes", canvasNodeToSyncInput(editedE));
+    expect(editResult.record.updated_at).toBe(T1);
+    expect(editResult.record.updated_at).toBeGreaterThan(DEMO_SEED_TIMESTAMP);
+    expect(await storageA.countOutbox()).toBe(1);
+
+    const clientA = new SyncEngine({
+      storage: storageA,
+      apiBaseUrl: "https://sync.test",
+      fetchImpl: apiFetch,
+      getAuthHeaders: () => ({ Authorization: `Bearer ${setupJson.token}` }),
+      credentials: "omit",
+      pollIntervalMs: 0,
+      windowTarget: null,
+      documentTarget: null,
+    });
+    await clientA.start();
+    await clientA.flushNow();
+    expect(await storageA.countOutbox()).toBe(0);
+
+    // 3. Device B boots fresh at a LATER clock T2 = T1 + 10_000, seeds demo BEFORE logging in
+    let clockB = T2;
+    serverClock = T2;
+    const storageB = new MemoryStorage({ clientId: "device-b", now: () => clockB });
+    await seedDemoDatasetIntoStorage(storageB);
+
+    const seededEOnB = await storageB.getEntity("nodes", "E");
+    expect(seededEOnB).not.toBeNull();
+    expect(seededEOnB?.updated_at).toBe(DEMO_SEED_TIMESTAMP);
+    expect(await storageB.countOutbox()).toBe(0);
+
+    // 4. Device B authenticates against the same D1 server and performs first-login pull
+    const loginRes = await apiFetch("https://sync.test/api/auth/login", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ password: "two-device-demo-password-123", client: "desktop" }),
+    });
+    expect(loginRes.status).toBe(200);
+    const loginJson = (await loginRes.json()) as { ok: boolean; token: string };
+    expect(loginJson.ok).toBe(true);
+
+    const clientB = new SyncEngine({
+      storage: storageB,
+      apiBaseUrl: "https://sync.test",
+      fetchImpl: apiFetch,
+      getAuthHeaders: () => ({ Authorization: `Bearer ${loginJson.token}` }),
+      credentials: "omit",
+      pollIntervalMs: 0,
+      windowTarget: null,
+      documentTarget: null,
+    });
+    await clientB.start();
+    await clientB.syncNow();
+
+    // 5. Assert Device B received Device A's edited node E (all 4 tasks including the new "doing" task)
+    const syncedEOnB = await storageB.getEntity("nodes", "E");
+    expect(syncedEOnB).not.toBeNull();
+    expect(syncedEOnB?.updated_at).toBe(T1);
+    const domainEOnB = syncNodeRecordToCanvasNode(syncedEOnB as SyncNodeRecord) as TimelineTaskNode;
+    expect(domainEOnB.kind).toBe("timeline_task");
+    expect(domainEOnB.timeline.items).toHaveLength(4);
+    expect(domainEOnB.timeline.items.find((item) => item.id === "task-4")).toMatchObject({
+      title: "双设备 LWW 同步回归验证",
+      status: "doing",
+    });
+
+    // 6. Explicit resetDemoDatasetInStorage stamps DEMO_SEED_TIMESTAMP (not T2), so real cloud edits still win LWW
+    clockB += 5_000;
+    await resetDemoDatasetInStorage(storageB);
+    const resetEOnB = await storageB.getEntity("nodes", "E");
+    expect(resetEOnB?.updated_at).toBe(DEMO_SEED_TIMESTAMP);
+    expect(await storageB.countOutbox()).toBe(0);
+
+    clientA.stop();
+    clientB.stop();
   });
 });

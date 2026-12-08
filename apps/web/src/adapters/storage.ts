@@ -369,6 +369,10 @@ export function isEligibleForCloudOutbox<E extends SyncEntityName>(
   return true;
 }
 
+function isPositiveFiniteTimestamp(value: unknown): value is number {
+  return typeof value === "number" && Number.isFinite(value) && value > 0;
+}
+
 export function prepareLocalEntityWrite<E extends SyncEntityName>(
   entity: E,
   input: SyncEntityWriteInput<E>,
@@ -377,6 +381,7 @@ export function prepareLocalEntityWrite<E extends SyncEntityName>(
   clientId: string,
   now: number,
   skipOutbox: boolean,
+  hasExplicitNow = false,
 ): {
   record: SyncEntityRecordMap[E];
   outboxEntry: OutboxEntry<E> | null;
@@ -412,7 +417,19 @@ export function prepareLocalEntityWrite<E extends SyncEntityName>(
     existing !== undefined || existingOutbox !== undefined
       ? Math.max(existing?.updated_at ?? 0, existingOutbox?.updatedAt ?? 0)
       : undefined;
-  const updatedAt = nextMonotonicTimestamp(now, prevUpdatedAt);
+
+  let updatedAt: number;
+  if (skipOutbox && existing === undefined && existingOutbox === undefined) {
+    if (hasExplicitNow && isPositiveFiniteTimestamp(now)) {
+      updatedAt = now;
+    } else if (isPositiveFiniteTimestamp(input.updated_at)) {
+      updatedAt = input.updated_at;
+    } else {
+      updatedAt = nextMonotonicTimestamp(now, prevUpdatedAt);
+    }
+  } else {
+    updatedAt = nextMonotonicTimestamp(now, prevUpdatedAt);
+  }
   const prevClientRev = Math.max(existing?.client_rev ?? 0, existingOutbox?.clientRev ?? 0);
   const clientRev = prevClientRev + 1;
   const createdAt = input.created_at ?? existing?.created_at ?? updatedAt;
@@ -736,6 +753,32 @@ function parseTimelineJson(raw: string | null, fallbackTitle: string, now: numbe
   };
 }
 
+const STALE_STREAMING_TIMESTAMP_LABELS = new Set(["", "排队中", "生成中", "等待中"]);
+
+export function formatClockLabel(timestampMs: number): string {
+  const safeMs = isPositiveFiniteTimestamp(timestampMs) ? timestampMs : Date.now();
+  const date = new Date(safeMs);
+  const hh = String(date.getHours()).padStart(2, "0");
+  const mm = String(date.getMinutes()).padStart(2, "0");
+  return `${hh}:${mm}`;
+}
+
+export function resolveHydratedTimestampLabel(
+  status: AiNodeMeta["status"],
+  timestampLabel: string,
+  completedAt: number | undefined,
+  updatedAt: number,
+): string {
+  if (status === "completed" || status === "aborted") {
+    const trimmed = timestampLabel.trim();
+    if (STALE_STREAMING_TIMESTAMP_LABELS.has(trimmed)) {
+      const sourceTs = isPositiveFiniteTimestamp(completedAt) ? completedAt : updatedAt;
+      return formatClockLabel(sourceTs);
+    }
+  }
+  return timestampLabel;
+}
+
 export function syncNodeRecordToCanvasNode(record: SyncNodeRecord): CanvasNode {
   const base = {
     id: record.id,
@@ -756,6 +799,12 @@ export function syncNodeRecordToCanvasNode(record: SyncNodeRecord): CanvasNode {
 
   if (record.kind === "ai_branch") {
     const meta = parseStoredAiNodeMeta(record.ai_meta_json);
+    const timestampLabel = resolveHydratedTimestampLabel(
+      meta.status,
+      meta.timestampLabel,
+      meta.completedAt,
+      record.updated_at,
+    );
     return {
       ...base,
       kind: "ai_branch",
@@ -765,7 +814,7 @@ export function syncNodeRecordToCanvasNode(record: SyncNodeRecord): CanvasNode {
         providerId: meta.providerId,
         model: meta.model,
         status: meta.status,
-        timestampLabel: meta.timestampLabel,
+        timestampLabel,
         ...(meta.error !== undefined ? { error: meta.error } : {}),
         ...(meta.completedAt !== undefined ? { completedAt: meta.completedAt } : {}),
       },

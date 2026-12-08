@@ -903,24 +903,22 @@ export function SpatialApp({
             }
             if (event.type === "terminal") {
               const res = event.result;
+              const terminalClock = res.timestampLabel || clock;
+              const terminalTimestamp = res.completedAt ?? Date.now();
               return {
                 ...node,
                 content: res.content,
                 summary: deriveSummary(res.content || node.prompt),
-                updatedAt: Date.now(),
+                updatedAt: terminalTimestamp,
                 aiMeta: {
                   ...node.aiMeta,
                   status: res.status,
                   timestampLabel:
-                    res.status === "completed"
-                      ? clock
-                      : res.status === "aborted"
-                        ? "已停止"
-                        : "出错",
+                    res.status === "completed" || res.status === "aborted" ? terminalClock : "出错",
                   ...(res.errorMessage !== undefined
                     ? { error: res.errorMessage }
                     : { error: undefined }),
-                  ...(res.status === "completed" ? { completedAt: Date.now() } : {}),
+                  ...(res.status === "completed" ? { completedAt: terminalTimestamp } : {}),
                 },
               };
             }
@@ -3476,13 +3474,14 @@ export function SpatialApp({
       const existing = bundle?.nodes.find((n) => n.id === nodeId && n.kind === "ai_branch");
       if (!bundle || !existing || existing.kind !== "ai_branch") return;
       const updatedAt = Date.now();
+      const abortClock = formatCurrentClock();
       const abortedNode: CanvasNode = {
         ...existing,
         updatedAt,
         aiMeta: {
           ...existing.aiMeta,
           status: "aborted",
-          timestampLabel: "已停止",
+          timestampLabel: abortClock,
         },
       };
       localMutationSeqRef.current += 1;
@@ -3501,7 +3500,7 @@ export function SpatialApp({
                     aiMeta: {
                       ...node.aiMeta,
                       status: "aborted",
-                      timestampLabel: "已停止",
+                      timestampLabel: abortClock,
                     },
                   }
                 : node,

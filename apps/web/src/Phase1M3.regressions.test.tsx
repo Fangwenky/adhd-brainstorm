@@ -2244,4 +2244,99 @@ describe("PR #6 Round 3 regression suite (5 P1 + 4 P2)", () => {
     expect(blankRes.ok).toBe(false);
     expect(getCrossOriginAuthToken(crossOriginUrl)).toBeNull();
   });
+
+  it("[PR7 P2] completed real SSE card persists HH:MM timestampLabel and never renders stale 排队中 after page reload", async () => {
+    const storage = new MemoryStorage({ clientId: "sse-reload-badge-client" });
+    await storage.putEntity(
+      "provider_profiles",
+      {
+        id: "prof-sse-badge",
+        name: "Mock SSE",
+        adapter_kind: "openai_compat",
+        base_url: "https://api.openai.com/v1",
+        default_model: "mock-gpt-4o-stream",
+        config_json: JSON.stringify({ isDefault: true }),
+        encrypted_secret: null,
+        sync_scope: "local_only",
+        created_at: 100,
+        updated_at: 100,
+        deleted_at: null,
+      },
+      { skipOutbox: true },
+    );
+    await storage.setLocalSecret("prof-sse-badge", "sk-sse-reload-test");
+
+    let activeSse: ReturnType<typeof createControlledSseStream> | null = null;
+    const mockFetch = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes("/chat/completions")) {
+        activeSse = createControlledSseStream();
+        return new Response(activeSse.stream, {
+          status: 200,
+          headers: { "Content-Type": "text/event-stream" },
+        });
+      }
+      return new Response("<html>offline</html>", {
+        status: 200,
+        headers: { "Content-Type": "text/html" },
+      });
+    }) as unknown as typeof fetch;
+
+    const first = render(
+      <App initialWorkspaceId="ws-hub-0" storage={storage} fetchImpl={mockFetch} />,
+    );
+
+    await waitFor(() => {
+      expect(screen.queryAllByText("mock-gpt-4o-stream").length).toBeGreaterThan(0);
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "+ 提问" }));
+    await waitFor(() => {
+      expect(activeSse).not.toBeNull();
+    });
+
+    act(() => {
+      activeSse?.pushData({
+        choices: [{ delta: { content: "真实 SSE 流式完成内容" } }],
+      });
+      activeSse?.close();
+    });
+
+    let createdNodeId = "";
+    await waitFor(async () => {
+      const nodes = await storage.listEntities("nodes", { workspaceId: "ws-hub-0" });
+      const created = nodes.find((n) => n.content.includes("真实 SSE 流式完成内容"));
+      expect(created).toBeDefined();
+      if (!created) return;
+      createdNodeId = created.id;
+      const meta = JSON.parse(created.ai_meta_json ?? "{}") as {
+        status?: string;
+        timestampLabel?: string;
+      };
+      expect(meta.status).toBe("completed");
+      expect(meta.timestampLabel).toMatch(/^\d{2}:\d{2}$/);
+    });
+
+    const liveCard = document.querySelector(`[data-node-id="${createdNodeId}"]`);
+    expect(liveCard?.textContent).toMatch(/mock-gpt-4o-stream · \d{2}:\d{2}/);
+    expect(liveCard?.textContent).not.toContain("排队中");
+
+    first.unmount();
+
+    // Simulate full page reload against the same storage
+    const reloaded = render(
+      <App initialWorkspaceId="ws-hub-0" storage={storage} fetchImpl={mockFetch} />,
+    );
+
+    await waitFor(() => {
+      const reloadedCard = document.querySelector(`[data-node-id="${createdNodeId}"]`);
+      expect(reloadedCard).not.toBeNull();
+      expect(reloadedCard?.getAttribute("data-ai-status")).toBe("completed");
+      expect(reloadedCard?.textContent).toContain("真实 SSE 流式完成内容");
+      expect(reloadedCard?.textContent).toMatch(/mock-gpt-4o-stream · \d{2}:\d{2}/);
+      expect(reloadedCard?.textContent).not.toContain("排队中");
+    });
+
+    reloaded.unmount();
+  });
 });

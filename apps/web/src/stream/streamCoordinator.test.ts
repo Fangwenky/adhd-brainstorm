@@ -1283,4 +1283,104 @@ describe("StreamCoordinator concurrent orchestration", () => {
     expect(r2.errorMessage).toContain("[REDACTED]");
     expect(r2.errorMessage).not.toContain("tok-rotated-secret-999");
   });
+
+  it("persists formatted HH:MM timestampLabel on completion and abort instead of retaining stale 排队中", async () => {
+    const completionMs = new Date(2026, 4, 10, 15, 23, 0).getTime();
+    const abortMs = new Date(2026, 4, 10, 15, 29, 0).getTime();
+    let clock = completionMs;
+
+    const storage = new MemoryStorage({ clientId: "client-ts-label", now: () => clock });
+    await storage.putEntity(
+      "provider_profiles",
+      makeProfile("p-ts", "openai_compat", "mock-gpt-4o-stream"),
+      { skipOutbox: true },
+    );
+    await storage.putEntity(
+      "nodes",
+      makeNode("n-complete", {
+        prompt: "Complete with clock label",
+        ai_meta_json: JSON.stringify({
+          providerId: "p-ts",
+          model: "mock-gpt-4o-stream",
+          status: "queued",
+          timestampLabel: "排队中",
+        }),
+      }),
+      { skipOutbox: true },
+    );
+    await storage.putEntity(
+      "nodes",
+      makeNode("n-abort", {
+        prompt: "Abort with clock label",
+        ai_meta_json: JSON.stringify({
+          providerId: "p-ts",
+          model: "mock-gpt-4o-stream",
+          status: "queued",
+          timestampLabel: "排队中",
+        }),
+      }),
+      { skipOutbox: true },
+    );
+
+    const abortGate = new Deferred<void>();
+    const adapter: ModelAdapter = {
+      kind: "openai_compat",
+      requiresDesktop: false,
+      async *stream(req: StreamRequest): AsyncIterable<StreamChunk> {
+        yield { type: "start", model: req.model, startedAt: clock };
+        if (req.nodeId === "n-abort") {
+          yield { type: "delta", text: "partial" };
+          await new Promise<void>((resolve) => {
+            if (req.signal?.aborted) {
+              resolve();
+              return;
+            }
+            req.signal?.addEventListener("abort", () => resolve(), { once: true });
+            abortGate.resolve();
+          });
+          yield { type: "done", finishReason: "aborted" };
+          return;
+        }
+        yield { type: "delta", text: "finished SSE reply" };
+        yield { type: "done", finishReason: "stop" };
+      },
+    };
+
+    const coordinator = new StreamCoordinator({
+      storage,
+      adapters: new Map([["openai_compat", adapter]]),
+      now: () => clock,
+    });
+
+    const completeHandle = await coordinator.startBranchStream({
+      nodeId: "n-complete",
+      profileId: "p-ts",
+    });
+    const completeResult = await completeHandle.done;
+    expect(completeResult.status).toBe("completed");
+    expect(completeResult.timestampLabel).toBe("15:23");
+    expect(completeResult.completedAt).toBe(completionMs);
+
+    const persistedComplete = await storage.getEntity("nodes", "n-complete");
+    const completeMeta = parseStoredAiNodeMeta(persistedComplete?.ai_meta_json ?? null);
+    expect(completeMeta.status).toBe("completed");
+    expect(completeMeta.timestampLabel).toBe("15:23");
+    expect(completeMeta.completedAt).toBe(completionMs);
+
+    clock = abortMs;
+    const abortHandle = await coordinator.startBranchStream({
+      nodeId: "n-abort",
+      profileId: "p-ts",
+    });
+    await abortGate.promise;
+    abortHandle.abort();
+    const abortResult = await abortHandle.done;
+    expect(abortResult.status).toBe("aborted");
+    expect(abortResult.timestampLabel).toBe("15:29");
+
+    const persistedAbort = await storage.getEntity("nodes", "n-abort");
+    const abortMeta = parseStoredAiNodeMeta(persistedAbort?.ai_meta_json ?? null);
+    expect(abortMeta.status).toBe("aborted");
+    expect(abortMeta.timestampLabel).toBe("15:29");
+  });
 });

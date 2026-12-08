@@ -89,6 +89,7 @@ export class MemoryStorage implements StorageAdapter {
     const key = makeOutboxKey(entity, input.id);
     const existing = this.#entities[entity].get(input.id);
     const existingOutbox = this.#outbox.get(key) as OutboxEntry<E> | undefined;
+    const hasExplicitNow = options.now !== undefined;
     const now = options.now ?? this.#now();
 
     const prepared = prepareLocalEntityWrite(
@@ -99,6 +100,7 @@ export class MemoryStorage implements StorageAdapter {
       this.#syncMeta.clientId,
       now,
       options.skipOutbox === true,
+      hasExplicitNow,
     );
 
     this.#entities[entity].set(prepared.record.id, { ...prepared.record });
