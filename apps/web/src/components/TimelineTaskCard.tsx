@@ -9,6 +9,7 @@ import {
   useRef,
   useState,
 } from "react";
+import { isNonDraggableControlTarget } from "../canvas/interactionStateMachine.js";
 
 export interface TimelineTaskEditPatch {
   readonly title?: string;
@@ -19,11 +20,16 @@ export interface TimelineTaskEditPatch {
 export interface TimelineTaskCardProps {
   readonly node: TimelineTaskNode;
   readonly selected: boolean;
+  readonly editing?: boolean;
+  readonly flashing?: boolean;
+  readonly pulsing?: boolean;
   readonly dragging: boolean;
   readonly onSelect: (nodeId: string) => void;
+  readonly onEnterEdit?: (nodeId: string) => void;
   readonly onHoverChange: (nodeId: string, hovered: boolean) => void;
   readonly onFocusChange?: (nodeId: string, focused: boolean) => void;
   readonly onDragStart: (nodeId: string, event: PointerEvent<HTMLElement>) => void;
+  readonly onUpdateTitle?: (nodeId: string, title: string) => void;
   readonly onToggleTaskStatus: (nodeId: string, taskId: string) => void;
   readonly onAddTask?: (
     nodeId: string,
@@ -58,11 +64,16 @@ const STATUS_LABELS = {
 export const TimelineTaskCard = memo(function TimelineTaskCard({
   node,
   selected,
+  editing = false,
+  flashing = false,
+  pulsing = false,
   dragging,
   onSelect,
+  onEnterEdit,
   onHoverChange,
   onFocusChange,
   onDragStart,
+  onUpdateTitle,
   onToggleTaskStatus,
   onAddTask,
   onUpdateTask,
@@ -83,8 +94,15 @@ export const TimelineTaskCard = memo(function TimelineTaskCard({
 
   const [menuOpen, setMenuOpen] = useState(false);
   const menuWrapRef = useRef<HTMLDivElement | null>(null);
+  const titleInputRef = useRef<HTMLInputElement | null>(null);
   const editTitleInputRef = useRef<HTMLInputElement | null>(null);
   const addTaskInputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    if (editing && onUpdateTitle) {
+      titleInputRef.current?.focus();
+    }
+  }, [editing, onUpdateTitle]);
 
   useEffect(() => {
     onMenuOpenChange?.(node.id, menuOpen);
@@ -197,10 +215,14 @@ export const TimelineTaskCard = memo(function TimelineTaskCard({
       ref={setArticleRef}
       data-node-id={node.id}
       data-node-kind="timeline_task"
+      data-editing={editing ? "true" : "false"}
       className={[
         "card",
         "card--timeline",
         selected ? "is-selected" : "",
+        editing ? "is-editing" : "",
+        flashing ? "is-flashing" : "",
+        pulsing ? "is-pulsing" : "",
         dragging ? "is-dragging" : "",
         menuOpen ? "has-menu-open" : "",
       ]
@@ -209,16 +231,63 @@ export const TimelineTaskCard = memo(function TimelineTaskCard({
       style={style}
       onMouseEnter={() => onHoverChange(node.id, true)}
       onMouseLeave={() => onHoverChange(node.id, false)}
-      onPointerDown={() => onSelect(node.id)}
+      onPointerDown={(e) => {
+        onSelect(node.id);
+        if (!editing && !isNonDraggableControlTarget(e.target as Element | null, false)) {
+          onDragStart(node.id, e);
+        }
+      }}
+      onDoubleClick={(e) => {
+        if (!editing && onEnterEdit) {
+          const targetEl = e.target as Element | null;
+          if (!targetEl?.closest("button, input, [data-no-drag], .popover-menu")) {
+            e.stopPropagation();
+            onEnterEdit(node.id);
+          }
+        }
+      }}
       onFocus={() => onSelect(node.id)}
     >
       <div className="card__full">
         <div
           className="timeline__header"
+          data-card-drag-handle="true"
           onPointerDown={(e) => onDragStart(node.id, e)}
           title="拖动时间线卡"
         >
-          <h4 className="timeline__title">{node.title}</h4>
+          <div className="card__title-row timeline__title-row">
+            {node.isRoot ? (
+              <span
+                className="card__root-badge"
+                data-root-badge="true"
+                role="img"
+                aria-label="根节点"
+              />
+            ) : null}
+            {editing && onUpdateTitle ? (
+              <input
+                ref={titleInputRef}
+                type="text"
+                className="timeline__title-input"
+                aria-label="时间线标题"
+                placeholder="未命名时间线"
+                value={node.title}
+                onPointerDown={(e) => e.stopPropagation()}
+                onFocus={() => onFocusChange?.(node.id, true)}
+                onBlur={() => onFocusChange?.(node.id, false)}
+                onKeyDown={(e) => {
+                  if (isImeComposingEvent(e)) return;
+                  if (e.key === "Escape") {
+                    e.stopPropagation();
+                    e.currentTarget.blur();
+                  }
+                }}
+                onChange={(e) => onUpdateTitle(node.id, e.target.value)}
+              />
+            ) : (
+              <h4 className="timeline__title">{node.title || "未命名时间线"}</h4>
+            )}
+          </div>
           <div
             ref={menuWrapRef}
             className="timeline__header-actions"

@@ -1,0 +1,791 @@
+import {
+  isTableData,
+  serializeTableToMarkdown,
+  summarizeTableData,
+  TABLE_BOUNDS,
+  type TableColumn,
+  type TableData,
+  type TableNode,
+  type TableRow,
+} from "@adhd-brainstorm/shared";
+import {
+  type CSSProperties,
+  memo,
+  type PointerEvent,
+  type KeyboardEvent as ReactKeyboardEvent,
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+} from "react";
+import { generateStorageId } from "../adapters/storage.js";
+
+export interface TableCardProps {
+  readonly node: TableNode;
+  readonly selected: boolean;
+  readonly editing: boolean;
+  readonly flashing?: boolean;
+  readonly pulsing?: boolean;
+  readonly dragging: boolean;
+  readonly streaming?: boolean;
+  readonly onSelect: (nodeId: string) => void;
+  readonly onEnterEdit?: (nodeId: string) => void;
+  readonly onHoverChange: (nodeId: string, hovered: boolean) => void;
+  readonly onFocusChange: (nodeId: string, focused: boolean) => void;
+  readonly onDragStart: (nodeId: string, event: PointerEvent<HTMLElement>) => void;
+  readonly onUpdateTable: (nodeId: string, patch: { title?: string; table?: TableData }) => void;
+  readonly onGenerateTableWithAi?: (nodeId: string, prompt: string) => void;
+  readonly onAbortTableStream?: (nodeId: string) => void;
+  readonly onDeleteNode?: (nodeId: string) => void;
+  readonly onMenuOpenChange?: (nodeId: string, open: boolean) => void;
+  readonly onRegisterElement: (nodeId: string, element: HTMLDivElement | null) => void;
+}
+
+function isImeComposingEvent(e: {
+  readonly isComposing?: boolean;
+  readonly keyCode?: number;
+  readonly nativeEvent?: { readonly isComposing?: boolean; readonly keyCode?: number };
+}): boolean {
+  return Boolean(
+    e.isComposing ||
+      e.nativeEvent?.isComposing ||
+      e.keyCode === 229 ||
+      e.nativeEvent?.keyCode === 229,
+  );
+}
+
+function clampUtf16(value: string, maxChars: number): string {
+  if (value.length <= maxChars) {
+    return value;
+  }
+  let end = maxChars;
+  const last = value.charCodeAt(end - 1);
+  if (last >= 0xd800 && last <= 0xdbff) {
+    end -= 1;
+  }
+  return value.slice(0, end);
+}
+
+function readOwnCell(row: TableRow, colId: string): string {
+  return Object.hasOwn(row.cells, colId) ? (row.cells[colId] ?? "") : "";
+}
+
+function createEmptyCells(columns: readonly TableColumn[]): Record<string, string> {
+  const cells: Record<string, string> = {};
+  for (const col of columns) {
+    cells[col.id] = "";
+  }
+  return cells;
+}
+
+export const TableCard = memo(function TableCard({
+  node,
+  selected,
+  editing,
+  flashing = false,
+  pulsing = false,
+  dragging,
+  streaming = false,
+  onSelect,
+  onEnterEdit,
+  onHoverChange,
+  onFocusChange,
+  onDragStart,
+  onUpdateTable,
+  onGenerateTableWithAi,
+  onAbortTableStream,
+  onDeleteNode,
+  onMenuOpenChange,
+  onRegisterElement,
+}: TableCardProps) {
+  const [menuOpen, setMenuOpen] = useState(false);
+  const [aiBarOpen, setAiBarOpen] = useState(false);
+  const [aiPrompt, setAiPrompt] = useState(node.prompt ?? "");
+  const [boundsNotice, setBoundsNotice] = useState<string | null>(null);
+  const menuWrapRef = useRef<HTMLDivElement | null>(null);
+  const cardElRef = useRef<HTMLElement | null>(null);
+  const aiInputRef = useRef<HTMLInputElement | null>(null);
+  const pendingFocusCellRef = useRef<{ rowIdx: number; colIdx: number } | null>(null);
+
+  const columns = node.table.columns;
+  const rows = node.table.rows;
+  const atMaxColumns = columns.length >= TABLE_BOUNDS.maxColumns;
+  const atMaxRows = rows.length >= TABLE_BOUNDS.maxRows;
+
+  useEffect(() => {
+    onMenuOpenChange?.(node.id, menuOpen);
+    return () => {
+      onMenuOpenChange?.(node.id, false);
+    };
+  }, [menuOpen, node.id, onMenuOpenChange]);
+
+  useEffect(() => {
+    if (!menuOpen) return;
+    const handleOutside = (ev: globalThis.PointerEvent) => {
+      if (menuWrapRef.current && !menuWrapRef.current.contains(ev.target as Node)) {
+        setMenuOpen(false);
+      }
+    };
+    const handleKey = (ev: KeyboardEvent) => {
+      if (isImeComposingEvent(ev)) return;
+      if (ev.key === "Escape") {
+        ev.stopPropagation();
+        setMenuOpen(false);
+      }
+    };
+    document.addEventListener("pointerdown", handleOutside, true);
+    window.addEventListener("keydown", handleKey, true);
+    return () => {
+      document.removeEventListener("pointerdown", handleOutside, true);
+      window.removeEventListener("keydown", handleKey, true);
+    };
+  }, [menuOpen]);
+
+  useEffect(() => {
+    if (aiBarOpen) {
+      aiInputRef.current?.focus();
+    }
+  }, [aiBarOpen]);
+
+  const focusCellAt = useCallback((rowIdx: number, colIdx: number) => {
+    const el = cardElRef.current?.querySelector<HTMLInputElement>(
+      `[data-table-cell="${rowIdx}:${colIdx}"]`,
+    );
+    if (el) {
+      el.focus();
+      el.select?.();
+    }
+  }, []);
+
+  // Apply queued cell focus after row insertion or entering editing mode
+  useEffect(() => {
+    if (!editing || !pendingFocusCellRef.current || rows.length === 0 || columns.length === 0) {
+      return;
+    }
+    const target = pendingFocusCellRef.current;
+    pendingFocusCellRef.current = null;
+    const clampedRow = Math.max(0, Math.min(rows.length - 1, target.rowIdx));
+    const clampedCol = Math.max(0, Math.min(columns.length - 1, target.colIdx));
+    focusCellAt(clampedRow, clampedCol);
+  }, [editing, focusCellAt, rows.length, columns.length]);
+
+  const setArticleRef = useCallback(
+    (el: HTMLElement | null) => {
+      cardElRef.current = el;
+      onRegisterElement(node.id, el as HTMLDivElement | null);
+    },
+    [node.id, onRegisterElement],
+  );
+
+  const commitTableData = useCallback(
+    (candidate: TableData): boolean => {
+      if (!isTableData(candidate)) {
+        setBoundsNotice("已达表格容量上限（最多 20 列 × 200 行，256 KiB）");
+        return false;
+      }
+      setBoundsNotice(null);
+      onUpdateTable(node.id, { table: candidate });
+      return true;
+    },
+    [node.id, onUpdateTable],
+  );
+
+  const handleUpdateHeader = useCallback(
+    (colId: string, rawLabel: string) => {
+      const nextLabel = clampUtf16(rawLabel, TABLE_BOUNDS.maxLabelChars);
+      const nextTable: TableData = {
+        ...node.table,
+        columns: node.table.columns.map((col) =>
+          col.id === colId ? { ...col, label: nextLabel } : col,
+        ),
+      };
+      commitTableData(nextTable);
+    },
+    [commitTableData, node.table],
+  );
+
+  const handleUpdateCell = useCallback(
+    (rowId: string, colId: string, rawValue: string) => {
+      const nextVal = clampUtf16(rawValue, TABLE_BOUNDS.maxCellChars);
+      const nextTable: TableData = {
+        ...node.table,
+        rows: node.table.rows.map((row) =>
+          row.id === rowId
+            ? {
+                ...row,
+                cells: {
+                  ...row.cells,
+                  [colId]: nextVal,
+                },
+              }
+            : row,
+        ),
+      };
+      commitTableData(nextTable);
+    },
+    [commitTableData, node.table],
+  );
+
+  const handleInsertRowAt = useCallback(
+    (insertIndex: number, focusColIdx?: number): boolean => {
+      if (node.table.rows.length >= TABLE_BOUNDS.maxRows) {
+        setBoundsNotice(`最多 ${TABLE_BOUNDS.maxRows} 行`);
+        return false;
+      }
+      const newRow: TableRow = {
+        id: generateStorageId("row"),
+        cells: createEmptyCells(node.table.columns),
+      };
+      const clampedIdx = Math.max(0, Math.min(node.table.rows.length, insertIndex));
+      const nextRows = [
+        ...node.table.rows.slice(0, clampedIdx),
+        newRow,
+        ...node.table.rows.slice(clampedIdx),
+      ];
+      const ok = commitTableData({
+        ...node.table,
+        rows: nextRows,
+      });
+      if (ok && focusColIdx !== undefined) {
+        pendingFocusCellRef.current = { rowIdx: clampedIdx, colIdx: focusColIdx };
+      }
+      return ok;
+    },
+    [commitTableData, node.table],
+  );
+
+  const handleDeleteRow = useCallback(
+    (rowId: string) => {
+      const nextRows = node.table.rows.filter((row) => row.id !== rowId);
+      commitTableData({
+        ...node.table,
+        rows: nextRows,
+      });
+    },
+    [commitTableData, node.table],
+  );
+
+  const handleInsertColumnAt = useCallback(
+    (insertIndex: number): boolean => {
+      if (node.table.columns.length >= TABLE_BOUNDS.maxColumns) {
+        setBoundsNotice(`最多 ${TABLE_BOUNDS.maxColumns} 列`);
+        return false;
+      }
+      const newColId = generateStorageId("col");
+      const newCol: TableColumn = {
+        id: newColId,
+        label: `列 ${node.table.columns.length + 1}`,
+      };
+      const clampedIdx = Math.max(0, Math.min(node.table.columns.length, insertIndex));
+      const nextColumns = [
+        ...node.table.columns.slice(0, clampedIdx),
+        newCol,
+        ...node.table.columns.slice(clampedIdx),
+      ];
+      const nextRows = node.table.rows.map((row) => ({
+        ...row,
+        cells: {
+          ...row.cells,
+          [newColId]: "",
+        },
+      }));
+      return commitTableData({
+        ...node.table,
+        columns: nextColumns,
+        rows: nextRows,
+      });
+    },
+    [commitTableData, node.table],
+  );
+
+  const handleDeleteColumn = useCallback(
+    (colId: string) => {
+      if (node.table.columns.length <= 1) {
+        return;
+      }
+      const nextColumns = node.table.columns.filter((col) => col.id !== colId);
+      const allowedColIds = new Set(nextColumns.map((col) => col.id));
+      // Strip deleted colId (and any stray orphan keys) from every row so `/api/sync/push` ALWAYS validates!
+      const nextRows = node.table.rows.map((row) => {
+        const cleanedCells: Record<string, string> = {};
+        for (const col of nextColumns) {
+          if (allowedColIds.has(col.id)) {
+            cleanedCells[col.id] = readOwnCell(row, col.id);
+          }
+        }
+        return {
+          id: row.id,
+          cells: cleanedCells,
+        };
+      });
+      commitTableData({
+        ...node.table,
+        columns: nextColumns,
+        rows: nextRows,
+      });
+    },
+    [commitTableData, node.table],
+  );
+
+  const handleCellKeyDown = useCallback(
+    (e: ReactKeyboardEvent<HTMLInputElement>, rowIdx: number, colIdx: number) => {
+      if (isImeComposingEvent(e)) {
+        return;
+      }
+      if (e.key === "Escape") {
+        e.stopPropagation();
+        e.currentTarget.blur();
+        return;
+      }
+      if (e.key === "Tab") {
+        e.preventDefault();
+        const totalCols = columns.length;
+        const totalRows = rows.length;
+        if (totalCols === 0 || totalRows === 0) return;
+        const flat = rowIdx * totalCols + colIdx + (e.shiftKey ? -1 : 1);
+        if (flat >= 0 && flat < totalRows * totalCols) {
+          const nextRow = Math.floor(flat / totalCols);
+          const nextCol = flat % totalCols;
+          focusCellAt(nextRow, nextCol);
+        }
+        return;
+      }
+      if (e.key === "Enter") {
+        e.preventDefault();
+        if (rowIdx < rows.length - 1) {
+          focusCellAt(rowIdx + 1, colIdx);
+        } else {
+          handleInsertRowAt(rows.length, colIdx);
+        }
+      }
+    },
+    [columns.length, focusCellAt, handleInsertRowAt, rows.length],
+  );
+
+  const handleCopyMarkdown = useCallback(() => {
+    const md = serializeTableToMarkdown(node.table);
+    if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
+      void navigator.clipboard.writeText(md);
+    }
+    setMenuOpen(false);
+  }, [node.table]);
+
+  const handleSubmitAiGenerate = useCallback(() => {
+    const trimmed = aiPrompt.trim();
+    if (!trimmed || !onGenerateTableWithAi) {
+      return;
+    }
+    onGenerateTableWithAi(node.id, trimmed);
+  }, [aiPrompt, node.id, onGenerateTableWithAi]);
+
+  const style: CSSProperties = {
+    left: `${node.x}px`,
+    top: `${node.y}px`,
+    width: `${node.width}px`,
+  };
+
+  const metaSummary = summarizeTableData(node.table);
+
+  return (
+    <article
+      ref={setArticleRef}
+      data-node-id={node.id}
+      data-node-kind="table"
+      data-editing={editing ? "true" : "false"}
+      className={[
+        "card",
+        "card--table",
+        selected ? "is-selected" : "",
+        editing ? "is-editing" : "",
+        flashing ? "is-flashing" : "",
+        pulsing ? "is-pulsing" : "",
+        dragging ? "is-dragging" : "",
+        streaming ? "is-streaming" : "",
+        menuOpen ? "has-menu-open" : "",
+      ]
+        .filter(Boolean)
+        .join(" ")}
+      style={style}
+      onMouseEnter={() => onHoverChange(node.id, true)}
+      onMouseLeave={() => onHoverChange(node.id, false)}
+      onPointerDown={(e) => {
+        onSelect(node.id);
+        if (!editing) {
+          onDragStart(node.id, e);
+        }
+      }}
+      onFocus={() => onSelect(node.id)}
+    >
+      <div className="card__full">
+        <div
+          className="card__meta table-card__meta"
+          data-card-drag-handle="true"
+          onPointerDown={(e) => onDragStart(node.id, e)}
+          title="拖动表格卡"
+        >
+          <span className="card__meta-left">
+            {streaming ? <span className="card__dot" aria-hidden="true" /> : null}
+            <span>
+              表格 · {metaSummary}
+              {streaming ? " · AI 生成中" : ""}
+            </span>
+          </span>
+
+          <div
+            ref={menuWrapRef}
+            className="table-card__header-actions"
+            data-no-drag="true"
+            onPointerDown={(e) => e.stopPropagation()}
+          >
+            {onGenerateTableWithAi ? (
+              <button
+                type="button"
+                className="card__action-btn"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setMenuOpen(false);
+                  setAiBarOpen((prev) => !prev);
+                }}
+              >
+                AI 生成表格
+              </button>
+            ) : null}
+            <button
+              type="button"
+              className="card__action-btn card__more-btn"
+              aria-label="表格更多操作"
+              aria-haspopup="menu"
+              aria-expanded={menuOpen}
+              onClick={(e) => {
+                e.stopPropagation();
+                setMenuOpen((prev) => !prev);
+              }}
+            >
+              ···
+            </button>
+
+            {menuOpen ? (
+              <div className="popover-menu table-card__menu" role="menu" aria-label="表格操作菜单">
+                {onGenerateTableWithAi ? (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className="popover-menu__item"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      setMenuOpen(false);
+                      setAiBarOpen(true);
+                    }}
+                  >
+                    <span>AI 生成/填充表格</span>
+                  </button>
+                ) : null}
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="popover-menu__item"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    handleCopyMarkdown();
+                  }}
+                >
+                  <span>复制 Markdown</span>
+                </button>
+                {onDeleteNode ? (
+                  <>
+                    <hr className="popover-menu__sep" />
+                    <button
+                      type="button"
+                      role="menuitem"
+                      className="popover-menu__item"
+                      aria-label="删除表格"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setMenuOpen(false);
+                        onDeleteNode(node.id);
+                      }}
+                    >
+                      <span>删除</span>
+                    </button>
+                  </>
+                ) : null}
+              </div>
+            ) : null}
+          </div>
+        </div>
+
+        <div className="card__title-row table-card__title-row">
+          {node.isRoot ? (
+            <span
+              className="card__root-badge"
+              data-root-badge="true"
+              role="img"
+              aria-label="根节点"
+            />
+          ) : null}
+          <input
+            type="text"
+            className="table-card__title-input"
+            aria-label="表格标题"
+            placeholder="未命名表格"
+            value={node.title}
+            readOnly={!editing}
+            onFocus={() => onFocusChange(node.id, true)}
+            onBlur={() => onFocusChange(node.id, false)}
+            onDoubleClick={(e) => {
+              if (!editing && onEnterEdit) {
+                e.stopPropagation();
+                onEnterEdit(node.id);
+              }
+            }}
+            onKeyDown={(e) => {
+              if (isImeComposingEvent(e)) return;
+              if (e.key === "Escape") {
+                e.stopPropagation();
+                e.currentTarget.blur();
+              }
+            }}
+            onChange={(e) => onUpdateTable(node.id, { title: e.target.value })}
+          />
+        </div>
+
+        {aiBarOpen && onGenerateTableWithAi ? (
+          <div
+            className="table-card__ai-bar"
+            data-no-drag="true"
+            onPointerDown={(e) => e.stopPropagation()}
+          >
+            <input
+              ref={aiInputRef}
+              type="text"
+              className="table-card__ai-input"
+              aria-label="AI 表格生成提示"
+              placeholder="描述你想生成的表格，如：对比 3 种学习策略…"
+              value={aiPrompt}
+              disabled={streaming}
+              onFocus={() => onFocusChange(node.id, true)}
+              onBlur={() => onFocusChange(node.id, false)}
+              onChange={(e) => setAiPrompt(e.target.value)}
+              onKeyDown={(e) => {
+                if (isImeComposingEvent(e)) return;
+                if (e.key === "Enter") {
+                  e.preventDefault();
+                  handleSubmitAiGenerate();
+                } else if (e.key === "Escape") {
+                  e.stopPropagation();
+                  setAiBarOpen(false);
+                  onFocusChange(node.id, false);
+                }
+              }}
+            />
+            {streaming && onAbortTableStream ? (
+              <button
+                type="button"
+                className="card__action-btn"
+                onClick={() => onAbortTableStream(node.id)}
+              >
+                停止
+              </button>
+            ) : (
+              <button
+                type="button"
+                className="card__action-btn card__action-btn--primary"
+                disabled={aiPrompt.trim().length === 0}
+                onClick={handleSubmitAiGenerate}
+              >
+                生成
+              </button>
+            )}
+          </div>
+        ) : null}
+
+        <div className="table-card__scroll-wrap">
+          <table className="table-card__table">
+            <thead>
+              <tr>
+                {columns.map((col, colIdx) => (
+                  <th
+                    key={col.id}
+                    className="table-card__th"
+                    style={{ textAlign: col.align ?? "left" }}
+                  >
+                    <div className="table-card__th-inner">
+                      <input
+                        type="text"
+                        className="table-card__header-input"
+                        aria-label={`列标题 ${colIdx + 1}`}
+                        value={col.label}
+                        readOnly={!editing}
+                        onFocus={() => onFocusChange(node.id, true)}
+                        onBlur={() => onFocusChange(node.id, false)}
+                        onKeyDown={(e) => {
+                          if (isImeComposingEvent(e)) return;
+                          if (e.key === "Escape") {
+                            e.stopPropagation();
+                            e.currentTarget.blur();
+                          }
+                        }}
+                        onChange={(e) => handleUpdateHeader(col.id, e.target.value)}
+                      />
+                      {editing ? (
+                        <span className="table-card__col-controls" data-no-drag="true">
+                          <button
+                            type="button"
+                            className="table-card__add-btn"
+                            aria-label={`在第 ${colIdx + 1} 列后插入列`}
+                            title="插入列"
+                            disabled={atMaxColumns}
+                            onPointerDown={(e) => e.stopPropagation()}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              handleInsertColumnAt(colIdx + 1);
+                            }}
+                          >
+                            +
+                          </button>
+                          {columns.length > 1 ? (
+                            <button
+                              type="button"
+                              className="table-card__del-btn"
+                              aria-label={`删除列 ${col.label || colIdx + 1}`}
+                              title="删除列"
+                              onPointerDown={(e) => e.stopPropagation()}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                handleDeleteColumn(col.id);
+                              }}
+                            >
+                              ×
+                            </button>
+                          ) : null}
+                        </span>
+                      ) : null}
+                    </div>
+                  </th>
+                ))}
+                {editing ? <th className="table-card__th-actions" /> : null}
+              </tr>
+            </thead>
+            <tbody>
+              {rows.map((row, rowIdx) => (
+                <tr key={row.id} className="table-card__tr">
+                  {columns.map((col, colIdx) => {
+                    const cellValue = readOwnCell(row, col.id);
+                    return (
+                      <td
+                        key={col.id}
+                        className="table-card__td"
+                        style={{ textAlign: col.align ?? "left" }}
+                        onDoubleClick={(e) => {
+                          if (!editing && onEnterEdit) {
+                            e.stopPropagation();
+                            pendingFocusCellRef.current = { rowIdx, colIdx };
+                            onEnterEdit(node.id);
+                          }
+                        }}
+                      >
+                        <input
+                          type="text"
+                          className="table-card__cell-input"
+                          data-table-cell={`${rowIdx}:${colIdx}`}
+                          aria-label={`第 ${rowIdx + 1} 行第 ${colIdx + 1} 列`}
+                          value={cellValue}
+                          readOnly={!editing}
+                          onFocus={() => onFocusChange(node.id, true)}
+                          onBlur={() => onFocusChange(node.id, false)}
+                          onKeyDown={(e) => handleCellKeyDown(e, rowIdx, colIdx)}
+                          onChange={(e) => handleUpdateCell(row.id, col.id, e.target.value)}
+                        />
+                      </td>
+                    );
+                  })}
+                  {editing ? (
+                    <td className="table-card__td-actions" data-no-drag="true">
+                      <button
+                        type="button"
+                        className="table-card__add-btn"
+                        aria-label={`在第 ${rowIdx + 1} 行后插入行`}
+                        title="插入行"
+                        disabled={atMaxRows}
+                        onPointerDown={(e) => e.stopPropagation()}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          handleInsertRowAt(rowIdx + 1, 0);
+                        }}
+                      >
+                        +
+                      </button>
+                      <button
+                        type="button"
+                        className="table-card__del-btn"
+                        aria-label={`删除第 ${rowIdx + 1} 行`}
+                        title="删除行"
+                        onPointerDown={(e) => e.stopPropagation()}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          handleDeleteRow(row.id);
+                        }}
+                      >
+                        ×
+                      </button>
+                    </td>
+                  ) : null}
+                </tr>
+              ))}
+              {streaming ? (
+                <tr className="table-card__skeleton-row">
+                  {columns.map((col) => (
+                    <td key={`skel-${col.id}`} className="table-card__td">
+                      <i className="table-card__skeleton-bar" />
+                    </td>
+                  ))}
+                  {editing ? <td className="table-card__td-actions" /> : null}
+                </tr>
+              ) : null}
+            </tbody>
+          </table>
+        </div>
+
+        {editing ? (
+          <div
+            className="table-card__edit-footer"
+            data-no-drag="true"
+            onPointerDown={(e) => e.stopPropagation()}
+          >
+            <button
+              type="button"
+              className="card__action-btn"
+              disabled={atMaxRows}
+              onClick={() => handleInsertRowAt(rows.length, 0)}
+            >
+              + 行
+            </button>
+            <button
+              type="button"
+              className="card__action-btn"
+              disabled={atMaxColumns}
+              onClick={() => handleInsertColumnAt(columns.length)}
+            >
+              + 列
+            </button>
+            {boundsNotice ? <span className="table-card__bounds-note">{boundsNotice}</span> : null}
+          </div>
+        ) : null}
+      </div>
+
+      {/* Mid-LOD collapsed overlay: title + summary + 2×3 mini table skeleton grid (Designer §8.2) */}
+      <div className="card__mid" aria-hidden="true">
+        <div className="card__mid-title">{node.title || "表格"}</div>
+        <div className="card__mid-summary">{metaSummary}</div>
+        <div className="card__table-skeleton">
+          <i className="card__skeleton-line" />
+          <i className="card__skeleton-line" />
+          <i className="card__skeleton-line" />
+          <i className="card__skeleton-line" />
+          <i className="card__skeleton-line" />
+          <i className="card__skeleton-line" />
+        </div>
+      </div>
+    </article>
+  );
+});

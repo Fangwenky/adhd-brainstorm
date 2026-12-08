@@ -36,7 +36,7 @@ export const EDGE_CONNECT_METRICS = {
   diveIdleReboundMs: 160,
   diveReboundTauSec: 0.08,
   divePostCommitIgnoreMs: 300,
-  atlasMinZoom: 0.5,
+  atlasMinZoom: 0.28,
   atlasMaxZoomStretch: 3.0,
   driftAmpPx: 1.5,
   driftFreezePx: 160,

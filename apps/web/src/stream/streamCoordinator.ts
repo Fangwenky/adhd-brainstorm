@@ -6,6 +6,7 @@ import {
   deriveSummary,
   type KeyPointsSource,
   type ModelAdapter,
+  parseMarkdownTable,
   STRUCTURED_DETAIL_MARKER,
   STRUCTURED_OUTPUT_SYSTEM_PROMPT,
   STRUCTURED_POINTS_MARKER,
@@ -16,6 +17,9 @@ import {
   type StructuredParserPhase,
   type SyncNodeRecord,
   type SyncProviderProfileRecord,
+  serializeTableToMarkdown,
+  summarizeTableData,
+  type TableData,
 } from "@adhd-brainstorm/shared";
 import { asNonNegativeInt, sanitizeErrorMessage } from "../adapters/model/common.js";
 import { createDefaultWebModelAdapters } from "../adapters/model/index.js";
@@ -34,6 +38,11 @@ import type { SyncEngine } from "../sync/syncEngine.js";
 export const DEFAULT_MAX_CONCURRENT_STREAMS = 6;
 export const DEFAULT_MAX_LOCAL_CLI_STREAMS = 3;
 export const DEFAULT_CHECKPOINT_INTERVAL_MS = 1_000;
+
+export const TABLE_GENERATION_SYSTEM_PROMPT = [
+  "Output ONLY a clean GitHub Flavored Markdown (GFM) pipe table with a header row, a delimiter row (`| --- | --- |`), and concise data rows.",
+  "Do not wrap the table in code fences and do not add explanatory prose before or after the table.",
+].join(" ");
 
 export interface StartBranchStreamInput {
   readonly nodeId: string;
@@ -67,6 +76,7 @@ export interface StreamJobResult {
   readonly thinking: string;
   readonly keyPoints?: readonly string[];
   readonly keyPointsSource?: KeyPointsSource;
+  readonly table?: TableData;
   readonly timestampLabel?: string;
   readonly completedAt?: number;
   readonly errorCode?: StreamErrorCode;
@@ -110,6 +120,7 @@ export type StreamCoordinatorEvent =
       readonly keyPoints?: readonly string[];
       readonly keyPointsSource?: KeyPointsSource;
       readonly structuredPhase?: StructuredParserPhase;
+      readonly table?: TableData;
     }
   | {
       readonly type: "thinking";
@@ -164,11 +175,14 @@ interface InternalJob {
   readonly donePromise: Promise<StreamJobResult>;
   readonly structuredParser: StructuredOutputParser | null;
   readonly manualKeyPoints: string[] | null;
+  readonly isTableNode: boolean;
   status: "queued" | "streaming" | "completed" | "aborted" | "error";
   content: string;
   thinking: string;
   keyPoints: string[];
   keyPointsSource: KeyPointsSource | undefined;
+  parsedTable: TableData | undefined;
+  parsedTableLineCount: number;
   usage: StreamUsageSummary | undefined;
   checkpointTimer: ReturnType<typeof setTimeout> | null;
   checkpointDirty: boolean;
@@ -408,7 +422,8 @@ export class StreamCoordinator {
           });
         }
 
-        const enableStructuredSummary = input.enableStructuredSummary !== false;
+        const isTableNode = node.kind === "table";
+        const enableStructuredSummary = !isTableNode && input.enableStructuredSummary !== false;
         const job: InternalJob = {
           requestId,
           input,
@@ -421,11 +436,14 @@ export class StreamCoordinator {
           donePromise,
           structuredParser: enableStructuredSummary ? createStructuredOutputParser() : null,
           manualKeyPoints,
+          isTableNode,
           status: "queued",
           content: "",
           thinking: "",
           keyPoints: manualKeyPoints !== null ? [...manualKeyPoints] : [],
           keyPointsSource: manualKeyPoints !== null ? "manual" : undefined,
+          parsedTable: undefined,
+          parsedTableLineCount: 0,
           usage: undefined,
           checkpointTimer: null,
           checkpointDirty: false,
@@ -996,6 +1014,12 @@ export class StreamCoordinator {
         ...latestNode,
         prompt: job.prompt,
         content: job.content,
+        ...(job.isTableNode && job.parsedTable !== undefined
+          ? {
+              table_json: JSON.stringify(job.parsedTable),
+              summary: summarizeTableData(job.parsedTable),
+            }
+          : {}),
         ai_meta_json: JSON.stringify(streamingMeta),
       },
       { skipOutbox: true, now: this.#now() },
@@ -1048,11 +1072,11 @@ export class StreamCoordinator {
 
       const canvasNodes = rawNodes.map((n) => syncNodeRecordToCanvasNode(n));
       const canvasEdges = rawEdges.map((e) => syncEdgeRecordToCanvasEdge(e));
-      const enableStructuredSummary = job.input.enableStructuredSummary !== false;
-      const effectiveSystemPrompt = buildEffectiveSystemPrompt(
-        job.input.systemPrompt,
-        enableStructuredSummary,
-      );
+      const enableStructuredSummary =
+        !job.isTableNode && job.input.enableStructuredSummary !== false;
+      const effectiveSystemPrompt = job.isTableNode
+        ? job.input.systemPrompt?.trim() || TABLE_GENERATION_SYSTEM_PROMPT
+        : buildEffectiveSystemPrompt(job.input.systemPrompt, enableStructuredSummary);
       const messages = buildPromptMessages(
         { nodes: canvasNodes, edges: canvasEdges },
         job.input.nodeId,
@@ -1066,6 +1090,19 @@ export class StreamCoordinator {
           ...(effectiveSystemPrompt !== undefined ? { systemPrompt: effectiveSystemPrompt } : {}),
         },
       );
+      if (job.isTableNode && messages.length > 0) {
+        const lastIdx = messages.length - 1;
+        const lastMsg = messages[lastIdx];
+        if (lastMsg && lastMsg.role === "user" && !lastMsg.content.includes(job.prompt)) {
+          messages[lastIdx] = {
+            role: "user",
+            content:
+              lastMsg.content.trim().length > 0
+                ? `请根据以下要求生成或填充表格：\n${job.prompt}\n\n当前表格参考：\n${lastMsg.content}`
+                : job.prompt,
+          };
+        }
+      }
 
       const profileDomain = syncProviderProfileToDomain(job.profile);
       const enablePromptCache =
@@ -1111,12 +1148,29 @@ export class StreamCoordinator {
             if (job.structuredParser === null) {
               if (chunk.text.length > 0) {
                 job.content += chunk.text;
+                let incrementalTable: TableData | undefined;
+                if (job.isTableNode) {
+                  const lastNewline = job.content.lastIndexOf("\n");
+                  if (lastNewline > 0) {
+                    const completeLines = job.content.slice(0, lastNewline);
+                    const lineCount = completeLines.split("\n").length;
+                    if (lineCount > job.parsedTableLineCount) {
+                      job.parsedTableLineCount = lineCount;
+                      const parsed = parseMarkdownTable(completeLines);
+                      if (parsed && parsed.columns.length > 0) {
+                        job.parsedTable = parsed;
+                        incrementalTable = parsed;
+                      }
+                    }
+                  }
+                }
                 this.#emit({
                   type: "delta",
                   nodeId: job.input.nodeId,
                   requestId: job.requestId,
                   delta: chunk.text,
                   content: job.content,
+                  ...(incrementalTable !== undefined ? { table: incrementalTable } : {}),
                   ...(job.manualKeyPoints !== null
                     ? {
                         keyPoints: [...job.manualKeyPoints],
@@ -1260,6 +1314,14 @@ export class StreamCoordinator {
       job.keyPointsSource = "manual";
     }
 
+    if (job.isTableNode) {
+      const finalParsed = parseMarkdownTable(job.content);
+      if (finalParsed && finalParsed.columns.length > 0) {
+        job.parsedTable = finalParsed;
+        job.content = serializeTableToMarkdown(finalParsed);
+      }
+    }
+
     const isAborted =
       job.controller.signal.aborted || finishReason === "aborted" || errorCode === "ABORTED";
     let terminalStatus: "completed" | "aborted" | "error" = isAborted
@@ -1318,10 +1380,17 @@ export class StreamCoordinator {
           ...latestNode,
           prompt: job.prompt,
           content: job.content,
-          summary:
-            terminalStatus === "completed" || job.content.trim().length > 0
-              ? deriveSummary(job.content.trim().length > 0 ? job.content : job.prompt)
-              : latestNode.summary,
+          ...(job.isTableNode && job.parsedTable !== undefined
+            ? {
+                table_json: JSON.stringify(job.parsedTable),
+                summary: summarizeTableData(job.parsedTable),
+              }
+            : {
+                summary:
+                  terminalStatus === "completed" || job.content.trim().length > 0
+                    ? deriveSummary(job.content.trim().length > 0 ? job.content : job.prompt)
+                    : latestNode.summary,
+              }),
           ai_meta_json: JSON.stringify(finalMeta),
         };
 
@@ -1377,6 +1446,7 @@ export class StreamCoordinator {
                 : {}),
             }
           : {}),
+        ...(job.isTableNode && job.parsedTable !== undefined ? { table: job.parsedTable } : {}),
         timestampLabel: resolvedTerminalLabel,
         ...(terminalStatus === "completed" ? { completedAt: terminalNowMs } : {}),
         ...(terminalStatus === "aborted" && job.skipOutboxOnAbort ? { superseded: true } : {}),

@@ -8,12 +8,17 @@ import {
   useRef,
   useState,
 } from "react";
+import { isNonDraggableControlTarget } from "../canvas/interactionStateMachine.js";
 
 export interface NoteCardProps {
   readonly node: NoteNode;
   readonly selected: boolean;
+  readonly editing?: boolean;
+  readonly flashing?: boolean;
+  readonly pulsing?: boolean;
   readonly dragging: boolean;
   readonly onSelect: (nodeId: string) => void;
+  readonly onEnterEdit?: (nodeId: string) => void;
   readonly onHoverChange: (nodeId: string, hovered: boolean) => void;
   readonly onFocusChange: (nodeId: string, focused: boolean) => void;
   readonly onDragStart: (nodeId: string, event: PointerEvent<HTMLElement>) => void;
@@ -39,8 +44,12 @@ function isImeComposingEvent(e: {
 export const NoteCard = memo(function NoteCard({
   node,
   selected,
+  editing = false,
+  flashing = false,
+  pulsing = false,
   dragging,
   onSelect,
+  onEnterEdit,
   onHoverChange,
   onFocusChange,
   onDragStart,
@@ -51,6 +60,22 @@ export const NoteCard = memo(function NoteCard({
 }: NoteCardProps) {
   const [menuOpen, setMenuOpen] = useState(false);
   const menuWrapRef = useRef<HTMLDivElement | null>(null);
+  const titleInputRef = useRef<HTMLInputElement | null>(null);
+  const bodyInputRef = useRef<HTMLTextAreaElement | null>(null);
+  const pendingFocusFieldRef = useRef<"title" | "body" | null>(null);
+
+  useEffect(() => {
+    if (!editing) {
+      return;
+    }
+    const targetField = pendingFocusFieldRef.current ?? "title";
+    pendingFocusFieldRef.current = null;
+    if (targetField === "body") {
+      bodyInputRef.current?.focus();
+    } else {
+      titleInputRef.current?.focus();
+    }
+  }, [editing]);
 
   useEffect(() => {
     onMenuOpenChange?.(node.id, menuOpen);
@@ -106,10 +131,14 @@ export const NoteCard = memo(function NoteCard({
       ref={setArticleRef}
       data-node-id={node.id}
       data-node-kind="note"
+      data-editing={editing ? "true" : "false"}
       className={[
         "card",
         "card--note",
         selected ? "is-selected" : "",
+        editing ? "is-editing" : "",
+        flashing ? "is-flashing" : "",
+        pulsing ? "is-pulsing" : "",
         dragging ? "is-dragging" : "",
         menuOpen ? "has-menu-open" : "",
       ]
@@ -118,12 +147,28 @@ export const NoteCard = memo(function NoteCard({
       style={style}
       onMouseEnter={() => onHoverChange(node.id, true)}
       onMouseLeave={() => onHoverChange(node.id, false)}
-      onPointerDown={() => onSelect(node.id)}
+      onPointerDown={(e) => {
+        onSelect(node.id);
+        if (!editing && !isNonDraggableControlTarget(e.target as Element | null, false)) {
+          onDragStart(node.id, e);
+        }
+      }}
+      onDoubleClick={(e) => {
+        if (!editing && onEnterEdit) {
+          const targetEl = e.target as Element | null;
+          if (!targetEl?.closest("button, [data-no-drag], .popover-menu")) {
+            e.stopPropagation();
+            pendingFocusFieldRef.current = targetEl?.closest("textarea") ? "body" : "title";
+            onEnterEdit(node.id);
+          }
+        }
+      }}
       onFocus={() => onSelect(node.id)}
     >
       <div className="card__full">
         <div
           className="note__drag-bar"
+          data-card-drag-handle="true"
           onPointerDown={(e) => onDragStart(node.id, e)}
           title="拖动笔记卡"
         />
@@ -182,28 +227,42 @@ export const NoteCard = memo(function NoteCard({
           ) : null}
         </div>
 
-        <input
-          type="text"
-          className="note__title-input"
-          aria-label="笔记标题"
-          value={node.title}
-          placeholder="标题"
-          onFocus={() => onFocusChange(node.id, true)}
-          onBlur={() => onFocusChange(node.id, false)}
-          onKeyDown={(e) => {
-            if (isImeComposingEvent(e)) return;
-            if (e.key === "Escape") {
-              e.stopPropagation();
-              e.currentTarget.blur();
-            }
-          }}
-          onChange={(e) => onUpdateNote(node.id, { title: e.target.value })}
-        />
+        <div className="card__title-row note__title-row">
+          {node.isRoot ? (
+            <span
+              className="card__root-badge"
+              data-root-badge="true"
+              role="img"
+              aria-label="根节点"
+            />
+          ) : null}
+          <input
+            ref={titleInputRef}
+            type="text"
+            className="note__title-input"
+            aria-label="笔记标题"
+            value={node.title}
+            placeholder="标题"
+            readOnly={!editing}
+            onFocus={() => onFocusChange(node.id, true)}
+            onBlur={() => onFocusChange(node.id, false)}
+            onKeyDown={(e) => {
+              if (isImeComposingEvent(e)) return;
+              if (e.key === "Escape") {
+                e.stopPropagation();
+                e.currentTarget.blur();
+              }
+            }}
+            onChange={(e) => onUpdateNote(node.id, { title: e.target.value })}
+          />
+        </div>
         <textarea
+          ref={bodyInputRef}
           className="note__body-input"
           aria-label="笔记正文"
           value={node.content}
           placeholder="写点什么…"
+          readOnly={!editing}
           onFocus={() => onFocusChange(node.id, true)}
           onBlur={() => onFocusChange(node.id, false)}
           onKeyDown={(e) => {

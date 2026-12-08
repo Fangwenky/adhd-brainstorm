@@ -86,6 +86,11 @@ export interface RouteBatchOptions {
   readonly cache?: EdgeRoutingCache;
   /** Zoom-invariant corner clearance margin in pixels added to card border radius (default 8). */
   readonly cornerMarginPx?: number;
+  /**
+   * Optional additional screen-space obstacle boxes that EVERY routed edge must avoid
+   * (e.g. Atlas dot-mode workspace title label bounding boxes, including source/target's own title).
+   */
+  readonly extraObstacles?: readonly RectBox[];
 }
 
 /**
@@ -447,6 +452,7 @@ function buildRoutingSignature(options: RouteBatchOptions): string {
     draggingCardId = null,
     preserveSidesHysteresis = false,
     cornerMarginPx = 8,
+    extraObstacles,
   } = options;
 
   let sig = `${draggingCardId ?? ""}|${preserveSidesHysteresis ? 1 : 0}|${quantizePx(cornerMarginPx)}|`;
@@ -457,6 +463,12 @@ function buildRoutingSignature(options: RouteBatchOptions): string {
     sig += "#B|";
     for (const r of baseCardsById.values()) {
       sig += `${r.id}:${quantizePx(r.x)},${quantizePx(r.y)},${quantizePx(r.w)},${quantizePx(r.h)},${quantizePx(r.r)};`;
+    }
+  }
+  if (extraObstacles && extraObstacles.length > 0) {
+    sig += "#O|";
+    for (const o of extraObstacles) {
+      sig += `${o.id}:${quantizePx(o.x)},${quantizePx(o.y)},${quantizePx(o.w)},${quantizePx(o.h)};`;
     }
   }
   sig += "#E|";
@@ -484,6 +496,7 @@ export function routeEdgesBatch(options: RouteBatchOptions): RoutedEdge[] {
     preserveSidesHysteresis = false,
     cache,
     cornerMarginPx = 8,
+    extraObstacles,
   } = options;
 
   if (cache) {
@@ -499,6 +512,7 @@ export function routeEdgesBatch(options: RouteBatchOptions): RoutedEdge[] {
       draggingCardId,
       preserveSidesHysteresis,
       cornerMarginPx,
+      extraObstacles,
     );
     cache.signature = signature;
     cache.routed = computed;
@@ -514,8 +528,11 @@ export function routeEdgesBatch(options: RouteBatchOptions): RoutedEdge[] {
     draggingCardId,
     preserveSidesHysteresis,
     cornerMarginPx,
+    extraObstacles,
   );
 }
+
+const ALL_CARD_SIDES: readonly CardSide[] = ["r", "l", "t", "b"];
 
 function routeEdgesBatchUncached(
   cardsById: ReadonlyMap<string, RectBox>,
@@ -525,6 +542,7 @@ function routeEdgesBatchUncached(
   draggingCardId: string | null,
   preserveSidesHysteresis: boolean,
   cornerMarginPx: number,
+  extraObstacles?: readonly RectBox[],
 ): RoutedEdge[] {
   const sideCardsMap = baseCardsById ?? cardsById;
   const allSideCards = Array.from(sideCardsMap.values());
@@ -578,7 +596,11 @@ function routeEdgesBatchUncached(
     } = item;
     const sa = facingSides(cbSide[0] - caSide[0], cbSide[1] - caSide[1]);
     const sb = facingSides(caSide[0] - cbSide[0], caSide[1] - cbSide[1]);
-    const others = allSideCards.filter((c) => c.id !== raSide.id && c.id !== rbSide.id);
+    const hasExtraObstacles = extraObstacles !== undefined && extraObstacles.length > 0;
+    const baseOthers = allSideCards.filter((c) => c.id !== raSide.id && c.id !== rbSide.id);
+    const others = hasExtraObstacles ? [...baseOthers, ...extraObstacles] : baseOthers;
+    const candidateSidesA: readonly CardSide[] = hasExtraObstacles ? ALL_CARD_SIDES : sa;
+    const candidateSidesB: readonly CardSide[] = hasExtraObstacles ? ALL_CARD_SIDES : sb;
 
     const buildCandidate = (s1: CardSide, s2: CardSide) => {
       const useSourceOverride =
@@ -611,8 +633,8 @@ function routeEdgesBatchUncached(
     };
 
     let best: ReturnType<typeof buildCandidate> | null = null;
-    for (const s1 of sa) {
-      for (const s2 of sb) {
+    for (const s1 of candidateSidesA) {
+      for (const s2 of candidateSidesB) {
         const candidate = buildCandidate(s1, s2);
         if (!best || candidate.cost < best.cost) {
           best = candidate;
