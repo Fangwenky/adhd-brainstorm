@@ -6,6 +6,34 @@ Infinite branching spatial canvas and living knowledge network for parallel AI l
 
 ---
 
+## Screenshots / 界面预览
+
+### 1. Macro Knowledge Atlas (Paper Theme & Cloud Sync) / 纸白总图谱与云端同步
+
+![Paper-white macro knowledge atlas and cloud sync status](assets/screenshots/atlas-paper-sync.png)
+
+_Paper-white macro knowledge atlas showing topic clusters, hover proximity labels, and synced cloud status (`已同步`) in the bottom toolbar. / 纸白主题宏观总图谱，展示主题节点星团、悬停邻近标签与底部工具栏的云端同步状态（`已同步`）。_
+
+### 2. Child Workspace & Multi-Model BYOK Drawer / 子画布与多模型并发抽屉
+
+![Child workspace with multi-model concurrent streaming and BYOK / OpenRouter PKCE drawer](assets/screenshots/workspace-models-drawer.png)
+
+_Child workspace with branching multi-model cards, inline timeline tasks, and the BYOK / OpenRouter PKCE configuration drawer (keys stay in local `local_secrets` by default, with optional Worker CORS proxy and AES-256-GCM cross-device key sync). / 子画布分叉卡片、内联时间线任务与模型配置抽屉（支持 BYOK 与 OpenRouter PKCE，API Key 默认仅存本机 `local_secrets`，可选 Worker CORS 代理与 AES-256-GCM 跨设备加密同步）。_
+
+### 3. Single-Owner Cloudflare D1 Cloud Sync Drawer / 单主人 D1 云端同步抽屉
+
+![Single-owner Cloudflare D1 cloud sync drawer](assets/screenshots/workspace-sync-drawer.png)
+
+_Single-owner Cloudflare D1 incremental sync drawer showing sync status, pending changes, server cursor (`seq`), last sync time, and optional custom Worker URL. / 单主人 Cloudflare D1 增量同步抽屉，实时显示同步状态、待推变更、服务端游标、上次同步时间与可选自定义 Worker 地址。_
+
+### 4. Starfield Dark Theme Workspace / 星图暗色全功能工作区
+
+![Starfield dark theme full-featured workspace](assets/screenshots/workspace-star-theme.png)
+
+_Starfield dark theme full-featured child workspace with concurrent SSE streams, personal notes, inline timeline tracking, and per-card actions (follow-up, 1-to-N fork, retry, model switch, cross-link, merge). / 星图暗色全功能子画布，完整呈现多模型并发流、个人笔记、内联时间线与单卡操作（追问、分叉×N、重试、换模型、关联、汇聚）。_
+
+---
+
 ## Core Capabilities / 核心能力
 
 - **Pure B&W Spatial Canvas / 纯黑白物理空间画布**
