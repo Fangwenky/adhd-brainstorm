@@ -9,9 +9,11 @@
   "scripts": {
     "lint": "biome check .",
     "format": "biome format --write .",
-    "typecheck": "pnpm -r --if-present typecheck",
-    "test": "pnpm -r --if-present test",
-    "build": "pnpm -r --if-present build"
+    "typecheck": "pnpm -r --if-present typecheck && tsc -p scripts/tsconfig.json --noEmit",
+    "test": "pnpm -r --if-present test && vitest run --config scripts/vitest.config.ts",
+    "build": "pnpm -r --if-present build",
+    "deploy:cloudflare": "node scripts/deploy-cloudflare.mjs",
+    "deploy:cloudflare:dry-run": "node scripts/deploy-cloudflare.mjs --dry-run"
   },
   "devDependencies": {
     "@biomejs/biome": "^2.6.10",
