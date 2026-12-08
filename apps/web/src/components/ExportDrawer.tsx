@@ -1,5 +1,18 @@
 import { type FormEvent, useEffect, useState } from "react";
 
+function isImeComposingEvent(e: {
+  readonly isComposing?: boolean;
+  readonly keyCode?: number;
+  readonly nativeEvent?: { readonly isComposing?: boolean; readonly keyCode?: number };
+}): boolean {
+  return Boolean(
+    e.isComposing ||
+      e.nativeEvent?.isComposing ||
+      e.keyCode === 229 ||
+      e.nativeEvent?.keyCode === 229,
+  );
+}
+
 export interface ExportDrawerProps {
   readonly open: boolean;
   readonly hasActiveWorkspace: boolean;
@@ -77,6 +90,7 @@ export function ExportDrawer({
       role="dialog"
       aria-label="导出与画布管理抽屉"
       onKeyDown={(e) => {
+        if (isImeComposingEvent(e)) return;
         if (e.key === "Escape") {
           e.stopPropagation();
           onClose();

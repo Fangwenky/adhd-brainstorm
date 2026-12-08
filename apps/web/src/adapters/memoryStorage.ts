@@ -18,6 +18,7 @@ import {
   makeOutboxKey,
   type OutboxAck,
   type OutboxEntry,
+  type PurgeLocalEntitiesOptions,
   type PutEntityOptions,
   type PutEntityResult,
   prepareLocalEntityWrite,
@@ -25,6 +26,7 @@ import {
   type StorageAdapter,
   type SyncEntityWriteInput,
   type SyncMetaState,
+  satisfiesPurgePrecondition,
   shouldApplyConflictServerRecord,
   shouldApplyRemoteRecord,
   shouldClearOutboxOnRemoteRecord,
@@ -159,13 +161,40 @@ export class MemoryStorage implements StorageAdapter {
     );
   }
 
-  async purgeLocalEntities(targets: readonly LocalEntityPurgeTarget[]): Promise<number> {
-    let purged = 0;
+  async purgeLocalEntities(
+    targets: readonly LocalEntityPurgeTarget[],
+    options?: PurgeLocalEntitiesOptions,
+  ): Promise<number> {
+    if (targets.length === 0) {
+      return 0;
+    }
+
+    const verifiedExistingTargets: LocalEntityPurgeTarget[] = [];
+    const seen = new Set<string>();
+
+    // Phase 1: Atomically verify EVERY target against both entity map and local_outbox.
     for (const target of targets) {
+      const key = makeOutboxKey(target.entity, target.id);
+      if (seen.has(key)) {
+        continue;
+      }
+      seen.add(key);
       const table = this.#entities[target.entity] as Map<string, SyncEntityRecord>;
-      const existed = table.delete(target.id);
-      this.#outbox.delete(makeOutboxKey(target.entity, target.id));
-      if (existed) {
+      const existing = table.get(target.id);
+      const existingOutbox = this.#outbox.get(key);
+      if (!satisfiesPurgePrecondition(existing, existingOutbox, options)) {
+        return 0;
+      }
+      if (existing !== undefined) {
+        verifiedExistingTargets.push(target);
+      }
+    }
+
+    // Phase 2: Delete ONLY verified untouched entity rows; NEVER delete from local_outbox.
+    let purged = 0;
+    for (const target of verifiedExistingTargets) {
+      const table = this.#entities[target.entity] as Map<string, SyncEntityRecord>;
+      if (table.delete(target.id)) {
         purged += 1;
       }
     }

@@ -45,6 +45,19 @@ export interface ModelDrawerProps {
   }) => Promise<{ ok: boolean; error?: string }>;
 }
 
+function isImeComposingEvent(e: {
+  readonly isComposing?: boolean;
+  readonly keyCode?: number;
+  readonly nativeEvent?: { readonly isComposing?: boolean; readonly keyCode?: number };
+}): boolean {
+  return Boolean(
+    e.isComposing ||
+      e.nativeEvent?.isComposing ||
+      e.keyCode === 229 ||
+      e.nativeEvent?.keyCode === 229,
+  );
+}
+
 const ADAPTER_DEFAULTS: Readonly<
   Record<
     ConfigurableAdapterKind,
@@ -268,6 +281,7 @@ export function ModelDrawer({
       role="dialog"
       aria-label="模型配置抽屉"
       onKeyDown={(e) => {
+        if (isImeComposingEvent(e)) return;
         if (e.key === "Escape") {
           e.stopPropagation();
           onClose();

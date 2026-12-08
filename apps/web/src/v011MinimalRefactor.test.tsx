@@ -1056,3 +1056,264 @@ describe("PR #10 Round 2 Root-Cause Regression Suite (2 P0 + 10 P1 + P2s)", () =
     expect(screen.getByRole("complementary", { name: "手感实验调参面板" })).toBeTruthy();
   });
 });
+
+describe("PR #10 Round 3 Surgical Regression Suite (P1-2, P1-3, P1-4)", () => {
+  it("[R3 P1-2] remaps surviving child cards' parentId AND sourceSelection.sourceNodeId to newNodeId in React state & StorageAdapter on parent card ⌘Z Undo", async () => {
+    const storage = new MemoryStorage({ clientId: "pr10-r3-p1-2-remap" });
+    render(
+      <App initialWorkspaceId="ws-hub-0" storage={storage} fetchImpl={createOfflineFetch()} />,
+    );
+
+    await waitFor(async () => {
+      const nodes = await storage.listEntities("nodes", { workspaceId: "ws-hub-0" });
+      expect(nodes.some((n) => n.id === "A")).toBe(true);
+      expect(nodes.some((n) => n.id === "B")).toBe(true);
+    });
+
+    const cardA = document.querySelector('[data-node-id="A"]') as HTMLElement;
+    expect(cardA).toBeTruthy();
+    // Before delete: card A renders the highlight anchor pointing to child card B
+    expect(cardA.querySelector('[data-anchor-to="B"]')).toBeTruthy();
+
+    // Select parent card A and soft-delete via Backspace
+    fireEvent.pointerDown(cardA);
+    fireEvent.keyDown(window, { key: "Backspace" });
+
+    await waitFor(async () => {
+      expect((await storage.getEntity("nodes", "A"))?.deleted_at).not.toBeNull();
+    });
+    expect(document.querySelector('[data-node-id="A"]')).toBeNull();
+
+    // Press ⌘Z -> restores parent card under brand-new UUID AND remaps child B & C references!
+    fireEvent.keyDown(window, { key: "z", metaKey: true });
+
+    let newParentId = "";
+    await waitFor(async () => {
+      const activeNodes = await storage.listEntities("nodes", { workspaceId: "ws-hub-0" });
+      const restoredA = activeNodes.find(
+        (n) => n.id !== "A" && n.id.startsWith("branch_") && n.prompt.includes("ADHD"),
+      );
+      expect(restoredA).toBeDefined();
+      newParentId = restoredA?.id ?? "";
+
+      // Verify StorageAdapter persisted remapped parent_id & source_selection_json.sourceNodeId on child B, and parent_id on child C!
+      const persistedB = await storage.getEntity("nodes", "B");
+      const persistedC = await storage.getEntity("nodes", "C");
+      expect(persistedB?.parent_id).toBe(newParentId);
+      expect(persistedC?.parent_id).toBe(newParentId);
+      const parsedSel = persistedB?.source_selection_json
+        ? (JSON.parse(persistedB.source_selection_json) as { sourceNodeId: string })
+        : null;
+      expect(parsedSel?.sourceNodeId).toBe(newParentId);
+    });
+
+    // Verify React state updated too: restored parent card renders the source highlight underline for child B!
+    const restoredCardEl = document.querySelector(`[data-node-id="${newParentId}"]`) as HTMLElement;
+    expect(restoredCardEl).toBeTruthy();
+    expect(restoredCardEl.querySelector('[data-anchor-to="B"]')).toBeTruthy();
+
+    // Clicking quote jump-back on surviving child card B flashes the newly restored parent card!
+    const cardB = document.querySelector('[data-node-id="B"]') as HTMLElement;
+    const quoteJumpBtn = cardB.querySelector(".card__source-quote") as HTMLButtonElement;
+    expect(quoteJumpBtn).toBeTruthy();
+    fireEvent.click(quoteJumpBtn);
+    await waitFor(() => {
+      expect(restoredCardEl.classList.contains("is-flashing")).toBe(true);
+    });
+  });
+
+  it("[R3 P1-3] normalizes active streaming/queued AI card status to aborted with HH:MM timestampLabel on Delete + ⌘Z Undo", async () => {
+    const storage = new MemoryStorage({ clientId: "pr10-r3-p1-3-stream-undo" });
+    render(
+      <App initialWorkspaceId="ws-hub-0" storage={storage} fetchImpl={createOfflineFetch()} />,
+    );
+
+    await waitFor(async () => {
+      const nodes = await storage.listEntities("nodes", { workspaceId: "ws-hub-0" });
+      expect(nodes.some((n) => n.id === "C")).toBe(true);
+    });
+
+    // 1. Spawn a brand-new streaming AI card via "+ 提问" -> immediately in "streaming" status
+    fireEvent.click(screen.getByRole("button", { name: "+ 提问" }));
+
+    let streamingId = "";
+    await waitFor(() => {
+      const streamingCard = document.querySelector(
+        '[data-node-kind="ai_branch"][data-ai-status="streaming"]',
+      ) as HTMLElement | null;
+      expect(streamingCard).toBeTruthy();
+      streamingId = streamingCard?.dataset.nodeId ?? "";
+    });
+
+    // Delete the active streaming card via Backspace while still streaming
+    const streamingEl = document.querySelector(`[data-node-id="${streamingId}"]`) as HTMLElement;
+    fireEvent.pointerDown(streamingEl);
+    fireEvent.keyDown(window, { key: "Backspace" });
+
+    await waitFor(async () => {
+      expect((await storage.getEntity("nodes", streamingId))?.deleted_at).not.toBeNull();
+    });
+
+    // Press ⌘Z -> restored card MUST have status "aborted" and formatted HH:MM timestampLabel (never "streaming" / "queued"!)
+    fireEvent.keyDown(window, { key: "z", metaKey: true });
+
+    let restoredStreamingId = "";
+    await waitFor(async () => {
+      const activeNodes = await storage.listEntities("nodes", { workspaceId: "ws-hub-0" });
+      const restored = activeNodes.find(
+        (n) =>
+          n.id !== streamingId &&
+          n.id.startsWith("branch_") &&
+          n.prompt.includes("探索一个新的延伸角度"),
+      );
+      expect(restored).toBeDefined();
+      restoredStreamingId = restored?.id ?? "";
+      const meta = restored?.ai_meta_json
+        ? (JSON.parse(restored.ai_meta_json) as { status: string; timestampLabel: string })
+        : null;
+      expect(meta?.status).toBe("aborted");
+      expect(meta?.timestampLabel).toMatch(/^\d{2}:\d{2}$/);
+    });
+
+    const restoredEl = document.querySelector(
+      `[data-node-id="${restoredStreamingId}"]`,
+    ) as HTMLElement;
+    expect(restoredEl).toBeTruthy();
+    expect(restoredEl.getAttribute("data-ai-status")).toBe("aborted");
+
+    // 2. Also verify a "queued" AI card deleted + ⌘Z undone normalizes to "aborted" + HH:MM
+    cleanup();
+    const queuedStorage = new MemoryStorage({ clientId: "pr10-r3-p1-3-queued-undo" });
+    await queuedStorage.putEntity(
+      "workspaces",
+      {
+        id: "ws-queued",
+        title: "排队测试",
+        summary: "",
+        x: 0,
+        y: 0,
+        theme_token: "paper",
+        pinned: 1,
+        viewport_json: "{}",
+      },
+      { skipOutbox: true },
+    );
+    await queuedStorage.putEntity(
+      "nodes",
+      {
+        id: "queued-node-1",
+        workspace_id: "ws-queued",
+        kind: "ai_branch",
+        parent_id: null,
+        x: 100,
+        y: 100,
+        width: 400,
+        height: null,
+        title: "排队中的问题",
+        prompt: "排队中的问题",
+        content: "",
+        summary: "排队中的问题",
+        source_selection_json: null,
+        timeline_json: null,
+        ai_meta_json: JSON.stringify({
+          providerId: "p-1",
+          model: "gpt-4o-mini",
+          status: "queued",
+          timestampLabel: "排队中",
+        }),
+        collapsed: 0,
+      },
+      { skipOutbox: true },
+    );
+
+    render(
+      <App
+        initialWorkspaceId="ws-queued"
+        storage={queuedStorage}
+        fetchImpl={createOfflineFetch()}
+      />,
+    );
+
+    await waitFor(() => {
+      const qEl = document.querySelector('[data-node-id="queued-node-1"]');
+      expect(qEl?.getAttribute("data-ai-status")).toBe("queued");
+    });
+
+    fireEvent.pointerDown(document.querySelector('[data-node-id="queued-node-1"]') as HTMLElement);
+    fireEvent.keyDown(window, { key: "Backspace" });
+
+    await waitFor(async () => {
+      expect((await queuedStorage.getEntity("nodes", "queued-node-1"))?.deleted_at).not.toBeNull();
+    });
+
+    fireEvent.keyDown(window, { key: "z", metaKey: true });
+
+    await waitFor(async () => {
+      const activeNodes = await queuedStorage.listEntities("nodes", { workspaceId: "ws-queued" });
+      const restored = activeNodes.find((n) => n.id !== "queued-node-1");
+      expect(restored).toBeDefined();
+      const meta = restored?.ai_meta_json
+        ? (JSON.parse(restored.ai_meta_json) as { status: string; timestampLabel: string })
+        : null;
+      expect(meta?.status).toBe("aborted");
+      expect(meta?.timestampLabel).toMatch(/^\d{2}:\d{2}$/);
+    });
+  });
+
+  it("[R3 P1-4] keeps × disconnect button visible past 200ms when workspaceLayer pointerLeave has relatedTarget inside .edge-disconnect-btn", async () => {
+    const storage = new MemoryStorage({ clientId: "pr10-r3-p1-4-sibling-leave" });
+    render(
+      <App initialWorkspaceId="ws-hub-0" storage={storage} fetchImpl={createOfflineFetch()} />,
+    );
+
+    await waitFor(() => {
+      const worldEl = document.querySelector(".workspace-layer .world-container") as HTMLElement;
+      expect(worldEl?.style.transform).toContain("translate(");
+    });
+
+    const wsLayer = document.querySelector(".workspace-layer") as HTMLElement;
+    const cardA = document.querySelector('[data-node-id="A"]') as HTMLElement;
+    const cardB = document.querySelector('[data-node-id="B"]') as HTMLElement;
+    const disconnectBtn = document.querySelector("[data-edge-disconnect-btn]") as HTMLButtonElement;
+    const circleEl = disconnectBtn.querySelector(".edge-disconnect-btn__circle") as HTMLElement;
+    expect(wsLayer && cardA && cardB && disconnectBtn && circleEl).toBeTruthy();
+
+    await new Promise((r) => setTimeout(r, 40));
+    const rA = getWorkspaceCardScreenRect(cardA);
+    const rB = getWorkspaceCardScreenRect(cardB);
+    const gapX = (rA.right + rB.left) / 2;
+    const minY = Math.min(rA.top, rB.top);
+    const maxY = Math.max(rA.bottom, rB.bottom);
+
+    let hitFound = false;
+    for (let y = minY; y <= maxY; y += 6) {
+      fireEvent.pointerMove(document, { clientX: gapX, clientY: y, buttons: 0 });
+      await new Promise((r) => setTimeout(r, 18));
+      if (disconnectBtn.style.display === "block") {
+        hitFound = true;
+        break;
+      }
+    }
+    expect(hitFound).toBe(true);
+
+    // Simulate sibling × button spawning directly under a stationary mouse:
+    // workspaceLayer receives pointerleave with relatedTarget pointing inside .edge-disconnect-btn!
+    fireEvent.pointerLeave(wsLayer, { relatedTarget: circleEl });
+    fireEvent.pointerEnter(disconnectBtn);
+
+    // Wait > 200ms (past EDGE_CONNECT_METRICS.xHideDelayMs) with NO further pointer moves
+    await new Promise((r) => setTimeout(r, 260));
+
+    // × button MUST still be visible and clickable!
+    expect(disconnectBtn.style.display).toBe("block");
+
+    // Clicking × disconnects the edge cleanly
+    fireEvent.click(disconnectBtn);
+    await waitFor(async () => {
+      const deleted = (
+        await storage.listEntities("edges", { workspaceId: "ws-hub-0", includeDeleted: true })
+      ).find((e) => e.deleted_at !== null);
+      expect(deleted).toBeDefined();
+    });
+  });
+});

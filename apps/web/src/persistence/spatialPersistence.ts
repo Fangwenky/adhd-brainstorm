@@ -317,17 +317,13 @@ export async function migrateLegacyDemoSatellites(storage: StorageAdapter): Prom
     }
   }
 
-  const pureLocalPurgeWsIds = new Set<string>();
-  const purgeTargets: LocalEntityPurgeTarget[] = [];
-  const purgeSeen = new Set<string>();
+  const purgeOptions = {
+    expectedUpdatedAt: DEMO_SEED_TIMESTAMP,
+    onlyIfUntouchedSeed: true,
+  } as const;
 
-  const schedulePurge = (entity: LocalEntityPurgeTarget["entity"], id: string) => {
-    const key = `${entity}:${id}`;
-    if (!purgeSeen.has(key)) {
-      purgeSeen.add(key);
-      purgeTargets.push({ entity, id });
-    }
-  };
+  const satelliteGroups: LocalEntityPurgeTarget[][] = [];
+  const satelliteIncidentLinkIds = new Set<string>();
 
   for (const ws of allWorkspaces) {
     if (!LEGACY_DEMO_SATELLITE_ID_RE.test(ws.id)) {
@@ -364,34 +360,43 @@ export async function migrateLegacyDemoSatellites(storage: StorageAdapter): Prom
       continue;
     }
 
-    pureLocalPurgeWsIds.add(ws.id);
-    schedulePurge("workspaces", ws.id);
+    const groupTargets: LocalEntityPurgeTarget[] = [{ entity: "workspaces", id: ws.id }];
     for (const node of wsNodes) {
-      schedulePurge("nodes", node.id);
+      groupTargets.push({ entity: "nodes", id: node.id });
     }
     for (const edge of wsEdges) {
-      schedulePurge("edges", edge.id);
+      groupTargets.push({ entity: "edges", id: edge.id });
     }
+    for (const link of wsLinks) {
+      groupTargets.push({ entity: "workspace_links", id: link.id });
+      satelliteIncidentLinkIds.add(link.id);
+    }
+    satelliteGroups.push(groupTargets);
   }
 
+  let totalPurged = 0;
+
+  // Purge each satellite group atomically inside its own readwrite transaction precondition check.
+  for (const groupTargets of satelliteGroups) {
+    totalPurged += await storage.purgeLocalEntities(groupTargets, purgeOptions);
+  }
+
+  // Purge standalone untouched pure-local legacy weak links (e.g. hub-to-hub weak-link-*).
   for (const link of allLinks) {
-    if (!isUntouchedLocalSeedRecord(link)) {
+    if (
+      satelliteIncidentLinkIds.has(link.id) ||
+      !LEGACY_WEAK_LINK_ID_RE.test(link.id) ||
+      !isUntouchedLocalSeedRecord(link)
+    ) {
       continue;
     }
-    const touchesPurgedWs =
-      pureLocalPurgeWsIds.has(link.source_workspace_id) ||
-      pureLocalPurgeWsIds.has(link.target_workspace_id);
-    const isUntouchedLegacyWeakLink = LEGACY_WEAK_LINK_ID_RE.test(link.id);
-    if (touchesPurgedWs || isUntouchedLegacyWeakLink) {
-      schedulePurge("workspace_links", link.id);
-    }
+    totalPurged += await storage.purgeLocalEntities(
+      [{ entity: "workspace_links", id: link.id }],
+      purgeOptions,
+    );
   }
 
-  if (purgeTargets.length === 0) {
-    return 0;
-  }
-
-  return storage.purgeLocalEntities(purgeTargets);
+  return totalPurged;
 }
 
 export async function loadSpatialStateFromStorage(

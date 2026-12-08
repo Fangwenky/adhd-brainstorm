@@ -30,7 +30,7 @@ import {
   useRef,
   useState,
 } from "react";
-import { generateStorageId, type StorageAdapter } from "../adapters/storage.js";
+import { formatClockLabel, generateStorageId, type StorageAdapter } from "../adapters/storage.js";
 import {
   type CameraState,
   computeReleaseVelocity,
@@ -1636,13 +1636,26 @@ export function SpatialApp({
 
       const idPrefix =
         pending.node.kind === "ai_branch" ? "branch" : pending.node.kind === "note" ? "note" : "tl";
+      const oldNodeId = pending.node.id;
       const newNodeId = generateStorageId(idPrefix);
       const existingNodeIds = new Set(bundle.nodes.map((n) => n.id));
       const parentStillExists =
         pending.node.parentId !== null && existingNodeIds.has(pending.node.parentId);
 
-      const restoredNode: CanvasNode =
+      // P1-3: Never resurrect an aborted/deleted streaming or queued AI card in a stuck active state.
+      const restoredAiMeta =
         pending.node.kind === "ai_branch"
+          ? pending.node.aiMeta.status === "streaming" || pending.node.aiMeta.status === "queued"
+            ? {
+                ...pending.node.aiMeta,
+                status: "aborted" as const,
+                timestampLabel: formatClockLabel(nowMs),
+              }
+            : pending.node.aiMeta
+          : null;
+
+      const restoredNode: CanvasNode =
+        pending.node.kind === "ai_branch" && restoredAiMeta !== null
           ? {
               ...pending.node,
               id: newNodeId,
@@ -1652,6 +1665,7 @@ export function SpatialApp({
                 existingNodeIds.has(pending.node.sourceSelection.sourceNodeId)
                   ? pending.node.sourceSelection
                   : null,
+              aiMeta: restoredAiMeta,
               createdAt: nowMs,
               updatedAt: nowMs,
               deletedAt: null,
@@ -1665,13 +1679,51 @@ export function SpatialApp({
               deletedAt: null,
             };
 
+      // P1-2: Remap surviving child cards' `parentId` and `sourceSelection.sourceNodeId` to `newNodeId`
+      // so quote jump-back, source highlight underlines, and D1 references stay 100% consistent.
+      const remapChildNode = (node: CanvasNode): CanvasNode => {
+        const matchesParent = node.parentId === oldNodeId;
+        const matchesSourceSelection =
+          node.kind === "ai_branch" && node.sourceSelection?.sourceNodeId === oldNodeId;
+        if (!matchesParent && !matchesSourceSelection) {
+          return node;
+        }
+        if (node.kind === "ai_branch") {
+          return {
+            ...node,
+            ...(matchesParent ? { parentId: newNodeId } : {}),
+            ...(matchesSourceSelection && node.sourceSelection
+              ? {
+                  sourceSelection: {
+                    ...node.sourceSelection,
+                    sourceNodeId: newNodeId,
+                  },
+                }
+              : {}),
+            updatedAt: nowMs,
+          };
+        }
+        return {
+          ...node,
+          parentId: newNodeId,
+          updatedAt: nowMs,
+        };
+      };
+
+      const remappedChildNodes: CanvasNode[] = [];
+      const nextSurvivingNodes = bundle.nodes.map((node) => {
+        const updated = remapChildNode(node);
+        if (updated !== node) {
+          remappedChildNodes.push(updated);
+        }
+        return updated;
+      });
+
       const restoredEdges: CanvasEdge[] = [];
       const candidateEdges = [...bundle.edges];
       for (const oldEdge of pending.incidentEdges) {
-        const nextSourceId =
-          oldEdge.sourceNodeId === pending.node.id ? newNodeId : oldEdge.sourceNodeId;
-        const nextTargetId =
-          oldEdge.targetNodeId === pending.node.id ? newNodeId : oldEdge.targetNodeId;
+        const nextSourceId = oldEdge.sourceNodeId === oldNodeId ? newNodeId : oldEdge.sourceNodeId;
+        const nextTargetId = oldEdge.targetNodeId === oldNodeId ? newNodeId : oldEdge.targetNodeId;
         if (nextSourceId === nextTargetId) {
           continue;
         }
@@ -1720,7 +1772,7 @@ export function SpatialApp({
       workspaceContentRef.current = {
         ...workspaceContentRef.current,
         [wsId]: {
-          nodes: [...bundle.nodes, restoredNode],
+          nodes: [...nextSurvivingNodes, restoredNode],
           edges: [...bundle.edges, ...restoredEdges],
         },
       };
@@ -1730,7 +1782,7 @@ export function SpatialApp({
         return {
           ...prev,
           [wsId]: {
-            nodes: [...cur.nodes, restoredNode],
+            nodes: [...cur.nodes.map(remapChildNode), restoredNode],
             edges: [...cur.edges, ...restoredEdges],
           },
         };
@@ -1752,6 +1804,16 @@ export function SpatialApp({
               : undefined,
           ),
         );
+        for (const remappedChild of remappedChildNodes) {
+          const childThinking = thinkingByNodeIdRef.current[remappedChild.id];
+          await storage.putEntity(
+            "nodes",
+            canvasNodeToSyncInput(
+              remappedChild,
+              childThinking && childThinking.length > 0 ? { thinking: childThinking } : undefined,
+            ),
+          );
+        }
         for (const edge of restoredEdges) {
           await storage.putEntity("edges", canvasEdgeToSyncInput(edge));
         }
@@ -3474,12 +3536,14 @@ export function SpatialApp({
           Math.hypot(e.clientX - link.pressStartX, e.clientY - link.pressStartY) >
           EDGE_CONNECT_METRICS.clickSlopPx;
         link.isPressing = false;
+        // Arm click suppression for BOTH drag-connect end and click-to-click start so a trailing
+        // click never passes through to an underlying button inside the 4px inner edge band.
+        suppressNextClickRef.current = {
+          x: e.clientX,
+          y: e.clientY,
+          expiresAtMs: performance.now() + 250,
+        };
         if (moved) {
-          suppressNextClickRef.current = {
-            x: e.clientX,
-            y: e.clientY,
-            expiresAtMs: performance.now() + 250,
-          };
           const boardRects = link.board === "atlas" ? getAtlasCardRects() : getWorkspaceCardRects();
           const mag = findMagneticTarget(boardRects, e.clientX, e.clientY, link.sourceCardId);
           if (mag && !isBoardPairConnected(link.board, link.sourceCardId, mag.cardId)) {
@@ -4665,20 +4729,6 @@ export function SpatialApp({
         return;
       }
 
-      // ⌘Z / Ctrl+Z tombstone-safe undo for edge disconnect OR card deletion (when not editing text)
-      if (
-        (e.metaKey || e.ctrlKey) &&
-        !e.shiftKey &&
-        e.key.toLowerCase() === "z" &&
-        !isEditingInput
-      ) {
-        if (undoActionRef.current !== null) {
-          e.preventDefault();
-          handleUndoAction();
-          return;
-        }
-      }
-
       if (activeSelectionRef.current && !isEditingInput) {
         if (e.key === "1") {
           e.preventDefault();
@@ -4699,6 +4749,15 @@ export function SpatialApp({
 
       if (isEditingInput || openDrawerRef.current !== "none" || sysMenuOpenRef.current) {
         return;
+      }
+
+      // ⌘Z / Ctrl+Z tombstone-safe undo for edge disconnect OR card deletion (blocked while editing or drawer/menu open)
+      if ((e.metaKey || e.ctrlKey) && !e.shiftKey && e.key.toLowerCase() === "z") {
+        if (undoActionRef.current !== null) {
+          e.preventDefault();
+          handleUndoAction();
+          return;
+        }
       }
 
       // Keyboard edge-connect navigation (Spec §4.7: L -> Tab/Shift+Tab -> Enter / Esc)
@@ -4795,6 +4854,7 @@ export function SpatialApp({
               keyboardMode: true,
             };
             setEdgeConnectActive(true);
+            clearHoveredEdgeOverlay();
             document.body.classList.add("is-edge-linking");
             return;
           }
@@ -5431,6 +5491,9 @@ export function SpatialApp({
         selectedNodeIdRef.current = null;
         setSelectedNodeId(null);
       }
+      if (activeSelectionRef.current?.sourceNodeId === nodeId) {
+        clearActiveSelection();
+      }
       if (
         edgeLinkRef.current?.board === "workspace" &&
         edgeLinkRef.current.sourceCardId === nodeId
@@ -5438,15 +5501,31 @@ export function SpatialApp({
         cancelActiveEdgeLink();
       }
 
+      const deleteNowMs = Date.now();
+      // P1-3: Snapshot active streaming/queued AI cards as `aborted` with a formatted HH:MM clock
+      // so ⌘Z undo never resurrects a stuck zombie streaming card.
+      const snapshotNode: CanvasNode =
+        targetNode.kind === "ai_branch" &&
+        (targetNode.aiMeta.status === "streaming" || targetNode.aiMeta.status === "queued")
+          ? {
+              ...targetNode,
+              aiMeta: {
+                ...targetNode.aiMeta,
+                status: "aborted",
+                timestampLabel: formatClockLabel(deleteNowMs),
+              },
+            }
+          : targetNode;
+
       scheduleUndoAction({
         type: "card",
         workspaceId: wsId,
-        node: targetNode,
+        node: snapshotNode,
         ...(savedThinking && savedThinking.length > 0 ? { thinking: savedThinking } : {}),
         incidentEdges,
         x: pillX,
         y: pillY,
-        expiresAt: Date.now() + EDGE_CONNECT_METRICS.undoDurationMs,
+        expiresAt: deleteNowMs + EDGE_CONNECT_METRICS.undoDurationMs,
       });
 
       void enqueuePersist(async () => {
@@ -5459,6 +5538,7 @@ export function SpatialApp({
     },
     [
       cancelActiveEdgeLink,
+      clearActiveSelection,
       clearThinkingForNode,
       cloudRuntime.streamCoordinatorRef,
       enqueuePersist,
@@ -5523,6 +5603,7 @@ export function SpatialApp({
   );
 
   const handleResetDemoDataset = useCallback(async () => {
+    clearUndoAction();
     reloadSeqRef.current += 1;
     streamEngineRef.current.clear();
     demoPreviewStreamNodeIdsRef.current.clear();
@@ -5560,7 +5641,14 @@ export function SpatialApp({
       }
       await cloudRuntime.refreshProfilesAndOutbox();
     });
-  }, [cloudRuntime, enqueuePersist, returnToAtlasImmediately, storage, syncVisibleNodeIds]);
+  }, [
+    clearUndoAction,
+    cloudRuntime,
+    enqueuePersist,
+    returnToAtlasImmediately,
+    storage,
+    syncVisibleNodeIds,
+  ]);
 
   const handleExportCurrentWorkspace = useCallback(() => {
     const wsId = activeWorkspaceIdRef.current;
@@ -5800,7 +5888,13 @@ export function SpatialApp({
           onPointerMove={handleAtlasLayerPointerMove}
           onPointerUp={handleAtlasLayerPointerUp}
           onPointerCancel={handleAtlasLayerPointerCancel}
-          onPointerLeave={() => {
+          onPointerLeave={(e) => {
+            if (
+              e.relatedTarget instanceof Element &&
+              e.relatedTarget.closest(".edge-disconnect-btn, .edge-undo-pill")
+            ) {
+              return;
+            }
             pointerStateRef.current = { ...pointerStateRef.current, inside: false };
             pointerFieldRef.current = { ...pointerFieldRef.current, inside: false };
             if (!edgeLinkRef.current && edgeHotRef.current) {
@@ -5925,7 +6019,13 @@ export function SpatialApp({
           onPointerMove={handleWorkspacePointerMove}
           onPointerUp={handleWorkspacePointerUp}
           onPointerCancel={handleWorkspacePointerCancel}
-          onPointerLeave={() => {
+          onPointerLeave={(e) => {
+            if (
+              e.relatedTarget instanceof Element &&
+              e.relatedTarget.closest(".edge-disconnect-btn, .edge-undo-pill")
+            ) {
+              return;
+            }
             pointerStateRef.current = { ...pointerStateRef.current, inside: false };
             pointerFieldRef.current = { ...pointerFieldRef.current, inside: false };
             if (!edgeLinkRef.current && edgeHotRef.current) {
@@ -6037,6 +6137,10 @@ export function SpatialApp({
         data-edge-disconnect-btn
         aria-label="断开连线"
         title="断开"
+        onPointerEnter={() => {
+          pointerStateRef.current = { ...pointerStateRef.current, inside: true };
+          pointerFieldRef.current = { ...pointerFieldRef.current, inside: true };
+        }}
         onPointerDown={(e) => e.stopPropagation()}
         onClick={(e) => {
           e.stopPropagation();

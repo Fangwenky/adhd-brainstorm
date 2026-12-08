@@ -790,4 +790,241 @@ describe("spatialPersistence demo seed LWW, insert-if-absent, tombstone safety, 
       await storage.close();
     }
   });
+
+  it("[PR10 R3 P1-1] enforces atomic group precondition in purgeLocalEntities (MemoryStorage & IndexedDBStorage): skips entire satellite group if any record has modified updated_at, seq>0, or pending outbox entry, and never deletes local_outbox", async () => {
+    const makeFakeIdbFactory = () => {
+      const stores = new Map<
+        string,
+        { keyPath: string; rows: Map<string, Record<string, unknown>> }
+      >();
+      let outboxDeletes = 0;
+
+      const makeReq = <T>(getValue: () => T) => {
+        const req: Record<string, unknown> = { result: undefined, error: null };
+        queueMicrotask(() => {
+          req.result = getValue();
+          (req.onsuccess as (() => void) | undefined)?.();
+        });
+        return req as unknown as IDBRequest<T>;
+      };
+
+      const factory = {
+        open: () => {
+          const openReq: Record<string, unknown> = { result: undefined, error: null };
+          queueMicrotask(() => {
+            const db = {
+              objectStoreNames: { contains: (name: string) => stores.has(name) },
+              createObjectStore: (name: string, opts: { keyPath: string }) => {
+                if (!stores.has(name)) {
+                  stores.set(name, { keyPath: opts.keyPath, rows: new Map() });
+                }
+                return { createIndex: () => ({}) };
+              },
+              transaction: () => {
+                const tx: Record<string, unknown> = {
+                  oncomplete: null,
+                  onerror: null,
+                  onabort: null,
+                  error: null,
+                  abort: () => {
+                    queueMicrotask(() => (tx.onabort as (() => void) | undefined)?.());
+                  },
+                  objectStore: (storeName: string) => {
+                    const store = stores.get(storeName);
+                    if (!store) throw new Error(`Missing store ${storeName}`);
+                    const keyPath = store.keyPath;
+                    return {
+                      indexNames: { contains: () => false },
+                      get: (key: string) => makeReq(() => store.rows.get(key)),
+                      getAll: () => makeReq(() => Array.from(store.rows.values())),
+                      count: () => makeReq(() => store.rows.size),
+                      put: (value: Record<string, unknown>) => {
+                        const key = String(value[keyPath]);
+                        store.rows.set(key, { ...value });
+                        return makeReq(() => key);
+                      },
+                      delete: (key: string) => {
+                        if (storeName === "local_outbox") outboxDeletes += 1;
+                        store.rows.delete(key);
+                        return makeReq(() => undefined);
+                      },
+                      clear: () => {
+                        store.rows.clear();
+                        return makeReq(() => undefined);
+                      },
+                    };
+                  },
+                };
+                setTimeout(() => (tx.oncomplete as (() => void) | undefined)?.(), 0);
+                return tx;
+              },
+              close: () => {},
+            };
+            openReq.result = db;
+            if (stores.size === 0) {
+              (openReq.onupgradeneeded as (() => void) | undefined)?.();
+            }
+            (openReq.onsuccess as (() => void) | undefined)?.();
+          });
+          return openReq as unknown as IDBOpenDBRequest;
+        },
+      } as unknown as IDBFactory;
+
+      return { factory, getOutboxDeletes: () => outboxDeletes };
+    };
+
+    const fakeIdb = makeFakeIdbFactory();
+    const adapters = [
+      {
+        name: "MemoryStorage",
+        storage: new MemoryStorage({ clientId: "r3-p1-1-mem", now: () => 1_770_000_000_000 }),
+      },
+      {
+        name: "IndexedDBStorage",
+        storage: new IndexedDBStorage({
+          indexedDB: fakeIdb.factory,
+          clientId: "r3-p1-1-idb",
+          now: () => 1_770_000_000_000,
+        }),
+      },
+    ] as const;
+
+    const makeWs = (id: string, overrides: Partial<{ updated_at: number; seq: number }> = {}) => ({
+      id,
+      title: `卫星 ${id}`,
+      summary: "",
+      x: 100,
+      y: 100,
+      theme_token: "paper" as const,
+      pinned: 0,
+      viewport_json: "{}",
+      created_at: DEMO_SEED_TIMESTAMP,
+      updated_at: overrides.updated_at ?? DEMO_SEED_TIMESTAMP,
+      deleted_at: null,
+      seq: overrides.seq ?? 0,
+    });
+
+    const makeNode = (
+      wsId: string,
+      id: string,
+      overrides: Partial<{ updated_at: number; seq: number }> = {},
+    ) => ({
+      id,
+      workspace_id: wsId,
+      kind: "note" as const,
+      parent_id: null,
+      x: 0,
+      y: 0,
+      width: 340,
+      height: null,
+      title: "笔记",
+      prompt: "",
+      content: "内容",
+      summary: "内容",
+      source_selection_json: null,
+      timeline_json: null,
+      ai_meta_json: null,
+      collapsed: 0,
+      created_at: DEMO_SEED_TIMESTAMP,
+      updated_at: overrides.updated_at ?? DEMO_SEED_TIMESTAMP,
+      deleted_at: null,
+      seq: overrides.seq ?? 0,
+    });
+
+    for (const { name, storage } of adapters) {
+      // Case A: Direct purgeLocalEntities group where node has modified updated_at -> skip ENTIRE group (0 deleted)
+      await storage.putEntity("workspaces", makeWs("ws-1-0"), { skipOutbox: true });
+      await storage.putEntity(
+        "nodes",
+        makeNode("ws-1-0", "ws-1-0-root", { updated_at: DEMO_SEED_TIMESTAMP + 5_000 }),
+        { skipOutbox: true },
+      );
+      const purgedA = await storage.purgeLocalEntities(
+        [
+          { entity: "workspaces", id: "ws-1-0" },
+          { entity: "nodes", id: "ws-1-0-root" },
+        ],
+        { expectedUpdatedAt: DEMO_SEED_TIMESTAMP, onlyIfUntouchedSeed: true },
+      );
+      expect(purgedA).toBe(0);
+      expect(await storage.getEntity("workspaces", "ws-1-0")).not.toBeNull();
+      expect(await storage.getEntity("nodes", "ws-1-0-root")).not.toBeNull();
+
+      // Case B: Direct purgeLocalEntities group where node has seq > 0 (early pull) -> skip ENTIRE group (0 deleted)
+      await storage.putEntity("workspaces", makeWs("ws-1-1"), { skipOutbox: true });
+      await storage.putEntity("nodes", makeNode("ws-1-1", "ws-1-1-root", { seq: 12 }), {
+        skipOutbox: true,
+      });
+      const purgedB = await storage.purgeLocalEntities(
+        [
+          { entity: "workspaces", id: "ws-1-1" },
+          { entity: "nodes", id: "ws-1-1-root" },
+        ],
+        { expectedUpdatedAt: DEMO_SEED_TIMESTAMP, onlyIfUntouchedSeed: true },
+      );
+      expect(purgedB).toBe(0);
+      expect(await storage.getEntity("workspaces", "ws-1-1")).not.toBeNull();
+      expect(await storage.getEntity("nodes", "ws-1-1-root")).not.toBeNull();
+
+      // Case C: Direct purgeLocalEntities group where node is present in local_outbox -> skip ENTIRE group AND preserve local_outbox!
+      await storage.putEntity("workspaces", makeWs("ws-1-2"), { skipOutbox: true });
+      await storage.putEntity("nodes", makeNode("ws-1-2", "ws-1-2-root"), {
+        skipOutbox: false,
+        now: DEMO_SEED_TIMESTAMP,
+      });
+      expect(await storage.countOutbox()).toBe(1);
+      const purgedC = await storage.purgeLocalEntities(
+        [
+          { entity: "workspaces", id: "ws-1-2" },
+          { entity: "nodes", id: "ws-1-2-root" },
+        ],
+        { expectedUpdatedAt: DEMO_SEED_TIMESTAMP, onlyIfUntouchedSeed: true },
+      );
+      expect(purgedC).toBe(0);
+      expect(await storage.getEntity("workspaces", "ws-1-2")).not.toBeNull();
+      expect(await storage.getEntity("nodes", "ws-1-2-root")).not.toBeNull();
+      expect(await storage.countOutbox()).toBe(1);
+
+      // Case D: TOCTOU race during migrateLegacyDemoSatellites!
+      // Both ws-2-0 and ws-2-1 look untouched during listEntities(), then BEFORE purgeLocalEntities runs
+      // on ws-2-0, a concurrent user edit writes to ws-2-0-root (creating an outbox entry).
+      // -> ws-2-0's ENTIRE group MUST be skipped cleanly (0 rows deleted, outbox intact),
+      // while ws-2-1's independent group IS still purged cleanly!
+      await storage.putEntity("workspaces", makeWs("ws-2-0"), { skipOutbox: true });
+      await storage.putEntity("nodes", makeNode("ws-2-0", "ws-2-0-root"), { skipOutbox: true });
+      await storage.putEntity("workspaces", makeWs("ws-2-1"), { skipOutbox: true });
+      await storage.putEntity("nodes", makeNode("ws-2-1", "ws-2-1-root"), { skipOutbox: true });
+
+      const origPurge = storage.purgeLocalEntities.bind(storage);
+      let injectedRace = false;
+      vi.spyOn(storage, "purgeLocalEntities").mockImplementation(async (targets, options) => {
+        if (!injectedRace && targets.some((t) => t.id === "ws-2-0")) {
+          injectedRace = true;
+          // Simulate concurrent user edit landing right between listEntities() and purgeLocalEntities()
+          await storage.putEntity(
+            "nodes",
+            { ...makeNode("ws-2-0", "ws-2-0-root"), content: "并发编辑的新内容" },
+            { skipOutbox: false },
+          );
+        }
+        return origPurge(targets, options);
+      });
+
+      const migrated = await migrateLegacyDemoSatellites(storage);
+      // Only ws-2-1 + ws-2-1-root (2 rows) are purged; ws-2-0 + ws-2-0-root are preserved atomically!
+      expect(migrated).toBe(2);
+      expect(await storage.getEntity("workspaces", "ws-2-0")).not.toBeNull();
+      expect((await storage.getEntity("nodes", "ws-2-0-root"))?.content).toBe("并发编辑的新内容");
+      expect(await storage.getEntity("workspaces", "ws-2-1")).toBeNull();
+      expect(await storage.getEntity("nodes", "ws-2-1-root")).toBeNull();
+      // Both outbox entries (ws-1-2-root + ws-2-0-root) remain strictly untouched!
+      expect(await storage.countOutbox()).toBe(2);
+
+      if (name === "IndexedDBStorage") {
+        expect(fakeIdb.getOutboxDeletes()).toBe(0);
+      }
+
+      await storage.close();
+    }
+  });
 });

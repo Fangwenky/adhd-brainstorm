@@ -93,6 +93,19 @@ export interface LocalEntityPurgeTarget {
   readonly id: string;
 }
 
+export interface PurgeLocalEntitiesOptions {
+  /**
+   * When true (or when `expectedUpdatedAt` is specified), atomically verifies EVERY target in
+   * the batch inside a single readwrite transaction before deleting any row:
+   * - No target may have a pending entry in `local_outbox`.
+   * - Every existing entity row must satisfy `deleted_at === null && seq === 0` and
+   *   `updated_at === expectedUpdatedAt` (when `expectedUpdatedAt` is provided).
+   * If ANY single target fails, the entire batch is skipped cleanly (0 rows deleted).
+   */
+  readonly onlyIfUntouchedSeed?: boolean;
+  readonly expectedUpdatedAt?: number;
+}
+
 export interface ApplyRemoteOptions {
   nextCursor?: number;
   syncedAt?: number;
@@ -139,11 +152,14 @@ export interface StorageAdapter {
   ): Promise<PutEntityResult<E> | null>;
 
   /**
-   * Physically removes local-only rows (and any matching outbox entry) WITHOUT writing
-   * tombstones and WITHOUT enqueuing into `local_outbox`. Used exclusively for safe
-   * local-only schema migrations (e.g., pruning untouched legacy demo satellites).
+   * Physically removes local-only rows WITHOUT writing tombstones and WITHOUT enqueuing into or
+   * deleting from `local_outbox`. Used exclusively for safe local-only schema migrations (e.g.,
+   * pruning untouched legacy demo satellites).
    */
-  purgeLocalEntities(targets: readonly LocalEntityPurgeTarget[]): Promise<number>;
+  purgeLocalEntities(
+    targets: readonly LocalEntityPurgeTarget[],
+    options?: PurgeLocalEntitiesOptions,
+  ): Promise<number>;
 
   getLocalSecret(profileId: string): Promise<string | null>;
   setLocalSecret(profileId: string, secret: string, now?: number): Promise<void>;
@@ -180,6 +196,41 @@ export class StorageSecurityError extends Error {
 
 export function makeOutboxKey<E extends SyncEntityName>(entity: E, id: string): `${E}:${string}` {
   return `${entity}:${id}`;
+}
+
+/**
+ * Atomic transaction-level precondition for `purgeLocalEntities`.
+ * - Rejects any target that has a pending `local_outbox` entry (and `purgeLocalEntities` NEVER
+ *   deletes entries from `local_outbox`).
+ * - When `onlyIfUntouchedSeed` or `expectedUpdatedAt` is specified, every existing entity row
+ *   must satisfy `deleted_at === null && seq === 0` and exact `expectedUpdatedAt` match.
+ */
+export function satisfiesPurgePrecondition(
+  existing: SyncEntityRecord | undefined,
+  existingOutbox: OutboxEntry | undefined,
+  options?: PurgeLocalEntitiesOptions,
+): boolean {
+  if (existingOutbox !== undefined) {
+    return false;
+  }
+  const checkUntouchedSeed =
+    options?.onlyIfUntouchedSeed === true || options?.expectedUpdatedAt !== undefined;
+  if (!checkUntouchedSeed) {
+    return true;
+  }
+  if (existing === undefined) {
+    return true;
+  }
+  if (existing.deleted_at !== null || existing.seq !== 0) {
+    return false;
+  }
+  if (
+    options?.expectedUpdatedAt !== undefined &&
+    existing.updated_at !== options.expectedUpdatedAt
+  ) {
+    return false;
+  }
+  return true;
 }
 
 let fallbackCounter = 0;
