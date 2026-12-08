@@ -46,5 +46,5 @@ jobs:
       - name: Build
         run: pnpm build
 
-      - name: Wrangler deploy dry run
-        run: pnpm exec wrangler deploy --dry-run
+      - name: Cloudflare deploy dry run
+        run: pnpm deploy:cloudflare:dry-run

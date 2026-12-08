@@ -58,9 +58,16 @@ _Starfield dark theme full-featured child workspace with concurrent SSE streams,
 
 ---
 
-## Self-Host Free on Cloudflare (Zero R2 / Zero Credit Card)
+## Self-Host Free on Cloudflare (Zero Edit · Zero R2 · Zero Credit Card)
 
-- Step-by-step 3-minute Fork + Cloudflare Workers Builds guide: **[`docs/deploy-cloudflare.md`](./docs/deploy-cloudflare.md)**
+Deploy your own single-owner Cloudflare Worker + free D1 instance with **zero edits to `wrangler.toml`** (guaranteeing zero upstream sync merge conflicts forever):
+
+```sh
+pnpm install --frozen-lockfile && pnpm build
+pnpm exec wrangler login && pnpm deploy:cloudflare
+```
+
+- Zero-edit Fork + Cloudflare Workers Builds / CLI guide: **[`docs/deploy-cloudflare.md`](./docs/deploy-cloudflare.md)**
 - One-paste prompt for Claude Code / Codex / Antigravity / Cursor: **[`docs/deploy-with-ai.md`](./docs/deploy-with-ai.md)**
 
 ---
@@ -71,7 +78,8 @@ _Starfield dark theme full-featured child workspace with concurrent SSE streams,
 - `apps/web` — React 19 + TypeScript + Vite SPA (spatial canvas, Local-First storage, SyncEngine, StreamCoordinator, drawers, Markdown export)
 - `apps/api` — Single Cloudflare Worker (Hono `/api/auth/*`, `/api/sync/*`, `/api/proxy/stream` + Static Assets SPA fallback)
 - `migrations/0001_init.sql` — Cloudflare D1 SQLite schema
-- `wrangler.toml` — Single-Worker Static Assets + D1 configuration (zero R2 bindings)
+- `scripts/deploy-cloudflare.mjs` — Zero-edit Cloudflare D1 auto-provision, remote migration, and Worker deploy engine
+- `wrangler.toml` — Single-Worker Static Assets + D1 template configuration (zero R2 bindings, never edited by forks)
 - `.github/workflows/sync-upstream.yml` — Weekly & manual upstream sync workflow for personal forks
 
 ---
@@ -92,7 +100,7 @@ pnpm lint
 pnpm typecheck
 pnpm test
 pnpm build
-pnpm exec wrangler deploy --dry-run
+pnpm deploy:cloudflare:dry-run
 ```
 
 ---
