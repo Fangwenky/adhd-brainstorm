@@ -223,6 +223,18 @@ export class IndexedDBStorage implements StorageAdapter {
       idbRequestToPromise(outboxStore.get(key) as IDBRequest<OutboxEntry<E> | undefined>),
     ]);
 
+    if (options.onlyIfAbsent === true) {
+      const existingRecord = existing ?? existingOutbox?.record;
+      if (existingRecord !== undefined) {
+        await idbTransactionDone(tx);
+        return {
+          record: { ...existingRecord },
+          outboxEntry: null,
+          skipped: true,
+        };
+      }
+    }
+
     let prepared: ReturnType<typeof prepareLocalEntityWrite<E>>;
     try {
       prepared = prepareLocalEntityWrite(
@@ -233,6 +245,7 @@ export class IndexedDBStorage implements StorageAdapter {
         meta.clientId,
         options.now ?? this.#now(),
         options.skipOutbox === true,
+        options.now !== undefined,
       );
     } catch (err) {
       tx.abort();
@@ -252,6 +265,7 @@ export class IndexedDBStorage implements StorageAdapter {
       outboxEntry: prepared.outboxEntry
         ? { ...prepared.outboxEntry, record: { ...prepared.outboxEntry.record } }
         : null,
+      skipped: false,
     };
   }
 

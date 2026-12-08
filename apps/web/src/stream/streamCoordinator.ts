@@ -12,6 +12,7 @@ import {
 import { sanitizeErrorMessage } from "../adapters/model/common.js";
 import { createDefaultWebModelAdapters } from "../adapters/model/index.js";
 import {
+  formatClockLabel,
   generateStorageId,
   parseStoredAiNodeMeta,
   type StorageAdapter,
@@ -50,6 +51,8 @@ export interface StreamJobResult {
   readonly status: "completed" | "aborted" | "error";
   readonly content: string;
   readonly thinking: string;
+  readonly timestampLabel?: string;
+  readonly completedAt?: number;
   readonly errorCode?: StreamErrorCode;
   readonly errorMessage?: string;
   readonly retryable?: boolean;
@@ -300,12 +303,11 @@ export class StreamCoordinator {
         });
 
         // Persist queued state locally without triggering D1 push, resetting old output while preserving prompt.
-        const existingMeta = parseStoredAiNodeMeta(node.ai_meta_json);
         const queuedMeta: StoredAiNodeMeta = {
           providerId: profile.id,
           model,
           status: "queued",
-          timestampLabel: existingMeta.timestampLabel,
+          timestampLabel: "排队中",
         };
         await this.#storage.putEntity(
           "nodes",
@@ -634,6 +636,9 @@ export class StreamCoordinator {
     let errorMessage: string | undefined;
     let retryable: boolean | undefined;
 
+    const nowMs = this.#now();
+    const terminalTimestampLabel = formatClockLabel(nowMs);
+
     try {
       const latestNode = queuedWritten
         ? await this.#storage.getEntity("nodes", input.nodeId)
@@ -647,7 +652,7 @@ export class StreamCoordinator {
           providerId: resolvedProviderId,
           model: resolvedModel,
           status: "aborted",
-          timestampLabel: meta.timestampLabel,
+          timestampLabel: terminalTimestampLabel,
         };
         await this.#storage.putEntity(
           "nodes",
@@ -657,7 +662,7 @@ export class StreamCoordinator {
             content: queuedWritten ? "" : latestNode.content,
             ai_meta_json: JSON.stringify(finalMeta),
           },
-          { skipOutbox: this.#disposed, now: this.#now() },
+          { skipOutbox: this.#disposed, now: nowMs },
         );
         shouldSync = !this.#disposed;
       }
@@ -675,6 +680,7 @@ export class StreamCoordinator {
       status: "aborted",
       content: "",
       thinking: "",
+      timestampLabel: terminalTimestampLabel,
       ...(errorCode !== undefined ? { errorCode } : {}),
       ...(errorMessage !== undefined ? { errorMessage } : {}),
       ...(retryable !== undefined ? { retryable } : {}),
@@ -704,15 +710,17 @@ export class StreamCoordinator {
     let errorMessage: string | undefined;
     let retryable: boolean | undefined;
 
+    const nowMs = this.#now();
+    const terminalTimestampLabel = formatClockLabel(nowMs);
+
     try {
       const latestNode = await this.#storage.getEntity("nodes", job.input.nodeId);
       if (latestNode && latestNode.deleted_at === null) {
-        const meta = parseStoredAiNodeMeta(latestNode.ai_meta_json);
         const finalMeta: StoredAiNodeMeta = {
           providerId: job.profile.id,
           model: job.model,
           status: "aborted",
-          timestampLabel: meta.timestampLabel,
+          timestampLabel: terminalTimestampLabel,
         };
         await this.#storage.putEntity(
           "nodes",
@@ -722,7 +730,7 @@ export class StreamCoordinator {
             content: job.content,
             ai_meta_json: JSON.stringify(finalMeta),
           },
-          { skipOutbox: false, now: this.#now() },
+          { skipOutbox: false, now: nowMs },
         );
         shouldSync = true;
       }
@@ -739,6 +747,7 @@ export class StreamCoordinator {
         status: "aborted",
         content: job.content,
         thinking: job.thinking,
+        timestampLabel: terminalTimestampLabel,
         ...(errorCode !== undefined ? { errorCode } : {}),
         ...(errorMessage !== undefined ? { errorMessage } : {}),
         ...(retryable !== undefined ? { retryable } : {}),
@@ -808,12 +817,11 @@ export class StreamCoordinator {
     ) {
       return;
     }
-    const existingMeta = parseStoredAiNodeMeta(latestNode.ai_meta_json);
     const streamingMeta: StoredAiNodeMeta = {
       providerId: job.profile.id,
       model: job.model,
       status: "streaming",
-      timestampLabel: existingMeta.timestampLabel,
+      timestampLabel: "生成中",
       ...(job.thinking.length > 0 ? { thinking: job.thinking } : {}),
     };
     await this.#storage.putEntity(
@@ -1012,6 +1020,8 @@ export class StreamCoordinator {
     this.#finalizingNodeIds.add(job.input.nodeId);
 
     let shouldSync = false;
+    let terminalNowMs = this.#now();
+    let terminalTimestampLabel: string | undefined;
 
     try {
       if (job.checkpointInFlight) {
@@ -1021,17 +1031,18 @@ export class StreamCoordinator {
 
       const latestNode = await this.#storage.getEntity("nodes", job.input.nodeId);
       if (latestNode && latestNode.deleted_at === null) {
-        const existingMeta = parseStoredAiNodeMeta(latestNode.ai_meta_json);
-        const nowMs = this.#now();
+        terminalNowMs = this.#now();
+        terminalTimestampLabel =
+          terminalStatus === "error" ? "出错" : formatClockLabel(terminalNowMs);
 
         const finalMeta: StoredAiNodeMeta = {
           providerId: job.profile.id,
           model: job.model,
           status: terminalStatus,
-          timestampLabel: existingMeta.timestampLabel,
+          timestampLabel: terminalTimestampLabel,
           ...(job.thinking.length > 0 ? { thinking: job.thinking } : {}),
           ...(usage ? { usage } : {}),
-          ...(terminalStatus === "completed" ? { completedAt: nowMs } : {}),
+          ...(terminalStatus === "completed" ? { completedAt: terminalNowMs } : {}),
           ...(terminalStatus === "error" && errorMessage !== undefined
             ? { error: errorMessage }
             : {}),
@@ -1055,7 +1066,7 @@ export class StreamCoordinator {
         const wantSync = terminalStatus === "completed" || terminalStatus === "aborted";
         await this.#storage.putEntity("nodes", updatedNode, {
           skipOutbox: !wantSync,
-          now: nowMs,
+          now: terminalNowMs,
         });
         shouldSync = wantSync;
       }
@@ -1082,12 +1093,18 @@ export class StreamCoordinator {
         this.#pumpQueue();
       }
 
+      const resolvedTerminalLabel =
+        terminalStatus === "error"
+          ? "出错"
+          : (terminalTimestampLabel ?? formatClockLabel(terminalNowMs));
       const result: StreamJobResult = {
         requestId: job.requestId,
         nodeId: job.input.nodeId,
         status: terminalStatus,
         content: job.content,
         thinking: job.thinking,
+        timestampLabel: resolvedTerminalLabel,
+        ...(terminalStatus === "completed" ? { completedAt: terminalNowMs } : {}),
         ...(errorCode !== undefined &&
         (terminalStatus === "error" || errorCode === "PROVIDER_ERROR")
           ? { errorCode }

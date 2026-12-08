@@ -14,6 +14,8 @@ import {
   type WorkspaceLink,
 } from "@adhd-brainstorm/shared";
 
+export const DEMO_SEED_TIMESTAMP = 1_700_000_000_000;
+
 export interface DemoWorkspaceBundle {
   readonly workspace: Workspace;
   readonly nodes: CanvasNode[];
@@ -124,7 +126,6 @@ function buildAdhdWorkspaceContent(workspaceId: string): {
   nodes: CanvasNode[];
   edges: CanvasEdge[];
 } {
-  const baseTime = 1765090000000;
   const nodeA = createAiBranchNode({
     id: "A",
     workspaceId,
@@ -140,7 +141,8 @@ function buildAdhdWorkspaceContent(workspaceId: string): {
       status: "completed",
       timestampLabel: "14:02",
     },
-    createdAt: baseTime,
+    createdAt: DEMO_SEED_TIMESTAMP,
+    updatedAt: DEMO_SEED_TIMESTAMP,
   });
 
   const nodeB = createAiBranchNode({
@@ -166,7 +168,8 @@ function buildAdhdWorkspaceContent(workspaceId: string): {
       status: "completed",
       timestampLabel: "14:05",
     },
-    createdAt: baseTime + 1000,
+    createdAt: DEMO_SEED_TIMESTAMP,
+    updatedAt: DEMO_SEED_TIMESTAMP,
   });
 
   const nodeC = createAiBranchNode({
@@ -185,7 +188,8 @@ function buildAdhdWorkspaceContent(workspaceId: string): {
       status: "completed",
       timestampLabel: "14:06",
     },
-    createdAt: baseTime + 2000,
+    createdAt: DEMO_SEED_TIMESTAMP,
+    updatedAt: DEMO_SEED_TIMESTAMP,
   });
 
   const nodeF = createAiBranchNode({
@@ -204,7 +208,8 @@ function buildAdhdWorkspaceContent(workspaceId: string): {
       status: "completed",
       timestampLabel: "14:09",
     },
-    createdAt: baseTime + 3000,
+    createdAt: DEMO_SEED_TIMESTAMP,
+    updatedAt: DEMO_SEED_TIMESTAMP,
   });
 
   const nodeD = createNoteNode({
@@ -217,7 +222,8 @@ function buildAdhdWorkspaceContent(workspaceId: string): {
     content:
       "下午 3 点后读论文几乎读不进去，但换成画图解释给自己听就能继续。也许“换媒介”本身就是新奇来源？",
     summary: "换媒介能延长专注",
-    createdAt: baseTime + 4000,
+    createdAt: DEMO_SEED_TIMESTAMP,
+    updatedAt: DEMO_SEED_TIMESTAMP,
   });
 
   const nodeE = createTimelineTaskNode({
@@ -254,7 +260,8 @@ function buildAdhdWorkspaceContent(workspaceId: string): {
         }),
       ],
     },
-    createdAt: baseTime + 5000,
+    createdAt: DEMO_SEED_TIMESTAMP,
+    updatedAt: DEMO_SEED_TIMESTAMP,
   });
 
   const edges: CanvasEdge[] = [
@@ -264,6 +271,8 @@ function buildAdhdWorkspaceContent(workspaceId: string): {
       sourceNodeId: "A",
       targetNodeId: "B",
       kind: "branch",
+      createdAt: DEMO_SEED_TIMESTAMP,
+      updatedAt: DEMO_SEED_TIMESTAMP,
     }),
     createCanvasEdge({
       id: "edge-a-c",
@@ -271,6 +280,8 @@ function buildAdhdWorkspaceContent(workspaceId: string): {
       sourceNodeId: "A",
       targetNodeId: "C",
       kind: "branch",
+      createdAt: DEMO_SEED_TIMESTAMP,
+      updatedAt: DEMO_SEED_TIMESTAMP,
     }),
     createCanvasEdge({
       id: "edge-c-f",
@@ -278,6 +289,8 @@ function buildAdhdWorkspaceContent(workspaceId: string): {
       sourceNodeId: "C",
       targetNodeId: "F",
       kind: "branch",
+      createdAt: DEMO_SEED_TIMESTAMP,
+      updatedAt: DEMO_SEED_TIMESTAMP,
     }),
     createCanvasEdge({
       id: "edge-d-a",
@@ -286,6 +299,8 @@ function buildAdhdWorkspaceContent(workspaceId: string): {
       targetNodeId: "A",
       kind: "cross_link",
       label: "个人观察",
+      createdAt: DEMO_SEED_TIMESTAMP,
+      updatedAt: DEMO_SEED_TIMESTAMP,
     }),
   ];
 
@@ -319,6 +334,8 @@ function buildGenericTopicContent(workspace: Workspace): {
       status: "completed",
       timestampLabel: "10:18",
     },
+    createdAt: DEMO_SEED_TIMESTAMP,
+    updatedAt: DEMO_SEED_TIMESTAMP,
   });
 
   const child = createAiBranchNode({
@@ -343,6 +360,8 @@ function buildGenericTopicContent(workspace: Workspace): {
       status: "completed",
       timestampLabel: "10:21",
     },
+    createdAt: DEMO_SEED_TIMESTAMP,
+    updatedAt: DEMO_SEED_TIMESTAMP,
   });
 
   const note = createNoteNode({
@@ -354,6 +373,8 @@ function buildGenericTopicContent(workspace: Workspace): {
     title: `${workspace.title} · 灵感速记`,
     content: "把还没想清楚的直觉先丢在这里，等分支收敛后再决定是否合并。",
     summary: "暂存未成型直觉",
+    createdAt: DEMO_SEED_TIMESTAMP,
+    updatedAt: DEMO_SEED_TIMESTAMP,
   });
 
   const tl = createTimelineTaskNode({
@@ -390,6 +411,8 @@ function buildGenericTopicContent(workspace: Workspace): {
         }),
       ],
     },
+    createdAt: DEMO_SEED_TIMESTAMP,
+    updatedAt: DEMO_SEED_TIMESTAMP,
   });
 
   return {
@@ -401,6 +424,8 @@ function buildGenericTopicContent(workspace: Workspace): {
         sourceNodeId: rootId,
         targetNodeId: branchId,
         kind: "branch",
+        createdAt: DEMO_SEED_TIMESTAMP,
+        updatedAt: DEMO_SEED_TIMESTAMP,
       }),
       createCanvasEdge({
         id: `${workspace.id}-e2`,
@@ -408,6 +433,8 @@ function buildGenericTopicContent(workspace: Workspace): {
         sourceNodeId: noteId,
         targetNodeId: rootId,
         kind: "cross_link",
+        createdAt: DEMO_SEED_TIMESTAMP,
+        updatedAt: DEMO_SEED_TIMESTAMP,
       }),
     ],
   };
@@ -431,6 +458,8 @@ export function createDemoDataset(): DemoDataset {
       y: Math.sin(angle) * radius,
       lastVisitedDaysAgo: rnd() * 6,
       streaming: false,
+      createdAt: DEMO_SEED_TIMESTAMP,
+      updatedAt: DEMO_SEED_TIMESTAMP,
     });
     workspaces.push(hubWs);
 
@@ -447,6 +476,8 @@ export function createDemoDataset(): DemoDataset {
         y: hubWs.y + Math.sin(childAngle) * 95,
         lastVisitedDaysAgo: rnd() * 40,
         streaming: false,
+        createdAt: DEMO_SEED_TIMESTAMP,
+        updatedAt: DEMO_SEED_TIMESTAMP,
       });
       workspaces.push(childWs);
       workspaceLinks.push(
@@ -456,6 +487,8 @@ export function createDemoDataset(): DemoDataset {
           targetWorkspaceId: childId,
           weight: 1.0,
           weak: false,
+          createdAt: DEMO_SEED_TIMESTAMP,
+          updatedAt: DEMO_SEED_TIMESTAMP,
         }),
       );
       if (prevChildId && rnd() < 0.35) {
@@ -466,6 +499,8 @@ export function createDemoDataset(): DemoDataset {
             targetWorkspaceId: childId,
             weight: 1.0,
             weak: false,
+            createdAt: DEMO_SEED_TIMESTAMP,
+            updatedAt: DEMO_SEED_TIMESTAMP,
           }),
         );
       }
@@ -484,6 +519,8 @@ export function createDemoDataset(): DemoDataset {
           targetWorkspaceId: b.id,
           weight: MOTION_TOKENS.network.weakWeight,
           weak: true,
+          createdAt: DEMO_SEED_TIMESTAMP,
+          updatedAt: DEMO_SEED_TIMESTAMP,
         }),
       );
     }

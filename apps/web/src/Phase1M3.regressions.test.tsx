@@ -1,6 +1,11 @@
 import { readFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import {
+  createTimelineTaskItem,
+  type SyncNodeRecord,
+  type TimelineTaskNode,
+} from "@adhd-brainstorm/shared";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { StrictMode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -9,7 +14,10 @@ import { IndexedDBStorage } from "./adapters/indexedDbStorage.js";
 import { MemoryStorage } from "./adapters/memoryStorage.js";
 import { beginOpenRouterOAuth, OPENROUTER_KEY_EXCHANGE_URL } from "./adapters/model/index.js";
 import { ExportDrawer } from "./components/ExportDrawer.js";
+import { SpatialApp } from "./components/SpatialApp.js";
+import { createDemoDataset, DEMO_SEED_TIMESTAMP } from "./data/demoDataset.js";
 import { sanitizeMarkdownFilename } from "./export/markdownExport.js";
+import { canvasNodeToSyncInput } from "./persistence/spatialPersistence.js";
 import { StreamCoordinator } from "./stream/streamCoordinator.js";
 import {
   changeOwnerPassword,
@@ -2243,5 +2251,176 @@ describe("PR #6 Round 3 regression suite (5 P1 + 4 P2)", () => {
     const blankRes = await loginOwnerPassword("strong-pass-123", crossOriginUrl, blankTokenFetch);
     expect(blankRes.ok).toBe(false);
     expect(getCrossOriginAuthToken(crossOriginUrl)).toBeNull();
+  });
+
+  it("[PR7 P2] completed real SSE card persists HH:MM timestampLabel and never renders stale 排队中 after page reload", async () => {
+    const storage = new MemoryStorage({ clientId: "sse-reload-badge-client" });
+    await storage.putEntity(
+      "provider_profiles",
+      {
+        id: "prof-sse-badge",
+        name: "Mock SSE",
+        adapter_kind: "openai_compat",
+        base_url: "https://api.openai.com/v1",
+        default_model: "mock-gpt-4o-stream",
+        config_json: JSON.stringify({ isDefault: true }),
+        encrypted_secret: null,
+        sync_scope: "local_only",
+        created_at: 100,
+        updated_at: 100,
+        deleted_at: null,
+      },
+      { skipOutbox: true },
+    );
+    await storage.setLocalSecret("prof-sse-badge", "sk-sse-reload-test");
+
+    let activeSse: ReturnType<typeof createControlledSseStream> | null = null;
+    const mockFetch = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes("/chat/completions")) {
+        activeSse = createControlledSseStream();
+        return new Response(activeSse.stream, {
+          status: 200,
+          headers: { "Content-Type": "text/event-stream" },
+        });
+      }
+      return new Response("<html>offline</html>", {
+        status: 200,
+        headers: { "Content-Type": "text/html" },
+      });
+    }) as unknown as typeof fetch;
+
+    const first = render(
+      <App initialWorkspaceId="ws-hub-0" storage={storage} fetchImpl={mockFetch} />,
+    );
+
+    await waitFor(() => {
+      expect(screen.queryAllByText("mock-gpt-4o-stream").length).toBeGreaterThan(0);
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "+ 提问" }));
+    await waitFor(() => {
+      expect(activeSse).not.toBeNull();
+    });
+
+    act(() => {
+      activeSse?.pushData({
+        choices: [{ delta: { content: "真实 SSE 流式完成内容" } }],
+      });
+      activeSse?.close();
+    });
+
+    let createdNodeId = "";
+    await waitFor(async () => {
+      const nodes = await storage.listEntities("nodes", { workspaceId: "ws-hub-0" });
+      const created = nodes.find((n) => n.content.includes("真实 SSE 流式完成内容"));
+      expect(created).toBeDefined();
+      if (!created) return;
+      createdNodeId = created.id;
+      const meta = JSON.parse(created.ai_meta_json ?? "{}") as {
+        status?: string;
+        timestampLabel?: string;
+      };
+      expect(meta.status).toBe("completed");
+      expect(meta.timestampLabel).toMatch(/^\d{2}:\d{2}$/);
+    });
+
+    const liveCard = document.querySelector(`[data-node-id="${createdNodeId}"]`);
+    expect(liveCard?.textContent).toMatch(/mock-gpt-4o-stream · \d{2}:\d{2}/);
+    expect(liveCard?.textContent).not.toContain("排队中");
+
+    first.unmount();
+
+    // Simulate full page reload against the same storage
+    const reloaded = render(
+      <App initialWorkspaceId="ws-hub-0" storage={storage} fetchImpl={mockFetch} />,
+    );
+
+    await waitFor(() => {
+      const reloadedCard = document.querySelector(`[data-node-id="${createdNodeId}"]`);
+      expect(reloadedCard).not.toBeNull();
+      expect(reloadedCard?.getAttribute("data-ai-status")).toBe("completed");
+      expect(reloadedCard?.textContent).toContain("真实 SSE 流式完成内容");
+      expect(reloadedCard?.textContent).toMatch(/mock-gpt-4o-stream · \d{2}:\d{2}/);
+      expect(reloadedCard?.textContent).not.toContain("排队中");
+    });
+
+    reloaded.unmount();
+  });
+
+  it("[PR7 R2 P1-2] re-hydrates initial SpatialApp UI immediately when early-pulled cloud node E (4 tasks) and tombstoned node D exist while workspaces is empty", async () => {
+    const storage = new MemoryStorage({ clientId: "early-pull-ui-client" });
+    const dataset = createDemoDataset();
+    const demoE = dataset.workspaceContent["ws-hub-0"]?.nodes.find(
+      (n): n is TimelineTaskNode => n.id === "E" && n.kind === "timeline_task",
+    );
+    const demoD = dataset.workspaceContent["ws-hub-0"]?.nodes.find((n) => n.id === "D");
+    if (!demoE || !demoD) {
+      throw new Error("Expected demo nodes E and D in ws-hub-0");
+    }
+
+    const cloudEditedE: SyncNodeRecord = {
+      ...canvasNodeToSyncInput({
+        ...demoE,
+        timeline: {
+          ...demoE.timeline,
+          items: [
+            ...demoE.timeline.items,
+            createTimelineTaskItem({
+              id: "task-early-pull-4",
+              title: "早拉同步的第四项任务",
+              status: "doing",
+              startRatio: 0.45,
+              endRatio: 0.92,
+            }),
+          ],
+        },
+      }),
+      created_at: DEMO_SEED_TIMESTAMP,
+      updated_at: 1_770_000_055_000,
+      deleted_at: null,
+      client_rev: 2,
+      client_id: "device-a",
+      seq: 55,
+    };
+
+    const tombstonedD: SyncNodeRecord = {
+      ...canvasNodeToSyncInput(demoD),
+      created_at: DEMO_SEED_TIMESTAMP,
+      updated_at: 1_770_000_056_000,
+      deleted_at: 1_770_000_056_000,
+      client_rev: 3,
+      client_id: "device-a",
+      seq: 56,
+    };
+
+    // Pre-populate early-pulled node E (4 tasks) and tombstoned node D while workspaces is STILL empty
+    await storage.applyRemoteChanges({ nodes: [cloudEditedE, tombstonedD] }, { nextCursor: 56 });
+    expect(await storage.listEntities("workspaces", { includeDeleted: true })).toHaveLength(0);
+
+    const offlineFetch = createOfflineFetch();
+    const app = render(
+      <SpatialApp initialWorkspaceId="ws-hub-0" storage={storage} fetchImpl={offlineFetch} />,
+    );
+
+    // Without ANY manual reload, first-screen UI MUST immediately show 4-task E and NOT resurrect D!
+    await waitFor(() => {
+      const cardE = document.querySelector('[data-node-id="E"]');
+      expect(cardE).not.toBeNull();
+      expect(cardE?.textContent).toContain("早拉同步的第四项任务");
+      const taskRows = cardE?.querySelectorAll("[data-task-id]") ?? [];
+      expect(taskRows).toHaveLength(4);
+      const checkboxes = cardE?.querySelectorAll('input[type="checkbox"]') ?? [];
+      expect(checkboxes).toHaveLength(4);
+      expect(document.querySelector('[data-node-id="D"]')).toBeNull();
+    });
+
+    // Confirm underlying storage preserved cloud E, kept D tombstoned, seeded missing workspaces, and kept outbox clean
+    expect((await storage.listEntities("workspaces")).length).toBeGreaterThan(0);
+    expect((await storage.getEntity("nodes", "E"))?.updated_at).toBe(1_770_000_055_000);
+    expect((await storage.getEntity("nodes", "D"))?.deleted_at).toBe(1_770_000_056_000);
+    expect(await storage.countOutbox()).toBe(0);
+
+    app.unmount();
   });
 });
