@@ -1,4 +1,5 @@
 import {
+  AI_META_BOUNDS,
   type AiBranchNode,
   type CanvasEdge,
   type CanvasNode,
@@ -30,7 +31,13 @@ import {
   useRef,
   useState,
 } from "react";
-import { formatClockLabel, generateStorageId, type StorageAdapter } from "../adapters/storage.js";
+import {
+  formatClockLabel,
+  generateStorageId,
+  parseStoredAiNodeMeta,
+  type StorageAdapter,
+  type StoredAiNodeMeta,
+} from "../adapters/storage.js";
 import {
   type CameraState,
   computeReleaseVelocity,
@@ -96,6 +103,10 @@ import {
   type SyncRuntimeConfig,
   useCloudAndModelRuntime,
 } from "../hooks/useCloudAndModelRuntime.js";
+import {
+  extractRangeTextWithoutSup,
+  resolveMarkdownSelectionRange,
+} from "../markdown/safeMarkdown.js";
 import {
   canvasEdgeToSyncInput,
   canvasNodeToSyncInput,
@@ -398,6 +409,21 @@ function computeInitialWorkspaceCamera(
   return fitBoundsToCamera({ minX, minY, maxX, maxY }, width, height, 0.78);
 }
 
+function sliceUtf16Safe(text: string, maxChars: number): string {
+  if (maxChars <= 0) {
+    return "";
+  }
+  if (text.length <= maxChars) {
+    return text;
+  }
+  let end = maxChars;
+  const lastCode = text.charCodeAt(end - 1);
+  if (lastCode >= 0xd800 && lastCode <= 0xdbff) {
+    end -= 1;
+  }
+  return text.slice(0, end);
+}
+
 /**
  * Computes the exact start character offset of a DOM selection Range within a card body container,
  * preserving paragraph break offsets (`\n\n`) so repeated phrases highlight the exact occurrence.
@@ -604,7 +630,7 @@ export function SpatialApp({
   const diveCtrlRef = useRef<ZoomToDiveController>(new ZoomToDiveController());
   const overPullCtrlRef = useRef<OverPullController>(new OverPullController());
   const lastOverPullOpacityRef = useRef<number>(0);
-  const streamEngineRef = useRef<MockStreamEngine>(new MockStreamEngine(3));
+  const streamEngineRef = useRef<MockStreamEngine>(new MockStreamEngine(10));
 
   const atlasCamRef = useRef<CameraState>(createCamera(640, 420, 1));
   const wsCamRef = useRef<CameraState>(initialWsCamera);
@@ -639,6 +665,9 @@ export function SpatialApp({
   const isFreshDemoSessionRef = useRef<boolean>(false);
   const demoPreviewStreamNodeIdsRef = useRef<Set<string>>(new Set());
   const pendingDeferredBranchEdgesRef = useRef<Map<string, CanvasEdge[]>>(new Map());
+  const streamGenerationByNodeIdRef = useRef<Map<string, number>>(new Map());
+  const activeRequestIdByNodeIdRef = useRef<Map<string, string>>(new Map());
+  const supersededStreamNodeIdsRef = useRef<Set<string>>(new Set());
   const flashTimerRef = useRef<number | null>(null);
   const undoTimerRef = useRef<number | null>(null);
   const openCardMenuIdsRef = useRef<Set<string>>(new Set());
@@ -1100,6 +1129,28 @@ export function SpatialApp({
 
   const handleStreamCoordinatorEvent = useCallback(
     (event: StreamCoordinatorEvent) => {
+      const targetNodeId = event.type === "terminal" ? event.result.nodeId : event.nodeId;
+      const eventRequestId = event.type === "terminal" ? event.result.requestId : event.requestId;
+
+      if (supersededStreamNodeIdsRef.current.has(targetNodeId)) {
+        return;
+      }
+      const expectedRequestId = activeRequestIdByNodeIdRef.current.get(targetNodeId);
+      if (expectedRequestId !== undefined && expectedRequestId !== eventRequestId) {
+        return;
+      }
+      if (expectedRequestId === undefined && (event.type === "queued" || event.type === "start")) {
+        activeRequestIdByNodeIdRef.current.set(targetNodeId, eventRequestId);
+      }
+      if (event.type === "terminal") {
+        if (expectedRequestId === eventRequestId || expectedRequestId === undefined) {
+          activeRequestIdByNodeIdRef.current.delete(targetNodeId);
+        }
+        if (event.result.superseded) {
+          return;
+        }
+      }
+
       if (event.type === "thinking") {
         setThinkingByNodeId((prev) => ({ ...prev, [event.nodeId]: event.thinking }));
         return;
@@ -1177,6 +1228,7 @@ export function SpatialApp({
             wsChanged = true;
 
             if (event.type === "queued") {
+              const preserveManual = node.aiMeta.keyPointsSource === "manual";
               return {
                 ...node,
                 content: "",
@@ -1185,6 +1237,8 @@ export function SpatialApp({
                   status: "queued" as const,
                   timestampLabel: "排队中",
                   error: undefined,
+                  ...(preserveManual ? {} : { keyPoints: undefined, keyPointsSource: undefined }),
+                  usage: undefined,
                 },
               };
             }
@@ -1201,6 +1255,7 @@ export function SpatialApp({
               };
             }
             if (event.type === "delta") {
+              const preserveManual = node.aiMeta.keyPointsSource === "manual";
               return {
                 ...node,
                 content: event.content,
@@ -1208,6 +1263,35 @@ export function SpatialApp({
                 aiMeta: {
                   ...node.aiMeta,
                   status: "streaming" as const,
+                  ...(!preserveManual && event.keyPoints !== undefined
+                    ? {
+                        keyPoints: [...event.keyPoints],
+                        ...(event.keyPointsSource !== undefined
+                          ? { keyPointsSource: event.keyPointsSource }
+                          : {}),
+                      }
+                    : {}),
+                },
+              };
+            }
+            if (event.type === "usage") {
+              return {
+                ...node,
+                aiMeta: {
+                  ...node.aiMeta,
+                  usage: {
+                    ...(node.aiMeta.usage ?? {}),
+                    ...(event.inputTokens !== undefined ? { inputTokens: event.inputTokens } : {}),
+                    ...(event.outputTokens !== undefined
+                      ? { outputTokens: event.outputTokens }
+                      : {}),
+                    ...(event.cacheReadInputTokens !== undefined
+                      ? { cacheReadInputTokens: event.cacheReadInputTokens }
+                      : {}),
+                    ...(event.cacheCreationInputTokens !== undefined
+                      ? { cacheCreationInputTokens: event.cacheCreationInputTokens }
+                      : {}),
+                  },
                 },
               };
             }
@@ -1215,6 +1299,7 @@ export function SpatialApp({
               const res = event.result;
               const terminalClock = res.timestampLabel || clock;
               const terminalTimestamp = res.completedAt ?? Date.now();
+              const preserveManual = node.aiMeta.keyPointsSource === "manual";
               return {
                 ...node,
                 content: res.content,
@@ -1229,6 +1314,15 @@ export function SpatialApp({
                     ? { error: res.errorMessage }
                     : { error: undefined }),
                   ...(res.status === "completed" ? { completedAt: terminalTimestamp } : {}),
+                  ...(!preserveManual && res.keyPoints !== undefined
+                    ? {
+                        keyPoints: [...res.keyPoints],
+                        ...(res.keyPointsSource !== undefined
+                          ? { keyPointsSource: res.keyPointsSource }
+                          : {}),
+                      }
+                    : {}),
+                  ...(res.usage !== undefined ? { usage: { ...res.usage } } : {}),
                 },
               };
             }
@@ -2025,7 +2119,13 @@ export function SpatialApp({
         for (const btn of anchorButtons) {
           const targetId = btn.dataset.anchorTo;
           if (targetId) {
-            anchorMap.set(targetId, btn.offsetTop + btn.offsetHeight / 2);
+            let top = 0;
+            let p: HTMLElement | null = btn;
+            while (p && p !== el && el.contains(p)) {
+              top += p.offsetTop;
+              p = p.offsetParent as HTMLElement | null;
+            }
+            anchorMap.set(targetId, top + btn.offsetHeight / 2);
           }
         }
         cardAnchorsRef.current.set(nodeId, anchorMap);
@@ -2409,15 +2509,24 @@ export function SpatialApp({
           if (demoPreviewStreamNodeIdsRef.current.delete(node.id)) {
             continue;
           }
+          const preserveManual = node.aiMeta.keyPointsSource === "manual";
           completedNodesToPersist.push({
             ...node,
             content: upd.content,
-            summary: deriveSummary(upd.content),
+            summary: deriveSummary(upd.content || node.prompt),
             updatedAt: nowMs,
             aiMeta: {
               ...node.aiMeta,
               status: "completed" as const,
               timestampLabel: clock,
+              ...(!preserveManual && upd.keyPoints !== undefined
+                ? {
+                    keyPoints: [...upd.keyPoints],
+                    ...(upd.keyPointsSource !== undefined
+                      ? { keyPointsSource: upd.keyPointsSource }
+                      : {}),
+                  }
+                : {}),
             },
           });
         }
@@ -2433,15 +2542,24 @@ export function SpatialApp({
             const upd = updateMap.get(node.id);
             if (!upd) return node;
             wsChanged = true;
+            const preserveManual = node.aiMeta.keyPointsSource === "manual";
             return {
               ...node,
               content: upd.content,
-              summary: upd.completed ? deriveSummary(upd.content) : node.summary,
+              summary: upd.completed ? deriveSummary(upd.content || node.prompt) : node.summary,
               updatedAt: nowMs,
               aiMeta: {
                 ...node.aiMeta,
                 status: upd.completed ? ("completed" as const) : ("streaming" as const),
                 timestampLabel: upd.completed ? clock : node.aiMeta.timestampLabel,
+                ...(!preserveManual && upd.keyPoints !== undefined
+                  ? {
+                      keyPoints: [...upd.keyPoints],
+                      ...(upd.keyPointsSource !== undefined
+                        ? { keyPointsSource: upd.keyPointsSource }
+                        : {}),
+                    }
+                  : {}),
               },
             };
           });
@@ -4346,6 +4464,7 @@ export function SpatialApp({
           content: "",
           summary: deriveSummary(prompt),
           sourceSelection: selectionObj,
+          collapsed: true,
           aiMeta: activeProfile
             ? {
                 providerId: activeProfile.id,
@@ -4621,12 +4740,15 @@ export function SpatialApp({
         return;
       }
 
-      const text = sel.toString().trim();
+      const range = sel.getRangeAt(0);
+      const text =
+        typeof range.cloneContents === "function"
+          ? extractRangeTextWithoutSup(range)
+          : sel.toString().trim();
       if (text.length === 0) {
         return;
       }
 
-      const range = sel.getRangeAt(0);
       const containerEl =
         range.commonAncestorContainer.nodeType === Node.ELEMENT_NODE
           ? (range.commonAncestorContainer as HTMLElement)
@@ -4648,12 +4770,20 @@ export function SpatialApp({
         Math.max(8, width - barWidth - 8),
       );
 
-      const startOffset = computeSelectionStartOffset(bodyEl, range, text);
-      const endOffset = startOffset + text.length;
+      const activeWsId = activeWorkspaceIdRef.current;
+      const sourceNode = activeWsId
+        ? workspaceContentRef.current[activeWsId]?.nodes.find((n) => n.id === sourceNodeId)
+        : undefined;
+      const resolvedSelection = sourceNode
+        ? resolveMarkdownSelectionRange(bodyEl, range, sourceNode.content, text)
+        : null;
+      const startOffset =
+        resolvedSelection?.startOffset ?? computeSelectionStartOffset(bodyEl, range, text);
+      const endOffset = resolvedSelection?.endOffset ?? startOffset + text.length;
       const now = performance.now();
       const nextSelection: ActiveTextSelection = {
         sourceNodeId,
-        quote: text,
+        quote: resolvedSelection?.quote ?? text,
         startOffset,
         endOffset,
         x,
@@ -5271,10 +5401,15 @@ export function SpatialApp({
 
   const handleAbortStream = useCallback(
     (nodeId: string) => {
+      const nextGen = (streamGenerationByNodeIdRef.current.get(nodeId) ?? 0) + 1;
+      streamGenerationByNodeIdRef.current.set(nodeId, nextGen);
+      const wasSuperseded = supersededStreamNodeIdsRef.current.delete(nodeId);
       const coordinator = cloudRuntime.streamCoordinatorRef.current;
       if (coordinator && coordinator.getNodeStatus(nodeId) !== null) {
         coordinator.abort(nodeId);
-        return;
+        if (!wasSuperseded) {
+          return;
+        }
       }
       demoPreviewStreamNodeIdsRef.current.delete(nodeId);
       streamEngineRef.current.abort(nodeId);
@@ -5318,9 +5453,350 @@ export function SpatialApp({
           },
         };
       });
+      if (wasSuperseded && coordinator) {
+        const thinking = thinkingByNodeIdRef.current[nodeId];
+        void enqueuePersist(async () => {
+          await coordinator.abortAndWait(nodeId, { skipOutbox: true });
+          if (streamGenerationByNodeIdRef.current.get(nodeId) !== nextGen) {
+            return;
+          }
+          const latest = await storage.getEntity("nodes", nodeId);
+          if (latest && latest.deleted_at !== null) {
+            return;
+          }
+          await storage.putEntity(
+            "nodes",
+            canvasNodeToSyncInput(
+              abortedNode,
+              thinking && thinking.length > 0 ? { thinking } : undefined,
+            ),
+          );
+          await notifyLocalMutationRef.current();
+        });
+        return;
+      }
       void persistNodeToStorage(abortedNode);
     },
-    [cloudRuntime.streamCoordinatorRef, persistNodeToStorage],
+    [cloudRuntime.streamCoordinatorRef, enqueuePersist, persistNodeToStorage, storage],
+  );
+
+  const handleToggleAiCollapsed = useCallback(
+    (nodeId: string, collapsed: boolean) => {
+      const wsId = activeWorkspaceIdRef.current;
+      if (!wsId) return;
+      const bundle = workspaceContentRef.current[wsId];
+      const target = bundle?.nodes.find((n) => n.id === nodeId);
+      if (target?.kind !== "ai_branch") return;
+
+      const updatedAt = Date.now();
+      const updatedNode: AiBranchNode = {
+        ...target,
+        collapsed,
+        updatedAt,
+      };
+      localMutationSeqRef.current += 1;
+      setWorkspaceContent((prev) => {
+        const cur = prev[wsId];
+        if (!cur) return prev;
+        return {
+          ...prev,
+          [wsId]: {
+            ...cur,
+            nodes: cur.nodes.map((n) => (n.id === nodeId ? updatedNode : n)),
+          },
+        };
+      });
+      void persistNodeToStorage(updatedNode);
+    },
+    [persistNodeToStorage],
+  );
+
+  const handleUpdateAiKeyPoints = useCallback(
+    (nodeId: string, keyPoints: string[]) => {
+      const wsId = activeWorkspaceIdRef.current;
+      if (!wsId) return;
+      const bundle = workspaceContentRef.current[wsId];
+      const target = bundle?.nodes.find((n) => n.id === nodeId);
+      if (target?.kind !== "ai_branch") return;
+
+      const sanitizedPoints = keyPoints
+        .map((line) => line.replace(/^[-*+•]\s*/, "").trim())
+        .filter((line) => line.length > 0)
+        .slice(0, AI_META_BOUNDS.maxKeyPoints)
+        .map((line) => sliceUtf16Safe(line, AI_META_BOUNDS.maxKeyPointChars));
+
+      const updatedAt = Date.now();
+      const updatedNode: AiBranchNode = {
+        ...target,
+        updatedAt,
+        aiMeta: {
+          ...target.aiMeta,
+          ...(sanitizedPoints.length > 0
+            ? {
+                keyPoints: sanitizedPoints,
+                keyPointsSource: "manual" as const,
+              }
+            : {
+                keyPoints: undefined,
+                keyPointsSource: undefined,
+              }),
+        },
+      };
+      localMutationSeqRef.current += 1;
+      setWorkspaceContent((prev) => {
+        const cur = prev[wsId];
+        if (!cur) return prev;
+        return {
+          ...prev,
+          [wsId]: {
+            ...cur,
+            nodes: cur.nodes.map((n) => (n.id === nodeId ? updatedNode : n)),
+          },
+        };
+      });
+      void persistNodeToStorage(updatedNode);
+    },
+    [persistNodeToStorage],
+  );
+
+  const handleResendPrompt = useCallback(
+    (nodeId: string, nextPrompt: string) => {
+      const trimmed = nextPrompt.trim();
+      if (trimmed.length === 0) return;
+      const wsId = activeWorkspaceIdRef.current;
+      if (!wsId) return;
+      const bundle = workspaceContentRef.current[wsId];
+      const target = bundle?.nodes.find((n) => n.id === nodeId);
+      if (target?.kind !== "ai_branch") return;
+
+      // Advance per-node generation and synchronously abort any superseded run without pushing
+      // the discarded run's `aborted` snapshot into D1 local_outbox.
+      const gen = (streamGenerationByNodeIdRef.current.get(nodeId) ?? 0) + 1;
+      streamGenerationByNodeIdRef.current.set(nodeId, gen);
+      demoPreviewStreamNodeIdsRef.current.delete(nodeId);
+      streamEngineRef.current.abort(nodeId);
+      clearThinkingForNode(nodeId);
+      localMutationSeqRef.current += 1;
+
+      const coordinator = cloudRuntime.streamCoordinatorRef.current;
+      if (coordinator) {
+        supersededStreamNodeIdsRef.current.add(nodeId);
+        activeRequestIdByNodeIdRef.current.delete(nodeId);
+        coordinator.abort(nodeId, { skipOutbox: true });
+      }
+
+      const preserveManual = target.aiMeta.keyPointsSource === "manual";
+      const existingProfile =
+        target.aiMeta.providerId && target.aiMeta.providerId !== "mock-local"
+          ? cloudRuntime.providerProfiles.find((p) => p.id === target.aiMeta.providerId)
+          : undefined;
+      const resolvedProfile = existingProfile ?? activeProfileRef.current;
+      const updatedAt = Date.now();
+
+      if (resolvedProfile && coordinator) {
+        const resolvedModel = existingProfile
+          ? target.aiMeta.model || existingProfile.defaultModel || existingProfile.name
+          : resolvedProfile.defaultModel || resolvedProfile.name;
+
+        setWorkspaceContent((prev) => {
+          const cur = prev[wsId];
+          if (!cur) return prev;
+          return {
+            ...prev,
+            [wsId]: {
+              ...cur,
+              nodes: cur.nodes.map((n) => {
+                if (n.id !== nodeId || n.kind !== "ai_branch") return n;
+                const keepManual = n.aiMeta.keyPointsSource === "manual";
+                return {
+                  ...n,
+                  prompt: trimmed,
+                  title: trimmed,
+                  content: "",
+                  summary: deriveSummary(trimmed),
+                  updatedAt,
+                  aiMeta: {
+                    ...n.aiMeta,
+                    providerId: resolvedProfile.id,
+                    model: resolvedModel,
+                    status: "queued" as const,
+                    timestampLabel: "排队中",
+                    error: undefined,
+                    ...(keepManual ? {} : { keyPoints: undefined, keyPointsSource: undefined }),
+                    usage: undefined,
+                  },
+                };
+              }),
+            },
+          };
+        });
+
+        void enqueuePersist(async () => {
+          await coordinator.abortAndWait(nodeId, { skipOutbox: true });
+          if (streamGenerationByNodeIdRef.current.get(nodeId) !== gen) {
+            return;
+          }
+
+          // Re-read the latest stored node after awaiting abort so concurrent drags, collapse
+          // toggles, or edits made while aborting are NEVER clobbered.
+          const latestStored = await storage.getEntity("nodes", nodeId);
+          if (latestStored && latestStored.deleted_at !== null) {
+            supersededStreamNodeIdsRef.current.delete(nodeId);
+            return;
+          }
+          const baseRecord = latestStored ?? canvasNodeToSyncInput(target);
+          const latestMeta = parseStoredAiNodeMeta(baseRecord.ai_meta_json);
+          const keepManual =
+            latestMeta.keyPointsSource === "manual" && Array.isArray(latestMeta.keyPoints);
+          const queuedMeta: StoredAiNodeMeta = {
+            providerId: resolvedProfile.id,
+            model: resolvedModel,
+            status: "queued",
+            timestampLabel: "排队中",
+            ...(keepManual && latestMeta.keyPoints
+              ? { keyPoints: [...latestMeta.keyPoints], keyPointsSource: "manual" as const }
+              : {}),
+          };
+          const writeNow = Date.now();
+          await storage.putEntity(
+            "nodes",
+            {
+              ...baseRecord,
+              prompt: trimmed,
+              title: trimmed,
+              content: "",
+              summary: deriveSummary(trimmed),
+              ai_meta_json: JSON.stringify(queuedMeta),
+            },
+            { skipOutbox: true, now: writeNow },
+          );
+
+          if (streamGenerationByNodeIdRef.current.get(nodeId) !== gen) {
+            return;
+          }
+
+          supersededStreamNodeIdsRef.current.delete(nodeId);
+          activeRequestIdByNodeIdRef.current.delete(nodeId);
+
+          try {
+            const handle = await coordinator.startBranchStream({
+              nodeId,
+              profileId: resolvedProfile.id,
+              model: resolvedModel,
+              prompt: trimmed,
+            });
+            if (streamGenerationByNodeIdRef.current.get(nodeId) === gen) {
+              activeRequestIdByNodeIdRef.current.set(nodeId, handle.requestId);
+            }
+          } catch (err) {
+            if (streamGenerationByNodeIdRef.current.get(nodeId) !== gen) {
+              return;
+            }
+            const message = err instanceof Error ? err.message : "重发失败";
+            const rollbackNow = Date.now();
+            const currentStored = await storage.getEntity("nodes", nodeId);
+            if (currentStored && currentStored.deleted_at === null) {
+              const currentMeta = parseStoredAiNodeMeta(currentStored.ai_meta_json);
+              const errorMeta: StoredAiNodeMeta = {
+                ...currentMeta,
+                providerId: resolvedProfile.id,
+                model: resolvedModel,
+                status: "error",
+                timestampLabel: "出错",
+                error: message,
+                errorCode: "PROVIDER_ERROR",
+                retryable: true,
+              };
+              await storage.putEntity(
+                "nodes",
+                {
+                  ...currentStored,
+                  ai_meta_json: JSON.stringify(errorMeta),
+                },
+                { skipOutbox: true, now: rollbackNow },
+              );
+            }
+            activeRequestIdByNodeIdRef.current.delete(nodeId);
+            handleStreamCoordinatorEvent({
+              type: "terminal",
+              result: {
+                requestId: "resend-error",
+                nodeId,
+                status: "error",
+                content: "",
+                thinking: "",
+                errorMessage: message,
+                retryable: true,
+              },
+            });
+          }
+        });
+        return;
+      }
+
+      // Demo mode fallback: persist transient streaming state locally with skipOutbox: true
+      // (zero D1 push during streaming) and run Plan-A MockStreamEngine.
+      supersededStreamNodeIdsRef.current.delete(nodeId);
+      const answer = buildMockAiAnswer(trimmed, target.sourceSelection?.quote);
+      const streamingNode: AiBranchNode = {
+        ...target,
+        prompt: trimmed,
+        title: trimmed,
+        content: "",
+        summary: deriveSummary(trimmed),
+        updatedAt,
+        aiMeta: {
+          ...target.aiMeta,
+          providerId: "mock-local",
+          model: target.aiMeta.model || pickMockModel(++mockModelIndexRef.current),
+          status: "streaming",
+          timestampLabel: "生成中",
+          error: undefined,
+          ...(preserveManual ? {} : { keyPoints: undefined, keyPointsSource: undefined }),
+          usage: undefined,
+        },
+      };
+
+      setWorkspaceContent((prev) => {
+        const cur = prev[wsId];
+        if (!cur) return prev;
+        return {
+          ...prev,
+          [wsId]: {
+            ...cur,
+            nodes: cur.nodes.map((n) => (n.id === nodeId ? streamingNode : n)),
+          },
+        };
+      });
+
+      void persistNodeToStorage(streamingNode, { skipOutbox: true });
+      streamEngineRef.current.start(nodeId, answer);
+    },
+    [
+      clearThinkingForNode,
+      cloudRuntime.providerProfiles,
+      cloudRuntime.streamCoordinatorRef,
+      enqueuePersist,
+      handleStreamCoordinatorEvent,
+      persistNodeToStorage,
+      storage,
+    ],
+  );
+
+  const handleForkEditedPrompt = useCallback(
+    (sourceNodeId: string, nextPrompt: string) => {
+      const trimmed = nextPrompt.trim();
+      if (trimmed.length === 0) return;
+      const wsId = activeWorkspaceIdRef.current;
+      if (!wsId) return;
+      const bundle = workspaceContentRef.current[wsId];
+      const sourceNode = bundle?.nodes.find((n) => n.id === sourceNodeId);
+      if (sourceNode?.kind !== "ai_branch") return;
+
+      // Preserve the original card untouched and spawn a collision-free sibling under the same parentId.
+      spawnAiBranches(sourceNode.parentId, [trimmed], undefined, sourceNode.id);
+    },
+    [spawnAiBranches],
   );
 
   const handleRetryStream = useCallback(
@@ -5330,20 +5806,36 @@ export function SpatialApp({
       const bundle = workspaceContentRef.current[wsId];
       const target = bundle?.nodes.find((n) => n.id === nodeId);
       if (target?.kind !== "ai_branch") return;
+      if (target.aiMeta.status === "draft" || target.prompt.trim().length === 0) return;
 
-      // Immediately clear stale thinking so previous model reasoning never leaks onto regeneration.
+      // Immediately clear stale thinking & advance generation so no superseded events can leak.
+      const gen = (streamGenerationByNodeIdRef.current.get(nodeId) ?? 0) + 1;
+      streamGenerationByNodeIdRef.current.set(nodeId, gen);
       clearThinkingForNode(nodeId);
       localMutationSeqRef.current += 1;
+      streamEngineRef.current.abort(nodeId);
 
-      const resolvedProfileId = overrideProfileId ?? activeProfileRef.current?.id;
+      const preserveManual = target.aiMeta.keyPointsSource === "manual";
+      const existingProfile =
+        target.aiMeta.providerId && target.aiMeta.providerId !== "mock-local"
+          ? cloudRuntime.providerProfiles.find((p) => p.id === target.aiMeta.providerId)
+          : undefined;
+      const resolvedProfileId =
+        overrideProfileId ?? existingProfile?.id ?? activeProfileRef.current?.id;
       const coordinator = cloudRuntime.streamCoordinatorRef.current;
 
       if (resolvedProfileId && coordinator) {
+        supersededStreamNodeIdsRef.current.add(nodeId);
+        activeRequestIdByNodeIdRef.current.delete(nodeId);
+        coordinator.abort(nodeId, { skipOutbox: true });
+
         const resolvedModel =
           overrideModel ??
           (overrideProfileId
             ? cloudRuntime.providerProfiles.find((p) => p.id === overrideProfileId)?.defaultModel
-            : activeProfileRef.current?.defaultModel) ??
+            : existingProfile
+              ? target.aiMeta.model || existingProfile.defaultModel
+              : activeProfileRef.current?.defaultModel) ??
           target.aiMeta.model;
 
         setWorkspaceContent((prev) => {
@@ -5365,6 +5857,10 @@ export function SpatialApp({
                         status: "queued",
                         timestampLabel: "排队中",
                         error: undefined,
+                        ...(preserveManual
+                          ? {}
+                          : { keyPoints: undefined, keyPointsSource: undefined }),
+                        usage: undefined,
                       },
                     }
                   : n,
@@ -5374,35 +5870,76 @@ export function SpatialApp({
         });
 
         void enqueuePersist(async () => {
+          await coordinator.abortAndWait(nodeId, { skipOutbox: true });
+          if (streamGenerationByNodeIdRef.current.get(nodeId) !== gen) {
+            return;
+          }
           const existing = await storage.getEntity("nodes", nodeId);
           if (!existing) {
             await storage.putEntity("nodes", canvasNodeToSyncInput(target), { skipOutbox: true });
+          } else if (existing.deleted_at !== null) {
+            supersededStreamNodeIdsRef.current.delete(nodeId);
+            return;
           }
-          await coordinator
-            .retry(nodeId, {
+          supersededStreamNodeIdsRef.current.delete(nodeId);
+          activeRequestIdByNodeIdRef.current.delete(nodeId);
+
+          try {
+            const handle = await coordinator.retry(nodeId, {
               profileId: resolvedProfileId,
               ...(overrideModel ? { model: overrideModel } : {}),
-            })
-            .catch((err) => {
-              const message = err instanceof Error ? err.message : "重试失败";
-              handleStreamCoordinatorEvent({
-                type: "terminal",
-                result: {
-                  requestId: "retry-error",
-                  nodeId,
-                  status: "error",
-                  content: target.content,
-                  thinking: "",
-                  errorMessage: message,
-                  retryable: true,
-                },
-              });
             });
+            if (streamGenerationByNodeIdRef.current.get(nodeId) === gen) {
+              activeRequestIdByNodeIdRef.current.set(nodeId, handle.requestId);
+            }
+          } catch (err) {
+            if (streamGenerationByNodeIdRef.current.get(nodeId) !== gen) {
+              return;
+            }
+            const message = err instanceof Error ? err.message : "重试失败";
+            const rollbackNow = Date.now();
+            const currentStored = await storage.getEntity("nodes", nodeId);
+            if (currentStored && currentStored.deleted_at === null) {
+              const currentMeta = parseStoredAiNodeMeta(currentStored.ai_meta_json);
+              const errorMeta: StoredAiNodeMeta = {
+                ...currentMeta,
+                providerId: resolvedProfileId,
+                model: resolvedModel,
+                status: "error",
+                timestampLabel: "出错",
+                error: message,
+                errorCode: "PROVIDER_ERROR",
+                retryable: true,
+              };
+              await storage.putEntity(
+                "nodes",
+                {
+                  ...currentStored,
+                  ai_meta_json: JSON.stringify(errorMeta),
+                },
+                { skipOutbox: true, now: rollbackNow },
+              );
+            }
+            activeRequestIdByNodeIdRef.current.delete(nodeId);
+            handleStreamCoordinatorEvent({
+              type: "terminal",
+              result: {
+                requestId: "retry-error",
+                nodeId,
+                status: "error",
+                content: target.content,
+                thinking: "",
+                errorMessage: message,
+                retryable: true,
+              },
+            });
+          }
         });
         return;
       }
 
       // Demo fallback retry
+      supersededStreamNodeIdsRef.current.delete(nodeId);
       demoPreviewStreamNodeIdsRef.current.delete(nodeId);
       const answer = buildMockAiAnswer(target.prompt, target.sourceSelection?.quote);
       setWorkspaceContent((prev) => {
@@ -5423,6 +5960,10 @@ export function SpatialApp({
                       status: "streaming",
                       timestampLabel: "生成中",
                       error: undefined,
+                      ...(preserveManual
+                        ? {}
+                        : { keyPoints: undefined, keyPointsSource: undefined }),
+                      usage: undefined,
                     },
                   }
                 : n,
@@ -5452,6 +5993,10 @@ export function SpatialApp({
       if (!targetNode) return;
 
       const savedThinking = thinkingByNodeIdRef.current[nodeId];
+      const nextGen = (streamGenerationByNodeIdRef.current.get(nodeId) ?? 0) + 1;
+      streamGenerationByNodeIdRef.current.set(nodeId, nextGen);
+      supersededStreamNodeIdsRef.current.delete(nodeId);
+      activeRequestIdByNodeIdRef.current.delete(nodeId);
       cloudRuntime.streamCoordinatorRef.current?.abort(nodeId);
       streamEngineRef.current.abort(nodeId);
       demoPreviewStreamNodeIdsRef.current.delete(nodeId);
@@ -6087,6 +6632,11 @@ export function SpatialApp({
                         onSpawnFollowUps={handleSpawnFollowUps}
                         onAbortStream={handleAbortStream}
                         onRetryStream={handleRetryStream}
+                        onToggleCollapsed={handleToggleAiCollapsed}
+                        onUpdateKeyPoints={handleUpdateAiKeyPoints}
+                        onSubmitDraftPrompt={handleResendPrompt}
+                        onResendPrompt={handleResendPrompt}
+                        onForkEditedPrompt={handleForkEditedPrompt}
                         onDeleteNode={handleDeleteNode}
                         onMenuOpenChange={handleCardMenuOpenChange}
                         onRegisterElement={handleRegisterElement}

@@ -446,7 +446,7 @@ export async function loadSpatialStateFromStorage(
     const bucket = workspaceContent[rawNode.workspace_id];
     if (!bucket) continue;
     bucket.nodes.push(syncNodeRecordToCanvasNode(rawNode));
-    if (rawNode.kind === "ai_branch" && rawNode.ai_meta_json) {
+    if (rawNode.ai_meta_json) {
       const meta = parseStoredAiNodeMeta(rawNode.ai_meta_json);
       if (meta.thinking && meta.thinking.length > 0) {
         thinkingByNodeId[rawNode.id] = meta.thinking;

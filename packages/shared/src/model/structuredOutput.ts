@@ -151,7 +151,7 @@ function splitProseSentences(prose: string): string[] {
       // Exclude trailing sentence-ending punctuation immediately followed by whitespace or end-of-line.
       while (
         end > urlMatch.index &&
-        /[.!?。！？]/.test(trimmedLine[end - 1] ?? "") &&
+        /[.!?。！？；]/.test(trimmedLine[end - 1] ?? "") &&
         (end === trimmedLine.length || /\s/.test(trimmedLine[end] ?? ""))
       ) {
         end -= 1;
@@ -172,7 +172,7 @@ function splitProseSentences(prose: string): string[] {
         continue;
       }
       const next = trimmedLine[i + 1];
-      const isCjkTerminator = ch === "。" || ch === "！" || ch === "？";
+      const isCjkTerminator = ch === "。" || ch === "！" || ch === "？" || ch === "；";
       const isAsciiTerminator =
         (ch === "." || ch === "!" || ch === "?") &&
         (next === undefined || /\s/.test(next) || /["'”’)\]]/.test(next));
@@ -224,7 +224,7 @@ export function extractFallbackKeyPoints(
   for (const rawLine of lines) {
     const trimmed = rawLine.trim();
     if (fenceChar !== null) {
-      const closeMatch = trimmed.match(/^(`{3,}|~{3,})[ \t]*$/);
+      const closeMatch = rawLine.match(/^[ ]{0,3}(`{3,}|~{3,})[ \t]*$/);
       if (
         closeMatch &&
         closeMatch[1] !== undefined &&
@@ -237,7 +237,7 @@ export function extractFallbackKeyPoints(
       continue;
     }
 
-    const openMatch = trimmed.match(/^(`{3,}|~{3,})(.*)$/);
+    const openMatch = rawLine.match(/^[ ]{0,3}(`{3,}|~{3,})(.*)$/);
     if (openMatch && openMatch[1] !== undefined) {
       const marker = openMatch[1];
       const info = openMatch[2] ?? "";
@@ -343,6 +343,7 @@ function createDetailStreamFilter(): DetailStreamFilter {
   let fenceChar: "`" | "~" | null = null;
   let fenceLen = 0;
   let fenceClosePossible = false;
+  let fenceCloseLeadingSpaces = 0;
   let fenceCloseRun = 0;
   let fenceCloseSawTrailingWs = false;
   let fenceCloseSawCr = false;
@@ -368,6 +369,7 @@ function createDetailStreamFilter(): DetailStreamFilter {
 
   // Inline opening backtick run counter (when not at line start)
   let openTickRun = 0;
+  let skipInlineTicksThisLine = false;
 
   let out = "";
 
@@ -418,6 +420,7 @@ function createDetailStreamFilter(): DetailStreamFilter {
           atLineStart = true;
         }
         fenceClosePossible = true;
+        fenceCloseLeadingSpaces = 0;
         fenceCloseRun = 0;
         fenceCloseSawTrailingWs = false;
         fenceCloseSawCr = false;
@@ -433,6 +436,11 @@ function createDetailStreamFilter(): DetailStreamFilter {
         } else if (ch === " " || ch === "\t") {
           if (fenceCloseRun > 0) {
             fenceCloseSawTrailingWs = true;
+          } else if (ch === " " && fenceCloseLeadingSpaces < 3) {
+            fenceCloseLeadingSpaces += 1;
+          } else {
+            // CommonMark: closing code fences allow at most 0-3 leading spaces (no tabs).
+            fenceClosePossible = false;
           }
         } else {
           fenceClosePossible = false;
@@ -567,6 +575,7 @@ function createDetailStreamFilter(): DetailStreamFilter {
         fenceChar = openedChar;
         fenceLen = openedLen;
         fenceClosePossible = true;
+        fenceCloseLeadingSpaces = 0;
         fenceCloseRun = 0;
         fenceCloseSawTrailingWs = false;
         fenceCloseSawCr = false;
@@ -669,6 +678,7 @@ function createDetailStreamFilter(): DetailStreamFilter {
       }
       emitChar("\n");
       atLineStart = true;
+      skipInlineTicksThisLine = false;
       return;
     }
 
@@ -682,10 +692,19 @@ function createDetailStreamFilter(): DetailStreamFilter {
         return;
       }
       if (ch === "`" || ch === "~") {
-        openFenceChar = ch;
-        openFenceCand = ch;
-        openFenceRun = 1;
-        openFenceInRun = true;
+        // CommonMark: fenced code blocks may only be indented by 0-3 leading spaces (never tabs or 4+ spaces).
+        if (pendingWs.length <= 3 && !pendingWs.includes("\t")) {
+          openFenceChar = ch;
+          openFenceCand = ch;
+          openFenceRun = 1;
+          openFenceInRun = true;
+          return;
+        }
+        emitStr(pendingWs);
+        pendingWs = "";
+        atLineStart = false;
+        skipInlineTicksThisLine = true;
+        emitChar(ch);
         return;
       }
       if (pendingWs.length > 0) {
@@ -701,7 +720,7 @@ function createDetailStreamFilter(): DetailStreamFilter {
       markerBuf = "<";
       return;
     }
-    if (ch === "`") {
+    if (ch === "`" && !skipInlineTicksThisLine) {
       openTickRun = 1;
       emitChar(ch);
       return;
@@ -994,16 +1013,12 @@ export function createStructuredOutputParser(
         // DoneRepair: stream ended before `<!--DETAIL-->` completed.
         const remaining = pointsLineBuffer.trim();
         pointsLineBuffer = "";
-        if (
-          remaining.length > 0 &&
-          remaining !== STRUCTURED_DETAIL_MARKER &&
-          !STRUCTURED_DETAIL_MARKER.startsWith(remaining)
-        ) {
+        if (remaining.length > 0 && !isProtocolMarkerPrefix(remaining)) {
           const markerIdx = remaining.indexOf(STRUCTURED_DETAIL_MARKER);
           if (markerIdx !== -1) {
             const before = remaining.slice(0, markerIdx).trim();
             const after = remaining.slice(markerIdx + STRUCTURED_DETAIL_MARKER.length).trim();
-            if (before.length > 0 && !STRUCTURED_DETAIL_MARKER.startsWith(before)) {
+            if (before.length > 0 && !isProtocolMarkerPrefix(before)) {
               appendPointLine(before);
             }
             if (after.length > 0) {

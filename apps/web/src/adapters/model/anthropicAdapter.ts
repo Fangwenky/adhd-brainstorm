@@ -6,6 +6,7 @@ import type {
   StreamRequest,
 } from "@adhd-brainstorm/shared";
 import {
+  asNonNegativeInt,
   executeStreamingFetch,
   mapThrownErrorToStreamError,
   normalizeBaseUrl,
@@ -75,22 +76,49 @@ export class AnthropicAdapter implements ModelAdapter {
       headers["anthropic-beta"] = runtime.profile.config.anthropicBeta.trim();
     }
 
+    const enablePromptCache = req.enablePromptCache !== false;
     const systemParts: string[] = [];
-    const messages: Array<{ role: "user" | "assistant"; content: string }> = [];
+    const mergedMessages: Array<{ role: "user" | "assistant"; content: string }> = [];
     for (const msg of req.messages) {
       if (msg.role === "system") {
         if (msg.content.trim().length > 0) {
           systemParts.push(msg.content);
         }
       } else {
-        const previousTurn = messages[messages.length - 1];
+        const previousTurn = mergedMessages[mergedMessages.length - 1];
         if (previousTurn && previousTurn.role === msg.role) {
           previousTurn.content = `${previousTurn.content}\n\n${msg.content}`;
         } else {
-          messages.push({ role: msg.role, content: msg.content });
+          mergedMessages.push({ role: msg.role, content: msg.content });
         }
       }
     }
+
+    let cacheBreakpointIdx = -1;
+    if (enablePromptCache && mergedMessages.length >= 3) {
+      for (let idx = mergedMessages.length - 2; idx >= 0; idx -= 1) {
+        const candidate = mergedMessages[idx];
+        if (candidate && candidate.content.trim().length > 0) {
+          cacheBreakpointIdx = idx;
+          break;
+        }
+      }
+    }
+    const messages = mergedMessages.map((msg, idx) => {
+      if (idx === cacheBreakpointIdx && msg.content.trim().length > 0) {
+        return {
+          role: msg.role,
+          content: [
+            {
+              type: "text",
+              text: msg.content,
+              cache_control: { type: "ephemeral" },
+            },
+          ],
+        };
+      }
+      return msg;
+    });
 
     const configuredMaxTokens =
       typeof runtime.profile.config.maxTokens === "number" &&
@@ -106,7 +134,16 @@ export class AnthropicAdapter implements ModelAdapter {
       stream: true,
     };
     if (systemParts.length > 0) {
-      body.system = systemParts.join("\n\n");
+      const systemText = systemParts.join("\n\n");
+      body.system = enablePromptCache
+        ? [
+            {
+              type: "text",
+              text: systemText,
+              cache_control: { type: "ephemeral" },
+            },
+          ]
+        : systemText;
     }
     if (req.temperature !== undefined) {
       body.temperature = req.temperature;
@@ -131,6 +168,8 @@ export class AnthropicAdapter implements ModelAdapter {
     let finishReason: "stop" | "length" | "aborted" = "stop";
     let inputTokens: number | undefined;
     let outputTokens: number | undefined;
+    let cacheReadInputTokens: number | undefined;
+    let cacheCreationInputTokens: number | undefined;
 
     try {
       for await (const event of parseSseStream(
@@ -174,8 +213,23 @@ export class AnthropicAdapter implements ModelAdapter {
 
         if (eventType === "message_start" && isPlainRecord(payload.message)) {
           const usage = isPlainRecord(payload.message.usage) ? payload.message.usage : null;
-          if (usage && typeof usage.input_tokens === "number") {
-            inputTokens = usage.input_tokens;
+          if (usage) {
+            const parsedInput = asNonNegativeInt(usage.input_tokens);
+            if (parsedInput !== undefined) {
+              inputTokens = parsedInput;
+            }
+            const parsedOutput = asNonNegativeInt(usage.output_tokens);
+            if (parsedOutput !== undefined) {
+              outputTokens = parsedOutput;
+            }
+            const parsedCacheRead = asNonNegativeInt(usage.cache_read_input_tokens);
+            if (parsedCacheRead !== undefined) {
+              cacheReadInputTokens = parsedCacheRead;
+            }
+            const parsedCacheCreation = asNonNegativeInt(usage.cache_creation_input_tokens);
+            if (parsedCacheCreation !== undefined) {
+              cacheCreationInputTokens = parsedCacheCreation;
+            }
           }
           continue;
         }
@@ -203,11 +257,21 @@ export class AnthropicAdapter implements ModelAdapter {
             finishReason = "length";
           }
           if (isPlainRecord(payload.usage)) {
-            if (typeof payload.usage.input_tokens === "number") {
-              inputTokens = payload.usage.input_tokens;
+            const parsedInput = asNonNegativeInt(payload.usage.input_tokens);
+            if (parsedInput !== undefined) {
+              inputTokens = parsedInput;
             }
-            if (typeof payload.usage.output_tokens === "number") {
-              outputTokens = payload.usage.output_tokens;
+            const parsedOutput = asNonNegativeInt(payload.usage.output_tokens);
+            if (parsedOutput !== undefined) {
+              outputTokens = parsedOutput;
+            }
+            const parsedCacheRead = asNonNegativeInt(payload.usage.cache_read_input_tokens);
+            if (parsedCacheRead !== undefined) {
+              cacheReadInputTokens = parsedCacheRead;
+            }
+            const parsedCacheCreation = asNonNegativeInt(payload.usage.cache_creation_input_tokens);
+            if (parsedCacheCreation !== undefined) {
+              cacheCreationInputTokens = parsedCacheCreation;
             }
           }
         }
@@ -227,11 +291,18 @@ export class AnthropicAdapter implements ModelAdapter {
       return;
     }
 
-    if (inputTokens !== undefined || outputTokens !== undefined) {
+    if (
+      inputTokens !== undefined ||
+      outputTokens !== undefined ||
+      cacheReadInputTokens !== undefined ||
+      cacheCreationInputTokens !== undefined
+    ) {
       yield {
         type: "usage",
         ...(inputTokens !== undefined ? { inputTokens } : {}),
         ...(outputTokens !== undefined ? { outputTokens } : {}),
+        ...(cacheReadInputTokens !== undefined ? { cacheReadInputTokens } : {}),
+        ...(cacheCreationInputTokens !== undefined ? { cacheCreationInputTokens } : {}),
       };
     }
 

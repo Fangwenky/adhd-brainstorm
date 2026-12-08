@@ -58,6 +58,17 @@ describe("model adapter & cloud-safe ProviderProfile contracts", () => {
     expect(isStreamChunk({ type: "delta", text: "hi" })).toBe(true);
     expect(isStreamChunk({ type: "thinking", text: "step 1" })).toBe(true);
     expect(isStreamChunk({ type: "usage", inputTokens: 10, outputTokens: 20 })).toBe(true);
+    expect(
+      isStreamChunk({
+        type: "usage",
+        inputTokens: 100,
+        outputTokens: 20,
+        cacheReadInputTokens: 80,
+        cacheCreationInputTokens: 15,
+      }),
+    ).toBe(true);
+    expect(isStreamChunk({ type: "usage", cacheReadInputTokens: -1 })).toBe(false);
+    expect(isStreamChunk({ type: "usage", cacheCreationInputTokens: Number.NaN })).toBe(false);
     expect(isStreamChunk({ type: "done", finishReason: "stop" })).toBe(true);
     expect(
       isStreamChunk({

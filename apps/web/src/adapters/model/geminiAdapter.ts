@@ -6,6 +6,7 @@ import type {
   StreamRequest,
 } from "@adhd-brainstorm/shared";
 import {
+  asNonNegativeInt,
   executeStreamingFetch,
   mapThrownErrorToStreamError,
   normalizeBaseUrl,
@@ -137,6 +138,7 @@ export class GeminiAdapter implements ModelAdapter {
     let finishReason: "stop" | "length" | "aborted" = "stop";
     let inputTokens: number | undefined;
     let outputTokens: number | undefined;
+    let cacheReadInputTokens: number | undefined;
 
     try {
       for await (const event of parseSseStream(
@@ -196,11 +198,17 @@ export class GeminiAdapter implements ModelAdapter {
         }
 
         if (isPlainRecord(payload.usageMetadata)) {
-          if (typeof payload.usageMetadata.promptTokenCount === "number") {
-            inputTokens = payload.usageMetadata.promptTokenCount;
+          const parsedInput = asNonNegativeInt(payload.usageMetadata.promptTokenCount);
+          if (parsedInput !== undefined) {
+            inputTokens = parsedInput;
           }
-          if (typeof payload.usageMetadata.candidatesTokenCount === "number") {
-            outputTokens = payload.usageMetadata.candidatesTokenCount;
+          const parsedOutput = asNonNegativeInt(payload.usageMetadata.candidatesTokenCount);
+          if (parsedOutput !== undefined) {
+            outputTokens = parsedOutput;
+          }
+          const parsedCacheRead = asNonNegativeInt(payload.usageMetadata.cachedContentTokenCount);
+          if (parsedCacheRead !== undefined) {
+            cacheReadInputTokens = parsedCacheRead;
           }
         }
       }
@@ -219,11 +227,16 @@ export class GeminiAdapter implements ModelAdapter {
       return;
     }
 
-    if (inputTokens !== undefined || outputTokens !== undefined) {
+    if (
+      inputTokens !== undefined ||
+      outputTokens !== undefined ||
+      cacheReadInputTokens !== undefined
+    ) {
       yield {
         type: "usage",
         ...(inputTokens !== undefined ? { inputTokens } : {}),
         ...(outputTokens !== undefined ? { outputTokens } : {}),
+        ...(cacheReadInputTokens !== undefined ? { cacheReadInputTokens } : {}),
       };
     }
 

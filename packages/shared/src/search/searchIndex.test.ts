@@ -391,4 +391,36 @@ describe("pure in-memory zero-dependency search index", () => {
     // Locally < 2ms (typically ~0.5-1.2ms); CI-safe threshold still catches any regression to ~59ms!
     expect(medianMs).toBeLessThan(15);
   });
+
+  it("[PR11 R2 P2 follow-up] clamps snippet start <= firstMatch.start in suffix === '' branch so first match is never pushed off left edge", () => {
+    const ws = createWorkspace({ id: "ws-clamp", title: "Clamp WS", updatedAt: 1000 });
+    // Length = 22, budget = 20, matchLen = 18 -> worstCaseSliceMax = 18, contextBefore = 0,
+    // initial start = 2 (firstMatch.start = 2), end = 22 (suffix === ""), sliceMax = 19.
+    // candidateStart = 22 - 19 = 3 > firstMatch.start (2), directly exercising the clamping branch!
+    const matchText = "ABCDEFGHIJKLMNOPQR";
+    const note = createNoteNode({
+      id: "n-clamp",
+      workspaceId: "ws-clamp",
+      title: "Unrelated",
+      content: `xx${matchText}yy`,
+      updatedAt: 2000,
+    });
+
+    const hits = searchWorkspaceGraph({ workspaces: [ws], nodes: [note] }, matchText, {
+      snippetMaxChars: 20,
+    });
+    expect(hits).toHaveLength(1);
+    const hit = hits[0];
+    expect(hit).toBeDefined();
+    if (hit) {
+      expect(hit.snippet.length).toBeLessThanOrEqual(20);
+      expect(hit.snippet).toContain(matchText);
+      expect(hit.snippetRanges.length).toBeGreaterThan(0);
+      const firstRange = hit.snippetRanges[0];
+      expect(firstRange).toBeDefined();
+      if (firstRange) {
+        expect(hit.snippet.slice(firstRange.start, firstRange.end)).toBe(matchText);
+      }
+    }
+  });
 });

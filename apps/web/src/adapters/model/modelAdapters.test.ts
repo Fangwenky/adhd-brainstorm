@@ -9,6 +9,7 @@ import { describe, expect, it } from "vitest";
 import { MemoryStorage } from "../memoryStorage.js";
 import { AnthropicAdapter } from "./anthropicAdapter.js";
 import {
+  asNonNegativeInt,
   type ProxyStreamEnvelope,
   readSafeErrorBody,
   resolveProxyUrl,
@@ -269,10 +270,27 @@ describe("Native ModelAdapters (OpenAI-compat, Anthropic, Gemini) & Worker Proxy
     expect(capturedUrl).toBe("https://api.anthropic.com/v1/messages");
     expect(capturedHeaders["anthropic-version"]).toBe("2023-06-01");
     expect(capturedHeaders["x-api-key"]).toBe("sk-ant-secret");
-    expect(capturedBody.system).toBe("You are concise.");
-    expect(
-      (capturedBody.messages as Array<{ role: string }>).every((m) => m.role !== "system"),
-    ).toBe(true);
+    // Default enablePromptCache emits cache_control breakpoints on system block array AND messages[length - 2]
+    expect(capturedBody.system).toEqual([
+      {
+        type: "text",
+        text: "You are concise.",
+        cache_control: { type: "ephemeral" },
+      },
+    ]);
+    const sentMessages = capturedBody.messages as Array<{ role: string; content: unknown }>;
+    expect(sentMessages.every((m) => m.role !== "system")).toBe(true);
+    expect(sentMessages).toHaveLength(3);
+    expect(sentMessages[1]).toEqual({
+      role: "assistant",
+      content: [
+        {
+          type: "text",
+          text: "A directed acyclic graph has no cycles.",
+          cache_control: { type: "ephemeral" },
+        },
+      ],
+    });
 
     expect(chunks.map((c) => c.type)).toEqual(["start", "thinking", "delta", "usage", "done"]);
     expect(chunks[1]).toEqual({ type: "thinking", text: "Checking graph..." });
@@ -531,7 +549,16 @@ describe("Native ModelAdapters (OpenAI-compat, Anthropic, Gemini) & Worker Proxy
 
     expect(anthropicBody.messages).toEqual([
       { role: "user", content: "Parent note context A\n\nParent branch B" },
-      { role: "assistant", content: "First reply\n\nSecond reply part" },
+      {
+        role: "assistant",
+        content: [
+          {
+            type: "text",
+            text: "First reply\n\nSecond reply part",
+            cache_control: { type: "ephemeral" },
+          },
+        ],
+      },
       { role: "user", content: "Follow-up prompt 1\n\nFollow-up prompt 2" },
     ]);
   });
@@ -914,5 +941,381 @@ describe("OpenRouter PKCE OAuth (S256)", () => {
       }),
     ).rejects.toMatchObject({ code: "INVALID_CALLBACK_URL" });
     expect(sessionStorage.getItem(OPENROUTER_PKCE_STORAGE_KEY)).toBeNull();
+  });
+});
+
+describe("Provider Prompt Caching Pass-Through & Cache Hit Telemetry (v0.2-M2)", () => {
+  it("AnthropicAdapter emits dual ephemeral cache_control breakpoints by default, merges message_start + message_delta cache usage, and omits cache_control when enablePromptCache is false", async () => {
+    const capturedBodies: Array<Record<string, unknown>> = [];
+    const fetchMock: typeof fetch = async (_input, init) => {
+      capturedBodies.push(JSON.parse(String(init?.body)) as Record<string, unknown>);
+      return sseResponse([
+        'event: message_start\ndata: {"type":"message_start","message":{"usage":{"input_tokens":1200,"cache_read_input_tokens":950,"cache_creation_input_tokens":120}}}\n\n',
+        'event: content_block_delta\ndata: {"type":"content_block_delta","delta":{"type":"text_delta","text":"Cached reply"}}\n\n',
+        'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":44}}\n\n',
+        'event: message_stop\ndata: {"type":"message_stop"}\n\n',
+      ]);
+    };
+
+    const adapter = new AnthropicAdapter();
+    const runtime: AdapterRuntimeContext = {
+      profile: makeProfile({
+        adapterKind: "anthropic",
+        baseUrl: "https://api.anthropic.com",
+        defaultModel: "claude-sonnet-4-5",
+      }),
+      resolveSecret: async () => "sk-ant-cache",
+      fetchImpl: fetchMock,
+    };
+
+    // 1. Default (enablePromptCache omitted -> true) with 3 turns (system + user + assistant + user)
+    const defaultChunks = await collectChunks(
+      adapter.stream(makeRequest({ model: "claude-sonnet-4-5" }), runtime),
+    );
+    expect(capturedBodies[0]?.system).toEqual([
+      {
+        type: "text",
+        text: "You are concise.",
+        cache_control: { type: "ephemeral" },
+      },
+    ]);
+    const defaultMsgs = capturedBodies[0]?.messages as Array<{ role: string; content: unknown }>;
+    expect(defaultMsgs).toHaveLength(3);
+    expect(defaultMsgs[0]?.content).toBe("Explain DAGs.");
+    expect(defaultMsgs[1]?.content).toEqual([
+      {
+        type: "text",
+        text: "A directed acyclic graph has no cycles.",
+        cache_control: { type: "ephemeral" },
+      },
+    ]);
+    expect(defaultMsgs[2]?.content).toBe("Give one example.");
+    expect(defaultChunks.find((c) => c.type === "usage")).toEqual({
+      type: "usage",
+      inputTokens: 1200,
+      outputTokens: 44,
+      cacheReadInputTokens: 950,
+      cacheCreationInputTokens: 120,
+    });
+
+    // 2. Short single-turn request (< 3 messages): marks system ONLY, leaves messages[0] plain string
+    await collectChunks(
+      adapter.stream(
+        makeRequest({
+          model: "claude-sonnet-4-5",
+          messages: [
+            { role: "system", content: "Sys" },
+            { role: "user", content: "Root question" },
+          ],
+        }),
+        runtime,
+      ),
+    );
+    expect(capturedBodies[1]?.system).toEqual([
+      { type: "text", text: "Sys", cache_control: { type: "ephemeral" } },
+    ]);
+    expect(capturedBodies[1]?.messages).toEqual([{ role: "user", content: "Root question" }]);
+
+    // 3. enablePromptCache: false omits cache_control completely on both system and messages
+    await collectChunks(
+      adapter.stream(
+        makeRequest({ model: "claude-sonnet-4-5", enablePromptCache: false }),
+        runtime,
+      ),
+    );
+    expect(capturedBodies[2]?.system).toBe("You are concise.");
+    expect(capturedBodies[2]?.messages).toEqual([
+      { role: "user", content: "Explain DAGs." },
+      { role: "assistant", content: "A directed acyclic graph has no cycles." },
+      { role: "user", content: "Give one example." },
+    ]);
+    expect(JSON.stringify(capturedBodies[2])).not.toContain("cache_control");
+  });
+
+  it("OpenAICompatAdapter parses OpenAI/OpenRouter cached_tokens AND DeepSeek prompt_cache_hit_tokens into cacheReadInputTokens", async () => {
+    const adapter = new OpenAICompatAdapter();
+
+    // OpenAI / OpenRouter format: usage.prompt_tokens_details.cached_tokens
+    const openaiChunks = await collectChunks(
+      adapter.stream(makeRequest({ model: "gpt-4o" }), {
+        profile: makeProfile({ baseUrl: "https://api.openai.com/v1", defaultModel: "gpt-4o" }),
+        resolveSecret: async () => "sk-openai",
+        fetchImpl: async () =>
+          sseResponse([
+            'data: {"choices":[{"delta":{"content":"OpenAI cached"}}]}\n\n',
+            'data: {"choices":[],"usage":{"prompt_tokens":800,"completion_tokens":35,"prompt_tokens_details":{"cached_tokens":640}}}\n\n',
+            "data: [DONE]\n\n",
+          ]),
+      }),
+    );
+    expect(openaiChunks.find((c) => c.type === "usage")).toEqual({
+      type: "usage",
+      inputTokens: 800,
+      outputTokens: 35,
+      cacheReadInputTokens: 640,
+    });
+
+    // DeepSeek format: usage.prompt_cache_hit_tokens
+    const deepseekChunks = await collectChunks(
+      adapter.stream(makeRequest({ model: "deepseek-chat" }), {
+        profile: makeProfile({
+          baseUrl: "https://api.deepseek.com/v1",
+          defaultModel: "deepseek-chat",
+        }),
+        resolveSecret: async () => "sk-deepseek",
+        fetchImpl: async () =>
+          sseResponse([
+            'data: {"choices":[{"delta":{"content":"DeepSeek cached"}}]}\n\n',
+            'data: {"choices":[],"usage":{"prompt_tokens":900,"completion_tokens":50,"prompt_cache_hit_tokens":720,"prompt_cache_miss_tokens":180}}\n\n',
+            "data: [DONE]\n\n",
+          ]),
+      }),
+    );
+    expect(deepseekChunks.find((c) => c.type === "usage")).toEqual({
+      type: "usage",
+      inputTokens: 900,
+      outputTokens: 50,
+      cacheReadInputTokens: 720,
+    });
+  });
+
+  it("GeminiAdapter maintains byte-identical prefix serialization and parses usageMetadata.cachedContentTokenCount", async () => {
+    const capturedBodies: string[] = [];
+    const fetchMock: typeof fetch = async (_input, init) => {
+      capturedBodies.push(String(init?.body));
+      return sseResponse([
+        'data: {"candidates":[{"content":{"parts":[{"text":"Gemini cached answer."}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":1500,"candidatesTokenCount":60,"cachedContentTokenCount":1100}}\n\n',
+      ]);
+    };
+
+    const adapter = new GeminiAdapter();
+    const runtime: AdapterRuntimeContext = {
+      profile: makeProfile({
+        adapterKind: "gemini",
+        baseUrl: "https://generativelanguage.googleapis.com",
+        defaultModel: "gemini-2.5-pro",
+      }),
+      resolveSecret: async () => "AIza-test",
+      fetchImpl: fetchMock,
+    };
+
+    const reqA = makeRequest({ model: "gemini-2.5-pro" });
+    const reqB = makeRequest({
+      model: "gemini-2.5-pro",
+      messages: [
+        { role: "system", content: "You are concise." },
+        { role: "user", content: "Explain DAGs." },
+        { role: "assistant", content: "A directed acyclic graph has no cycles." },
+        { role: "user", content: "Give a second example." },
+      ],
+    });
+
+    const chunksA = await collectChunks(adapter.stream(reqA, runtime));
+    await collectChunks(adapter.stream(reqB, runtime));
+
+    expect(chunksA.find((c) => c.type === "usage")).toEqual({
+      type: "usage",
+      inputTokens: 1500,
+      outputTokens: 60,
+      cacheReadInputTokens: 1100,
+    });
+
+    // Byte-identical systemInstruction and shared ancestor contents prefix across sibling branches
+    const parsedA = JSON.parse(capturedBodies[0] ?? "{}") as {
+      systemInstruction: unknown;
+      contents: unknown[];
+    };
+    const parsedB = JSON.parse(capturedBodies[1] ?? "{}") as {
+      systemInstruction: unknown;
+      contents: unknown[];
+    };
+    expect(JSON.stringify(parsedA.systemInstruction)).toBe(
+      JSON.stringify(parsedB.systemInstruction),
+    );
+    expect(JSON.stringify(parsedA.contents.slice(0, 2))).toBe(
+      JSON.stringify(parsedB.contents.slice(0, 2)),
+    );
+  });
+
+  it("[PR12 R2 P1-6 & P2-8] sanitizes negative/NaN/float usage across all 3 adapters, chains OpenAI cached_tokens -> prompt_cache_hit_tokens, and omits stream_options when includeUsage: false", async () => {
+    // 1. Anthropic: strips negative/NaN/string usage, floors floats, omits chunk when all invalid
+    const antAdapter = new AnthropicAdapter();
+    const antInvalidChunks = await collectChunks(
+      antAdapter.stream(makeRequest({ model: "claude-sonnet-4-5" }), {
+        profile: makeProfile({ adapterKind: "anthropic", defaultModel: "claude-sonnet-4-5" }),
+        fetchImpl: async () =>
+          sseResponse([
+            'event: message_start\ndata: {"type":"message_start","message":{"usage":{"input_tokens":-10,"cache_read_input_tokens":-5}}}\n\n',
+            'event: content_block_delta\ndata: {"type":"content_block_delta","delta":{"type":"text_delta","text":"hi"}}\n\n',
+            'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":-1}}\n\n',
+          ]),
+      }),
+    );
+    expect(antInvalidChunks.find((c) => c.type === "usage")).toBeUndefined();
+
+    const antFloatChunks = await collectChunks(
+      antAdapter.stream(makeRequest({ model: "claude-sonnet-4-5" }), {
+        profile: makeProfile({ adapterKind: "anthropic", defaultModel: "claude-sonnet-4-5" }),
+        fetchImpl: async () =>
+          sseResponse([
+            'event: message_start\ndata: {"type":"message_start","message":{"usage":{"input_tokens":120.9,"cache_read_input_tokens":80.7,"cache_creation_input_tokens":-3}}}\n\n',
+            'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":45.4}}\n\n',
+          ]),
+      }),
+    );
+    expect(antFloatChunks.find((c) => c.type === "usage")).toEqual({
+      type: "usage",
+      inputTokens: 120,
+      outputTokens: 45,
+      cacheReadInputTokens: 80,
+    });
+
+    // 2. OpenAI-compatible: sanitizes usage, chains cached_tokens -> prompt_cache_hit_tokens when primary is invalid or 0,
+    //    and omits stream_options when includeUsage === false
+    const oaiAdapter = new OpenAICompatAdapter();
+    let capturedNoUsageBody: Record<string, unknown> | null = null;
+    const oaiChainedChunks = await collectChunks(
+      oaiAdapter.stream(makeRequest({ model: "gpt-4o" }), {
+        profile: makeProfile({ config: { includeUsage: false } }),
+        fetchImpl: async (_input, init) => {
+          capturedNoUsageBody = JSON.parse(String(init?.body)) as Record<string, unknown>;
+          return sseResponse([
+            'data: {"choices":[{"delta":{"content":"ok"}}]}\n\n',
+            'data: {"choices":[],"usage":{"prompt_tokens":-5,"input_tokens":50.8,"completion_tokens":12.9,"prompt_tokens_details":{"cached_tokens":0},"prompt_cache_hit_tokens":32.6}}\n\n',
+            'data: {"choices":[],"usage":{"prompt_tokens":-1,"completion_tokens":-2}}\n\n',
+            "data: [DONE]\n\n",
+          ]);
+        },
+      }),
+    );
+    expect(capturedNoUsageBody).not.toBeNull();
+    expect("stream_options" in (capturedNoUsageBody ?? {})).toBe(false);
+    const oaiUsageChunks = oaiChainedChunks.filter((c) => c.type === "usage");
+    expect(oaiUsageChunks).toHaveLength(1);
+    expect(oaiUsageChunks[0]).toEqual({
+      type: "usage",
+      inputTokens: 50,
+      outputTokens: 12,
+      cacheReadInputTokens: 32,
+    });
+
+    // Also verify invalid primary cached_tokens (-9) falls back cleanly to prompt_cache_hit_tokens
+    const oaiInvalidPrimaryChunks = await collectChunks(
+      oaiAdapter.stream(makeRequest({ model: "gpt-4o" }), {
+        profile: makeProfile(),
+        fetchImpl: async () =>
+          sseResponse([
+            'data: {"choices":[],"usage":{"prompt_tokens":100,"prompt_tokens_details":{"cached_tokens":-9},"prompt_cache_hit_tokens":64}}\n\n',
+            "data: [DONE]\n\n",
+          ]),
+      }),
+    );
+    expect(oaiInvalidPrimaryChunks.find((c) => c.type === "usage")).toEqual({
+      type: "usage",
+      inputTokens: 100,
+      cacheReadInputTokens: 64,
+    });
+
+    // 3. Gemini: strips negative usage and floors floats; omits chunk when all invalid
+    const geminiAdapter = new GeminiAdapter();
+    const geminiInvalidChunks = await collectChunks(
+      geminiAdapter.stream(makeRequest({ model: "gemini-2.5-pro" }), {
+        profile: makeProfile({ adapterKind: "gemini", defaultModel: "gemini-2.5-pro" }),
+        fetchImpl: async () =>
+          sseResponse([
+            'data: {"candidates":[{"content":{"parts":[{"text":"hi"}]}}],"usageMetadata":{"promptTokenCount":-1,"candidatesTokenCount":-2,"cachedContentTokenCount":-3}}\n\n',
+          ]),
+      }),
+    );
+    expect(geminiInvalidChunks.find((c) => c.type === "usage")).toBeUndefined();
+
+    const geminiFloatChunks = await collectChunks(
+      geminiAdapter.stream(makeRequest({ model: "gemini-2.5-pro" }), {
+        profile: makeProfile({ adapterKind: "gemini", defaultModel: "gemini-2.5-pro" }),
+        fetchImpl: async () =>
+          sseResponse([
+            'data: {"candidates":[{"content":{"parts":[{"text":"hi"}]}}],"usageMetadata":{"promptTokenCount":210.8,"candidatesTokenCount":-4,"cachedContentTokenCount":99.9}}\n\n',
+          ]),
+      }),
+    );
+    expect(geminiFloatChunks.find((c) => c.type === "usage")).toEqual({
+      type: "usage",
+      inputTokens: 210,
+      cacheReadInputTokens: 99,
+    });
+  });
+
+  it("[PR12 R2 P1-7] AnthropicAdapter never attaches cache_control to empty/whitespace-only messages and walks backward to last non-empty history turn", async () => {
+    const adapter = new AnthropicAdapter();
+    const capturedBodies: Array<Record<string, unknown>> = [];
+    const fetchMock: typeof fetch = async (_input, init) => {
+      capturedBodies.push(JSON.parse(String(init?.body)) as Record<string, unknown>);
+      return sseResponse([
+        'event: content_block_delta\ndata: {"type":"content_block_delta","delta":{"type":"text_delta","text":"ok"}}\n\n',
+        'event: message_stop\ndata: {"type":"message_stop"}\n\n',
+      ]);
+    };
+    const runtime: AdapterRuntimeContext = {
+      profile: makeProfile({ adapterKind: "anthropic", defaultModel: "claude-sonnet-4-5" }),
+      resolveSecret: async () => "sk-ant-test",
+      fetchImpl: fetchMock,
+    };
+
+    // Case 1: messages[length - 2] is whitespace-only -> walks backward to index 0 ("First turn")
+    await collectChunks(
+      adapter.stream(
+        makeRequest({
+          model: "claude-sonnet-4-5",
+          messages: [
+            { role: "system", content: "System" },
+            { role: "user", content: "First turn" },
+            { role: "assistant", content: "   \n\t  " },
+            { role: "user", content: "Follow-up" },
+          ],
+        }),
+        runtime,
+      ),
+    );
+    const msgs1 = (capturedBodies[0]?.messages ?? []) as Array<{
+      role: string;
+      content: unknown;
+    }>;
+    expect(msgs1[0]?.content).toEqual([
+      { type: "text", text: "First turn", cache_control: { type: "ephemeral" } },
+    ]);
+    // Empty/whitespace assistant turn MUST NOT carry cache_control
+    expect(msgs1[1]?.content).toBe("   \n\t  ");
+
+    // Case 2: ALL history turns before final user message are empty/whitespace -> skips message breakpoint cleanly
+    await collectChunks(
+      adapter.stream(
+        makeRequest({
+          model: "claude-sonnet-4-5",
+          messages: [
+            { role: "user", content: "   " },
+            { role: "assistant", content: "" },
+            { role: "user", content: "Real question" },
+          ],
+        }),
+        runtime,
+      ),
+    );
+    const msgs2 = (capturedBodies[1]?.messages ?? []) as Array<{
+      role: string;
+      content: unknown;
+    }>;
+    for (const msg of msgs2) {
+      expect(typeof msg.content).toBe("string");
+    }
+  });
+
+  it("[PR12 R3 P2-3] asNonNegativeInt normalizes -0 to +0", () => {
+    const normalized = asNonNegativeInt(-0);
+    expect(Object.is(normalized, 0)).toBe(true);
+    expect(Object.is(normalized, -0)).toBe(false);
+    expect(asNonNegativeInt(0)).toBe(0);
+    expect(asNonNegativeInt(3.9)).toBe(3);
+    expect(asNonNegativeInt(-1)).toBeUndefined();
+    expect(asNonNegativeInt(Number.NaN)).toBeUndefined();
   });
 });

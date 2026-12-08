@@ -7,6 +7,7 @@ import {
   type StreamRequest,
 } from "@adhd-brainstorm/shared";
 import {
+  asNonNegativeInt,
   executeStreamingFetch,
   mapThrownErrorToStreamError,
   normalizeBaseUrl,
@@ -163,23 +164,36 @@ export class OpenAICompatAdapter implements ModelAdapter {
 
         if (isPlainRecord(payload.usage)) {
           const inputTokens =
-            typeof payload.usage.prompt_tokens === "number"
-              ? payload.usage.prompt_tokens
-              : typeof payload.usage.input_tokens === "number"
-                ? payload.usage.input_tokens
-                : undefined;
+            asNonNegativeInt(payload.usage.prompt_tokens) ??
+            asNonNegativeInt(payload.usage.input_tokens);
           const outputTokens =
-            typeof payload.usage.completion_tokens === "number"
-              ? payload.usage.completion_tokens
-              : typeof payload.usage.output_tokens === "number"
-                ? payload.usage.output_tokens
-                : undefined;
-          if (inputTokens !== undefined || outputTokens !== undefined) {
+            asNonNegativeInt(payload.usage.completion_tokens) ??
+            asNonNegativeInt(payload.usage.output_tokens);
+          const promptDetails = isPlainRecord(payload.usage.prompt_tokens_details)
+            ? payload.usage.prompt_tokens_details
+            : null;
+          const primaryCachedTokens = asNonNegativeInt(promptDetails?.cached_tokens);
+          const fallbackCachedTokens = asNonNegativeInt(payload.usage.prompt_cache_hit_tokens);
+          const cacheReadInputTokens =
+            primaryCachedTokens !== undefined && primaryCachedTokens > 0
+              ? primaryCachedTokens
+              : (fallbackCachedTokens ?? primaryCachedTokens);
+          const cacheCreationInputTokens = asNonNegativeInt(
+            payload.usage.cache_creation_input_tokens,
+          );
+          if (
+            inputTokens !== undefined ||
+            outputTokens !== undefined ||
+            cacheReadInputTokens !== undefined ||
+            cacheCreationInputTokens !== undefined
+          ) {
             sawUsage = true;
             yield {
               type: "usage",
               ...(inputTokens !== undefined ? { inputTokens } : {}),
               ...(outputTokens !== undefined ? { outputTokens } : {}),
+              ...(cacheReadInputTokens !== undefined ? { cacheReadInputTokens } : {}),
+              ...(cacheCreationInputTokens !== undefined ? { cacheCreationInputTokens } : {}),
             };
           }
         }

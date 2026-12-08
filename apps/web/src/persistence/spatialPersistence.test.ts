@@ -1390,6 +1390,7 @@ describe("spatialPersistence demo seed LWW, insert-if-absent, tombstone safety, 
     );
     expect(reloadedNote?.kind).toBe("note");
     expect(reloadedNote?.aiMeta?.thinking).toBe("内部推理链摘要");
+    expect(reloaded.thinkingByNodeId["ai-sidecar-rt"]).toBe("内部推理链摘要");
     expect(reloadedNote?.aiMeta?.keyPoints).toEqual(["缩小到 2 分钟", "即时视觉反馈"]);
     expect(reloadedNote?.sourceSelection).toEqual(originalAi.sourceSelection);
 
