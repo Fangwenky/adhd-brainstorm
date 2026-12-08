@@ -9,6 +9,7 @@ import { describe, expect, it } from "vitest";
 import { MemoryStorage } from "../memoryStorage.js";
 import { AnthropicAdapter } from "./anthropicAdapter.js";
 import {
+  asNonNegativeInt,
   type ProxyStreamEnvelope,
   readSafeErrorBody,
   resolveProxyUrl,
@@ -1306,5 +1307,15 @@ describe("Provider Prompt Caching Pass-Through & Cache Hit Telemetry (v0.2-M2)",
     for (const msg of msgs2) {
       expect(typeof msg.content).toBe("string");
     }
+  });
+
+  it("[PR12 R3 P2-3] asNonNegativeInt normalizes -0 to +0", () => {
+    const normalized = asNonNegativeInt(-0);
+    expect(Object.is(normalized, 0)).toBe(true);
+    expect(Object.is(normalized, -0)).toBe(false);
+    expect(asNonNegativeInt(0)).toBe(0);
+    expect(asNonNegativeInt(3.9)).toBe(3);
+    expect(asNonNegativeInt(-1)).toBeUndefined();
+    expect(asNonNegativeInt(Number.NaN)).toBeUndefined();
   });
 });

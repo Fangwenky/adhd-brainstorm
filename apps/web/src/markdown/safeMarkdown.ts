@@ -1539,6 +1539,43 @@ function findPrecedingSpanEnd(container: HTMLElement, targetSpan: HTMLElement): 
   return null;
 }
 
+const NON_SELECTABLE_SELECTOR = "sup, .md__code-head, [data-non-selectable]";
+
+function findFirstSpanStartFrom(parent: ParentNode, startIndex: number): number | null {
+  for (let idx = Math.max(0, startIndex); idx < parent.childNodes.length; idx += 1) {
+    const child = parent.childNodes[idx];
+    if (child && child.nodeType === Node.ELEMENT_NODE) {
+      const childEl = child as HTMLElement;
+      const childSpan = childEl.matches("[data-src-start][data-src-end]")
+        ? childEl
+        : childEl.querySelector<HTMLElement>("[data-src-start][data-src-end]");
+      if (childSpan) {
+        const val = Number(childSpan.dataset.srcStart);
+        if (Number.isFinite(val)) return val;
+      }
+    }
+  }
+  return null;
+}
+
+function findLastSpanEndBefore(parent: ParentNode, endExclusive: number): number | null {
+  for (let idx = Math.min(endExclusive - 1, parent.childNodes.length - 1); idx >= 0; idx -= 1) {
+    const prevChild = parent.childNodes[idx];
+    if (prevChild && prevChild.nodeType === Node.ELEMENT_NODE) {
+      const prevEl = prevChild as HTMLElement;
+      const prevSpans = prevEl.matches("[data-src-start][data-src-end]")
+        ? [prevEl]
+        : Array.from(prevEl.querySelectorAll<HTMLElement>("[data-src-start][data-src-end]"));
+      const lastPrev = prevSpans[prevSpans.length - 1];
+      if (lastPrev) {
+        const val = Number(lastPrev.dataset.srcEnd);
+        if (Number.isFinite(val)) return val;
+      }
+    }
+  }
+  return null;
+}
+
 function resolveBoundaryOffset(
   container: HTMLElement,
   boundaryNode: Node,
@@ -1562,31 +1599,55 @@ function resolveBoundaryOffset(
     }
   }
 
+  // Raw "\n" text nodes separating code lines inside `CodeBlockView`: map cleanly to the adjacent
+  // code-line span's `srcStart` / `srcEnd` instead of returning null.
+  if (
+    boundaryNode.nodeType === Node.TEXT_NODE &&
+    /^[\r\n]+$/.test(boundaryNode.nodeValue ?? "") &&
+    boundaryNode.parentElement &&
+    container.contains(boundaryNode.parentElement) &&
+    !boundaryNode.parentElement.closest(NON_SELECTABLE_SELECTOR)
+  ) {
+    const parentEl = boundaryNode.parentElement;
+    const childIdx = Array.prototype.indexOf.call(parentEl.childNodes, boundaryNode);
+    if (childIdx >= 0) {
+      if (edge === "start") {
+        const nextStart = findFirstSpanStartFrom(parentEl, childIdx + 1);
+        if (nextStart !== null) {
+          return nextStart;
+        }
+        return findLastSpanEndBefore(parentEl, childIdx);
+      }
+      const prevEnd = findLastSpanEndBefore(parentEl, childIdx);
+      if (prevEnd !== null) {
+        return prevEnd;
+      }
+      const firstSpan = parentEl.querySelector<HTMLElement>("[data-src-start][data-src-end]");
+      if (firstSpan) {
+        const precedingEnd = findPrecedingSpanEnd(container, firstSpan);
+        if (precedingEnd !== null) {
+          return precedingEnd;
+        }
+        const firstStart = Number(firstSpan.dataset.srcStart);
+        return Number.isFinite(firstStart) ? firstStart : null;
+      }
+    }
+  }
+
   if (boundaryNode.nodeType === Node.ELEMENT_NODE) {
     const el = boundaryNode as HTMLElement;
     const allSpans = Array.from(el.querySelectorAll<HTMLElement>("[data-src-start][data-src-end]"));
     if (allSpans.length > 0) {
       if (edge === "start") {
         // Scan forward from boundaryOffset to the first child containing `[data-src-start][data-src-end]`
-        for (let idx = Math.max(0, boundaryOffset); idx < el.childNodes.length; idx += 1) {
-          const child = el.childNodes[idx];
-          if (child && child.nodeType === Node.ELEMENT_NODE) {
-            const childEl = child as HTMLElement;
-            const childSpan = childEl.matches("[data-src-start][data-src-end]")
-              ? childEl
-              : childEl.querySelector<HTMLElement>("[data-src-start][data-src-end]");
-            if (childSpan) {
-              const val = Number(childSpan.dataset.srcStart);
-              if (Number.isFinite(val)) return val;
-            }
-          }
+        const forwardStart = findFirstSpanStartFrom(el, boundaryOffset);
+        if (forwardStart !== null) {
+          return forwardStart;
         }
-        if (boundaryOffset >= el.childNodes.length) {
-          const lastVal = Number(allSpans[allSpans.length - 1]?.dataset.srcEnd);
-          return Number.isFinite(lastVal) ? lastVal : null;
-        }
-        const firstVal = Number(allSpans[0]?.dataset.srcStart);
-        return Number.isFinite(firstVal) ? firstVal : null;
+        // No span exists at or after boundaryOffset (e.g., trailing `<span class="card__caret">` or `<br>`):
+        // clamp to the last span's `srcEnd` instead of jumping back to paragraph start.
+        const lastVal = Number(allSpans[allSpans.length - 1]?.dataset.srcEnd);
+        return Number.isFinite(lastVal) ? lastVal : null;
       }
 
       // edge === "end": triple-click paragraph selection sets endContainer to the next block with endOffset === 0
@@ -1603,25 +1664,15 @@ function resolveBoundaryOffset(
         return null;
       }
 
-      for (let idx = Math.min(boundaryOffset - 1, el.childNodes.length - 1); idx >= 0; idx -= 1) {
-        const prevChild = el.childNodes[idx];
-        if (prevChild && prevChild.nodeType === Node.ELEMENT_NODE) {
-          const prevEl = prevChild as HTMLElement;
-          const prevSpans = prevEl.matches("[data-src-start][data-src-end]")
-            ? [prevEl]
-            : Array.from(prevEl.querySelectorAll<HTMLElement>("[data-src-start][data-src-end]"));
-          const lastPrev = prevSpans[prevSpans.length - 1];
-          if (lastPrev) {
-            const val = Number(lastPrev.dataset.srcEnd);
-            if (Number.isFinite(val)) return val;
-          }
-        }
+      const prevEnd = findLastSpanEndBefore(el, boundaryOffset);
+      if (prevEnd !== null) {
+        return prevEnd;
       }
       const firstSpan = allSpans[0];
       if (firstSpan) {
-        const prevEnd = findPrecedingSpanEnd(container, firstSpan);
-        if (prevEnd !== null) {
-          return prevEnd;
+        const precedingEnd = findPrecedingSpanEnd(container, firstSpan);
+        if (precedingEnd !== null) {
+          return precedingEnd;
         }
         const firstStart = Number(firstSpan.dataset.srcStart);
         return Number.isFinite(firstStart) ? firstStart : null;
@@ -1649,15 +1700,26 @@ const SELECTION_BLOCK_TAGS = new Set([
 ]);
 
 /**
- * Extracts selected text from a DOM `Range` while stripping all `<sup>` anchor footnote badges.
+ * Extracts selected text from a DOM `Range` while stripping all `<sup>` anchor footnote badges,
+ * `.md__code-head` headers (language label + copy button), and `[data-non-selectable]` nodes.
  */
 export function extractRangeTextWithoutSup(range: Range): string {
+  const commonAncestor = range.commonAncestorContainer;
+  if (commonAncestor) {
+    const ancestorEl =
+      commonAncestor.nodeType === Node.ELEMENT_NODE
+        ? (commonAncestor as Element)
+        : commonAncestor.parentElement;
+    if (ancestorEl?.closest(NON_SELECTABLE_SELECTOR)) {
+      return "";
+    }
+  }
   if (typeof range.cloneContents !== "function") {
     return typeof range.toString === "function" ? range.toString().trim() : "";
   }
   const fragment = range.cloneContents();
-  for (const sup of Array.from(fragment.querySelectorAll("sup"))) {
-    sup.remove();
+  for (const excluded of Array.from(fragment.querySelectorAll(NON_SELECTABLE_SELECTOR))) {
+    excluded.remove();
   }
   const parts: string[] = [];
   const walk = (node: Node): void => {
@@ -1673,7 +1735,7 @@ export function extractRangeTextWithoutSup(range: Range): string {
       return;
     }
     const el = node as Element;
-    if (el.tagName === "SUP") {
+    if (el.matches(NON_SELECTABLE_SELECTOR)) {
       return;
     }
     if (el.tagName === "BR") {

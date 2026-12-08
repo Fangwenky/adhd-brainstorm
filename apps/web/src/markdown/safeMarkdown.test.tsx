@@ -5,6 +5,7 @@ import { cleanup, fireEvent, render, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { SafeMarkdown } from "../components/SafeMarkdown.js";
 import {
+  extractRangeTextWithoutSup,
   MAX_TABLE_COLUMNS,
   parseSafeMarkdown,
   resolveMarkdownAnchorSpans,
@@ -599,5 +600,141 @@ describe("SafeMarkdown rich B&W syntax, code copy, AnchorLinkTarget & cross-form
     const cols51Delim = `| ${Array.from({ length: MAX_TABLE_COLUMNS + 1 }, () => "---").join(" | ")} |`;
     const ast51 = parseSafeMarkdown([cols51Header, cols51Delim].join("\n"));
     expect(ast51.blocks[0]?.type).toBe("paragraph");
+  });
+
+  it("[PR12 R3 P1-1] strips .md__code-head across cross-code-block selections, resolves anchor highlights cleanly, and returns empty string for selections wholly inside <sup>", () => {
+    const content = ["Intro paragraph", "", "```ts", "const x = 1;", "```"].join("\n");
+    const { container, rerender } = render(<SafeMarkdown content={content} />);
+
+    const introSpan = container.querySelector("p [data-src-start]") as HTMLElement;
+    const codeSpan = container.querySelector("pre code [data-src-start]") as HTMLElement;
+    expect(introSpan && codeSpan).toBeTruthy();
+
+    const range = document.createRange();
+    range.setStart(introSpan.firstChild as Text, 0);
+    range.setEnd(codeSpan.firstChild as Text, "const x = 1;".length);
+
+    const extracted = extractRangeTextWithoutSup(range);
+    expect(extracted).not.toContain("ts");
+    expect(extracted).not.toContain("复制");
+    expect(extracted).toBe("Intro paragraph\nconst x = 1;");
+
+    const resolved = resolveMarkdownSelectionRange(container, range, content);
+    expect(resolved).not.toBeNull();
+    expect(resolved?.quote).toBe("Intro paragraph\nconst x = 1;");
+    expect(resolved?.startOffset).toBe(0);
+    expect(resolved?.endOffset).toBe(content.indexOf("const x = 1;") + "const x = 1;".length);
+
+    const anchorCheck = resolveMarkdownAnchorSpans(content, [
+      {
+        targetNodeId: "cross-code-anchor",
+        quote: resolved?.quote ?? "",
+        startOffset: resolved?.startOffset,
+        endOffset: resolved?.endOffset,
+        anchorIndex: 12,
+      },
+    ]);
+    expect(anchorCheck.unresolvedAnchors).toEqual([]);
+    expect(anchorCheck.spans).toHaveLength(1);
+
+    rerender(
+      <SafeMarkdown
+        content={content}
+        anchors={[
+          {
+            targetNodeId: "cross-code-anchor",
+            quote: resolved?.quote ?? "",
+            startOffset: resolved?.startOffset,
+            endOffset: resolved?.endOffset,
+            anchorIndex: 12,
+          },
+        ]}
+      />,
+    );
+    const anchorButtons = container.querySelectorAll('[data-anchor-to="cross-code-anchor"]');
+    expect(anchorButtons).toHaveLength(2);
+
+    // Selection wholly inside <sup>12</sup> MUST return ""
+    const supEl = container.querySelector(
+      '[data-anchor-to="cross-code-anchor"] sup',
+    ) as HTMLElement;
+    expect(supEl?.textContent).toBe("12");
+    const supRange = document.createRange();
+    supRange.setStart(supEl.firstChild as Text, 0);
+    supRange.setEnd(supEl.firstChild as Text, 2);
+    expect(extractRangeTextWithoutSup(supRange)).toBe("");
+
+    // Selection wholly inside .md__code-head MUST also return ""
+    const codeLangEl = container.querySelector(".md__code-lang") as HTMLElement;
+    expect(codeLangEl?.textContent).toBe("ts");
+    const codeHeadRange = document.createRange();
+    codeHeadRange.setStart(codeLangEl.firstChild as Text, 0);
+    codeHeadRange.setEnd(codeLangEl.firstChild as Text, 2);
+    expect(extractRangeTextWithoutSup(codeHeadRange)).toBe("");
+  });
+
+  it("[PR12 R3 P2-3] clamps start-boundary fallback to last span end (trailing caret) and maps raw '\\n' text nodes in CodeBlockView cleanly", () => {
+    // 1. Start landing on trailing <span class="card__caret"> inside first block must fall back to
+    //    the first block's last span end instead of jumping back to offset 0.
+    const twoParas = "First paragraph\n\nSecond paragraph";
+    const { container: caretContainer } = render(<SafeMarkdown content={twoParas} />);
+    const paras = caretContainer.querySelectorAll("p");
+    expect(paras).toHaveLength(2);
+    const p0 = paras[0] as HTMLElement;
+    const p1 = paras[1] as HTMLElement;
+    const caret = document.createElement("span");
+    caret.className = "card__caret";
+    caret.setAttribute("aria-hidden", "true");
+    p0.appendChild(caret);
+
+    const caretIdx = Array.from(p0.childNodes).indexOf(caret);
+    expect(caretIdx).toBeGreaterThan(0);
+
+    const fromCaretRange = document.createRange();
+    fromCaretRange.setStart(p0, caretIdx); // points at trailing non-span caret
+    fromCaretRange.setEnd(p1, p1.childNodes.length);
+    const resolvedFromCaret = resolveMarkdownSelectionRange(
+      caretContainer,
+      fromCaretRange,
+      twoParas,
+    );
+    expect(resolvedFromCaret).not.toBeNull();
+    expect(resolvedFromCaret?.startOffset).toBe(twoParas.indexOf("Second paragraph"));
+    expect(resolvedFromCaret?.endOffset).toBe(twoParas.length);
+
+    // 2. Raw "\n" text node between code lines in CodeBlockView maps to adjacent span's srcStart/srcEnd
+    const codeMd = ["```ts", "const a = 1;", "const a = 1;", "```"].join("\n");
+    const { container: codeContainer } = render(<SafeMarkdown content={codeMd} />);
+    const codeEl = codeContainer.querySelector("pre code") as HTMLElement;
+    expect(codeEl).toBeTruthy();
+
+    const newlineNode = Array.from(codeEl.childNodes).find(
+      (n) => n.nodeType === Node.TEXT_NODE && n.nodeValue === "\n",
+    ) as Text | undefined;
+    expect(newlineNode).toBeTruthy();
+
+    const lineSpans = Array.from(codeEl.querySelectorAll<HTMLElement>("[data-src-start]"));
+    expect(lineSpans).toHaveLength(2);
+    const secondLineStart = codeMd.lastIndexOf("const a = 1;");
+    const firstLineEnd = codeMd.indexOf("const a = 1;") + "const a = 1;".length;
+
+    // Range starting on the raw "\n" node and ending at the end of line 2 -> MUST resolve to line 2
+    // (NOT line 1 via rawContent.indexOf fallback!)
+    const startAtNlRange = document.createRange();
+    startAtNlRange.setStart(newlineNode as Text, 0);
+    startAtNlRange.setEnd((lineSpans[1] as HTMLElement).firstChild as Text, "const a = 1;".length);
+    const resolvedStartNl = resolveMarkdownSelectionRange(codeContainer, startAtNlRange, codeMd);
+    expect(resolvedStartNl).not.toBeNull();
+    expect(resolvedStartNl?.startOffset).toBe(secondLineStart);
+    expect(resolvedStartNl?.endOffset).toBe(secondLineStart + "const a = 1;".length);
+
+    // Range starting at line 1 and ending on the raw "\n" node -> maps cleanly to line 1's srcEnd
+    const endAtNlRange = document.createRange();
+    endAtNlRange.setStart((lineSpans[0] as HTMLElement).firstChild as Text, 0);
+    endAtNlRange.setEnd(newlineNode as Text, 1);
+    const resolvedEndNl = resolveMarkdownSelectionRange(codeContainer, endAtNlRange, codeMd);
+    expect(resolvedEndNl).not.toBeNull();
+    expect(resolvedEndNl?.startOffset).toBe(codeMd.indexOf("const a = 1;"));
+    expect(resolvedEndNl?.endOffset).toBe(firstLineEnd);
   });
 });

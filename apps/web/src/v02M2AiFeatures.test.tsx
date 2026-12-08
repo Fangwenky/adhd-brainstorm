@@ -1167,4 +1167,253 @@ describe("v0.2-M2 AI Branch Card Plan-A, Blank Draft Prompting, Resend/Fork & Ca
     expect(abortIdx).toBeGreaterThanOrEqual(0);
     expect(retryIdx).toBeGreaterThan(abortIdx);
   });
+
+  it("[PR12 R3 P2-1 & P2-2] stopping or deleting a card during resend's abortAndWait window never leaves it stuck in queued or fires a stale startBranchStream", async () => {
+    const storage = new MemoryStorage({ clientId: "v02-m2-r3-abort-delete-window" });
+    await seedDemoDatasetIntoStorage(storage, createDemoDataset());
+    await storage.putEntity(
+      "provider_profiles",
+      {
+        id: "prof-r3",
+        name: "Anthropic",
+        adapter_kind: "anthropic",
+        base_url: "https://api.anthropic.com",
+        default_model: "claude-sonnet-4-5",
+        config_json: JSON.stringify({ useProxy: false }),
+        encrypted_secret: null,
+        sync_scope: "cloud",
+        created_at: 1000,
+        updated_at: 1000,
+        deleted_at: null,
+      },
+      { skipOutbox: true },
+    );
+    await storage.setLocalSecret("prof-r3", "sk-ant-r3");
+
+    const stopNode = createAiBranchNode({
+      id: "r3-stop-card",
+      workspaceId: "ws-hub-0",
+      x: 100,
+      y: 200,
+      width: 420,
+      prompt: "初始停止问题",
+      content: "旧回答",
+      aiMeta: {
+        providerId: "prof-r3",
+        model: "claude-sonnet-4-5",
+        status: "completed",
+        timestampLabel: "10:00",
+      },
+    });
+    const deleteNode = createAiBranchNode({
+      id: "r3-delete-card",
+      workspaceId: "ws-hub-0",
+      x: 560,
+      y: 200,
+      width: 420,
+      prompt: "初始删除问题",
+      content: "旧回答",
+      aiMeta: {
+        providerId: "prof-r3",
+        model: "claude-sonnet-4-5",
+        status: "completed",
+        timestampLabel: "10:01",
+      },
+    });
+    await storage.putEntity("nodes", canvasNodeToSyncInput(stopNode), { skipOutbox: true });
+    await storage.putEntity("nodes", canvasNodeToSyncInput(deleteNode), { skipOutbox: true });
+
+    const gates = {
+      releaseStop: null as (() => void) | null,
+      releaseDelete: null as (() => void) | null,
+      holdStopActive: false,
+      armStop(): void {
+        this.releaseStop = null;
+      },
+      bypassStop(): void {
+        this.releaseStop = () => {};
+      },
+      flushStop(): void {
+        this.releaseStop?.();
+      },
+      flushDelete(): void {
+        this.releaseDelete?.();
+      },
+    };
+    const startedStreamNodeIds: string[] = [];
+
+    const origAbortAndWait = StreamCoordinator.prototype.abortAndWait;
+    const origGetNodeStatus = StreamCoordinator.prototype.getNodeStatus;
+    const origStartBranchStream = StreamCoordinator.prototype.startBranchStream;
+
+    vi.spyOn(StreamCoordinator.prototype, "getNodeStatus").mockImplementation(function (
+      this: StreamCoordinator,
+      nodeId,
+    ) {
+      if (nodeId === "r3-stop-card" && gates.holdStopActive) {
+        return "streaming";
+      }
+      return origGetNodeStatus.call(this, nodeId);
+    });
+
+    vi.spyOn(StreamCoordinator.prototype, "abortAndWait").mockImplementation(async function (
+      this: StreamCoordinator,
+      nodeId,
+      options,
+    ) {
+      if (nodeId === "r3-stop-card" && gates.releaseStop === null) {
+        gates.holdStopActive = true;
+        await new Promise<void>((resolve) => {
+          gates.releaseStop = () => {
+            gates.holdStopActive = false;
+            resolve();
+          };
+        });
+      }
+      if (nodeId === "r3-delete-card" && gates.releaseDelete === null) {
+        await new Promise<void>((resolve) => {
+          gates.releaseDelete = resolve;
+        });
+      }
+      return origAbortAndWait.call(this, nodeId, options);
+    });
+
+    vi.spyOn(StreamCoordinator.prototype, "startBranchStream").mockImplementation(function (
+      this: StreamCoordinator,
+      input,
+    ) {
+      startedStreamNodeIds.push(input.nodeId);
+      return origStartBranchStream.call(this, input);
+    });
+
+    const fetchMock: typeof fetch = vi.fn(async (input, init) => {
+      if (String(input).includes("api.anthropic.com/v1/messages")) {
+        const encoder = new TextEncoder();
+        const stream = new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(
+              encoder.encode(
+                'event: content_block_delta\ndata: {"type":"content_block_delta","delta":{"type":"text_delta","text":"streaming..."}}\n\n',
+              ),
+            );
+            init?.signal?.addEventListener(
+              "abort",
+              () => {
+                try {
+                  controller.error(new DOMException("Aborted", "AbortError"));
+                } catch {
+                  // ignore
+                }
+              },
+              { once: true },
+            );
+          },
+        });
+        return new Response(stream, {
+          status: 200,
+          headers: { "Content-Type": "text/event-stream; charset=utf-8" },
+        });
+      }
+      return new Response("<html>offline</html>", {
+        status: 200,
+        headers: { "Content-Type": "text/html" },
+      });
+    }) as unknown as typeof fetch;
+
+    render(<App initialWorkspaceId="ws-hub-0" storage={storage} fetchImpl={fetchMock} />);
+
+    // 1. [P2-1] Start a live stream on r3-stop-card (Wait: we need it active in coordinator so
+    //    getNodeStatus(nodeId) !== null while resend awaits abortAndWait!)
+    const stopCard = await waitFor(() => {
+      const el = document.querySelector<HTMLElement>('[data-node-id="r3-stop-card"]');
+      expect(el).toBeTruthy();
+      return el as HTMLElement;
+    });
+
+    // First resend starts an active stream (hold off blocking abortAndWait until Q2)
+    gates.bypassStop();
+    fireEvent.click(stopCard.querySelector(".card__question--editable") as HTMLButtonElement);
+    fireEvent.change(
+      document.querySelector<HTMLTextAreaElement>(
+        '[data-prompt-editor="r3-stop-card"]',
+      ) as HTMLElement,
+      { target: { value: "Stop-Q1" } },
+    );
+    fireEvent.click(screen.getByRole("button", { name: "原地重发" }));
+
+    await waitFor(() => {
+      expect(stopCard.getAttribute("data-ai-status")).toBe("streaming");
+    });
+
+    // Arm the pause gate for Q2 resend's abortAndWait window
+    gates.armStop();
+    fireEvent.click(stopCard.querySelector(".card__question--editable") as HTMLButtonElement);
+    fireEvent.change(
+      document.querySelector<HTMLTextAreaElement>(
+        '[data-prompt-editor="r3-stop-card"]',
+      ) as HTMLElement,
+      { target: { value: "Stop-Q2" } },
+    );
+    fireEvent.click(screen.getByRole("button", { name: "原地重发" }));
+
+    // Card is now in "queued" ("排队中") while resend awaits abortAndWait
+    await waitFor(() => {
+      expect(stopCard.getAttribute("data-ai-status")).toBe("queued");
+      expect(gates.releaseStop).not.toBeNull();
+    });
+
+    // Click "停止" DURING the abortAndWait window (while getNodeStatus may still be active/finalizing)
+    const stopBtn = Array.from(stopCard.querySelectorAll("button")).find(
+      (b) => b.textContent?.trim() === "停止",
+    );
+    expect(stopBtn).toBeTruthy();
+    fireEvent.click(stopBtn as HTMLButtonElement);
+
+    // Release abortAndWait gate
+    gates.flushStop();
+
+    await waitFor(async () => {
+      expect(stopCard.getAttribute("data-ai-status")).toBe("aborted");
+      const persisted = await storage.getEntity("nodes", "r3-stop-card");
+      expect(parseStoredAiNodeMeta(persisted?.ai_meta_json ?? null).status).toBe("aborted");
+    });
+    // Q2 MUST NOT have started a second branch stream
+    expect(startedStreamNodeIds.filter((id) => id === "r3-stop-card")).toHaveLength(1);
+
+    // 2. [P2-2] Deleting r3-delete-card during resend's abortAndWait window MUST NOT fire startBranchStream
+    const delCard = document.querySelector<HTMLElement>(
+      '[data-node-id="r3-delete-card"]',
+    ) as HTMLElement;
+    expect(delCard).toBeTruthy();
+
+    fireEvent.click(delCard.querySelector(".card__question--editable") as HTMLButtonElement);
+    fireEvent.change(
+      document.querySelector<HTMLTextAreaElement>(
+        '[data-prompt-editor="r3-delete-card"]',
+      ) as HTMLElement,
+      { target: { value: "Delete-During-Wait" } },
+    );
+    fireEvent.click(screen.getByRole("button", { name: "原地重发" }));
+
+    await waitFor(() => {
+      expect(gates.releaseDelete).not.toBeNull();
+    });
+
+    // Delete the card via card menu while resend is paused inside abortAndWait!
+    fireEvent.click(delCard.querySelector(".card__more-btn") as HTMLButtonElement);
+    const deleteMenuItem = Array.from(delCard.querySelectorAll('[role="menuitem"]')).find((b) =>
+      b.textContent?.includes("删除"),
+    );
+    expect(deleteMenuItem).toBeTruthy();
+    fireEvent.click(deleteMenuItem as HTMLButtonElement);
+
+    // Release abortAndWait gate -> stale resend MUST bail out without calling startBranchStream!
+    gates.flushDelete();
+
+    await waitFor(async () => {
+      const persisted = await storage.getEntity("nodes", "r3-delete-card");
+      expect(persisted?.deleted_at).not.toBeNull();
+    });
+    expect(startedStreamNodeIds.filter((id) => id === "r3-delete-card")).toHaveLength(0);
+  });
 });

@@ -5403,11 +5403,13 @@ export function SpatialApp({
     (nodeId: string) => {
       const nextGen = (streamGenerationByNodeIdRef.current.get(nodeId) ?? 0) + 1;
       streamGenerationByNodeIdRef.current.set(nodeId, nextGen);
-      supersededStreamNodeIdsRef.current.delete(nodeId);
+      const wasSuperseded = supersededStreamNodeIdsRef.current.delete(nodeId);
       const coordinator = cloudRuntime.streamCoordinatorRef.current;
       if (coordinator && coordinator.getNodeStatus(nodeId) !== null) {
         coordinator.abort(nodeId);
-        return;
+        if (!wasSuperseded) {
+          return;
+        }
       }
       demoPreviewStreamNodeIdsRef.current.delete(nodeId);
       streamEngineRef.current.abort(nodeId);
@@ -5451,9 +5453,31 @@ export function SpatialApp({
           },
         };
       });
+      if (wasSuperseded && coordinator) {
+        const thinking = thinkingByNodeIdRef.current[nodeId];
+        void enqueuePersist(async () => {
+          await coordinator.abortAndWait(nodeId, { skipOutbox: true });
+          if (streamGenerationByNodeIdRef.current.get(nodeId) !== nextGen) {
+            return;
+          }
+          const latest = await storage.getEntity("nodes", nodeId);
+          if (latest && latest.deleted_at !== null) {
+            return;
+          }
+          await storage.putEntity(
+            "nodes",
+            canvasNodeToSyncInput(
+              abortedNode,
+              thinking && thinking.length > 0 ? { thinking } : undefined,
+            ),
+          );
+          await notifyLocalMutationRef.current();
+        });
+        return;
+      }
       void persistNodeToStorage(abortedNode);
     },
-    [cloudRuntime.streamCoordinatorRef, persistNodeToStorage],
+    [cloudRuntime.streamCoordinatorRef, enqueuePersist, persistNodeToStorage, storage],
   );
 
   const handleToggleAiCollapsed = useCallback(
@@ -5969,6 +5993,10 @@ export function SpatialApp({
       if (!targetNode) return;
 
       const savedThinking = thinkingByNodeIdRef.current[nodeId];
+      const nextGen = (streamGenerationByNodeIdRef.current.get(nodeId) ?? 0) + 1;
+      streamGenerationByNodeIdRef.current.set(nodeId, nextGen);
+      supersededStreamNodeIdsRef.current.delete(nodeId);
+      activeRequestIdByNodeIdRef.current.delete(nodeId);
       cloudRuntime.streamCoordinatorRef.current?.abort(nodeId);
       streamEngineRef.current.abort(nodeId);
       demoPreviewStreamNodeIdsRef.current.delete(nodeId);

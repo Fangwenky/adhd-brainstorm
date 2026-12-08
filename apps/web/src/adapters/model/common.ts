@@ -30,7 +30,7 @@ export function normalizeBaseUrl(rawUrl: string | undefined, fallback: string): 
  */
 export function asNonNegativeInt(value: unknown): number | undefined {
   return typeof value === "number" && Number.isFinite(value) && value >= 0
-    ? Math.floor(value)
+    ? Math.floor(value) + 0
     : undefined;
 }
 
