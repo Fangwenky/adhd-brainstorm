@@ -347,6 +347,14 @@ export class ZoomToDiveController {
     this.ignorePinchUntilMs = Math.max(this.ignorePinchUntilMs, untilMs);
   }
 
+  /**
+   * Returns true while post-dive momentum pinch suppression is active.
+   */
+  isPinchSuppressed(nowMs: number): boolean {
+    const safeNow = Number.isFinite(nowMs) ? nowMs : 0;
+    return safeNow < this.ignorePinchUntilMs;
+  }
+
   clear(): void {
     this.targetCardId = null;
     this.preDiveCamera = null;

@@ -88,6 +88,11 @@ export interface DeleteEntityOptions {
   now?: number;
 }
 
+export interface LocalEntityPurgeTarget {
+  readonly entity: SyncEntityName;
+  readonly id: string;
+}
+
 export interface ApplyRemoteOptions {
   nextCursor?: number;
   syncedAt?: number;
@@ -132,6 +137,13 @@ export interface StorageAdapter {
     id: string,
     options?: DeleteEntityOptions,
   ): Promise<PutEntityResult<E> | null>;
+
+  /**
+   * Physically removes local-only rows (and any matching outbox entry) WITHOUT writing
+   * tombstones and WITHOUT enqueuing into `local_outbox`. Used exclusively for safe
+   * local-only schema migrations (e.g., pruning untouched legacy demo satellites).
+   */
+  purgeLocalEntities(targets: readonly LocalEntityPurgeTarget[]): Promise<number>;
 
   getLocalSecret(profileId: string): Promise<string | null>;
   setLocalSecret(profileId: string, secret: string, now?: number): Promise<void>;

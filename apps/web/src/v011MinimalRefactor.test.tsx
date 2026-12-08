@@ -1,4 +1,5 @@
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { StrictMode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { App } from "./App.js";
 import { MemoryStorage } from "./adapters/memoryStorage.js";
@@ -128,10 +129,11 @@ describe("v0.1.1 Minimalist Interaction Refactor (Spec §7 Acceptance Suite)", (
 
     const deletedCount = await migrateLegacyDemoSatellites(storage);
     expect(deletedCount).toBe(2);
-    // Unedited satellite & weak link are soft-deleted; user-edited satellite is preserved!
-    expect((await storage.getEntity("workspaces", "ws-0-0"))?.deleted_at).not.toBeNull();
+    // Unedited pure-local satellite & weak link are physically purged (0 tombstones, 0 outbox); user-edited satellite is preserved!
+    expect(await storage.getEntity("workspaces", "ws-0-0")).toBeNull();
     expect((await storage.getEntity("workspaces", "ws-0-1"))?.deleted_at).toBeNull();
-    expect((await storage.getEntity("workspace_links", "weak-link-0"))?.deleted_at).not.toBeNull();
+    expect(await storage.getEntity("workspace_links", "weak-link-0")).toBeNull();
+    expect(await storage.countOutbox()).toBe(0);
 
     // Fresh clean demo storage renders strictly 6 floating document cards
     const freshStorage = new MemoryStorage({ clientId: "v011-clean-atlas" });
@@ -246,11 +248,11 @@ describe("v0.1.1 Minimalist Interaction Refactor (Spec §7 Acceptance Suite)", (
     });
 
     const ws0 = document.querySelector('[data-workspace-id="ws-hub-0"]') as HTMLElement;
-    const ws3 = document.querySelector('[data-workspace-id="ws-hub-3"]') as HTMLElement;
-    expect(ws0 && ws3).toBeTruthy();
+    const ws1 = document.querySelector('[data-workspace-id="ws-hub-1"]') as HTMLElement;
+    expect(ws0 && ws1).toBeTruthy();
 
     const r0 = getDocCardScreenRect(ws0);
-    const r3 = getDocCardScreenRect(ws3);
+    const r1 = getDocCardScreenRect(ws1);
 
     // 1. Start click-click edge link from ws-hub-0 -> cancel via Escape -> zero new links
     const startX = r0.right + 3;
@@ -266,15 +268,15 @@ describe("v0.1.1 Minimalist Interaction Refactor (Spec §7 Acceptance Suite)", (
     expect(document.body.classList.contains("is-edge-linking")).toBe(false);
     expect(await storage.listEntities("workspace_links")).toHaveLength(2);
 
-    // 2. Click-click connect ws-hub-0 -> ws-hub-3 (magnetic snap within 24px!)
+    // 2. Click-click connect ws-hub-0 -> ws-hub-1 (magnetic snap within 24px!)
     fireEvent.pointerMove(document, { clientX: startX, clientY: startY, buttons: 0 });
     await new Promise((r) => setTimeout(r, 75));
     fireEvent.pointerMove(document, { clientX: startX, clientY: startY, buttons: 0 });
     fireEvent.pointerDown(document, { clientX: startX, clientY: startY, button: 0, buttons: 1 });
     fireEvent.pointerUp(document, { clientX: startX, clientY: startY, button: 0, buttons: 0 });
 
-    const targetX = r3.right + 8; // within 24px magnetic radius
-    const targetY = r3.top + r3.height / 2;
+    const targetX = r1.right + 8; // within 24px magnetic radius
+    const targetY = r1.top + r1.height / 2;
     fireEvent.pointerMove(document, { clientX: targetX, clientY: targetY, buttons: 0 });
     fireEvent.pointerDown(document, { clientX: targetX, clientY: targetY, button: 0, buttons: 1 });
 
@@ -283,8 +285,8 @@ describe("v0.1.1 Minimalist Interaction Refactor (Spec §7 Acceptance Suite)", (
       const links = await storage.listEntities("workspace_links");
       const found = links.find(
         (l) =>
-          (l.source_workspace_id === "ws-hub-0" && l.target_workspace_id === "ws-hub-3") ||
-          (l.source_workspace_id === "ws-hub-3" && l.target_workspace_id === "ws-hub-0"),
+          (l.source_workspace_id === "ws-hub-0" && l.target_workspace_id === "ws-hub-1") ||
+          (l.source_workspace_id === "ws-hub-1" && l.target_workspace_id === "ws-hub-0"),
       );
       expect(found).toBeDefined();
       createdLinkId = found?.id ?? "";
@@ -293,9 +295,9 @@ describe("v0.1.1 Minimalist Interaction Refactor (Spec §7 Acceptance Suite)", (
     // Wait a RAF frame so routedAtlasEdgesRef has the newly connected edge routed!
     await new Promise((r) => setTimeout(r, 40));
 
-    // 3. Hover midpoint between ws-hub-0 and ws-hub-3 -> × disconnect button appears -> click ×
-    const midX = (r0.left + r0.width / 2 + r3.left + r3.width / 2) / 2;
-    const midY = (r0.bottom + r3.top) / 2;
+    // 3. Hover midpoint between ws-hub-0 and ws-hub-1 -> × disconnect button appears -> click ×
+    const midX = (r0.left + r0.width / 2 + r1.left + r1.width / 2) / 2;
+    const midY = (r0.bottom + r1.top) / 2;
     fireEvent.pointerMove(document, { clientX: midX, clientY: midY, buttons: 0 });
     await new Promise((r) => setTimeout(r, 40));
 
@@ -319,7 +321,7 @@ describe("v0.1.1 Minimalist Interaction Refactor (Spec §7 Acceptance Suite)", (
     await waitFor(async () => {
       const activeLinks = await storage.listEntities("workspace_links");
       const restored = activeLinks.find(
-        (l) => l.source_workspace_id === "ws-hub-0" && l.target_workspace_id === "ws-hub-3",
+        (l) => l.source_workspace_id === "ws-hub-0" && l.target_workspace_id === "ws-hub-1",
       );
       expect(restored).toBeDefined();
       restoredLinkId = restored?.id ?? "";
@@ -345,7 +347,7 @@ describe("v0.1.1 Minimalist Interaction Refactor (Spec §7 Acceptance Suite)", (
     await waitFor(async () => {
       const activeLinks = await storage.listEntities("workspace_links");
       const restoredAgain = activeLinks.find(
-        (l) => l.source_workspace_id === "ws-hub-0" && l.target_workspace_id === "ws-hub-3",
+        (l) => l.source_workspace_id === "ws-hub-0" && l.target_workspace_id === "ws-hub-1",
       );
       expect(restoredAgain).toBeDefined();
       expect(restoredAgain?.id).not.toBe(restoredLinkId);
@@ -505,9 +507,10 @@ describe("v0.1.1 Minimalist Interaction Refactor (Spec §7 Acceptance Suite)", (
 
     // Top-right zoom readout, compass N, gesture hint bar, and ?lab=1 panel are strictly ABSENT
     expect(document.querySelector(".hud--top-right")).toBeNull();
+    expect(document.querySelector(".hud--lab-zoom")).toBeNull();
     expect(document.querySelector(".hud--hint")).toBeNull();
     expect(screen.queryByRole("button", { name: "旋转回正北" })).toBeNull();
-    expect(screen.queryByRole("complementary", { name: "手感调参面板" })).toBeNull();
+    expect(screen.queryByRole("complementary", { name: "手感实验调参面板" })).toBeNull();
 
     // Enter workspace ws-hub-0
     fireEvent.click(screen.getByRole("treeitem", { name: "注意力与 ADHD" }));
@@ -538,12 +541,12 @@ describe("v0.1.1 Minimalist Interaction Refactor (Spec §7 Acceptance Suite)", (
       expect(match).toBeUndefined();
     }
 
-    // AI card ··· menu houses 分叉 ×N, 重试, 切换模型, 复制全文, 删除
+    // AI card ··· menu houses 分叉 ×N, 重试, 换模型, 复制全文, 删除
     fireEvent.click(cardA.querySelector('button[aria-label="卡片更多操作"]') as HTMLButtonElement);
     const aiMenuItems = Array.from(cardA.querySelectorAll('[role="menuitem"]')).map((el) =>
       el.querySelector("span")?.textContent?.trim(),
     );
-    expect(aiMenuItems).toEqual(["分叉 ×N", "重试", "切换模型", "复制全文", "删除"]);
+    expect(aiMenuItems).toEqual(["分叉 ×N", "重试", "换模型", "复制全文", "删除"]);
 
     // NoteCard has no footer and exposes top-right ··· menu with 复制, 删除
     const cardD = document.querySelector('[data-node-id="D"]') as HTMLElement;
@@ -571,5 +574,485 @@ describe("v0.1.1 Minimalist Interaction Refactor (Spec §7 Acceptance Suite)", (
       (el) => el.querySelector("span")?.textContent?.trim(),
     );
     expect(sysMenuItems).toEqual(["模型", "同步", "导出", "主题"]);
+  });
+});
+
+describe("PR #10 Round 2 Root-Cause Regression Suite (2 P0 + 10 P1 + P2s)", () => {
+  it("[P0-2] <React.StrictMode> + 新画布 creates strictly 1 workspace (never 2) on Enter + blur", async () => {
+    const storage = new MemoryStorage({ clientId: "pr10-strict-draft" });
+    render(
+      <StrictMode>
+        <App storage={storage} fetchImpl={createOfflineFetch()} />
+      </StrictMode>,
+    );
+
+    await waitFor(async () => {
+      expect(await storage.listEntities("workspaces")).toHaveLength(6);
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "+ 新画布" }));
+    const input = screen.getByRole("textbox", { name: "新画布名称" }) as HTMLInputElement;
+    fireEvent.change(input, { target: { value: "严格模式唯一画布" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    fireEvent.blur(input);
+
+    await waitFor(async () => {
+      const ws = await storage.listEntities("workspaces");
+      expect(ws).toHaveLength(7);
+      const created = ws.filter((w) => w.title === "严格模式唯一画布");
+      expect(created).toHaveLength(1);
+    });
+
+    expect(screen.getAllByText("严格模式唯一画布")).toHaveLength(1);
+  });
+
+  it("[P1-1] × disconnect button suppresses nearby card edge hotspot when pointer is inside visible × hit area", async () => {
+    const storage = new MemoryStorage({ clientId: "pr10-x-priority" });
+    render(
+      <App initialWorkspaceId="ws-hub-0" storage={storage} fetchImpl={createOfflineFetch()} />,
+    );
+
+    await waitFor(() => {
+      const worldEl = document.querySelector(".workspace-layer .world-container") as HTMLElement;
+      expect(worldEl?.style.transform).toContain("translate(");
+    });
+
+    // Place card B very close to card A (12px gap) so the edge midpoint × sits RIGHT inside both cards' 8px outer hotspot bands!
+    const cardA = document.querySelector('[data-node-id="A"]') as HTMLElement;
+    const cardB = document.querySelector('[data-node-id="B"]') as HTMLElement;
+    expect(cardA && cardB).toBeTruthy();
+
+    // First make sure edge-a-b is routed and hovered
+    const rA = getWorkspaceCardScreenRect(cardA);
+    const rB = getWorkspaceCardScreenRect(cardB);
+    await new Promise((r) => setTimeout(r, 40));
+
+    const gapX = (rA.right + rB.left) / 2;
+    const minY = Math.min(rA.top, rB.top);
+    const maxY = Math.max(rA.bottom, rB.bottom);
+    let midX = gapX;
+    let midY = (minY + maxY) / 2;
+    const disconnectBtn = document.querySelector("[data-edge-disconnect-btn]") as HTMLButtonElement;
+    expect(disconnectBtn.querySelector(".edge-disconnect-btn__circle")).toBeTruthy();
+
+    for (let y = minY; y <= maxY; y += 6) {
+      fireEvent.pointerMove(document, { clientX: gapX, clientY: y, buttons: 0 });
+      await new Promise((r) => setTimeout(r, 18));
+      if (disconnectBtn.style.display === "block") {
+        midX = Number.parseFloat(disconnectBtn.style.left || String(gapX));
+        midY = Number.parseFloat(disconnectBtn.style.top || String(y));
+        break;
+      }
+    }
+    expect(disconnectBtn.style.display).toBe("block");
+
+    // Hovering within xKeepPx of visible × (even after > 60ms dwell) MUST keep × visible and NEVER activate .is-edge-hot!
+    fireEvent.pointerMove(document, { clientX: midX + 6, clientY: midY, buttons: 0 });
+    await new Promise((r) => setTimeout(r, 80));
+    fireEvent.pointerMove(document, { clientX: midX + 6, clientY: midY, buttons: 0 });
+    expect(disconnectBtn.style.display).toBe("block");
+    expect(cardA.classList.contains("is-edge-hot")).toBe(false);
+    expect(cardB.classList.contains("is-edge-hot")).toBe(false);
+
+    // PointerDown inside × hit radius (14px) disconnects edge directly instead of starting edge-connect!
+    fireEvent.pointerDown(document, { clientX: midX + 6, clientY: midY, button: 0, buttons: 1 });
+    expect(document.body.classList.contains("is-edge-linking")).toBe(false);
+    await waitFor(async () => {
+      const deleted = (
+        await storage.listEntities("edges", { workspaceId: "ws-hub-0", includeDeleted: true })
+      ).find((e) => e.deleted_at !== null);
+      expect(deleted).toBeDefined();
+    });
+  });
+
+  it("[P1-2] blocks workspace wheel & Safari gesture pinch for 300ms after Zoom-to-Dive lands and immediately caps Atlas zoom <= 1.4 when exitWorkspace() starts", async () => {
+    const storage = new MemoryStorage({ clientId: "pr10-dive-lock" });
+    render(<App storage={storage} fetchImpl={createOfflineFetch()} />);
+
+    await waitFor(() => {
+      const worldEl = document.querySelector(".atlas-world") as HTMLElement;
+      expect(worldEl?.style.transform).toContain("translate(");
+    });
+
+    const atlasLayer = document.querySelector(".atlas-layer") as HTMLElement;
+    const atlasWorld = document.querySelector(".atlas-world") as HTMLElement;
+    const wsLayer = document.querySelector(".workspace-layer") as HTMLElement;
+    const wsWorld = document.querySelector(".workspace-layer .world-container") as HTMLElement;
+    const ws0 = document.querySelector('[data-workspace-id="ws-hub-0"]') as HTMLElement;
+
+    // 1. Zoom-to-Dive past 2.4 over ws-hub-0
+    const r0 = getDocCardScreenRect(ws0);
+    const cx = r0.left + r0.width / 2;
+    const cy = r0.top + r0.height / 2;
+    for (let i = 0; i < 18; i += 1) {
+      fireEvent.wheel(atlasLayer, { ctrlKey: true, deltaY: -45, clientX: cx, clientY: cy });
+    }
+
+    // Wait for portal entering to settle into "workspace" (justEnteredNodeId fires and starts 300ms lock)
+    await waitFor(
+      () => {
+        expect(document.querySelector('[data-view-mode="workspace"]')).toBeTruthy();
+      },
+      { timeout: 2500 },
+    );
+
+    const zoomAtLanding = parseWorldTransform(wsWorld).zoom;
+
+    // 2. Immediately dispatch wheel pinch AND Safari gesturechange inside the 300ms lock window -> MUST BE BLOCKED!
+    fireEvent.wheel(wsLayer, { ctrlKey: true, deltaY: -80, clientX: 500, clientY: 400 });
+    const gs = new Event("gesturestart", { cancelable: true });
+    Object.defineProperty(gs, "scale", { value: 1 });
+    wsLayer.dispatchEvent(gs);
+    const gc = new Event("gesturechange", { cancelable: true });
+    Object.defineProperty(gc, "scale", { value: 1.5 });
+    wsLayer.dispatchEvent(gc);
+    wsLayer.dispatchEvent(new Event("gestureend"));
+
+    await new Promise((r) => setTimeout(r, 40));
+    expect(parseWorldTransform(wsWorld).zoom).toBeCloseTo(zoomAtLanding, 4);
+
+    // 3. After 320ms (> 300ms lock), workspace pinch zoom works normally again
+    await new Promise((r) => setTimeout(r, 320));
+    fireEvent.wheel(wsLayer, { ctrlKey: true, deltaY: -60, clientX: 500, clientY: 400 });
+    await new Promise((r) => setTimeout(r, 30));
+    expect(parseWorldTransform(wsWorld).zoom).toBeGreaterThan(zoomAtLanding + 0.01);
+
+    // 4. Initiating exitWorkspace() IMMEDIATELY caps Atlas zoom <= 1.4 BEFORE the exit transition completes!
+    fireEvent.click(screen.getByRole("button", { name: "Atlas" }));
+    expect(parseWorldTransform(atlasWorld).zoom).toBeLessThanOrEqual(1.401);
+  });
+
+  it("[P1-3 & P1-6] tracks open card menus via Set without underflow, adds .has-menu-open on root .card across all 3 card types, and clears on exitWorkspace()", async () => {
+    const storage = new MemoryStorage({ clientId: "pr10-menu-set" });
+    render(
+      <App initialWorkspaceId="ws-hub-0" storage={storage} fetchImpl={createOfflineFetch()} />,
+    );
+
+    await waitFor(() => {
+      const worldEl = document.querySelector(".workspace-layer .world-container") as HTMLElement;
+      expect(worldEl?.style.transform).toContain("translate(");
+    });
+
+    const cardA = document.querySelector('[data-node-id="A"]') as HTMLElement;
+    const cardD = document.querySelector('[data-node-id="D"]') as HTMLElement;
+    const cardE = document.querySelector('[data-node-id="E"]') as HTMLElement;
+
+    // 1. Open ··· menu on all 3 card types -> root .card gets .has-menu-open
+    const btnA = cardA.querySelector('button[aria-label="卡片更多操作"]') as HTMLButtonElement;
+    const btnD = cardD.querySelector('button[aria-label="笔记更多操作"]') as HTMLButtonElement;
+    const btnE = cardE.querySelector('button[aria-label="时间线更多操作"]') as HTMLButtonElement;
+
+    fireEvent.click(btnA);
+    expect(cardA.classList.contains("has-menu-open")).toBe(true);
+
+    // While card A menu is open, edge hotspots are suppressed
+    const rA = getWorkspaceCardScreenRect(cardA);
+    fireEvent.pointerMove(document, { clientX: rA.right + 3, clientY: rA.top + 80, buttons: 0 });
+    await new Promise((r) => setTimeout(r, 75));
+    fireEvent.pointerMove(document, { clientX: rA.right + 3, clientY: rA.top + 80, buttons: 0 });
+    expect(cardA.classList.contains("is-edge-hot")).toBe(false);
+
+    // Close card A menu -> .has-menu-open removed
+    fireEvent.click(btnA);
+    expect(cardA.classList.contains("has-menu-open")).toBe(false);
+
+    // Open NoteCard & TimelineTaskCard menus -> both get .has-menu-open on root .card
+    fireEvent.click(btnD);
+    expect(cardD.classList.contains("has-menu-open")).toBe(true);
+    fireEvent.click(btnD);
+    expect(cardD.classList.contains("has-menu-open")).toBe(false);
+
+    fireEvent.click(btnE);
+    expect(cardE.classList.contains("has-menu-open")).toBe(true);
+
+    // Exit workspace while cardE menu is open -> openCardMenuIdsRef is cleared!
+    fireEvent.click(screen.getByRole("button", { name: "Atlas" }));
+    await waitFor(() => {
+      expect(document.querySelector('[data-view-mode="atlas"]')).toBeTruthy();
+    });
+
+    // Edge hotspots on Atlas work immediately (not stuck suppressed by stale open menu count!)
+    const ws0 = document.querySelector('[data-workspace-id="ws-hub-0"]') as HTMLElement;
+    const r0 = getDocCardScreenRect(ws0);
+    fireEvent.pointerMove(document, { clientX: r0.right + 3, clientY: r0.top + 32, buttons: 0 });
+    await new Promise((r) => setTimeout(r, 75));
+    fireEvent.pointerMove(document, { clientX: r0.right + 3, clientY: r0.top + 32, buttons: 0 });
+    expect(ws0.classList.contains("is-edge-hot")).toBe(true);
+  });
+
+  it("[P1-4 & P2-1] clears stuck hotspot/linking state on workspaceLayer pointerLeave, window blur, and .hud clicks", async () => {
+    const storage = new MemoryStorage({ clientId: "pr10-blur-cleanup" });
+    render(
+      <App initialWorkspaceId="ws-hub-0" storage={storage} fetchImpl={createOfflineFetch()} />,
+    );
+
+    await waitFor(() => {
+      const worldEl = document.querySelector(".workspace-layer .world-container") as HTMLElement;
+      expect(worldEl?.style.transform).toContain("translate(");
+    });
+
+    const wsLayer = document.querySelector(".workspace-layer") as HTMLElement;
+    const cardA = document.querySelector('[data-node-id="A"]') as HTMLElement;
+    const rA = getWorkspaceCardScreenRect(cardA);
+
+    // Activate hotspot -> pointerLeave on workspaceLayer clears .is-edge-hot and body.is-edge-hover
+    fireEvent.pointerMove(document, { clientX: rA.right + 3, clientY: rA.top + 80, buttons: 0 });
+    await new Promise((r) => setTimeout(r, 75));
+    fireEvent.pointerMove(document, { clientX: rA.right + 3, clientY: rA.top + 80, buttons: 0 });
+    expect(cardA.classList.contains("is-edge-hot")).toBe(true);
+
+    fireEvent.pointerLeave(wsLayer);
+    expect(cardA.classList.contains("is-edge-hot")).toBe(false);
+    expect(document.body.classList.contains("is-edge-hover")).toBe(false);
+
+    // Start edge-connect -> window blur cancels linking & removes crosshair class
+    fireEvent.pointerMove(document, { clientX: rA.right + 3, clientY: rA.top + 80, buttons: 0 });
+    await new Promise((r) => setTimeout(r, 75));
+    fireEvent.pointerMove(document, { clientX: rA.right + 3, clientY: rA.top + 80, buttons: 0 });
+    fireEvent.pointerDown(document, {
+      clientX: rA.right + 3,
+      clientY: rA.top + 80,
+      button: 0,
+      buttons: 1,
+    });
+    fireEvent.pointerUp(document, {
+      clientX: rA.right + 3,
+      clientY: rA.top + 80,
+      button: 0,
+      buttons: 0,
+    });
+    expect(document.body.classList.contains("is-edge-linking")).toBe(true);
+
+    fireEvent(window, new Event("blur"));
+    expect(document.body.classList.contains("is-edge-linking")).toBe(false);
+
+    // Start edge-connect again -> clicking a .hud button cancels edge-connect first
+    fireEvent.pointerMove(document, { clientX: rA.right + 3, clientY: rA.top + 80, buttons: 0 });
+    await new Promise((r) => setTimeout(r, 75));
+    fireEvent.pointerMove(document, { clientX: rA.right + 3, clientY: rA.top + 80, buttons: 0 });
+    fireEvent.pointerDown(document, {
+      clientX: rA.right + 3,
+      clientY: rA.top + 80,
+      button: 0,
+      buttons: 1,
+    });
+    fireEvent.pointerUp(document, {
+      clientX: rA.right + 3,
+      clientY: rA.top + 80,
+      button: 0,
+      buttons: 0,
+    });
+    expect(document.body.classList.contains("is-edge-linking")).toBe(true);
+
+    const sysBtn = screen.getByRole("button", { name: "系统菜单" });
+    fireEvent.pointerDown(sysBtn, { button: 0, buttons: 1 });
+    expect(document.body.classList.contains("is-edge-linking")).toBe(false);
+  });
+
+  it("[P1-7] supports Backspace/Delete card deletion with Tombstone-safe ⌘Z Undo (new node & edge UUIDs) and blocks AiBranchCard R shortcut while drawer is open", async () => {
+    const storage = new MemoryStorage({ clientId: "pr10-card-delete-undo" });
+    render(
+      <App initialWorkspaceId="ws-hub-0" storage={storage} fetchImpl={createOfflineFetch()} />,
+    );
+
+    await waitFor(async () => {
+      const nodes = await storage.listEntities("nodes", { workspaceId: "ws-hub-0" });
+      expect(nodes.length).toBeGreaterThanOrEqual(6);
+    });
+
+    const cardC = document.querySelector('[data-node-id="C"]') as HTMLElement;
+    expect(cardC).toBeTruthy();
+
+    // Select card C
+    fireEvent.pointerDown(cardC);
+    expect(cardC.classList.contains("is-selected")).toBe(true);
+
+    // Open Model drawer -> pressing 'R' MUST NOT trigger retry on background selected card C!
+    fireEvent.click(screen.getByRole("button", { name: "系统菜单" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: /模型/ }));
+    expect(screen.getByRole("dialog", { name: /模型/ })).toBeTruthy();
+
+    fireEvent.keyDown(window, { key: "r" });
+    expect(cardC.getAttribute("data-ai-status")).toBe("completed");
+
+    // Close Model drawer via Escape
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(screen.queryByRole("dialog", { name: /模型/ })).toBeNull();
+
+    // Press Backspace on selected card C -> soft-deletes C AND its incident edges (edge-a-c, edge-c-f), shows 3s 「撤销」 pill
+    fireEvent.keyDown(window, { key: "Backspace" });
+
+    await waitFor(async () => {
+      expect((await storage.getEntity("nodes", "C"))?.deleted_at).not.toBeNull();
+      expect((await storage.getEntity("edges", "edge-a-c"))?.deleted_at).not.toBeNull();
+      expect((await storage.getEntity("edges", "edge-c-f"))?.deleted_at).not.toBeNull();
+    });
+    expect(document.querySelector('[data-node-id="C"]')).toBeNull();
+    const undoPill = document.querySelector('[data-edge-undo-pill][data-undo-type="card"]');
+    expect(undoPill).toBeTruthy();
+
+    // Press ⌘Z (Meta+z) -> restores card AND its 2 incident edges with BRAND-NEW UUIDs (remapping endpoints!), keeping original C/edges tombstoned!
+    fireEvent.keyDown(window, { key: "z", metaKey: true });
+
+    let restoredNodeId = "";
+    await waitFor(async () => {
+      const activeNodes = await storage.listEntities("nodes", { workspaceId: "ws-hub-0" });
+      const restored = activeNodes.find(
+        (n) => n.id !== "C" && n.id.startsWith("branch_") && n.prompt.includes("学习策略"),
+      );
+      expect(restored).toBeDefined();
+      restoredNodeId = restored?.id ?? "";
+
+      const activeEdges = await storage.listEntities("edges", { workspaceId: "ws-hub-0" });
+      const inEdge = activeEdges.find(
+        (e) => e.source_node_id === "A" && e.target_node_id === restoredNodeId,
+      );
+      const outEdge = activeEdges.find(
+        (e) => e.source_node_id === restoredNodeId && e.target_node_id === "F",
+      );
+      expect(inEdge).toBeDefined();
+      expect(outEdge).toBeDefined();
+      expect(inEdge?.id).not.toBe("edge-a-c");
+      expect(outEdge?.id).not.toBe("edge-c-f");
+      expect(inEdge?.id.startsWith("edge_")).toBe(true);
+      expect(outEdge?.id.startsWith("edge_")).toBe(true);
+    });
+
+    // Original tombstoned node & edges remain deleted (Tombstone-safe!)
+    expect((await storage.getEntity("nodes", "C"))?.deleted_at).not.toBeNull();
+    expect((await storage.getEntity("edges", "edge-a-c"))?.deleted_at).not.toBeNull();
+    expect((await storage.getEntity("edges", "edge-c-f"))?.deleted_at).not.toBeNull();
+    expect(document.querySelector(`[data-node-id="${restoredNodeId}"]`)).toBeTruthy();
+  });
+
+  it("[P1-8 & P2-2] TimelineTaskCard enters inline edit mode via Enter and F2 with auto-focus on title input", async () => {
+    const storage = new MemoryStorage({ clientId: "pr10-timeline-kbd" });
+    render(
+      <App initialWorkspaceId="ws-hub-0" storage={storage} fetchImpl={createOfflineFetch()} />,
+    );
+
+    await waitFor(() => {
+      expect(document.querySelector('[data-node-id="E"]')).toBeTruthy();
+    });
+
+    const taskLabel = screen.getByRole("button", { name: "读 Schultz 1997" });
+
+    // Press Enter -> opens inline edit form & auto-focuses title input
+    fireEvent.keyDown(taskLabel, { key: "Enter" });
+    const editInput = screen.getByRole("textbox", { name: "编辑任务标题" }) as HTMLInputElement;
+    expect(editInput.value).toBe("读 Schultz 1997");
+    expect(document.activeElement).toBe(editInput);
+
+    // Escape closes inline edit form
+    fireEvent.keyDown(editInput, { key: "Escape" });
+    expect(screen.queryByRole("textbox", { name: "编辑任务标题" })).toBeNull();
+
+    // Press F2 -> opens inline edit form again & auto-focuses title input
+    fireEvent.keyDown(taskLabel, { key: "F2" });
+    const editInput2 = screen.getByRole("textbox", { name: "编辑任务标题" }) as HTMLInputElement;
+    expect(editInput2.value).toBe("读 Schultz 1997");
+    expect(document.activeElement).toBe(editInput2);
+  });
+
+  it("[P1-9] Chinese IME isComposing / keyCode 229 guards prevent premature submit, cancel, or global shortcut triggers", async () => {
+    const storage = new MemoryStorage({ clientId: "pr10-ime-guard" });
+    render(<App storage={storage} fetchImpl={createOfflineFetch()} />);
+
+    await waitFor(async () => {
+      expect(await storage.listEntities("workspaces")).toHaveLength(6);
+    });
+
+    // 1. + 新画布 draft input ignores Enter & Escape during IME composition (both isComposing: true and keyCode: 229)
+    fireEvent.click(screen.getByRole("button", { name: "+ 新画布" }));
+    const draftInput = screen.getByRole("textbox", { name: "新画布名称" }) as HTMLInputElement;
+    fireEvent.change(draftInput, { target: { value: "zhongwen" } });
+
+    fireEvent.keyDown(draftInput, { key: "Enter", isComposing: true });
+    expect(screen.getByRole("textbox", { name: "新画布名称" })).toBeTruthy();
+    expect(await storage.listEntities("workspaces")).toHaveLength(6);
+
+    fireEvent.keyDown(draftInput, { key: "Enter", keyCode: 229 });
+    expect(screen.getByRole("textbox", { name: "新画布名称" })).toBeTruthy();
+    expect(await storage.listEntities("workspaces")).toHaveLength(6);
+
+    fireEvent.keyDown(draftInput, { key: "Escape", isComposing: true });
+    expect(screen.getByRole("textbox", { name: "新画布名称" })).toBeTruthy();
+
+    fireEvent.keyDown(draftInput, { key: "Escape", keyCode: 229 });
+    expect(screen.getByRole("textbox", { name: "新画布名称" })).toBeTruthy();
+
+    // Cleanly cancel after composition finishes
+    fireEvent.keyDown(draftInput, { key: "Escape", isComposing: false });
+    expect(screen.queryByRole("textbox", { name: "新画布名称" })).toBeNull();
+
+    // 2. Global keydown ignores Backspace/Escape during IME composition inside workspace
+    fireEvent.click(screen.getByRole("treeitem", { name: "注意力与 ADHD" }));
+    await waitFor(() => {
+      expect(document.querySelector('[data-node-id="A"]')).toBeTruthy();
+    });
+
+    const cardA = document.querySelector('[data-node-id="A"]') as HTMLElement;
+    fireEvent.pointerDown(cardA);
+    fireEvent.keyDown(window, { key: "Backspace", isComposing: true });
+    fireEvent.keyDown(window, { key: "Backspace", keyCode: 229 });
+    expect(document.querySelector('[data-node-id="A"]')).toBeTruthy();
+
+    fireEvent.keyDown(window, { key: "Escape", isComposing: true });
+    expect(document.querySelector('[data-view-mode="atlas"]')).toBeNull();
+  });
+
+  it("[P2-3, P2-4 & P2-5] preserves main@2114d6a ws-hub-1..4 ID-to-title mapping, hides alert dot on uninitialized backend, and shows zoom readout only in ?lab=1", async () => {
+    const storage = new MemoryStorage({ clientId: "pr10-p2-checks" });
+    // Backend reachable but uninitialized (fresh deploy before password setup) -> alert dot MUST NOT light up!
+    const uninitializedFetch = vi.fn(
+      async () =>
+        new Response(
+          JSON.stringify({ initialized: false, authenticated: false, hasEnvPassword: false }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        ),
+    ) as unknown as typeof fetch;
+
+    render(<App storage={storage} fetchImpl={uninitializedFetch} />);
+
+    await waitFor(async () => {
+      const ws = await storage.listEntities("workspaces");
+      expect(ws).toHaveLength(6);
+    });
+
+    // Exact ws-hub-0..5 mapping matching main@2114d6a
+    const byId = new Map((await storage.listEntities("workspaces")).map((w) => [w.id, w.title]));
+    expect(byId.get("ws-hub-0")).toBe("注意力与 ADHD");
+    expect(byId.get("ws-hub-1")).toBe("Rust 所有权");
+    expect(byId.get("ws-hub-2")).toBe("量子计算入门");
+    expect(byId.get("ws-hub-3")).toBe("2027 Q1 规划");
+    expect(byId.get("ws-hub-4")).toBe("长文写作结构");
+    expect(byId.get("ws-hub-5")).toBe("京都慢旅行");
+
+    // Alert dot is NOT lit on an uninitialized backend
+    const sysBtn = screen.getByRole("button", { name: "系统菜单" });
+    expect(sysBtn.querySelector(".hud__sys-dot")).toBeNull();
+    expect(document.querySelector(".hud--lab-zoom")).toBeNull();
+
+    // When backend IS initialized and needs unlock -> alert dot DOES appear
+    cleanup();
+    const lockedFetch = vi.fn(
+      async () =>
+        new Response(
+          JSON.stringify({ initialized: true, authenticated: false, hasEnvPassword: false }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        ),
+    ) as unknown as typeof fetch;
+    render(<App storage={storage} fetchImpl={lockedFetch} />);
+    await waitFor(() => {
+      const lockedSysBtn = screen.getByRole("button", { name: "系统菜单" });
+      expect(lockedSysBtn.querySelector(".hud__sys-dot")).toBeTruthy();
+    });
+
+    // Re-render in ?lab=1 mode -> zoom readout IS rendered
+    cleanup();
+    window.history.replaceState({}, "", "/?lab=1");
+    render(<App storage={storage} fetchImpl={uninitializedFetch} />);
+    expect(document.querySelector(".hud--lab-zoom")).toBeTruthy();
+    expect(screen.getByRole("complementary", { name: "手感实验调参面板" })).toBeTruthy();
   });
 });

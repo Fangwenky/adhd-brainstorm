@@ -32,6 +32,7 @@ export interface AiBranchCardProps {
   readonly flashing: boolean;
   readonly dragging: boolean;
   readonly thinking?: string;
+  readonly shortcutsDisabled?: boolean;
   readonly availableModels?: readonly AvailableModelOption[];
   readonly onSelect: (nodeId: string) => void;
   readonly onHoverChange: (nodeId: string, hovered: boolean) => void;
@@ -43,8 +44,21 @@ export interface AiBranchCardProps {
   readonly onAbortStream: (nodeId: string) => void;
   readonly onRetryStream?: (nodeId: string, profileId?: string, model?: string) => void;
   readonly onDeleteNode?: (nodeId: string) => void;
-  readonly onMenuOpenChange?: (open: boolean) => void;
+  readonly onMenuOpenChange?: (nodeId: string, open: boolean) => void;
   readonly onRegisterElement: (nodeId: string, element: HTMLDivElement | null) => void;
+}
+
+function isImeComposingEvent(e: {
+  readonly isComposing?: boolean;
+  readonly keyCode?: number;
+  readonly nativeEvent?: { readonly isComposing?: boolean; readonly keyCode?: number };
+}): boolean {
+  return Boolean(
+    e.isComposing ||
+      e.nativeEvent?.isComposing ||
+      e.keyCode === 229 ||
+      e.nativeEvent?.keyCode === 229,
+  );
 }
 
 interface ParagraphSlice {
@@ -180,6 +194,7 @@ export const AiBranchCard = memo(function AiBranchCard({
   flashing,
   dragging,
   thinking,
+  shortcutsDisabled = false,
   availableModels,
   onSelect,
   onHoverChange,
@@ -202,6 +217,7 @@ export const AiBranchCard = memo(function AiBranchCard({
   const [modelSubmenuOpen, setModelSubmenuOpen] = useState(false);
   const copyTimerRef = useRef<number | null>(null);
   const menuWrapRef = useRef<HTMLDivElement | null>(null);
+  const composerInputRef = useRef<HTMLTextAreaElement | null>(null);
 
   const isStreaming = node.aiMeta.status === "streaming";
   const isQueued = node.aiMeta.status === "queued";
@@ -218,13 +234,17 @@ export const AiBranchCard = memo(function AiBranchCard({
   }, []);
 
   useEffect(() => {
-    onMenuOpenChange?.(menuOpen);
+    onMenuOpenChange?.(node.id, menuOpen);
     return () => {
-      if (menuOpen) {
-        onMenuOpenChange?.(false);
-      }
+      onMenuOpenChange?.(node.id, false);
     };
-  }, [menuOpen, onMenuOpenChange]);
+  }, [menuOpen, node.id, onMenuOpenChange]);
+
+  useEffect(() => {
+    if (composerMode !== "closed") {
+      composerInputRef.current?.focus();
+    }
+  }, [composerMode]);
 
   useEffect(() => {
     if (!menuOpen) {
@@ -236,6 +256,9 @@ export const AiBranchCard = memo(function AiBranchCard({
       }
     };
     const handleKey = (ev: KeyboardEvent) => {
+      if (isImeComposingEvent(ev)) {
+        return;
+      }
       if (ev.key === "Escape") {
         ev.stopPropagation();
         closeMenu();
@@ -274,10 +297,13 @@ export const AiBranchCard = memo(function AiBranchCard({
 
   // Card keyboard shortcuts when selected and not typing in an input (Spec §5.1)
   useEffect(() => {
-    if (!selected) {
+    if (!selected || shortcutsDisabled) {
       return;
     }
     const onKeyDown = (e: KeyboardEvent) => {
+      if (isImeComposingEvent(e)) {
+        return;
+      }
       const target = e.target as HTMLElement | null;
       const isEditing =
         target?.tagName === "INPUT" ||
@@ -311,7 +337,7 @@ export const AiBranchCard = memo(function AiBranchCard({
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [closeMenu, handleCopy, isTerminal, node.id, onRetryStream, selected]);
+  }, [closeMenu, handleCopy, isTerminal, node.id, onRetryStream, selected, shortcutsDisabled]);
 
   const setArticleRef = useCallback(
     (el: HTMLElement | null) => {
@@ -389,6 +415,7 @@ export const AiBranchCard = memo(function AiBranchCard({
         selected ? "is-selected" : "",
         flashing ? "is-flashing" : "",
         dragging ? "is-dragging" : "",
+        menuOpen ? "has-menu-open" : "",
       ]
         .filter(Boolean)
         .join(" ")}
@@ -576,7 +603,7 @@ export const AiBranchCard = memo(function AiBranchCard({
                   setModelSubmenuOpen((prev) => !prev);
                 }}
               >
-                <span>切换模型</span>
+                <span>换模型</span>
                 <kbd>›</kbd>
               </button>
 
@@ -641,6 +668,7 @@ export const AiBranchCard = memo(function AiBranchCard({
         {composerMode !== "closed" ? (
           <div className="card__composer" onPointerDown={(e) => e.stopPropagation()}>
             <textarea
+              ref={composerInputRef}
               className="card__composer-input"
               value={draftText}
               onFocus={() => onFocusChange(node.id, true)}
@@ -652,6 +680,9 @@ export const AiBranchCard = memo(function AiBranchCard({
                   : "输入追问问题，⌘/Ctrl + Enter 发送…"
               }
               onKeyDown={(e) => {
+                if (isImeComposingEvent(e)) {
+                  return;
+                }
                 if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
                   e.preventDefault();
                   handleSubmitComposer();

@@ -16,6 +16,7 @@ import {
 import { IndexedDBStorage } from "../adapters/indexedDbStorage.js";
 import { MemoryStorage } from "../adapters/memoryStorage.js";
 import {
+  type LocalEntityPurgeTarget,
   parseStoredAiNodeMeta,
   type StorageAdapter,
   type StoredAiNodeMeta,
@@ -245,48 +246,152 @@ export function canvasEdgeToSyncInput(edge: CanvasEdge): SyncEntityWriteInput<"e
 
 const LEGACY_DEMO_SATELLITE_ID_RE = /^ws-\d+-\d+$/;
 const LEGACY_WEAK_LINK_ID_RE = /^weak-link-\d+$/;
+const LEGACY_SATELLITE_LINK_ID_RE = /^link-(?:ws-hub-\d+|ws-\d+-\d+)-ws-\d+-\d+$/;
+
+function isPresetSatelliteNodeId(workspaceId: string, nodeId: string): boolean {
+  return (
+    nodeId === `${workspaceId}-root` ||
+    nodeId === `${workspaceId}-b1` ||
+    nodeId === `${workspaceId}-n1` ||
+    nodeId === `${workspaceId}-tl1`
+  );
+}
+
+function isPresetSatelliteEdgeId(workspaceId: string, edgeId: string): boolean {
+  return edgeId === `${workspaceId}-e1` || edgeId === `${workspaceId}-e2`;
+}
+
+function isUntouchedLocalSeedRecord(record: {
+  readonly updated_at: number;
+  readonly deleted_at: number | null;
+  readonly seq: number;
+}): boolean {
+  return (
+    record.updated_at === DEMO_SEED_TIMESTAMP && record.deleted_at === null && record.seq === 0
+  );
+}
 
 /**
- * v0.1.1 migration (Designer spec §2.2):
- * Soft-deletes unedited legacy demo satellites (`ws-<i>-<j>` whose `updated_at === DEMO_SEED_TIMESTAMP`)
- * and their associated links / legacy weak links while preserving any satellite the user touched.
+ * v0.1.1 migration (Designer spec §2.2, P0-1 root-cause fix):
+ * Scans ALL workspaces, links, nodes, and edges (`includeDeleted: true`) before removing any
+ * legacy demo satellite (`ws-<i>-<j>`):
+ * - If the satellite workspace OR ANY of its nodes, edges, or incident links was touched by the
+ *   user (`updated_at !== DEMO_SEED_TIMESTAMP`, `deleted_at !== null`, `seq > 0`, or non-preset ID),
+ *   the satellite and all of its contents/links are preserved completely intact!
+ * - For confirmed untouched pure-local legacy satellites (`seq === 0` everywhere) and untouched
+ *   pure-local legacy weak links, physically purges local rows via `purgeLocalEntities(...)`
+ *   WITHOUT writing tombstones and WITHOUT enqueuing into `local_outbox`.
  */
 export async function migrateLegacyDemoSatellites(storage: StorageAdapter): Promise<number> {
-  const [activeWorkspaces, activeLinks] = await Promise.all([
-    storage.listEntities("workspaces"),
-    storage.listEntities("workspace_links"),
+  const [allWorkspaces, allLinks, allNodes, allEdges] = await Promise.all([
+    storage.listEntities("workspaces", { includeDeleted: true }),
+    storage.listEntities("workspace_links", { includeDeleted: true }),
+    storage.listEntities("nodes", { includeDeleted: true }),
+    storage.listEntities("edges", { includeDeleted: true }),
   ]);
 
-  const removedWorkspaceIds = new Set<string>();
-  for (const ws of activeWorkspaces) {
-    if (
-      LEGACY_DEMO_SATELLITE_ID_RE.test(ws.id) &&
-      ws.updated_at === DEMO_SEED_TIMESTAMP &&
-      ws.deleted_at === null
-    ) {
-      removedWorkspaceIds.add(ws.id);
+  const nodesByWs = new Map<string, SyncNodeRecord[]>();
+  for (const node of allNodes) {
+    const list = nodesByWs.get(node.workspace_id) ?? [];
+    list.push(node);
+    nodesByWs.set(node.workspace_id, list);
+  }
+
+  const edgesByWs = new Map<string, SyncEdgeRecord[]>();
+  for (const edge of allEdges) {
+    const list = edgesByWs.get(edge.workspace_id) ?? [];
+    list.push(edge);
+    edgesByWs.set(edge.workspace_id, list);
+  }
+
+  const linksByWs = new Map<string, SyncWorkspaceLinkRecord[]>();
+  for (const link of allLinks) {
+    const srcList = linksByWs.get(link.source_workspace_id) ?? [];
+    srcList.push(link);
+    linksByWs.set(link.source_workspace_id, srcList);
+
+    if (link.target_workspace_id !== link.source_workspace_id) {
+      const dstList = linksByWs.get(link.target_workspace_id) ?? [];
+      dstList.push(link);
+      linksByWs.set(link.target_workspace_id, dstList);
     }
   }
 
-  let deletedCount = 0;
-  for (const wsId of removedWorkspaceIds) {
-    await storage.deleteEntity("workspaces", wsId);
-    deletedCount += 1;
-  }
+  const pureLocalPurgeWsIds = new Set<string>();
+  const purgeTargets: LocalEntityPurgeTarget[] = [];
+  const purgeSeen = new Set<string>();
 
-  for (const link of activeLinks) {
-    const touchesRemoved =
-      removedWorkspaceIds.has(link.source_workspace_id) ||
-      removedWorkspaceIds.has(link.target_workspace_id);
-    const isLegacyWeakDemoLink =
-      LEGACY_WEAK_LINK_ID_RE.test(link.id) && link.updated_at === DEMO_SEED_TIMESTAMP;
-    if (touchesRemoved || isLegacyWeakDemoLink) {
-      await storage.deleteEntity("workspace_links", link.id);
-      deletedCount += 1;
+  const schedulePurge = (entity: LocalEntityPurgeTarget["entity"], id: string) => {
+    const key = `${entity}:${id}`;
+    if (!purgeSeen.has(key)) {
+      purgeSeen.add(key);
+      purgeTargets.push({ entity, id });
+    }
+  };
+
+  for (const ws of allWorkspaces) {
+    if (!LEGACY_DEMO_SATELLITE_ID_RE.test(ws.id)) {
+      continue;
+    }
+    if (!isUntouchedLocalSeedRecord(ws)) {
+      // Preserve any satellite that was edited, deleted, or already synced (`seq > 0`).
+      continue;
+    }
+
+    const wsNodes = nodesByWs.get(ws.id) ?? [];
+    const hasTouchedNode = wsNodes.some(
+      (node) => !isUntouchedLocalSeedRecord(node) || !isPresetSatelliteNodeId(ws.id, node.id),
+    );
+    if (hasTouchedNode) {
+      continue;
+    }
+
+    const wsEdges = edgesByWs.get(ws.id) ?? [];
+    const hasTouchedEdge = wsEdges.some(
+      (edge) => !isUntouchedLocalSeedRecord(edge) || !isPresetSatelliteEdgeId(ws.id, edge.id),
+    );
+    if (hasTouchedEdge) {
+      continue;
+    }
+
+    const wsLinks = linksByWs.get(ws.id) ?? [];
+    const hasTouchedLink = wsLinks.some(
+      (link) =>
+        !isUntouchedLocalSeedRecord(link) ||
+        (!LEGACY_SATELLITE_LINK_ID_RE.test(link.id) && !LEGACY_WEAK_LINK_ID_RE.test(link.id)),
+    );
+    if (hasTouchedLink) {
+      continue;
+    }
+
+    pureLocalPurgeWsIds.add(ws.id);
+    schedulePurge("workspaces", ws.id);
+    for (const node of wsNodes) {
+      schedulePurge("nodes", node.id);
+    }
+    for (const edge of wsEdges) {
+      schedulePurge("edges", edge.id);
     }
   }
 
-  return deletedCount;
+  for (const link of allLinks) {
+    if (!isUntouchedLocalSeedRecord(link)) {
+      continue;
+    }
+    const touchesPurgedWs =
+      pureLocalPurgeWsIds.has(link.source_workspace_id) ||
+      pureLocalPurgeWsIds.has(link.target_workspace_id);
+    const isUntouchedLegacyWeakLink = LEGACY_WEAK_LINK_ID_RE.test(link.id);
+    if (touchesPurgedWs || isUntouchedLegacyWeakLink) {
+      schedulePurge("workspace_links", link.id);
+    }
+  }
+
+  if (purgeTargets.length === 0) {
+    return 0;
+  }
+
+  return storage.purgeLocalEntities(purgeTargets);
 }
 
 export async function loadSpatialStateFromStorage(

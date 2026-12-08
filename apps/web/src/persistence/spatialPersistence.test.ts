@@ -14,6 +14,7 @@ import {
 import { createDemoDataset, DEMO_SEED_TIMESTAMP } from "../data/demoDataset.js";
 import {
   canvasNodeToSyncInput,
+  migrateLegacyDemoSatellites,
   resetDemoDatasetInStorage,
   seedDemoDatasetIntoStorage,
 } from "./spatialPersistence.js";
@@ -529,5 +530,264 @@ describe("spatialPersistence demo seed LWW, insert-if-absent, tombstone safety, 
     expect(
       (syncNodeRecordToCanvasNode(persistedE) as TimelineTaskNode).timeline.items,
     ).toHaveLength(4);
+  });
+
+  it("[PR10 R2 P0-1] preserves user-touched legacy satellites (edited node/edge, seq>0, or non-preset ID) and physically purges untouched pure-local satellites with 0 outbox entries & 0 tombstones in MemoryStorage & IndexedDBStorage", async () => {
+    const makeFakeIdbFactory = () => {
+      const stores = new Map<
+        string,
+        { keyPath: string; rows: Map<string, Record<string, unknown>> }
+      >();
+      const makeReq = <T>(getValue: () => T) => {
+        const req: Record<string, unknown> = { result: undefined, error: null };
+        queueMicrotask(() => {
+          req.result = getValue();
+          (req.onsuccess as (() => void) | undefined)?.();
+        });
+        return req as unknown as IDBRequest<T>;
+      };
+      return {
+        open: () => {
+          const openReq: Record<string, unknown> = { result: undefined, error: null };
+          queueMicrotask(() => {
+            const db = {
+              objectStoreNames: { contains: (name: string) => stores.has(name) },
+              createObjectStore: (name: string, opts: { keyPath: string }) => {
+                if (!stores.has(name)) {
+                  stores.set(name, { keyPath: opts.keyPath, rows: new Map() });
+                }
+                return { createIndex: () => ({}) };
+              },
+              transaction: () => {
+                const tx: Record<string, unknown> = {
+                  oncomplete: null,
+                  onerror: null,
+                  onabort: null,
+                  error: null,
+                  abort: () => {
+                    queueMicrotask(() => (tx.onabort as (() => void) | undefined)?.());
+                  },
+                  objectStore: (storeName: string) => {
+                    const store = stores.get(storeName);
+                    if (!store) throw new Error(`Missing store ${storeName}`);
+                    const keyPath = store.keyPath;
+                    return {
+                      indexNames: { contains: () => false },
+                      get: (key: string) => makeReq(() => store.rows.get(key)),
+                      getAll: () => makeReq(() => Array.from(store.rows.values())),
+                      count: () => makeReq(() => store.rows.size),
+                      put: (value: Record<string, unknown>) => {
+                        const key = String(value[keyPath]);
+                        store.rows.set(key, { ...value });
+                        return makeReq(() => key);
+                      },
+                      delete: (key: string) => {
+                        store.rows.delete(key);
+                        return makeReq(() => undefined);
+                      },
+                      clear: () => {
+                        store.rows.clear();
+                        return makeReq(() => undefined);
+                      },
+                    };
+                  },
+                };
+                setTimeout(() => (tx.oncomplete as (() => void) | undefined)?.(), 0);
+                return tx;
+              },
+              close: () => {},
+            };
+            openReq.result = db;
+            if (stores.size === 0) {
+              (openReq.onupgradeneeded as (() => void) | undefined)?.();
+            }
+            (openReq.onsuccess as (() => void) | undefined)?.();
+          });
+          return openReq as unknown as IDBOpenDBRequest;
+        },
+      } as unknown as IDBFactory;
+    };
+
+    const adapters = [
+      {
+        name: "MemoryStorage",
+        storage: new MemoryStorage({ clientId: "p0-1-mem" }),
+      },
+      {
+        name: "IndexedDBStorage",
+        storage: new IndexedDBStorage({
+          indexedDB: makeFakeIdbFactory(),
+          clientId: "p0-1-idb",
+        }),
+      },
+    ] as const;
+
+    const makeSatWs = (
+      id: string,
+      overrides: Partial<{ updated_at: number; seq: number }> = {},
+    ) => ({
+      id,
+      title: `卫星 ${id}`,
+      summary: "",
+      x: 100,
+      y: 100,
+      theme_token: "paper" as const,
+      pinned: 0,
+      viewport_json: "{}",
+      created_at: DEMO_SEED_TIMESTAMP,
+      updated_at: overrides.updated_at ?? DEMO_SEED_TIMESTAMP,
+      deleted_at: null,
+      seq: overrides.seq ?? 0,
+    });
+
+    const makeSatNode = (
+      wsId: string,
+      id: string,
+      overrides: Partial<{ updated_at: number; deleted_at: number | null; seq: number }> = {},
+    ) => ({
+      id,
+      workspace_id: wsId,
+      kind: "note" as const,
+      parent_id: null,
+      x: 0,
+      y: 0,
+      width: 340,
+      height: null,
+      title: "笔记",
+      prompt: "",
+      content: "内容",
+      summary: "内容",
+      source_selection_json: null,
+      timeline_json: null,
+      ai_meta_json: null,
+      collapsed: 0,
+      created_at: DEMO_SEED_TIMESTAMP,
+      updated_at: overrides.updated_at ?? DEMO_SEED_TIMESTAMP,
+      deleted_at: overrides.deleted_at ?? null,
+      seq: overrides.seq ?? 0,
+    });
+
+    const makeSatEdge = (
+      wsId: string,
+      id: string,
+      overrides: Partial<{ updated_at: number; seq: number }> = {},
+    ) => ({
+      id,
+      workspace_id: wsId,
+      source_node_id: `${wsId}-root`,
+      target_node_id: `${wsId}-b1`,
+      kind: "branch" as const,
+      label: "",
+      created_at: DEMO_SEED_TIMESTAMP,
+      updated_at: overrides.updated_at ?? DEMO_SEED_TIMESTAMP,
+      deleted_at: null,
+      seq: overrides.seq ?? 0,
+    });
+
+    for (const { storage } of adapters) {
+      // 1. Completely untouched pure-local satellite ws-0-0 (seq=0, preset node/edge/link) -> MUST be physically purged!
+      await storage.putEntity("workspaces", makeSatWs("ws-0-0"), { skipOutbox: true });
+      await storage.putEntity("nodes", makeSatNode("ws-0-0", "ws-0-0-root"), { skipOutbox: true });
+      await storage.putEntity("edges", makeSatEdge("ws-0-0", "ws-0-0-e1"), { skipOutbox: true });
+      await storage.putEntity(
+        "workspace_links",
+        {
+          id: "link-ws-hub-0-ws-0-0",
+          source_workspace_id: "ws-hub-0",
+          target_workspace_id: "ws-0-0",
+          label: "",
+          weight: 1,
+          created_at: DEMO_SEED_TIMESTAMP,
+          updated_at: DEMO_SEED_TIMESTAMP,
+          deleted_at: null,
+          seq: 0,
+        },
+        { skipOutbox: true },
+      );
+      await storage.putEntity(
+        "workspace_links",
+        {
+          id: "weak-link-0",
+          source_workspace_id: "ws-hub-0",
+          target_workspace_id: "ws-hub-1",
+          label: "",
+          weight: 0.45,
+          created_at: DEMO_SEED_TIMESTAMP,
+          updated_at: DEMO_SEED_TIMESTAMP,
+          deleted_at: null,
+          seq: 0,
+        },
+        { skipOutbox: true },
+      );
+
+      // 2. Satellite ws-0-1: untouched workspace row, BUT contains a user-edited node -> MUST be preserved intact!
+      await storage.putEntity("workspaces", makeSatWs("ws-0-1"), { skipOutbox: true });
+      await storage.putEntity(
+        "nodes",
+        makeSatNode("ws-0-1", "ws-0-1-n1", { updated_at: DEMO_SEED_TIMESTAMP + 10_000 }),
+        { skipOutbox: true },
+      );
+      await storage.putEntity(
+        "workspace_links",
+        {
+          id: "link-ws-hub-0-ws-0-1",
+          source_workspace_id: "ws-hub-0",
+          target_workspace_id: "ws-0-1",
+          label: "",
+          weight: 1,
+          created_at: DEMO_SEED_TIMESTAMP,
+          updated_at: DEMO_SEED_TIMESTAMP,
+          deleted_at: null,
+          seq: 0,
+        },
+        { skipOutbox: true },
+      );
+
+      // 3. Satellite ws-0-2: untouched workspace row, BUT contains a non-preset user-created note ID -> MUST be preserved intact!
+      await storage.putEntity("workspaces", makeSatWs("ws-0-2"), { skipOutbox: true });
+      await storage.putEntity("nodes", makeSatNode("ws-0-2", "note_user_custom_1"), {
+        skipOutbox: true,
+      });
+
+      // 4. Satellite ws-0-3: untouched workspace row, BUT contains a cloud-synced edge (seq > 0) -> MUST be preserved intact!
+      await storage.putEntity("workspaces", makeSatWs("ws-0-3"), { skipOutbox: true });
+      await storage.putEntity("edges", makeSatEdge("ws-0-3", "ws-0-3-e1", { seq: 15 }), {
+        skipOutbox: true,
+      });
+
+      // 5. Satellite ws-0-4: untouched workspace row, BUT workspace itself has seq > 0 -> MUST be preserved intact!
+      await storage.putEntity("workspaces", makeSatWs("ws-0-4", { seq: 8 }), { skipOutbox: true });
+
+      expect(await storage.countOutbox()).toBe(0);
+
+      const purgedCount = await migrateLegacyDemoSatellites(storage);
+      // ws-0-0 + ws-0-0-root + ws-0-0-e1 + link-ws-hub-0-ws-0-0 + weak-link-0 = 5 physical purges
+      expect(purgedCount).toBe(5);
+
+      // ZERO outbox entries & ZERO tombstones written!
+      expect(await storage.countOutbox()).toBe(0);
+      expect(await storage.getEntity("workspaces", "ws-0-0")).toBeNull();
+      expect(await storage.getEntity("nodes", "ws-0-0-root")).toBeNull();
+      expect(await storage.getEntity("edges", "ws-0-0-e1")).toBeNull();
+      expect(await storage.getEntity("workspace_links", "link-ws-hub-0-ws-0-0")).toBeNull();
+      expect(await storage.getEntity("workspace_links", "weak-link-0")).toBeNull();
+
+      const allWsWithDeleted = await storage.listEntities("workspaces", { includeDeleted: true });
+      expect(allWsWithDeleted.some((w) => w.deleted_at !== null)).toBe(false);
+
+      // All 4 user-touched / cloud-synced satellites and their contents & links are preserved intact!
+      expect((await storage.getEntity("workspaces", "ws-0-1"))?.deleted_at).toBeNull();
+      expect((await storage.getEntity("nodes", "ws-0-1-n1"))?.deleted_at).toBeNull();
+      expect(
+        (await storage.getEntity("workspace_links", "link-ws-hub-0-ws-0-1"))?.deleted_at,
+      ).toBeNull();
+      expect((await storage.getEntity("workspaces", "ws-0-2"))?.deleted_at).toBeNull();
+      expect((await storage.getEntity("nodes", "note_user_custom_1"))?.deleted_at).toBeNull();
+      expect((await storage.getEntity("workspaces", "ws-0-3"))?.deleted_at).toBeNull();
+      expect((await storage.getEntity("edges", "ws-0-3-e1"))?.deleted_at).toBeNull();
+      expect((await storage.getEntity("workspaces", "ws-0-4"))?.deleted_at).toBeNull();
+
+      await storage.close();
+    }
   });
 });

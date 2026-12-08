@@ -1167,10 +1167,10 @@ describe("PR #6 Round 2 regression suite (5 P0 + 9 P1 + P2)", () => {
     const branchCard = document.querySelector(`[data-node-id="${createdBranchId}"]`) as HTMLElement;
     expect(branchCard.textContent).toContain("展开思考过程");
 
-    // [P1-6] Switch model to Fast Model via ··· -> 切换模型 submenu (which produces NO thinking) -> stale thinking MUST clear!
+    // [P1-6] Switch model to Fast Model via ··· -> 换模型 submenu (which produces NO thinking) -> stale thinking MUST clear!
     openCardMoreMenu(branchCard);
     const switchModelBtn = Array.from(branchCard.querySelectorAll('[role="menuitem"]')).find((b) =>
-      b.textContent?.includes("切换模型"),
+      b.textContent?.includes("换模型"),
     );
     expect(switchModelBtn).toBeTruthy();
     fireEvent.click(switchModelBtn as HTMLButtonElement);

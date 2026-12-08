@@ -13,6 +13,7 @@ import {
   filterEntityMatchesOptions,
   isLocalOnlyProviderProfile,
   type ListEntitiesOptions,
+  type LocalEntityPurgeTarget,
   type LocalSecretRecord,
   makeOutboxKey,
   type OutboxAck,
@@ -156,6 +157,19 @@ export class MemoryStorage implements StorageAdapter {
         now: deleteStamp,
       },
     );
+  }
+
+  async purgeLocalEntities(targets: readonly LocalEntityPurgeTarget[]): Promise<number> {
+    let purged = 0;
+    for (const target of targets) {
+      const table = this.#entities[target.entity] as Map<string, SyncEntityRecord>;
+      const existed = table.delete(target.id);
+      this.#outbox.delete(makeOutboxKey(target.entity, target.id));
+      if (existed) {
+        purged += 1;
+      }
+    }
+    return purged;
   }
 
   async getLocalSecret(profileId: string): Promise<string | null> {

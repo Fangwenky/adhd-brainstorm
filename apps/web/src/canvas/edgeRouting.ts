@@ -53,13 +53,37 @@ export interface RoutedEdge {
   readonly hasSourceAnchorDot: boolean;
 }
 
+export interface EdgeRoutingCache {
+  signature: string;
+  routed: RoutedEdge[];
+  recomputeCount: number;
+}
+
+export function createEdgeRoutingCache(): EdgeRoutingCache {
+  return {
+    signature: "\u0000UNSET",
+    routed: [],
+    recomputeCount: 0,
+  };
+}
+
 export interface RouteBatchOptions {
   readonly cardsById: ReadonlyMap<string, RectBox>;
+  /**
+   * Optional un-drifted base card rects (e.g., Home Atlas without ±1.5px breathing drift).
+   * When provided, side-pair selection is evaluated against `baseCardsById` so breathing
+   * drift can NEVER oscillate edge side choices, while final curves anchor cleanly onto `cardsById`.
+   */
+  readonly baseCardsById?: ReadonlyMap<string, RectBox>;
   readonly edges: readonly RouteEdgeInput[];
-  /** Previously chosen sides per edge id (mutated in-place or read for drag hysteresis). */
+  /** Previously chosen sides per edge id (read for drag/zoom/drift hysteresis). */
   readonly previousSides?: ReadonlyMap<string, SidePair>;
   /** Card id currently being dragged (enables 20% hysteresis to prevent side jitter). */
   readonly draggingCardId?: string | null;
+  /** When true (e.g., during camera zoom or drift), applies 20% side hysteresis to all edges. */
+  readonly preserveSidesHysteresis?: boolean;
+  /** Optional static-frame cache so identical rect + edge signatures perform 0 recomputation. */
+  readonly cache?: EdgeRoutingCache;
   /** Zoom-invariant corner clearance margin in pixels added to card border radius (default 8). */
   readonly cornerMarginPx?: number;
 }
@@ -269,27 +293,84 @@ function segmentsProperlyIntersect(
   return t > 0.02 && t < 0.98 && u > 0.02 && u < 0.98;
 }
 
-function samplePolyline(c: CubicBezier, segments = 10): Array<readonly [number, number]> {
-  const pts: Array<readonly [number, number]> = [];
-  for (let i = 0; i <= segments; i += 1) {
-    pts.push(evalBezier(c, i / segments));
-  }
-  return pts;
+interface PolylineWithBounds {
+  readonly points: readonly (readonly [number, number])[];
+  readonly minX: number;
+  readonly minY: number;
+  readonly maxX: number;
+  readonly maxY: number;
 }
 
-function countPolylineCrossings(
-  polyA: readonly (readonly [number, number])[],
-  polyB: readonly (readonly [number, number])[],
+function computePolylineBounds(points: readonly (readonly [number, number])[]): PolylineWithBounds {
+  let minX = Infinity;
+  let minY = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+  for (const pt of points) {
+    if (pt[0] < minX) minX = pt[0];
+    if (pt[0] > maxX) maxX = pt[0];
+    if (pt[1] < minY) minY = pt[1];
+    if (pt[1] > maxY) maxY = pt[1];
+  }
+  return { points, minX, minY, maxX, maxY };
+}
+
+function samplePolyline(c: CubicBezier, segments = 10): PolylineWithBounds {
+  const points: Array<readonly [number, number]> = [];
+  let minX = Infinity;
+  let minY = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+  for (let i = 0; i <= segments; i += 1) {
+    const pt = evalBezier(c, i / segments);
+    points.push(pt);
+    if (pt[0] < minX) minX = pt[0];
+    if (pt[0] > maxX) maxX = pt[0];
+    if (pt[1] < minY) minY = pt[1];
+    if (pt[1] > maxY) maxY = pt[1];
+  }
+  return { points, minX, minY, maxX, maxY };
+}
+
+function countPolylineCrossingsBounded(
+  polyA: Readonly<PolylineWithBounds>,
+  polyB: Readonly<PolylineWithBounds>,
 ): number {
+  // Fast polyline-level AABB rejection before any segment math.
+  if (
+    polyA.maxX < polyB.minX ||
+    polyB.maxX < polyA.minX ||
+    polyA.maxY < polyB.minY ||
+    polyB.maxY < polyA.minY
+  ) {
+    return 0;
+  }
+
   let crossings = 0;
-  for (let i = 0; i < polyA.length - 1; i += 1) {
-    const a0 = polyA[i];
-    const a1 = polyA[i + 1];
+  const ptsA = polyA.points;
+  const ptsB = polyB.points;
+  for (let i = 0; i < ptsA.length - 1; i += 1) {
+    const a0 = ptsA[i];
+    const a1 = ptsA[i + 1];
     if (!a0 || !a1) continue;
-    for (let j = 0; j < polyB.length - 1; j += 1) {
-      const b0 = polyB[j];
-      const b1 = polyB[j + 1];
+    const aMinX = Math.min(a0[0], a1[0]);
+    const aMaxX = Math.max(a0[0], a1[0]);
+    const aMinY = Math.min(a0[1], a1[1]);
+    const aMaxY = Math.max(a0[1], a1[1]);
+    if (aMaxX < polyB.minX || polyB.maxX < aMinX || aMaxY < polyB.minY || polyB.maxY < aMinY) {
+      continue;
+    }
+    for (let j = 0; j < ptsB.length - 1; j += 1) {
+      const b0 = ptsB[j];
+      const b1 = ptsB[j + 1];
       if (!b0 || !b1) continue;
+      // Fast segment-level AABB rejection before cross-product intersection math.
+      const bMinX = Math.min(b0[0], b1[0]);
+      const bMaxX = Math.max(b0[0], b1[0]);
+      if (aMaxX < bMinX || bMaxX < aMinX) continue;
+      const bMinY = Math.min(b0[1], b1[1]);
+      const bMaxY = Math.max(b0[1], b1[1]);
+      if (aMaxY < bMinY || bMaxY < aMinY) continue;
       if (segmentsProperlyIntersect(a0[0], a0[1], a1[0], a1[1], b0[0], b0[1], b1[0], b1[1])) {
         crossings += 1;
       }
@@ -298,14 +379,24 @@ function countPolylineCrossings(
   return crossings;
 }
 
+export function countPolylineCrossings(
+  polyA: readonly (readonly [number, number])[],
+  polyB: readonly (readonly [number, number])[],
+): number {
+  if (polyA.length < 2 || polyB.length < 2) {
+    return 0;
+  }
+  return countPolylineCrossingsBounded(computePolylineBounds(polyA), computePolylineBounds(polyB));
+}
+
 function evaluateCandidateCost(
   a: AnchorPoint,
   b: AnchorPoint,
   curve: CubicBezier,
   others: readonly RectBox[],
-  existingPolylines: readonly (readonly (readonly [number, number])[])[],
+  existingPolylines: readonly PolylineWithBounds[],
   isPrimaryPair: boolean,
-): { cost: number; polyline: Array<readonly [number, number]> } {
+): { cost: number; polyline: PolylineWithBounds } {
   let cost = Math.hypot(b.x - a.x, b.y - a.y);
 
   // Back-facing penalty (+500 each end)
@@ -330,7 +421,7 @@ function evaluateCandidateCost(
   const polyline = samplePolyline(curve, 10);
   if (existingPolylines.length > 0) {
     for (const otherPoly of existingPolylines) {
-      const hits = countPolylineCrossings(polyline, otherPoly);
+      const hits = countPolylineCrossingsBounded(polyline, otherPoly);
       if (hits > 0) {
         cost += hits * 300;
       }
@@ -344,64 +435,163 @@ function evaluateCandidateCost(
   return { cost, polyline };
 }
 
+function quantizePx(value: number): number {
+  return Math.round(value * 20);
+}
+
+function buildRoutingSignature(options: RouteBatchOptions): string {
+  const {
+    cardsById,
+    baseCardsById,
+    edges,
+    draggingCardId = null,
+    preserveSidesHysteresis = false,
+    cornerMarginPx = 8,
+  } = options;
+
+  let sig = `${draggingCardId ?? ""}|${preserveSidesHysteresis ? 1 : 0}|${quantizePx(cornerMarginPx)}|`;
+  for (const r of cardsById.values()) {
+    sig += `${r.id}:${quantizePx(r.x)},${quantizePx(r.y)},${quantizePx(r.w)},${quantizePx(r.h)},${quantizePx(r.r)};`;
+  }
+  if (baseCardsById) {
+    sig += "#B|";
+    for (const r of baseCardsById.values()) {
+      sig += `${r.id}:${quantizePx(r.x)},${quantizePx(r.y)},${quantizePx(r.w)},${quantizePx(r.h)},${quantizePx(r.r)};`;
+    }
+  }
+  sig += "#E|";
+  for (const e of edges) {
+    sig += `${e.id}:${e.sourceId}->${e.targetId}:${e.sourceAnchorScreenY !== undefined ? quantizePx(e.sourceAnchorScreenY) : ""};`;
+  }
+  return sig;
+}
+
 /**
  * Plans auto-side perpendicular Bezier curves for a batch of edges (longest first),
  * scoring by length, outward alignment, third-card avoidance, and edge crossing avoidance.
  *
- * Applies 20% hysteresis while dragging a card so endpoints do not oscillate rapidly
- * between adjacent sides (Designer spec §4.4).
+ * Applies 20% hysteresis while dragging a card (or during zoom/drift when `preserveSidesHysteresis`
+ * is enabled) and evaluates side selection against `baseCardsById` when supplied so endpoints
+ * never oscillate between adjacent sides (Designer spec §4.4).
  */
 export function routeEdgesBatch(options: RouteBatchOptions): RoutedEdge[] {
-  const { cardsById, edges, previousSides, draggingCardId = null, cornerMarginPx = 8 } = options;
+  const {
+    cardsById,
+    baseCardsById,
+    edges,
+    previousSides,
+    draggingCardId = null,
+    preserveSidesHysteresis = false,
+    cache,
+    cornerMarginPx = 8,
+  } = options;
 
-  const allCards = Array.from(cardsById.values());
+  if (cache) {
+    const signature = buildRoutingSignature(options);
+    if (cache.signature === signature) {
+      return cache.routed;
+    }
+    const computed = routeEdgesBatchUncached(
+      cardsById,
+      baseCardsById,
+      edges,
+      previousSides,
+      draggingCardId,
+      preserveSidesHysteresis,
+      cornerMarginPx,
+    );
+    cache.signature = signature;
+    cache.routed = computed;
+    cache.recomputeCount += 1;
+    return computed;
+  }
+
+  return routeEdgesBatchUncached(
+    cardsById,
+    baseCardsById,
+    edges,
+    previousSides,
+    draggingCardId,
+    preserveSidesHysteresis,
+    cornerMarginPx,
+  );
+}
+
+function routeEdgesBatchUncached(
+  cardsById: ReadonlyMap<string, RectBox>,
+  baseCardsById: ReadonlyMap<string, RectBox> | undefined,
+  edges: readonly RouteEdgeInput[],
+  previousSides: ReadonlyMap<string, SidePair> | undefined,
+  draggingCardId: string | null,
+  preserveSidesHysteresis: boolean,
+  cornerMarginPx: number,
+): RoutedEdge[] {
+  const sideCardsMap = baseCardsById ?? cardsById;
+  const allSideCards = Array.from(sideCardsMap.values());
 
   // Sort edges longest-to-shortest center distance for deterministic crossing avoidance
   const ordered = edges
     .map((edge, originalIndex) => {
-      const ra = cardsById.get(edge.sourceId);
-      const rb = cardsById.get(edge.targetId);
-      if (!ra || !rb) {
+      const raRender = cardsById.get(edge.sourceId);
+      const rbRender = cardsById.get(edge.targetId);
+      const raSide = sideCardsMap.get(edge.sourceId) ?? raRender;
+      const rbSide = sideCardsMap.get(edge.targetId) ?? rbRender;
+      if (!raRender || !rbRender || !raSide || !rbSide) {
         return null;
       }
-      const ax = ra.x + ra.w / 2;
-      const ay = ra.y + ra.h / 2;
-      const bx = rb.x + rb.w / 2;
-      const by = rb.y + rb.h / 2;
+      const ax = raSide.x + raSide.w / 2;
+      const ay = raSide.y + raSide.h / 2;
+      const bx = rbSide.x + rbSide.w / 2;
+      const by = rbSide.y + rbSide.h / 2;
       return {
         edge,
         originalIndex,
-        ra,
-        rb,
-        ca: [ax, ay] as const,
-        cb: [bx, by] as const,
+        raRender,
+        rbRender,
+        raSide,
+        rbSide,
+        caSide: [ax, ay] as const,
+        cbSide: [bx, by] as const,
+        caRender: [raRender.x + raRender.w / 2, raRender.y + raRender.h / 2] as const,
+        cbRender: [rbRender.x + rbRender.w / 2, rbRender.y + rbRender.h / 2] as const,
         centerDist: Math.hypot(bx - ax, by - ay),
       };
     })
     .filter((item): item is NonNullable<typeof item> => item !== null)
     .sort((a, b) => b.centerDist - a.centerDist);
 
-  const plannedPolylines: Array<Array<readonly [number, number]>> = [];
+  const plannedPolylines: PolylineWithBounds[] = [];
   const resultsByOriginalIndex = new Map<number, RoutedEdge>();
 
   for (const item of ordered) {
-    const { edge, originalIndex, ra, rb, ca, cb } = item;
-    const sa = facingSides(cb[0] - ca[0], cb[1] - ca[1]);
-    const sb = facingSides(ca[0] - cb[0], ca[1] - cb[1]);
-    const others = allCards.filter((c) => c.id !== ra.id && c.id !== rb.id);
+    const {
+      edge,
+      originalIndex,
+      raRender,
+      rbRender,
+      raSide,
+      rbSide,
+      caSide,
+      cbSide,
+      caRender,
+      cbRender,
+    } = item;
+    const sa = facingSides(cbSide[0] - caSide[0], cbSide[1] - caSide[1]);
+    const sb = facingSides(caSide[0] - cbSide[0], caSide[1] - cbSide[1]);
+    const others = allSideCards.filter((c) => c.id !== raSide.id && c.id !== rbSide.id);
 
     const buildCandidate = (s1: CardSide, s2: CardSide) => {
       const useSourceOverride =
         edge.sourceAnchorScreenY !== undefined && (s1 === "l" || s1 === "r");
       const a = sideAnchor(
-        ra,
+        raSide,
         s1,
-        cb[0],
-        cb[1],
+        cbSide[0],
+        cbSide[1],
         cornerMarginPx,
         useSourceOverride ? edge.sourceAnchorScreenY : undefined,
       );
-      const b = sideAnchor(rb, s2, ca[0], ca[1], cornerMarginPx);
+      const b = sideAnchor(rbSide, s2, caSide[0], caSide[1], cornerMarginPx);
       const curve = buildPerpendicularBezier(a, b);
       const { cost, polyline } = evaluateCandidateCost(
         a,
@@ -432,14 +622,14 @@ export function routeEdgesBatch(options: RouteBatchOptions): RoutedEdge[] {
 
     if (!best) continue;
 
-    // Drag hysteresis: keep previous sides while a card is dragged unless prevCost > 1.2 * bestCost
+    // 20% hysteresis while dragging a card OR during camera zoom/drift
     let chosen = best;
     const prev = previousSides?.get(edge.id);
-    if (
-      prev &&
-      draggingCardId !== null &&
-      (draggingCardId === edge.sourceId || draggingCardId === edge.targetId)
-    ) {
+    const applyHysteresis =
+      preserveSidesHysteresis ||
+      (draggingCardId !== null &&
+        (draggingCardId === edge.sourceId || draggingCardId === edge.targetId));
+    if (prev && applyHysteresis) {
       const prevCandidate = buildCandidate(prev[0], prev[1]);
       if (prevCandidate.cost <= best.cost * 1.2) {
         chosen = prevCandidate;
@@ -447,16 +637,42 @@ export function routeEdgesBatch(options: RouteBatchOptions): RoutedEdge[] {
     }
 
     plannedPolylines.push(chosen.polyline);
-    const mid = bezierMidpoint(chosen.curve);
+
+    // If baseCardsById differed from rendered cardsById (e.g., ±1.5px Atlas breathing drift),
+    // re-anchor the chosen sides cleanly onto the rendered card rects without re-selecting sides.
+    let finalCurve = chosen.curve;
+    if (baseCardsById && (raRender !== raSide || rbRender !== rbSide)) {
+      const useSourceOverride =
+        edge.sourceAnchorScreenY !== undefined &&
+        (chosen.sides[0] === "l" || chosen.sides[0] === "r");
+      const aRender = sideAnchor(
+        raRender,
+        chosen.sides[0],
+        cbRender[0],
+        cbRender[1],
+        cornerMarginPx,
+        useSourceOverride ? edge.sourceAnchorScreenY : undefined,
+      );
+      const bRender = sideAnchor(
+        rbRender,
+        chosen.sides[1],
+        caRender[0],
+        caRender[1],
+        cornerMarginPx,
+      );
+      finalCurve = buildPerpendicularBezier(aRender, bRender);
+    }
+
+    const mid = bezierMidpoint(finalCurve);
     resultsByOriginalIndex.set(originalIndex, {
       id: edge.id,
       sourceId: edge.sourceId,
       targetId: edge.targetId,
       sides: chosen.sides,
-      curve: chosen.curve,
+      curve: finalCurve,
       mid,
-      start: [chosen.curve[0], chosen.curve[1]],
-      end: [chosen.curve[6], chosen.curve[7]],
+      start: [finalCurve[0], finalCurve[1]],
+      end: [finalCurve[6], finalCurve[7]],
       hasSourceAnchorDot: chosen.hasSourceAnchorDot,
     });
   }

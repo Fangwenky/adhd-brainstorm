@@ -208,25 +208,37 @@ body.is-edge-linking * {
   z-index: 22;
 }
 
+/* Real 28×28px interactive hit box (14px radius) wrapping visible 20×20px solid circle */
 .edge-disconnect-btn {
   position: fixed;
-  width: var(--x-size);
-  height: var(--x-size);
-  margin: calc(var(--x-size) / -2) 0 0 calc(var(--x-size) / -2);
+  width: calc(var(--x-hit) * 2);
+  height: calc(var(--x-hit) * 2);
+  margin: calc(var(--x-hit) * -1) 0 0 calc(var(--x-hit) * -1);
   padding: 0;
   border: 0;
   border-radius: 50%;
-  background: var(--ink-1);
-  box-shadow: 0 0 0 var(--x-halo) var(--surface-canvas);
+  background: transparent;
   display: none;
   z-index: 22;
   cursor: pointer;
-  transition: transform 0.1s ease;
 }
 
-/* Expand interactive hit area to 28px diameter (14px radius) while keeping 20px visual circle */
-.edge-disconnect-btn::before,
-.edge-disconnect-btn::after {
+.edge-disconnect-btn__circle {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  width: var(--x-size);
+  height: var(--x-size);
+  border-radius: 50%;
+  background: var(--ink-1);
+  box-shadow: 0 0 0 var(--x-halo) var(--surface-canvas);
+  transform: translate(-50%, -50%);
+  transition: transform 0.1s ease;
+  pointer-events: none;
+}
+
+.edge-disconnect-btn__circle::before,
+.edge-disconnect-btn__circle::after {
   content: "";
   position: absolute;
   left: 5.5px;
@@ -239,17 +251,17 @@ body.is-edge-linking * {
   pointer-events: none;
 }
 
-.edge-disconnect-btn::after {
+.edge-disconnect-btn__circle::after {
   transform: rotate(-45deg);
 }
 
-.edge-disconnect-btn.is-hovered {
-  transform: scale(1.1);
+.edge-disconnect-btn.is-hovered .edge-disconnect-btn__circle {
+  transform: translate(-50%, -50%) scale(1.1);
 }
 
 .edge-disconnect-btn:focus-visible {
   outline: 2px solid var(--ink-1);
-  outline-offset: 3px;
+  outline-offset: 2px;
 }
 
 .edge-undo-pill {
@@ -374,6 +386,10 @@ body.is-edge-linking * {
     var(--shadow-lift),
     inset 0 0 0 1px var(--line-4);
   z-index: 5;
+}
+
+.card.has-menu-open {
+  z-index: 40;
 }
 
 .card.is-error {
@@ -681,7 +697,7 @@ body.is-edge-linking * {
   font: 600 17px / 1.35 var(--font-ui);
   letter-spacing: -0.01em;
   margin: 0 0 6px;
-  padding: 0;
+  padding: 0 32px 0 0;
 }
 
 .note__body-input {
@@ -996,6 +1012,14 @@ body.is-edge-linking * {
   pointer-events: none;
 }
 
+.hud--lab-zoom {
+  right: 20px;
+  top: 18px;
+  font: 500 11px / 1 var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  color: var(--ink-3);
+}
+
 /* ===== ?lab=1 Tuning Panel ===== */
 
 .lab-panel {
@@ -1140,7 +1164,7 @@ body.is-edge-linking * {
 .reduced-motion .card,
 .reduced-motion .doc-card,
 .reduced-motion .card .card__foot,
-.reduced-motion .edge-disconnect-btn,
+.reduced-motion .edge-disconnect-btn .edge-disconnect-btn__circle,
 .reduced-motion .hud--overpull {
   transition: none;
 }
@@ -1149,7 +1173,7 @@ body.is-edge-linking * {
   .card,
   .doc-card,
   .card .card__foot,
-  .edge-disconnect-btn,
+  .edge-disconnect-btn .edge-disconnect-btn__circle,
   .hud--overpull {
     transition: none;
   }

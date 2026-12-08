@@ -19,8 +19,21 @@ export interface NoteCardProps {
   readonly onDragStart: (nodeId: string, event: PointerEvent<HTMLElement>) => void;
   readonly onUpdateNote: (nodeId: string, patch: { title?: string; content?: string }) => void;
   readonly onDeleteNode?: (nodeId: string) => void;
-  readonly onMenuOpenChange?: (open: boolean) => void;
+  readonly onMenuOpenChange?: (nodeId: string, open: boolean) => void;
   readonly onRegisterElement: (nodeId: string, element: HTMLDivElement | null) => void;
+}
+
+function isImeComposingEvent(e: {
+  readonly isComposing?: boolean;
+  readonly keyCode?: number;
+  readonly nativeEvent?: { readonly isComposing?: boolean; readonly keyCode?: number };
+}): boolean {
+  return Boolean(
+    e.isComposing ||
+      e.nativeEvent?.isComposing ||
+      e.keyCode === 229 ||
+      e.nativeEvent?.keyCode === 229,
+  );
 }
 
 export const NoteCard = memo(function NoteCard({
@@ -40,13 +53,11 @@ export const NoteCard = memo(function NoteCard({
   const menuWrapRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
-    onMenuOpenChange?.(menuOpen);
+    onMenuOpenChange?.(node.id, menuOpen);
     return () => {
-      if (menuOpen) {
-        onMenuOpenChange?.(false);
-      }
+      onMenuOpenChange?.(node.id, false);
     };
-  }, [menuOpen, onMenuOpenChange]);
+  }, [menuOpen, node.id, onMenuOpenChange]);
 
   useEffect(() => {
     if (!menuOpen) return;
@@ -56,6 +67,7 @@ export const NoteCard = memo(function NoteCard({
       }
     };
     const handleKey = (ev: KeyboardEvent) => {
+      if (isImeComposingEvent(ev)) return;
       if (ev.key === "Escape") {
         ev.stopPropagation();
         setMenuOpen(false);
@@ -179,6 +191,7 @@ export const NoteCard = memo(function NoteCard({
           onFocus={() => onFocusChange(node.id, true)}
           onBlur={() => onFocusChange(node.id, false)}
           onKeyDown={(e) => {
+            if (isImeComposingEvent(e)) return;
             if (e.key === "Escape") {
               e.stopPropagation();
               e.currentTarget.blur();
@@ -194,6 +207,7 @@ export const NoteCard = memo(function NoteCard({
           onFocus={() => onFocusChange(node.id, true)}
           onBlur={() => onFocusChange(node.id, false)}
           onKeyDown={(e) => {
+            if (isImeComposingEvent(e)) return;
             if (e.key === "Escape") {
               e.stopPropagation();
               e.currentTarget.blur();

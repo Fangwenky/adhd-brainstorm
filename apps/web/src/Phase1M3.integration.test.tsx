@@ -323,12 +323,12 @@ describe("Phase 1 M3 UI end-to-end integration", () => {
     fireEvent.click(toggleThinkingBtn as HTMLButtonElement);
     expect(screen.getByText("先分析核心变量再归纳。")).toBeTruthy();
 
-    // Switch model on aborted branch 1 to DeepSeek Reasoner via ··· -> 切换模型 submenu and verify regeneration preserves original prompt!
+    // Switch model on aborted branch 1 to DeepSeek Reasoner via ··· -> 换模型 submenu and verify regeneration preserves original prompt!
     expect(branch1Card).toBeTruthy();
     openCardMoreMenu(branch1Card as HTMLElement);
     const switchModelItem = Array.from(
       branch1Card?.querySelectorAll('[role="menuitem"]') ?? [],
-    ).find((b) => b.textContent?.includes("切换模型"));
+    ).find((b) => b.textContent?.includes("换模型"));
     expect(switchModelItem).toBeTruthy();
     fireEvent.click(switchModelItem as HTMLButtonElement);
     const deepseekItem = Array.from(branch1Card?.querySelectorAll('[role="menuitem"]') ?? []).find(
@@ -640,7 +640,7 @@ describe("Phase 1 M3 UI end-to-end integration", () => {
     });
   });
 
-  it("connects workspace cards via unified edge-connect: acyclic persists as branch and cyclic gracefully downgrades to cross_link", async () => {
+  it("connects workspace cards via unified edge-connect: manual connections ALWAYS persist as cross_link (never branch)", async () => {
     const storage = new MemoryStorage();
     render(
       <App initialWorkspaceId="ws-hub-0" storage={storage} fetchImpl={createOfflineFetch()} />,
@@ -718,16 +718,29 @@ describe("Phase 1 M3 UI end-to-end integration", () => {
     });
     expect(screen.queryByRole("alert")).toBeNull();
 
-    // 2. Acyclic B -> F MUST persist as kind: "branch"!
+    // 2. Acyclic B -> F MUST ALSO persist as kind: "cross_link" (Designer §4.6 / P1-10: manual connect never creates branch)
     await connectByEdgeDrag(cardB, cardF);
 
     await waitFor(async () => {
       const edges = await storage.listEntities("edges", { workspaceId: "ws-hub-0" });
       expect(
         edges.some(
-          (e) => e.kind === "branch" && e.source_node_id === "B" && e.target_node_id === "F",
+          (e) => e.kind === "cross_link" && e.source_node_id === "B" && e.target_node_id === "F",
         ),
       ).toBe(true);
+      expect(
+        edges.some(
+          (e) => e.kind === "branch" && e.source_node_id === "B" && e.target_node_id === "F",
+        ),
+      ).toBe(false);
     });
+
+    // 3. Re-connecting an already connected pair (F -> B in reverse) MUST deduplicate and NOT create a duplicate edge!
+    const countBeforeDup = (await storage.listEntities("edges", { workspaceId: "ws-hub-0" }))
+      .length;
+    await connectByEdgeDrag(cardF, cardB);
+    await new Promise((r) => setTimeout(r, 40));
+    const countAfterDup = (await storage.listEntities("edges", { workspaceId: "ws-hub-0" })).length;
+    expect(countAfterDup).toBe(countBeforeDup);
   });
 });

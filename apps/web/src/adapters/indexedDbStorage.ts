@@ -14,6 +14,7 @@ import {
   filterEntityMatchesOptions,
   isLocalOnlyProviderProfile,
   type ListEntitiesOptions,
+  type LocalEntityPurgeTarget,
   type LocalSecretRecord,
   makeOutboxKey,
   type OutboxAck,
@@ -328,6 +329,33 @@ export class IndexedDBStorage implements StorageAdapter {
         ? { ...prepared.outboxEntry, record: { ...prepared.outboxEntry.record } }
         : null,
     };
+  }
+
+  async purgeLocalEntities(targets: readonly LocalEntityPurgeTarget[]): Promise<number> {
+    if (targets.length === 0) {
+      return 0;
+    }
+    const db = await this.#openDb();
+    const involvedStores = new Set<string>([STORE_LOCAL_OUTBOX]);
+    for (const target of targets) {
+      involvedStores.add(target.entity);
+    }
+    const tx = db.transaction(Array.from(involvedStores), "readwrite");
+    const outboxStore = tx.objectStore(STORE_LOCAL_OUTBOX);
+    let purged = 0;
+    for (const target of targets) {
+      const entityStore = tx.objectStore(target.entity);
+      const existing = (await idbRequestToPromise(
+        entityStore.get(target.id) as IDBRequest<SyncEntityRecord | undefined>,
+      )) as SyncEntityRecord | undefined;
+      if (existing !== undefined) {
+        entityStore.delete(target.id);
+        purged += 1;
+      }
+      outboxStore.delete(makeOutboxKey(target.entity, target.id));
+    }
+    await idbTransactionDone(tx);
+    return purged;
   }
 
   async getLocalSecret(profileId: string): Promise<string | null> {

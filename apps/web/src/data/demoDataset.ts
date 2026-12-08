@@ -42,10 +42,10 @@ interface DemoDocSeed {
  */
 const DEMO_DOCUMENT_SEEDS: readonly DemoDocSeed[] = [
   { id: "ws-hub-0", title: "注意力与 ADHD", x: -430, y: -150, lastVisitedDaysAgo: 0 },
-  { id: "ws-hub-1", title: "2027 Q1 规划", x: 40, y: -250, lastVisitedDaysAgo: 2 },
-  { id: "ws-hub-2", title: "长文写作结构", x: 300, y: -40, lastVisitedDaysAgo: 5 },
-  { id: "ws-hub-3", title: "Rust 所有权", x: -330, y: 110, lastVisitedDaysAgo: 21 },
-  { id: "ws-hub-4", title: "量子计算入门", x: 60, y: 170, lastVisitedDaysAgo: 42 },
+  { id: "ws-hub-1", title: "Rust 所有权", x: -330, y: 110, lastVisitedDaysAgo: 21 },
+  { id: "ws-hub-2", title: "量子计算入门", x: 60, y: 170, lastVisitedDaysAgo: 42 },
+  { id: "ws-hub-3", title: "2027 Q1 规划", x: 40, y: -250, lastVisitedDaysAgo: 2 },
+  { id: "ws-hub-4", title: "长文写作结构", x: 300, y: -40, lastVisitedDaysAgo: 5 },
   { id: "ws-hub-5", title: "京都慢旅行", x: -120, y: -30, lastVisitedDaysAgo: 0, blank: true },
 ];
 
@@ -54,8 +54,8 @@ export const DEMO_WORKSPACE_AGE_DAYS: Readonly<Record<string, number>> = Object.
 );
 
 const DEMO_WORKSPACE_LINK_PAIRS: readonly (readonly [string, string])[] = [
-  ["ws-hub-0", "ws-hub-1"],
-  ["ws-hub-1", "ws-hub-2"],
+  ["ws-hub-0", "ws-hub-3"],
+  ["ws-hub-3", "ws-hub-4"],
 ];
 
 function buildAdhdWorkspaceContent(workspaceId: string): {

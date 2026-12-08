@@ -32,8 +32,21 @@ export interface TimelineTaskCardProps {
   readonly onUpdateTask?: (nodeId: string, taskId: string, patch: TimelineTaskEditPatch) => void;
   readonly onDeleteTask?: (nodeId: string, taskId: string) => void;
   readonly onDeleteNode?: (nodeId: string) => void;
-  readonly onMenuOpenChange?: (open: boolean) => void;
+  readonly onMenuOpenChange?: (nodeId: string, open: boolean) => void;
   readonly onRegisterElement: (nodeId: string, element: HTMLDivElement | null) => void;
+}
+
+function isImeComposingEvent(e: {
+  readonly isComposing?: boolean;
+  readonly keyCode?: number;
+  readonly nativeEvent?: { readonly isComposing?: boolean; readonly keyCode?: number };
+}): boolean {
+  return Boolean(
+    e.isComposing ||
+      e.nativeEvent?.isComposing ||
+      e.keyCode === 229 ||
+      e.nativeEvent?.keyCode === 229,
+  );
 }
 
 const STATUS_LABELS = {
@@ -70,15 +83,27 @@ export const TimelineTaskCard = memo(function TimelineTaskCard({
 
   const [menuOpen, setMenuOpen] = useState(false);
   const menuWrapRef = useRef<HTMLDivElement | null>(null);
+  const editTitleInputRef = useRef<HTMLInputElement | null>(null);
+  const addTaskInputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
-    onMenuOpenChange?.(menuOpen);
+    onMenuOpenChange?.(node.id, menuOpen);
     return () => {
-      if (menuOpen) {
-        onMenuOpenChange?.(false);
-      }
+      onMenuOpenChange?.(node.id, false);
     };
-  }, [menuOpen, onMenuOpenChange]);
+  }, [menuOpen, node.id, onMenuOpenChange]);
+
+  useEffect(() => {
+    if (editingTaskId !== null) {
+      editTitleInputRef.current?.focus();
+    }
+  }, [editingTaskId]);
+
+  useEffect(() => {
+    if (addingTask) {
+      addTaskInputRef.current?.focus();
+    }
+  }, [addingTask]);
 
   useEffect(() => {
     if (!menuOpen) return;
@@ -88,6 +113,7 @@ export const TimelineTaskCard = memo(function TimelineTaskCard({
       }
     };
     const handleKey = (ev: KeyboardEvent) => {
+      if (isImeComposingEvent(ev)) return;
       if (ev.key === "Escape") {
         ev.stopPropagation();
         setMenuOpen(false);
@@ -176,6 +202,7 @@ export const TimelineTaskCard = memo(function TimelineTaskCard({
         "card--timeline",
         selected ? "is-selected" : "",
         dragging ? "is-dragging" : "",
+        menuOpen ? "has-menu-open" : "",
       ]
         .filter(Boolean)
         .join(" ")}
@@ -282,11 +309,19 @@ export const TimelineTaskCard = memo(function TimelineTaskCard({
                     <button
                       type="button"
                       className="timeline__task-label"
-                      title="双击编辑任务"
+                      title="双击或按 Enter / F2 编辑任务"
                       onPointerDown={(e) => e.stopPropagation()}
                       onDoubleClick={(e) => {
                         e.stopPropagation();
                         if (onUpdateTask) {
+                          beginEditTask(item);
+                        }
+                      }}
+                      onKeyDown={(e) => {
+                        if (isImeComposingEvent(e)) return;
+                        if ((e.key === "Enter" || e.key === "F2") && onUpdateTask) {
+                          e.preventDefault();
+                          e.stopPropagation();
                           beginEditTask(item);
                         }
                       }}
@@ -336,6 +371,7 @@ export const TimelineTaskCard = memo(function TimelineTaskCard({
                     onSubmit={(e) => handleSaveEdit(e, item)}
                   >
                     <input
+                      ref={editTitleInputRef}
                       type="text"
                       className="timeline__inline-input"
                       aria-label="编辑任务标题"
@@ -344,6 +380,7 @@ export const TimelineTaskCard = memo(function TimelineTaskCard({
                       onBlur={() => onFocusChange?.(node.id, false)}
                       onChange={(e) => setEditTitle(e.target.value)}
                       onKeyDown={(e) => {
+                        if (isImeComposingEvent(e)) return;
                         if (e.key === "Escape") {
                           e.stopPropagation();
                           setEditingTaskId(null);
@@ -364,6 +401,7 @@ export const TimelineTaskCard = memo(function TimelineTaskCard({
                       onBlur={() => onFocusChange?.(node.id, false)}
                       onChange={(e) => setEditStartRatio(e.target.value)}
                       onKeyDown={(e) => {
+                        if (isImeComposingEvent(e)) return;
                         if (e.key === "Escape") {
                           e.stopPropagation();
                           setEditingTaskId(null);
@@ -384,6 +422,7 @@ export const TimelineTaskCard = memo(function TimelineTaskCard({
                       onBlur={() => onFocusChange?.(node.id, false)}
                       onChange={(e) => setEditEndRatio(e.target.value)}
                       onKeyDown={(e) => {
+                        if (isImeComposingEvent(e)) return;
                         if (e.key === "Escape") {
                           e.stopPropagation();
                           setEditingTaskId(null);
@@ -418,6 +457,7 @@ export const TimelineTaskCard = memo(function TimelineTaskCard({
             onSubmit={handleAddTaskSubmit}
           >
             <input
+              ref={addTaskInputRef}
               type="text"
               className="timeline__inline-input"
               aria-label="新任务标题"
@@ -427,6 +467,7 @@ export const TimelineTaskCard = memo(function TimelineTaskCard({
               onBlur={() => onFocusChange?.(node.id, false)}
               onChange={(e) => setNewTaskTitle(e.target.value)}
               onKeyDown={(e) => {
+                if (isImeComposingEvent(e)) return;
                 if (e.key === "Escape") {
                   e.stopPropagation();
                   setAddingTask(false);
@@ -447,6 +488,7 @@ export const TimelineTaskCard = memo(function TimelineTaskCard({
               onBlur={() => onFocusChange?.(node.id, false)}
               onChange={(e) => setNewStartRatio(e.target.value)}
               onKeyDown={(e) => {
+                if (isImeComposingEvent(e)) return;
                 if (e.key === "Escape") {
                   e.stopPropagation();
                   setAddingTask(false);
@@ -467,6 +509,7 @@ export const TimelineTaskCard = memo(function TimelineTaskCard({
               onBlur={() => onFocusChange?.(node.id, false)}
               onChange={(e) => setNewEndRatio(e.target.value)}
               onKeyDown={(e) => {
+                if (isImeComposingEvent(e)) return;
                 if (e.key === "Escape") {
                   e.stopPropagation();
                   setAddingTask(false);
