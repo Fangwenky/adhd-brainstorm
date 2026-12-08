@@ -71,4 +71,16 @@ describe("MockStreamEngine", () => {
     expect(finalUpdate?.content).toContain("| 维度 |");
     expect(finalUpdate?.content).toContain("```ts");
   });
+
+  it("[PR12 R2 P2-9] does not prematurely emit keyPointsSource: 'stream' while still in detecting phase", () => {
+    const engine = new MockStreamEngine(4);
+    engine.start("detect-node", "<!--POINTS-->\n- Point A\n<!--DETAIL-->\nBody");
+
+    // Tick 1 consumes "<!--" -> parser is still in "detecting" phase
+    const tick1 = engine.tick();
+    expect(tick1).toHaveLength(1);
+    expect(tick1[0]?.completed).toBe(false);
+    expect(tick1[0]?.keyPointsSource).toBeUndefined();
+    expect(tick1[0]?.keyPoints).toBeUndefined();
+  });
 });

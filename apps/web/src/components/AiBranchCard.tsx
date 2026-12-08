@@ -59,6 +59,21 @@ export interface AiBranchCardProps {
   readonly onRegisterElement: (nodeId: string, element: HTMLDivElement | null) => void;
 }
 
+function sliceUtf16Safe(text: string, maxChars: number): string {
+  if (maxChars <= 0) {
+    return "";
+  }
+  if (text.length <= maxChars) {
+    return text;
+  }
+  let end = maxChars;
+  const lastCode = text.charCodeAt(end - 1);
+  if (lastCode >= 0xd800 && lastCode <= 0xdbff) {
+    end -= 1;
+  }
+  return text.slice(0, end);
+}
+
 function isImeComposingEvent(e: {
   readonly isComposing?: boolean;
   readonly keyCode?: number;
@@ -113,6 +128,7 @@ export const AiBranchCard = memo(function AiBranchCard({
   const [menuOpen, setMenuOpen] = useState(false);
   const [modelSubmenuOpen, setModelSubmenuOpen] = useState(false);
   const copyTimerRef = useRef<number | null>(null);
+  const mountedRef = useRef(true);
   const menuWrapRef = useRef<HTMLDivElement | null>(null);
   const composerInputRef = useRef<HTMLTextAreaElement | null>(null);
   const promptEditorRef = useRef<HTMLTextAreaElement | null>(null);
@@ -161,15 +177,25 @@ export const AiBranchCard = memo(function AiBranchCard({
     }
   }, [editingKeyPoints]);
 
+  useEffect(() => {
+    if (isActiveRun) {
+      setEditingKeyPoints(false);
+    }
+  }, [isActiveRun]);
+
   const effectiveKeyPoints = useMemo(() => {
     if (node.aiMeta.keyPoints && node.aiMeta.keyPoints.length > 0) {
       return node.aiMeta.keyPoints;
+    }
+    // While expanded in fallback_raw streaming mode, avoid recomputing fallback points every delta tick.
+    if (!isCollapsed && isActiveRun) {
+      return [];
     }
     if (node.content.trim().length > 0) {
       return extractFallbackKeyPoints(node.content, 4);
     }
     return [];
-  }, [node.aiMeta.keyPoints, node.content]);
+  }, [isActiveRun, isCollapsed, node.aiMeta.keyPoints, node.content]);
 
   const keyedKeyPoints = useMemo(() => {
     const counts = new Map<string, number>();
@@ -241,7 +267,9 @@ export const AiBranchCard = memo(function AiBranchCard({
   }, [closeMenu, menuOpen]);
 
   useEffect(() => {
+    mountedRef.current = true;
     return () => {
+      mountedRef.current = false;
       if (copyTimerRef.current !== null) {
         window.clearTimeout(copyTimerRef.current);
         copyTimerRef.current = null;
@@ -249,18 +277,30 @@ export const AiBranchCard = memo(function AiBranchCard({
     };
   }, []);
 
-  const handleCopy = useCallback(() => {
-    if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
-      void navigator.clipboard.writeText(`${node.prompt}\n\n${node.content}`);
+  const handleCopy = useCallback(async () => {
+    if (typeof navigator === "undefined" || !navigator.clipboard?.writeText) {
+      return;
     }
-    setCopied(true);
-    if (copyTimerRef.current !== null) {
-      window.clearTimeout(copyTimerRef.current);
+    try {
+      await navigator.clipboard.writeText(`${node.prompt}\n\n${node.content}`);
+      if (!mountedRef.current) {
+        return;
+      }
+      setCopied(true);
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+      copyTimerRef.current = window.setTimeout(() => {
+        copyTimerRef.current = null;
+        if (mountedRef.current) {
+          setCopied(false);
+        }
+      }, 1200);
+    } catch {
+      if (mountedRef.current) {
+        setCopied(false);
+      }
     }
-    copyTimerRef.current = window.setTimeout(() => {
-      copyTimerRef.current = null;
-      setCopied(false);
-    }, 1200);
   }, [node.content, node.prompt]);
 
   // Card keyboard shortcuts when selected and not typing in an input (Spec §5.1)
@@ -285,7 +325,7 @@ export const AiBranchCard = memo(function AiBranchCard({
         const sel = window.getSelection();
         if (!sel || sel.isCollapsed || sel.toString().trim().length === 0) {
           e.preventDefault();
-          handleCopy();
+          void handleCopy();
         }
         return;
       }
@@ -377,6 +417,7 @@ export const AiBranchCard = memo(function AiBranchCard({
       return;
     }
     setEditingPrompt(false);
+    setEditingKeyPoints(false);
     onFocusChange(node.id, false);
     onResendPrompt(node.id, trimmed);
   }, [editedPrompt, node.id, onFocusChange, onResendPrompt]);
@@ -413,7 +454,7 @@ export const AiBranchCard = memo(function AiBranchCard({
       .map((line) => line.replace(/^[-*+•]\s*/, "").trim())
       .filter((line) => line.length > 0)
       .slice(0, AI_META_BOUNDS.maxKeyPoints)
-      .map((line) => line.slice(0, AI_META_BOUNDS.maxKeyPointChars));
+      .map((line) => sliceUtf16Safe(line, AI_META_BOUNDS.maxKeyPointChars));
     onUpdateKeyPoints(node.id, nextPoints);
     setEditingKeyPoints(false);
     onFocusChange(node.id, false);
@@ -704,14 +745,14 @@ export const AiBranchCard = memo(function AiBranchCard({
             <button
               type="button"
               className="card__expand-toggle"
-              disabled={isActiveRun && answerCharCount === 0}
+              disabled={isActiveRun}
               onPointerDown={(e) => e.stopPropagation()}
               onClick={(e) => {
                 e.stopPropagation();
                 setCollapsedState(false);
               }}
             >
-              {isActiveRun && answerCharCount === 0
+              {isActiveRun
                 ? "完整回答生成中…"
                 : `展开完整回答 · ${answerCharCount.toLocaleString("en-US")} 字`}
             </button>
@@ -918,7 +959,7 @@ export const AiBranchCard = memo(function AiBranchCard({
                 className="popover-menu__item"
                 onClick={(e) => {
                   e.stopPropagation();
-                  handleCopy();
+                  void handleCopy();
                   closeMenu();
                 }}
               >

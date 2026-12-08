@@ -394,17 +394,19 @@ describe("pure in-memory zero-dependency search index", () => {
 
   it("[PR11 R2 P2 follow-up] clamps snippet start <= firstMatch.start in suffix === '' branch so first match is never pushed off left edge", () => {
     const ws = createWorkspace({ id: "ws-clamp", title: "Clamp WS", updatedAt: 1000 });
-    // Length = 22, budget = 20 -> initial start = 2 (right at firstMatch.start = 2), end = 22 (suffix === "").
-    // Advancing `start` to `end - sliceMax` (22 - 19 = 3) would chop the first character of the match unless clamped!
+    // Length = 22, budget = 20, matchLen = 18 -> worstCaseSliceMax = 18, contextBefore = 0,
+    // initial start = 2 (firstMatch.start = 2), end = 22 (suffix === ""), sliceMax = 19.
+    // candidateStart = 22 - 19 = 3 > firstMatch.start (2), directly exercising the clamping branch!
+    const matchText = "ABCDEFGHIJKLMNOPQR";
     const note = createNoteNode({
       id: "n-clamp",
       workspaceId: "ws-clamp",
       title: "Unrelated",
-      content: "xxABCDEFGHIJKLMNOPyyyy",
+      content: `xx${matchText}yy`,
       updatedAt: 2000,
     });
 
-    const hits = searchWorkspaceGraph({ workspaces: [ws], nodes: [note] }, "ABCDEFGHIJKLMNOP", {
+    const hits = searchWorkspaceGraph({ workspaces: [ws], nodes: [note] }, matchText, {
       snippetMaxChars: 20,
     });
     expect(hits).toHaveLength(1);
@@ -412,12 +414,12 @@ describe("pure in-memory zero-dependency search index", () => {
     expect(hit).toBeDefined();
     if (hit) {
       expect(hit.snippet.length).toBeLessThanOrEqual(20);
-      expect(hit.snippet).toContain("ABCDEFGHIJKLMNOP");
+      expect(hit.snippet).toContain(matchText);
       expect(hit.snippetRanges.length).toBeGreaterThan(0);
       const firstRange = hit.snippetRanges[0];
       expect(firstRange).toBeDefined();
       if (firstRange) {
-        expect(hit.snippet.slice(firstRange.start, firstRange.end)).toBe("ABCDEFGHIJKLMNOP");
+        expect(hit.snippet.slice(firstRange.start, firstRange.end)).toBe(matchText);
       }
     }
   });

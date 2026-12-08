@@ -6,6 +6,7 @@ import type {
   StreamRequest,
 } from "@adhd-brainstorm/shared";
 import {
+  asNonNegativeInt,
   executeStreamingFetch,
   mapThrownErrorToStreamError,
   normalizeBaseUrl,
@@ -197,14 +198,17 @@ export class GeminiAdapter implements ModelAdapter {
         }
 
         if (isPlainRecord(payload.usageMetadata)) {
-          if (typeof payload.usageMetadata.promptTokenCount === "number") {
-            inputTokens = payload.usageMetadata.promptTokenCount;
+          const parsedInput = asNonNegativeInt(payload.usageMetadata.promptTokenCount);
+          if (parsedInput !== undefined) {
+            inputTokens = parsedInput;
           }
-          if (typeof payload.usageMetadata.candidatesTokenCount === "number") {
-            outputTokens = payload.usageMetadata.candidatesTokenCount;
+          const parsedOutput = asNonNegativeInt(payload.usageMetadata.candidatesTokenCount);
+          if (parsedOutput !== undefined) {
+            outputTokens = parsedOutput;
           }
-          if (typeof payload.usageMetadata.cachedContentTokenCount === "number") {
-            cacheReadInputTokens = payload.usageMetadata.cachedContentTokenCount;
+          const parsedCacheRead = asNonNegativeInt(payload.usageMetadata.cachedContentTokenCount);
+          if (parsedCacheRead !== undefined) {
+            cacheReadInputTokens = parsedCacheRead;
           }
         }
       }

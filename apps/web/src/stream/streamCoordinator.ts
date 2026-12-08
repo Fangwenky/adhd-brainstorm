@@ -17,7 +17,7 @@ import {
   type SyncNodeRecord,
   type SyncProviderProfileRecord,
 } from "@adhd-brainstorm/shared";
-import { sanitizeErrorMessage } from "../adapters/model/common.js";
+import { asNonNegativeInt, sanitizeErrorMessage } from "../adapters/model/common.js";
 import { createDefaultWebModelAdapters } from "../adapters/model/index.js";
 import {
   formatClockLabel,
@@ -73,6 +73,12 @@ export interface StreamJobResult {
   readonly errorMessage?: string;
   readonly retryable?: boolean;
   readonly usage?: StreamUsageSummary;
+  /** True when aborted specifically because a newer resend superseded this run (skips D1 outbox). */
+  readonly superseded?: boolean;
+}
+
+export interface AbortStreamOptions {
+  readonly skipOutbox?: boolean;
 }
 
 export interface StreamJobHandle {
@@ -156,7 +162,7 @@ interface InternalJob {
   readonly controller: AbortController;
   readonly resolveDone: (result: StreamJobResult) => void;
   readonly donePromise: Promise<StreamJobResult>;
-  readonly structuredParser: StructuredOutputParser;
+  readonly structuredParser: StructuredOutputParser | null;
   readonly manualKeyPoints: string[] | null;
   status: "queued" | "streaming" | "completed" | "aborted" | "error";
   content: string;
@@ -168,6 +174,7 @@ interface InternalJob {
   checkpointDirty: boolean;
   checkpointInFlight: Promise<void> | null;
   abortedBeforeStart: boolean;
+  skipOutboxOnAbort: boolean;
 }
 
 function buildEffectiveSystemPrompt(
@@ -233,6 +240,7 @@ export class StreamCoordinator {
   readonly #activeJobs = new Map<string, InternalJob>();
   readonly #startingNodeIds = new Set<string>();
   readonly #abortedStartingNodeIds = new Set<string>();
+  readonly #skipOutboxStartingNodeIds = new Set<string>();
   readonly #startingPromises = new Map<string, Promise<unknown>>();
   readonly #finalizingNodeIds = new Set<string>();
   readonly #finalizingPromiseByNodeId = new Map<string, Promise<void>>();
@@ -400,6 +408,7 @@ export class StreamCoordinator {
           });
         }
 
+        const enableStructuredSummary = input.enableStructuredSummary !== false;
         const job: InternalJob = {
           requestId,
           input,
@@ -410,7 +419,7 @@ export class StreamCoordinator {
           controller: new AbortController(),
           resolveDone,
           donePromise,
-          structuredParser: createStructuredOutputParser(),
+          structuredParser: enableStructuredSummary ? createStructuredOutputParser() : null,
           manualKeyPoints,
           status: "queued",
           content: "",
@@ -422,12 +431,14 @@ export class StreamCoordinator {
           checkpointDirty: false,
           checkpointInFlight: null,
           abortedBeforeStart: false,
+          skipOutboxOnAbort: false,
         };
 
         // Enqueue before releasing #startingNodeIds so there is zero re-entrancy gap.
         this.#queue.push(job);
         this.#startingNodeIds.delete(input.nodeId);
         this.#abortedStartingNodeIds.delete(input.nodeId);
+        this.#skipOutboxStartingNodeIds.delete(input.nodeId);
         this.#emit({ type: "queued", nodeId: input.nodeId, requestId });
         this.#pumpQueue();
 
@@ -440,6 +451,7 @@ export class StreamCoordinator {
       } finally {
         this.#startingNodeIds.delete(input.nodeId);
         this.#abortedStartingNodeIds.delete(input.nodeId);
+        this.#skipOutboxStartingNodeIds.delete(input.nodeId);
       }
     })();
 
@@ -510,9 +522,13 @@ export class StreamCoordinator {
   /**
    * Aborts a single node's stream (whether active or queued) without affecting any sibling streams.
    */
-  abort(nodeId: string): boolean {
+  abort(nodeId: string, options?: AbortStreamOptions): boolean {
+    const skipOutbox = options?.skipOutbox === true;
     const active = this.#activeJobs.get(nodeId);
     if (active) {
+      if (skipOutbox) {
+        active.skipOutboxOnAbort = true;
+      }
       active.controller.abort();
       return true;
     }
@@ -521,6 +537,9 @@ export class StreamCoordinator {
     if (queueIndex !== -1) {
       const [queuedJob] = this.#queue.splice(queueIndex, 1);
       if (queuedJob) {
+        if (skipOutbox) {
+          queuedJob.skipOutboxOnAbort = true;
+        }
         queuedJob.abortedBeforeStart = true;
         queuedJob.controller.abort();
         // Synchronously mark finalizing before async persistence so re-start is cleanly gated.
@@ -540,6 +559,9 @@ export class StreamCoordinator {
 
     if (this.#startingNodeIds.has(nodeId)) {
       this.#abortedStartingNodeIds.add(nodeId);
+      if (skipOutbox) {
+        this.#skipOutboxStartingNodeIds.add(nodeId);
+      }
       return true;
     }
 
@@ -550,9 +572,9 @@ export class StreamCoordinator {
    * Aborts a single node's stream (if starting, queued, active, or finalizing) and awaits full
    * settlement so an immediate in-place resend can safely start a new stream on the same nodeId.
    */
-  async abortAndWait(nodeId: string): Promise<void> {
+  async abortAndWait(nodeId: string, options?: AbortStreamOptions): Promise<void> {
     while (true) {
-      this.abort(nodeId);
+      this.abort(nodeId, options);
       const pending: Promise<unknown>[] = [];
       const startP = this.#startingPromises.get(nodeId);
       if (startP) pending.push(startP);
@@ -739,6 +761,8 @@ export class StreamCoordinator {
     readonly queuedWritten: boolean;
   }): Promise<StreamJobHandle> {
     const { requestId, input, node, prompt, profile, model, queuedWritten } = params;
+    const superseded = this.#skipOutboxStartingNodeIds.has(input.nodeId);
+    const skipOutbox = this.#disposed || superseded;
     let shouldSync = false;
     let errorCode: StreamErrorCode | undefined;
     let errorMessage: string | undefined;
@@ -746,6 +770,12 @@ export class StreamCoordinator {
 
     const nowMs = this.#now();
     const terminalTimestampLabel = formatClockLabel(nowMs);
+    let preservedContent = node?.content ?? "";
+    const initialMeta = node ? parseStoredAiNodeMeta(node.ai_meta_json) : null;
+    let preservedManualKeyPoints: string[] | null =
+      initialMeta?.keyPointsSource === "manual" && Array.isArray(initialMeta.keyPoints)
+        ? [...initialMeta.keyPoints]
+        : null;
 
     try {
       const latestNode = queuedWritten
@@ -753,6 +783,11 @@ export class StreamCoordinator {
         : node;
       if (latestNode && latestNode.deleted_at === null) {
         const meta = parseStoredAiNodeMeta(latestNode.ai_meta_json);
+        if (meta.keyPointsSource === "manual" && Array.isArray(meta.keyPoints)) {
+          preservedManualKeyPoints = [...meta.keyPoints];
+        }
+        // Preserve pre-existing content (even if queued state temporarily cleared content to "").
+        preservedContent = queuedWritten ? (node?.content ?? "") : latestNode.content;
         const resolvedProviderId = profile?.id ?? input.profileId;
         const resolvedModel =
           model ?? (input.model?.trim() || profile?.default_model || meta.model || "");
@@ -761,8 +796,8 @@ export class StreamCoordinator {
           model: resolvedModel,
           status: "aborted",
           timestampLabel: terminalTimestampLabel,
-          ...(meta.keyPointsSource === "manual" && Array.isArray(meta.keyPoints)
-            ? { keyPoints: [...meta.keyPoints], keyPointsSource: "manual" as const }
+          ...(preservedManualKeyPoints !== null
+            ? { keyPoints: [...preservedManualKeyPoints], keyPointsSource: "manual" as const }
             : {}),
         };
         await this.#storage.putEntity(
@@ -770,12 +805,12 @@ export class StreamCoordinator {
           {
             ...latestNode,
             prompt: prompt ?? input.prompt?.trim() ?? latestNode.prompt,
-            content: queuedWritten ? "" : latestNode.content,
+            content: preservedContent,
             ai_meta_json: JSON.stringify(finalMeta),
           },
-          { skipOutbox: this.#disposed, now: nowMs },
+          { skipOutbox, now: nowMs },
         );
-        shouldSync = !this.#disposed;
+        shouldSync = !skipOutbox;
       }
     } catch (err) {
       const rawMsg = err instanceof Error ? err.message : "Failed to persist aborted stream.";
@@ -789,9 +824,13 @@ export class StreamCoordinator {
       requestId,
       nodeId: input.nodeId,
       status: "aborted",
-      content: "",
+      content: preservedContent,
       thinking: "",
+      ...(preservedManualKeyPoints !== null
+        ? { keyPoints: [...preservedManualKeyPoints], keyPointsSource: "manual" as const }
+        : {}),
       timestampLabel: terminalTimestampLabel,
+      ...(superseded ? { superseded: true } : {}),
       ...(errorCode !== undefined ? { errorCode } : {}),
       ...(errorMessage !== undefined ? { errorMessage } : {}),
       ...(retryable !== undefined ? { retryable } : {}),
@@ -816,6 +855,8 @@ export class StreamCoordinator {
     job.checkpointDirty = false;
     this.#clearCheckpointTimer(job);
 
+    const superseded = job.skipOutboxOnAbort;
+    const skipOutbox = this.#disposed || superseded;
     let shouldSync = false;
     let errorCode: StreamErrorCode | undefined;
     let errorMessage: string | undefined;
@@ -844,9 +885,9 @@ export class StreamCoordinator {
             content: job.content,
             ai_meta_json: JSON.stringify(finalMeta),
           },
-          { skipOutbox: false, now: nowMs },
+          { skipOutbox, now: nowMs },
         );
-        shouldSync = true;
+        shouldSync = !skipOutbox;
       }
     } catch (err) {
       const rawMsg = err instanceof Error ? err.message : "Failed to persist aborted stream.";
@@ -865,6 +906,7 @@ export class StreamCoordinator {
           ? { keyPoints: [...job.manualKeyPoints], keyPointsSource: "manual" as const }
           : {}),
         timestampLabel: terminalTimestampLabel,
+        ...(superseded ? { superseded: true } : {}),
         ...(errorCode !== undefined ? { errorCode } : {}),
         ...(errorMessage !== undefined ? { errorMessage } : {}),
         ...(retryable !== undefined ? { retryable } : {}),
@@ -1066,6 +1108,26 @@ export class StreamCoordinator {
             });
             break;
           case "delta": {
+            if (job.structuredParser === null) {
+              if (chunk.text.length > 0) {
+                job.content += chunk.text;
+                this.#emit({
+                  type: "delta",
+                  nodeId: job.input.nodeId,
+                  requestId: job.requestId,
+                  delta: chunk.text,
+                  content: job.content,
+                  ...(job.manualKeyPoints !== null
+                    ? {
+                        keyPoints: [...job.manualKeyPoints],
+                        keyPointsSource: "manual" as const,
+                      }
+                    : {}),
+                });
+                this.#scheduleCheckpoint(job);
+              }
+              break;
+            }
             const snap = job.structuredParser.push(chunk.text);
             job.content = snap.detailMarkdown;
             const nextKeyPoints =
@@ -1111,17 +1173,25 @@ export class StreamCoordinator {
             });
             this.#scheduleCheckpoint(job);
             break;
-          case "usage":
+          case "usage": {
+            const inputTokens = asNonNegativeInt(chunk.inputTokens);
+            const outputTokens = asNonNegativeInt(chunk.outputTokens);
+            const cacheReadInputTokens = asNonNegativeInt(chunk.cacheReadInputTokens);
+            const cacheCreationInputTokens = asNonNegativeInt(chunk.cacheCreationInputTokens);
+            if (
+              inputTokens === undefined &&
+              outputTokens === undefined &&
+              cacheReadInputTokens === undefined &&
+              cacheCreationInputTokens === undefined
+            ) {
+              break;
+            }
             usage = {
               ...(usage ?? {}),
-              ...(chunk.inputTokens !== undefined ? { inputTokens: chunk.inputTokens } : {}),
-              ...(chunk.outputTokens !== undefined ? { outputTokens: chunk.outputTokens } : {}),
-              ...(chunk.cacheReadInputTokens !== undefined
-                ? { cacheReadInputTokens: chunk.cacheReadInputTokens }
-                : {}),
-              ...(chunk.cacheCreationInputTokens !== undefined
-                ? { cacheCreationInputTokens: chunk.cacheCreationInputTokens }
-                : {}),
+              ...(inputTokens !== undefined ? { inputTokens } : {}),
+              ...(outputTokens !== undefined ? { outputTokens } : {}),
+              ...(cacheReadInputTokens !== undefined ? { cacheReadInputTokens } : {}),
+              ...(cacheCreationInputTokens !== undefined ? { cacheCreationInputTokens } : {}),
             };
             job.usage = usage;
             this.#emit({
@@ -1138,6 +1208,7 @@ export class StreamCoordinator {
                 : {}),
             });
             break;
+          }
           case "done":
             finishReason = chunk.finishReason;
             break;
@@ -1174,14 +1245,19 @@ export class StreamCoordinator {
       }
     }
 
-    const finalSnap = job.structuredParser.finish();
-    job.content = finalSnap.detailMarkdown;
-    if (job.manualKeyPoints !== null) {
+    if (job.structuredParser !== null) {
+      const finalSnap = job.structuredParser.finish();
+      job.content = finalSnap.detailMarkdown;
+      if (job.manualKeyPoints !== null) {
+        job.keyPoints = [...job.manualKeyPoints];
+        job.keyPointsSource = "manual";
+      } else if (finalSnap.keyPoints.length > 0) {
+        job.keyPoints = [...finalSnap.keyPoints];
+        job.keyPointsSource = finalSnap.keyPointsSource;
+      }
+    } else if (job.manualKeyPoints !== null) {
       job.keyPoints = [...job.manualKeyPoints];
       job.keyPointsSource = "manual";
-    } else if (finalSnap.keyPoints.length > 0) {
-      job.keyPoints = [...finalSnap.keyPoints];
-      job.keyPointsSource = finalSnap.keyPointsSource;
     }
 
     const isAborted =
@@ -1249,9 +1325,11 @@ export class StreamCoordinator {
           ai_meta_json: JSON.stringify(finalMeta),
         };
 
-        // Hard D1 invariant: ONLY `completed` and `aborted` enqueue into outbox & trigger 1 Sync Push.
-        // `error` persists partial prefix + errorCode + original prompt locally (`skipOutbox: true`).
-        const wantSync = terminalStatus === "completed" || terminalStatus === "aborted";
+        // Hard D1 invariant: ONLY `completed` and non-superseded `aborted` enqueue into outbox &
+        // trigger 1 Sync Push. Superseded resend aborts and `error` persist locally (`skipOutbox: true`).
+        const wantSync =
+          terminalStatus === "completed" ||
+          (terminalStatus === "aborted" && !job.skipOutboxOnAbort && !this.#disposed);
         await this.#storage.putEntity("nodes", updatedNode, {
           skipOutbox: !wantSync,
           now: terminalNowMs,
@@ -1301,6 +1379,7 @@ export class StreamCoordinator {
           : {}),
         timestampLabel: resolvedTerminalLabel,
         ...(terminalStatus === "completed" ? { completedAt: terminalNowMs } : {}),
+        ...(terminalStatus === "aborted" && job.skipOutboxOnAbort ? { superseded: true } : {}),
         ...(errorCode !== undefined &&
         (terminalStatus === "error" || errorCode === "PROVIDER_ERROR")
           ? { errorCode }

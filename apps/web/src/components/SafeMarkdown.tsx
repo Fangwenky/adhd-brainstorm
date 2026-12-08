@@ -1,10 +1,22 @@
-import { memo, type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  Fragment,
+  memo,
+  type ReactNode,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
+import {
+  collectRenderedTextLeaves,
   type MarkdownAnchorInput,
   parseSafeMarkdown,
   type ResolvedAnchorSpan,
   resolveMarkdownAnchorSpans,
   type SafeMarkdownBlock,
+  type SafeMarkdownCodeLine,
+  type SafeMarkdownDocument,
   type SafeMarkdownInline,
   type SafeMarkdownListBlock,
 } from "../markdown/safeMarkdown.js";
@@ -19,41 +31,66 @@ export interface SafeMarkdownProps {
 
 interface RenderContext {
   readonly spans: readonly ResolvedAnchorSpan[];
+  readonly spanSupOffset: ReadonlyMap<ResolvedAnchorSpan, number>;
   readonly unresolvedAnchors: readonly MarkdownAnchorInput[];
   readonly matchedUnresolvedIds: Set<string>;
   readonly onJumpToNode?: (nodeId: string) => void;
   readonly onHighlightEdge?: (targetNodeId: string | null) => void;
 }
 
-function renderAnchoredLeaf(
+function computeSpanSupOffsets(
+  doc: SafeMarkdownDocument,
+  spans: readonly ResolvedAnchorSpan[],
+): Map<ResolvedAnchorSpan, number> {
+  const supOffsets = new Map<ResolvedAnchorSpan, number>();
+  if (spans.length === 0) {
+    return supOffsets;
+  }
+  const leaves = collectRenderedTextLeaves(doc);
+  for (const span of spans) {
+    let lastEnd = -1;
+    for (const leaf of leaves) {
+      if (leaf.srcEnd <= span.start) {
+        continue;
+      }
+      if (leaf.srcStart >= span.end) {
+        break;
+      }
+      const clippedEnd = Math.min(leaf.srcEnd, span.end);
+      if (clippedEnd > Math.max(leaf.srcStart, span.start) && clippedEnd > lastEnd) {
+        lastEnd = clippedEnd;
+      }
+    }
+    supOffsets.set(span, lastEnd > 0 ? lastEnd : span.end);
+  }
+  return supOffsets;
+}
+
+interface LeafMatch {
+  readonly start: number; // absolute offset in raw source
+  readonly end: number; // absolute offset in raw source
+  readonly anchor: MarkdownAnchorInput;
+  readonly showSup: boolean;
+}
+
+function collectLeafMatches(
   text: string,
   srcStart: number,
   srcEnd: number,
   ctx: RenderContext,
-  keyPrefix: string,
-): ReactNode {
-  if (text.length === 0) {
-    return null;
-  }
-
-  interface LeafMatch {
-    readonly start: number; // absolute offset in raw source
-    readonly end: number; // absolute offset in raw source
-    readonly anchor: MarkdownAnchorInput;
-    readonly showSup: boolean;
-  }
-
+): LeafMatch[] {
   const matches: LeafMatch[] = [];
   for (const span of ctx.spans) {
     if (span.start < srcEnd && span.end > srcStart) {
       const clippedStart = Math.max(srcStart, span.start);
       const clippedEnd = Math.min(srcEnd, span.end);
       if (clippedEnd > clippedStart) {
+        const supOffset = ctx.spanSupOffset.get(span) ?? span.end;
         matches.push({
           start: clippedStart,
           end: clippedEnd,
           anchor: span.anchor,
-          showSup: clippedEnd >= span.end,
+          showSup: clippedEnd >= supOffset,
         });
       }
     }
@@ -80,6 +117,207 @@ function renderAnchoredLeaf(
     }
   }
 
+  matches.sort((a, b) => a.start - b.start || a.end - b.end);
+  return matches;
+}
+
+function renderAnchorButton(
+  anchorText: string,
+  match: LeafMatch,
+  ctx: RenderContext,
+  key: string,
+): ReactNode {
+  return (
+    <button
+      key={key}
+      type="button"
+      className="card__anchor"
+      data-anchor-to={match.anchor.targetNodeId}
+      data-src-start={match.start}
+      data-src-end={match.end}
+      onPointerDown={(e) => e.stopPropagation()}
+      onMouseEnter={() => ctx.onHighlightEdge?.(match.anchor.targetNodeId)}
+      onMouseLeave={() => ctx.onHighlightEdge?.(null)}
+      onClick={(e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        ctx.onJumpToNode?.(match.anchor.targetNodeId);
+      }}
+    >
+      {anchorText}
+      {match.showSup ? <sup>{match.anchor.anchorIndex}</sup> : null}
+    </button>
+  );
+}
+
+interface LinkSplitPiece {
+  readonly anchored: boolean;
+  readonly key: string;
+  readonly node: ReactNode;
+}
+
+function splitLeafForLink(
+  text: string,
+  srcStart: number,
+  srcEnd: number,
+  ctx: RenderContext,
+  keyPrefix: string,
+): LinkSplitPiece[] {
+  if (text.length === 0) {
+    return [];
+  }
+  const matches = collectLeafMatches(text, srcStart, srcEnd, ctx);
+  if (matches.length === 0) {
+    return [
+      {
+        anchored: false,
+        key: keyPrefix,
+        node: (
+          <span key={keyPrefix} data-src-start={srcStart} data-src-end={srcEnd}>
+            {text}
+          </span>
+        ),
+      },
+    ];
+  }
+
+  const pieces: LinkSplitPiece[] = [];
+  let cursor = srcStart;
+
+  for (let mIdx = 0; mIdx < matches.length; mIdx += 1) {
+    const match = matches[mIdx];
+    if (!match || match.start < cursor) {
+      continue;
+    }
+    if (match.start > cursor) {
+      const plainText = text.slice(cursor - srcStart, match.start - srcStart);
+      const plainKey = `${keyPrefix}-p-${cursor}`;
+      pieces.push({
+        anchored: false,
+        key: plainKey,
+        node: (
+          <span key={plainKey} data-src-start={cursor} data-src-end={match.start}>
+            {plainText}
+          </span>
+        ),
+      });
+    }
+    const anchorText = text.slice(match.start - srcStart, match.end - srcStart);
+    const anchorKey = `${keyPrefix}-a-${match.anchor.targetNodeId}-${match.start}`;
+    pieces.push({
+      anchored: true,
+      key: anchorKey,
+      node: renderAnchorButton(anchorText, match, ctx, anchorKey),
+    });
+    cursor = match.end;
+  }
+
+  if (cursor < srcEnd) {
+    const tailText = text.slice(cursor - srcStart);
+    const tailKey = `${keyPrefix}-t-${cursor}`;
+    pieces.push({
+      anchored: false,
+      key: tailKey,
+      node: (
+        <span key={tailKey} data-src-start={cursor} data-src-end={srcEnd}>
+          {tailText}
+        </span>
+      ),
+    });
+  }
+
+  return pieces;
+}
+
+function splitInlinesForLink(
+  inlines: readonly SafeMarkdownInline[],
+  ctx: RenderContext,
+  keyPrefix: string,
+): LinkSplitPiece[] {
+  const pieces: LinkSplitPiece[] = [];
+
+  const wrapPieces = (
+    childPieces: readonly LinkSplitPiece[],
+    wrapper: (child: ReactNode, wrapKey: string) => ReactNode,
+    wrapPrefix: string,
+  ): void => {
+    for (let i = 0; i < childPieces.length; i += 1) {
+      const piece = childPieces[i];
+      if (!piece) continue;
+      const wrapKey = `${wrapPrefix}-w-${i}`;
+      pieces.push({
+        anchored: piece.anchored,
+        key: wrapKey,
+        node: wrapper(piece.node, wrapKey),
+      });
+    }
+  };
+
+  for (let idx = 0; idx < inlines.length; idx += 1) {
+    const node = inlines[idx];
+    if (!node) continue;
+    const key = `${keyPrefix}-${idx}`;
+    switch (node.type) {
+      case "text":
+        pieces.push(...splitLeafForLink(node.text, node.srcStart, node.srcEnd, ctx, key));
+        break;
+      case "code":
+        wrapPieces(
+          splitLeafForLink(node.code, node.codeStart, node.codeEnd, ctx, `${key}-c`),
+          (child, wrapKey) => (
+            <code key={wrapKey} className="md__inline-code">
+              {child}
+            </code>
+          ),
+          key,
+        );
+        break;
+      case "strong":
+        wrapPieces(
+          splitInlinesForLink(node.children, ctx, key),
+          (child, wrapKey) => <strong key={wrapKey}>{child}</strong>,
+          key,
+        );
+        break;
+      case "em":
+        wrapPieces(
+          splitInlinesForLink(node.children, ctx, key),
+          (child, wrapKey) => <em key={wrapKey}>{child}</em>,
+          key,
+        );
+        break;
+      case "del":
+        wrapPieces(
+          splitInlinesForLink(node.children, ctx, key),
+          (child, wrapKey) => <del key={wrapKey}>{child}</del>,
+          key,
+        );
+        break;
+      case "link":
+        pieces.push(...splitInlinesForLink(node.children, ctx, key));
+        break;
+      case "break":
+        pieces.push({ anchored: false, key, node: <br key={key} /> });
+        break;
+    }
+  }
+
+  return pieces;
+}
+
+function renderAnchoredLeaf(
+  text: string,
+  srcStart: number,
+  srcEnd: number,
+  ctx: RenderContext,
+  keyPrefix: string,
+): ReactNode {
+  if (text.length === 0) {
+    return null;
+  }
+
+  const matches = collectLeafMatches(text, srcStart, srcEnd, ctx);
+
   if (matches.length === 0) {
     return (
       <span key={keyPrefix} data-src-start={srcStart} data-src-end={srcEnd}>
@@ -88,7 +326,6 @@ function renderAnchoredLeaf(
     );
   }
 
-  matches.sort((a, b) => a.start - b.start || a.end - b.end);
   const parts: ReactNode[] = [];
   let cursor = srcStart;
 
@@ -107,24 +344,12 @@ function renderAnchoredLeaf(
     }
     const anchorText = text.slice(match.start - srcStart, match.end - srcStart);
     parts.push(
-      <button
-        key={`${keyPrefix}-a-${match.anchor.targetNodeId}-${match.start}`}
-        type="button"
-        className="card__anchor"
-        data-anchor-to={match.anchor.targetNodeId}
-        data-src-start={match.start}
-        data-src-end={match.end}
-        onPointerDown={(e) => e.stopPropagation()}
-        onMouseEnter={() => ctx.onHighlightEdge?.(match.anchor.targetNodeId)}
-        onMouseLeave={() => ctx.onHighlightEdge?.(null)}
-        onClick={(e) => {
-          e.stopPropagation();
-          ctx.onJumpToNode?.(match.anchor.targetNodeId);
-        }}
-      >
-        {anchorText}
-        {match.showSup ? <sup>{match.anchor.anchorIndex}</sup> : null}
-      </button>,
+      renderAnchorButton(
+        anchorText,
+        match,
+        ctx,
+        `${keyPrefix}-a-${match.anchor.targetNodeId}-${match.start}`,
+      ),
     );
     cursor = match.end;
   }
@@ -165,19 +390,76 @@ function renderInlines(
         return <del key={key}>{renderInlines(node.children, ctx, key)}</del>;
       case "link": {
         const isHttp = /^https?:/i.test(node.href);
-        return (
-          <a
-            key={key}
-            className="md__link"
-            href={node.href}
-            target={isHttp ? "_blank" : undefined}
-            rel={isHttp ? "noopener noreferrer" : undefined}
-            onPointerDown={(e) => e.stopPropagation()}
-            onClick={(e) => e.stopPropagation()}
-          >
-            {renderInlines(node.children, ctx, key)}
-          </a>
-        );
+        if (ctx.spans.length === 0 && ctx.unresolvedAnchors.length === 0) {
+          return (
+            <a
+              key={key}
+              className="md__link"
+              href={node.href}
+              target={isHttp ? "_blank" : undefined}
+              rel={isHttp ? "noopener noreferrer" : undefined}
+              onPointerDown={(e) => e.stopPropagation()}
+              onClick={(e) => e.stopPropagation()}
+            >
+              {renderInlines(node.children, ctx, key)}
+            </a>
+          );
+        }
+
+        // Split anchored segments out of `<a>` so `<button>` is NEVER nested inside `<a>`.
+        const pieces = splitInlinesForLink(node.children, ctx, key);
+        const hasAnchored = pieces.some((p) => p.anchored);
+        if (!hasAnchored) {
+          return (
+            <a
+              key={key}
+              className="md__link"
+              href={node.href}
+              target={isHttp ? "_blank" : undefined}
+              rel={isHttp ? "noopener noreferrer" : undefined}
+              onPointerDown={(e) => e.stopPropagation()}
+              onClick={(e) => e.stopPropagation()}
+            >
+              {pieces.map((p) => p.node)}
+            </a>
+          );
+        }
+
+        const out: ReactNode[] = [];
+        let linkBatch: ReactNode[] = [];
+        let segIdx = 0;
+
+        const flushLinkBatch = (): void => {
+          if (linkBatch.length === 0) {
+            return;
+          }
+          out.push(
+            <a
+              key={`${key}-seg-${segIdx}`}
+              className="md__link"
+              href={node.href}
+              target={isHttp ? "_blank" : undefined}
+              rel={isHttp ? "noopener noreferrer" : undefined}
+              onPointerDown={(e) => e.stopPropagation()}
+              onClick={(e) => e.stopPropagation()}
+            >
+              {linkBatch}
+            </a>,
+          );
+          segIdx += 1;
+          linkBatch = [];
+        };
+
+        for (const piece of pieces) {
+          if (piece.anchored) {
+            flushLinkBatch();
+            out.push(<Fragment key={piece.key}>{piece.node}</Fragment>);
+          } else {
+            linkBatch.push(piece.node);
+          }
+        }
+        flushLinkBatch();
+        return <Fragment key={key}>{out}</Fragment>;
       }
       case "break":
         return <br key={key} />;
@@ -190,25 +472,26 @@ function renderInlines(
 const CodeBlockView = memo(function CodeBlockView({
   language,
   code,
-  codeStart,
-  codeEnd,
+  codeLines,
   ctx,
   keyPrefix,
   trailingCaret,
 }: {
   readonly language: string;
   readonly code: string;
-  readonly codeStart: number;
-  readonly codeEnd: number;
+  readonly codeLines: readonly SafeMarkdownCodeLine[];
   readonly ctx: RenderContext;
   readonly keyPrefix: string;
   readonly trailingCaret: boolean;
 }) {
   const [copied, setCopied] = useState(false);
   const timerRef = useRef<number | null>(null);
+  const mountedRef = useRef(true);
 
   useEffect(() => {
+    mountedRef.current = true;
     return () => {
+      mountedRef.current = false;
       if (timerRef.current !== null) {
         window.clearTimeout(timerRef.current);
         timerRef.current = null;
@@ -216,18 +499,30 @@ const CodeBlockView = memo(function CodeBlockView({
     };
   }, []);
 
-  const handleCopy = useCallback(() => {
-    if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
-      void navigator.clipboard.writeText(code);
+  const handleCopy = useCallback(async () => {
+    if (typeof navigator === "undefined" || !navigator.clipboard?.writeText) {
+      return;
     }
-    setCopied(true);
-    if (timerRef.current !== null) {
-      window.clearTimeout(timerRef.current);
+    try {
+      await navigator.clipboard.writeText(code);
+      if (!mountedRef.current) {
+        return;
+      }
+      setCopied(true);
+      if (timerRef.current !== null) {
+        window.clearTimeout(timerRef.current);
+      }
+      timerRef.current = window.setTimeout(() => {
+        timerRef.current = null;
+        if (mountedRef.current) {
+          setCopied(false);
+        }
+      }, 1200);
+    } catch {
+      if (mountedRef.current) {
+        setCopied(false);
+      }
     }
-    timerRef.current = window.setTimeout(() => {
-      timerRef.current = null;
-      setCopied(false);
-    }, 1200);
   }, [code]);
 
   return (
@@ -240,7 +535,7 @@ const CodeBlockView = memo(function CodeBlockView({
           onPointerDown={(e) => e.stopPropagation()}
           onClick={(e) => {
             e.stopPropagation();
-            handleCopy();
+            void handleCopy();
           }}
         >
           {copied ? "已复制" : "复制"}
@@ -248,7 +543,18 @@ const CodeBlockView = memo(function CodeBlockView({
       </div>
       <pre className="md__code-pre">
         <code>
-          {renderAnchoredLeaf(code, codeStart, codeEnd, ctx, `${keyPrefix}-code`)}
+          {codeLines.map((line, lIdx) => (
+            <Fragment key={`${keyPrefix}-cl-${line.srcStart}-${line.srcEnd}`}>
+              {lIdx > 0 ? "\n" : null}
+              {renderAnchoredLeaf(
+                line.text,
+                line.srcStart,
+                line.srcEnd,
+                ctx,
+                `${keyPrefix}-code-${line.srcStart}`,
+              )}
+            </Fragment>
+          ))}
           {trailingCaret ? <span className="card__caret" aria-hidden="true" /> : null}
         </code>
       </pre>
@@ -368,8 +674,7 @@ function renderBlocks(
             key={key}
             language={block.language}
             code={block.code}
-            codeStart={block.codeStart}
-            codeEnd={block.codeEnd}
+            codeLines={block.codeLines}
             ctx={ctx}
             keyPrefix={key}
             trailingCaret={caretHere}
@@ -393,7 +698,7 @@ function renderBlocks(
               <thead>
                 <tr>
                   {block.headers.map((cell, cIdx) => {
-                    const thKey = `${key}-th-${cell.srcStart}-${cell.srcEnd}`;
+                    const thKey = `${key}-th-${cIdx}-${cell.srcStart}-${cell.srcEnd}`;
                     return (
                       <th
                         key={thKey}
@@ -410,12 +715,12 @@ function renderBlocks(
                 </tr>
               </thead>
               <tbody>
-                {block.rows.map((row) => {
-                  const rowKey = `${key}-tr-${row[0]?.srcStart ?? 0}-${row[row.length - 1]?.srcEnd ?? 0}`;
+                {block.rows.map((row, rIdx) => {
+                  const rowKey = `${key}-tr-${rIdx}-${row[0]?.srcStart ?? 0}-${row[row.length - 1]?.srcEnd ?? 0}`;
                   return (
                     <tr key={rowKey}>
                       {row.map((cell, cIdx) => {
-                        const tdKey = `${rowKey}-td-${cell.srcStart}-${cell.srcEnd}`;
+                        const tdKey = `${rowKey}-td-${cIdx}-${cell.srcStart}-${cell.srcEnd}`;
                         return (
                           <td
                             key={tdKey}
@@ -459,8 +764,12 @@ export const SafeMarkdown = memo(function SafeMarkdown({
 }: SafeMarkdownProps) {
   const doc = useMemo(() => parseSafeMarkdown(content), [content]);
   const resolvedAnchors = useMemo(
-    () => resolveMarkdownAnchorSpans(content, anchors),
-    [anchors, content],
+    () => resolveMarkdownAnchorSpans(content, anchors, doc),
+    [anchors, content, doc],
+  );
+  const spanSupOffset = useMemo(
+    () => computeSpanSupOffsets(doc, resolvedAnchors.spans),
+    [doc, resolvedAnchors.spans],
   );
 
   if (doc.blocks.length === 0) {
@@ -469,6 +778,7 @@ export const SafeMarkdown = memo(function SafeMarkdown({
 
   const ctx: RenderContext = {
     spans: resolvedAnchors.spans,
+    spanSupOffset,
     unresolvedAnchors: resolvedAnchors.unresolvedAnchors,
     matchedUnresolvedIds: new Set<string>(),
     onJumpToNode,

@@ -833,6 +833,7 @@ body.is-edge-linking * {
   height: 28px;
   padding: 0 10px;
   border-bottom: 1px solid var(--line-2);
+  user-select: none;
 }
 
 .md__code-lang {

@@ -6,6 +6,7 @@ import type {
   StreamRequest,
 } from "@adhd-brainstorm/shared";
 import {
+  asNonNegativeInt,
   executeStreamingFetch,
   mapThrownErrorToStreamError,
   normalizeBaseUrl,
@@ -93,10 +94,18 @@ export class AnthropicAdapter implements ModelAdapter {
       }
     }
 
-    const cacheBreakpointIdx =
-      enablePromptCache && mergedMessages.length >= 3 ? mergedMessages.length - 2 : -1;
+    let cacheBreakpointIdx = -1;
+    if (enablePromptCache && mergedMessages.length >= 3) {
+      for (let idx = mergedMessages.length - 2; idx >= 0; idx -= 1) {
+        const candidate = mergedMessages[idx];
+        if (candidate && candidate.content.trim().length > 0) {
+          cacheBreakpointIdx = idx;
+          break;
+        }
+      }
+    }
     const messages = mergedMessages.map((msg, idx) => {
-      if (idx === cacheBreakpointIdx) {
+      if (idx === cacheBreakpointIdx && msg.content.trim().length > 0) {
         return {
           role: msg.role,
           content: [
@@ -205,17 +214,21 @@ export class AnthropicAdapter implements ModelAdapter {
         if (eventType === "message_start" && isPlainRecord(payload.message)) {
           const usage = isPlainRecord(payload.message.usage) ? payload.message.usage : null;
           if (usage) {
-            if (typeof usage.input_tokens === "number") {
-              inputTokens = usage.input_tokens;
+            const parsedInput = asNonNegativeInt(usage.input_tokens);
+            if (parsedInput !== undefined) {
+              inputTokens = parsedInput;
             }
-            if (typeof usage.output_tokens === "number") {
-              outputTokens = usage.output_tokens;
+            const parsedOutput = asNonNegativeInt(usage.output_tokens);
+            if (parsedOutput !== undefined) {
+              outputTokens = parsedOutput;
             }
-            if (typeof usage.cache_read_input_tokens === "number") {
-              cacheReadInputTokens = usage.cache_read_input_tokens;
+            const parsedCacheRead = asNonNegativeInt(usage.cache_read_input_tokens);
+            if (parsedCacheRead !== undefined) {
+              cacheReadInputTokens = parsedCacheRead;
             }
-            if (typeof usage.cache_creation_input_tokens === "number") {
-              cacheCreationInputTokens = usage.cache_creation_input_tokens;
+            const parsedCacheCreation = asNonNegativeInt(usage.cache_creation_input_tokens);
+            if (parsedCacheCreation !== undefined) {
+              cacheCreationInputTokens = parsedCacheCreation;
             }
           }
           continue;
@@ -244,17 +257,21 @@ export class AnthropicAdapter implements ModelAdapter {
             finishReason = "length";
           }
           if (isPlainRecord(payload.usage)) {
-            if (typeof payload.usage.input_tokens === "number") {
-              inputTokens = payload.usage.input_tokens;
+            const parsedInput = asNonNegativeInt(payload.usage.input_tokens);
+            if (parsedInput !== undefined) {
+              inputTokens = parsedInput;
             }
-            if (typeof payload.usage.output_tokens === "number") {
-              outputTokens = payload.usage.output_tokens;
+            const parsedOutput = asNonNegativeInt(payload.usage.output_tokens);
+            if (parsedOutput !== undefined) {
+              outputTokens = parsedOutput;
             }
-            if (typeof payload.usage.cache_read_input_tokens === "number") {
-              cacheReadInputTokens = payload.usage.cache_read_input_tokens;
+            const parsedCacheRead = asNonNegativeInt(payload.usage.cache_read_input_tokens);
+            if (parsedCacheRead !== undefined) {
+              cacheReadInputTokens = parsedCacheRead;
             }
-            if (typeof payload.usage.cache_creation_input_tokens === "number") {
-              cacheCreationInputTokens = payload.usage.cache_creation_input_tokens;
+            const parsedCacheCreation = asNonNegativeInt(payload.usage.cache_creation_input_tokens);
+            if (parsedCacheCreation !== undefined) {
+              cacheCreationInputTokens = parsedCacheCreation;
             }
           }
         }

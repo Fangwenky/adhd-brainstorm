@@ -90,7 +90,10 @@ export class MockStreamEngine {
         this.streams.delete(nodeId);
       }
 
-      const isPlanAStructured = !snap.usedFallback;
+      const isPlanAStructured =
+        !snap.usedFallback &&
+        snap.phase !== "detecting" &&
+        (snap.keyPoints.length > 0 || completed);
       updates.push({
         nodeId,
         content: snap.detailMarkdown,
@@ -101,7 +104,9 @@ export class MockStreamEngine {
               keyPointsSource: snap.keyPointsSource,
               structuredPhase: snap.phase,
             }
-          : {}),
+          : !snap.usedFallback && snap.phase !== "detecting"
+            ? { structuredPhase: snap.phase }
+            : {}),
       });
     }
     return updates;

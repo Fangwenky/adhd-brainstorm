@@ -1548,4 +1548,153 @@ describe("StreamCoordinator concurrent orchestration", () => {
     ]);
     expect(savedManualMeta.keyPointsSource).toBe("manual");
   });
+
+  it("[PR12 R2 P1-6, P1-8, P2-7, P2-9] supports superseded skipOutbox aborts, enableStructuredSummary: false raw pass-through, starting-abort content & manual keyPoints preservation, and usage sanitization", async () => {
+    const storage = new MemoryStorage({ clientId: "client-r2-coord" });
+    await storage.putEntity(
+      "provider_profiles",
+      makeProfile("p-r2", "anthropic", "claude-sonnet"),
+      { skipOutbox: true },
+    );
+    await storage.putEntity("nodes", makeNode("n-superseded", { prompt: "Q1" }), {
+      skipOutbox: true,
+    });
+    await storage.putEntity("nodes", makeNode("n-raw", { prompt: "Raw mode" }), {
+      skipOutbox: true,
+    });
+    await storage.putEntity(
+      "nodes",
+      makeNode("n-start-preserve", {
+        prompt: "Original prompt",
+        content: "Preserved original markdown content",
+        ai_meta_json: JSON.stringify({
+          providerId: "p-r2",
+          model: "claude-sonnet",
+          status: "completed",
+          timestampLabel: "10:00",
+          keyPoints: ["Pinned manual takeaway"],
+          keyPointsSource: "manual",
+        }),
+      }),
+      { skipOutbox: true },
+    );
+
+    const activeFirstChunk = new Deferred<void>();
+    const capturedSystemPrompts: Array<string | undefined> = [];
+
+    const adapter: ModelAdapter = {
+      kind: "anthropic",
+      requiresDesktop: false,
+      async *stream(req) {
+        capturedSystemPrompts.push(req.messages.find((m) => m.role === "system")?.content);
+        yield { type: "start", model: req.model, startedAt: 1000 };
+        if (req.nodeId === "n-superseded") {
+          yield { type: "delta", text: "partial Q1" };
+          activeFirstChunk.resolve();
+          await new Promise<void>((resolve) => {
+            if (req.signal.aborted) {
+              resolve();
+              return;
+            }
+            req.signal.addEventListener("abort", () => resolve(), { once: true });
+          });
+          yield { type: "error", code: "ABORTED", message: "aborted", retryable: false };
+          return;
+        }
+        // n-raw: emit raw markdown AND invalid/float usage chunks
+        yield { type: "delta", text: "<!--POINTS-->\nRaw passthrough paragraph." };
+        yield {
+          type: "usage",
+          inputTokens: -5,
+          outputTokens: Number.NaN,
+          cacheReadInputTokens: Number.POSITIVE_INFINITY,
+        };
+        yield {
+          type: "usage",
+          inputTokens: 100.9,
+          outputTokens: 25.4,
+          cacheReadInputTokens: -2,
+        };
+        yield { type: "done", finishReason: "stop" };
+      },
+    };
+
+    const syncPushSpy = vi.fn();
+    const coordinator = new StreamCoordinator({
+      storage,
+      adapters: new Map([["anthropic", adapter]]),
+      onRequestSyncPush: syncPushSpy,
+    });
+
+    // 1. [P1-8] Superseded abort skips D1 outbox and does NOT trigger sync push
+    const hSuperseded = await coordinator.startBranchStream({
+      nodeId: "n-superseded",
+      profileId: "p-r2",
+    });
+    await activeFirstChunk.promise;
+    await coordinator.abortAndWait("n-superseded", { skipOutbox: true });
+    const supersededResult = await hSuperseded.done;
+    expect(supersededResult.status).toBe("aborted");
+    expect(supersededResult.superseded).toBe(true);
+    expect(await storage.listOutbox()).toHaveLength(0);
+    expect(syncPushSpy).not.toHaveBeenCalled();
+
+    // 2. [P2-7 & P1-6] enableStructuredSummary: false passes raw text straight through without fallback keyPoints,
+    //    and invalid usage fields are sanitized (negative/NaN dropped, floats floored)
+    const hRaw = await coordinator.startBranchStream({
+      nodeId: "n-raw",
+      profileId: "p-r2",
+      enableStructuredSummary: false,
+    });
+    const rawResult = await hRaw.done;
+    expect(rawResult.status).toBe("completed");
+    expect(rawResult.content).toBe("<!--POINTS-->\nRaw passthrough paragraph.");
+    expect(rawResult.keyPoints).toBeUndefined();
+    expect(rawResult.keyPointsSource).toBeUndefined();
+    expect(rawResult.usage).toEqual({ inputTokens: 100, outputTokens: 25 });
+    expect(capturedSystemPrompts[1]).toBeUndefined();
+
+    // 3. [P2-9] #finalizeStartingAbort preserves existing node content & manual keyPoints even after queued write
+    const origPut = storage.putEntity.bind(storage);
+    const queuedWriteEntered = new Deferred<void>();
+    const queuedWriteGate = new Deferred<void>();
+    const putSpy = vi
+      .spyOn(storage, "putEntity")
+      .mockImplementation(async (entity, record, opts) => {
+        const res = await origPut(entity, record as never, opts);
+        if (
+          entity === "nodes" &&
+          (record as { id?: string; ai_meta_json?: string | null }).id === "n-start-preserve" &&
+          (record as { ai_meta_json?: string | null }).ai_meta_json?.includes('"queued"')
+        ) {
+          queuedWriteEntered.resolve();
+          await queuedWriteGate.promise;
+        }
+        return res;
+      });
+
+    const startPreservePromise = coordinator.startBranchStream({
+      nodeId: "n-start-preserve",
+      profileId: "p-r2",
+      prompt: "New prompt",
+    });
+    await queuedWriteEntered.promise;
+    expect(coordinator.abort("n-start-preserve", { skipOutbox: true })).toBe(true);
+    queuedWriteGate.resolve();
+
+    const startPreserveHandle = await startPreservePromise;
+    const startPreserveResult = await startPreserveHandle.done;
+    putSpy.mockRestore();
+
+    expect(startPreserveResult.status).toBe("aborted");
+    expect(startPreserveResult.content).toBe("Preserved original markdown content");
+    expect(startPreserveResult.keyPoints).toEqual(["Pinned manual takeaway"]);
+    expect(startPreserveResult.keyPointsSource).toBe("manual");
+
+    const savedPreserved = await storage.getEntity("nodes", "n-start-preserve");
+    expect(savedPreserved?.content).toBe("Preserved original markdown content");
+    const savedPreservedMeta = parseStoredAiNodeMeta(savedPreserved?.ai_meta_json ?? null);
+    expect(savedPreservedMeta.keyPoints).toEqual(["Pinned manual takeaway"]);
+    expect(savedPreservedMeta.keyPointsSource).toBe("manual");
+  });
 });

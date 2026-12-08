@@ -1,15 +1,23 @@
-import { createAiBranchNode } from "@adhd-brainstorm/shared";
+import {
+  AI_META_BOUNDS,
+  createAiBranchNode,
+  createCanvasEdge,
+  createSourceSelection,
+} from "@adhd-brainstorm/shared";
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { App } from "./App.js";
 import { MemoryStorage } from "./adapters/memoryStorage.js";
 import { parseStoredAiNodeMeta } from "./adapters/storage.js";
+import { Canvas2DRenderer, type WorkspaceRenderFrame } from "./canvas/canvasRenderer.js";
 import { AiBranchCard } from "./components/AiBranchCard.js";
 import { createDemoDataset } from "./data/demoDataset.js";
 import {
+  canvasEdgeToSyncInput,
   canvasNodeToSyncInput,
   seedDemoDatasetIntoStorage,
 } from "./persistence/spatialPersistence.js";
+import { StreamCoordinator } from "./stream/streamCoordinator.js";
 
 function createSseResponse(lines: string[]): Response {
   const encoder = new TextEncoder();
@@ -471,5 +479,692 @@ describe("v0.2-M2 AI Branch Card Plan-A, Blank Draft Prompting, Resend/Fork & Ca
     expect(onJump).toHaveBeenCalledWith("child-exact");
     fireEvent.click(tableAnchor as HTMLButtonElement);
     expect(onJump).toHaveBeenCalledWith("child-quote-fallback");
+  });
+
+  it("[PR12 R2 P1-9, P2-3, P2-10] locks collapsed expand toggle while streaming (even with content), unlocks on terminal, closes editingKeyPoints on resend, and guards clipboard rejection", async () => {
+    const rejectingWriteText = vi.fn(async () => {
+      throw new Error("Clipboard denied");
+    });
+    Object.defineProperty(navigator, "clipboard", {
+      value: { writeText: rejectingWriteText },
+      configurable: true,
+    });
+
+    const streamingNode = createAiBranchNode({
+      id: "stream-lock-card",
+      workspaceId: "ws-1",
+      prompt: "测试流式折叠锁",
+      content: "已经有部分完整回答内容正在流式生成中",
+      collapsed: true,
+      aiMeta: {
+        model: "claude-sonnet",
+        status: "streaming",
+        timestampLabel: "生成中",
+        keyPoints: ["要点 A", "要点 B"],
+        keyPointsSource: "stream",
+      },
+    });
+
+    const onToggleCollapsed = vi.fn();
+    const onResendPrompt = vi.fn();
+    const { container, rerender } = render(
+      <AiBranchCard
+        node={streamingNode}
+        childCount={0}
+        anchors={[]}
+        selected={false}
+        flashing={false}
+        dragging={false}
+        onSelect={vi.fn()}
+        onHoverChange={vi.fn()}
+        onFocusChange={vi.fn()}
+        onDragStart={vi.fn()}
+        onJumpToNode={vi.fn()}
+        onHighlightEdge={vi.fn()}
+        onSpawnFollowUps={vi.fn()}
+        onAbortStream={vi.fn()}
+        onToggleCollapsed={onToggleCollapsed}
+        onUpdateKeyPoints={vi.fn()}
+        onResendPrompt={onResendPrompt}
+        onRegisterElement={vi.fn()}
+      />,
+    );
+
+    // 1. [P1-9] Disabled with "完整回答生成中…" while streaming EVEN when answerCharCount > 0
+    const lockedBtn = container.querySelector<HTMLButtonElement>(".card__expand-toggle");
+    expect(lockedBtn).toBeTruthy();
+    expect(lockedBtn?.disabled).toBe(true);
+    expect(lockedBtn?.textContent).toBe("完整回答生成中…");
+    fireEvent.click(lockedBtn as HTMLButtonElement);
+    expect(onToggleCollapsed).not.toHaveBeenCalled();
+
+    // 2. [P1-9] Once terminal (aborted / completed / error), button unlocks cleanly
+    for (const terminalStatus of ["aborted", "error", "completed"] as const) {
+      rerender(
+        <AiBranchCard
+          node={{
+            ...streamingNode,
+            aiMeta: { ...streamingNode.aiMeta, status: terminalStatus },
+          }}
+          childCount={0}
+          anchors={[]}
+          selected={false}
+          flashing={false}
+          dragging={false}
+          onSelect={vi.fn()}
+          onHoverChange={vi.fn()}
+          onFocusChange={vi.fn()}
+          onDragStart={vi.fn()}
+          onJumpToNode={vi.fn()}
+          onHighlightEdge={vi.fn()}
+          onSpawnFollowUps={vi.fn()}
+          onAbortStream={vi.fn()}
+          onToggleCollapsed={onToggleCollapsed}
+          onUpdateKeyPoints={vi.fn()}
+          onResendPrompt={onResendPrompt}
+          onRegisterElement={vi.fn()}
+        />,
+      );
+      const unlockedBtn = container.querySelector<HTMLButtonElement>(".card__expand-toggle");
+      expect(unlockedBtn?.disabled).toBe(false);
+      expect(unlockedBtn?.textContent).toContain("展开完整回答 ·");
+    }
+
+    // 3. [P2-10] Open editingKeyPoints, then trigger in-place resend -> editingKeyPoints closes immediately
+    const editKpBtn = Array.from(container.querySelectorAll("button")).find(
+      (b) => b.textContent?.trim() === "编辑要点",
+    );
+    fireEvent.click(editKpBtn as HTMLButtonElement);
+    expect(container.querySelector(".card__keypoints-editor")).toBeTruthy();
+
+    fireEvent.click(container.querySelector(".card__question--editable") as HTMLButtonElement);
+    const promptInput = container.querySelector<HTMLTextAreaElement>(
+      '[data-prompt-editor="stream-lock-card"]',
+    ) as HTMLTextAreaElement;
+    fireEvent.change(promptInput, { target: { value: "更新后的问题" } });
+    fireEvent.click(screen.getByRole("button", { name: "原地重发" }));
+    expect(onResendPrompt).toHaveBeenCalledWith("stream-lock-card", "更新后的问题");
+    expect(container.querySelector(".card__keypoints-editor")).toBeNull();
+
+    // 4. [P2-3] Clipboard writeText rejection does NOT show "已复制"
+    fireEvent.click(container.querySelector(".card__more-btn") as HTMLButtonElement);
+    const copyMenuItem = Array.from(container.querySelectorAll('[role="menuitem"]')).find((b) =>
+      b.textContent?.includes("复制全文"),
+    );
+    fireEvent.click(copyMenuItem as HTMLButtonElement);
+    await waitFor(() => {
+      expect(rejectingWriteText).toHaveBeenCalledTimes(1);
+    });
+    fireEvent.click(container.querySelector(".card__more-btn") as HTMLButtonElement);
+    const copyMenuItemAfter = Array.from(container.querySelectorAll('[role="menuitem"]')).find(
+      (b) => b.textContent?.includes("复制"),
+    );
+    expect(copyMenuItemAfter?.textContent).toContain("复制全文");
+    expect(copyMenuItemAfter?.textContent).not.toContain("已复制");
+  });
+
+  it("[PR12 R2 P1-2, P1-10, P2-1, P2-10] strips <sup> digits from selected quote, defaults newly spawned branches to collapsed: true, accumulates table cell anchor Y via offsetParent, and resets empty keyPoints to auto while enforcing AI_META_BOUNDS", async () => {
+    const storage = new MemoryStorage({ clientId: "v02-m2-r2-dom" });
+    await seedDemoDatasetIntoStorage(storage, createDemoDataset());
+
+    // Add a card with a Markdown table and an existing anchor inside a table cell
+    const tableContent = [
+      "引言里有核心词组。",
+      "",
+      "| 列一 | 列二 |",
+      "| --- | --- |",
+      "| 项目 | 表格锚点目标 |",
+    ].join("\n");
+    const tblAnchorStart = tableContent.indexOf("表格锚点目标");
+    const tableParent = createAiBranchNode({
+      id: "tbl-parent",
+      workspaceId: "ws-hub-0",
+      x: 100,
+      y: 620,
+      width: 420,
+      prompt: "表格锚点父卡",
+      content: tableContent,
+      collapsed: false,
+      aiMeta: {
+        providerId: "mock-local",
+        model: "claude-sonnet",
+        status: "completed",
+        timestampLabel: "11:00",
+        keyPoints: ["初始要点一", "初始要点二"],
+        keyPointsSource: "manual",
+      },
+    });
+    const tableChild = createAiBranchNode({
+      id: "tbl-child",
+      workspaceId: "ws-hub-0",
+      parentId: "tbl-parent",
+      x: 600,
+      y: 620,
+      width: 420,
+      prompt: "子卡片",
+      content: "子回答",
+      collapsed: true,
+      sourceSelection: createSourceSelection({
+        sourceNodeId: "tbl-parent",
+        quote: "表格锚点目标",
+        startOffset: tblAnchorStart,
+        endOffset: tblAnchorStart + "表格锚点目标".length,
+        anchorIndex: 1,
+      }),
+    });
+    await storage.putEntity("nodes", canvasNodeToSyncInput(tableParent), { skipOutbox: true });
+    await storage.putEntity("nodes", canvasNodeToSyncInput(tableChild), { skipOutbox: true });
+    await storage.putEntity(
+      "edges",
+      canvasEdgeToSyncInput(
+        createCanvasEdge({
+          id: "edge-tbl-parent-child",
+          workspaceId: "ws-hub-0",
+          sourceNodeId: "tbl-parent",
+          targetNodeId: "tbl-child",
+          kind: "branch",
+        }),
+      ),
+      { skipOutbox: true },
+    );
+
+    // Mock ResizeObserver so we can trigger measureCardLayout after mocking offsetParent/offsetTop on table cells
+    const roState: { callback: ResizeObserverCallback | null } = { callback: null };
+    const origRO = globalThis.ResizeObserver;
+    class MockRO implements ResizeObserver {
+      constructor(cb: ResizeObserverCallback) {
+        roState.callback = cb;
+      }
+      observe(): void {}
+      unobserve(): void {}
+      disconnect(): void {}
+    }
+    globalThis.ResizeObserver = MockRO;
+
+    const frameState: { last: WorkspaceRenderFrame | null } = { last: null };
+    vi.spyOn(Canvas2DRenderer.prototype, "renderWorkspace").mockImplementation((frame) => {
+      frameState.last = frame;
+    });
+
+    try {
+      render(
+        <App initialWorkspaceId="ws-hub-0" storage={storage} fetchImpl={createOfflineFetch()} />,
+      );
+
+      const parentCard = await waitFor(() => {
+        const el = document.querySelector<HTMLElement>('[data-node-id="tbl-parent"]');
+        expect(el).toBeTruthy();
+        return el as HTMLElement;
+      });
+
+      // 1. [P1-10] Mock offsetParent chain: btn (top=6, h=20) -> td (top=34) -> table (top=140) -> parentCard
+      const anchorBtn = parentCard.querySelector<HTMLElement>(
+        '[data-anchor-to="tbl-child"]',
+      ) as HTMLElement;
+      const tdEl = anchorBtn.closest("td") as HTMLElement;
+      const tableEl = anchorBtn.closest("table") as HTMLElement;
+      expect(anchorBtn && tdEl && tableEl).toBeTruthy();
+
+      Object.defineProperty(anchorBtn, "offsetTop", { value: 6, configurable: true });
+      Object.defineProperty(anchorBtn, "offsetHeight", { value: 20, configurable: true });
+      Object.defineProperty(anchorBtn, "offsetParent", { value: tdEl, configurable: true });
+      Object.defineProperty(tdEl, "offsetTop", { value: 34, configurable: true });
+      Object.defineProperty(tdEl, "offsetParent", { value: tableEl, configurable: true });
+      Object.defineProperty(tableEl, "offsetTop", { value: 140, configurable: true });
+      Object.defineProperty(tableEl, "offsetParent", { value: parentCard, configurable: true });
+
+      // Trigger measureCardLayout via ResizeObserver callback
+      roState.callback?.(
+        [{ target: parentCard } as unknown as ResizeObserverEntry],
+        {} as ResizeObserver,
+      );
+
+      // Verify accumulated Y = 6 + 34 + 140 + 20/2 = 190 (NOT just 6 + 10 = 16!)
+      await waitFor(() => {
+        const measuredNode = frameState.last?.nodes.find((n) => n.node.id === "tbl-parent");
+        expect(measuredNode?.anchorOffsetYByTargetId?.get("tbl-child")).toBe(190);
+      });
+
+      // 2. [P1-2 & P2-10] Select text covering the anchor button (which includes <sup>1</sup>),
+      //    spawn a follow-up branch, and verify:
+      //    (a) saved sourceSelection.quote has NO "1" from <sup>
+      //    (b) newly spawned AI branch card defaults to collapsed: true!
+      const range = document.createRange();
+      range.selectNodeContents(anchorBtn);
+      range.getBoundingClientRect = () =>
+        ({
+          top: 200,
+          bottom: 220,
+          left: 300,
+          right: 380,
+          width: 80,
+          height: 20,
+          x: 300,
+          y: 200,
+          toJSON: () => ({}),
+        }) as DOMRect;
+      const sel = window.getSelection();
+      sel?.removeAllRanges();
+      sel?.addRange(range);
+
+      fireEvent.mouseUp(anchorBtn);
+      const branchBtn = await waitFor(() => {
+        const btn = document.querySelector<HTMLButtonElement>(".selection-bar button");
+        expect(btn).toBeTruthy();
+        return btn as HTMLButtonElement;
+      });
+      fireEvent.click(branchBtn);
+
+      await waitFor(async () => {
+        const nodes = await storage.listEntities("nodes", { workspaceId: "ws-hub-0" });
+        const spawned = nodes.find((n) => n.parent_id === "tbl-parent" && n.id !== "tbl-child");
+        expect(spawned).toBeDefined();
+        expect(spawned?.collapsed).toBe(1); // newly created AI branch defaults to collapsed: true!
+        const parsedSel = spawned?.source_selection_json
+          ? (JSON.parse(spawned.source_selection_json) as { quote: string })
+          : null;
+        expect(parsedSel?.quote).toBe("表格锚点目标");
+        expect(parsedSel?.quote).not.toContain("1");
+      });
+
+      // 3. [P2-1] Collapse tbl-parent, save overly long/many keyPoints -> enforces AI_META_BOUNDS (max 20, max 500 surrogate-safe),
+      //    then save empty keyPoints -> resets back to auto mode (keyPoints: undefined, keyPointsSource: undefined)!
+      const collapseBtn = Array.from(parentCard.querySelectorAll("button")).find((b) =>
+        b.textContent?.includes("收起为要点"),
+      );
+      fireEvent.click(collapseBtn as HTMLButtonElement);
+      await waitFor(() => {
+        expect(parentCard.getAttribute("data-ai-collapsed")).toBe("true");
+      });
+
+      const editKpBtn = Array.from(parentCard.querySelectorAll("button")).find(
+        (b) => b.textContent?.trim() === "编辑要点",
+      );
+      fireEvent.click(editKpBtn as HTMLButtonElement);
+      const kpEditor = screen.getByLabelText("编辑要点") as HTMLTextAreaElement;
+      // 25 lines, first line has emoji straddling the 500-char UTF-16 boundary
+      const overLongLine = `${"a".repeat(AI_META_BOUNDS.maxKeyPointChars - 1)}🚀tail`;
+      const manyLines = [
+        overLongLine,
+        ...Array.from({ length: 24 }, (_, idx) => `要点 ${idx + 2}`),
+      ].join("\n");
+      fireEvent.change(kpEditor, { target: { value: manyLines } });
+      fireEvent.click(screen.getByRole("button", { name: "保存要点" }));
+
+      await waitFor(async () => {
+        const persisted = await storage.getEntity("nodes", "tbl-parent");
+        const meta = parseStoredAiNodeMeta(persisted?.ai_meta_json ?? null);
+        expect(meta.keyPointsSource).toBe("manual");
+        expect(meta.keyPoints).toHaveLength(AI_META_BOUNDS.maxKeyPoints);
+        const firstPoint = meta.keyPoints?.[0] ?? "";
+        expect(firstPoint.length).toBeLessThanOrEqual(AI_META_BOUNDS.maxKeyPointChars);
+        // Must NOT end with a lone high surrogate
+        const lastCode = firstPoint.charCodeAt(firstPoint.length - 1);
+        expect(lastCode >= 0xd800 && lastCode <= 0xdbff).toBe(false);
+      });
+
+      // Save empty keyPoints -> resets to auto mode (keyPoints: undefined, keyPointsSource: undefined)
+      fireEvent.click(
+        Array.from(parentCard.querySelectorAll("button")).find(
+          (b) => b.textContent?.trim() === "编辑要点",
+        ) as HTMLButtonElement,
+      );
+      const kpEditorEmpty = screen.getByLabelText("编辑要点") as HTMLTextAreaElement;
+      fireEvent.change(kpEditorEmpty, { target: { value: "   \n  \n" } });
+      fireEvent.click(screen.getByRole("button", { name: "保存要点" }));
+
+      await waitFor(async () => {
+        const persisted = await storage.getEntity("nodes", "tbl-parent");
+        const meta = parseStoredAiNodeMeta(persisted?.ai_meta_json ?? null);
+        expect(meta.keyPoints).toBeUndefined();
+        expect(meta.keyPointsSource).toBeUndefined();
+      });
+    } finally {
+      globalThis.ResizeObserver = origRO;
+    }
+  });
+
+  it("[PR12 R2 P1-8 & P2-10] closes resend concurrency races (generation guard, skips superseded Q1 outbox, preserves concurrent coords/collapsed & card providerId) and guards Demo streaming outbox & retry", async () => {
+    const storage = new MemoryStorage({ clientId: "v02-m2-r2-resend-race" });
+    await seedDemoDatasetIntoStorage(storage, createDemoDataset());
+
+    // Configure TWO profiles: card uses prof-ant-orig, while global active profile is prof-oai-global!
+    await storage.putEntity(
+      "provider_profiles",
+      {
+        id: "prof-ant-orig",
+        name: "Anthropic Orig",
+        adapter_kind: "anthropic",
+        base_url: "https://api.anthropic.com",
+        default_model: "claude-sonnet-4-5",
+        config_json: JSON.stringify({ useProxy: false }),
+        encrypted_secret: null,
+        sync_scope: "cloud",
+        created_at: 1000,
+        updated_at: 1000,
+        deleted_at: null,
+      },
+      { skipOutbox: true },
+    );
+    await storage.putEntity(
+      "provider_profiles",
+      {
+        id: "prof-oai-global",
+        name: "OpenAI Global",
+        adapter_kind: "openai_compat",
+        base_url: "https://api.openai.com/v1",
+        default_model: "gpt-4o",
+        config_json: JSON.stringify({ useProxy: false }),
+        encrypted_secret: null,
+        sync_scope: "cloud",
+        created_at: 2000,
+        updated_at: 2000,
+        deleted_at: null,
+      },
+      { skipOutbox: true },
+    );
+    await storage.setLocalSecret("prof-ant-orig", "sk-ant-orig");
+    await storage.setLocalSecret("prof-oai-global", "sk-oai-global");
+
+    const raceCardNode = createAiBranchNode({
+      id: "race-card",
+      workspaceId: "ws-hub-0",
+      x: 200,
+      y: 200,
+      width: 420,
+      prompt: "初始问题",
+      content: "初始内容",
+      collapsed: false,
+      aiMeta: {
+        providerId: "prof-ant-orig",
+        model: "claude-sonnet-4-5",
+        status: "completed",
+        timestampLabel: "10:00",
+      },
+    });
+    await storage.putEntity("nodes", canvasNodeToSyncInput(raceCardNode), { skipOutbox: true });
+
+    let q1AbortObserved = false;
+    const calledUrls: string[] = [];
+    const capturedPrompts: string[] = [];
+
+    const fetchMock: typeof fetch = vi.fn(async (input, init) => {
+      const url = String(input);
+      if (url.includes("api.anthropic.com/v1/messages") || url.includes("chat/completions")) {
+        calledUrls.push(url);
+        const body = JSON.parse(String(init?.body ?? "{}")) as {
+          messages?: Array<{ role: string; content: unknown }>;
+        };
+        const lastMsg = body.messages?.[body.messages.length - 1];
+        const promptText = typeof lastMsg?.content === "string" ? lastMsg.content : "";
+        capturedPrompts.push(promptText);
+
+        // First resend (Q1) hangs open until aborted, simulating slow active stream
+        if (promptText === "Q1-slow") {
+          const encoder = new TextEncoder();
+          const stream = new ReadableStream<Uint8Array>({
+            start(controller) {
+              controller.enqueue(
+                encoder.encode(
+                  'event: content_block_delta\ndata: {"type":"content_block_delta","delta":{"type":"text_delta","text":"Q1 partial"}}\n\n',
+                ),
+              );
+              init?.signal?.addEventListener(
+                "abort",
+                () => {
+                  q1AbortObserved = true;
+                  try {
+                    controller.error(new DOMException("Aborted", "AbortError"));
+                  } catch {
+                    // ignore
+                  }
+                },
+                { once: true },
+              );
+            },
+          });
+          return new Response(stream, {
+            status: 200,
+            headers: { "Content-Type": "text/event-stream; charset=utf-8" },
+          });
+        }
+
+        // Second resend (Q2) completes cleanly
+        return createSseResponse([
+          `event: content_block_delta\ndata: ${JSON.stringify({ type: "content_block_delta", delta: { type: "text_delta", text: "<!--POINTS-->\n- Q2要点\n<!--DETAIL-->\nQ2最终回答" } })}\n\n`,
+          'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"end_turn"}}\n\n',
+          'event: message_stop\ndata: {"type":"message_stop"}\n\n',
+        ]);
+      }
+      return new Response("<html>offline</html>", {
+        status: 200,
+        headers: { "Content-Type": "text/html" },
+      });
+    }) as unknown as typeof fetch;
+
+    render(<App initialWorkspaceId="ws-hub-0" storage={storage} fetchImpl={fetchMock} />);
+
+    const card = await waitFor(() => {
+      const el = document.querySelector<HTMLElement>('[data-node-id="race-card"]');
+      expect(el).toBeTruthy();
+      return el as HTMLElement;
+    });
+
+    // 1. Trigger Resend Q1 (stays streaming)
+    fireEvent.click(card.querySelector(".card__question--editable") as HTMLButtonElement);
+    fireEvent.change(
+      document.querySelector<HTMLTextAreaElement>(
+        '[data-prompt-editor="race-card"]',
+      ) as HTMLElement,
+      { target: { value: "Q1-slow" } },
+    );
+    fireEvent.click(screen.getByRole("button", { name: "原地重发" }));
+
+    await waitFor(() => {
+      expect(card.getAttribute("data-ai-status")).toBe("streaming");
+      expect(card.textContent).toContain("Q1 partial");
+    });
+
+    // Simulate a concurrent drag/coordinate update persisted to storage before Q2 resend finishes awaiting abort!
+    const midRecord = await storage.getEntity("nodes", "race-card");
+    expect(midRecord).toBeTruthy();
+    if (midRecord) {
+      await storage.putEntity(
+        "nodes",
+        { ...midRecord, x: 777, y: 888, collapsed: 1 },
+        { skipOutbox: true },
+      );
+    }
+
+    // 2. Immediately trigger Resend Q2 while Q1 is still streaming!
+    fireEvent.click(card.querySelector(".card__question--editable") as HTMLButtonElement);
+    fireEvent.change(
+      document.querySelector<HTMLTextAreaElement>(
+        '[data-prompt-editor="race-card"]',
+      ) as HTMLElement,
+      { target: { value: "Q2-final" } },
+    );
+    fireEvent.click(screen.getByRole("button", { name: "原地重发" }));
+
+    await waitFor(async () => {
+      const persisted = await storage.getEntity("nodes", "race-card");
+      const meta = parseStoredAiNodeMeta(persisted?.ai_meta_json ?? null);
+      expect(meta.status).toBe("completed");
+      expect(persisted?.prompt).toBe("Q2-final");
+      expect(persisted?.content).toBe("Q2最终回答");
+    });
+
+    expect(q1AbortObserved).toBe(true);
+    // Card preserved its original providerId (`prof-ant-orig` -> Anthropic), NOT overwritten by global active profile!
+    expect(calledUrls.every((u) => u.includes("api.anthropic.com/v1/messages"))).toBe(true);
+
+    // Concurrent x/y/collapsed edits persisted while Q1 was aborting were NEVER clobbered!
+    const finalStored = await storage.getEntity("nodes", "race-card");
+    expect(finalStored?.x).toBe(777);
+    expect(finalStored?.y).toBe(888);
+    expect(finalStored?.collapsed).toBe(1);
+    const finalMeta = parseStoredAiNodeMeta(finalStored?.ai_meta_json ?? null);
+    expect(finalMeta.providerId).toBe("prof-ant-orig");
+
+    // Superseded Q1 abort NEVER pushed an "aborted" entry into local_outbox — ONLY final Q2 "completed" is queued!
+    const outbox = await storage.listOutbox();
+    const raceOutboxEntries = outbox.filter((o) => o.id === "race-card");
+    expect(raceOutboxEntries.length).toBeGreaterThanOrEqual(1);
+    for (const entry of raceOutboxEntries) {
+      const serialized = JSON.stringify(entry.record);
+      expect(serialized).not.toContain('"aborted"');
+      expect(serialized).not.toContain("Q1-slow");
+    }
+
+    // 3. [P1-8] Verify Demo mode in-place resend persists transient "streaming" state with skipOutbox: true
+    cleanup();
+    const demoStorage = new MemoryStorage({ clientId: "v02-m2-r2-demo-skipoutbox" });
+    await seedDemoDatasetIntoStorage(demoStorage, createDemoDataset());
+    render(
+      <App initialWorkspaceId="ws-hub-0" storage={demoStorage} fetchImpl={createOfflineFetch()} />,
+    );
+    const cardA = await waitFor(() => {
+      const el = document.querySelector<HTMLElement>('[data-node-id="A"]');
+      expect(el).toBeTruthy();
+      return el as HTMLElement;
+    });
+    fireEvent.click(cardA.querySelector(".card__question--editable") as HTMLButtonElement);
+    fireEvent.change(
+      document.querySelector<HTMLTextAreaElement>('[data-prompt-editor="A"]') as HTMLElement,
+      { target: { value: "Demo原地重发不写Outbox" } },
+    );
+    fireEvent.click(screen.getByRole("button", { name: "原地重发" }));
+
+    await waitFor(async () => {
+      const midA = await demoStorage.getEntity("nodes", "A");
+      expect(parseStoredAiNodeMeta(midA?.ai_meta_json ?? null).status).toBe("streaming");
+    });
+    // Zero outbox entries while Demo streaming is in progress!
+    expect(await demoStorage.listOutbox()).toHaveLength(0);
+  });
+
+  it("[PR12 R2 P1-8 & P2-10] handleRetryStream awaits abortAndWait before retry and guards draft/empty prompt cards", async () => {
+    const storage = new MemoryStorage({ clientId: "v02-m2-r2-retry-guard" });
+    await seedDemoDatasetIntoStorage(storage, createDemoDataset());
+    await storage.putEntity(
+      "provider_profiles",
+      {
+        id: "prof-retry",
+        name: "Anthropic",
+        adapter_kind: "anthropic",
+        base_url: "https://api.anthropic.com",
+        default_model: "claude-sonnet-4-5",
+        config_json: JSON.stringify({ useProxy: false }),
+        encrypted_secret: null,
+        sync_scope: "cloud",
+        created_at: 1000,
+        updated_at: 1000,
+        deleted_at: null,
+      },
+      { skipOutbox: true },
+    );
+    await storage.setLocalSecret("prof-retry", "sk-ant-retry");
+
+    const draftNode = createAiBranchNode({
+      id: "draft-no-retry",
+      workspaceId: "ws-hub-0",
+      x: 50,
+      y: 420,
+      width: 420,
+      prompt: "",
+      content: "",
+      aiMeta: {
+        providerId: "prof-retry",
+        model: "claude-sonnet-4-5",
+        status: "draft",
+        timestampLabel: "草稿",
+      },
+    });
+    const errorNode = createAiBranchNode({
+      id: "err-retry-node",
+      workspaceId: "ws-hub-0",
+      x: 520,
+      y: 420,
+      width: 420,
+      prompt: "需要重试的问题",
+      content: "旧内容",
+      aiMeta: {
+        providerId: "prof-retry",
+        model: "claude-sonnet-4-5",
+        status: "error",
+        timestampLabel: "出错",
+        error: "timeout",
+      },
+    });
+    await storage.putEntity("nodes", canvasNodeToSyncInput(draftNode), { skipOutbox: true });
+    await storage.putEntity("nodes", canvasNodeToSyncInput(errorNode), { skipOutbox: true });
+
+    const callOrder: string[] = [];
+    const origAbortAndWait = StreamCoordinator.prototype.abortAndWait;
+    const origRetry = StreamCoordinator.prototype.retry;
+    vi.spyOn(StreamCoordinator.prototype, "abortAndWait").mockImplementation(function (
+      this: StreamCoordinator,
+      nodeId,
+      options,
+    ) {
+      callOrder.push(`abortAndWait:${nodeId}`);
+      return origAbortAndWait.call(this, nodeId, options);
+    });
+    vi.spyOn(StreamCoordinator.prototype, "retry").mockImplementation(function (
+      this: StreamCoordinator,
+      nodeId,
+      overrides,
+    ) {
+      callOrder.push(`retry:${nodeId}`);
+      return origRetry.call(this, nodeId, overrides);
+    });
+
+    const fetchMock: typeof fetch = vi.fn(async (input) => {
+      if (String(input).includes("api.anthropic.com/v1/messages")) {
+        return createSseResponse([
+          'event: content_block_delta\ndata: {"type":"content_block_delta","delta":{"type":"text_delta","text":"<!--POINTS-->\\n- 重试成功\\n<!--DETAIL-->\\n重试后的完整内容"}}\n\n',
+          'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"end_turn"}}\n\n',
+          'event: message_stop\ndata: {"type":"message_stop"}\n\n',
+        ]);
+      }
+      return new Response("<html>offline</html>", {
+        status: 200,
+        headers: { "Content-Type": "text/html" },
+      });
+    }) as unknown as typeof fetch;
+
+    render(<App initialWorkspaceId="ws-hub-0" storage={storage} fetchImpl={fetchMock} />);
+
+    // 1. Draft card with empty prompt MUST NOT retry via keyboard shortcut R or menu
+    const draftCard = await waitFor(() => {
+      const el = document.querySelector<HTMLElement>('[data-node-id="draft-no-retry"]');
+      expect(el).toBeTruthy();
+      return el as HTMLElement;
+    });
+    fireEvent.pointerDown(draftCard);
+    fireEvent.keyDown(window, { key: "r" });
+    expect(draftCard.getAttribute("data-ai-status")).toBe("draft");
+    expect(callOrder).toEqual([]);
+
+    // 2. Error card retry MUST call abortAndWait strictly BEFORE retry
+    const errCard = document.querySelector<HTMLElement>(
+      '[data-node-id="err-retry-node"]',
+    ) as HTMLElement;
+    const retryBtn = Array.from(errCard.querySelectorAll("button")).find(
+      (b) => b.textContent?.trim() === "重试",
+    );
+    expect(retryBtn).toBeTruthy();
+    fireEvent.click(retryBtn as HTMLButtonElement);
+
+    await waitFor(async () => {
+      const persisted = await storage.getEntity("nodes", "err-retry-node");
+      expect(parseStoredAiNodeMeta(persisted?.ai_meta_json ?? null).status).toBe("completed");
+      expect(persisted?.content).toBe("重试后的完整内容");
+    });
+
+    const abortIdx = callOrder.indexOf("abortAndWait:err-retry-node");
+    const retryIdx = callOrder.indexOf("retry:err-retry-node");
+    expect(abortIdx).toBeGreaterThanOrEqual(0);
+    expect(retryIdx).toBeGreaterThan(abortIdx);
   });
 });

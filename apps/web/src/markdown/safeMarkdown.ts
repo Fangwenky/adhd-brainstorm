@@ -53,6 +53,10 @@ export interface SafeMarkdownTableCell extends SourceSpan {
 
 export type SafeMarkdownTableAlign = "left" | "center" | "right";
 
+export interface SafeMarkdownCodeLine extends SourceSpan {
+  readonly text: string;
+}
+
 export type SafeMarkdownBlock =
   | (SourceSpan & {
       readonly type: "heading";
@@ -69,6 +73,7 @@ export type SafeMarkdownBlock =
       readonly code: string;
       readonly codeStart: number;
       readonly codeEnd: number;
+      readonly codeLines: readonly SafeMarkdownCodeLine[];
     })
   | SafeMarkdownListBlock
   | (SourceSpan & {
@@ -97,6 +102,9 @@ interface SourceLine {
 const MAX_BLOCK_DEPTH = 6;
 const MAX_INLINE_DEPTH = 6;
 const MAX_LIST_DEPTH = 4;
+export const MAX_TABLE_COLUMNS = 50;
+
+const ESCAPABLE_INLINE_CHARS = new Set(["*", "_", "[", "]", "`", "\\", "~"]);
 
 // biome-ignore lint/suspicious/noControlCharactersInRegex: intentional security check rejecting ASCII control characters in URLs
 const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/;
@@ -176,8 +184,26 @@ function matchHeadingLine(
   const rawLevel = m[2].length;
   const level = Math.min(rawLevel, 4) as 1 | 2 | 3 | 4;
   const prefixLen = m[0].length - m[3].length;
-  // Strip optional CommonMark closing `#` sequence preceded by space/tab.
-  const bodyRaw = m[3].replace(/[ \t]+#+[ \t]*$/, "").replace(/[ \t]+$/, "");
+  // Strip optional CommonMark closing `#` sequence preceded by space/tab in strict O(N) time.
+  const rest = m[3];
+  let end = rest.length;
+  while (end > 0 && (rest[end - 1] === " " || rest[end - 1] === "\t")) {
+    end -= 1;
+  }
+  const afterTrailingWs = end;
+  while (end > 0 && rest[end - 1] === "#") {
+    end -= 1;
+  }
+  if (end < afterTrailingWs) {
+    if (end > 0 && (rest[end - 1] === " " || rest[end - 1] === "\t")) {
+      while (end > 0 && (rest[end - 1] === " " || rest[end - 1] === "\t")) {
+        end -= 1;
+      }
+    } else {
+      end = afterTrailingWs;
+    }
+  }
+  const bodyRaw = rest.slice(0, end);
   const contentStart = line.start + prefixLen;
   const contentEnd = contentStart + bodyRaw.length;
   return { level, content: bodyRaw, contentStart, contentEnd };
@@ -249,6 +275,9 @@ function splitTableRowWithOffsets(line: SourceLine): TableRowSlice[] | null {
         endedWithUnescapedPipe = true;
       }
       slices.push({ startIdx: segStart, endIdx: i });
+      if (slices.length > MAX_TABLE_COLUMNS + 2) {
+        return null;
+      }
       segStart = i + 1;
     }
   }
@@ -264,7 +293,7 @@ function splitTableRowWithOffsets(line: SourceLine): TableRowSlice[] | null {
   if (endedWithUnescapedPipe && slices.length > 0) {
     slices.pop();
   }
-  if (slices.length === 0) {
+  if (slices.length === 0 || slices.length > MAX_TABLE_COLUMNS) {
     return null;
   }
 
@@ -408,16 +437,151 @@ function isWordChar(ch: string | undefined): boolean {
   return ch !== undefined && WORD_CHAR_RE.test(ch);
 }
 
+interface CodeSpanIndex {
+  /** Maps an opening backtick run start index to `{ tickLen, closeIdx }` (closing run start). */
+  findClosingBacktick(openIdx: number, tickLen: number): number;
+}
+
+function buildCodeSpanIndex(text: string): CodeSpanIndex | null {
+  if (!text.includes("`")) {
+    return null;
+  }
+  const runsByLen = new Map<number, number[]>();
+  const cursorByLen = new Map<number, number>();
+  for (let i = 0; i < text.length; ) {
+    const ch = text[i];
+    if (ch === "`") {
+      let runLen = 1;
+      while (text[i + runLen] === "`") {
+        runLen += 1;
+      }
+      let list = runsByLen.get(runLen);
+      if (!list) {
+        list = [];
+        runsByLen.set(runLen, list);
+        cursorByLen.set(runLen, 0);
+      }
+      list.push(i);
+      i += runLen;
+      continue;
+    }
+    i += 1;
+  }
+
+  return {
+    findClosingBacktick(openIdx: number, tickLen: number): number {
+      const list = runsByLen.get(tickLen);
+      if (!list || list.length === 0) {
+        return -1;
+      }
+      let cursor = cursorByLen.get(tickLen) ?? 0;
+      // Binary search if a caller queried out of order (e.g. lookahead inside findMatchingDelim),
+      // otherwise advance linearly in amortized O(1).
+      if (cursor > 0 && (list[cursor - 1] ?? -1) > openIdx) {
+        let lo = 0;
+        let hi = list.length;
+        while (lo < hi) {
+          const mid = (lo + hi) >>> 1;
+          if ((list[mid] ?? -1) <= openIdx) {
+            lo = mid + 1;
+          } else {
+            hi = mid;
+          }
+        }
+        return lo < list.length ? (list[lo] ?? -1) : -1;
+      }
+      while (cursor < list.length && (list[cursor] ?? -1) <= openIdx) {
+        cursor += 1;
+      }
+      cursorByLen.set(tickLen, cursor);
+      return cursor < list.length ? (list[cursor] ?? -1) : -1;
+    },
+  };
+}
+
+interface LinkMatchTable {
+  readonly closeBracketByOpen: ReadonlyMap<number, number>;
+  readonly closeParenByOpen: ReadonlyMap<number, number>;
+}
+
+function buildLinkMatchTable(text: string, codeIndex: CodeSpanIndex | null): LinkMatchTable | null {
+  if (!text.includes("[") || !text.includes("](")) {
+    return null;
+  }
+  const closeBracketByOpen = new Map<number, number>();
+  const closeParenByOpen = new Map<number, number>();
+  const bracketStack: number[] = [];
+  const parenStack: number[] = [];
+
+  for (let i = 0; i < text.length; ) {
+    const ch = text[i];
+    if (ch === "\\") {
+      i += 2;
+      continue;
+    }
+    if (ch === "`" && codeIndex !== null) {
+      let tickLen = 1;
+      while (text[i + tickLen] === "`") {
+        tickLen += 1;
+      }
+      const closeTick = codeIndex.findClosingBacktick(i, tickLen);
+      if (closeTick !== -1 && closeTick > i + tickLen) {
+        i = closeTick + tickLen;
+        continue;
+      }
+      i += tickLen;
+      continue;
+    }
+    if (ch === "[") {
+      bracketStack.push(i);
+    } else if (ch === "]") {
+      const openIdx = bracketStack.pop();
+      if (openIdx !== undefined) {
+        closeBracketByOpen.set(openIdx, i);
+      }
+    } else if (ch === "(") {
+      parenStack.push(i);
+    } else if (ch === ")") {
+      const openIdx = parenStack.pop();
+      if (openIdx !== undefined) {
+        closeParenByOpen.set(openIdx, i);
+      }
+    }
+    i += 1;
+  }
+
+  return { closeBracketByOpen, closeParenByOpen };
+}
+
 function findMatchingDelim(
   text: string,
   startIdx: number,
   delim: string,
   requireWordBoundary: boolean,
+  codeIndex: CodeSpanIndex | null,
+  noClosingDelim: Set<string>,
 ): number {
+  if (noClosingDelim.has(delim)) {
+    return -1;
+  }
   const len = delim.length;
   for (let i = startIdx; i <= text.length - len; i += 1) {
-    if (text[i] === "\\") {
+    const ch = text[i];
+    if (ch === "\\") {
       i += 1;
+      continue;
+    }
+    if (ch === "`" && codeIndex !== null) {
+      let tickLen = 1;
+      while (text[i + tickLen] === "`") {
+        tickLen += 1;
+      }
+      const closeTick = codeIndex.findClosingBacktick(i, tickLen);
+      if (closeTick !== -1 && closeTick > i + tickLen) {
+        i = closeTick + tickLen - 1;
+        continue;
+      }
+      i += tickLen - 1;
       continue;
     }
     if (text.startsWith(delim, i)) {
@@ -437,6 +601,7 @@ function findMatchingDelim(
       return i;
     }
   }
+  noClosingDelim.add(delim);
   return -1;
 }
 
@@ -445,50 +610,18 @@ function parseLinkAt(
   baseOffset: number,
   startIdx: number,
   depth: number,
+  linkTable: LinkMatchTable | null,
 ): { node: SafeMarkdownInline; nextIdx: number } | null {
-  // Find matching `]` for `[label]`
-  let bracketDepth = 1;
-  let closeBracket = -1;
-  for (let i = startIdx + 1; i < text.length; i += 1) {
-    const ch = text[i];
-    if (ch === "\\") {
-      i += 1;
-      continue;
-    }
-    if (ch === "[") {
-      bracketDepth += 1;
-    } else if (ch === "]") {
-      bracketDepth -= 1;
-      if (bracketDepth === 0) {
-        closeBracket = i;
-        break;
-      }
-    }
+  if (linkTable === null) {
+    return null;
   }
-  if (closeBracket === -1 || text[closeBracket + 1] !== "(") {
+  const closeBracket = linkTable.closeBracketByOpen.get(startIdx);
+  if (closeBracket === undefined || text[closeBracket + 1] !== "(") {
     return null;
   }
 
-  // Find matching `)` for `(destination)`
-  let parenDepth = 1;
-  let closeParen = -1;
-  for (let i = closeBracket + 2; i < text.length; i += 1) {
-    const ch = text[i];
-    if (ch === "\\") {
-      i += 1;
-      continue;
-    }
-    if (ch === "(") {
-      parenDepth += 1;
-    } else if (ch === ")") {
-      parenDepth -= 1;
-      if (parenDepth === 0) {
-        closeParen = i;
-        break;
-      }
-    }
-  }
-  if (closeParen === -1) {
+  const closeParen = linkTable.closeParenByOpen.get(closeBracket + 1);
+  if (closeParen === undefined) {
     return null;
   }
 
@@ -514,7 +647,7 @@ function parseLinkAt(
 
   const children =
     depth < MAX_INLINE_DEPTH
-      ? parseInlineSpan(labelText, baseOffset + labelStart, depth + 1)
+      ? parseInlineSpan(labelText, baseOffset + labelStart, depth + 1, true)
       : [
           {
             type: "text" as const,
@@ -539,7 +672,12 @@ function parseLinkAt(
 /**
  * Linear-time inline Markdown parser preserving exact UTF-16 source offsets `[srcStart, srcEnd]`.
  */
-export function parseInlineSpan(text: string, baseOffset: number, depth = 0): SafeMarkdownInline[] {
+export function parseInlineSpan(
+  text: string,
+  baseOffset: number,
+  depth = 0,
+  insideLink = false,
+): SafeMarkdownInline[] {
   if (text.length === 0) {
     return [];
   }
@@ -568,9 +706,30 @@ export function parseInlineSpan(text: string, baseOffset: number, depth = 0): Sa
     }
   };
 
+  const codeIndex = buildCodeSpanIndex(text);
+  const linkTable = !insideLink ? buildLinkMatchTable(text, codeIndex) : null;
+  const noClosingDelim = new Set<string>();
+
   let i = 0;
   while (i < text.length) {
     const ch = text[i];
+
+    // 0. Standard backslash escapes (\*, \_, \[, \], \`, \\, \~)
+    if (ch === "\\" && i + 1 < text.length) {
+      const escapedChar = text[i + 1];
+      if (escapedChar !== undefined && ESCAPABLE_INLINE_CHARS.has(escapedChar)) {
+        flushPlain(i);
+        nodes.push({
+          type: "text",
+          text: escapedChar,
+          srcStart: baseOffset + i + 1,
+          srcEnd: baseOffset + i + 2,
+        });
+        i += 2;
+        plainStart = i;
+        continue;
+      }
+    }
 
     // 1. Inline code span: `...` or ``...``
     if (ch === "`") {
@@ -578,21 +737,7 @@ export function parseInlineSpan(text: string, baseOffset: number, depth = 0): Sa
       while (text[i + tickLen] === "`") {
         tickLen += 1;
       }
-      const closeMarker = "`".repeat(tickLen);
-      let closeIdx = -1;
-      let searchPos = i + tickLen;
-      while (searchPos < text.length) {
-        const idx = text.indexOf(closeMarker, searchPos);
-        if (idx === -1) {
-          break;
-        }
-        // Ensure exact tick run length
-        if (text[idx - 1] !== "`" && text[idx + tickLen] !== "`") {
-          closeIdx = idx;
-          break;
-        }
-        searchPos = idx + 1;
-      }
+      const closeIdx = codeIndex !== null ? codeIndex.findClosingBacktick(i, tickLen) : -1;
       if (closeIdx !== -1 && closeIdx > i + tickLen) {
         flushPlain(i);
         const codeStart = i + tickLen;
@@ -613,9 +758,9 @@ export function parseInlineSpan(text: string, baseOffset: number, depth = 0): Sa
       continue;
     }
 
-    // 2. Link: [label](url)
-    if (ch === "[") {
-      const parsedLink = parseLinkAt(text, baseOffset, i, depth);
+    // 2. Link: [label](url) — never nested inside an outer link
+    if (ch === "[" && !insideLink) {
+      const parsedLink = parseLinkAt(text, baseOffset, i, depth, linkTable);
       if (parsedLink) {
         flushPlain(i);
         nodes.push(parsedLink.node);
@@ -635,13 +780,20 @@ export function parseInlineSpan(text: string, baseOffset: number, depth = 0): Sa
       const delim = ch === "*" ? "**" : "__";
       const nextCh = text[i + 2];
       if (nextCh !== undefined && !/\s/.test(nextCh)) {
-        const closeIdx = findMatchingDelim(text, i + 2, delim, ch === "_");
+        const closeIdx = findMatchingDelim(
+          text,
+          i + 2,
+          delim,
+          ch === "_",
+          codeIndex,
+          noClosingDelim,
+        );
         if (closeIdx !== -1 && closeIdx > i + 2) {
           flushPlain(i);
           const inner = text.slice(i + 2, closeIdx);
           nodes.push({
             type: "strong",
-            children: parseInlineSpan(inner, baseOffset + i + 2, depth + 1),
+            children: parseInlineSpan(inner, baseOffset + i + 2, depth + 1, insideLink),
             srcStart: baseOffset + i,
             srcEnd: baseOffset + closeIdx + 2,
           });
@@ -658,13 +810,13 @@ export function parseInlineSpan(text: string, baseOffset: number, depth = 0): Sa
     if (ch === "~" && text[i + 1] === "~") {
       const nextCh = text[i + 2];
       if (nextCh !== undefined && !/\s/.test(nextCh)) {
-        const closeIdx = findMatchingDelim(text, i + 2, "~~", false);
+        const closeIdx = findMatchingDelim(text, i + 2, "~~", false, codeIndex, noClosingDelim);
         if (closeIdx !== -1 && closeIdx > i + 2) {
           flushPlain(i);
           const inner = text.slice(i + 2, closeIdx);
           nodes.push({
             type: "del",
-            children: parseInlineSpan(inner, baseOffset + i + 2, depth + 1),
+            children: parseInlineSpan(inner, baseOffset + i + 2, depth + 1, insideLink),
             srcStart: baseOffset + i,
             srcEnd: baseOffset + closeIdx + 2,
           });
@@ -681,13 +833,13 @@ export function parseInlineSpan(text: string, baseOffset: number, depth = 0): Sa
     if (ch === "*" || (ch === "_" && !isWordChar(text[i - 1]))) {
       const nextCh = text[i + 1];
       if (nextCh !== undefined && nextCh !== ch && !/\s/.test(nextCh)) {
-        const closeIdx = findMatchingDelim(text, i + 1, ch, ch === "_");
+        const closeIdx = findMatchingDelim(text, i + 1, ch, ch === "_", codeIndex, noClosingDelim);
         if (closeIdx !== -1 && closeIdx > i + 1) {
           flushPlain(i);
           const inner = text.slice(i + 1, closeIdx);
           nodes.push({
             type: "em",
-            children: parseInlineSpan(inner, baseOffset + i + 1, depth + 1),
+            children: parseInlineSpan(inner, baseOffset + i + 1, depth + 1, insideLink),
             srcStart: baseOffset + i,
             srcEnd: baseOffset + closeIdx + 1,
           });
@@ -865,10 +1017,15 @@ function parseBlocks(
         }
         j += 1;
       }
-      const hasCodeLines = j > codeLinesStart;
-      const codeStart = hasCodeLines ? (lines[codeLinesStart]?.start ?? line.end) : line.end;
-      const codeEnd = hasCodeLines ? (lines[j - 1]?.end ?? codeStart) : codeStart;
-      const code = hasCodeLines ? source.slice(codeStart, codeEnd) : "";
+      const rawCodeLines = j > codeLinesStart ? lines.slice(codeLinesStart, j) : [];
+      const codeLines: SafeMarkdownCodeLine[] = rawCodeLines.map((cl) => ({
+        text: cl.raw,
+        srcStart: cl.start,
+        srcEnd: cl.end,
+      }));
+      const codeStart = rawCodeLines[0]?.start ?? line.end;
+      const codeEnd = rawCodeLines[rawCodeLines.length - 1]?.end ?? codeStart;
+      const code = rawCodeLines.map((cl) => cl.raw).join("\n");
       const blockEnd = j < lines.length ? (lines[j]?.end ?? codeEnd) : codeEnd;
 
       blocks.push({
@@ -877,6 +1034,7 @@ function parseBlocks(
         code,
         codeStart,
         codeEnd,
+        codeLines,
         srcStart: blockStart,
         srcEnd: blockEnd,
       });
@@ -1083,20 +1241,146 @@ export interface ResolvedAnchorSpan {
   readonly anchor: MarkdownAnchorInput;
 }
 
-function normalizeInlineMarkdownForCompare(raw: string): string {
-  return raw
-    .replace(/\[([^\]]+)\]\([^)]*\)/g, "$1")
-    .replace(/[`*_~]/g, "")
-    .replace(/\s+/g, " ")
-    .trim();
+export interface RenderedTextLeaf {
+  readonly text: string;
+  readonly srcStart: number;
+  readonly srcEnd: number;
+  readonly separatedFromPrev: boolean;
 }
 
 /**
- * Resolves exact-offset-first + quote-fallback anchor spans against raw Markdown `source`.
+ * Collects all rendered text leaves in document order with exact `[srcStart, srcEnd]` source spans.
+ */
+export function collectRenderedTextLeaves(doc: SafeMarkdownDocument): RenderedTextLeaf[] {
+  const leaves: RenderedTextLeaf[] = [];
+  let needSep = false;
+
+  const pushLeaf = (text: string, srcStart: number, srcEnd: number): void => {
+    if (text.length === 0) {
+      return;
+    }
+    leaves.push({
+      text,
+      srcStart,
+      srcEnd,
+      separatedFromPrev: needSep && leaves.length > 0,
+    });
+    needSep = false;
+  };
+
+  const walkInlines = (inlines: readonly SafeMarkdownInline[]): void => {
+    for (const node of inlines) {
+      switch (node.type) {
+        case "text":
+          pushLeaf(node.text, node.srcStart, node.srcEnd);
+          break;
+        case "code":
+          pushLeaf(node.code, node.codeStart, node.codeEnd);
+          break;
+        case "strong":
+        case "em":
+        case "del":
+        case "link":
+          walkInlines(node.children);
+          break;
+        case "break":
+          needSep = true;
+          break;
+      }
+    }
+  };
+
+  const walkList = (list: SafeMarkdownListBlock): void => {
+    for (const item of list.items) {
+      needSep = true;
+      walkInlines(item.children);
+      for (const nested of item.nestedLists) {
+        walkList(nested);
+      }
+    }
+  };
+
+  const walkBlocks = (blocks: readonly SafeMarkdownBlock[]): void => {
+    for (const block of blocks) {
+      needSep = true;
+      switch (block.type) {
+        case "heading":
+        case "paragraph":
+          walkInlines(block.children);
+          break;
+        case "code_block":
+          for (const codeLine of block.codeLines) {
+            needSep = true;
+            pushLeaf(codeLine.text, codeLine.srcStart, codeLine.srcEnd);
+          }
+          break;
+        case "list":
+          walkList(block);
+          break;
+        case "blockquote":
+          walkBlocks(block.children);
+          break;
+        case "table":
+          for (const header of block.headers) {
+            needSep = true;
+            walkInlines(header.children);
+          }
+          for (const row of block.rows) {
+            for (const cell of row) {
+              needSep = true;
+              walkInlines(cell.children);
+            }
+          }
+          break;
+        case "hr":
+          break;
+      }
+    }
+  };
+
+  walkBlocks(doc.blocks);
+  return leaves;
+}
+
+function extractRenderedTextAcrossRange(
+  leaves: readonly RenderedTextLeaf[],
+  startOffset: number,
+  endOffset: number,
+): { readonly spaced: string; readonly direct: string } {
+  const spacedParts: string[] = [];
+  const directParts: string[] = [];
+  for (const leaf of leaves) {
+    if (leaf.srcEnd <= startOffset) {
+      continue;
+    }
+    if (leaf.srcStart >= endOffset) {
+      break;
+    }
+    const clippedStart = Math.max(leaf.srcStart, startOffset);
+    const clippedEnd = Math.min(leaf.srcEnd, endOffset);
+    if (clippedEnd <= clippedStart) {
+      continue;
+    }
+    const slice = leaf.text.slice(clippedStart - leaf.srcStart, clippedEnd - leaf.srcStart);
+    if (spacedParts.length > 0 && leaf.separatedFromPrev) {
+      spacedParts.push(" ");
+    }
+    spacedParts.push(slice);
+    directParts.push(slice);
+  }
+  return {
+    spaced: spacedParts.join("").replace(/\s+/g, " ").trim(),
+    direct: directParts.join("").replace(/\s+/g, " ").trim(),
+  };
+}
+
+/**
+ * Resolves exact-offset-first + quote-fallback anchor spans against parsed Markdown AST & `source`.
  */
 export function resolveMarkdownAnchorSpans(
   source: string,
   anchors: readonly MarkdownAnchorInput[],
+  preParsedDoc?: SafeMarkdownDocument,
 ): {
   readonly spans: readonly ResolvedAnchorSpan[];
   readonly unresolvedAnchors: readonly MarkdownAnchorInput[];
@@ -1105,11 +1389,15 @@ export function resolveMarkdownAnchorSpans(
     return { spans: [], unresolvedAnchors: [] };
   }
 
+  const doc = preParsedDoc ?? parseSafeMarkdown(source);
+  const leaves = collectRenderedTextLeaves(doc);
+
   const spans: ResolvedAnchorSpan[] = [];
   const unresolvedAnchors: MarkdownAnchorInput[] = [];
   const resolvedIds = new Set<string>();
 
-  // Pass 1: exact [startOffset, endOffset] matches take strict priority
+  // Pass 1: exact [startOffset, endOffset] matches take strict priority, validated against AST plain text
+  // (never stripping `_` from raw Markdown so inline code like `snake_case` matches accurately).
   for (const anchor of anchors) {
     if (
       anchor.startOffset !== undefined &&
@@ -1120,7 +1408,16 @@ export function resolveMarkdownAnchorSpans(
     ) {
       const slice = source.slice(anchor.startOffset, anchor.endOffset);
       const normalizedQuote = anchor.quote.replace(/\s+/g, " ").trim();
-      if (slice === anchor.quote || normalizeInlineMarkdownForCompare(slice) === normalizedQuote) {
+      if (slice === anchor.quote) {
+        spans.push({ start: anchor.startOffset, end: anchor.endOffset, anchor });
+        resolvedIds.add(anchor.targetNodeId);
+        continue;
+      }
+      const rendered = extractRenderedTextAcrossRange(leaves, anchor.startOffset, anchor.endOffset);
+      if (
+        normalizedQuote.length > 0 &&
+        (rendered.spaced === normalizedQuote || rendered.direct === normalizedQuote)
+      ) {
         spans.push({ start: anchor.startOffset, end: anchor.endOffset, anchor });
         resolvedIds.add(anchor.targetNodeId);
       }
@@ -1228,6 +1525,20 @@ function findSrcSpanElement(container: HTMLElement, node: Node): HTMLElement | n
   return found && container.contains(found) ? found : null;
 }
 
+function findPrecedingSpanEnd(container: HTMLElement, targetSpan: HTMLElement): number | null {
+  const containerSpans = Array.from(
+    container.querySelectorAll<HTMLElement>("[data-src-start][data-src-end]"),
+  );
+  const idx = containerSpans.indexOf(targetSpan);
+  if (idx > 0) {
+    const prevEnd = Number(containerSpans[idx - 1]?.dataset.srcEnd);
+    if (Number.isFinite(prevEnd)) {
+      return prevEnd;
+    }
+  }
+  return null;
+}
+
 function resolveBoundaryOffset(
   container: HTMLElement,
   boundaryNode: Node,
@@ -1240,6 +1551,13 @@ function resolveBoundaryOffset(
     const srcEnd = Number(spanEl.dataset.srcEnd);
     if (Number.isFinite(srcStart) && Number.isFinite(srcEnd)) {
       const localOffset = measureLocalOffsetInsideSpan(spanEl, boundaryNode, boundaryOffset);
+      if (edge === "end" && localOffset === 0) {
+        const prevEnd = findPrecedingSpanEnd(container, spanEl);
+        if (prevEnd !== null) {
+          return prevEnd;
+        }
+        return srcStart;
+      }
       return Math.max(srcStart, Math.min(srcEnd, srcStart + localOffset));
     }
   }
@@ -1249,39 +1567,136 @@ function resolveBoundaryOffset(
     const allSpans = Array.from(el.querySelectorAll<HTMLElement>("[data-src-start][data-src-end]"));
     if (allSpans.length > 0) {
       if (edge === "start") {
-        const child = el.childNodes[boundaryOffset];
-        if (child && child.nodeType === Node.ELEMENT_NODE) {
-          const childEl = child as HTMLElement;
-          const childSpan = childEl.matches("[data-src-start][data-src-end]")
-            ? childEl
-            : childEl.querySelector<HTMLElement>("[data-src-start][data-src-end]");
-          if (childSpan) {
-            const val = Number(childSpan.dataset.srcStart);
-            if (Number.isFinite(val)) return val;
+        // Scan forward from boundaryOffset to the first child containing `[data-src-start][data-src-end]`
+        for (let idx = Math.max(0, boundaryOffset); idx < el.childNodes.length; idx += 1) {
+          const child = el.childNodes[idx];
+          if (child && child.nodeType === Node.ELEMENT_NODE) {
+            const childEl = child as HTMLElement;
+            const childSpan = childEl.matches("[data-src-start][data-src-end]")
+              ? childEl
+              : childEl.querySelector<HTMLElement>("[data-src-start][data-src-end]");
+            if (childSpan) {
+              const val = Number(childSpan.dataset.srcStart);
+              if (Number.isFinite(val)) return val;
+            }
           }
+        }
+        if (boundaryOffset >= el.childNodes.length) {
+          const lastVal = Number(allSpans[allSpans.length - 1]?.dataset.srcEnd);
+          return Number.isFinite(lastVal) ? lastVal : null;
         }
         const firstVal = Number(allSpans[0]?.dataset.srcStart);
         return Number.isFinite(firstVal) ? firstVal : null;
       }
 
-      const prevChild = boundaryOffset > 0 ? el.childNodes[boundaryOffset - 1] : null;
-      if (prevChild && prevChild.nodeType === Node.ELEMENT_NODE) {
-        const prevEl = prevChild as HTMLElement;
-        const prevSpans = prevEl.matches("[data-src-start][data-src-end]")
-          ? [prevEl]
-          : Array.from(prevEl.querySelectorAll<HTMLElement>("[data-src-start][data-src-end]"));
-        const lastPrev = prevSpans[prevSpans.length - 1];
-        if (lastPrev) {
-          const val = Number(lastPrev.dataset.srcEnd);
-          if (Number.isFinite(val)) return val;
+      // edge === "end": triple-click paragraph selection sets endContainer to the next block with endOffset === 0
+      if (boundaryOffset <= 0) {
+        const firstSpan = allSpans[0];
+        if (firstSpan) {
+          const prevEnd = findPrecedingSpanEnd(container, firstSpan);
+          if (prevEnd !== null) {
+            return prevEnd;
+          }
+          const firstStart = Number(firstSpan.dataset.srcStart);
+          return Number.isFinite(firstStart) ? firstStart : null;
+        }
+        return null;
+      }
+
+      for (let idx = Math.min(boundaryOffset - 1, el.childNodes.length - 1); idx >= 0; idx -= 1) {
+        const prevChild = el.childNodes[idx];
+        if (prevChild && prevChild.nodeType === Node.ELEMENT_NODE) {
+          const prevEl = prevChild as HTMLElement;
+          const prevSpans = prevEl.matches("[data-src-start][data-src-end]")
+            ? [prevEl]
+            : Array.from(prevEl.querySelectorAll<HTMLElement>("[data-src-start][data-src-end]"));
+          const lastPrev = prevSpans[prevSpans.length - 1];
+          if (lastPrev) {
+            const val = Number(lastPrev.dataset.srcEnd);
+            if (Number.isFinite(val)) return val;
+          }
         }
       }
-      const lastVal = Number(allSpans[allSpans.length - 1]?.dataset.srcEnd);
-      return Number.isFinite(lastVal) ? lastVal : null;
+      const firstSpan = allSpans[0];
+      if (firstSpan) {
+        const prevEnd = findPrecedingSpanEnd(container, firstSpan);
+        if (prevEnd !== null) {
+          return prevEnd;
+        }
+        const firstStart = Number(firstSpan.dataset.srcStart);
+        return Number.isFinite(firstStart) ? firstStart : null;
+      }
     }
   }
 
   return null;
+}
+
+const SELECTION_BLOCK_TAGS = new Set([
+  "P",
+  "DIV",
+  "LI",
+  "H1",
+  "H2",
+  "H3",
+  "H4",
+  "H5",
+  "H6",
+  "BLOCKQUOTE",
+  "PRE",
+  "TR",
+  "HR",
+]);
+
+/**
+ * Extracts selected text from a DOM `Range` while stripping all `<sup>` anchor footnote badges.
+ */
+export function extractRangeTextWithoutSup(range: Range): string {
+  if (typeof range.cloneContents !== "function") {
+    return typeof range.toString === "function" ? range.toString().trim() : "";
+  }
+  const fragment = range.cloneContents();
+  for (const sup of Array.from(fragment.querySelectorAll("sup"))) {
+    sup.remove();
+  }
+  const parts: string[] = [];
+  const walk = (node: Node): void => {
+    if (node.nodeType === Node.TEXT_NODE) {
+      parts.push(node.nodeValue ?? "");
+      return;
+    }
+    if (node.nodeType !== Node.ELEMENT_NODE) {
+      for (let i = 0; i < node.childNodes.length; i += 1) {
+        const child = node.childNodes[i];
+        if (child) walk(child);
+      }
+      return;
+    }
+    const el = node as Element;
+    if (el.tagName === "SUP") {
+      return;
+    }
+    if (el.tagName === "BR") {
+      parts.push("\n");
+      return;
+    }
+    const isBlock = SELECTION_BLOCK_TAGS.has(el.tagName);
+    const isCell = el.tagName === "TD" || el.tagName === "TH";
+    if (isBlock && parts.length > 0 && !/\s$/.test(parts[parts.length - 1] ?? "")) {
+      parts.push("\n");
+    } else if (isCell && parts.length > 0 && !/\s$/.test(parts[parts.length - 1] ?? "")) {
+      parts.push(" ");
+    }
+    for (let i = 0; i < el.childNodes.length; i += 1) {
+      const child = el.childNodes[i];
+      if (child) walk(child);
+    }
+    if (isBlock && parts.length > 0 && !/\s$/.test(parts[parts.length - 1] ?? "")) {
+      parts.push("\n");
+    }
+  };
+  walk(fragment);
+  return parts.join("").trim();
 }
 
 export interface ResolvedMarkdownSelection {
@@ -1302,8 +1717,8 @@ export function resolveMarkdownSelectionRange(
   explicitQuote?: string,
 ): ResolvedMarkdownSelection | null {
   const rawRangeText =
-    typeof range.toString === "function" ? range.toString() : (explicitQuote ?? "");
-  const quote = (explicitQuote ?? rawRangeText).trim();
+    explicitQuote !== undefined ? explicitQuote : extractRangeTextWithoutSup(range);
+  const quote = rawRangeText.trim();
   if (quote.length === 0) {
     return null;
   }
@@ -1374,9 +1789,5 @@ export function resolveMarkdownSelectionRange(
     };
   }
 
-  return {
-    startOffset: 0,
-    endOffset: Math.min(rawContent.length, quote.length),
-    quote,
-  };
+  return null;
 }

@@ -1,11 +1,13 @@
 import { readdirSync, readFileSync, statSync } from "node:fs";
 import { dirname, join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
-import { cleanup, fireEvent, render } from "@testing-library/react";
+import { cleanup, fireEvent, render, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { SafeMarkdown } from "../components/SafeMarkdown.js";
 import {
+  MAX_TABLE_COLUMNS,
   parseSafeMarkdown,
+  resolveMarkdownAnchorSpans,
   resolveMarkdownSelectionRange,
   sanitizeMarkdownUrl,
 } from "./safeMarkdown.js";
@@ -107,7 +109,7 @@ describe("SafeMarkdown security, XSS defense, and static audit (v0.2-M2)", () =>
 });
 
 describe("SafeMarkdown rich B&W syntax, code copy, AnchorLinkTarget & cross-format selection", () => {
-  it("renders h1-h4, fenced ``` / ~~~ code blocks with non-dragging Copy button, 2-level nested lists & task lists, blockquotes, GFM tables, hr, inline styles, and safe links", () => {
+  it("renders h1-h4, fenced ``` / ~~~ code blocks with non-dragging Copy button, 2-level nested lists & task lists, blockquotes, GFM tables, hr, inline styles, and safe links", async () => {
     const writeText = vi.fn(async () => {});
     Object.defineProperty(navigator, "clipboard", {
       value: { writeText },
@@ -200,7 +202,9 @@ describe("SafeMarkdown rich B&W syntax, code copy, AnchorLinkTarget & cross-form
     expect(parentPointerDown).not.toHaveBeenCalled();
     fireEvent.click(copyBtns[0] as HTMLButtonElement);
     expect(writeText).toHaveBeenCalledWith("const ok = true;");
-    expect(copyBtns[0]?.textContent).toBe("已复制");
+    await waitFor(() => {
+      expect(copyBtns[0]?.textContent).toBe("已复制");
+    });
   });
 
   it("supports exact-offset AND quote-fallback AnchorLinkTarget highlighting & jump callbacks across bold, lists, code blocks, and GFM tables", () => {
@@ -323,5 +327,277 @@ describe("SafeMarkdown rich B&W syntax, code copy, AnchorLinkTarget & cross-form
     expect(container.querySelectorAll('[data-anchor-to="cross-child"] sup')).toHaveLength(1);
     fireEvent.click(anchorButtons[0] as HTMLButtonElement);
     expect(onJump).toHaveBeenCalledWith("cross-child");
+  });
+
+  it("[PR12 R2 P1-1] parses adversarial unclosed inline & heading ReDoS payloads in strict O(N) time (< 50ms each)", () => {
+    const payloads = [
+      "[".repeat(8000),
+      "**a ".repeat(4000),
+      `# ${" ".repeat(15000)}#${" ".repeat(15000)}a`,
+    ];
+
+    for (const payload of payloads) {
+      const t0 = performance.now();
+      const ast = parseSafeMarkdown(payload);
+      const elapsed = performance.now() - t0;
+      expect(ast.blocks.length).toBeGreaterThan(0);
+      expect(elapsed).toBeLessThan(50);
+    }
+  });
+
+  it("[PR12 R2 P1-2 & P2-2] validates cross-format/cross-block/inline_code (snake_case) exact offsets via AST plain text and renders <sup> when span.end lands on closing syntax", () => {
+    const content = [
+      "调用 `snake_case_fn` 和 **加粗词** 完成任务。",
+      "",
+      "> 引用中的关键段落",
+      "",
+      "第二段结尾",
+    ].join("\n");
+
+    const codeQuote = "调用 snake_case_fn 和 加粗词";
+    const codeStart = 0;
+    const codeEnd = content.indexOf("** 完成") + 2; // intentionally ends on closing `**` syntax!
+
+    const crossBlockStart = content.indexOf("引用中的关键段落");
+    const crossBlockEnd = content.indexOf("第二段结尾") + "第二段结尾".length;
+    const crossBlockQuote = "引用中的关键段落\n第二段结尾";
+
+    const resolved = resolveMarkdownAnchorSpans(content, [
+      {
+        targetNodeId: "anchor-snake",
+        quote: codeQuote,
+        startOffset: codeStart,
+        endOffset: codeEnd,
+        anchorIndex: 1,
+      },
+      {
+        targetNodeId: "anchor-cross-block",
+        quote: crossBlockQuote,
+        startOffset: crossBlockStart,
+        endOffset: crossBlockEnd,
+        anchorIndex: 2,
+      },
+    ]);
+    expect(resolved.unresolvedAnchors).toEqual([]);
+    expect(resolved.spans).toHaveLength(2);
+
+    const { container } = render(
+      <SafeMarkdown
+        content={content}
+        anchors={[
+          {
+            targetNodeId: "anchor-snake",
+            quote: codeQuote,
+            startOffset: codeStart,
+            endOffset: codeEnd,
+            anchorIndex: 1,
+          },
+        ]}
+      />,
+    );
+    // Even though codeEnd landed on closing `**`, `<sup>1</sup>` MUST still render on the last matched text leaf!
+    const sups = container.querySelectorAll('[data-anchor-to="anchor-snake"] sup');
+    expect(sups).toHaveLength(1);
+    expect(sups[0]?.textContent).toBe("1");
+    // inline code retains underscores intact
+    expect(container.querySelector("code.md__inline-code")?.textContent).toBe("snake_case_fn");
+  });
+
+  it("[PR12 R2 P1-3] strips blockquote '> ' prefix from nested fenced code blocks on render, copy, and per-line anchor offsets", async () => {
+    const writeText = vi.fn(async () => {});
+    Object.defineProperty(navigator, "clipboard", {
+      value: { writeText },
+      configurable: true,
+    });
+
+    const content = ["> ```ts", "> const firstLine = 1;", "> const secondLine = 2;", "> ```"].join(
+      "\n",
+    );
+    const secondStart = content.indexOf("secondLine");
+
+    const onJump = vi.fn();
+    const { container } = render(
+      <SafeMarkdown
+        content={content}
+        anchors={[
+          {
+            targetNodeId: "bq-code-anchor",
+            quote: "secondLine",
+            startOffset: secondStart,
+            endOffset: secondStart + "secondLine".length,
+            anchorIndex: 1,
+          },
+        ]}
+        onJumpToNode={onJump}
+      />,
+    );
+
+    const codeEl = container.querySelector("blockquote pre code");
+    expect(codeEl?.textContent).toContain("const firstLine = 1;");
+    expect(codeEl?.textContent).toContain("const secondLine1 = 2;");
+    expect(codeEl?.textContent).not.toContain("> ");
+
+    // Copy button copies clean code with ZERO `> ` prefix
+    const copyBtn = container.querySelector<HTMLButtonElement>(".md__code-copy");
+    expect(copyBtn).toBeTruthy();
+    fireEvent.click(copyBtn as HTMLButtonElement);
+    expect(writeText).toHaveBeenCalledWith("const firstLine = 1;\nconst secondLine = 2;");
+    await waitFor(() => {
+      expect(copyBtn?.textContent).toBe("已复制");
+    });
+
+    // Anchor on line 2 matches exact per-line offset cleanly
+    const anchorBtn = container.querySelector<HTMLButtonElement>(
+      '[data-anchor-to="bq-code-anchor"]',
+    );
+    expect(anchorBtn).toBeTruthy();
+    expect(anchorBtn?.textContent).toBe("secondLine1");
+    fireEvent.click(anchorBtn as HTMLButtonElement);
+    expect(onJump).toHaveBeenCalledWith("bq-code-anchor");
+  });
+
+  it("[PR12 R2 P1-4] eliminates nested <a> inside <a> and <button> inside <a> while preventing external navigation on anchor click", () => {
+    const nestedLinksMd = [
+      "[[inner](https://inner.example.com)](https://outer.example.com)",
+      "",
+      "[outer **[nested](https://nested.example.com)**](https://outer2.example.com)",
+      "",
+      "Visit [read docs here](https://docs.example.com) now.",
+    ].join("\n");
+
+    const docsStart = nestedLinksMd.indexOf("docs");
+    const onJump = vi.fn();
+    const { container } = render(
+      <SafeMarkdown
+        content={nestedLinksMd}
+        anchors={[
+          {
+            targetNodeId: "anchor-in-link",
+            quote: "docs",
+            startOffset: docsStart,
+            endOffset: docsStart + "docs".length,
+            anchorIndex: 1,
+          },
+        ]}
+        onJumpToNode={onJump}
+      />,
+    );
+
+    // ZERO <a> inside <a> and ZERO <button> inside <a>
+    expect(container.querySelectorAll("a a")).toHaveLength(0);
+    expect(container.querySelectorAll("a button")).toHaveLength(0);
+
+    const anchorBtn = container.querySelector<HTMLButtonElement>(
+      '[data-anchor-to="anchor-in-link"]',
+    );
+    expect(anchorBtn).toBeTruthy();
+    expect(anchorBtn?.closest("a")).toBeNull();
+
+    const clickEvent = new MouseEvent("click", { bubbles: true, cancelable: true });
+    anchorBtn?.dispatchEvent(clickEvent);
+    expect(clickEvent.defaultPrevented).toBe(true);
+    expect(onJump).toHaveBeenCalledWith("anchor-in-link");
+
+    // Non-anchored parts of the link remain clickable external links
+    const docLinks = Array.from(container.querySelectorAll<HTMLAnchorElement>("a")).filter(
+      (a) => a.getAttribute("href") === "https://docs.example.com/",
+    );
+    expect(docLinks.length).toBeGreaterThanOrEqual(2);
+    expect(docLinks.map((a) => a.textContent).join("")).toBe("read  here");
+  });
+
+  it("[PR12 R2 P1-5 & P2-6] resolves triple-click paragraph selection (endOffset === 0), scans past non-span children on start, and returns null when unmappable", () => {
+    const content = "First paragraph\n\nSecond paragraph";
+    const { container } = render(<SafeMarkdown content={content} />);
+    const paragraphs = container.querySelectorAll("p");
+    expect(paragraphs).toHaveLength(2);
+
+    // Triple-click on first paragraph sets endContainer to second <p> with endOffset === 0
+    const tripleRange = document.createRange();
+    tripleRange.setStart(paragraphs[0] as HTMLElement, 0);
+    tripleRange.setEnd(paragraphs[1] as HTMLElement, 0);
+
+    const resolvedTriple = resolveMarkdownSelectionRange(container, tripleRange, content);
+    expect(resolvedTriple).not.toBeNull();
+    expect(resolvedTriple?.startOffset).toBe(0);
+    expect(resolvedTriple?.endOffset).toBe("First paragraph".length);
+    expect(content.slice(resolvedTriple?.startOffset, resolvedTriple?.endOffset)).toBe(
+      "First paragraph",
+    );
+
+    // Non-span child (<br>) at startOffset scans forward to next span cleanly
+    const brContent = "Line one\nLine two";
+    const { container: brContainer } = render(<SafeMarkdown content={brContent} />);
+    const pWithBr = brContainer.querySelector("p") as HTMLElement;
+    const brIndex = Array.from(pWithBr.childNodes).findIndex(
+      (n) => n.nodeType === Node.ELEMENT_NODE && (n as Element).tagName === "BR",
+    );
+    expect(brIndex).toBeGreaterThan(0);
+
+    const afterBrRange = document.createRange();
+    afterBrRange.setStart(pWithBr, brIndex); // points at <br>, non-span child!
+    afterBrRange.setEnd(pWithBr, pWithBr.childNodes.length);
+    const resolvedAfterBr = resolveMarkdownSelectionRange(brContainer, afterBrRange, brContent);
+    expect(resolvedAfterBr).not.toBeNull();
+    expect(resolvedAfterBr?.startOffset).toBe(brContent.indexOf("Line two"));
+    expect(resolvedAfterBr?.endOffset).toBe(brContent.length);
+
+    // Unmappable selection returns null instead of fabricating [0, quote.length]
+    const detachedDiv = document.createElement("div");
+    detachedDiv.textContent = "unmappable-text-xyz";
+    const unmappableRange = document.createRange();
+    unmappableRange.selectNodeContents(detachedDiv);
+    expect(resolveMarkdownSelectionRange(container, unmappableRange, content)).toBeNull();
+  });
+
+  it("[PR12 R2 P2-3, P2-4, P2-5] handles backslash escapes, skips backticks during delimiter scanning, caps GFM tables at 50 cols, and does not show '已复制' on clipboard rejection", async () => {
+    const rejectingWriteText = vi.fn(async () => {
+      throw new Error("Clipboard permission denied");
+    });
+    Object.defineProperty(navigator, "clipboard", {
+      value: { writeText: rejectingWriteText },
+      configurable: true,
+    });
+
+    const escapeAndCodeMd = [
+      "Literal \\*star\\*, \\_under\\_, \\[bracket\\], \\`tick\\`, \\\\slash, \\~tilde\\~",
+      "",
+      "**bold with `code ** inside` stays bold**",
+      "",
+      "```js",
+      "console.log(1);",
+      "```",
+    ].join("\n");
+
+    const { container } = render(<SafeMarkdown content={escapeAndCodeMd} />);
+    expect(container.querySelector("em")).toBeNull();
+    expect(container.querySelector("del")).toBeNull();
+    expect(container.querySelector("p")?.textContent).toBe(
+      "Literal *star*, _under_, [bracket], `tick`, \\slash, ~tilde~",
+    );
+    const strong = container.querySelector("strong");
+    expect(strong?.textContent).toBe("bold with code ** inside stays bold");
+    expect(strong?.querySelector("code")?.textContent).toBe("code ** inside");
+
+    // Clipboard write rejection MUST NOT show "已复制"
+    const copyBtn = container.querySelector<HTMLButtonElement>(".md__code-copy");
+    expect(copyBtn?.textContent).toBe("复制");
+    fireEvent.click(copyBtn as HTMLButtonElement);
+    await waitFor(() => {
+      expect(rejectingWriteText).toHaveBeenCalledTimes(1);
+    });
+    expect(copyBtn?.textContent).toBe("复制");
+
+    // 50-column table cap: 50 cols parses as table; 51 cols degrades safely to paragraph
+    const cols50Header = `| ${Array.from({ length: MAX_TABLE_COLUMNS }, (_, i) => `H${i}`).join(" | ")} |`;
+    const cols50Delim = `| ${Array.from({ length: MAX_TABLE_COLUMNS }, () => "---").join(" | ")} |`;
+    const cols50Row = `| ${Array.from({ length: MAX_TABLE_COLUMNS }, (_, i) => `V${i}`).join(" | ")} |`;
+    const ast50 = parseSafeMarkdown([cols50Header, cols50Delim, cols50Row].join("\n"));
+    expect(ast50.blocks[0]?.type).toBe("table");
+
+    const cols51Header = `| ${Array.from({ length: MAX_TABLE_COLUMNS + 1 }, (_, i) => `H${i}`).join(" | ")} |`;
+    const cols51Delim = `| ${Array.from({ length: MAX_TABLE_COLUMNS + 1 }, () => "---").join(" | ")} |`;
+    const ast51 = parseSafeMarkdown([cols51Header, cols51Delim].join("\n"));
+    expect(ast51.blocks[0]?.type).toBe("paragraph");
   });
 });

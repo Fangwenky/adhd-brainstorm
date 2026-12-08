@@ -24,6 +24,17 @@ export function normalizeBaseUrl(rawUrl: string | undefined, fallback: string): 
 }
 
 /**
+ * Coerces a provider-reported token count into a safe non-negative integer, returning `undefined`
+ * for `NaN`, `Infinity`, negative numbers, or non-number values so invalid telemetry can NEVER
+ * poison `/api/sync/push` validation.
+ */
+export function asNonNegativeInt(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0
+    ? Math.floor(value)
+    : undefined;
+}
+
+/**
  * Redacts all known API secrets (raw, trimmed, and URL-encoded forms) from error messages so user
  * keys can NEVER leak into logs, UI errors, or thrown exceptions.
  */
