@@ -74,6 +74,13 @@ export interface PutEntityOptions {
    */
   skipOutbox?: boolean;
   now?: number;
+  /**
+   * When true, performs an atomic insert-if-absent check within the storage write transaction.
+   * If an entity row (including a tombstone) or pending outbox entry already exists for `input.id`,
+   * skips writing to both the entity store and outbox and returns the existing record with
+   * `outboxEntry: null` and `skipped: true`.
+   */
+  onlyIfAbsent?: boolean;
 }
 
 export interface DeleteEntityOptions {
@@ -100,6 +107,7 @@ export type SyncEntityWriteInput<E extends SyncEntityName> = Omit<
 export interface PutEntityResult<E extends SyncEntityName> {
   record: SyncEntityRecordMap[E];
   outboxEntry: OutboxEntry<E> | null;
+  skipped?: boolean;
 }
 
 export interface StorageAdapter {

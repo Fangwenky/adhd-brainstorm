@@ -317,42 +317,55 @@ export async function loadSpatialStateFromStorage(
   };
 }
 
+export interface SeedDemoDatasetResult {
+  readonly insertedCount: number;
+  readonly skippedExistingCount: number;
+}
+
 /**
- * Seeds the Phase 0 demo dataset into a StorageAdapter using strict insert-if-absent semantics
- * with `skipOutbox: true` and fixed historical `DEMO_SEED_TIMESTAMP` so:
+ * Seeds the Phase 0 demo dataset into a StorageAdapter using atomic insert-if-absent semantics
+ * (`onlyIfAbsent: true`, `skipOutbox: true`, fixed historical `DEMO_SEED_TIMESTAMP`) so:
  * 1. Initial demo browsing is reload-durable without polluting `local_outbox`.
  * 2. Real user edits on any device ALWAYS beat unedited demo seeds in LWW.
- * 3. Pre-existing cloud rows or tombstones are NEVER overwritten or resurrected.
+ * 3. Pre-existing or concurrently pulled cloud rows/tombstones are NEVER overwritten or resurrected.
  */
 export async function seedDemoDatasetIntoStorage(
   storage: StorageAdapter,
   dataset: DemoDataset = createDemoDataset(),
-): Promise<DemoDataset> {
-  const seedOptions = { skipOutbox: true, now: DEMO_SEED_TIMESTAMP } as const;
+): Promise<SeedDemoDatasetResult> {
+  const seedOptions = {
+    skipOutbox: true,
+    now: DEMO_SEED_TIMESTAMP,
+    onlyIfAbsent: true,
+  } as const;
+  let insertedCount = 0;
+  let skippedExistingCount = 0;
+
+  const trackWrite = (result: { skipped?: boolean }) => {
+    if (result.skipped) {
+      skippedExistingCount += 1;
+    } else {
+      insertedCount += 1;
+    }
+  };
 
   for (const ws of dataset.workspaces) {
-    if ((await storage.getEntity("workspaces", ws.id)) === null) {
-      await storage.putEntity("workspaces", workspaceToSyncInput(ws), seedOptions);
-    }
+    trackWrite(await storage.putEntity("workspaces", workspaceToSyncInput(ws), seedOptions));
   }
   for (const link of dataset.workspaceLinks) {
-    if ((await storage.getEntity("workspace_links", link.id)) === null) {
-      await storage.putEntity("workspace_links", workspaceLinkToSyncInput(link), seedOptions);
-    }
+    trackWrite(
+      await storage.putEntity("workspace_links", workspaceLinkToSyncInput(link), seedOptions),
+    );
   }
   for (const bundle of Object.values(dataset.workspaceContent)) {
     for (const node of bundle.nodes) {
-      if ((await storage.getEntity("nodes", node.id)) === null) {
-        await storage.putEntity("nodes", canvasNodeToSyncInput(node), seedOptions);
-      }
+      trackWrite(await storage.putEntity("nodes", canvasNodeToSyncInput(node), seedOptions));
     }
     for (const edge of bundle.edges) {
-      if ((await storage.getEntity("edges", edge.id)) === null) {
-        await storage.putEntity("edges", canvasEdgeToSyncInput(edge), seedOptions);
-      }
+      trackWrite(await storage.putEntity("edges", canvasEdgeToSyncInput(edge), seedOptions));
     }
   }
-  return dataset;
+  return { insertedCount, skippedExistingCount };
 }
 
 /**

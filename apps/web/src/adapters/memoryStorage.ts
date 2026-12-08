@@ -89,6 +89,18 @@ export class MemoryStorage implements StorageAdapter {
     const key = makeOutboxKey(entity, input.id);
     const existing = this.#entities[entity].get(input.id);
     const existingOutbox = this.#outbox.get(key) as OutboxEntry<E> | undefined;
+
+    if (options.onlyIfAbsent === true) {
+      const existingRecord = existing ?? existingOutbox?.record;
+      if (existingRecord !== undefined) {
+        return {
+          record: { ...existingRecord },
+          outboxEntry: null,
+          skipped: true,
+        };
+      }
+    }
+
     const hasExplicitNow = options.now !== undefined;
     const now = options.now ?? this.#now();
 
@@ -118,6 +130,7 @@ export class MemoryStorage implements StorageAdapter {
       outboxEntry: prepared.outboxEntry
         ? { ...prepared.outboxEntry, record: { ...prepared.outboxEntry.record } }
         : null,
+      skipped: false,
     };
   }
 

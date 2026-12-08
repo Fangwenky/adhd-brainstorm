@@ -3,7 +3,8 @@ import {
   type SyncNodeRecord,
   type TimelineTaskNode,
 } from "@adhd-brainstorm/shared";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+import { IndexedDBStorage } from "../adapters/indexedDbStorage.js";
 import { MemoryStorage } from "../adapters/memoryStorage.js";
 import {
   formatClockLabel,
@@ -71,7 +72,9 @@ describe("spatialPersistence demo seed LWW, insert-if-absent, tombstone safety, 
 
     // Run seedDemoDatasetIntoStorage — MUST insert missing demo records with DEMO_SEED_TIMESTAMP,
     // NEVER overwrite pre-existing cloud node E, and NEVER resurrect tombstoned node D!
-    await seedDemoDatasetIntoStorage(storage, dataset);
+    const seedResult = await seedDemoDatasetIntoStorage(storage, dataset);
+    expect(seedResult.skippedExistingCount).toBe(2);
+    expect(seedResult.insertedCount).toBeGreaterThan(0);
 
     expect((await storage.listEntities("workspaces")).length).toBeGreaterThan(0);
     expect(await storage.countOutbox()).toBe(0);
@@ -254,5 +257,277 @@ describe("spatialPersistence demo seed LWW, insert-if-absent, tombstone safety, 
     expect(validCompleted.kind === "ai_branch" && validCompleted.aiMeta.timestampLabel).toBe(
       "14:02",
     );
+  });
+
+  it("[PR7 R2 P1-1] enforces atomic onlyIfAbsent in MemoryStorage & IndexedDBStorage and eliminates getEntity->putEntity TOCTOU race", async () => {
+    const dataset = createDemoDataset();
+    const demoE = dataset.workspaceContent["ws-hub-0"]?.nodes.find(
+      (n): n is TimelineTaskNode => n.id === "E" && n.kind === "timeline_task",
+    );
+    if (!demoE) {
+      throw new Error("Expected demo node E in ws-hub-0");
+    }
+
+    const cloudEditedE: SyncNodeRecord = {
+      ...canvasNodeToSyncInput({
+        ...demoE,
+        timeline: {
+          ...demoE.timeline,
+          items: [
+            ...demoE.timeline.items,
+            createTimelineTaskItem({
+              id: "task-concurrent",
+              title: "并发拉取落盘的任务",
+              status: "doing",
+              startRatio: 0.5,
+              endRatio: 0.9,
+            }),
+          ],
+        },
+      }),
+      created_at: DEMO_SEED_TIMESTAMP,
+      updated_at: 1_770_000_030_000,
+      deleted_at: null,
+      client_rev: 4,
+      client_id: "device-remote",
+      seq: 77,
+    };
+
+    const makeFakeIdb = () => {
+      const stores = new Map<
+        string,
+        { keyPath: string; rows: Map<string, Record<string, unknown>> }
+      >();
+      let entityWrites = 0;
+      let outboxWrites = 0;
+      let outboxDeletes = 0;
+      let readwriteTxCount = 0;
+
+      const makeReq = <T>(getValue: () => T) => {
+        const req: Record<string, unknown> = { result: undefined, error: null };
+        queueMicrotask(() => {
+          req.result = getValue();
+          (req.onsuccess as (() => void) | undefined)?.();
+        });
+        return req as unknown as IDBRequest<T>;
+      };
+
+      const factory = {
+        open: () => {
+          const openReq: Record<string, unknown> = { result: undefined, error: null };
+          queueMicrotask(() => {
+            const db = {
+              objectStoreNames: { contains: (name: string) => stores.has(name) },
+              createObjectStore: (name: string, opts: { keyPath: string }) => {
+                if (!stores.has(name)) {
+                  stores.set(name, { keyPath: opts.keyPath, rows: new Map() });
+                }
+                return { createIndex: () => ({}) };
+              },
+              transaction: (_names: string[], mode?: string) => {
+                if (mode === "readwrite") {
+                  readwriteTxCount += 1;
+                }
+                const tx: Record<string, unknown> = {
+                  oncomplete: null,
+                  onerror: null,
+                  onabort: null,
+                  error: null,
+                  abort: () => {
+                    queueMicrotask(() => (tx.onabort as (() => void) | undefined)?.());
+                  },
+                  objectStore: (storeName: string) => {
+                    const store = stores.get(storeName);
+                    if (!store) {
+                      throw new Error(`Missing store ${storeName}`);
+                    }
+                    const keyPath = store.keyPath;
+                    return {
+                      indexNames: { contains: () => false },
+                      get: (key: string) => makeReq(() => store.rows.get(key)),
+                      getAll: () => makeReq(() => Array.from(store.rows.values())),
+                      count: () => makeReq(() => store.rows.size),
+                      put: (value: Record<string, unknown>) => {
+                        if (storeName === "nodes") entityWrites += 1;
+                        if (storeName === "local_outbox") outboxWrites += 1;
+                        const key = String(value[keyPath]);
+                        store.rows.set(key, { ...value });
+                        return makeReq(() => key);
+                      },
+                      delete: (key: string) => {
+                        if (storeName === "local_outbox") outboxDeletes += 1;
+                        store.rows.delete(key);
+                        return makeReq(() => undefined);
+                      },
+                      clear: () => {
+                        store.rows.clear();
+                        return makeReq(() => undefined);
+                      },
+                    };
+                  },
+                };
+                setTimeout(() => {
+                  (tx.oncomplete as (() => void) | undefined)?.();
+                }, 0);
+                return tx;
+              },
+              close: () => {},
+            };
+            openReq.result = db;
+            if (stores.size === 0) {
+              (openReq.onupgradeneeded as (() => void) | undefined)?.();
+            }
+            (openReq.onsuccess as (() => void) | undefined)?.();
+          });
+          return openReq as unknown as IDBOpenDBRequest;
+        },
+      } as unknown as IDBFactory;
+
+      return {
+        factory,
+        stores,
+        resetCounters: () => {
+          entityWrites = 0;
+          outboxWrites = 0;
+          outboxDeletes = 0;
+          readwriteTxCount = 0;
+        },
+        counts: () => ({ entityWrites, outboxWrites, outboxDeletes, readwriteTxCount }),
+      };
+    };
+
+    // 1. Direct atomic onlyIfAbsent verification on BOTH MemoryStorage and IndexedDBStorage
+    const fakeIdb = makeFakeIdb();
+    const adapters = [
+      {
+        name: "memory",
+        storage: new MemoryStorage({
+          clientId: "mem-only-if-absent",
+          now: () => 1_770_000_999_000,
+        }),
+      },
+      {
+        name: "idb",
+        storage: new IndexedDBStorage({
+          indexedDB: fakeIdb.factory,
+          clientId: "idb-only-if-absent",
+          now: () => 1_770_000_999_000,
+        }),
+      },
+    ] as const;
+
+    for (const { name, storage } of adapters) {
+      await storage.applyRemoteChanges({ nodes: [cloudEditedE] }, { nextCursor: 77 });
+      if (name === "idb") {
+        fakeIdb.resetCounters();
+      }
+
+      const attempt = await storage.putEntity("nodes", canvasNodeToSyncInput(demoE), {
+        onlyIfAbsent: true,
+        skipOutbox: true,
+        now: DEMO_SEED_TIMESTAMP,
+      });
+
+      expect(attempt.skipped).toBe(true);
+      expect(attempt.outboxEntry).toBeNull();
+      expect(attempt.record.updated_at).toBe(1_770_000_030_000);
+      expect(attempt.record.seq).toBe(77);
+      expect(
+        (syncNodeRecordToCanvasNode(attempt.record) as TimelineTaskNode).timeline.items,
+      ).toHaveLength(4);
+
+      if (name === "idb") {
+        expect(fakeIdb.counts()).toEqual({
+          entityWrites: 0,
+          outboxWrites: 0,
+          outboxDeletes: 0,
+          readwriteTxCount: 1,
+        });
+      }
+
+      const storedAfter = await storage.getEntity("nodes", "E");
+      expect(storedAfter?.updated_at).toBe(1_770_000_030_000);
+      expect(storedAfter?.seq).toBe(77);
+      expect(await storage.countOutbox()).toBe(0);
+
+      // Edge case: only a pending outbox entry exists (no entity row) -> skips cleanly without mutating storage
+      if (name === "idb") {
+        const outboxStore = fakeIdb.stores.get("local_outbox");
+        const orphanOutboxRecord: SyncNodeRecord = {
+          ...cloudEditedE,
+          id: "orphan-outbox-node",
+        };
+        outboxStore?.rows.set("nodes:orphan-outbox-node", {
+          key: "nodes:orphan-outbox-node",
+          opId: "op_orphan",
+          entity: "nodes",
+          id: "orphan-outbox-node",
+          record: orphanOutboxRecord,
+          updatedAt: orphanOutboxRecord.updated_at,
+          clientRev: orphanOutboxRecord.client_rev,
+          deletedAt: null,
+          enqueuedAt: orphanOutboxRecord.updated_at,
+        });
+        fakeIdb.resetCounters();
+        const orphanAttempt = await storage.putEntity(
+          "nodes",
+          canvasNodeToSyncInput({ ...demoE, id: "orphan-outbox-node" }),
+          {
+            onlyIfAbsent: true,
+            skipOutbox: true,
+            now: DEMO_SEED_TIMESTAMP,
+          },
+        );
+        expect(orphanAttempt.skipped).toBe(true);
+        expect(orphanAttempt.outboxEntry).toBeNull();
+        expect(orphanAttempt.record.id).toBe("orphan-outbox-node");
+        expect(orphanAttempt.record.updated_at).toBe(1_770_000_030_000);
+        expect(fakeIdb.counts()).toEqual({
+          entityWrites: 0,
+          outboxWrites: 0,
+          outboxDeletes: 0,
+          readwriteTxCount: 1,
+        });
+        expect(await storage.getEntity("nodes", "orphan-outbox-node")).toBeNull();
+      }
+
+      await storage.close();
+    }
+
+    // 2. Concurrent cloud pull inserting node E mid-seed: seedDemoDatasetIntoStorage uses atomic
+    // putEntity(..., { onlyIfAbsent: true }) without getEntity->putEntity TOCTOU and reports skippedExistingCount > 0.
+    const raceStorage = new MemoryStorage({
+      clientId: "race-client",
+      now: () => 1_770_000_999_000,
+    });
+    const getEntitySpy = vi.spyOn(raceStorage, "getEntity");
+    const origPut = raceStorage.putEntity.bind(raceStorage);
+    let injectedConcurrentCloudE = false;
+
+    vi.spyOn(raceStorage, "putEntity").mockImplementation(async (entity, input, options) => {
+      if (entity === "nodes" && input.id === "E" && !injectedConcurrentCloudE) {
+        injectedConcurrentCloudE = true;
+        // Simulate an early pull committing cloud node E immediately before seed's putEntity executes
+        await raceStorage.applyRemoteChanges({ nodes: [cloudEditedE] }, { nextCursor: 77 });
+      }
+      return origPut(entity, input, options);
+    });
+
+    const seedResult = await seedDemoDatasetIntoStorage(raceStorage, dataset);
+    expect(getEntitySpy).not.toHaveBeenCalled();
+    expect(seedResult.skippedExistingCount).toBe(1);
+    expect(seedResult.insertedCount).toBeGreaterThan(0);
+    expect(await raceStorage.countOutbox()).toBe(0);
+
+    const persistedE = await raceStorage.getEntity("nodes", "E");
+    expect(persistedE).not.toBeNull();
+    if (!persistedE) {
+      throw new Error("Expected concurrently pulled node E to be preserved");
+    }
+    expect(persistedE.updated_at).toBe(1_770_000_030_000);
+    expect(persistedE.seq).toBe(77);
+    expect(
+      (syncNodeRecordToCanvasNode(persistedE) as TimelineTaskNode).timeline.items,
+    ).toHaveLength(4);
   });
 });

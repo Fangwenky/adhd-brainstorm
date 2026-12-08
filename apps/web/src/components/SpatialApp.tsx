@@ -959,9 +959,18 @@ export function SpatialApp({
       const hydrated = await loadSpatialStateFromStorage(storage);
       if (cancelled) return;
       if (hydrated.isEmpty) {
-        await seedDemoDatasetIntoStorage(storage, initialData);
+        const seedResult = await seedDemoDatasetIntoStorage(storage, initialData);
         if (cancelled) return;
-        if (localMutationSeqRef.current === seqBeforeHydration) {
+        if (seedResult.skippedExistingCount > 0) {
+          isFreshDemoSessionRef.current = false;
+          const postSeedHydrated = await loadSpatialStateFromStorage(storage);
+          if (cancelled) return;
+          if (localMutationSeqRef.current === seqBeforeHydration && !postSeedHydrated.isEmpty) {
+            applyHydratedStateSafely(postSeedHydrated, "initial");
+          } else if (localMutationSeqRef.current !== seqBeforeHydration) {
+            void Promise.resolve().then(() => reloadStateFromStorage());
+          }
+        } else if (localMutationSeqRef.current === seqBeforeHydration) {
           isFreshDemoSessionRef.current = true;
         }
         await cloudRuntime.refreshProfilesAndOutbox();

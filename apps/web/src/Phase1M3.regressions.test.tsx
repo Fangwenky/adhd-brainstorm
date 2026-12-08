@@ -1,6 +1,11 @@
 import { readFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import {
+  createTimelineTaskItem,
+  type SyncNodeRecord,
+  type TimelineTaskNode,
+} from "@adhd-brainstorm/shared";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { StrictMode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -9,7 +14,10 @@ import { IndexedDBStorage } from "./adapters/indexedDbStorage.js";
 import { MemoryStorage } from "./adapters/memoryStorage.js";
 import { beginOpenRouterOAuth, OPENROUTER_KEY_EXCHANGE_URL } from "./adapters/model/index.js";
 import { ExportDrawer } from "./components/ExportDrawer.js";
+import { SpatialApp } from "./components/SpatialApp.js";
+import { createDemoDataset, DEMO_SEED_TIMESTAMP } from "./data/demoDataset.js";
 import { sanitizeMarkdownFilename } from "./export/markdownExport.js";
+import { canvasNodeToSyncInput } from "./persistence/spatialPersistence.js";
 import { StreamCoordinator } from "./stream/streamCoordinator.js";
 import {
   changeOwnerPassword,
@@ -2338,5 +2346,81 @@ describe("PR #6 Round 3 regression suite (5 P1 + 4 P2)", () => {
     });
 
     reloaded.unmount();
+  });
+
+  it("[PR7 R2 P1-2] re-hydrates initial SpatialApp UI immediately when early-pulled cloud node E (4 tasks) and tombstoned node D exist while workspaces is empty", async () => {
+    const storage = new MemoryStorage({ clientId: "early-pull-ui-client" });
+    const dataset = createDemoDataset();
+    const demoE = dataset.workspaceContent["ws-hub-0"]?.nodes.find(
+      (n): n is TimelineTaskNode => n.id === "E" && n.kind === "timeline_task",
+    );
+    const demoD = dataset.workspaceContent["ws-hub-0"]?.nodes.find((n) => n.id === "D");
+    if (!demoE || !demoD) {
+      throw new Error("Expected demo nodes E and D in ws-hub-0");
+    }
+
+    const cloudEditedE: SyncNodeRecord = {
+      ...canvasNodeToSyncInput({
+        ...demoE,
+        timeline: {
+          ...demoE.timeline,
+          items: [
+            ...demoE.timeline.items,
+            createTimelineTaskItem({
+              id: "task-early-pull-4",
+              title: "早拉同步的第四项任务",
+              status: "doing",
+              startRatio: 0.45,
+              endRatio: 0.92,
+            }),
+          ],
+        },
+      }),
+      created_at: DEMO_SEED_TIMESTAMP,
+      updated_at: 1_770_000_055_000,
+      deleted_at: null,
+      client_rev: 2,
+      client_id: "device-a",
+      seq: 55,
+    };
+
+    const tombstonedD: SyncNodeRecord = {
+      ...canvasNodeToSyncInput(demoD),
+      created_at: DEMO_SEED_TIMESTAMP,
+      updated_at: 1_770_000_056_000,
+      deleted_at: 1_770_000_056_000,
+      client_rev: 3,
+      client_id: "device-a",
+      seq: 56,
+    };
+
+    // Pre-populate early-pulled node E (4 tasks) and tombstoned node D while workspaces is STILL empty
+    await storage.applyRemoteChanges({ nodes: [cloudEditedE, tombstonedD] }, { nextCursor: 56 });
+    expect(await storage.listEntities("workspaces", { includeDeleted: true })).toHaveLength(0);
+
+    const offlineFetch = createOfflineFetch();
+    const app = render(
+      <SpatialApp initialWorkspaceId="ws-hub-0" storage={storage} fetchImpl={offlineFetch} />,
+    );
+
+    // Without ANY manual reload, first-screen UI MUST immediately show 4-task E and NOT resurrect D!
+    await waitFor(() => {
+      const cardE = document.querySelector('[data-node-id="E"]');
+      expect(cardE).not.toBeNull();
+      expect(cardE?.textContent).toContain("早拉同步的第四项任务");
+      const taskRows = cardE?.querySelectorAll("[data-task-id]") ?? [];
+      expect(taskRows).toHaveLength(4);
+      const checkboxes = cardE?.querySelectorAll('input[type="checkbox"]') ?? [];
+      expect(checkboxes).toHaveLength(4);
+      expect(document.querySelector('[data-node-id="D"]')).toBeNull();
+    });
+
+    // Confirm underlying storage preserved cloud E, kept D tombstoned, seeded missing workspaces, and kept outbox clean
+    expect((await storage.listEntities("workspaces")).length).toBeGreaterThan(0);
+    expect((await storage.getEntity("nodes", "E"))?.updated_at).toBe(1_770_000_055_000);
+    expect((await storage.getEntity("nodes", "D"))?.deleted_at).toBe(1_770_000_056_000);
+    expect(await storage.countOutbox()).toBe(0);
+
+    app.unmount();
   });
 });
