@@ -14,7 +14,21 @@
   --r-card: 12px;
   --r-note: 4px;
   --r-ctl: 8px;
+  --r-panel: 12px;
   --r-pill: 999px;
+
+  /* v0.2 layout & geometry tokens */
+  --search-w: 208px;
+  --search-w-open: 440px;
+  --bar-h: 32px;
+  --root-badge: 7px;
+  --doc-h-summary: 112px;
+  --atlas-lod-dot: 0.6;
+  --atlas-lod-card: 0.85;
+  --atlas-lod-hys-down: 0.64;
+  --atlas-lod-hys-up: 0.72;
+  --pulse: 600ms;
+  --pulse-count: 2;
 
   /* v0.1.1 geometry tokens (screen pixels, zoom-invariant) */
   --edge-w: 1px;
@@ -91,6 +105,12 @@
   --bar-fill: rgba(var(--ink-rgb), 0.72);
 
   --shadow-lift: 0 1px 2px rgba(var(--ink-rgb), 0.06), 0 8px 24px rgba(var(--ink-rgb), 0.08);
+  --shadow-panel: 0 1px 2px rgba(var(--ink-rgb), 0.05), 0 12px 32px rgba(var(--ink-rgb), 0.1);
   --shadow-menu: 0 8px 24px rgba(var(--ink-rgb), 0.1);
   --shadow-selbar: 0 6px 20px rgba(var(--ink-rgb), 0.18);
+
+  --edit-ring: inset 0 0 0 1px var(--ink-1), 0 0 0 4px var(--tint-2);
+  --sel-ring: inset 0 0 0 1.5px var(--line-6);
+  --pulse-ring-start: rgba(var(--ink-rgb), 0.55);
+  --pulse-ring-end: rgba(var(--ink-rgb), 0);
 }

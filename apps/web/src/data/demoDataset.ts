@@ -30,6 +30,7 @@ export interface DemoDataset {
 interface DemoDocSeed {
   readonly id: string;
   readonly title: string;
+  readonly summary?: string;
   readonly x: number;
   readonly y: number;
   readonly lastVisitedDaysAgo: number;
@@ -43,8 +44,22 @@ interface DemoDocSeed {
 const DEMO_DOCUMENT_SEEDS: readonly DemoDocSeed[] = [
   { id: "ws-hub-0", title: "注意力与 ADHD", x: -430, y: -150, lastVisitedDaysAgo: 0 },
   { id: "ws-hub-1", title: "Rust 所有权", x: -330, y: 110, lastVisitedDaysAgo: 21 },
-  { id: "ws-hub-2", title: "量子计算入门", x: 60, y: 170, lastVisitedDaysAgo: 42 },
-  { id: "ws-hub-3", title: "2027 Q1 规划", x: 40, y: -250, lastVisitedDaysAgo: 2 },
+  {
+    id: "ws-hub-2",
+    title: "量子计算入门",
+    summary: "从量子比特到 Shor 算法，只求能讲给别人听。",
+    x: 60,
+    y: 170,
+    lastVisitedDaysAgo: 42,
+  },
+  {
+    id: "ws-hub-3",
+    title: "2027 Q1 规划",
+    summary: "开源发布、健身和读书三条线并行，每周复盘一次。",
+    x: 40,
+    y: -250,
+    lastVisitedDaysAgo: 2,
+  },
   { id: "ws-hub-4", title: "长文写作结构", x: 300, y: -40, lastVisitedDaysAgo: 5 },
   { id: "ws-hub-5", title: "京都慢旅行", x: -120, y: -30, lastVisitedDaysAgo: 0, blank: true },
 ];
@@ -69,6 +84,7 @@ function buildAdhdWorkspaceContent(workspaceId: string): {
     y: 0,
     width: 420,
     prompt: "为什么 ADHD 大脑更容易被新奇刺激吸引？",
+    isRoot: true,
     content:
       "新奇刺激会触发更强的多巴胺奖赏预测误差：当结果好于预期，中脑多巴胺神经元会短暂爆发放电，把注意力“拉”向这个刺激。\n\nADHD 个体的基线多巴胺信号较弱，因此日常、可预测的任务很难产生足够的误差信号；新奇事物则天然带来“惊喜”，更容易越过启动阈值。",
     summary: "新奇刺激产生更强的奖赏预测误差",
@@ -385,6 +401,7 @@ export function createDemoDataset(): DemoDataset {
     const ws = createWorkspace({
       id: seed.id,
       title: seed.title,
+      summary: seed.summary ?? "",
       hub: true,
       cardCount: 0,
       x: seed.x,
@@ -479,5 +496,24 @@ export function buildMockAiAnswer(prompt: string, quote?: string): string {
     "```ts",
     `const plan = { topic: "${shortPrompt}", parallelBranches: 2 };`,
     "```",
+  ].join("\n");
+}
+
+/**
+ * Generates a realistic GFM pipe table for zero-config Demo mode AI table streaming.
+ */
+export function buildMockTableMarkdown(prompt: string): string {
+  const safeTopic =
+    prompt
+      .replace(/[\r\n|`"]/g, " ")
+      .trim()
+      .slice(0, 18) || "主题对比";
+  return [
+    "| 策略 | 核心机制 | 适用场景 |",
+    "| --- | --- | --- |",
+    `| 小块化（${safeTopic}） | 缩短反馈回路，频繁触发正误差 | 任务启动阻力高 |`,
+    "| 换媒介表达 | 切换输入输出通道制造新奇 | 中途注意力衰减 |",
+    "| 写下预期对照 | 把隐性猜测转为显性校验 | 深度复习与复盘 |",
+    "| 限时微挑战 | 适度抬升唤醒度与时间感知 | 枯燥例行工作 |",
   ].join("\n");
 }

@@ -3,14 +3,23 @@ import {
   type KeyPointsSource,
   type StructuredOutputParser,
   type StructuredParserPhase,
+  serializeTableToMarkdown,
+  type TableData,
 } from "@adhd-brainstorm/shared";
+import { parseAiTableMarkdown } from "./tableSanitizer.js";
+
+export type MockStreamMode = "structured" | "table";
 
 export interface MockStreamHandle {
   readonly nodeId: string;
   readonly fullText: string;
   readonly chars: readonly string[];
-  readonly parser: StructuredOutputParser;
+  readonly mode: MockStreamMode;
+  readonly parser: StructuredOutputParser | null;
   cursor: number;
+  accumulatedRaw: string;
+  lastTableLineCount: number;
+  lastTable: TableData | undefined;
   status: "streaming" | "completed" | "aborted";
 }
 
@@ -21,6 +30,8 @@ export interface MockStreamTickUpdate {
   readonly keyPoints?: readonly string[];
   readonly keyPointsSource?: KeyPointsSource;
   readonly structuredPhase?: StructuredParserPhase;
+  readonly table?: TableData;
+  readonly errorMessage?: string;
 }
 
 /**
@@ -37,14 +48,18 @@ export class MockStreamEngine {
     this.charsPerTick = Number.isFinite(charsPerTick) ? Math.max(1, Math.floor(charsPerTick)) : 3;
   }
 
-  start(nodeId: string, fullText: string): void {
+  start(nodeId: string, fullText: string, mode: MockStreamMode = "structured"): void {
     const chars = Array.from(fullText);
     this.streams.set(nodeId, {
       nodeId,
       fullText,
       chars,
-      parser: createStructuredOutputParser(),
+      mode,
+      parser: mode === "structured" ? createStructuredOutputParser() : null,
       cursor: 0,
+      accumulatedRaw: "",
+      lastTableLineCount: 0,
+      lastTable: undefined,
       status: "streaming",
     });
   }
@@ -78,10 +93,62 @@ export class MockStreamEngine {
         continue;
       }
       const safeCursor = Number.isFinite(handle.cursor) && handle.cursor >= 0 ? handle.cursor : 0;
-      const nextCursor = Math.min(handle.chars.length, safeCursor + this.charsPerTick);
+      const stepChars =
+        handle.mode === "table" ? Math.max(this.charsPerTick, 10) : this.charsPerTick;
+      const nextCursor = Math.min(handle.chars.length, safeCursor + stepChars);
       const chunk = handle.chars.slice(safeCursor, nextCursor).join("");
       handle.cursor = nextCursor;
       const completed = handle.cursor >= handle.chars.length;
+
+      if (handle.mode === "table" || handle.parser === null) {
+        handle.accumulatedRaw += chunk;
+        let nextTable: TableData | undefined;
+        let errorMessage: string | undefined;
+        if (completed) {
+          const parsed = parseAiTableMarkdown(handle.accumulatedRaw);
+          if (parsed && parsed.columns.length > 0) {
+            handle.lastTable = parsed;
+            nextTable = parsed;
+          } else {
+            handle.lastTable = undefined;
+            errorMessage = "AI 输出未能解析为有效表格，已保留原表格内容";
+          }
+          handle.status = "completed";
+          this.streams.delete(nodeId);
+        } else {
+          const lastNl = handle.accumulatedRaw.lastIndexOf("\n");
+          if (lastNl > 0) {
+            const completePrefix = handle.accumulatedRaw.slice(0, lastNl);
+            const lineCount = completePrefix.split("\n").length;
+            if (lineCount > handle.lastTableLineCount) {
+              handle.lastTableLineCount = lineCount;
+              const parsed = parseAiTableMarkdown(completePrefix);
+              if (parsed && parsed.columns.length > 0) {
+                handle.lastTable = parsed;
+                nextTable = parsed;
+              }
+            }
+          }
+        }
+        const finalContent =
+          completed && handle.lastTable
+            ? serializeTableToMarkdown(handle.lastTable)
+            : nextTable !== undefined
+              ? serializeTableToMarkdown(nextTable)
+              : "";
+        updates.push({
+          nodeId,
+          content: finalContent,
+          completed,
+          ...(nextTable !== undefined
+            ? { table: nextTable }
+            : completed && handle.lastTable !== undefined
+              ? { table: handle.lastTable }
+              : {}),
+          ...(errorMessage !== undefined ? { errorMessage } : {}),
+        });
+        continue;
+      }
 
       let snap = handle.parser.push(chunk);
       if (completed) {

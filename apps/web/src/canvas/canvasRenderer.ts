@@ -406,9 +406,11 @@ export class Canvas2DRenderer implements CanvasRenderer {
         const radius =
           geom.node.kind === "timeline_task"
             ? lerp(12 * z, 3, u)
-            : geom.node.kind === "note"
-              ? lerp(4 * z, r, u)
-              : lerp(12 * z, r, u);
+            : geom.node.kind === "table"
+              ? lerp(12 * z, Math.max(1.5, r * 0.2), u)
+              : geom.node.kind === "note"
+                ? lerp(4 * z, r, u)
+                : lerp(12 * z, r, u);
 
         ctx.beginPath();
         drawRoundedRectPath(ctx, rect.cx - w / 2, rect.cy - h / 2, w, h, radius);
@@ -419,12 +421,39 @@ export class Canvas2DRenderer implements CanvasRenderer {
           ctx.lineWidth = lerp(1, 1.5, u);
           ctx.strokeStyle = this.theme.inkAlpha(lerp(0.16, 1, u));
           ctx.stroke();
+        } else if (geom.node.kind === "table") {
+          // Far-LOD ⊞ symbol: ONLY stroked square + inner horizontal & vertical cross (Designer §8.2)
+          ctx.lineWidth = lerp(1, 1.5, u);
+          ctx.strokeStyle = this.theme.inkAlpha(lerp(0.16, 1, u));
+          ctx.stroke();
+          if (u > 0.15) {
+            const halfW = w / 2;
+            const halfH = h / 2;
+            ctx.beginPath();
+            ctx.moveTo(rect.cx - halfW, rect.cy);
+            ctx.lineTo(rect.cx + halfW, rect.cy);
+            ctx.moveTo(rect.cx, rect.cy - halfH);
+            ctx.lineTo(rect.cx, rect.cy + halfH);
+            ctx.lineWidth = 1.5;
+            ctx.strokeStyle = this.theme.inkAlpha(u);
+            ctx.stroke();
+          }
         } else {
           ctx.lineWidth = 1;
           ctx.strokeStyle = this.theme.inkAlpha(0.16 * (1 - u));
           ctx.stroke();
           ctx.fillStyle = this.theme.inkAlpha(u);
           ctx.fill();
+        }
+
+        // Far-LOD root node outer 1px ink ring (table square uses sqrt(2) clearance for all 4 corners)
+        if (geom.node.isRoot && u > 0.2) {
+          const haloRadius = geom.node.kind === "table" ? Math.ceil(r * Math.SQRT2) + 4 : r + 4;
+          ctx.beginPath();
+          ctx.arc(rect.cx, rect.cy, haloRadius, 0, Math.PI * 2);
+          ctx.lineWidth = 1;
+          ctx.strokeStyle = this.theme.inkAlpha(u);
+          ctx.stroke();
         }
       }
     }
