@@ -4,9 +4,9 @@ import {
   buildPromptMessages,
   createStructuredOutputParser,
   deriveSummary,
+  isValidTableJson,
   type KeyPointsSource,
   type ModelAdapter,
-  parseMarkdownTable,
   STRUCTURED_DETAIL_MARKER,
   STRUCTURED_OUTPUT_SYSTEM_PROMPT,
   STRUCTURED_POINTS_MARKER,
@@ -34,6 +34,7 @@ import {
   syncProviderProfileToDomain,
 } from "../adapters/storage.js";
 import type { SyncEngine } from "../sync/syncEngine.js";
+import { parseAiTableMarkdown } from "./tableSanitizer.js";
 
 export const DEFAULT_MAX_CONCURRENT_STREAMS = 6;
 export const DEFAULT_MAX_LOCAL_CLI_STREAMS = 3;
@@ -47,6 +48,7 @@ export const TABLE_GENERATION_SYSTEM_PROMPT = [
 export interface StartBranchStreamInput {
   readonly nodeId: string;
   readonly profileId: string;
+  readonly requestId?: string;
   readonly model?: string;
   readonly prompt?: string;
   readonly systemPrompt?: string;
@@ -328,7 +330,7 @@ export class StreamCoordinator {
       throw new Error(`Node "${input.nodeId}" already has an active or queued stream.`);
     }
 
-    const requestId = this.#generateRequestId();
+    const requestId = input.requestId?.trim() || this.#generateRequestId();
 
     // Synchronously reserve nodeId across all setup awaits to prevent TOCTOU double-start races.
     this.#startingNodeIds.add(input.nodeId);
@@ -399,12 +401,13 @@ export class StreamCoordinator {
             ? { keyPoints: [...manualKeyPoints], keyPointsSource: "manual" as const }
             : {}),
         };
+        const isTableNode = node.kind === "table";
         await this.#storage.putEntity(
           "nodes",
           {
             ...node,
             prompt,
-            content: "",
+            ...(isTableNode ? {} : { content: "" }),
             ai_meta_json: JSON.stringify(queuedMeta),
           },
           { skipOutbox: true, now: this.#now() },
@@ -422,7 +425,6 @@ export class StreamCoordinator {
           });
         }
 
-        const isTableNode = node.kind === "table";
         const enableStructuredSummary = !isTableNode && input.enableStructuredSummary !== false;
         const job: InternalJob = {
           requestId,
@@ -799,7 +801,11 @@ export class StreamCoordinator {
       const latestNode = queuedWritten
         ? await this.#storage.getEntity("nodes", input.nodeId)
         : node;
-      if (latestNode && latestNode.deleted_at === null) {
+      if (
+        latestNode &&
+        latestNode.deleted_at === null &&
+        (node?.kind !== "table" || latestNode.kind === "table")
+      ) {
         const meta = parseStoredAiNodeMeta(latestNode.ai_meta_json);
         if (meta.keyPointsSource === "manual" && Array.isArray(meta.keyPoints)) {
           preservedManualKeyPoints = [...meta.keyPoints];
@@ -885,7 +891,11 @@ export class StreamCoordinator {
 
     try {
       const latestNode = await this.#storage.getEntity("nodes", job.input.nodeId);
-      if (latestNode && latestNode.deleted_at === null) {
+      if (
+        latestNode &&
+        latestNode.deleted_at === null &&
+        (!job.isTableNode || latestNode.kind === "table")
+      ) {
         const finalMeta: StoredAiNodeMeta = {
           providerId: job.profile.id,
           model: job.model,
@@ -900,7 +910,7 @@ export class StreamCoordinator {
           {
             ...latestNode,
             prompt: job.prompt,
-            content: job.content,
+            content: job.isTableNode ? latestNode.content : job.content,
             ai_meta_json: JSON.stringify(finalMeta),
           },
           { skipOutbox, now: nowMs },
@@ -990,7 +1000,8 @@ export class StreamCoordinator {
       this.#disposed ||
       !latestNode ||
       latestNode.deleted_at !== null ||
-      job.status !== "streaming"
+      job.status !== "streaming" ||
+      (job.isTableNode && latestNode.kind !== "table")
     ) {
       return;
     }
@@ -1008,18 +1019,28 @@ export class StreamCoordinator {
         : {}),
       ...(job.usage !== undefined ? { usage: job.usage } : {}),
     };
+    let tableCheckpointPatch: { table_json: string; summary: string; content: string } | null =
+      null;
+    if (job.isTableNode && job.parsedTable !== undefined) {
+      const serializedTable = JSON.stringify(job.parsedTable);
+      if (isValidTableJson(serializedTable)) {
+        tableCheckpointPatch = {
+          table_json: serializedTable,
+          summary: summarizeTableData(job.parsedTable),
+          content: serializeTableToMarkdown(job.parsedTable),
+        };
+      }
+    }
     await this.#storage.putEntity(
       "nodes",
       {
         ...latestNode,
         prompt: job.prompt,
-        content: job.content,
-        ...(job.isTableNode && job.parsedTable !== undefined
-          ? {
-              table_json: JSON.stringify(job.parsedTable),
-              summary: summarizeTableData(job.parsedTable),
-            }
-          : {}),
+        ...(job.isTableNode
+          ? (tableCheckpointPatch ?? {})
+          : {
+              content: job.content,
+            }),
         ai_meta_json: JSON.stringify(streamingMeta),
       },
       { skipOutbox: true, now: this.#now() },
@@ -1093,13 +1114,14 @@ export class StreamCoordinator {
       if (job.isTableNode && messages.length > 0) {
         const lastIdx = messages.length - 1;
         const lastMsg = messages[lastIdx];
-        if (lastMsg && lastMsg.role === "user" && !lastMsg.content.includes(job.prompt)) {
+        if (lastMsg && lastMsg.role === "user") {
+          const existingTableRef = lastMsg.content.trim();
           messages[lastIdx] = {
             role: "user",
             content:
-              lastMsg.content.trim().length > 0
-                ? `请根据以下要求生成或填充表格：\n${job.prompt}\n\n当前表格参考：\n${lastMsg.content}`
-                : job.prompt,
+              existingTableRef.length > 0
+                ? `请根据以下要求生成或填充表格：\n${job.prompt}\n\n当前表格参考：\n${existingTableRef}`
+                : `请根据以下要求生成表格：\n${job.prompt}`,
           };
         }
       }
@@ -1156,7 +1178,7 @@ export class StreamCoordinator {
                     const lineCount = completeLines.split("\n").length;
                     if (lineCount > job.parsedTableLineCount) {
                       job.parsedTableLineCount = lineCount;
-                      const parsed = parseMarkdownTable(completeLines);
+                      const parsed = parseAiTableMarkdown(completeLines);
                       if (parsed && parsed.columns.length > 0) {
                         job.parsedTable = parsed;
                         incrementalTable = parsed;
@@ -1314,16 +1336,26 @@ export class StreamCoordinator {
       job.keyPointsSource = "manual";
     }
 
+    const isAborted =
+      job.controller.signal.aborted || finishReason === "aborted" || errorCode === "ABORTED";
+
     if (job.isTableNode) {
-      const finalParsed = parseMarkdownTable(job.content);
+      const finalParsed = parseAiTableMarkdown(job.content);
       if (finalParsed && finalParsed.columns.length > 0) {
         job.parsedTable = finalParsed;
         job.content = serializeTableToMarkdown(finalParsed);
+      } else if (job.parsedTable !== undefined && isAborted) {
+        job.content = serializeTableToMarkdown(job.parsedTable);
+      } else {
+        job.parsedTable = undefined;
+        if (!isAborted && errorCode === undefined) {
+          errorCode = "PROVIDER_ERROR";
+          errorMessage = "AI 输出未能解析为有效表格，已保留原表格内容";
+          retryable = true;
+        }
       }
     }
 
-    const isAborted =
-      job.controller.signal.aborted || finishReason === "aborted" || errorCode === "ABORTED";
     let terminalStatus: "completed" | "aborted" | "error" = isAborted
       ? "aborted"
       : errorCode !== undefined
@@ -1348,10 +1380,27 @@ export class StreamCoordinator {
       this.#clearCheckpointTimer(job);
 
       const latestNode = await this.#storage.getEntity("nodes", job.input.nodeId);
-      if (latestNode && latestNode.deleted_at === null) {
+      if (
+        latestNode &&
+        latestNode.deleted_at === null &&
+        (!job.isTableNode || latestNode.kind === "table")
+      ) {
         terminalNowMs = this.#now();
         terminalTimestampLabel =
           terminalStatus === "error" ? "出错" : formatClockLabel(terminalNowMs);
+
+        let validTableJson: string | null = null;
+        if (job.isTableNode && job.parsedTable !== undefined) {
+          const candidateJson = JSON.stringify(job.parsedTable);
+          if (isValidTableJson(candidateJson)) {
+            validTableJson = candidateJson;
+          } else {
+            job.parsedTable = undefined;
+          }
+        }
+        if (job.isTableNode && validTableJson === null) {
+          job.content = latestNode.content;
+        }
 
         const finalMeta: StoredAiNodeMeta = {
           providerId: job.profile.id,
@@ -1376,23 +1425,31 @@ export class StreamCoordinator {
           ...(terminalStatus === "error" && retryable !== undefined ? { retryable } : {}),
         };
 
-        const updatedNode: SyncNodeRecord = {
-          ...latestNode,
-          prompt: job.prompt,
-          content: job.content,
-          ...(job.isTableNode && job.parsedTable !== undefined
+        const updatedNode: SyncNodeRecord = job.isTableNode
+          ? validTableJson !== null && job.parsedTable !== undefined
             ? {
-                table_json: JSON.stringify(job.parsedTable),
+                ...latestNode,
+                prompt: job.prompt,
+                content: serializeTableToMarkdown(job.parsedTable),
+                table_json: validTableJson,
                 summary: summarizeTableData(job.parsedTable),
+                ai_meta_json: JSON.stringify(finalMeta),
               }
             : {
-                summary:
-                  terminalStatus === "completed" || job.content.trim().length > 0
-                    ? deriveSummary(job.content.trim().length > 0 ? job.content : job.prompt)
-                    : latestNode.summary,
-              }),
-          ai_meta_json: JSON.stringify(finalMeta),
-        };
+                ...latestNode,
+                prompt: job.prompt,
+                ai_meta_json: JSON.stringify(finalMeta),
+              }
+          : {
+              ...latestNode,
+              prompt: job.prompt,
+              content: job.content,
+              summary:
+                terminalStatus === "completed" || job.content.trim().length > 0
+                  ? deriveSummary(job.content.trim().length > 0 ? job.content : job.prompt)
+                  : latestNode.summary,
+              ai_meta_json: JSON.stringify(finalMeta),
+            };
 
         // Hard D1 invariant: ONLY `completed` and non-superseded `aborted` enqueue into outbox &
         // trigger 1 Sync Push. Superseded resend aborts and `error` persist locally (`skipOutbox: true`).

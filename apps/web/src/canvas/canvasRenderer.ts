@@ -446,10 +446,11 @@ export class Canvas2DRenderer implements CanvasRenderer {
           ctx.fill();
         }
 
-        // Far-LOD root node outer 1px ink ring (radius = r + 4px, Designer §4.4)
+        // Far-LOD root node outer 1px ink ring (table square uses sqrt(2) clearance for all 4 corners)
         if (geom.node.isRoot && u > 0.2) {
+          const haloRadius = geom.node.kind === "table" ? Math.ceil(r * Math.SQRT2) + 4 : r + 4;
           ctx.beginPath();
-          ctx.arc(rect.cx, rect.cy, r + 4, 0, Math.PI * 2);
+          ctx.arc(rect.cx, rect.cy, haloRadius, 0, Math.PI * 2);
           ctx.lineWidth = 1;
           ctx.strokeStyle = this.theme.inkAlpha(u);
           ctx.stroke();

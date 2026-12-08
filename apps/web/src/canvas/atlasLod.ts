@@ -276,9 +276,9 @@ export interface RouteAtlasEdgesOptions {
 }
 
 /**
- * Routes Atlas edges using continuous morph rects, and in dot mode (`interactionMode === "dot"`
- * or `frameProgress < 0.5`) registers ALL workspace title label bounding boxes as obstacles so
- * routed curves NEVER strike through title text!
+ * Routes Atlas edges using continuous morph rects, and in dot mode (`interactionMode === "dot"`)
+ * registers ALL workspace title label bounding boxes as obstacles so routed curves NEVER strike
+ * through title text! Strictly driven by hysteresis `interactionMode` (never `frameProgress`).
  */
 export function routeAtlasEdgesWithObstacles(options: RouteAtlasEdgesOptions): {
   readonly routed: RoutedEdge[];
@@ -289,7 +289,7 @@ export function routeAtlasEdgesWithObstacles(options: RouteAtlasEdgesOptions): {
   const layoutsById = new Map<string, AtlasCardMorphLayout>();
   const cardsById = new Map<string, RectBox>();
   const labelObstacles: RectBox[] = [];
-  const avoidLabels = options.interactionMode === "dot" || visual.frameProgress < 0.5;
+  const avoidLabels = options.interactionMode === "dot";
 
   for (const card of options.cards) {
     const layout = computeAtlasCardMorph({
@@ -339,6 +339,56 @@ export function curveIntersectsRect(
     }
   }
   return false;
+}
+
+export interface DotLabelCandidate {
+  readonly id: string;
+  readonly updatedAt: number;
+  readonly rect: RectBox;
+}
+
+function rectsOverlapWithPad(a: Readonly<RectBox>, b: Readonly<RectBox>, padPx = 2): boolean {
+  return (
+    a.x < b.x + b.w + padPx &&
+    a.x + a.w + padPx > b.x &&
+    a.y < b.y + b.h + padPx &&
+    a.y + a.h + padPx > b.y
+  );
+}
+
+/**
+ * Greedily selects non-overlapping dot-mode title labels ordered by `updatedAt` descending
+ * (tie-broken deterministically by `id`). Always includes `hoveredId` so hovering a dot
+ * temporarily reveals its title label even when crowded.
+ */
+export function computeVisibleDotLabelIds(
+  candidates: readonly DotLabelCandidate[],
+  hoveredId: string | null = null,
+  padPx = 2,
+): Set<string> {
+  const sorted = [...candidates].sort((a, b) => {
+    if (b.updatedAt !== a.updatedAt) {
+      return b.updatedAt - a.updatedAt;
+    }
+    return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
+  });
+
+  const visible = new Set<string>();
+  const acceptedRects: RectBox[] = [];
+
+  for (const item of sorted) {
+    const collides = acceptedRects.some((kept) => rectsOverlapWithPad(item.rect, kept, padPx));
+    if (!collides) {
+      visible.add(item.id);
+      acceptedRects.push(item.rect);
+    }
+  }
+
+  if (hoveredId !== null && candidates.some((c) => c.id === hoveredId)) {
+    visible.add(hoveredId);
+  }
+
+  return visible;
 }
 
 /**

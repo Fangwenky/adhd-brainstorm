@@ -305,6 +305,8 @@ describe("v0.2-M2 AI Branch Card Plan-A, Blank Draft Prompting, Resend/Fork & Ca
     });
 
     // 5. In-place resend preserves manual keyPoints (Planner §3.2) while updating answer body
+    // Enter editing mode first (P1-8: browse-mode prompt renders plain text for whole-card drag)
+    fireEvent.doubleClick(cachedCard);
     const promptBtn = cachedCard.querySelector<HTMLButtonElement>(".card__question--editable");
     expect(promptBtn).toBeTruthy();
     fireEvent.click(promptBtn as HTMLButtonElement);
@@ -343,8 +345,9 @@ describe("v0.2-M2 AI Branch Card Plan-A, Blank Draft Prompting, Resend/Fork & Ca
     const originalPromptC = cardC.querySelector(".card__question")?.textContent?.trim() ?? "";
     expect(originalPromptC).toContain("学习策略");
 
-    // 1. Click prompt on C -> edit -> click "分叉新答"
-    fireEvent.click(cardC.querySelector(".card__question") as HTMLElement);
+    // 1. Enter editing mode on C -> click prompt -> edit -> click "分叉新答"
+    fireEvent.doubleClick(cardC);
+    fireEvent.click(cardC.querySelector(".card__question--editable") as HTMLElement);
     const editorC1 = document.querySelector<HTMLTextAreaElement>(
       '[data-prompt-editor="C"]',
     ) as HTMLTextAreaElement;
@@ -369,7 +372,8 @@ describe("v0.2-M2 AI Branch Card Plan-A, Blank Draft Prompting, Resend/Fork & Ca
     });
 
     // 2. Click prompt on C -> trigger first 原地重发 (starts streaming), then immediately edit & 原地重发 again while streaming!
-    fireEvent.click(cardC.querySelector(".card__question") as HTMLElement);
+    fireEvent.doubleClick(cardC);
+    fireEvent.click(cardC.querySelector(".card__question--editable") as HTMLElement);
     const editorC2 = document.querySelector<HTMLTextAreaElement>(
       '[data-prompt-editor="C"]',
     ) as HTMLTextAreaElement;
@@ -381,7 +385,8 @@ describe("v0.2-M2 AI Branch Card Plan-A, Blank Draft Prompting, Resend/Fork & Ca
     });
 
     // Immediately edit prompt while STILL streaming and trigger second 原地重发
-    fireEvent.click(cardC.querySelector(".card__question") as HTMLElement);
+    fireEvent.doubleClick(cardC);
+    fireEvent.click(cardC.querySelector(".card__question--editable") as HTMLElement);
     const editorC3 = document.querySelector<HTMLTextAreaElement>(
       '[data-prompt-editor="C"]',
     ) as HTMLTextAreaElement;
@@ -549,6 +554,7 @@ describe("v0.2-M2 AI Branch Card Plan-A, Blank Draft Prompting, Resend/Fork & Ca
           childCount={0}
           anchors={[]}
           selected={false}
+          editing={terminalStatus === "completed"}
           flashing={false}
           dragging={false}
           onSelect={vi.fn()}
@@ -951,6 +957,7 @@ describe("v0.2-M2 AI Branch Card Plan-A, Blank Draft Prompting, Resend/Fork & Ca
     });
 
     // 1. Trigger Resend Q1 (stays streaming)
+    fireEvent.doubleClick(card);
     fireEvent.click(card.querySelector(".card__question--editable") as HTMLButtonElement);
     fireEvent.change(
       document.querySelector<HTMLTextAreaElement>(
@@ -977,6 +984,7 @@ describe("v0.2-M2 AI Branch Card Plan-A, Blank Draft Prompting, Resend/Fork & Ca
     }
 
     // 2. Immediately trigger Resend Q2 while Q1 is still streaming!
+    fireEvent.doubleClick(card);
     fireEvent.click(card.querySelector(".card__question--editable") as HTMLButtonElement);
     fireEvent.change(
       document.querySelector<HTMLTextAreaElement>(
@@ -1028,6 +1036,7 @@ describe("v0.2-M2 AI Branch Card Plan-A, Blank Draft Prompting, Resend/Fork & Ca
       expect(el).toBeTruthy();
       return el as HTMLElement;
     });
+    fireEvent.doubleClick(cardA);
     fireEvent.click(cardA.querySelector(".card__question--editable") as HTMLButtonElement);
     fireEvent.change(
       document.querySelector<HTMLTextAreaElement>('[data-prompt-editor="A"]') as HTMLElement,
@@ -1332,6 +1341,7 @@ describe("v0.2-M2 AI Branch Card Plan-A, Blank Draft Prompting, Resend/Fork & Ca
 
     // First resend starts an active stream (hold off blocking abortAndWait until Q2)
     gates.bypassStop();
+    fireEvent.doubleClick(stopCard);
     fireEvent.click(stopCard.querySelector(".card__question--editable") as HTMLButtonElement);
     fireEvent.change(
       document.querySelector<HTMLTextAreaElement>(
@@ -1347,6 +1357,7 @@ describe("v0.2-M2 AI Branch Card Plan-A, Blank Draft Prompting, Resend/Fork & Ca
 
     // Arm the pause gate for Q2 resend's abortAndWait window
     gates.armStop();
+    fireEvent.doubleClick(stopCard);
     fireEvent.click(stopCard.querySelector(".card__question--editable") as HTMLButtonElement);
     fireEvent.change(
       document.querySelector<HTMLTextAreaElement>(
@@ -1386,6 +1397,7 @@ describe("v0.2-M2 AI Branch Card Plan-A, Blank Draft Prompting, Resend/Fork & Ca
     ) as HTMLElement;
     expect(delCard).toBeTruthy();
 
+    fireEvent.doubleClick(delCard);
     fireEvent.click(delCard.querySelector(".card__question--editable") as HTMLButtonElement);
     fireEvent.change(
       document.querySelector<HTMLTextAreaElement>(

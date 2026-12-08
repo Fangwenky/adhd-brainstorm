@@ -194,18 +194,21 @@ export const SearchBar = memo(function SearchBar({
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [disabled, openSearch]);
 
-  // Close dropdown on outside click
+  // Close dropdown on outside click and consume the pointerdown so it NEVER passes through
+  // to the canvas or cards underneath (window capture runs before document/canvas listeners).
   useEffect(() => {
     if (!open) {
       return;
     }
     const onOutsidePointerDown = (e: globalThis.PointerEvent) => {
       if (wrapRef.current && !wrapRef.current.contains(e.target as Node)) {
+        e.preventDefault();
+        e.stopPropagation();
         closeSearch(false);
       }
     };
-    document.addEventListener("pointerdown", onOutsidePointerDown, true);
-    return () => document.removeEventListener("pointerdown", onOutsidePointerDown, true);
+    window.addEventListener("pointerdown", onOutsidePointerDown, true);
+    return () => window.removeEventListener("pointerdown", onOutsidePointerDown, true);
   }, [closeSearch, open]);
 
   const trimmedQuery = query.trim();

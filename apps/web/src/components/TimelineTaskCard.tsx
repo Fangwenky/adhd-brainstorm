@@ -26,6 +26,7 @@ export interface TimelineTaskCardProps {
   readonly dragging: boolean;
   readonly onSelect: (nodeId: string) => void;
   readonly onEnterEdit?: (nodeId: string) => void;
+  readonly onExitEdit?: (nodeId: string) => void;
   readonly onHoverChange: (nodeId: string, hovered: boolean) => void;
   readonly onFocusChange?: (nodeId: string, focused: boolean) => void;
   readonly onDragStart: (nodeId: string, event: PointerEvent<HTMLElement>) => void;
@@ -70,6 +71,7 @@ export const TimelineTaskCard = memo(function TimelineTaskCard({
   dragging,
   onSelect,
   onEnterEdit,
+  onExitEdit,
   onHoverChange,
   onFocusChange,
   onDragStart,
@@ -279,7 +281,9 @@ export const TimelineTaskCard = memo(function TimelineTaskCard({
                   if (isImeComposingEvent(e)) return;
                   if (e.key === "Escape") {
                     e.stopPropagation();
+                    onFocusChange?.(node.id, false);
                     e.currentTarget.blur();
+                    onExitEdit?.(node.id);
                   }
                 }}
                 onChange={(e) => onUpdateTitle(node.id, e.target.value)}

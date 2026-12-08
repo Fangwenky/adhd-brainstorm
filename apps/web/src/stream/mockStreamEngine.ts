@@ -1,12 +1,12 @@
 import {
   createStructuredOutputParser,
   type KeyPointsSource,
-  parseMarkdownTable,
   type StructuredOutputParser,
   type StructuredParserPhase,
   serializeTableToMarkdown,
   type TableData,
 } from "@adhd-brainstorm/shared";
+import { parseAiTableMarkdown } from "./tableSanitizer.js";
 
 export type MockStreamMode = "structured" | "table";
 
@@ -31,6 +31,7 @@ export interface MockStreamTickUpdate {
   readonly keyPointsSource?: KeyPointsSource;
   readonly structuredPhase?: StructuredParserPhase;
   readonly table?: TableData;
+  readonly errorMessage?: string;
 }
 
 /**
@@ -102,11 +103,15 @@ export class MockStreamEngine {
       if (handle.mode === "table" || handle.parser === null) {
         handle.accumulatedRaw += chunk;
         let nextTable: TableData | undefined;
+        let errorMessage: string | undefined;
         if (completed) {
-          const parsed = parseMarkdownTable(handle.accumulatedRaw);
+          const parsed = parseAiTableMarkdown(handle.accumulatedRaw);
           if (parsed && parsed.columns.length > 0) {
             handle.lastTable = parsed;
             nextTable = parsed;
+          } else {
+            handle.lastTable = undefined;
+            errorMessage = "AI 输出未能解析为有效表格，已保留原表格内容";
           }
           handle.status = "completed";
           this.streams.delete(nodeId);
@@ -117,7 +122,7 @@ export class MockStreamEngine {
             const lineCount = completePrefix.split("\n").length;
             if (lineCount > handle.lastTableLineCount) {
               handle.lastTableLineCount = lineCount;
-              const parsed = parseMarkdownTable(completePrefix);
+              const parsed = parseAiTableMarkdown(completePrefix);
               if (parsed && parsed.columns.length > 0) {
                 handle.lastTable = parsed;
                 nextTable = parsed;
@@ -128,7 +133,9 @@ export class MockStreamEngine {
         const finalContent =
           completed && handle.lastTable
             ? serializeTableToMarkdown(handle.lastTable)
-            : handle.accumulatedRaw;
+            : nextTable !== undefined
+              ? serializeTableToMarkdown(nextTable)
+              : "";
         updates.push({
           nodeId,
           content: finalContent,
@@ -138,6 +145,7 @@ export class MockStreamEngine {
             : completed && handle.lastTable !== undefined
               ? { table: handle.lastTable }
               : {}),
+          ...(errorMessage !== undefined ? { errorMessage } : {}),
         });
         continue;
       }

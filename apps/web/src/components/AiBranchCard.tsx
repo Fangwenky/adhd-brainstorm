@@ -46,6 +46,7 @@ export interface AiBranchCardProps {
   readonly availableModels?: readonly AvailableModelOption[];
   readonly onSelect: (nodeId: string) => void;
   readonly onEnterEdit?: (nodeId: string, event?: ReactMouseEvent<HTMLElement>) => void;
+  readonly onExitEdit?: (nodeId: string) => void;
   readonly onHoverChange: (nodeId: string, hovered: boolean) => void;
   readonly onFocusChange: (nodeId: string, focused: boolean) => void;
   readonly onDragStart: (nodeId: string, event: PointerEvent<HTMLElement>) => void;
@@ -56,6 +57,7 @@ export interface AiBranchCardProps {
   readonly onRetryStream?: (nodeId: string, profileId?: string, model?: string) => void;
   readonly onToggleCollapsed?: (nodeId: string, collapsed: boolean) => void;
   readonly onUpdateKeyPoints?: (nodeId: string, keyPoints: string[]) => void;
+  readonly onUpdateDraftPrompt?: (nodeId: string, prompt: string) => void;
   readonly onSubmitDraftPrompt?: (nodeId: string, prompt: string) => void;
   readonly onResendPrompt?: (nodeId: string, prompt: string) => void;
   readonly onForkEditedPrompt?: (nodeId: string, prompt: string) => void;
@@ -106,6 +108,7 @@ export const AiBranchCard = memo(function AiBranchCard({
   availableModels,
   onSelect,
   onEnterEdit,
+  onExitEdit,
   onHoverChange,
   onFocusChange,
   onDragStart,
@@ -116,6 +119,7 @@ export const AiBranchCard = memo(function AiBranchCard({
   onRetryStream,
   onToggleCollapsed,
   onUpdateKeyPoints,
+  onUpdateDraftPrompt,
   onSubmitDraftPrompt,
   onResendPrompt,
   onForkEditedPrompt,
@@ -154,7 +158,16 @@ export const AiBranchCard = memo(function AiBranchCard({
     node.aiMeta.status === "error";
   const isCollapsed = onToggleCollapsed ? node.collapsed : localCollapsed;
   const hasCacheHit = (node.aiMeta.usage?.cacheReadInputTokens ?? 0) > 0;
-  const canEditPrompt = !isDraft && Boolean(onResendPrompt || onForkEditedPrompt);
+  const canEditPrompt = editing && !isDraft && Boolean(onResendPrompt || onForkEditedPrompt);
+
+  const prevEditingRef = useRef(editing);
+  useEffect(() => {
+    if (prevEditingRef.current && !editing) {
+      setEditingPrompt(false);
+      setEditingKeyPoints(false);
+    }
+    prevEditingRef.current = editing;
+  }, [editing]);
 
   const prevCollapsedRef = useRef(node.collapsed);
   useEffect(() => {
@@ -586,7 +599,11 @@ export const AiBranchCard = memo(function AiBranchCard({
                 placeholder="输入问题，⌘↵ 发送"
                 onFocus={() => onFocusChange(node.id, true)}
                 onBlur={() => onFocusChange(node.id, false)}
-                onChange={(e) => setDraftPrompt(e.target.value)}
+                onChange={(e) => {
+                  const nextVal = e.target.value;
+                  setDraftPrompt(nextVal);
+                  onUpdateDraftPrompt?.(node.id, nextVal);
+                }}
                 onKeyDown={(e) => {
                   if (isImeComposingEvent(e)) {
                     return;
@@ -598,6 +615,7 @@ export const AiBranchCard = memo(function AiBranchCard({
                     e.stopPropagation();
                     onFocusChange(node.id, false);
                     e.currentTarget.blur();
+                    onExitEdit?.(node.id);
                   }
                 }}
               />

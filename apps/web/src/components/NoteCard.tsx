@@ -19,6 +19,7 @@ export interface NoteCardProps {
   readonly dragging: boolean;
   readonly onSelect: (nodeId: string) => void;
   readonly onEnterEdit?: (nodeId: string) => void;
+  readonly onExitEdit?: (nodeId: string) => void;
   readonly onHoverChange: (nodeId: string, hovered: boolean) => void;
   readonly onFocusChange: (nodeId: string, focused: boolean) => void;
   readonly onDragStart: (nodeId: string, event: PointerEvent<HTMLElement>) => void;
@@ -50,6 +51,7 @@ export const NoteCard = memo(function NoteCard({
   dragging,
   onSelect,
   onEnterEdit,
+  onExitEdit,
   onHoverChange,
   onFocusChange,
   onDragStart,
@@ -250,7 +252,9 @@ export const NoteCard = memo(function NoteCard({
               if (isImeComposingEvent(e)) return;
               if (e.key === "Escape") {
                 e.stopPropagation();
+                onFocusChange(node.id, false);
                 e.currentTarget.blur();
+                onExitEdit?.(node.id);
               }
             }}
             onChange={(e) => onUpdateNote(node.id, { title: e.target.value })}
@@ -269,7 +273,9 @@ export const NoteCard = memo(function NoteCard({
             if (isImeComposingEvent(e)) return;
             if (e.key === "Escape") {
               e.stopPropagation();
+              onFocusChange(node.id, false);
               e.currentTarget.blur();
+              onExitEdit?.(node.id);
             }
           }}
           onChange={(e) => onUpdateNote(node.id, { content: e.target.value })}

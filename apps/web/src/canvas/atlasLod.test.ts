@@ -5,6 +5,7 @@ import {
   computeAtlasCardMorph,
   computeAtlasLodVisual,
   computeAtlasTitleFontSize,
+  computeVisibleDotLabelIds,
   curveIntersectsRect,
   routeAtlasEdgesWithObstacles,
   stepAtlasInteractionMode,
@@ -182,5 +183,72 @@ describe("atlasLod: 3-zone continuous morph, hysteresis, title readability & dot
       camera: createCamera(0, 0, 0.4),
     });
     expect(morph.hitRect.w).toBeCloseTo(8, 2);
+  });
+
+  it("[PR13 R2 P1-1] strictly obeys hysteresis across (0.64, 0.72) including z = 0.67 (frameProgress < 0.5) & z = 0.684 for avoidLabels without breaking card mode", () => {
+    // At z = 0.67 (inside hysteresis band (0.64, 0.72)), visual.frameProgress is strictly < 0.5,
+    // yet hysteresis from card mode MUST remain "card" (avoidLabels === false)
+    const visual67 = computeAtlasLodVisual(0.67);
+    expect(visual67.frameProgress).toBeLessThan(0.5);
+    expect(stepAtlasInteractionMode("card", 0.67)).toBe("card");
+    expect(stepAtlasInteractionMode("dot", 0.67)).toBe("dot");
+    expect(stepAtlasInteractionMode("card", 0.684)).toBe("card");
+    expect(stepAtlasInteractionMode("dot", 0.684)).toBe("dot");
+
+    const cards = [
+      {
+        id: "ws-a",
+        title: "卡片模式测试 A",
+        worldX: -200,
+        worldY: 0,
+        baseWidth: 200,
+        baseHeight: 112,
+      },
+      {
+        id: "ws-b",
+        title: "卡片模式测试 B",
+        worldX: 140,
+        worldY: 0,
+        baseWidth: 200,
+        baseHeight: 112,
+      },
+    ];
+
+    for (const z of [0.67, 0.684]) {
+      const cam = createCamera(640, 400, z);
+      const fromCard = routeAtlasEdgesWithObstacles({
+        cards,
+        edges: [{ id: "e1", sourceId: "ws-a", targetId: "ws-b" }],
+        camera: cam,
+        interactionMode: "card",
+      });
+      expect(fromCard.labelObstacles).toHaveLength(0);
+
+      const fromDot = routeAtlasEdgesWithObstacles({
+        cards,
+        edges: [{ id: "e1", sourceId: "ws-a", targetId: "ws-b" }],
+        camera: cam,
+        interactionMode: "dot",
+      });
+      expect(fromDot.labelObstacles).toHaveLength(2);
+    }
+  });
+
+  it("[PR13 R2 P2-1] greedily hides overlapping dot-mode labels ordered by updatedAt DESC and reveals hovered dot", () => {
+    const candidates = [
+      { id: "ws-old", updatedAt: 1000, rect: { id: "l1", x: 10, y: 10, w: 120, h: 20, r: 2 } },
+      { id: "ws-new", updatedAt: 5000, rect: { id: "l2", x: 20, y: 12, w: 120, h: 20, r: 2 } },
+      { id: "ws-far", updatedAt: 2000, rect: { id: "l3", x: 300, y: 200, w: 100, h: 20, r: 2 } },
+    ];
+
+    const visibleNoHover = computeVisibleDotLabelIds(candidates, null);
+    expect(visibleNoHover.has("ws-new")).toBe(true);
+    expect(visibleNoHover.has("ws-far")).toBe(true);
+    expect(visibleNoHover.has("ws-old")).toBe(false);
+
+    // Hovering the crowded older dot temporarily reveals its label
+    const visibleWithHover = computeVisibleDotLabelIds(candidates, "ws-old");
+    expect(visibleWithHover.has("ws-old")).toBe(true);
+    expect(visibleWithHover.has("ws-new")).toBe(true);
   });
 });

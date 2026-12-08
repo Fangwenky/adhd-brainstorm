@@ -1,6 +1,7 @@
 import {
   createTableNode as createSharedTableNode,
   isTableData,
+  isValidTableJson,
   resolveTheme,
   TABLE_BOUNDS,
   type TableData,
@@ -297,5 +298,166 @@ describe("TableCard (v0.2-M3)", () => {
     expect(mockCtx.lineTo).toHaveBeenCalledTimes(2);
     expect(mockCtx.arc).toHaveBeenCalledTimes(1);
     expect(mockCtx.stroke).toHaveBeenCalledTimes(3);
+
+    // [PR13 R2 P2-7] Far-LOD table root halo radius MUST be Math.ceil(r * Math.SQRT2) + 4
+    const arcCall = (mockCtx.arc as ReturnType<typeof vi.fn>).mock.calls[0];
+    const baseRadius = Math.max(6, Math.min(15, 4 + Math.sqrt(Math.max(16, 48)) / 2.2));
+    expect(arcCall?.[2]).toBe(Math.ceil(baseRadius * Math.SQRT2) + 4);
+  });
+
+  it("[PR13 R2 P0-1] rejects manual TableCard edits exceeding 256 KiB UTF-8 with inline notice without mutating state", () => {
+    // Build a valid table sitting right below 256 KiB (~255 KiB UTF-8) using 140 rows × 1 col of 1800 ASCII chars
+    const cols = [{ id: "c1", label: "内容" }];
+    const rows = Array.from({ length: 144 }, (_, idx) => ({
+      id: `r-${idx}`,
+      cells: { c1: "a".repeat(1800) },
+    }));
+    // Trim until just under 256 KiB
+    while (!isValidTableJson(JSON.stringify({ columns: cols, rows })) && rows.length > 1) {
+      rows.pop();
+    }
+    expect(isValidTableJson(JSON.stringify({ columns: cols, rows }))).toBe(true);
+
+    const onUpdateTable = vi.fn();
+    const bigNode = createTableNode({
+      table: { columns: cols, rows },
+    });
+
+    render(
+      <TableCard
+        node={bigNode}
+        selected
+        editing
+        dragging={false}
+        onSelect={vi.fn()}
+        onHoverChange={vi.fn()}
+        onFocusChange={vi.fn()}
+        onDragStart={vi.fn()}
+        onUpdateTable={onUpdateTable}
+        onRegisterElement={vi.fn()}
+      />,
+    );
+
+    // Editing cell 0 with 2000 multi-byte CJK chars (6000 UTF-8 bytes) pushes total past 256 KiB!
+    const firstCell = screen.getByLabelText("第 1 行第 1 列") as HTMLInputElement;
+    fireEvent.change(firstCell, { target: { value: "中".repeat(2000) } });
+
+    expect(onUpdateTable).not.toHaveBeenCalled();
+    expect(screen.getByRole("status").textContent).toContain("256 KiB");
+  });
+
+  it("[PR13 R2 P1-11 & P1-12] locks TableCard inputs & row/col buttons while streaming and displays inline aiError", () => {
+    const onUpdateTable = vi.fn();
+    render(
+      <TableCard
+        node={createTableNode()}
+        selected
+        editing
+        streaming
+        aiError="AI 输出未能解析为有效表格，已保留原表格内容"
+        dragging={false}
+        onSelect={vi.fn()}
+        onHoverChange={vi.fn()}
+        onFocusChange={vi.fn()}
+        onDragStart={vi.fn()}
+        onUpdateTable={onUpdateTable}
+        onAbortTableStream={vi.fn()}
+        onRegisterElement={vi.fn()}
+      />,
+    );
+
+    expect((screen.getByLabelText("表格标题") as HTMLInputElement).disabled).toBe(true);
+    expect((screen.getByLabelText("列标题 1") as HTMLInputElement).disabled).toBe(true);
+    expect((screen.getByLabelText("第 1 行第 1 列") as HTMLInputElement).disabled).toBe(true);
+    expect((screen.getByRole("button", { name: "+ 行" }) as HTMLButtonElement).disabled).toBe(true);
+    expect((screen.getByRole("button", { name: "+ 列" }) as HTMLButtonElement).disabled).toBe(true);
+    expect(screen.getByRole("status").textContent).toContain("保留原表格");
+
+    fireEvent.change(screen.getByLabelText("第 1 行第 1 列"), { target: { value: "竞态写入" } });
+    expect(onUpdateTable).not.toHaveBeenCalled();
+  });
+
+  it("[PR13 R2 P1-13 & P2-5] sets browse-mode tabIndex=-1, ignores browse keydown, supports ⌘⌫/Ctrl+Backspace row & col delete, dblclick header/0-row table, auto-focus (0,0), and wraps td-actions in inner span", () => {
+    // 1. Browse mode: tabIndex=-1 on inputs, Enter/Tab does not mutate, dblclick header & 0-row table enters edit
+    const onEnterEdit = vi.fn();
+    const onUpdateTable = vi.fn();
+    const emptyRowNode = createTableNode({
+      table: {
+        columns: [
+          { id: "col-1", label: "列 1" },
+          { id: "col-2", label: "列 2" },
+        ],
+        rows: [],
+      },
+    });
+    const { unmount } = render(
+      <TableCard
+        node={emptyRowNode}
+        selected={false}
+        editing={false}
+        dragging={false}
+        onSelect={vi.fn()}
+        onEnterEdit={onEnterEdit}
+        onHoverChange={vi.fn()}
+        onFocusChange={vi.fn()}
+        onDragStart={vi.fn()}
+        onUpdateTable={onUpdateTable}
+        onRegisterElement={vi.fn()}
+      />,
+    );
+
+    expect((screen.getByLabelText("表格标题") as HTMLInputElement).tabIndex).toBe(-1);
+    expect((screen.getByLabelText("列标题 1") as HTMLInputElement).tabIndex).toBe(-1);
+
+    // Double-clicking a column header <th> enters editing
+    const th1 = screen.getByLabelText("列标题 1").closest("th") as HTMLElement;
+    fireEvent.doubleClick(th1);
+    expect(onEnterEdit).toHaveBeenCalledTimes(1);
+
+    // Double-clicking a 0-row empty table article enters editing
+    const article = th1.closest("article") as HTMLElement;
+    fireEvent.doubleClick(article);
+    expect(onEnterEdit).toHaveBeenCalledTimes(2);
+    unmount();
+
+    // 2. Entering editing auto-focuses top-left (0, 0) cell, wraps row actions in inner span, and supports ⌘⌫ / Ctrl+Backspace
+    const updates: TableData[] = [];
+    render(
+      <StatefulTableHarness
+        initialNode={createTableNode()}
+        editing
+        onUpdateSpy={(p) => {
+          if (p.table) updates.push(p.table);
+        }}
+      />,
+    );
+
+    const c00 = screen.getByLabelText("第 1 行第 1 列") as HTMLInputElement;
+    expect(document.activeElement).toBe(c00);
+    expect(c00.tabIndex).toBe(0);
+    // P2-5: .table-card__td-actions contains inner .table-card__row-controls span
+    expect(
+      document.querySelector(".table-card__td-actions > .table-card__row-controls"),
+    ).toBeTruthy();
+
+    // ⌘⌫ inside row 1 deletes row 1
+    fireEvent.keyDown(c00, { key: "Backspace", metaKey: true });
+    expect(updates.at(-1)?.rows).toHaveLength(1);
+
+    // Ctrl+Backspace inside column 2 header deletes column 2 with 0 orphan keys
+    const header2 = screen.getByLabelText("列标题 2") as HTMLInputElement;
+    fireEvent.keyDown(header2, { key: "Backspace", ctrlKey: true });
+    const afterColDel = updates.at(-1);
+    expect(afterColDel?.columns).toHaveLength(1);
+    expect(afterColDel && isTableData(afterColDel)).toBe(true);
+    for (const row of afterColDel?.rows ?? []) {
+      expect(Object.keys(row.cells)).toEqual(["col-1"]);
+    }
+
+    // Ctrl+Backspace on last remaining column preserves minimum 1 column
+    const header1 = screen.getByLabelText("列标题 1") as HTMLInputElement;
+    const countBeforeLastColDel = updates.length;
+    fireEvent.keyDown(header1, { key: "Backspace", ctrlKey: true });
+    expect(updates.length).toBe(countBeforeLastColDel);
   });
 });

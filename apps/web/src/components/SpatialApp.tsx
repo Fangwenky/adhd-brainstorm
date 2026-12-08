@@ -16,6 +16,8 @@ import {
   DEFAULT_CARD_WIDTHS,
   deriveSummary,
   getBranchChildCount,
+  isTableData,
+  isValidTableJson,
   MOTION_TOKENS,
   resolveTheme,
   type SearchDocumentHit,
@@ -51,6 +53,8 @@ import {
   clampWorkspaceSummary,
   computeAtlasCardMorph,
   computeAtlasLodVisual,
+  computeVisibleDotLabelIds,
+  type DotLabelCandidate,
   stepAtlasInteractionMode,
 } from "../canvas/atlasLod.js";
 import {
@@ -106,6 +110,8 @@ import {
 } from "../canvas/physicsEngine.js";
 import {
   CONSERVATIVE_CARD_HEIGHTS,
+  collectCardRects,
+  findCollisionFreePosition,
   placeIndependentCard,
   placeIndependentCards,
   placeParentedBranches,
@@ -609,6 +615,7 @@ export function SpatialApp({
   const [streamingTableNodeIds, setStreamingTableNodeIds] = useState<ReadonlySet<string>>(
     () => new Set(),
   );
+  const [tableAiErrorByNodeId, setTableAiErrorByNodeId] = useState<Record<string, string>>({});
 
   const [draftWorkspace, setDraftWorkspace] = useState<{
     readonly x: number;
@@ -683,11 +690,26 @@ export function SpatialApp({
   const viewportSizeRef = useRef<{ width: number; height: number }>(initialViewport);
 
   const docCardElementsRef = useRef<Map<string, HTMLDivElement>>(new Map());
+  const docCardChildElsRef = useRef<
+    Map<
+      string,
+      {
+        frameEl: HTMLElement | null;
+        inkEl: HTMLElement | null;
+        titleEl: HTMLElement | null;
+        summaryEl: HTMLElement | null;
+        metaEl: HTMLElement | null;
+        pgEl: HTMLElement | null;
+      }
+    >
+  >(new Map());
   const docCardSizesRef = useRef<Map<string, { width: number; height: number }>>(new Map());
   const docCardDriftYRef = useRef<Map<string, number>>(new Map());
   const docCardGlideRef = useRef<
     Map<string, { x: number; y: number; vx: number; vy: number; tx: number; ty: number }>
   >(new Map());
+  const hoveredAtlasIdRef = useRef<string | null>(null);
+  const atlasZoomLastChangedAtMsRef = useRef<number>(0);
 
   const cardElementsRef = useRef<Map<string, HTMLDivElement>>(new Map());
   const cardHeightsRef = useRef<Map<string, number>>(new Map());
@@ -729,6 +751,10 @@ export function SpatialApp({
     tz: number;
     onArrived?: () => void;
   } | null>(null);
+  const pendingSearchJumpRef = useRef<{ workspaceId: string; nodeId: string } | null>(null);
+  const pendingAtlasJumpRef = useRef<string | null>(null);
+  const flyToWorkspaceNodeRef = useRef<((wsId: string, targetNodeId: string) => void) | null>(null);
+  const flyToAtlasWorkspaceRef = useRef<((targetWsId: string) => void) | null>(null);
   const openCardMenuIdsRef = useRef<Set<string>>(new Set());
 
   // Unified Edge Hotspot, Magnetic Connect & Hover-× Disconnect imperative state (ZERO per-frame setState)
@@ -970,15 +996,113 @@ export function SpatialApp({
     }
   }, []);
 
+  const cleanupOrPromoteTransientNode = useCallback(
+    (preferredWsId?: string | null) => {
+      const transientId = transientNewNodeIdRef.current;
+      if (!transientId) {
+        return;
+      }
+      transientNewNodeIdRef.current = null;
+
+      let wsId: string | null = null;
+      let targetBundle: { nodes: CanvasNode[]; edges: CanvasEdge[] } | undefined;
+      let transientNode: CanvasNode | undefined;
+
+      if (preferredWsId) {
+        const candidateBundle = workspaceContentRef.current[preferredWsId];
+        const found = candidateBundle?.nodes.find((n) => n.id === transientId);
+        if (candidateBundle && found) {
+          wsId = preferredWsId;
+          targetBundle = candidateBundle;
+          transientNode = found;
+        }
+      }
+      if (!wsId) {
+        for (const [candidateWsId, candidateBundle] of Object.entries(
+          workspaceContentRef.current,
+        )) {
+          const found = candidateBundle.nodes.find((n) => n.id === transientId);
+          if (found) {
+            wsId = candidateWsId;
+            targetBundle = candidateBundle;
+            transientNode = found;
+            break;
+          }
+        }
+      }
+      if (!wsId || !targetBundle || !transientNode) {
+        return;
+      }
+
+      // Safety backstop (P0-3): NEVER discard a transient node if any active incident edge points to it!
+      const hasIncidentEdge = targetBundle.edges.some(
+        (e) =>
+          e.deletedAt === null &&
+          (e.sourceNodeId === transientId || e.targetNodeId === transientId),
+      );
+      if (!hasIncidentEdge && isNodeBlankForCleanup(transientNode)) {
+        const resolvedWsId = wsId;
+        workspaceContentRef.current = {
+          ...workspaceContentRef.current,
+          [resolvedWsId]: {
+            ...targetBundle,
+            nodes: targetBundle.nodes.filter((n) => n.id !== transientId),
+          },
+        };
+        setWorkspaceContent((prev) => {
+          const cur = prev[resolvedWsId];
+          if (!cur) return prev;
+          return {
+            ...prev,
+            [resolvedWsId]: {
+              ...cur,
+              nodes: cur.nodes.filter((n) => n.id !== transientId),
+            },
+          };
+        });
+        setWorkspaces((prev) =>
+          prev.map((ws) =>
+            ws.id === resolvedWsId ? { ...ws, cardCount: Math.max(0, ws.cardCount - 1) } : ws,
+          ),
+        );
+        if (selectedNodeIdRef.current === transientId) {
+          selectedNodeIdRef.current = null;
+          setSelectedNodeId(null);
+        }
+        return;
+      }
+
+      // Non-blank content OR has an incident edge -> promote & persist cleanly to storage + outbox.
+      const nodeToPersist = transientNode;
+      localMutationSeqRef.current += 1;
+      const thinking = thinkingByNodeIdRef.current[nodeToPersist.id];
+      void enqueuePersist(async () => {
+        await storage.putEntity(
+          "nodes",
+          canvasNodeToSyncInput(
+            nodeToPersist,
+            thinking && thinking.length > 0 ? { thinking } : undefined,
+          ),
+          { skipOutbox: false },
+        );
+        await notifyLocalMutationRef.current();
+      });
+    },
+    [enqueuePersist, storage],
+  );
+
   const returnToAtlasImmediately = useCallback(() => {
     cancelAtlasPendingClick();
+    finishCardDragRef.current?.(false);
+    cleanupOrPromoteTransientNode(activeWorkspaceIdRef.current);
     cameraFlyRef.current = null;
+    pendingSearchJumpRef.current = null;
+    pendingAtlasJumpRef.current = null;
     hoveredCardIdsRef.current.clear();
     focusedCardIdsRef.current.clear();
     openCardMenuIdsRef.current.clear();
     editingNodeIdRef.current = null;
     setEditingNodeId(null);
-    transientNewNodeIdRef.current = null;
     selectedNodeIdRef.current = null;
     setSelectedNodeId(null);
     cancelActiveEdgeLink();
@@ -1003,7 +1127,13 @@ export function SpatialApp({
     diveCtrlRef.current.applyReturnCameraCap(atlasCamRef.current, null);
     portalRef.current.snapToAtlas();
     setUiMode("atlas");
-  }, [cancelActiveEdgeLink, cancelAtlasPendingClick, clearHoveredEdgeOverlay, clearUndoAction]);
+  }, [
+    cancelActiveEdgeLink,
+    cancelAtlasPendingClick,
+    cleanupOrPromoteTransientNode,
+    clearHoveredEdgeOverlay,
+    clearUndoAction,
+  ]);
 
   const applyHydratedStateSafely = useCallback(
     (
@@ -1031,6 +1161,10 @@ export function SpatialApp({
       }
       if (cardDragRef.current?.nodeId) {
         protectedIds.add(cardDragRef.current.nodeId);
+      }
+      const activeTransientId = transientNewNodeIdRef.current;
+      if (activeTransientId) {
+        protectedIds.add(activeTransientId);
       }
 
       const coordinator = streamCoordinatorLookupRef.current?.current ?? null;
@@ -1078,6 +1212,13 @@ export function SpatialApp({
             }
             return incomingNode;
           });
+          // P1-5: Preserve any active in-memory transient new card so background sync pulls NEVER wipe it!
+          if (activeTransientId) {
+            const transientPrevNode = prevById.get(activeTransientId);
+            if (transientPrevNode && !nextNodes.some((n) => n.id === activeTransientId)) {
+              nextNodes.push(transientPrevNode);
+            }
+          }
           merged[wsId] = {
             nodes: nextNodes,
             edges: incomingBundle.edges,
@@ -1308,6 +1449,25 @@ export function SpatialApp({
           next.delete(event.result.nodeId);
           return next;
         });
+        const res = event.result;
+        if (res.table && isTableData(res.table) && isValidTableJson(JSON.stringify(res.table))) {
+          setTableAiErrorByNodeId((prev) => {
+            if (!(res.nodeId in prev)) return prev;
+            const next = { ...prev };
+            delete next[res.nodeId];
+            return next;
+          });
+        } else if (res.status === "error" || res.errorMessage) {
+          const isTableTarget = Object.values(workspaceContentRef.current).some((b) =>
+            b.nodes.some((n) => n.id === res.nodeId && n.kind === "table"),
+          );
+          if (isTableTarget) {
+            setTableAiErrorByNodeId((prev) => ({
+              ...prev,
+              [res.nodeId]: res.errorMessage ?? "AI 输出未能解析为有效表格，已保留原表格内容",
+            }));
+          }
+        }
       }
       setWorkspaceContent((prev) => {
         let changed = false;
@@ -1318,27 +1478,39 @@ export function SpatialApp({
             const targetId = event.type === "terminal" ? event.result.nodeId : event.nodeId;
             if (node.id !== targetId) return node;
             if (node.kind === "table") {
-              if (event.type === "delta" && event.table) {
+              if (
+                event.type === "delta" &&
+                event.table &&
+                isTableData(event.table) &&
+                isValidTableJson(JSON.stringify(event.table))
+              ) {
                 wsChanged = true;
                 return {
                   ...node,
                   table: event.table,
-                  content: event.content,
+                  content: serializeTableToMarkdown(event.table),
                   summary: summarizeTableData(event.table),
                   updatedAt: Date.now(),
                 };
               }
               if (event.type === "terminal") {
                 const res = event.result;
-                wsChanged = true;
-                const finalTable = res.table ?? node.table;
-                return {
-                  ...node,
-                  table: finalTable,
-                  content: res.content || serializeTableToMarkdown(finalTable),
-                  summary: summarizeTableData(finalTable),
-                  updatedAt: res.completedAt ?? Date.now(),
-                };
+                if (
+                  res.table &&
+                  isTableData(res.table) &&
+                  isValidTableJson(JSON.stringify(res.table))
+                ) {
+                  wsChanged = true;
+                  return {
+                    ...node,
+                    table: res.table,
+                    content: serializeTableToMarkdown(res.table),
+                    summary: summarizeTableData(res.table),
+                    updatedAt: res.completedAt ?? Date.now(),
+                  };
+                }
+                // Parse failure or aborted before valid rows -> preserve original table completely untouched!
+                return node;
               }
               return node;
             }
@@ -1718,6 +1890,16 @@ export function SpatialApp({
       const bundle = workspaceContentRef.current[wsId];
       if (!bundle) return;
 
+      // P0-3: If either endpoint is an unpersisted transient blank card, promote & persist that
+      // card FIRST (`skipOutbox: false`) BEFORE persisting the new edge so D1 never sees an orphan!
+      let promotedTransientNode: CanvasNode | null = null;
+      const transientId = transientNewNodeIdRef.current;
+      if (transientId !== null && (transientId === sourceId || transientId === targetId)) {
+        const foundTransient = bundle.nodes.find((n) => n.id === transientId) ?? null;
+        transientNewNodeIdRef.current = null;
+        promotedTransientNode = foundTransient;
+      }
+
       // Designer spec §4.6 (P1-10): manual edge-connect in child workspaces ALWAYS creates
       // `cross_link` (never `branch`), preserving AI prompt ancestry direction & offline DAG safety.
       const newEdge = createCanvasEdge({
@@ -1747,9 +1929,36 @@ export function SpatialApp({
           },
         };
       });
-      void persistEdgeToStorage(newEdge);
+      if (promotedTransientNode) {
+        const nodeToPersist = promotedTransientNode;
+        const thinking = thinkingByNodeIdRef.current[nodeToPersist.id];
+        void enqueuePersist(async () => {
+          const baseNow = Date.now();
+          await storage.putEntity(
+            "nodes",
+            canvasNodeToSyncInput(
+              nodeToPersist,
+              thinking && thinking.length > 0 ? { thinking } : undefined,
+            ),
+            { skipOutbox: false, now: baseNow },
+          );
+          await storage.putEntity("edges", canvasEdgeToSyncInput(newEdge), {
+            skipOutbox: false,
+            now: baseNow + 1,
+          });
+          await notifyLocalMutationRef.current();
+        });
+      } else {
+        void persistEdgeToStorage(newEdge);
+      }
     },
-    [isBoardPairConnected, persistEdgeToStorage, persistWorkspaceLinkToStorage],
+    [
+      enqueuePersist,
+      isBoardPairConnected,
+      persistEdgeToStorage,
+      persistWorkspaceLinkToStorage,
+      storage,
+    ],
   );
 
   const disconnectEdge = useCallback(
@@ -2517,6 +2726,8 @@ export function SpatialApp({
     (wsId: string, options?: { readonly zoomed?: boolean }) => {
       const now = performance.now();
       cancelAtlasPendingClick();
+      finishCardDragRef.current?.(false);
+      cleanupOrPromoteTransientNode(activeWorkspaceIdRef.current);
       if (editingAtlasSummaryIdRef.current !== null) {
         editingAtlasSummaryIdRef.current = null;
         setEditingAtlasSummaryId(null);
@@ -2529,7 +2740,6 @@ export function SpatialApp({
       openCardMenuIdsRef.current.clear();
       editingNodeIdRef.current = null;
       setEditingNodeId(null);
-      transientNewNodeIdRef.current = null;
       selectedNodeIdRef.current = null;
       setSelectedNodeId(null);
       setSysMenuOpen(false);
@@ -2581,6 +2791,7 @@ export function SpatialApp({
     [
       cancelActiveEdgeLink,
       cancelAtlasPendingClick,
+      cleanupOrPromoteTransientNode,
       clearActiveSelection,
       clearHoveredEdgeOverlay,
       clearUndoAction,
@@ -2593,42 +2804,13 @@ export function SpatialApp({
 
   const exitWorkspace = useCallback(() => {
     const now = performance.now();
+    finishCardDragRef.current?.(false);
     cameraFlyRef.current = null;
+    pendingSearchJumpRef.current = null;
     const wsId = activeWorkspaceIdRef.current;
     if (wsId) {
       savedCamerasRef.current.set(wsId, { ...wsCamRef.current });
-      // Auto-clean untouched newly spawned blank card before exiting workspace
-      const transientId = transientNewNodeIdRef.current;
-      if (transientId) {
-        transientNewNodeIdRef.current = null;
-        const curBundle = workspaceContentRef.current[wsId];
-        const transientNode = curBundle?.nodes.find((n) => n.id === transientId);
-        if (curBundle && transientNode && isNodeBlankForCleanup(transientNode)) {
-          workspaceContentRef.current = {
-            ...workspaceContentRef.current,
-            [wsId]: {
-              ...curBundle,
-              nodes: curBundle.nodes.filter((n) => n.id !== transientId),
-            },
-          };
-          setWorkspaceContent((prev) => {
-            const cur = prev[wsId];
-            if (!cur) return prev;
-            return {
-              ...prev,
-              [wsId]: {
-                ...cur,
-                nodes: cur.nodes.filter((n) => n.id !== transientId),
-              },
-            };
-          });
-          setWorkspaces((prev) =>
-            prev.map((ws) =>
-              ws.id === wsId ? { ...ws, cardCount: Math.max(0, ws.cardCount - 1) } : ws,
-            ),
-          );
-        }
-      }
+      cleanupOrPromoteTransientNode(wsId);
     }
     editingNodeIdRef.current = null;
     setEditingNodeId(null);
@@ -2663,6 +2845,7 @@ export function SpatialApp({
     setUiMode(portalRef.current.getMode());
   }, [
     cancelActiveEdgeLink,
+    cleanupOrPromoteTransientNode,
     clearActiveSelection,
     clearHoveredEdgeOverlay,
     clearUndoAction,
@@ -2685,20 +2868,30 @@ export function SpatialApp({
 
       const completedNodesToPersist: CanvasNode[] = [];
       const completedTableIds: string[] = [];
+      const tableErrorsToSet: Record<string, string> = {};
+      const tableErrorsToClear: string[] = [];
       for (const bundle of Object.values(workspaceContentRef.current)) {
         for (const node of bundle.nodes) {
           const upd = updateMap.get(node.id);
           if (!upd?.completed) continue;
           if (node.kind === "table") {
             completedTableIds.push(node.id);
-            const finalTable = upd.table ?? node.table;
-            completedNodesToPersist.push({
-              ...node,
-              table: finalTable,
-              content: upd.content || serializeTableToMarkdown(finalTable),
-              summary: summarizeTableData(finalTable),
-              updatedAt: nowMs,
-            });
+            if (
+              upd.table &&
+              isTableData(upd.table) &&
+              isValidTableJson(JSON.stringify(upd.table))
+            ) {
+              tableErrorsToClear.push(node.id);
+              completedNodesToPersist.push({
+                ...node,
+                table: upd.table,
+                content: serializeTableToMarkdown(upd.table),
+                summary: summarizeTableData(upd.table),
+                updatedAt: nowMs,
+              });
+            } else if (upd.errorMessage) {
+              tableErrorsToSet[node.id] = upd.errorMessage;
+            }
             continue;
           }
           if (node.kind !== "ai_branch") continue;
@@ -2738,8 +2931,22 @@ export function SpatialApp({
           return removed ? next : prev;
         });
       }
+      if (Object.keys(tableErrorsToSet).length > 0 || tableErrorsToClear.length > 0) {
+        setTableAiErrorByNodeId((prev) => {
+          const next = { ...prev };
+          for (const id of tableErrorsToClear) {
+            delete next[id];
+          }
+          for (const [id, msg] of Object.entries(tableErrorsToSet)) {
+            next[id] = msg;
+          }
+          return next;
+        });
+      }
 
-      setWorkspaceContent((prev) => {
+      const applyUpdates = (
+        prev: Record<string, { nodes: CanvasNode[]; edges: CanvasEdge[] }>,
+      ): Record<string, { nodes: CanvasNode[]; edges: CanvasEdge[] }> => {
         let changed = false;
         const next: typeof prev = { ...prev };
         for (const [wsId, bundle] of Object.entries(prev)) {
@@ -2748,16 +2955,19 @@ export function SpatialApp({
             const upd = updateMap.get(node.id);
             if (!upd) return node;
             if (node.kind === "table") {
-              if (!upd.table && !upd.completed) {
+              if (
+                !upd.table ||
+                !isTableData(upd.table) ||
+                !isValidTableJson(JSON.stringify(upd.table))
+              ) {
                 return node;
               }
               wsChanged = true;
-              const nextTable = upd.table ?? node.table;
               return {
                 ...node,
-                table: nextTable,
-                content: upd.content || serializeTableToMarkdown(nextTable),
-                summary: summarizeTableData(nextTable),
+                table: upd.table,
+                content: serializeTableToMarkdown(upd.table),
+                summary: summarizeTableData(upd.table),
                 updatedAt: nowMs,
               };
             }
@@ -2790,7 +3000,10 @@ export function SpatialApp({
           }
         }
         return changed ? next : prev;
-      });
+      };
+
+      workspaceContentRef.current = applyUpdates(workspaceContentRef.current);
+      setWorkspaceContent(applyUpdates);
 
       if (updates.some((u) => u.completed)) {
         localMutationSeqRef.current += 1;
@@ -2879,11 +3092,22 @@ export function SpatialApp({
       // P1-2: Start 300ms post-dive pinch lock when entering child workspace lands
       if (stepRes.justEnteredNodeId) {
         diveCtrlRef.current.suppressPinchUntil(nowMs + EDGE_CONNECT_METRICS.divePostCommitIgnoreMs);
+        // P1-3: Cross-workspace SearchBar jump waits until portal landing before starting camera fly + pulse
+        const pendingJump = pendingSearchJumpRef.current;
+        if (pendingJump && pendingJump.workspaceId === stepRes.justEnteredNodeId) {
+          pendingSearchJumpRef.current = null;
+          flyToWorkspaceNodeRef.current?.(pendingJump.workspaceId, pendingJump.nodeId);
+        }
       }
 
       if (stepRes.mode !== prevMode) {
         prevMode = stepRes.mode;
         setUiMode(stepRes.mode);
+        if (stepRes.mode === "atlas" && pendingAtlasJumpRef.current !== null) {
+          const targetWsId = pendingAtlasJumpRef.current;
+          pendingAtlasJumpRef.current = null;
+          flyToAtlasWorkspaceRef.current?.(targetWsId);
+        }
       }
 
       // P2-4: Update ?lab=1 zoom readout imperatively ONLY when formatted text changes
@@ -3066,14 +3290,19 @@ export function SpatialApp({
 
         // Update quiet 1.5px breathing float, continuous 0.60..0.85 Atlas LOD morph & Zoom-to-Dive feedback imperatively
         const atlasZoomNow = sanitizeZoom(atlasCamRef.current.zoom, 1);
+        if (Math.abs(atlasZoomNow - lastAtlasZoomRef.current) > 1e-4) {
+          atlasZoomLastChangedAtMsRef.current = nowMs;
+        }
         const nextAtlasMode = stepAtlasInteractionMode(
           atlasInteractionModeRef.current,
           atlasZoomNow,
         );
         atlasInteractionModeRef.current = nextAtlasMode;
         const atlasLodVisual = computeAtlasLodVisual(atlasZoomNow);
-        const isDotModeInteractive = nextAtlasMode === "dot" || atlasLodVisual.frameProgress < 0.5;
+        // P1-1: Strictly driven by hysteresis state `nextAtlasMode === "dot"` (NEVER `frameProgress < 0.5`)!
+        const isDotModeInteractive = nextAtlasMode === "dot";
         const atlasLabelObstacles: RectBox[] = [];
+        const dotLabelCandidates: DotLabelCandidate[] = [];
 
         const wsList = workspacesRef.current;
         for (let i = 0; i < wsList.length; i += 1) {
@@ -3132,6 +3361,11 @@ export function SpatialApp({
           });
           if (isDotModeInteractive) {
             atlasLabelObstacles.push(morph.titleObstacleRect);
+            dotLabelCandidates.push({
+              id: ws.id,
+              updatedAt: ws.updatedAt,
+              rect: morph.titleObstacleRect,
+            });
           }
 
           el.dataset.atlasMode = nextAtlasMode;
@@ -3139,11 +3373,14 @@ export function SpatialApp({
             atlasLodVisual.frameProgress < 0.999 || atlasLodVisual.infoProgress < 0.999;
           el.classList.toggle("is-dot-mode", isDotModeInteractive);
 
-          const frameEl = el.querySelector<HTMLElement>(".doc-card__frame");
-          const inkEl = el.querySelector<HTMLElement>(".doc-card__ink");
-          const titleEl = el.querySelector<HTMLElement>(".doc-card__title");
-          const summaryEl = el.querySelector<HTMLElement>(".doc-card__summary");
-          const metaEl = el.querySelector<HTMLElement>(".doc-card__meta");
+          // P2-1: Use cached Atlas card child DOM element references (ZERO per-frame querySelector!)
+          const childEls = docCardChildElsRef.current.get(ws.id);
+          const frameEl = childEls?.frameEl ?? null;
+          const inkEl = childEls?.inkEl ?? null;
+          const titleEl = childEls?.titleEl ?? null;
+          const summaryEl = childEls?.summaryEl ?? null;
+          const metaEl = childEls?.metaEl ?? null;
+          const pgEl = childEls?.pgEl ?? null;
 
           if (frameEl) {
             if (morphingOrDot) {
@@ -3190,7 +3427,6 @@ export function SpatialApp({
 
           const isDiveFocus = ws.id === diveTargetId && diveQ > 0;
           el.style.opacity = diveQ > 0 ? (isDiveFocus ? "1" : (1 - 0.6 * diveQ).toFixed(3)) : "";
-          const pgEl = el.querySelector<HTMLElement>(".doc-card__progress");
           if (pgEl) {
             pgEl.style.transform = `scaleX(${isDiveFocus && visual.mode === "atlas" ? diveQ.toFixed(4) : "0"})`;
           }
@@ -3199,6 +3435,22 @@ export function SpatialApp({
           } else {
             el.style.boxShadow = "";
           }
+        }
+
+        // P2-1: After zoom settles for 160ms in dot mode, greedily hide overlapping dot labels
+        // ordered by updatedAt DESC while temporarily revealing any hovered dot's label.
+        const dotZoomSettled =
+          isDotModeInteractive && nowMs - atlasZoomLastChangedAtMsRef.current >= 160;
+        const visibleDotLabels = dotZoomSettled
+          ? computeVisibleDotLabelIds(dotLabelCandidates, hoveredAtlasIdRef.current)
+          : null;
+        for (const ws of wsList) {
+          const titleEl = docCardChildElsRef.current.get(ws.id)?.titleEl;
+          if (!titleEl) continue;
+          titleEl.classList.toggle(
+            "is-dot-label-hidden",
+            visibleDotLabels !== null && !visibleDotLabels.has(ws.id),
+          );
         }
 
         // Route Atlas edges using un-drifted base rects for side stability + static-frame cache + dot-mode label avoidance
@@ -3874,6 +4126,11 @@ export function SpatialApp({
         return;
       }
 
+      // P1-3: Outside pointerdown while SearchBar is open is consumed by SearchBar to close it cleanly
+      if (searchOpenRef.current) {
+        return;
+      }
+
       if (sysMenuOpenRef.current) {
         setSysMenuOpen(false);
       }
@@ -4019,7 +4276,7 @@ export function SpatialApp({
 
     const onPointerUp = (e: globalThis.PointerEvent) => {
       pointerStateRef.current.buttons = e.buttons;
-      if (cardDragRef.current) {
+      if (cardDragRef.current && e.pointerId === cardDragRef.current.pointerId) {
         finishCardDragRef.current?.(true);
       }
       const link = edgeLinkRef.current;
@@ -4054,9 +4311,9 @@ export function SpatialApp({
       }
     };
 
-    const onPointerCancel = () => {
+    const onPointerCancel = (e: globalThis.PointerEvent) => {
       pointerStateRef.current = { ...pointerStateRef.current, buttons: 0, inside: false };
-      if (cardDragRef.current) {
+      if (cardDragRef.current && e.pointerId === cardDragRef.current.pointerId) {
         finishCardDragRef.current?.(false);
       }
       if (edgeLinkRef.current) {
@@ -4144,27 +4401,33 @@ export function SpatialApp({
   }, [sysMenuOpen]);
 
   // ===== Home Atlas Plan B Pointer Handlers (1:1 Doc-Card Drag/Click, Blank Pan — ZERO Rotation!) =====
-  const handleAtlasLayerPointerDown = useCallback((e: ReactPointerEvent<HTMLDivElement>) => {
-    if (edgeLinkRef.current) return;
-    const target = e.target as HTMLElement;
-    if (target.closest(".doc-card") || target.closest(".hud")) {
-      return;
-    }
-    const mode = portalRef.current.getMode();
-    if (mode !== "atlas") {
-      return;
-    }
-    e.currentTarget.setPointerCapture?.(e.pointerId);
-    atlasCamRef.current.vx = 0;
-    atlasCamRef.current.vy = 0;
-    atlasPanRef.current = {
-      startX: e.clientX,
-      startY: e.clientY,
-      camX: atlasCamRef.current.x,
-      camY: atlasCamRef.current.y,
-      history: [{ x: e.clientX, y: e.clientY, timeMs: performance.now() }],
-    };
-  }, []);
+  const handleAtlasLayerPointerDown = useCallback(
+    (e: ReactPointerEvent<HTMLDivElement>) => {
+      if (edgeLinkRef.current) return;
+      const target = e.target as HTMLElement;
+      if (target.closest(".doc-card") || target.closest(".hud")) {
+        return;
+      }
+      const mode = portalRef.current.getMode();
+      if (mode !== "atlas") {
+        return;
+      }
+      cancelAtlasPendingClick();
+      cameraFlyRef.current = null;
+      pendingAtlasJumpRef.current = null;
+      e.currentTarget.setPointerCapture?.(e.pointerId);
+      atlasCamRef.current.vx = 0;
+      atlasCamRef.current.vy = 0;
+      atlasPanRef.current = {
+        startX: e.clientX,
+        startY: e.clientY,
+        camX: atlasCamRef.current.x,
+        camY: atlasCamRef.current.y,
+        history: [{ x: e.clientX, y: e.clientY, timeMs: performance.now() }],
+      };
+    },
+    [cancelAtlasPendingClick],
+  );
 
   const handleDocCardPointerDown = useCallback(
     (ws: Workspace, e: ReactPointerEvent<HTMLDivElement>) => {
@@ -4183,13 +4446,13 @@ export function SpatialApp({
       }
       if (mode !== "atlas") return;
 
+      cancelAtlasPendingClick();
+      cameraFlyRef.current = null;
+      pendingAtlasJumpRef.current = null;
       e.stopPropagation();
       e.currentTarget.setPointerCapture?.(e.pointerId);
       docCardGlideRef.current.delete(ws.id);
       if (editingAtlasSummaryIdRef.current !== ws.id) {
-        if (atlasPressedIdRef.current && atlasPressedIdRef.current !== ws.id) {
-          docCardElementsRef.current.get(atlasPressedIdRef.current)?.classList.remove("is-pressed");
-        }
         atlasPressedIdRef.current = ws.id;
         e.currentTarget.classList.add("is-pressed");
       }
@@ -4205,7 +4468,7 @@ export function SpatialApp({
         moved: false,
       };
     },
-    [enterWorkspace],
+    [cancelAtlasPendingClick, enterWorkspace],
   );
 
   const handleAtlasLayerPointerMove = useCallback(
@@ -4271,6 +4534,9 @@ export function SpatialApp({
           if (atlasPressedIdRef.current === targetWsId) {
             atlasPressedIdRef.current = null;
             docCardElementsRef.current.get(targetWsId)?.classList.remove("is-pressed");
+          }
+          if (atlasDragRef.current !== null || atlasPanRef.current !== null) {
+            return;
           }
           if (
             isMountedRef.current &&
@@ -4405,27 +4671,31 @@ export function SpatialApp({
     setAtlasSummaryDraft(existing?.summary ?? "");
   }, []);
 
-  const handleAtlasLayerDoubleClick = useCallback((e: MouseEvent) => {
-    if (portalRef.current.getMode() !== "atlas" || edgeLinkRef.current) {
-      return;
-    }
-    const target = e.target as HTMLElement | null;
-    if (
-      target?.closest(
-        ".doc-card, .hud, .search-bar, .popover-menu, .drawer, .edge-disconnect-btn, .edge-undo-pill",
-      )
-    ) {
-      return;
-    }
-    const worldPos = screenToWorld(atlasCamRef.current, e.clientX, e.clientY);
-    const nextDraft = {
-      x: worldPos.x - INTERACTION_METRICS.blankSpawnOffsetX,
-      y: worldPos.y - INTERACTION_METRICS.blankSpawnOffsetY,
-      title: "",
-    };
-    draftWorkspaceRef.current = nextDraft;
-    setDraftWorkspace(nextDraft);
-  }, []);
+  const handleAtlasLayerDoubleClick = useCallback(
+    (e: MouseEvent) => {
+      cancelAtlasPendingClick();
+      if (portalRef.current.getMode() !== "atlas" || edgeLinkRef.current) {
+        return;
+      }
+      const target = e.target as HTMLElement | null;
+      if (
+        target?.closest(
+          ".doc-card, .hud, .search-bar, .popover-menu, .drawer, .edge-disconnect-btn, .edge-undo-pill",
+        )
+      ) {
+        return;
+      }
+      const worldPos = screenToWorld(atlasCamRef.current, e.clientX, e.clientY);
+      const nextDraft = {
+        x: worldPos.x - INTERACTION_METRICS.blankSpawnOffsetX,
+        y: worldPos.y - INTERACTION_METRICS.blankSpawnOffsetY,
+        title: "",
+      };
+      draftWorkspaceRef.current = nextDraft;
+      setDraftWorkspace(nextDraft);
+    },
+    [cancelAtlasPendingClick],
+  );
 
   const handleAtlasLayerPointerCancel = useCallback(() => {
     cancelAtlasPendingClick();
@@ -4452,6 +4722,9 @@ export function SpatialApp({
 
     const onAtlasWheel = (e: WheelEvent) => {
       e.preventDefault();
+      cancelAtlasPendingClick();
+      cameraFlyRef.current = null;
+      pendingAtlasJumpRef.current = null;
       if (portalRef.current.getMode() !== "atlas") return;
       const now = performance.now();
       lastWheelAtMsRef.current = now;
@@ -4477,6 +4750,9 @@ export function SpatialApp({
     const onAtlasGestureStart = (e: Event) => {
       const ge = e as SafariGestureEvent;
       ge.preventDefault();
+      cancelAtlasPendingClick();
+      cameraFlyRef.current = null;
+      pendingAtlasJumpRef.current = null;
       safariGestureRef.current = { scale: ge.scale || 1, rotation: ge.rotation || 0 };
     };
 
@@ -4513,6 +4789,8 @@ export function SpatialApp({
 
     const onWsWheel = (e: WheelEvent) => {
       e.preventDefault();
+      cameraFlyRef.current = null;
+      pendingSearchJumpRef.current = null;
       if (portalRef.current.getMode() !== "workspace") return;
       const now = performance.now();
       lastWheelAtMsRef.current = now;
@@ -4563,6 +4841,8 @@ export function SpatialApp({
     const onWsGestureStart = (e: Event) => {
       const ge = e as SafariGestureEvent;
       ge.preventDefault();
+      cameraFlyRef.current = null;
+      pendingSearchJumpRef.current = null;
       safariGestureRef.current = { scale: ge.scale || 1, rotation: ge.rotation || 0 };
     };
 
@@ -4640,7 +4920,13 @@ export function SpatialApp({
       wsLayer.removeEventListener("gesturechange", onWsGestureChange);
       wsLayer.removeEventListener("gestureend", onWsGestureEnd);
     };
-  }, [clearActiveSelection, enterWorkspace, exitWorkspace, getAtlasCardRects]);
+  }, [
+    cancelAtlasPendingClick,
+    clearActiveSelection,
+    enterWorkspace,
+    exitWorkspace,
+    getAtlasCardRects,
+  ]);
 
   // ===== Workspace Pan & Whole-Card RAF translate3d Drag Handlers (ZERO per-frame setState / layout reads) =====
   const finishCardDrag = useCallback(
@@ -4734,51 +5020,18 @@ export function SpatialApp({
     focusedCardIdsRef.current.delete(prevEditingId);
 
     const wsId = activeWorkspaceIdRef.current;
-    const transientId = transientNewNodeIdRef.current;
-    if (wsId && transientId === prevEditingId) {
-      transientNewNodeIdRef.current = null;
-      const bundle = workspaceContentRef.current[wsId];
-      const node = bundle?.nodes.find((n) => n.id === transientId);
-      if (bundle && node) {
-        if (isNodeBlankForCleanup(node)) {
-          // Auto-clean untouched newly spawned blank card: NEVER leave junk in storage or D1 outbox!
-          workspaceContentRef.current = {
-            ...workspaceContentRef.current,
-            [wsId]: {
-              ...bundle,
-              nodes: bundle.nodes.filter((n) => n.id !== transientId),
-            },
-          };
-          setWorkspaceContent((prev) => {
-            const cur = prev[wsId];
-            if (!cur) return prev;
-            return {
-              ...prev,
-              [wsId]: {
-                ...cur,
-                nodes: cur.nodes.filter((n) => n.id !== transientId),
-              },
-            };
-          });
-          setWorkspaces((prev) =>
-            prev.map((ws) =>
-              ws.id === wsId ? { ...ws, cardCount: Math.max(0, ws.cardCount - 1) } : ws,
-            ),
-          );
-          if (selectedNodeIdRef.current === transientId) {
-            selectedNodeIdRef.current = null;
-            setSelectedNodeId(null);
-          }
-        } else {
-          void persistNodeToStorage(node);
-        }
-      }
+    if (wsId && transientNewNodeIdRef.current === prevEditingId) {
+      cleanupOrPromoteTransientNode(wsId);
     }
     syncFrozenCards(performance.now());
-  }, [persistNodeToStorage, syncFrozenCards]);
+  }, [cleanupOrPromoteTransientNode, syncFrozenCards]);
 
   const selectWordInAiBodyFromDoubleClick = useCallback((event: ReactMouseEvent<HTMLElement>) => {
+    const NON_SELECTABLE_SELECTOR = ".md__code-head, .md__code-lang, sup, [data-non-selectable]";
     const target = event.target as HTMLElement | null;
+    if (target?.closest(NON_SELECTABLE_SELECTOR)) {
+      return;
+    }
     const bodyEl = target?.closest<HTMLElement>("[data-card-body-id]");
     if (!bodyEl || typeof window === "undefined") {
       return;
@@ -4800,7 +5053,8 @@ export function SpatialApp({
       if (
         pos?.offsetNode &&
         pos.offsetNode.nodeType === Node.TEXT_NODE &&
-        bodyEl.contains(pos.offsetNode)
+        bodyEl.contains(pos.offsetNode) &&
+        !pos.offsetNode.parentElement?.closest(NON_SELECTABLE_SELECTOR)
       ) {
         textNode = pos.offsetNode as Text;
         charOffset = pos.offset;
@@ -4810,19 +5064,24 @@ export function SpatialApp({
       if (
         range?.startContainer &&
         range.startContainer.nodeType === Node.TEXT_NODE &&
-        bodyEl.contains(range.startContainer)
+        bodyEl.contains(range.startContainer) &&
+        !range.startContainer.parentElement?.closest(NON_SELECTABLE_SELECTOR)
       ) {
         textNode = range.startContainer as Text;
         charOffset = range.startOffset;
       }
     }
 
-    // Fallback (e.g., JSDOM or element target without caretRangeFromPoint): locate first text node in clicked target
+    // Fallback (e.g., JSDOM or element target without caretRangeFromPoint): locate first selectable text node in clicked target
     if (!textNode && target && bodyEl.contains(target)) {
       const walker = document.createTreeWalker(target, NodeFilter.SHOW_TEXT);
       let current = walker.nextNode();
       while (current) {
-        if (current.nodeType === Node.TEXT_NODE && (current.textContent ?? "").trim().length > 0) {
+        if (
+          current.nodeType === Node.TEXT_NODE &&
+          (current.textContent ?? "").trim().length > 0 &&
+          !current.parentElement?.closest(NON_SELECTABLE_SELECTOR)
+        ) {
           textNode = current as Text;
           const text = textNode.data;
           charOffset = Math.min(
@@ -4902,10 +5161,37 @@ export function SpatialApp({
       }
 
       const worldPos = screenToWorld(wsCamRef.current, e.clientX, e.clientY);
-      const spawnX = worldPos.x - INTERACTION_METRICS.blankSpawnOffsetX;
-      const spawnY = worldPos.y - INTERACTION_METRICS.blankSpawnOffsetY;
       const defaultKind = ws.defaultCardKind ?? "ai_branch";
       const activeProfile = activeProfileRef.current;
+
+      // P2-3: Run blank-canvas spawn through collision-free placement so newly spawned cards never overlap neighbors
+      const latestBundleForPlacement = workspaceContentRef.current[wsId] ?? bundle;
+      const obstacles = collectCardRects(
+        latestBundleForPlacement.nodes,
+        cardHeightsRef.current,
+        (() => {
+          const overrides = new Map<string, Point2D>();
+          for (const pNode of wsPhysicsRef.current.getAllNodes()) {
+            if (pNode.avoiding) {
+              overrides.set(pNode.id, { x: pNode.avoidTargetX, y: pNode.avoidTargetY });
+            }
+          }
+          return overrides;
+        })(),
+      );
+      const resolvedSpawn = findCollisionFreePosition(
+        {
+          x: worldPos.x - INTERACTION_METRICS.blankSpawnOffsetX,
+          y: worldPos.y - INTERACTION_METRICS.blankSpawnOffsetY,
+        },
+        {
+          width: DEFAULT_CARD_WIDTHS[defaultKind],
+          height: CONSERVATIVE_CARD_HEIGHTS[defaultKind],
+        },
+        obstacles,
+      );
+      const spawnX = resolvedSpawn.x;
+      const spawnY = resolvedSpawn.y;
 
       let newNode: CanvasNode;
       if (defaultKind === "note") {
@@ -5017,8 +5303,16 @@ export function SpatialApp({
     if (!draggingCardId) {
       return;
     }
-    const onWindowPointerUp = () => finishCardDrag(true);
-    const onWindowPointerCancel = () => finishCardDrag(false);
+    const onWindowPointerUp = (e: globalThis.PointerEvent) => {
+      if (cardDragRef.current && e.pointerId === cardDragRef.current.pointerId) {
+        finishCardDrag(true);
+      }
+    };
+    const onWindowPointerCancel = (e: globalThis.PointerEvent) => {
+      if (cardDragRef.current && e.pointerId === cardDragRef.current.pointerId) {
+        finishCardDrag(false);
+      }
+    };
     window.addEventListener("pointerup", onWindowPointerUp);
     window.addEventListener("pointercancel", onWindowPointerCancel);
     return () => {
@@ -5059,6 +5353,8 @@ export function SpatialApp({
       if (target.closest(".card") || target.closest(".selection-bar")) {
         return;
       }
+      cameraFlyRef.current = null;
+      pendingSearchJumpRef.current = null;
       const now = performance.now();
       if (editingNodeIdRef.current !== null) {
         exitEditingNode();
@@ -5094,6 +5390,9 @@ export function SpatialApp({
     const now = performance.now();
     if (cardDragRef.current) {
       const drag = cardDragRef.current;
+      if (e.pointerId !== drag.pointerId) {
+        return;
+      }
       const safeZoom = sanitizeZoom(wsCamRef.current.zoom, 1);
       const dx = (e.clientX - drag.startClientX) / safeZoom;
       const dy = (e.clientY - drag.startClientY) / safeZoom;
@@ -5126,28 +5425,36 @@ export function SpatialApp({
     }
   }, []);
 
-  const handleWorkspacePointerUp = useCallback(() => {
-    const now = performance.now();
-    if (cardDragRef.current) {
-      finishCardDrag(true);
-      return;
-    }
+  const handleWorkspacePointerUp = useCallback(
+    (e: ReactPointerEvent<HTMLDivElement>) => {
+      const now = performance.now();
+      if (cardDragRef.current) {
+        if (e.pointerId === cardDragRef.current.pointerId) {
+          finishCardDrag(true);
+        }
+        return;
+      }
 
-    if (wsPanRef.current) {
-      const vel = computeReleaseVelocity(wsPanRef.current.history, now, reducedMotionRef.current);
-      wsCamRef.current.vx = vel.x;
-      wsCamRef.current.vy = vel.y;
+      if (wsPanRef.current) {
+        const vel = computeReleaseVelocity(wsPanRef.current.history, now, reducedMotionRef.current);
+        wsCamRef.current.vx = vel.x;
+        wsCamRef.current.vy = vel.y;
+        wsPanRef.current = null;
+        syncVisibleNodeIds();
+      }
+    },
+    [finishCardDrag, syncVisibleNodeIds],
+  );
+
+  const handleWorkspacePointerCancel = useCallback(
+    (e: ReactPointerEvent<HTMLDivElement>) => {
+      if (cardDragRef.current && e.pointerId === cardDragRef.current.pointerId) {
+        finishCardDrag(false);
+      }
       wsPanRef.current = null;
-      syncVisibleNodeIds();
-    }
-  }, [finishCardDrag, syncVisibleNodeIds]);
-
-  const handleWorkspacePointerCancel = useCallback(() => {
-    if (cardDragRef.current) {
-      finishCardDrag(false);
-    }
-    wsPanRef.current = null;
-  }, [finishCardDrag]);
+    },
+    [finishCardDrag],
+  );
 
   const handleCardDragStart = useCallback(
     (nodeId: string, event: ReactPointerEvent<HTMLElement>) => {
@@ -5159,6 +5466,8 @@ export function SpatialApp({
       if (isEditingThisCard && !isDragHandle) {
         return;
       }
+      cameraFlyRef.current = null;
+      pendingSearchJumpRef.current = null;
       event.stopPropagation();
       // Prevent native text selection when pressing & dragging over non-editing card body text
       if (!isEditingThisCard) {
@@ -5167,6 +5476,9 @@ export function SpatialApp({
       if (editingNodeIdRef.current !== null && editingNodeIdRef.current !== nodeId) {
         exitEditingNode();
       }
+      // P1-9: Synchronously select the dragged card (including when grabbing the top drag handle)
+      selectedNodeIdRef.current = nodeId;
+      setSelectedNodeId(nodeId);
       const wsId = activeWorkspaceIdRef.current;
       if (!wsId) return;
       const node = workspaceContentRef.current[wsId]?.nodes.find((n) => n.id === nodeId);
@@ -5658,9 +5970,20 @@ export function SpatialApp({
         target?.isContentEditable;
 
       if (e.key === "Escape") {
-        // When focus is inside an input/textarea/select, ONLY blur / close drawer and NEVER exit child workspace!
+        // P1-7: Pressing Escape mid-card-drag cancels & rolls back drag instead of exiting to Atlas
+        if (cardDragRef.current?.moved) {
+          finishCardDragRef.current?.(false);
+          return;
+        }
+        // When focus is inside an input/textarea/select, ONLY blur / exit card editing and NEVER exit child workspace!
         if (isEditingInput) {
           target?.blur();
+          if (
+            editingNodeIdRef.current !== null &&
+            target?.closest(`[data-node-id="${editingNodeIdRef.current}"]`)
+          ) {
+            exitEditingNode();
+          }
           return;
         }
         if (edgeLinkRef.current !== null) {
@@ -5721,7 +6044,12 @@ export function SpatialApp({
         }
       }
 
-      if (isEditingInput || openDrawerRef.current !== "none" || sysMenuOpenRef.current) {
+      if (
+        isEditingInput ||
+        openDrawerRef.current !== "none" ||
+        sysMenuOpenRef.current ||
+        searchOpenRef.current
+      ) {
         return;
       }
 
@@ -5776,7 +6104,7 @@ export function SpatialApp({
         }
       }
 
-      // Delete / Backspace disconnects selected edge (Spec §4.5), OR soft-deletes selected card (P1-7)
+      // Delete / Backspace disconnects selected edge (Spec §4.5), OR soft-deletes selected card (P0-2 guarded)
       if (e.key === "Backspace" || e.key === "Delete") {
         if (selectedEdgeRef.current) {
           e.preventDefault();
@@ -5788,11 +6116,98 @@ export function SpatialApp({
           portalRef.current.getMode() === "workspace" &&
           edgeLinkRef.current === null &&
           openCardMenuIdsRef.current.size === 0 &&
+          editingNodeIdRef.current === null &&
+          !searchOpenRef.current &&
           selectedNodeIdRef.current !== null
         ) {
           e.preventDefault();
           handleDeleteNodeRef.current?.(selectedNodeIdRef.current);
           return;
+        }
+      }
+
+      // P1-6 (Design Spec §3.3): Selected card Enter enters editing; Arrow nudges 8px (Shift+Arrow 40px)
+      if (
+        portalRef.current.getMode() === "workspace" &&
+        editingNodeIdRef.current === null &&
+        edgeLinkRef.current === null &&
+        openCardMenuIdsRef.current.size === 0 &&
+        activeSelectionRef.current === null &&
+        selectedNodeIdRef.current !== null &&
+        !e.metaKey &&
+        !e.ctrlKey &&
+        !e.altKey
+      ) {
+        if (e.key === "Enter") {
+          e.preventDefault();
+          enterEditingNode(selectedNodeIdRef.current);
+          return;
+        }
+        if (
+          e.key === "ArrowUp" ||
+          e.key === "ArrowDown" ||
+          e.key === "ArrowLeft" ||
+          e.key === "ArrowRight"
+        ) {
+          const wsId = activeWorkspaceIdRef.current;
+          const nodeId = selectedNodeIdRef.current;
+          const bundle = wsId ? workspaceContentRef.current[wsId] : undefined;
+          const targetNode = bundle?.nodes.find((n) => n.id === nodeId);
+          if (wsId && bundle && targetNode) {
+            e.preventDefault();
+            const step = e.shiftKey ? 40 : 8;
+            const dx = e.key === "ArrowLeft" ? -step : e.key === "ArrowRight" ? step : 0;
+            const dy = e.key === "ArrowUp" ? -step : e.key === "ArrowDown" ? step : 0;
+            const nextX = targetNode.x + dx;
+            const nextY = targetNode.y + dy;
+            const movedStamp = Date.now();
+            const movedNode: CanvasNode = {
+              ...targetNode,
+              x: nextX,
+              y: nextY,
+              updatedAt: movedStamp,
+            };
+            const pNode = wsPhysicsRef.current.getNode(nodeId);
+            if (pNode) {
+              pNode.baseX = nextX;
+              pNode.baseY = nextY;
+              pNode.hx = nextX;
+              pNode.hy = nextY;
+              pNode.px = nextX;
+              pNode.py = nextY;
+              pNode.vx = 0;
+              pNode.vy = 0;
+              pNode.avoiding = false;
+            }
+            const cardEl = cardElementsRef.current.get(nodeId);
+            if (cardEl) {
+              cardEl.style.left = `${nextX}px`;
+              cardEl.style.top = `${nextY}px`;
+            }
+            localMutationSeqRef.current += 1;
+            workspaceContentRef.current = {
+              ...workspaceContentRef.current,
+              [wsId]: {
+                ...bundle,
+                nodes: bundle.nodes.map((n) => (n.id === nodeId ? movedNode : n)),
+              },
+            };
+            setWorkspaceContent((prev) => {
+              const cur = prev[wsId];
+              if (!cur) return prev;
+              return {
+                ...prev,
+                [wsId]: {
+                  ...cur,
+                  nodes: cur.nodes.map((n) => (n.id === nodeId ? movedNode : n)),
+                },
+              };
+            });
+            if (transientNewNodeIdRef.current !== nodeId) {
+              void persistNodeToStorage(movedNode);
+            }
+            return;
+          }
         }
       }
 
@@ -5879,6 +6294,7 @@ export function SpatialApp({
     clearHoveredEdgeOverlay,
     completeMagneticLink,
     disconnectEdge,
+    enterEditingNode,
     enterWorkspace,
     exitEditingNode,
     exitWorkspace,
@@ -5888,6 +6304,7 @@ export function SpatialApp({
     handleSelectionBarAction,
     handleUndoAction,
     isBoardPairConnected,
+    persistNodeToStorage,
   ]);
 
   const handleCreateNote = useCallback(() => {
@@ -6015,9 +6432,7 @@ export function SpatialApp({
         summary: deriveSummary(nextContentText || nextTitle),
         updatedAt,
       };
-      if (transientNewNodeIdRef.current === nodeId) {
-        transientNewNodeIdRef.current = null;
-      }
+      const isTransient = transientNewNodeIdRef.current === nodeId;
       localMutationSeqRef.current += 1;
       workspaceContentRef.current = {
         ...workspaceContentRef.current,
@@ -6048,7 +6463,10 @@ export function SpatialApp({
           },
         };
       });
-      void persistNodeToStorage(updatedNote);
+      // P1-5: Keep newly spawned blank note transient (0 D1 outbox push) until editing exits with real content
+      if (!isTransient) {
+        void persistNodeToStorage(updatedNote);
+      }
     },
     [persistNodeToStorage],
   );
@@ -6255,9 +6673,7 @@ export function SpatialApp({
       const bundle = workspaceContentRef.current[wsId];
       const existing = bundle?.nodes.find((n) => n.id === nodeId && n.kind === "timeline_task");
       if (!bundle || !existing || existing.kind !== "timeline_task") return;
-      if (transientNewNodeIdRef.current === nodeId) {
-        transientNewNodeIdRef.current = null;
-      }
+      const isTransient = transientNewNodeIdRef.current === nodeId;
       const updatedAt = Date.now();
       const updatedNode: CanvasNode = {
         ...existing,
@@ -6284,7 +6700,10 @@ export function SpatialApp({
           },
         };
       });
-      void persistNodeToStorage(updatedNode);
+      // P1-5: Keep newly spawned blank timeline transient until editing exits with real content
+      if (!isTransient) {
+        void persistNodeToStorage(updatedNode);
+      }
     },
     [persistNodeToStorage],
   );
@@ -6296,11 +6715,14 @@ export function SpatialApp({
       const bundle = workspaceContentRef.current[wsId];
       const existing = bundle?.nodes.find((n) => n.id === nodeId && n.kind === "table");
       if (!bundle || !existing || existing.kind !== "table") return;
-      if (transientNewNodeIdRef.current === nodeId) {
-        transientNewNodeIdRef.current = null;
-      }
       const nextTitle = patch.title ?? existing.title;
       const nextTable = patch.table ?? existing.table;
+      // P0-1: Strict 256 KiB UTF-8 + schema backstop before mutating state or persisting to storage/outbox
+      if (!isTableData(nextTable) || !isValidTableJson(JSON.stringify(nextTable))) {
+        showCanvasBanner("已达表格容量上限（最多 20 列 × 200 行，256 KiB）", true);
+        return;
+      }
+      const isTransient = transientNewNodeIdRef.current === nodeId;
       const updatedAt = Date.now();
       const updatedNode: TableNode = {
         ...existing,
@@ -6329,26 +6751,115 @@ export function SpatialApp({
           },
         };
       });
-      void persistNodeToStorage(updatedNode);
+      // P1-5: Keep newly spawned blank table transient until editing exits with real content
+      if (!isTransient) {
+        void persistNodeToStorage(updatedNode);
+      }
+    },
+    [persistNodeToStorage, showCanvasBanner],
+  );
+
+  const handleUpdateAiDraftPrompt = useCallback(
+    (nodeId: string, nextPrompt: string) => {
+      const wsId = activeWorkspaceIdRef.current;
+      if (!wsId) return;
+      const bundle = workspaceContentRef.current[wsId];
+      const existing = bundle?.nodes.find((n) => n.id === nodeId && n.kind === "ai_branch");
+      if (!bundle || !existing || existing.kind !== "ai_branch") return;
+      if (existing.aiMeta.status !== "draft") return;
+
+      const isTransient = transientNewNodeIdRef.current === nodeId;
+      const updatedAt = Date.now();
+      const updatedNode: AiBranchNode = {
+        ...existing,
+        prompt: nextPrompt,
+        title: nextPrompt,
+        summary: deriveSummary(nextPrompt),
+        updatedAt,
+      };
+      localMutationSeqRef.current += 1;
+      workspaceContentRef.current = {
+        ...workspaceContentRef.current,
+        [wsId]: {
+          ...bundle,
+          nodes: bundle.nodes.map((n) => (n.id === nodeId ? updatedNode : n)),
+        },
+      };
+      setWorkspaceContent((prev) => {
+        const cur = prev[wsId];
+        if (!cur) return prev;
+        return {
+          ...prev,
+          [wsId]: {
+            ...cur,
+            nodes: cur.nodes.map((n) => (n.id === nodeId ? updatedNode : n)),
+          },
+        };
+      });
+      if (!isTransient) {
+        void persistNodeToStorage(updatedNode);
+      }
     },
     [persistNodeToStorage],
   );
 
   const handleAbortTableStream = useCallback(
     (nodeId: string) => {
-      const coordinator = cloudRuntime.streamCoordinatorRef.current;
-      if (coordinator && coordinator.getNodeStatus(nodeId) !== null) {
-        coordinator.abort(nodeId);
-      }
-      streamEngineRef.current.abort(nodeId);
+      // P0-4: Mirror handleAbortStream generation isolation & wasSuperseded handling
+      const nextGen = (streamGenerationByNodeIdRef.current.get(nodeId) ?? 0) + 1;
+      streamGenerationByNodeIdRef.current.set(nodeId, nextGen);
+      const wasSuperseded = supersededStreamNodeIdsRef.current.delete(nodeId);
+      activeRequestIdByNodeIdRef.current.delete(nodeId);
+
       setStreamingTableNodeIds((prev) => {
         if (!prev.has(nodeId)) return prev;
         const next = new Set(prev);
         next.delete(nodeId);
         return next;
       });
+
+      const coordinator = cloudRuntime.streamCoordinatorRef.current;
+      if (coordinator && coordinator.getNodeStatus(nodeId) !== null) {
+        coordinator.abort(nodeId);
+        if (wasSuperseded) {
+          void enqueuePersist(async () => {
+            await coordinator.abortAndWait(nodeId, { skipOutbox: true });
+          });
+        }
+        return;
+      }
+
+      if (wasSuperseded && coordinator) {
+        void enqueuePersist(async () => {
+          await coordinator.abortAndWait(nodeId, { skipOutbox: true });
+        });
+      }
+
+      // P1-12: When stopping Demo MockStreamEngine table generation, persist already-streamed rows!
+      const abortedMock = streamEngineRef.current.abort(nodeId);
+      if (abortedMock) {
+        let latestTableNode: TableNode | undefined;
+        for (const bundle of Object.values(workspaceContentRef.current)) {
+          const found = bundle.nodes.find((n) => n.id === nodeId && n.kind === "table");
+          if (found && found.kind === "table") {
+            latestTableNode = found;
+            break;
+          }
+        }
+        if (
+          latestTableNode &&
+          isTableData(latestTableNode.table) &&
+          isValidTableJson(JSON.stringify(latestTableNode.table))
+        ) {
+          localMutationSeqRef.current += 1;
+          void persistNodeToStorage({
+            ...latestTableNode,
+            updatedAt: Date.now(),
+          });
+        }
+      }
     },
-    [cloudRuntime.streamCoordinatorRef],
+    [cloudRuntime.streamCoordinatorRef, enqueuePersist, persistNodeToStorage],
   );
 
   const handleGenerateTableWithAi = useCallback(
@@ -6361,12 +6872,22 @@ export function SpatialApp({
       const existing = bundle?.nodes.find((n) => n.id === nodeId && n.kind === "table");
       if (!bundle || !existing || existing.kind !== "table") return;
 
-      if (transientNewNodeIdRef.current === nodeId) {
+      const wasTransient = transientNewNodeIdRef.current === nodeId;
+      if (wasTransient) {
         transientNewNodeIdRef.current = null;
       }
 
+      // P0-4: Advance generation, abort superseded stream cleanly, clear stale error
+      const gen = (streamGenerationByNodeIdRef.current.get(nodeId) ?? 0) + 1;
+      streamGenerationByNodeIdRef.current.set(nodeId, gen);
       streamEngineRef.current.abort(nodeId);
       localMutationSeqRef.current += 1;
+      setTableAiErrorByNodeId((prev) => {
+        if (!(nodeId in prev)) return prev;
+        const next = { ...prev };
+        delete next[nodeId];
+        return next;
+      });
       setStreamingTableNodeIds((prev) => {
         const next = new Set(prev);
         next.add(nodeId);
@@ -6377,6 +6898,10 @@ export function SpatialApp({
       const coordinator = cloudRuntime.streamCoordinatorRef.current;
 
       if (activeProfile && coordinator) {
+        supersededStreamNodeIdsRef.current.add(nodeId);
+        activeRequestIdByNodeIdRef.current.delete(nodeId);
+        coordinator.abort(nodeId, { skipOutbox: true });
+
         const resolvedModel = activeProfile.defaultModel || activeProfile.name;
         const withPromptNode: TableNode = {
           ...existing,
@@ -6390,22 +6915,88 @@ export function SpatialApp({
             nodes: bundle.nodes.map((n) => (n.id === nodeId ? withPromptNode : n)),
           },
         };
+        setWorkspaceContent((prev) => {
+          const cur = prev[wsId];
+          if (!cur) return prev;
+          return {
+            ...prev,
+            [wsId]: {
+              ...cur,
+              nodes: cur.nodes.map((n) => (n.id === nodeId ? withPromptNode : n)),
+            },
+          };
+        });
+
         void enqueuePersist(async () => {
+          if (wasTransient) {
+            if (streamGenerationByNodeIdRef.current.get(nodeId) !== gen) {
+              return;
+            }
+            const alreadyStored = await storage.getEntity("nodes", nodeId);
+            if (!alreadyStored) {
+              await storage.putEntity("nodes", canvasNodeToSyncInput(withPromptNode), {
+                skipOutbox: true,
+              });
+            }
+          }
+
           await coordinator.abortAndWait(nodeId, { skipOutbox: true });
-          await storage.putEntity("nodes", canvasNodeToSyncInput(withPromptNode), {
-            skipOutbox: true,
-          });
+          if (streamGenerationByNodeIdRef.current.get(nodeId) !== gen) {
+            return;
+          }
+
+          // P0-4: Re-read latest stored node after abortAndWait and strictly verify it still exists & is a table!
+          const latestNode = await storage.getEntity("nodes", nodeId);
+          if (!latestNode || latestNode.deleted_at !== null || latestNode.kind !== "table") {
+            supersededStreamNodeIdsRef.current.delete(nodeId);
+            setStreamingTableNodeIds((prev) => {
+              if (!prev.has(nodeId)) return prev;
+              const next = new Set(prev);
+              next.delete(nodeId);
+              return next;
+            });
+            return;
+          }
+
+          await storage.putEntity(
+            "nodes",
+            {
+              ...latestNode,
+              prompt: trimmed,
+            },
+            { skipOutbox: true, now: Date.now() },
+          );
+
+          if (streamGenerationByNodeIdRef.current.get(nodeId) !== gen) {
+            return;
+          }
+
+          // P0-4: Register active requestId BEFORE awaiting startBranchStream so stale events are dropped cleanly
+          const requestId = generateStorageId("stream_req");
+          supersededStreamNodeIdsRef.current.delete(nodeId);
+          activeRequestIdByNodeIdRef.current.set(nodeId, requestId);
+
           try {
             const handle = await coordinator.startBranchStream({
               nodeId,
               profileId: activeProfile.id,
+              requestId,
               model: resolvedModel,
               prompt: trimmed,
               enableStructuredSummary: false,
             });
-            activeRequestIdByNodeIdRef.current.set(nodeId, handle.requestId);
-          } catch {
+            if (streamGenerationByNodeIdRef.current.get(nodeId) === gen) {
+              activeRequestIdByNodeIdRef.current.set(nodeId, handle.requestId);
+            }
+          } catch (err) {
+            if (streamGenerationByNodeIdRef.current.get(nodeId) !== gen) {
+              return;
+            }
+            activeRequestIdByNodeIdRef.current.delete(nodeId);
+            const message = err instanceof Error ? err.message : "启动表格生成失败";
+            setTableAiErrorByNodeId((prev) => ({ ...prev, [nodeId]: message }));
             setStreamingTableNodeIds((prev) => {
+              if (!prev.has(nodeId)) return prev;
               const next = new Set(prev);
               next.delete(nodeId);
               return next;
@@ -6416,6 +7007,7 @@ export function SpatialApp({
       }
 
       // Zero-config Demo fallback: stream realistic GFM pipe-table via MockStreamEngine!
+      supersededStreamNodeIdsRef.current.delete(nodeId);
       const mockTableMd = buildMockTableMarkdown(trimmed);
       void persistNodeToStorage({ ...existing, prompt: trimmed }, { skipOutbox: true });
       streamEngineRef.current.start(nodeId, mockTableMd, "table");
@@ -7039,21 +7631,34 @@ export function SpatialApp({
       pendingDeferredBranchEdgesRef.current.delete(nodeId);
       clearThinkingForNode(nodeId);
       openCardMenuIdsRef.current.delete(nodeId);
-      localMutationSeqRef.current += 1;
+      hoveredCardIdsRef.current.delete(nodeId);
+      focusedCardIdsRef.current.delete(nodeId);
+
+      // P0-2: Synchronously clear editingNodeId, transientNewNodeId, streamingTableNodeIds, and table errors
+      if (editingNodeIdRef.current === nodeId) {
+        editingNodeIdRef.current = null;
+        setEditingNodeId(null);
+      }
+      const isUnpersistedTransient = transientNewNodeIdRef.current === nodeId;
+      if (isUnpersistedTransient) {
+        transientNewNodeIdRef.current = null;
+      }
+      setStreamingTableNodeIds((prev) => {
+        if (!prev.has(nodeId)) return prev;
+        const next = new Set(prev);
+        next.delete(nodeId);
+        return next;
+      });
+      setTableAiErrorByNodeId((prev) => {
+        if (!(nodeId in prev)) return prev;
+        const next = { ...prev };
+        delete next[nodeId];
+        return next;
+      });
 
       const incidentEdges = bundle.edges.filter(
         (e) => e.deletedAt === null && (e.sourceNodeId === nodeId || e.targetNodeId === nodeId),
       );
-
-      const { width, height } = viewportSizeRef.current;
-      const nodeH = cardHeightsRef.current.get(nodeId) ?? targetNode.height ?? 160;
-      const centerScreen = worldToScreen(
-        wsCamRef.current,
-        targetNode.x + targetNode.width / 2,
-        targetNode.y + nodeH / 2,
-      );
-      const pillX = clamp(centerScreen.x, 48, Math.max(48, width - 48));
-      const pillY = clamp(centerScreen.y, 48, Math.max(48, height - 48));
 
       workspaceContentRef.current = {
         ...workspaceContentRef.current,
@@ -7091,6 +7696,24 @@ export function SpatialApp({
       ) {
         cancelActiveEdgeLink();
       }
+
+      // P1-5: Deleting an unpersisted transient card silently removes it in memory ONLY
+      // (NO tombstone written, NO undo stack entry, NO D1 outbox push!)
+      if (isUnpersistedTransient && incidentEdges.length === 0) {
+        return;
+      }
+
+      localMutationSeqRef.current += 1;
+
+      const { width, height } = viewportSizeRef.current;
+      const nodeH = cardHeightsRef.current.get(nodeId) ?? targetNode.height ?? 160;
+      const centerScreen = worldToScreen(
+        wsCamRef.current,
+        targetNode.x + targetNode.width / 2,
+        targetNode.y + nodeH / 2,
+      );
+      const pillX = clamp(centerScreen.x, 48, Math.max(48, width - 48));
+      const pillY = clamp(centerScreen.y, 48, Math.max(48, height - 48));
 
       const deleteNowMs = Date.now();
       // P1-3: Snapshot active streaming/queued AI cards as `aborted` with a formatted HH:MM clock
@@ -7291,7 +7914,9 @@ export function SpatialApp({
 
   const flyToWorkspaceNode = useCallback(
     (wsId: string, targetNodeId: string) => {
-      const node = workspaceContentRef.current[wsId]?.nodes.find((n) => n.id === targetNodeId);
+      const node = workspaceContentRef.current[wsId]?.nodes.find(
+        (n) => n.id === targetNodeId && n.deletedAt === null,
+      );
       if (!node) return;
       const { width, height } = viewportSizeRef.current;
       const nodeW = Math.max(200, node.width);
@@ -7333,10 +7958,11 @@ export function SpatialApp({
     },
     [syncVisibleNodeIds, triggerPulseNode],
   );
+  flyToWorkspaceNodeRef.current = flyToWorkspaceNode;
 
   const flyToAtlasWorkspace = useCallback(
     (targetWsId: string) => {
-      const ws = workspacesRef.current.find((w) => w.id === targetWsId);
+      const ws = workspacesRef.current.find((w) => w.id === targetWsId && w.deletedAt === null);
       if (!ws) return;
       const { width, height } = viewportSizeRef.current;
       const size = docCardSizesRef.current.get(ws.id);
@@ -7371,16 +7997,38 @@ export function SpatialApp({
     },
     [triggerPulseWorkspace],
   );
+  flyToAtlasWorkspaceRef.current = flyToAtlasWorkspace;
 
   const handleSelectSearchHit = useCallback(
     (hit: SearchDocumentHit) => {
+      // P1-2: Cancel any pending 220ms Home Atlas single-click timer
+      cancelAtlasPendingClick();
+      pendingSearchJumpRef.current = null;
+      pendingAtlasJumpRef.current = null;
+
       if (hit.entity === "workspace") {
+        const targetWs = workspacesRef.current.find(
+          (w) => w.id === hit.workspaceId && w.deletedAt === null,
+        );
+        if (!targetWs) return;
         if (portalRef.current.getMode() !== "atlas") {
           exitWorkspace();
+          if (portalRef.current.getMode() === "atlas") {
+            flyToAtlasWorkspace(hit.workspaceId);
+          } else {
+            pendingAtlasJumpRef.current = hit.workspaceId;
+          }
+          return;
         }
         flyToAtlasWorkspace(hit.workspaceId);
         return;
       }
+
+      // P1-3: Verify target node still exists and is NOT deleted before flying/pulsing
+      const targetNode = workspaceContentRef.current[hit.workspaceId]?.nodes.find(
+        (n) => n.id === hit.id && n.deletedAt === null,
+      );
+      if (!targetNode) return;
 
       const currentMode = portalRef.current.getMode();
       const currentWsId = activeWorkspaceIdRef.current;
@@ -7394,6 +8042,7 @@ export function SpatialApp({
         // Cross-workspace switch from another workspace: save current camera, switch cleanly, then fly & pulse
         if (currentWsId) {
           savedCamerasRef.current.set(currentWsId, { ...wsCamRef.current });
+          cleanupOrPromoteTransientNode(currentWsId);
         }
         exitEditingNode();
         hoveredCardIdsRef.current.clear();
@@ -7414,12 +8063,19 @@ export function SpatialApp({
         return;
       }
 
-      // From Atlas (or transitioning): enter target workspace cleanly, then fly to target card + two-pulse highlight
+      // P1-3: From Atlas (or transitioning): wait until portal transition finishes landing before
+      // starting cameraFlyRef + two-pulse highlight (if reducedMotion snapped immediately, fly now!)
       enterWorkspace(hit.workspaceId);
-      flyToWorkspaceNode(hit.workspaceId, hit.id);
+      if (portalRef.current.getMode() === "workspace") {
+        flyToWorkspaceNode(hit.workspaceId, hit.id);
+      } else {
+        pendingSearchJumpRef.current = { workspaceId: hit.workspaceId, nodeId: hit.id };
+      }
     },
     [
       cancelActiveEdgeLink,
+      cancelAtlasPendingClick,
+      cleanupOrPromoteTransientNode,
       clearActiveSelection,
       clearHoveredEdgeOverlay,
       clearUndoAction,
@@ -7432,9 +8088,17 @@ export function SpatialApp({
     ],
   );
 
-  const handleSearchOpenChange = useCallback((isOpen: boolean) => {
-    searchOpenRef.current = isOpen;
-  }, []);
+  const handleSearchOpenChange = useCallback(
+    (isOpen: boolean) => {
+      searchOpenRef.current = isOpen;
+      // P2-3: Clear stale edgeHotRef & highlight classes when opening SearchBar
+      if (isOpen && edgeHotRef.current) {
+        edgeHotRef.current = null;
+        clearEdgeHighlightClasses();
+      }
+    },
+    [clearEdgeHighlightClasses],
+  );
 
   const handleJumpToNode = useCallback(
     (targetNodeId: string) => {
@@ -7462,11 +8126,24 @@ export function SpatialApp({
   // Referentially stable card callbacks so React.memo prevents non-changing cards from re-rendering
   const handleSelectCard = useCallback(
     (id: string) => {
+      // P2-3: Cleanly exit card A's editing mode when selecting/clicking a control on card B
+      if (editingNodeIdRef.current !== null && editingNodeIdRef.current !== id) {
+        exitEditingNode();
+      }
       selectedNodeIdRef.current = id;
       setSelectedNodeId(id);
       syncFrozenCards(performance.now());
     },
-    [syncFrozenCards],
+    [exitEditingNode, syncFrozenCards],
+  );
+
+  const handleExitEditNode = useCallback(
+    (nodeId: string) => {
+      if (editingNodeIdRef.current === nodeId) {
+        exitEditingNode();
+      }
+    },
+    [exitEditingNode],
   );
 
   const handleCardHoverChange = useCallback(
@@ -7506,6 +8183,17 @@ export function SpatialApp({
     }
   }, []);
 
+  const cacheDocCardChildren = useCallback((wsId: string, element: HTMLDivElement) => {
+    docCardChildElsRef.current.set(wsId, {
+      frameEl: element.querySelector<HTMLElement>(".doc-card__frame"),
+      inkEl: element.querySelector<HTMLElement>(".doc-card__ink"),
+      titleEl: element.querySelector<HTMLElement>(".doc-card__title"),
+      summaryEl: element.querySelector<HTMLElement>(".doc-card__summary"),
+      metaEl: element.querySelector<HTMLElement>(".doc-card__meta"),
+      pgEl: element.querySelector<HTMLElement>(".doc-card__progress"),
+    });
+  }, []);
+
   const handleRegisterDocCard = useCallback(
     (wsId: string, element: HTMLDivElement | null) => {
       const prevEl = docCardElementsRef.current.get(wsId);
@@ -7514,15 +8202,26 @@ export function SpatialApp({
       }
       if (element) {
         docCardElementsRef.current.set(wsId, element);
+        cacheDocCardChildren(wsId, element);
         resizeObserverRef.current?.observe(element);
         measureDocCardLayout(wsId, element);
       } else {
         docCardElementsRef.current.delete(wsId);
+        docCardChildElsRef.current.delete(wsId);
         docCardSizesRef.current.delete(wsId);
       }
     },
-    [measureDocCardLayout],
+    [cacheDocCardChildren, measureDocCardLayout],
   );
+
+  // Refresh cached Atlas child DOM references outside RAF whenever summary presence or edit mode changes
+  useEffect(() => {
+    void workspaces;
+    void editingAtlasSummaryId;
+    for (const [wsId, el] of docCardElementsRef.current.entries()) {
+      cacheDocCardChildren(wsId, el);
+    }
+  }, [cacheDocCardChildren, editingAtlasSummaryId, workspaces]);
 
   const handleRegisterElement = useCallback(
     (nodeId: string, element: HTMLDivElement | null) => {
@@ -7717,6 +8416,14 @@ export function SpatialApp({
                   aria-selected={focusedAtlasId === ws.id}
                   style={{ left: `${ws.x}px`, top: `${ws.y}px` }}
                   onFocus={() => setFocusedAtlasId(ws.id)}
+                  onMouseEnter={() => {
+                    hoveredAtlasIdRef.current = ws.id;
+                  }}
+                  onMouseLeave={() => {
+                    if (hoveredAtlasIdRef.current === ws.id) {
+                      hoveredAtlasIdRef.current = null;
+                    }
+                  }}
                   onPointerDown={(e) => handleDocCardPointerDown(ws, e)}
                   onDoubleClick={(e) => {
                     if (portalRef.current.getMode() !== "atlas" || edgeLinkRef.current) {
@@ -7920,6 +8627,7 @@ export function SpatialApp({
                         availableModels={cloudRuntime.availableModels}
                         onSelect={handleSelectCard}
                         onEnterEdit={enterEditingNode}
+                        onExitEdit={handleExitEditNode}
                         onHoverChange={handleCardHoverChange}
                         onFocusChange={handleCardFocusChange}
                         onDragStart={handleCardDragStart}
@@ -7930,6 +8638,7 @@ export function SpatialApp({
                         onRetryStream={handleRetryStream}
                         onToggleCollapsed={handleToggleAiCollapsed}
                         onUpdateKeyPoints={handleUpdateAiKeyPoints}
+                        onUpdateDraftPrompt={handleUpdateAiDraftPrompt}
                         onSubmitDraftPrompt={handleResendPrompt}
                         onResendPrompt={handleResendPrompt}
                         onForkEditedPrompt={handleForkEditedPrompt}
@@ -7952,6 +8661,7 @@ export function SpatialApp({
                         dragging={draggingCardId === node.id}
                         onSelect={handleSelectCard}
                         onEnterEdit={enterEditingNode}
+                        onExitEdit={handleExitEditNode}
                         onHoverChange={handleCardHoverChange}
                         onFocusChange={handleCardFocusChange}
                         onDragStart={handleCardDragStart}
@@ -7975,6 +8685,7 @@ export function SpatialApp({
                         dragging={draggingCardId === node.id}
                         onSelect={handleSelectCard}
                         onEnterEdit={enterEditingNode}
+                        onExitEdit={handleExitEditNode}
                         onHoverChange={handleCardHoverChange}
                         onFocusChange={handleCardFocusChange}
                         onDragStart={handleCardDragStart}
@@ -8001,8 +8712,10 @@ export function SpatialApp({
                         pulsing={pulsingNodeId === node.id}
                         dragging={draggingCardId === node.id}
                         streaming={streamingTableNodeIds.has(node.id)}
+                        aiError={tableAiErrorByNodeId[node.id] ?? null}
                         onSelect={handleSelectCard}
                         onEnterEdit={enterEditingNode}
+                        onExitEdit={handleExitEditNode}
                         onHoverChange={handleCardHoverChange}
                         onFocusChange={handleCardFocusChange}
                         onDragStart={handleCardDragStart}

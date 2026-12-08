@@ -1,5 +1,6 @@
 import {
   isTableData,
+  isValidTableJson,
   serializeTableToMarkdown,
   summarizeTableData,
   TABLE_BOUNDS,
@@ -28,8 +29,10 @@ export interface TableCardProps {
   readonly pulsing?: boolean;
   readonly dragging: boolean;
   readonly streaming?: boolean;
+  readonly aiError?: string | null;
   readonly onSelect: (nodeId: string) => void;
   readonly onEnterEdit?: (nodeId: string) => void;
+  readonly onExitEdit?: (nodeId: string) => void;
   readonly onHoverChange: (nodeId: string, hovered: boolean) => void;
   readonly onFocusChange: (nodeId: string, focused: boolean) => void;
   readonly onDragStart: (nodeId: string, event: PointerEvent<HTMLElement>) => void;
@@ -86,8 +89,10 @@ export const TableCard = memo(function TableCard({
   pulsing = false,
   dragging,
   streaming = false,
+  aiError = null,
   onSelect,
   onEnterEdit,
+  onExitEdit,
   onHoverChange,
   onFocusChange,
   onDragStart,
@@ -104,13 +109,18 @@ export const TableCard = memo(function TableCard({
   const [boundsNotice, setBoundsNotice] = useState<string | null>(null);
   const menuWrapRef = useRef<HTMLDivElement | null>(null);
   const cardElRef = useRef<HTMLElement | null>(null);
+  const titleInputRef = useRef<HTMLInputElement | null>(null);
   const aiInputRef = useRef<HTMLInputElement | null>(null);
   const pendingFocusCellRef = useRef<{ rowIdx: number; colIdx: number } | null>(null);
+  const pendingFocusHeaderIdxRef = useRef<number | null>(null);
+  const pendingFocusTitleRef = useRef<boolean>(false);
+  const prevEditingRef = useRef<boolean>(false);
 
   const columns = node.table.columns;
   const rows = node.table.rows;
   const atMaxColumns = columns.length >= TABLE_BOUNDS.maxColumns;
   const atMaxRows = rows.length >= TABLE_BOUNDS.maxRows;
+  const canEditFields = editing && !streaming;
 
   useEffect(() => {
     onMenuOpenChange?.(node.id, menuOpen);
@@ -157,17 +167,52 @@ export const TableCard = memo(function TableCard({
     }
   }, []);
 
-  // Apply queued cell focus after row insertion or entering editing mode
+  const focusHeaderAt = useCallback((colIdx: number) => {
+    const el = cardElRef.current?.querySelector<HTMLInputElement>(
+      `[data-table-header="${colIdx}"]`,
+    );
+    if (el) {
+      el.focus();
+      el.select?.();
+    }
+  }, []);
+
+  // Apply queued focus (cell / header / title) or auto-focus top-left (0, 0) cell on entering edit mode (§3.4)
   useEffect(() => {
-    if (!editing || !pendingFocusCellRef.current || rows.length === 0 || columns.length === 0) {
+    const enteredEditing = editing && !prevEditingRef.current;
+    prevEditingRef.current = editing;
+    if (!editing || streaming) {
       return;
     }
-    const target = pendingFocusCellRef.current;
-    pendingFocusCellRef.current = null;
-    const clampedRow = Math.max(0, Math.min(rows.length - 1, target.rowIdx));
-    const clampedCol = Math.max(0, Math.min(columns.length - 1, target.colIdx));
-    focusCellAt(clampedRow, clampedCol);
-  }, [editing, focusCellAt, rows.length, columns.length]);
+    if (pendingFocusTitleRef.current) {
+      pendingFocusTitleRef.current = false;
+      titleInputRef.current?.focus();
+      return;
+    }
+    if (pendingFocusHeaderIdxRef.current !== null) {
+      const targetCol = pendingFocusHeaderIdxRef.current;
+      pendingFocusHeaderIdxRef.current = null;
+      if (columns.length > 0) {
+        focusHeaderAt(Math.max(0, Math.min(columns.length - 1, targetCol)));
+      }
+      return;
+    }
+    if (pendingFocusCellRef.current && rows.length > 0 && columns.length > 0) {
+      const target = pendingFocusCellRef.current;
+      pendingFocusCellRef.current = null;
+      const clampedRow = Math.max(0, Math.min(rows.length - 1, target.rowIdx));
+      const clampedCol = Math.max(0, Math.min(columns.length - 1, target.colIdx));
+      focusCellAt(clampedRow, clampedCol);
+      return;
+    }
+    if (enteredEditing) {
+      if (rows.length > 0 && columns.length > 0) {
+        focusCellAt(0, 0);
+      } else {
+        titleInputRef.current?.focus();
+      }
+    }
+  }, [editing, streaming, focusCellAt, focusHeaderAt, rows.length, columns.length]);
 
   const setArticleRef = useCallback(
     (el: HTMLElement | null) => {
@@ -179,7 +224,10 @@ export const TableCard = memo(function TableCard({
 
   const commitTableData = useCallback(
     (candidate: TableData): boolean => {
-      if (!isTableData(candidate)) {
+      if (streaming) {
+        return false;
+      }
+      if (!isTableData(candidate) || !isValidTableJson(JSON.stringify(candidate))) {
         setBoundsNotice("已达表格容量上限（最多 20 列 × 200 行，256 KiB）");
         return false;
       }
@@ -187,11 +235,12 @@ export const TableCard = memo(function TableCard({
       onUpdateTable(node.id, { table: candidate });
       return true;
     },
-    [node.id, onUpdateTable],
+    [node.id, onUpdateTable, streaming],
   );
 
   const handleUpdateHeader = useCallback(
     (colId: string, rawLabel: string) => {
+      if (streaming) return;
       const nextLabel = clampUtf16(rawLabel, TABLE_BOUNDS.maxLabelChars);
       const nextTable: TableData = {
         ...node.table,
@@ -201,11 +250,12 @@ export const TableCard = memo(function TableCard({
       };
       commitTableData(nextTable);
     },
-    [commitTableData, node.table],
+    [commitTableData, node.table, streaming],
   );
 
   const handleUpdateCell = useCallback(
     (rowId: string, colId: string, rawValue: string) => {
+      if (streaming) return;
       const nextVal = clampUtf16(rawValue, TABLE_BOUNDS.maxCellChars);
       const nextTable: TableData = {
         ...node.table,
@@ -223,11 +273,12 @@ export const TableCard = memo(function TableCard({
       };
       commitTableData(nextTable);
     },
-    [commitTableData, node.table],
+    [commitTableData, node.table, streaming],
   );
 
   const handleInsertRowAt = useCallback(
     (insertIndex: number, focusColIdx?: number): boolean => {
+      if (streaming) return false;
       if (node.table.rows.length >= TABLE_BOUNDS.maxRows) {
         setBoundsNotice(`最多 ${TABLE_BOUNDS.maxRows} 行`);
         return false;
@@ -251,22 +302,24 @@ export const TableCard = memo(function TableCard({
       }
       return ok;
     },
-    [commitTableData, node.table],
+    [commitTableData, node.table, streaming],
   );
 
   const handleDeleteRow = useCallback(
     (rowId: string) => {
+      if (streaming) return;
       const nextRows = node.table.rows.filter((row) => row.id !== rowId);
       commitTableData({
         ...node.table,
         rows: nextRows,
       });
     },
-    [commitTableData, node.table],
+    [commitTableData, node.table, streaming],
   );
 
   const handleInsertColumnAt = useCallback(
     (insertIndex: number): boolean => {
+      if (streaming) return false;
       if (node.table.columns.length >= TABLE_BOUNDS.maxColumns) {
         setBoundsNotice(`最多 ${TABLE_BOUNDS.maxColumns} 列`);
         return false;
@@ -295,12 +348,12 @@ export const TableCard = memo(function TableCard({
         rows: nextRows,
       });
     },
-    [commitTableData, node.table],
+    [commitTableData, node.table, streaming],
   );
 
   const handleDeleteColumn = useCallback(
     (colId: string) => {
-      if (node.table.columns.length <= 1) {
+      if (streaming || node.table.columns.length <= 1) {
         return;
       }
       const nextColumns = node.table.columns.filter((col) => col.id !== colId);
@@ -324,17 +377,37 @@ export const TableCard = memo(function TableCard({
         rows: nextRows,
       });
     },
-    [commitTableData, node.table],
+    [commitTableData, node.table, streaming],
   );
 
   const handleCellKeyDown = useCallback(
     (e: ReactKeyboardEvent<HTMLInputElement>, rowIdx: number, colIdx: number) => {
+      if (!editing || streaming) {
+        return;
+      }
       if (isImeComposingEvent(e)) {
         return;
       }
       if (e.key === "Escape") {
         e.stopPropagation();
+        onFocusChange(node.id, false);
         e.currentTarget.blur();
+        onExitEdit?.(node.id);
+        return;
+      }
+      if ((e.metaKey || e.ctrlKey) && e.key === "Backspace") {
+        const targetRow = rows[rowIdx];
+        if (targetRow) {
+          e.preventDefault();
+          e.stopPropagation();
+          if (rows.length > 1) {
+            pendingFocusCellRef.current = {
+              rowIdx: Math.min(rowIdx, rows.length - 2),
+              colIdx,
+            };
+          }
+          handleDeleteRow(targetRow.id);
+        }
         return;
       }
       if (e.key === "Tab") {
@@ -359,7 +432,18 @@ export const TableCard = memo(function TableCard({
         }
       }
     },
-    [columns.length, focusCellAt, handleInsertRowAt, rows.length],
+    [
+      columns.length,
+      editing,
+      focusCellAt,
+      handleDeleteRow,
+      handleInsertRowAt,
+      node.id,
+      onExitEdit,
+      onFocusChange,
+      rows,
+      streaming,
+    ],
   );
 
   const handleCopyMarkdown = useCallback(() => {
@@ -414,6 +498,15 @@ export const TableCard = memo(function TableCard({
           onDragStart(node.id, e);
         }
       }}
+      onDoubleClick={(e) => {
+        if (!editing && onEnterEdit) {
+          const targetEl = e.target as Element | null;
+          if (!targetEl?.closest("button, [data-no-drag], .popover-menu")) {
+            e.stopPropagation();
+            onEnterEdit(node.id);
+          }
+        }
+      }}
       onFocus={() => onSelect(node.id)}
     >
       <div className="card__full">
@@ -437,7 +530,18 @@ export const TableCard = memo(function TableCard({
             data-no-drag="true"
             onPointerDown={(e) => e.stopPropagation()}
           >
-            {onGenerateTableWithAi ? (
+            {streaming && !aiBarOpen && onAbortTableStream ? (
+              <button
+                type="button"
+                className="card__action-btn"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onAbortTableStream(node.id);
+                }}
+              >
+                停止
+              </button>
+            ) : onGenerateTableWithAi ? (
               <button
                 type="button"
                 className="card__action-btn"
@@ -524,28 +628,37 @@ export const TableCard = memo(function TableCard({
             />
           ) : null}
           <input
+            ref={titleInputRef}
             type="text"
             className="table-card__title-input"
             aria-label="表格标题"
             placeholder="未命名表格"
             value={node.title}
-            readOnly={!editing}
+            readOnly={!canEditFields}
+            disabled={streaming}
+            tabIndex={canEditFields ? 0 : -1}
             onFocus={() => onFocusChange(node.id, true)}
             onBlur={() => onFocusChange(node.id, false)}
             onDoubleClick={(e) => {
               if (!editing && onEnterEdit) {
                 e.stopPropagation();
+                pendingFocusTitleRef.current = true;
                 onEnterEdit(node.id);
               }
             }}
             onKeyDown={(e) => {
-              if (isImeComposingEvent(e)) return;
+              if (!editing || streaming || isImeComposingEvent(e)) return;
               if (e.key === "Escape") {
                 e.stopPropagation();
+                onFocusChange(node.id, false);
                 e.currentTarget.blur();
+                onExitEdit?.(node.id);
               }
             }}
-            onChange={(e) => onUpdateTable(node.id, { title: e.target.value })}
+            onChange={(e) => {
+              if (streaming) return;
+              onUpdateTable(node.id, { title: e.target.value });
+            }}
           />
         </div>
 
@@ -599,6 +712,12 @@ export const TableCard = memo(function TableCard({
           </div>
         ) : null}
 
+        {aiError ? (
+          <div className="table-card__error-line" role="status">
+            {aiError}
+          </div>
+        ) : null}
+
         <div className="table-card__scroll-wrap">
           <table className="table-card__table">
             <thead>
@@ -608,21 +727,43 @@ export const TableCard = memo(function TableCard({
                     key={col.id}
                     className="table-card__th"
                     style={{ textAlign: col.align ?? "left" }}
+                    onDoubleClick={(e) => {
+                      if (!editing && onEnterEdit) {
+                        e.stopPropagation();
+                        pendingFocusHeaderIdxRef.current = colIdx;
+                        onEnterEdit(node.id);
+                      }
+                    }}
                   >
                     <div className="table-card__th-inner">
                       <input
                         type="text"
                         className="table-card__header-input"
+                        data-table-header={colIdx}
                         aria-label={`列标题 ${colIdx + 1}`}
                         value={col.label}
-                        readOnly={!editing}
+                        readOnly={!canEditFields}
+                        disabled={streaming}
+                        tabIndex={canEditFields ? 0 : -1}
                         onFocus={() => onFocusChange(node.id, true)}
                         onBlur={() => onFocusChange(node.id, false)}
                         onKeyDown={(e) => {
-                          if (isImeComposingEvent(e)) return;
+                          if (!editing || streaming || isImeComposingEvent(e)) return;
                           if (e.key === "Escape") {
                             e.stopPropagation();
+                            onFocusChange(node.id, false);
                             e.currentTarget.blur();
+                            onExitEdit?.(node.id);
+                          } else if ((e.metaKey || e.ctrlKey) && e.key === "Backspace") {
+                            e.preventDefault();
+                            e.stopPropagation();
+                            if (columns.length > 1) {
+                              pendingFocusHeaderIdxRef.current = Math.max(
+                                0,
+                                Math.min(colIdx, columns.length - 2),
+                              );
+                            }
+                            handleDeleteColumn(col.id);
                           }
                         }}
                         onChange={(e) => handleUpdateHeader(col.id, e.target.value)}
@@ -634,7 +775,7 @@ export const TableCard = memo(function TableCard({
                             className="table-card__add-btn"
                             aria-label={`在第 ${colIdx + 1} 列后插入列`}
                             title="插入列"
-                            disabled={atMaxColumns}
+                            disabled={streaming || atMaxColumns}
                             onPointerDown={(e) => e.stopPropagation()}
                             onClick={(e) => {
                               e.stopPropagation();
@@ -649,6 +790,7 @@ export const TableCard = memo(function TableCard({
                               className="table-card__del-btn"
                               aria-label={`删除列 ${col.label || colIdx + 1}`}
                               title="删除列"
+                              disabled={streaming}
                               onPointerDown={(e) => e.stopPropagation()}
                               onClick={(e) => {
                                 e.stopPropagation();
@@ -690,7 +832,9 @@ export const TableCard = memo(function TableCard({
                           data-table-cell={`${rowIdx}:${colIdx}`}
                           aria-label={`第 ${rowIdx + 1} 行第 ${colIdx + 1} 列`}
                           value={cellValue}
-                          readOnly={!editing}
+                          readOnly={!canEditFields}
+                          disabled={streaming}
+                          tabIndex={canEditFields ? 0 : -1}
                           onFocus={() => onFocusChange(node.id, true)}
                           onBlur={() => onFocusChange(node.id, false)}
                           onKeyDown={(e) => handleCellKeyDown(e, rowIdx, colIdx)}
@@ -701,33 +845,36 @@ export const TableCard = memo(function TableCard({
                   })}
                   {editing ? (
                     <td className="table-card__td-actions" data-no-drag="true">
-                      <button
-                        type="button"
-                        className="table-card__add-btn"
-                        aria-label={`在第 ${rowIdx + 1} 行后插入行`}
-                        title="插入行"
-                        disabled={atMaxRows}
-                        onPointerDown={(e) => e.stopPropagation()}
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          handleInsertRowAt(rowIdx + 1, 0);
-                        }}
-                      >
-                        +
-                      </button>
-                      <button
-                        type="button"
-                        className="table-card__del-btn"
-                        aria-label={`删除第 ${rowIdx + 1} 行`}
-                        title="删除行"
-                        onPointerDown={(e) => e.stopPropagation()}
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          handleDeleteRow(row.id);
-                        }}
-                      >
-                        ×
-                      </button>
+                      <span className="table-card__row-controls">
+                        <button
+                          type="button"
+                          className="table-card__add-btn"
+                          aria-label={`在第 ${rowIdx + 1} 行后插入行`}
+                          title="插入行"
+                          disabled={streaming || atMaxRows}
+                          onPointerDown={(e) => e.stopPropagation()}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            handleInsertRowAt(rowIdx + 1, 0);
+                          }}
+                        >
+                          +
+                        </button>
+                        <button
+                          type="button"
+                          className="table-card__del-btn"
+                          aria-label={`删除第 ${rowIdx + 1} 行`}
+                          title="删除行"
+                          disabled={streaming}
+                          onPointerDown={(e) => e.stopPropagation()}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            handleDeleteRow(row.id);
+                          }}
+                        >
+                          ×
+                        </button>
+                      </span>
                     </td>
                   ) : null}
                 </tr>
@@ -755,7 +902,7 @@ export const TableCard = memo(function TableCard({
             <button
               type="button"
               className="card__action-btn"
-              disabled={atMaxRows}
+              disabled={streaming || atMaxRows}
               onClick={() => handleInsertRowAt(rows.length, 0)}
             >
               + 行
@@ -763,12 +910,16 @@ export const TableCard = memo(function TableCard({
             <button
               type="button"
               className="card__action-btn"
-              disabled={atMaxColumns}
+              disabled={streaming || atMaxColumns}
               onClick={() => handleInsertColumnAt(columns.length)}
             >
               + 列
             </button>
-            {boundsNotice ? <span className="table-card__bounds-note">{boundsNotice}</span> : null}
+            {boundsNotice ? (
+              <span className="table-card__bounds-note" role="status">
+                {boundsNotice}
+              </span>
+            ) : null}
           </div>
         ) : null}
       </div>

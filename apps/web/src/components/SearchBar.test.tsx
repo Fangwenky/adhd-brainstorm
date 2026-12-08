@@ -225,4 +225,34 @@ describe("SearchBar (v0.2-M3)", () => {
     expect(selected).toHaveLength(2);
     expect(selected[1]?.id).toBe("node-ai-1");
   });
+
+  it("[PR13 R2 P1-3] consumes outside pointerdown when closing SearchBar so it NEVER passes through to canvas/cards underneath", () => {
+    const onCanvasPointerDown = vi.fn();
+    render(
+      <div data-testid="canvas-underneath" onPointerDown={onCanvasPointerDown}>
+        <SearchBar
+          workspaces={SAMPLE_WORKSPACES}
+          nodes={SAMPLE_NODES}
+          mode="workspace"
+          activeWorkspaceId="ws-1"
+          onSelectHit={vi.fn()}
+        />
+      </div>,
+    );
+
+    const searchInput = screen.getByLabelText("搜索画布与卡片");
+    fireEvent.focus(searchInput);
+    expect(searchInput.closest(".search-bar")?.classList.contains("is-open")).toBe(true);
+
+    // Outside pointerdown closes SearchBar AND consumes the event before reaching the canvas underneath
+    const canvas = screen.getByTestId("canvas-underneath");
+    fireEvent.pointerDown(canvas, { clientX: 500, clientY: 500 });
+
+    expect(searchInput.closest(".search-bar")?.classList.contains("is-open")).toBe(false);
+    expect(onCanvasPointerDown).not.toHaveBeenCalled();
+
+    // Subsequent pointerdown when closed DOES reach the canvas normally
+    fireEvent.pointerDown(canvas, { clientX: 500, clientY: 500 });
+    expect(onCanvasPointerDown).toHaveBeenCalledTimes(1);
+  });
 });

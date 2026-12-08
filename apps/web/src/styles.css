@@ -2172,6 +2172,12 @@ body.is-edge-linking * {
   position: absolute;
   overflow: visible;
   text-overflow: clip;
+  transition: opacity 0.14s ease;
+}
+
+.doc-card.is-dot-mode .doc-card__title.is-dot-label-hidden {
+  opacity: 0;
+  pointer-events: none;
 }
 
 .doc-card__summary {
@@ -2530,6 +2536,17 @@ body.is-edge-linking * {
   color: var(--ink-4);
 }
 
+.table-card__error-line {
+  margin: 4px 0 6px;
+  padding: 6px 8px;
+  border-radius: var(--r-ctl);
+  background: var(--surface-sunken);
+  outline: 1px dashed var(--line-5);
+  outline-offset: -1px;
+  font: 400 12px / 1.4 var(--font-ui);
+  color: var(--ink-2);
+}
+
 .table-card__scroll-wrap {
   overflow-x: auto;
   margin: 4px -4px 2px;
@@ -2614,6 +2631,7 @@ body.is-edge-linking * {
   border: 0;
   border-bottom: 1px solid var(--line-2);
   white-space: nowrap;
+  vertical-align: middle;
 }
 
 .table-card__th-actions {
@@ -2621,7 +2639,7 @@ body.is-edge-linking * {
 }
 
 .table-card__col-controls,
-.table-card__td-actions {
+.table-card__row-controls {
   display: inline-flex;
   align-items: center;
   gap: 3px;
@@ -2635,8 +2653,8 @@ body.is-edge-linking * {
 
 .table-card__th:hover .table-card__col-controls,
 .table-card__th:focus-within .table-card__col-controls,
-.table-card__tr:hover .table-card__td-actions,
-.table-card__tr:focus-within .table-card__td-actions {
+.table-card__tr:hover .table-card__row-controls,
+.table-card__tr:focus-within .table-card__row-controls {
   opacity: 1;
 }
 
