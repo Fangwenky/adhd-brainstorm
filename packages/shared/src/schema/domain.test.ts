@@ -5,6 +5,7 @@ import {
   createCanvasEdge,
   createNoteNode,
   createSourceSelection,
+  createTableNode,
   createTimelineTaskItem,
   createTimelineTaskNode,
   createWorkspace,
@@ -12,10 +13,13 @@ import {
   cycleTimelineTaskStatus,
   DEFAULT_CARD_WIDTHS,
   deriveSummary,
+  isAiNodeMeta,
   isCanvasEdge,
   isCanvasNode,
   isSourceSelection,
+  isTableData,
   summarizeTimelineTasks,
+  TABLE_BOUNDS,
 } from "./domain.js";
 
 describe("shared domain schema contracts", () => {
@@ -306,5 +310,96 @@ describe("shared domain schema contracts", () => {
     expect(isCanvasEdge({ ...validEdge, sourceNodeId: "   " })).toBe(false);
     expect(isCanvasEdge({ ...validEdge, targetNodeId: "" })).toBe(false);
     expect(isCanvasEdge({ ...validEdge, createdAt: Number.NaN })).toBe(false);
+  });
+
+  it("supports v0.2 Workspace.defaultCardKind, CanvasNode.isRoot, TableNode bounds, and AiNodeMeta keyPoints/usage", () => {
+    const defaultWs = createWorkspace({ id: "ws-default", title: "Default" });
+    expect(defaultWs.defaultCardKind).toBe("ai_branch");
+
+    const tableWs = createWorkspace({
+      id: "ws-table",
+      title: "Table Default",
+      defaultCardKind: "table",
+    });
+    expect(tableWs.defaultCardKind).toBe("table");
+
+    const tableNode = createTableNode({
+      id: "tbl-1",
+      workspaceId: "ws-table",
+      title: "对比表",
+      isRoot: true,
+      table: {
+        columns: [
+          { id: "c1", label: "方案", align: "left", width: 160 },
+          { id: "c2", label: "结论", align: "right" },
+        ],
+        rows: [{ id: "r1", cells: { c1: "A", c2: "快" } }],
+      },
+    });
+    expect(tableNode.kind).toBe("table");
+    expect(tableNode.isRoot).toBe(true);
+    expect(tableNode.width).toBe(DEFAULT_CARD_WIDTHS.table);
+    expect(tableNode.summary).toBe("2 列 × 1 行");
+    expect(isCanvasNode(tableNode)).toBe(true);
+
+    // Reject oversized tables (> 20 columns, > 200 rows, oversized cell, duplicate IDs)
+    expect(
+      isTableData({
+        columns: Array.from({ length: TABLE_BOUNDS.maxColumns + 1 }, (_, i) => ({
+          id: `c-${i}`,
+          label: `C${i}`,
+        })),
+        rows: [],
+      }),
+    ).toBe(false);
+    expect(
+      isTableData({
+        columns: [{ id: "c1", label: "Col" }],
+        rows: Array.from({ length: TABLE_BOUNDS.maxRows + 1 }, (_, i) => ({
+          id: `r-${i}`,
+          cells: { c1: "x" },
+        })),
+      }),
+    ).toBe(false);
+    expect(
+      isTableData({
+        columns: [{ id: "c1", label: "Col" }],
+        rows: [{ id: "r1", cells: { c1: "x".repeat(TABLE_BOUNDS.maxCellChars + 1) } }],
+      }),
+    ).toBe(false);
+    expect(
+      isTableData({
+        columns: [
+          { id: "dup", label: "A" },
+          { id: "dup", label: "B" },
+        ],
+        rows: [],
+      }),
+    ).toBe(false);
+
+    // Validate v0.2 AiNodeMeta fields (keyPoints, keyPointsSource, usage)
+    const aiNode = createAiBranchNode({
+      id: "ai-v02",
+      workspaceId: "ws-table",
+      prompt: "Prompt",
+      aiMeta: {
+        providerId: "anthropic",
+        model: "claude-sonnet",
+        status: "completed",
+        timestampLabel: "10:18",
+        keyPoints: ["要点 1", "要点 2"],
+        keyPointsSource: "stream",
+        usage: {
+          inputTokens: 1000,
+          outputTokens: 250,
+          cacheReadInputTokens: 750,
+          cacheCreationInputTokens: 0,
+        },
+      },
+    });
+    expect(isCanvasNode(aiNode)).toBe(true);
+    expect(isAiNodeMeta(aiNode.aiMeta)).toBe(true);
+    expect(isAiNodeMeta({ ...aiNode.aiMeta, keyPointsSource: "invalid-source" })).toBe(false);
+    expect(isAiNodeMeta({ ...aiNode.aiMeta, usage: { cacheReadInputTokens: -5 } })).toBe(false);
   });
 });

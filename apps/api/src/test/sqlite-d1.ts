@@ -5,7 +5,9 @@ import { fileURLToPath } from "node:url";
 
 const CURRENT_DIR = dirname(fileURLToPath(import.meta.url));
 const INIT_MIGRATION_PATH = resolve(CURRENT_DIR, "../../../../migrations/0001_init.sql");
-const INIT_MIGRATION_SQL = readFileSync(INIT_MIGRATION_PATH, "utf8");
+const V02_MIGRATION_PATH = resolve(CURRENT_DIR, "../../../../migrations/0002_v02_schema.sql");
+export const INIT_MIGRATION_SQL = readFileSync(INIT_MIGRATION_PATH, "utf8");
+export const V02_MIGRATION_SQL = readFileSync(V02_MIGRATION_PATH, "utf8");
 
 function toPlainRow<T>(row: Record<string, unknown>): T {
   return { ...row } as T;
@@ -135,13 +137,22 @@ export interface TestD1Handle {
   close(): void;
 }
 
+export interface CreateTestD1Options {
+  /** Schema version to apply on creation (defaults to `"v0.2"` applying 0001 + 0002). */
+  readonly schemaVersion?: "v0.1" | "v0.2";
+}
+
 /**
  * Creates a fresh in-memory SQLite database backed by Node 22 `node:sqlite`, executes
- * `migrations/0001_init.sql` verbatim, and exposes a `D1Database`-compatible handle.
+ * `migrations/0001_init.sql` (and `migrations/0002_v02_schema.sql` unless `schemaVersion === "v0.1"`)
+ * verbatim, and exposes a `D1Database`-compatible handle.
  */
-export function createTestD1Database(): TestD1Handle {
+export function createTestD1Database(options: CreateTestD1Options = {}): TestD1Handle {
   const sqlite = new DatabaseSync(":memory:");
   sqlite.exec(INIT_MIGRATION_SQL);
+  if ((options.schemaVersion ?? "v0.2") === "v0.2") {
+    sqlite.exec(V02_MIGRATION_SQL);
+  }
 
   const db = {
     prepare(query: string): D1PreparedStatement {

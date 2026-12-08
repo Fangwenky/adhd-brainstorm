@@ -17,6 +17,7 @@ import {
   type LocalEntityPurgeTarget,
   type LocalSecretRecord,
   makeOutboxKey,
+  normalizeSyncEntityRecord,
   type OutboxAck,
   type OutboxEntry,
   type PurgeLocalEntitiesOptions,
@@ -169,7 +170,7 @@ export class IndexedDBStorage implements StorageAdapter {
       store.get(id) as IDBRequest<SyncEntityRecordMap[E] | undefined>,
     )) as SyncEntityRecordMap[E] | undefined;
     await idbTransactionDone(tx);
-    return result ? { ...result } : null;
+    return result ? normalizeSyncEntityRecord(entity, result) : null;
   }
 
   async listEntities<E extends SyncEntityName>(
@@ -199,7 +200,7 @@ export class IndexedDBStorage implements StorageAdapter {
     await idbTransactionDone(tx);
     const filtered = rows
       .filter((row) => filterEntityMatchesOptions(entity, row, options))
-      .map((row) => ({ ...row }));
+      .map((row) => normalizeSyncEntityRecord(entity, row));
     filtered.sort(
       (a, b) => a.created_at - b.created_at || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0),
     );
@@ -535,7 +536,10 @@ export class IndexedDBStorage implements StorageAdapter {
   ): Promise<void> {
     const db = await this.#openDb();
     const entity = conflict.entity;
-    const serverRecord = { ...conflict.serverRecord };
+    const serverRecord = normalizeSyncEntityRecord(
+      entity,
+      conflict.serverRecord as SyncEntityRecordMap[typeof entity],
+    );
     const tx = db.transaction([entity, STORE_LOCAL_OUTBOX, STORE_SYNC_META], "readwrite");
     const entityStore = tx.objectStore(entity);
     const outboxStore = tx.objectStore(STORE_LOCAL_OUTBOX);
@@ -615,7 +619,9 @@ export class IndexedDBStorage implements StorageAdapter {
             existing.client_rev !== incoming.client_rev ||
             existing.client_id !== incoming.client_id ||
             existing.deleted_at !== incoming.deleted_at;
-          entityStore.put({ ...incoming });
+          entityStore.put(
+            normalizeSyncEntityRecord(entity, incoming as SyncEntityRecordMap[typeof entity]),
+          );
           if (isStateChange) {
             appliedCount += 1;
           }
@@ -668,7 +674,10 @@ export class IndexedDBStorage implements StorageAdapter {
       snapshotByEntity.set(entity, snapshotMap);
       const records = changes[entity] as SyncEntityRecord[];
       for (const record of records) {
-        const cloned = { ...record };
+        const cloned = normalizeSyncEntityRecord(
+          entity,
+          record as SyncEntityRecordMap[typeof entity],
+        );
         entityStore.put(cloned);
         snapshotMap.set(cloned.id, cloned);
       }

@@ -10,6 +10,9 @@ import {
   isSyncPushRequest,
   isSyncPushResponse,
   isSyncSnapshotResponse,
+  isValidNodeSyncPayload,
+  isValidTableJson,
+  isValidWorkspaceSyncPayload,
   MAX_SYNC_PUSH_BATCH_SIZE,
   nextMonotonicTimestamp,
 } from "./protocol.js";
@@ -228,6 +231,66 @@ describe("sync protocol deterministic LWW & contracts", () => {
           ...baseOp.record,
           config_json: JSON.stringify(deepConfig),
         },
+      }),
+    ).toBe(false);
+  });
+
+  it("validates v0.2 workspace/node sync fields while staying backward-compatible with v0.1 payloads", () => {
+    // v0.1 payloads omitting default_card_kind, is_root, table_json pass cleanly
+    expect(isValidWorkspaceSyncPayload({ title: "Legacy Workspace" })).toBe(true);
+    expect(isValidNodeSyncPayload({ workspace_id: "ws-1", kind: "note", title: "Legacy" })).toBe(
+      true,
+    );
+
+    // v0.2 workspace default_card_kind validation
+    expect(isValidWorkspaceSyncPayload({ title: "Table WS", default_card_kind: "table" })).toBe(
+      true,
+    );
+    expect(isValidWorkspaceSyncPayload({ title: "Bad WS", default_card_kind: "kanban" })).toBe(
+      false,
+    );
+    expect(isValidWorkspaceSyncPayload({ title: "Null WS", default_card_kind: null })).toBe(false);
+
+    // v0.2 node table_json + key-presence null safety + is_root + ai_meta_json validation
+    const validTable = JSON.stringify({
+      columns: [{ id: "c1", label: "Col 1" }],
+      rows: [{ id: "r1", cells: { c1: "Value" } }],
+    });
+    expect(isValidTableJson(validTable)).toBe(true);
+    expect(
+      isValidNodeSyncPayload({
+        workspace_id: "ws-1",
+        kind: "table",
+        is_root: 1,
+        table_json: validTable,
+      }),
+    ).toBe(true);
+    // Explicit null clear on table_json is valid (and not swallowed by fallback)
+    expect(
+      isValidNodeSyncPayload({
+        workspace_id: "ws-1",
+        kind: "note",
+        table_json: null,
+        table: "ignored-when-table_json-present",
+      }),
+    ).toBe(true);
+    // Invalid is_root and invalid table_json rejected
+    expect(isValidNodeSyncPayload({ workspace_id: "ws-1", kind: "note", is_root: 2 })).toBe(false);
+    expect(isValidNodeSyncPayload({ workspace_id: "ws-1", kind: "note", is_root: null })).toBe(
+      false,
+    );
+    expect(
+      isValidNodeSyncPayload({
+        workspace_id: "ws-1",
+        kind: "table",
+        table_json: '{"columns":"not-array"}',
+      }),
+    ).toBe(false);
+    expect(
+      isValidNodeSyncPayload({
+        workspace_id: "ws-1",
+        kind: "ai_branch",
+        ai_meta_json: JSON.stringify({ keyPointsSource: "bogus" }),
       }),
     ).toBe(false);
   });

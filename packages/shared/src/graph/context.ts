@@ -1,5 +1,12 @@
 import type { ContextMessage } from "../model/adapter.js";
-import type { CanvasEdge, CanvasEdgeKind, CanvasNode, TimelineTaskNode } from "../schema/domain.js";
+import type {
+  CanvasEdge,
+  CanvasEdgeKind,
+  CanvasNode,
+  TableNode,
+  TimelineTaskNode,
+} from "../schema/domain.js";
+import { serializeTableToMarkdown } from "./convert.js";
 
 export const DEFAULT_MAX_ANCESTOR_DEPTH = 32;
 export const DEFAULT_MAX_CONTEXT_CHARS = 24_000;
@@ -154,8 +161,42 @@ function formatTimelineBody(node: TimelineTaskNode): string {
   return parts.join("\n");
 }
 
+function formatTableBody(node: TableNode): string {
+  const parts: string[] = [];
+  if (node.table.caption && node.table.caption.trim().length > 0) {
+    parts.push(node.table.caption.trim());
+  }
+  const markdownTable = serializeTableToMarkdown(node.table).trim();
+  if (markdownTable.length > 0) {
+    parts.push(markdownTable);
+  } else if (node.content.trim().length > 0) {
+    parts.push(node.content.trim());
+  } else if (node.summary.trim().length > 0) {
+    parts.push(node.summary.trim());
+  }
+  return parts.join("\n");
+}
+
+function formatReferenceHeader(node: CanvasNode): string {
+  const title = node.title.trim() || node.id;
+  if (node.kind === "table") {
+    return `[参考表格: ${title}]`;
+  }
+  return `[参考笔记/任务块: ${title}]`;
+}
+
+function resolveFullNodeBody(node: CanvasNode): string {
+  if (node.kind === "timeline_task") {
+    return formatTimelineBody(node);
+  }
+  if (node.kind === "table") {
+    return formatTableBody(node);
+  }
+  return node.content.trim();
+}
+
 function resolveNodeBody(node: CanvasNode, mode: NodeRenderMode): string {
-  const fullBody = node.kind === "timeline_task" ? formatTimelineBody(node) : node.content.trim();
+  const fullBody = resolveFullNodeBody(node);
 
   if (mode.kind === "full") {
     return fullBody;
@@ -256,10 +297,9 @@ function allocateParentExcerptMode(
     return { kind: "dropped" };
   }
 
-  // note or timeline_task parent
-  const title = node.title.trim() || node.id;
-  const headerLen = `[参考笔记/任务块: ${title}]`.length;
-  const fullBody = node.kind === "timeline_task" ? formatTimelineBody(node) : node.content.trim();
+  // note, table, or timeline_task parent
+  const headerLen = formatReferenceHeader(node).length;
+  const fullBody = resolveFullNodeBody(node);
   if (fullBody.length > 0 && budget >= headerLen + 2) {
     return { kind: "excerpt", promptMaxChars: 0, bodyMaxChars: budget - headerLen - 1 };
   }
@@ -397,11 +437,10 @@ function appendNormalTurn(
     return;
   }
 
-  // note or timeline_task ancestor
-  const title = node.title.trim() || node.id;
+  // note, table, or timeline_task ancestor
+  const header = formatReferenceHeader(node);
   const body = resolveNodeBody(node, mode);
-  const content =
-    body.length > 0 ? `[参考笔记/任务块: ${title}]\n${body}` : `[参考笔记/任务块: ${title}]`;
+  const content = body.length > 0 ? `${header}\n${body}` : header;
   messages.push({ role: "user", content });
 }
 
@@ -422,9 +461,9 @@ function formatNodeInsideBranch(node: CanvasNode, mode: NodeRenderMode): string 
     return lines.length > 0 ? lines.join("\n") : null;
   }
 
-  const title = node.title.trim() || node.id;
+  const header = formatReferenceHeader(node);
   const body = resolveNodeBody(node, mode);
-  return body.length > 0 ? `[参考笔记/任务块: ${title}]\n${body}` : `[参考笔记/任务块: ${title}]`;
+  return body.length > 0 ? `${header}\n${body}` : header;
 }
 
 function buildTargetUserMessage(targetNode: CanvasNode): ContextMessage {
@@ -440,7 +479,11 @@ function buildTargetUserMessage(targetNode: CanvasNode): ContextMessage {
   }
 
   const body =
-    targetNode.kind === "timeline_task" ? formatTimelineBody(targetNode) : targetNode.content;
+    targetNode.kind === "timeline_task"
+      ? formatTimelineBody(targetNode)
+      : targetNode.kind === "table"
+        ? formatTableBody(targetNode)
+        : targetNode.content;
   const content = body.trim().length > 0 ? body : targetNode.title;
   return { role: "user", content };
 }

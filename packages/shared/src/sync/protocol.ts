@@ -5,7 +5,15 @@ import {
   isEncryptedSecretJson,
   type ProviderSyncScope,
 } from "../model/adapter.js";
-import type { CanvasEdgeKind, CanvasNodeKind } from "../schema/domain.js";
+import {
+  AI_META_BOUNDS,
+  type CanvasEdgeKind,
+  type CanvasNodeKind,
+  isCanvasNodeKind,
+  isKeyPointsSource,
+  isStreamUsageStats,
+  isTableData,
+} from "../schema/domain.js";
 
 export const SYNC_ENTITY_NAMES = [
   "workspaces",
@@ -44,6 +52,7 @@ export interface SyncWorkspaceRecord extends SyncMetadataColumns {
   y: number;
   theme_token: string;
   pinned: number;
+  default_card_kind?: CanvasNodeKind;
   viewport_json: string;
 }
 
@@ -71,6 +80,8 @@ export interface SyncNodeRecord extends SyncMetadataColumns {
   source_selection_json: string | null;
   timeline_json: string | null;
   ai_meta_json: string | null;
+  table_json?: string | null;
+  is_root?: number;
   collapsed: number;
 }
 
@@ -332,6 +343,107 @@ export function isCloudSafeProviderProfilePayload(record: unknown): boolean {
   return true;
 }
 
+export function isValidTableJson(value: unknown): value is string {
+  if (typeof value !== "string") {
+    return false;
+  }
+  try {
+    const parsed: unknown = JSON.parse(value);
+    return isTableData(parsed);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Validates optional v0.2 fields (`keyPoints`, `keyPointsSource`, `usage`) inside an `ai_meta_json`
+ * object while staying backward-compatible with v0.1 partial payloads.
+ */
+export function isValidAiMetaV02Fields(parsed: Record<string, unknown>): boolean {
+  if ("keyPoints" in parsed && parsed.keyPoints !== undefined) {
+    if (
+      !Array.isArray(parsed.keyPoints) ||
+      parsed.keyPoints.length > AI_META_BOUNDS.maxKeyPoints ||
+      !parsed.keyPoints.every(
+        (point) => typeof point === "string" && point.length <= AI_META_BOUNDS.maxKeyPointChars,
+      )
+    ) {
+      return false;
+    }
+  }
+  if (
+    "keyPointsSource" in parsed &&
+    parsed.keyPointsSource !== undefined &&
+    !isKeyPointsSource(parsed.keyPointsSource)
+  ) {
+    return false;
+  }
+  if ("usage" in parsed && parsed.usage !== undefined && !isStreamUsageStats(parsed.usage)) {
+    return false;
+  }
+  return true;
+}
+
+export function isValidWorkspaceSyncPayload(record: unknown): boolean {
+  if (!isPlainRecord(record)) {
+    return false;
+  }
+  const rawDefaultKind =
+    "default_card_kind" in record ? record.default_card_kind : record.defaultCardKind;
+  if (rawDefaultKind !== undefined && !isCanvasNodeKind(rawDefaultKind)) {
+    return false;
+  }
+  return true;
+}
+
+export function isValidNodeSyncPayload(record: unknown): boolean {
+  if (!isPlainRecord(record)) {
+    return false;
+  }
+  if (record.kind !== undefined && !isCanvasNodeKind(record.kind)) {
+    return false;
+  }
+  const rawIsRoot = "is_root" in record ? record.is_root : record.isRoot;
+  if (
+    rawIsRoot !== undefined &&
+    typeof rawIsRoot !== "boolean" &&
+    rawIsRoot !== 0 &&
+    rawIsRoot !== 1
+  ) {
+    return false;
+  }
+  const rawTable = "table_json" in record ? record.table_json : record.table;
+  if (rawTable !== undefined && rawTable !== null) {
+    if (typeof rawTable === "string") {
+      if (!isValidTableJson(rawTable)) {
+        return false;
+      }
+    } else if (!isTableData(rawTable)) {
+      return false;
+    }
+  }
+  const rawAiMeta = "ai_meta_json" in record ? record.ai_meta_json : record.aiMeta;
+  if (rawAiMeta !== undefined && rawAiMeta !== null) {
+    if (typeof rawAiMeta === "string") {
+      try {
+        const parsed: unknown = JSON.parse(rawAiMeta);
+        if (!isPlainRecord(parsed) || !isValidAiMetaV02Fields(parsed)) {
+          return false;
+        }
+      } catch {
+        return false;
+      }
+    } else if (isPlainRecord(rawAiMeta)) {
+      if (!isValidAiMetaV02Fields(rawAiMeta)) {
+        return false;
+      }
+    } else {
+      return false;
+    }
+  }
+  return true;
+}
+
 export function isSyncOp(value: unknown): value is SyncOp {
   if (!isPlainRecord(value)) {
     return false;
@@ -345,6 +457,12 @@ export function isSyncOp(value: unknown): value is SyncOp {
     !isPositiveInteger(value.clientRev) ||
     !(value.deletedAt === null || isNonNegativeFinite(value.deletedAt))
   ) {
+    return false;
+  }
+  if (value.entity === "workspaces" && !isValidWorkspaceSyncPayload(value.record)) {
+    return false;
+  }
+  if (value.entity === "nodes" && !isValidNodeSyncPayload(value.record)) {
     return false;
   }
   if (value.entity === "provider_profiles" && !isCloudSafeProviderProfilePayload(value.record)) {

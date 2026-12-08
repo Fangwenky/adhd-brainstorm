@@ -6103,25 +6103,30 @@ export function SpatialApp({
                     );
                   }
 
-                  return (
-                    <TimelineTaskCard
-                      key={node.id}
-                      node={node}
-                      selected={selectedNodeId === node.id}
-                      dragging={draggingCardId === node.id}
-                      onSelect={handleSelectCard}
-                      onHoverChange={handleCardHoverChange}
-                      onFocusChange={handleCardFocusChange}
-                      onDragStart={handleCardDragStart}
-                      onToggleTaskStatus={handleToggleTaskStatus}
-                      onAddTask={handleAddTimelineTask}
-                      onUpdateTask={handleUpdateTimelineTask}
-                      onDeleteTask={handleDeleteTimelineTask}
-                      onDeleteNode={handleDeleteNode}
-                      onMenuOpenChange={handleCardMenuOpenChange}
-                      onRegisterElement={handleRegisterElement}
-                    />
-                  );
+                  if (node.kind === "timeline_task") {
+                    return (
+                      <TimelineTaskCard
+                        key={node.id}
+                        node={node}
+                        selected={selectedNodeId === node.id}
+                        dragging={draggingCardId === node.id}
+                        onSelect={handleSelectCard}
+                        onHoverChange={handleCardHoverChange}
+                        onFocusChange={handleCardFocusChange}
+                        onDragStart={handleCardDragStart}
+                        onToggleTaskStatus={handleToggleTaskStatus}
+                        onAddTask={handleAddTimelineTask}
+                        onUpdateTask={handleUpdateTimelineTask}
+                        onDeleteTask={handleDeleteTimelineTask}
+                        onDeleteNode={handleDeleteNode}
+                        onMenuOpenChange={handleCardMenuOpenChange}
+                        onRegisterElement={handleRegisterElement}
+                      />
+                    );
+                  }
+
+                  // TableCard UI lands in v0.2-M3; guard exhaustively for M1 compile safety.
+                  return null;
                 })
               : null}
           </div>
