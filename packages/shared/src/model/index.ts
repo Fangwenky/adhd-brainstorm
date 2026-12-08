@@ -27,3 +27,18 @@ export {
   type StreamErrorCode,
   type StreamRequest,
 } from "./adapter.js";
+export {
+  createStructuredOutputParser,
+  DEFAULT_FALLBACK_KEY_POINTS,
+  DEFAULT_MAX_KEY_POINTS,
+  extractFallbackKeyPoints,
+  parseStructuredOutput,
+  STRUCTURED_DETAIL_MARKER,
+  STRUCTURED_DETECT_MAX_CHARS,
+  STRUCTURED_OUTPUT_SYSTEM_PROMPT,
+  STRUCTURED_POINTS_MARKER,
+  type StructuredOutputParser,
+  type StructuredOutputParserOptions,
+  type StructuredOutputSnapshot,
+  type StructuredParserPhase,
+} from "./structuredOutput.js";

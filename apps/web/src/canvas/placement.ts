@@ -20,6 +20,7 @@ export const DEFAULT_MAX_VERTICAL_TRAVEL_PX = 900;
 export const CONSERVATIVE_CARD_HEIGHTS: Readonly<Record<CanvasNodeKind, number>> = {
   ai_branch: 260,
   note: 200,
+  table: 240,
   timeline_task: 240,
 };
 

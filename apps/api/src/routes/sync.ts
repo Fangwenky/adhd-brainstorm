@@ -5,9 +5,12 @@ import {
   type CanvasNodeKind,
   DEFAULT_SYNC_PULL_LIMIT,
   isAdapterKind,
+  isCanvasNodeKind,
   isCloudSafeProviderProfilePayload,
   isIncomingLwwWinner,
   isSyncOp,
+  isValidAiMetaV02Fields,
+  isValidTableJson,
   MAX_SYNC_PULL_LIMIT,
   MAX_SYNC_PUSH_BATCH_SIZE,
   SYNC_ENTITY_NAMES,
@@ -32,6 +35,7 @@ import type { AppEnv } from "../types.js";
 const VALID_NODE_KINDS: ReadonlySet<string> = new Set<CanvasNodeKind>([
   "ai_branch",
   "note",
+  "table",
   "timeline_task",
 ]);
 
@@ -136,6 +140,20 @@ function normalizeWorkspaceRow(
     return { ok: false, error: "Invalid workspace viewport_json" };
   }
 
+  const defaultCardKindRaw =
+    "default_card_kind" in rec ? rec.default_card_kind : rec.defaultCardKind;
+  let defaultCardKind: CanvasNodeKind;
+  if (defaultCardKindRaw === undefined) {
+    defaultCardKind =
+      existing?.default_card_kind !== undefined && isCanvasNodeKind(existing.default_card_kind)
+        ? existing.default_card_kind
+        : "ai_branch";
+  } else if (isCanvasNodeKind(defaultCardKindRaw)) {
+    defaultCardKind = defaultCardKindRaw;
+  } else {
+    return { ok: false, error: "Invalid workspace default_card_kind" };
+  }
+
   return {
     ok: true,
     row: {
@@ -146,6 +164,7 @@ function normalizeWorkspaceRow(
       y: asFiniteNumber(rec.y, existing?.y ?? 0),
       theme_token: asString(rec.theme_token ?? rec.themeToken, existing?.theme_token ?? "ink-mono"),
       pinned: asFlagInt(rec.pinned, existing?.pinned ?? 0),
+      default_card_kind: defaultCardKind,
       viewport_json: viewportJson,
       created_at: asFiniteNumber(
         rec.created_at ?? rec.createdAt,
@@ -272,6 +291,39 @@ function normalizeNodeRow(
   if (aiMetaJson === undefined) {
     return { ok: false, error: "Invalid node ai_meta_json" };
   }
+  if (aiMetaJson !== null) {
+    try {
+      const parsedAiMeta: unknown = JSON.parse(aiMetaJson);
+      if (!isPlainRecord(parsedAiMeta) || !isValidAiMetaV02Fields(parsedAiMeta)) {
+        return { ok: false, error: "Invalid node ai_meta_json v0.2 fields" };
+      }
+    } catch {
+      return { ok: false, error: "Invalid node ai_meta_json" };
+    }
+  }
+
+  const tableJson = asNullableJsonObjectString(
+    "table_json" in rec ? rec.table_json : rec.table,
+    existing?.table_json ?? null,
+  );
+  if (tableJson === undefined) {
+    return { ok: false, error: "Invalid node table_json" };
+  }
+  if (tableJson !== null && !isValidTableJson(tableJson)) {
+    return { ok: false, error: "Invalid node table_json: violates table schema or 20x200 bounds" };
+  }
+
+  const rawIsRoot = "is_root" in rec ? rec.is_root : rec.isRoot;
+  let isRoot: number;
+  if (rawIsRoot === undefined) {
+    isRoot = existing?.is_root === 1 ? 1 : 0;
+  } else if (typeof rawIsRoot === "boolean") {
+    isRoot = rawIsRoot ? 1 : 0;
+  } else if (rawIsRoot === 0 || rawIsRoot === 1) {
+    isRoot = rawIsRoot;
+  } else {
+    return { ok: false, error: "Invalid node is_root" };
+  }
 
   return {
     ok: true,
@@ -291,6 +343,8 @@ function normalizeNodeRow(
       source_selection_json: sourceSelectionJson,
       timeline_json: timelineJson,
       ai_meta_json: aiMetaJson,
+      table_json: tableJson,
+      is_root: isRoot,
       collapsed: asFlagInt(rec.collapsed, existing?.collapsed ?? 0),
       created_at: asFiniteNumber(
         rec.created_at ?? rec.createdAt,
@@ -454,10 +508,10 @@ function buildUpsertStatement(
       return db
         .prepare(
           `INSERT INTO workspaces (
-            id, title, summary, x, y, theme_token, pinned, viewport_json,
+            id, title, summary, x, y, theme_token, pinned, default_card_kind, viewport_json,
             created_at, updated_at, deleted_at, client_rev, client_id, seq
           )
-          SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, (SELECT last_seq + 1 FROM sync_state WHERE id = 1)
+          SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, (SELECT last_seq + 1 FROM sync_state WHERE id = 1)
           WHERE NOT EXISTS (SELECT 1 FROM sync_ops_seen WHERE op_id = ?)
           ON CONFLICT(id) DO UPDATE SET
             title = excluded.title,
@@ -466,6 +520,7 @@ function buildUpsertStatement(
             y = excluded.y,
             theme_token = excluded.theme_token,
             pinned = excluded.pinned,
+            default_card_kind = excluded.default_card_kind,
             viewport_json = excluded.viewport_json,
             created_at = excluded.created_at,
             updated_at = excluded.updated_at,
@@ -483,6 +538,7 @@ function buildUpsertStatement(
           r.y,
           r.theme_token,
           r.pinned,
+          r.default_card_kind ?? "ai_branch",
           r.viewport_json,
           r.created_at,
           r.updated_at,
@@ -536,9 +592,9 @@ function buildUpsertStatement(
           `INSERT INTO nodes (
             id, workspace_id, kind, parent_id, x, y, width, height,
             title, prompt, content, summary, source_selection_json, timeline_json, ai_meta_json,
-            collapsed, created_at, updated_at, deleted_at, client_rev, client_id, seq
+            table_json, is_root, collapsed, created_at, updated_at, deleted_at, client_rev, client_id, seq
           )
-          SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, (SELECT last_seq + 1 FROM sync_state WHERE id = 1)
+          SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, (SELECT last_seq + 1 FROM sync_state WHERE id = 1)
           WHERE NOT EXISTS (SELECT 1 FROM sync_ops_seen WHERE op_id = ?)
           ON CONFLICT(id) DO UPDATE SET
             workspace_id = excluded.workspace_id,
@@ -555,6 +611,8 @@ function buildUpsertStatement(
             source_selection_json = excluded.source_selection_json,
             timeline_json = excluded.timeline_json,
             ai_meta_json = excluded.ai_meta_json,
+            table_json = excluded.table_json,
+            is_root = excluded.is_root,
             collapsed = excluded.collapsed,
             created_at = excluded.created_at,
             updated_at = excluded.updated_at,
@@ -580,6 +638,8 @@ function buildUpsertStatement(
           r.source_selection_json,
           r.timeline_json,
           r.ai_meta_json,
+          r.table_json ?? null,
+          r.is_root === 1 ? 1 : 0,
           r.collapsed,
           r.created_at,
           r.updated_at,

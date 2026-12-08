@@ -14,6 +14,7 @@ export interface Workspace {
   y: number;
   themeToken: ThemeId;
   pinned: boolean;
+  defaultCardKind: CanvasNodeKind;
   viewport: ViewportState;
   hub: boolean;
   cardCount: number;
@@ -67,6 +68,53 @@ export interface TimelineTask {
   items: TimelineTaskItem[];
 }
 
+export type TableColumnAlign = "left" | "center" | "right";
+
+export interface TableColumn {
+  id: string;
+  label: string;
+  align?: TableColumnAlign;
+  width?: number;
+}
+
+export interface TableRow {
+  id: string;
+  /** Keyed by column.id so adding/removing/reordering columns never scrambles cells. */
+  cells: Record<string, string>;
+}
+
+export interface TableData {
+  columns: TableColumn[];
+  rows: TableRow[];
+  caption?: string;
+}
+
+export const TABLE_BOUNDS = {
+  maxColumns: 20,
+  maxRows: 200,
+  maxIdChars: 128,
+  maxLabelChars: 200,
+  maxCellChars: 2_000,
+  maxCaptionChars: 500,
+  minColumnWidth: 40,
+  maxColumnWidth: 1_200,
+  maxJsonBytes: 256 * 1024,
+} as const;
+
+export interface StreamUsageStats {
+  inputTokens?: number;
+  outputTokens?: number;
+  cacheReadInputTokens?: number;
+  cacheCreationInputTokens?: number;
+}
+
+export type KeyPointsSource = "stream" | "fallback" | "manual";
+
+export const AI_META_BOUNDS = {
+  maxKeyPoints: 20,
+  maxKeyPointChars: 500,
+} as const;
+
 export type AiNodeStatus = "draft" | "queued" | "streaming" | "completed" | "aborted" | "error";
 
 export interface AiNodeMeta {
@@ -75,10 +123,18 @@ export interface AiNodeMeta {
   status: AiNodeStatus;
   timestampLabel: string;
   error?: string;
+  errorCode?: string;
+  retryable?: boolean;
+  thinking?: string;
   completedAt?: number;
+  keyPoints?: string[];
+  keyPointsSource?: KeyPointsSource;
+  usage?: StreamUsageStats;
 }
 
-export type CanvasNodeKind = "ai_branch" | "note" | "timeline_task";
+export const CANVAS_NODE_KINDS = ["ai_branch", "note", "table", "timeline_task"] as const;
+
+export type CanvasNodeKind = (typeof CANVAS_NODE_KINDS)[number];
 
 export interface CanvasNodeBase {
   id: string;
@@ -92,10 +148,17 @@ export interface CanvasNodeBase {
   title: string;
   content: string;
   summary: string;
+  isRoot: boolean;
   collapsed: boolean;
   createdAt: number;
   updatedAt: number;
   deletedAt: number | null;
+  /** Preserved sidecar fields enabling lossless 4-kind round-trip conversions. */
+  prompt?: string;
+  sourceSelection?: SourceSelection | null;
+  aiMeta?: AiNodeMeta;
+  table?: TableData;
+  timeline?: TimelineTask;
 }
 
 export interface AiBranchNode extends CanvasNodeBase {
@@ -109,12 +172,17 @@ export interface NoteNode extends CanvasNodeBase {
   kind: "note";
 }
 
+export interface TableNode extends CanvasNodeBase {
+  kind: "table";
+  table: TableData;
+}
+
 export interface TimelineTaskNode extends CanvasNodeBase {
   kind: "timeline_task";
   timeline: TimelineTask;
 }
 
-export type CanvasNode = AiBranchNode | NoteNode | TimelineTaskNode;
+export type CanvasNode = AiBranchNode | NoteNode | TableNode | TimelineTaskNode;
 
 export type CanvasEdgeKind = "branch" | "cross_link";
 
@@ -157,6 +225,7 @@ export interface MacroGraphData {
 export const DEFAULT_CARD_WIDTHS: Readonly<Record<CanvasNodeKind, number>> = {
   ai_branch: 420,
   note: 340,
+  table: 430,
   timeline_task: 480,
 };
 
@@ -179,6 +248,10 @@ export function createWorkspace(
   }
 
   const now = input.createdAt ?? Date.now();
+  const defaultCardKind: CanvasNodeKind =
+    input.defaultCardKind !== undefined && isCanvasNodeKind(input.defaultCardKind)
+      ? input.defaultCardKind
+      : "ai_branch";
   return {
     id: input.id,
     title: input.title,
@@ -187,6 +260,7 @@ export function createWorkspace(
     y: input.y ?? 0,
     themeToken: input.themeToken ?? "paper",
     pinned: input.pinned ?? false,
+    defaultCardKind,
     viewport: {
       x: input.viewport?.x ?? 0,
       y: input.viewport?.y ?? 0,
@@ -281,12 +355,23 @@ export function createAiBranchNode(
       status: input.aiMeta?.status ?? "completed",
       timestampLabel: input.aiMeta?.timestampLabel ?? "刚刚",
       ...(input.aiMeta?.error !== undefined ? { error: input.aiMeta.error } : {}),
+      ...(input.aiMeta?.errorCode !== undefined ? { errorCode: input.aiMeta.errorCode } : {}),
+      ...(input.aiMeta?.retryable !== undefined ? { retryable: input.aiMeta.retryable } : {}),
+      ...(input.aiMeta?.thinking !== undefined ? { thinking: input.aiMeta.thinking } : {}),
       ...(input.aiMeta?.completedAt !== undefined ? { completedAt: input.aiMeta.completedAt } : {}),
+      ...(input.aiMeta?.keyPoints !== undefined ? { keyPoints: [...input.aiMeta.keyPoints] } : {}),
+      ...(input.aiMeta?.keyPointsSource !== undefined
+        ? { keyPointsSource: input.aiMeta.keyPointsSource }
+        : {}),
+      ...(input.aiMeta?.usage !== undefined ? { usage: { ...input.aiMeta.usage } } : {}),
     },
+    isRoot: input.isRoot ?? false,
     collapsed: input.collapsed ?? false,
     createdAt: now,
     updatedAt: input.updatedAt ?? now,
     deletedAt: input.deletedAt ?? null,
+    ...(input.table !== undefined ? { table: input.table } : {}),
+    ...(input.timeline !== undefined ? { timeline: input.timeline } : {}),
   };
 }
 
@@ -309,10 +394,91 @@ export function createNoteNode(
     title,
     content,
     summary: input.summary ?? deriveSummary(content || title),
+    isRoot: input.isRoot ?? false,
     collapsed: input.collapsed ?? false,
     createdAt: now,
     updatedAt: input.updatedAt ?? now,
     deletedAt: input.deletedAt ?? null,
+    ...(input.prompt !== undefined ? { prompt: input.prompt } : {}),
+    ...(input.sourceSelection !== undefined ? { sourceSelection: input.sourceSelection } : {}),
+    ...(input.aiMeta !== undefined ? { aiMeta: input.aiMeta } : {}),
+    ...(input.table !== undefined ? { table: input.table } : {}),
+    ...(input.timeline !== undefined ? { timeline: input.timeline } : {}),
+  };
+}
+
+export function summarizeTableData(table: Pick<TableData, "columns" | "rows">): string {
+  return `${table.columns.length} 列 × ${table.rows.length} 行`;
+}
+
+export function createTableData(input?: Partial<TableData>): TableData {
+  const columns: TableColumn[] =
+    input?.columns && input.columns.length > 0
+      ? input.columns.map((col) => ({
+          id: col.id,
+          label: col.label,
+          ...(col.align !== undefined ? { align: col.align } : {}),
+          ...(col.width !== undefined ? { width: col.width } : {}),
+        }))
+      : [
+          { id: "col-1", label: "列 1" },
+          { id: "col-2", label: "列 2" },
+        ];
+  const rows: TableRow[] =
+    input?.rows !== undefined
+      ? input.rows.map((row) => ({
+          id: row.id,
+          cells: { ...row.cells },
+        }))
+      : [
+          {
+            id: "row-1",
+            cells: Object.fromEntries(columns.map((col) => [col.id, ""])),
+          },
+        ];
+
+  const candidate: TableData = {
+    columns,
+    rows,
+    ...(input?.caption !== undefined ? { caption: input.caption } : {}),
+  };
+  if (!isTableData(candidate)) {
+    throw new RangeError("TableData violates schema or bounds constraints.");
+  }
+  return candidate;
+}
+
+export function createTableNode(
+  input: Pick<TableNode, "id" | "workspaceId"> &
+    Partial<Omit<TableNode, "id" | "workspaceId" | "kind" | "table">> & {
+      table?: Partial<TableData>;
+    },
+): TableNode {
+  const now = input.createdAt ?? Date.now();
+  const title = input.title ?? "表格";
+  const table = createTableData(input.table);
+  return {
+    id: input.id,
+    workspaceId: input.workspaceId,
+    kind: "table",
+    parentId: input.parentId ?? null,
+    x: input.x ?? 0,
+    y: input.y ?? 0,
+    width: clampCardWidth(input.width ?? DEFAULT_CARD_WIDTHS.table),
+    height: input.height ?? null,
+    title,
+    content: input.content ?? "",
+    summary: input.summary ?? summarizeTableData(table),
+    table,
+    isRoot: input.isRoot ?? false,
+    collapsed: input.collapsed ?? false,
+    createdAt: now,
+    updatedAt: input.updatedAt ?? now,
+    deletedAt: input.deletedAt ?? null,
+    ...(input.prompt !== undefined ? { prompt: input.prompt } : {}),
+    ...(input.sourceSelection !== undefined ? { sourceSelection: input.sourceSelection } : {}),
+    ...(input.aiMeta !== undefined ? { aiMeta: input.aiMeta } : {}),
+    ...(input.timeline !== undefined ? { timeline: input.timeline } : {}),
   };
 }
 
@@ -399,10 +565,15 @@ export function createTimelineTaskNode(
     content: input.content ?? "",
     summary: input.summary ?? summarizeTimelineTasks(timeline.items),
     timeline,
+    isRoot: input.isRoot ?? false,
     collapsed: input.collapsed ?? false,
     createdAt: now,
     updatedAt: input.updatedAt ?? now,
     deletedAt: input.deletedAt ?? null,
+    ...(input.prompt !== undefined ? { prompt: input.prompt } : {}),
+    ...(input.sourceSelection !== undefined ? { sourceSelection: input.sourceSelection } : {}),
+    ...(input.aiMeta !== undefined ? { aiMeta: input.aiMeta } : {}),
+    ...(input.table !== undefined ? { table: input.table } : {}),
   };
 }
 
@@ -439,6 +610,8 @@ export function deriveSummary(text: string, maxChars = 24): string {
   return `${compact.slice(0, maxChars - 1)}…`;
 }
 
+const VALID_CANVAS_NODE_KINDS: ReadonlySet<string> = new Set<CanvasNodeKind>(CANVAS_NODE_KINDS);
+
 const VALID_AI_NODE_STATUSES: ReadonlySet<string> = new Set<AiNodeStatus>([
   "draft",
   "queued",
@@ -446,6 +619,18 @@ const VALID_AI_NODE_STATUSES: ReadonlySet<string> = new Set<AiNodeStatus>([
   "completed",
   "aborted",
   "error",
+]);
+
+const VALID_KEY_POINTS_SOURCES: ReadonlySet<string> = new Set<KeyPointsSource>([
+  "stream",
+  "fallback",
+  "manual",
+]);
+
+const VALID_TABLE_ALIGNS: ReadonlySet<string> = new Set<TableColumnAlign>([
+  "left",
+  "center",
+  "right",
 ]);
 
 const VALID_TIMELINE_STATUSES: ReadonlySet<string> = new Set<TimelineTaskStatus>([
@@ -468,14 +653,46 @@ function isFiniteNumber(value: unknown): value is number {
   return typeof value === "number" && Number.isFinite(value);
 }
 
+function isNonNegativeFinite(value: unknown): value is number {
+  return isFiniteNumber(value) && value >= 0;
+}
+
 function isNonEmptyString(value: unknown): value is string {
   return typeof value === "string" && value.trim().length > 0;
 }
 
-function isAiNodeMeta(value: unknown): value is AiNodeMeta {
+export function isCanvasNodeKind(value: unknown): value is CanvasNodeKind {
+  return typeof value === "string" && VALID_CANVAS_NODE_KINDS.has(value);
+}
+
+export function isKeyPointsSource(value: unknown): value is KeyPointsSource {
+  return typeof value === "string" && VALID_KEY_POINTS_SOURCES.has(value);
+}
+
+export function isStreamUsageStats(value: unknown): value is StreamUsageStats {
   if (!isPlainRecord(value)) {
     return false;
   }
+  return (
+    (value.inputTokens === undefined || isNonNegativeFinite(value.inputTokens)) &&
+    (value.outputTokens === undefined || isNonNegativeFinite(value.outputTokens)) &&
+    (value.cacheReadInputTokens === undefined || isNonNegativeFinite(value.cacheReadInputTokens)) &&
+    (value.cacheCreationInputTokens === undefined ||
+      isNonNegativeFinite(value.cacheCreationInputTokens))
+  );
+}
+
+export function isAiNodeMeta(value: unknown): value is AiNodeMeta {
+  if (!isPlainRecord(value)) {
+    return false;
+  }
+  const keyPointsValid =
+    value.keyPoints === undefined ||
+    (Array.isArray(value.keyPoints) &&
+      value.keyPoints.length <= AI_META_BOUNDS.maxKeyPoints &&
+      value.keyPoints.every(
+        (point) => typeof point === "string" && point.length <= AI_META_BOUNDS.maxKeyPointChars,
+      ));
   return (
     typeof value.providerId === "string" &&
     typeof value.model === "string" &&
@@ -483,8 +700,113 @@ function isAiNodeMeta(value: unknown): value is AiNodeMeta {
     VALID_AI_NODE_STATUSES.has(value.status) &&
     typeof value.timestampLabel === "string" &&
     (value.error === undefined || typeof value.error === "string") &&
-    (value.completedAt === undefined || isFiniteNumber(value.completedAt))
+    (value.errorCode === undefined || typeof value.errorCode === "string") &&
+    (value.retryable === undefined || typeof value.retryable === "boolean") &&
+    (value.thinking === undefined || typeof value.thinking === "string") &&
+    (value.completedAt === undefined || isFiniteNumber(value.completedAt)) &&
+    keyPointsValid &&
+    (value.keyPointsSource === undefined || isKeyPointsSource(value.keyPointsSource)) &&
+    (value.usage === undefined || isStreamUsageStats(value.usage))
   );
+}
+
+const FORBIDDEN_TABLE_COLUMN_IDS: ReadonlySet<string> = new Set([
+  "__proto__",
+  "constructor",
+  "prototype",
+]);
+
+function isSafeTableColumnId(id: string): boolean {
+  return (
+    id.trim().length > 0 &&
+    id.length <= TABLE_BOUNDS.maxIdChars &&
+    !FORBIDDEN_TABLE_COLUMN_IDS.has(id) &&
+    !(id in Object.prototype)
+  );
+}
+
+export function isTableColumn(value: unknown): value is TableColumn {
+  if (!isPlainRecord(value)) {
+    return false;
+  }
+  return (
+    typeof value.id === "string" &&
+    isSafeTableColumnId(value.id) &&
+    typeof value.label === "string" &&
+    value.label.length <= TABLE_BOUNDS.maxLabelChars &&
+    (value.align === undefined ||
+      (typeof value.align === "string" && VALID_TABLE_ALIGNS.has(value.align))) &&
+    (value.width === undefined ||
+      (isFiniteNumber(value.width) &&
+        value.width >= TABLE_BOUNDS.minColumnWidth &&
+        value.width <= TABLE_BOUNDS.maxColumnWidth))
+  );
+}
+
+export function isTableRow(value: unknown): value is TableRow {
+  if (!isPlainRecord(value)) {
+    return false;
+  }
+  if (!isNonEmptyString(value.id) || value.id.length > TABLE_BOUNDS.maxIdChars) {
+    return false;
+  }
+  if (!isPlainRecord(value.cells)) {
+    return false;
+  }
+  const entries = Object.entries(value.cells);
+  if (entries.length > TABLE_BOUNDS.maxColumns) {
+    return false;
+  }
+  for (const [colId, cellValue] of entries) {
+    if (
+      !isSafeTableColumnId(colId) ||
+      typeof cellValue !== "string" ||
+      cellValue.length > TABLE_BOUNDS.maxCellChars
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+export function isTableData(value: unknown): value is TableData {
+  if (!isPlainRecord(value)) {
+    return false;
+  }
+  if (!Array.isArray(value.columns) || !Array.isArray(value.rows)) {
+    return false;
+  }
+  if (value.columns.length > TABLE_BOUNDS.maxColumns || value.rows.length > TABLE_BOUNDS.maxRows) {
+    return false;
+  }
+  if (
+    value.caption !== undefined &&
+    (typeof value.caption !== "string" || value.caption.length > TABLE_BOUNDS.maxCaptionChars)
+  ) {
+    return false;
+  }
+
+  const columnIds = new Set<string>();
+  for (const col of value.columns) {
+    if (!isTableColumn(col) || columnIds.has(col.id)) {
+      return false;
+    }
+    columnIds.add(col.id);
+  }
+
+  const rowIds = new Set<string>();
+  for (const row of value.rows) {
+    if (!isTableRow(row) || rowIds.has(row.id)) {
+      return false;
+    }
+    for (const colId of Object.keys(row.cells)) {
+      if (!columnIds.has(colId)) {
+        return false;
+      }
+    }
+    rowIds.add(row.id);
+  }
+  return true;
 }
 
 function isTimelineTaskItem(value: unknown): value is TimelineTaskItem {
@@ -559,12 +881,28 @@ export function isCanvasNode(value: unknown): value is CanvasNode {
     typeof value.title === "string" &&
     typeof value.content === "string" &&
     typeof value.summary === "string" &&
+    typeof value.isRoot === "boolean" &&
     typeof value.collapsed === "boolean" &&
     isFiniteNumber(value.createdAt) &&
     isFiniteNumber(value.updatedAt) &&
     (value.deletedAt === null || isFiniteNumber(value.deletedAt));
 
   if (!baseValid) {
+    return false;
+  }
+
+  // Validate optional sidecar fields whenever present so lossless round-trip nodes stay well-formed.
+  const optionalSidecarsValid =
+    (value.prompt === undefined || typeof value.prompt === "string") &&
+    (value.sourceSelection === undefined ||
+      value.sourceSelection === null ||
+      (isSourceSelection(value.sourceSelection) &&
+        value.sourceSelection.sourceNodeId === value.parentId)) &&
+    (value.aiMeta === undefined || isAiNodeMeta(value.aiMeta)) &&
+    (value.table === undefined || isTableData(value.table)) &&
+    (value.timeline === undefined || isTimelineTask(value.timeline));
+
+  if (!optionalSidecarsValid) {
     return false;
   }
 
@@ -577,6 +915,9 @@ export function isCanvasNode(value: unknown): value is CanvasNode {
   }
   if (value.kind === "note") {
     return true;
+  }
+  if (value.kind === "table") {
+    return isTableData(value.table);
   }
   if (value.kind === "timeline_task") {
     return isTimelineTask(value.timeline);

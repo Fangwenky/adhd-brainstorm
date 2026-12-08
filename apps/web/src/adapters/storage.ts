@@ -1,18 +1,25 @@
 import {
+  AI_META_BOUNDS,
   type AiNodeMeta,
   type CanvasEdge,
   type CanvasNode,
   compareLwwStamp,
   containsPlaintextSecretField,
+  createTableData,
   deriveSummary,
+  isCanvasNodeKind,
   isCloudSafeProviderProfile,
   isCloudSafeProviderProfilePayload,
   isEncryptedSecretJson,
   isForbiddenSecretKey,
+  isKeyPointsSource,
   isSourceSelection,
+  isStreamUsageStats,
+  isTableData,
   nextMonotonicTimestamp,
   type ProviderProfile,
   type SourceSelection,
+  type StreamUsageStats,
   SYNC_ENTITY_NAMES,
   type SyncConflict,
   type SyncEdgeRecord,
@@ -24,6 +31,9 @@ import {
   type SyncNodeRecord,
   type SyncOp,
   type SyncProviderProfileRecord,
+  type SyncWorkspaceRecord,
+  summarizeTableData,
+  type TableData,
   type TimelineTask,
 } from "@adhd-brainstorm/shared";
 
@@ -440,6 +450,30 @@ export function isEligibleForCloudOutbox<E extends SyncEntityName>(
   return true;
 }
 
+export function normalizeSyncEntityRecord<E extends SyncEntityName>(
+  entity: E,
+  record: SyncEntityRecordMap[E],
+): SyncEntityRecordMap[E] {
+  if (entity === "workspaces") {
+    const ws = record as SyncWorkspaceRecord;
+    return {
+      ...ws,
+      default_card_kind: isCanvasNodeKind(ws.default_card_kind)
+        ? ws.default_card_kind
+        : "ai_branch",
+    } as SyncEntityRecordMap[E];
+  }
+  if (entity === "nodes") {
+    const node = record as SyncNodeRecord;
+    return {
+      ...node,
+      is_root: node.is_root === 1 ? 1 : 0,
+      table_json: typeof node.table_json === "string" ? node.table_json : null,
+    } as SyncEntityRecordMap[E];
+  }
+  return { ...record };
+}
+
 function isPositiveFiniteTimestamp(value: unknown): value is number {
   return typeof value === "number" && Number.isFinite(value) && value > 0;
 }
@@ -469,14 +503,15 @@ export function prepareLocalEntityWrite<E extends SyncEntityName>(
   // Hard tombstone non-resurrection invariant: a lagging non-deleted local write must NEVER
   // overwrite or resurrect a locally deleted entity or clobber its pending delete outbox entry.
   if (existingDeletedAt !== null && requestedDeletedAt === null) {
-    const preservedTombstone = (
-      existing !== undefined && existing.deleted_at !== null
+    const preservedTombstone = normalizeSyncEntityRecord(
+      entity,
+      (existing !== undefined && existing.deleted_at !== null
         ? { ...existing }
         : {
             ...(existingOutbox?.record ?? existing),
             deleted_at: existingDeletedAt,
-          }
-    ) as SyncEntityRecordMap[E];
+          }) as SyncEntityRecordMap[E],
+    );
     return {
       record: preservedTombstone,
       outboxEntry: null,
@@ -509,6 +544,32 @@ export function prepareLocalEntityWrite<E extends SyncEntityName>(
 
   let record = {
     ...input,
+    ...(entity === "workspaces"
+      ? {
+          default_card_kind:
+            "default_card_kind" in input && isCanvasNodeKind(input.default_card_kind)
+              ? input.default_card_kind
+              : isCanvasNodeKind((existing as SyncWorkspaceRecord | undefined)?.default_card_kind)
+                ? ((existing as SyncWorkspaceRecord).default_card_kind ?? "ai_branch")
+                : "ai_branch",
+        }
+      : {}),
+    ...(entity === "nodes"
+      ? {
+          is_root:
+            "is_root" in input && input.is_root !== undefined
+              ? input.is_root === 1
+                ? 1
+                : 0
+              : (existing as SyncNodeRecord | undefined)?.is_root === 1
+                ? 1
+                : 0,
+          table_json:
+            "table_json" in input
+              ? (input.table_json ?? null)
+              : ((existing as SyncNodeRecord | undefined)?.table_json ?? null),
+        }
+      : {}),
     created_at: createdAt,
     updated_at: updatedAt,
     deleted_at: deletedAt,
@@ -711,10 +772,7 @@ export interface StoredAiNodeMeta extends AiNodeMeta {
   errorCode?: string;
   retryable?: boolean;
   thinking?: string;
-  usage?: {
-    inputTokens?: number;
-    outputTokens?: number;
-  };
+  usage?: StreamUsageStats;
 }
 
 export function parseStoredAiNodeMeta(aiMetaJson: string | null): StoredAiNodeMeta {
@@ -744,15 +802,41 @@ export function parseStoredAiNodeMeta(aiMetaJson: string | null): StoredAiNodeMe
         : "draft";
 
     const usageObj = isPlainRecord(parsed.usage) ? parsed.usage : undefined;
-    const usage = usageObj
+    const candidateUsage: StreamUsageStats | undefined = usageObj
       ? {
-          ...(typeof usageObj.inputTokens === "number"
+          ...(typeof usageObj.inputTokens === "number" && Number.isFinite(usageObj.inputTokens)
             ? { inputTokens: usageObj.inputTokens }
             : {}),
-          ...(typeof usageObj.outputTokens === "number"
+          ...(typeof usageObj.outputTokens === "number" && Number.isFinite(usageObj.outputTokens)
             ? { outputTokens: usageObj.outputTokens }
             : {}),
+          ...(typeof usageObj.cacheReadInputTokens === "number" &&
+          Number.isFinite(usageObj.cacheReadInputTokens)
+            ? { cacheReadInputTokens: usageObj.cacheReadInputTokens }
+            : {}),
+          ...(typeof usageObj.cacheCreationInputTokens === "number" &&
+          Number.isFinite(usageObj.cacheCreationInputTokens)
+            ? { cacheCreationInputTokens: usageObj.cacheCreationInputTokens }
+            : {}),
         }
+      : undefined;
+    const usage =
+      candidateUsage && Object.keys(candidateUsage).length > 0 && isStreamUsageStats(candidateUsage)
+        ? candidateUsage
+        : undefined;
+
+    const keyPoints =
+      Array.isArray(parsed.keyPoints) &&
+      parsed.keyPoints.length <= AI_META_BOUNDS.maxKeyPoints &&
+      parsed.keyPoints.every(
+        (point): point is string =>
+          typeof point === "string" && point.length <= AI_META_BOUNDS.maxKeyPointChars,
+      )
+        ? [...parsed.keyPoints]
+        : undefined;
+
+    const keyPointsSource = isKeyPointsSource(parsed.keyPointsSource)
+      ? parsed.keyPointsSource
       : undefined;
 
     return {
@@ -765,10 +849,24 @@ export function parseStoredAiNodeMeta(aiMetaJson: string | null): StoredAiNodeMe
       ...(typeof parsed.retryable === "boolean" ? { retryable: parsed.retryable } : {}),
       ...(typeof parsed.thinking === "string" ? { thinking: parsed.thinking } : {}),
       ...(typeof parsed.completedAt === "number" ? { completedAt: parsed.completedAt } : {}),
+      ...(keyPoints !== undefined ? { keyPoints } : {}),
+      ...(keyPointsSource !== undefined ? { keyPointsSource } : {}),
       ...(usage ? { usage } : {}),
     };
   } catch {
     return defaults;
+  }
+}
+
+function parseOptionalTableJson(raw: string | null | undefined): TableData | undefined {
+  if (typeof raw !== "string" || raw.trim().length === 0) {
+    return undefined;
+  }
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    return isTableData(parsed) ? parsed : undefined;
+  } catch {
+    return undefined;
   }
 }
 
@@ -851,6 +949,50 @@ export function resolveHydratedTimestampLabel(
 }
 
 export function syncNodeRecordToCanvasNode(record: SyncNodeRecord): CanvasNode {
+  const parsedSelection = parseSourceSelectionJson(record.source_selection_json);
+  const validSelection =
+    parsedSelection !== null && parsedSelection.sourceNodeId === record.parent_id
+      ? parsedSelection
+      : null;
+  const parsedTable = parseOptionalTableJson(record.table_json);
+  const parsedTimeline =
+    record.timeline_json !== null
+      ? parseTimelineJson(record.timeline_json, record.title, record.created_at)
+      : undefined;
+  const parsedAiMeta =
+    record.ai_meta_json !== null ? parseStoredAiNodeMeta(record.ai_meta_json) : undefined;
+
+  const toDomainAiMeta = (meta: StoredAiNodeMeta): AiNodeMeta => {
+    const timestampLabel = resolveHydratedTimestampLabel(
+      meta.status,
+      meta.timestampLabel,
+      meta.completedAt,
+      record.updated_at,
+    );
+    return {
+      providerId: meta.providerId,
+      model: meta.model,
+      status: meta.status,
+      timestampLabel,
+      ...(meta.error !== undefined ? { error: meta.error } : {}),
+      ...(meta.errorCode !== undefined ? { errorCode: meta.errorCode } : {}),
+      ...(meta.retryable !== undefined ? { retryable: meta.retryable } : {}),
+      ...(meta.thinking !== undefined ? { thinking: meta.thinking } : {}),
+      ...(meta.completedAt !== undefined ? { completedAt: meta.completedAt } : {}),
+      ...(meta.keyPoints !== undefined ? { keyPoints: meta.keyPoints } : {}),
+      ...(meta.keyPointsSource !== undefined ? { keyPointsSource: meta.keyPointsSource } : {}),
+      ...(meta.usage !== undefined ? { usage: meta.usage } : {}),
+    };
+  };
+
+  const sidecars = {
+    ...(record.prompt.length > 0 ? { prompt: record.prompt } : {}),
+    ...(validSelection !== null ? { sourceSelection: validSelection } : {}),
+    ...(parsedAiMeta !== undefined ? { aiMeta: toDomainAiMeta(parsedAiMeta) } : {}),
+    ...(parsedTable !== undefined ? { table: parsedTable } : {}),
+    ...(parsedTimeline !== undefined ? { timeline: parsedTimeline } : {}),
+  };
+
   const base = {
     id: record.id,
     workspaceId: record.workspace_id,
@@ -862,6 +1004,7 @@ export function syncNodeRecordToCanvasNode(record: SyncNodeRecord): CanvasNode {
     title: record.title,
     content: record.content,
     summary: record.summary || deriveSummary(record.content || record.prompt || record.title),
+    isRoot: record.is_root === 1,
     collapsed: record.collapsed !== 0,
     createdAt: record.created_at,
     updatedAt: record.updated_at,
@@ -869,39 +1012,41 @@ export function syncNodeRecordToCanvasNode(record: SyncNodeRecord): CanvasNode {
   };
 
   if (record.kind === "ai_branch") {
-    const meta = parseStoredAiNodeMeta(record.ai_meta_json);
-    const timestampLabel = resolveHydratedTimestampLabel(
-      meta.status,
-      meta.timestampLabel,
-      meta.completedAt,
-      record.updated_at,
-    );
+    const meta = parsedAiMeta ?? parseStoredAiNodeMeta(record.ai_meta_json);
     return {
       ...base,
+      ...sidecars,
       kind: "ai_branch",
       prompt: record.prompt,
-      sourceSelection: parseSourceSelectionJson(record.source_selection_json),
-      aiMeta: {
-        providerId: meta.providerId,
-        model: meta.model,
-        status: meta.status,
-        timestampLabel,
-        ...(meta.error !== undefined ? { error: meta.error } : {}),
-        ...(meta.completedAt !== undefined ? { completedAt: meta.completedAt } : {}),
-      },
+      sourceSelection: validSelection,
+      aiMeta: toDomainAiMeta(meta),
+    };
+  }
+
+  if (record.kind === "table") {
+    const table = parsedTable ?? createTableData();
+    return {
+      ...base,
+      ...sidecars,
+      kind: "table",
+      summary: record.summary || summarizeTableData(table),
+      table,
     };
   }
 
   if (record.kind === "timeline_task") {
     return {
       ...base,
+      ...sidecars,
       kind: "timeline_task",
-      timeline: parseTimelineJson(record.timeline_json, record.title, record.created_at),
+      timeline:
+        parsedTimeline ?? parseTimelineJson(record.timeline_json, record.title, record.created_at),
     };
   }
 
   return {
     ...base,
+    ...sidecars,
     kind: "note",
   };
 }

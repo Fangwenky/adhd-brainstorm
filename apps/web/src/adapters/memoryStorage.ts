@@ -16,6 +16,7 @@ import {
   type LocalEntityPurgeTarget,
   type LocalSecretRecord,
   makeOutboxKey,
+  normalizeSyncEntityRecord,
   type OutboxAck,
   type OutboxEntry,
   type PurgeLocalEntitiesOptions,
@@ -67,7 +68,7 @@ export class MemoryStorage implements StorageAdapter {
     id: string,
   ): Promise<SyncEntityRecordMap[E] | null> {
     const found = this.#entities[entity].get(id);
-    return found ? { ...found } : null;
+    return found ? normalizeSyncEntityRecord(entity, found) : null;
   }
 
   async listEntities<E extends SyncEntityName>(
@@ -77,7 +78,7 @@ export class MemoryStorage implements StorageAdapter {
     const out: SyncEntityRecordMap[E][] = [];
     for (const record of this.#entities[entity].values()) {
       if (filterEntityMatchesOptions(entity, record, options)) {
-        out.push({ ...record });
+        out.push(normalizeSyncEntityRecord(entity, record));
       }
     }
     out.sort((a, b) => a.created_at - b.created_at || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
@@ -97,7 +98,7 @@ export class MemoryStorage implements StorageAdapter {
       const existingRecord = existing ?? existingOutbox?.record;
       if (existingRecord !== undefined) {
         return {
-          record: { ...existingRecord },
+          record: normalizeSyncEntityRecord(entity, existingRecord),
           outboxEntry: null,
           skipped: true,
         };
@@ -240,7 +241,10 @@ export class MemoryStorage implements StorageAdapter {
     const sliced = limit !== undefined ? entries.slice(0, Math.max(0, limit)) : entries;
     return sliced.map((entry) => ({
       ...entry,
-      record: { ...entry.record },
+      record: normalizeSyncEntityRecord(
+        entry.entity,
+        entry.record as SyncEntityRecordMap[typeof entry.entity],
+      ),
     }));
   }
 
@@ -284,7 +288,10 @@ export class MemoryStorage implements StorageAdapter {
     sentEntry?: Pick<OutboxEntry, "opId" | "entity" | "id" | "updatedAt" | "clientRev">,
   ): Promise<void> {
     const entity = conflict.entity;
-    const serverRecord = { ...conflict.serverRecord };
+    const serverRecord = normalizeSyncEntityRecord(
+      entity,
+      conflict.serverRecord as SyncEntityRecordMap[typeof entity],
+    );
     const key = makeOutboxKey(entity, serverRecord.id);
     const currentOutbox = this.#outbox.get(key);
     const table = this.#entities[entity] as Map<string, SyncEntityRecord>;
@@ -345,7 +352,10 @@ export class MemoryStorage implements StorageAdapter {
             existing.client_rev !== incoming.client_rev ||
             existing.client_id !== incoming.client_id ||
             existing.deleted_at !== incoming.deleted_at;
-          table.set(incoming.id, { ...incoming });
+          table.set(
+            incoming.id,
+            normalizeSyncEntityRecord(entity, incoming as SyncEntityRecordMap[typeof entity]),
+          );
           if (isStateChange) {
             appliedCount += 1;
           }
@@ -382,7 +392,10 @@ export class MemoryStorage implements StorageAdapter {
       table.clear();
       const records = changes[entity] as SyncEntityRecord[];
       for (const record of records) {
-        table.set(record.id, { ...record });
+        table.set(
+          record.id,
+          normalizeSyncEntityRecord(entity, record as SyncEntityRecordMap[typeof entity]),
+        );
       }
     }
 
@@ -396,7 +409,13 @@ export class MemoryStorage implements StorageAdapter {
       const table = this.#entities[entry.entity] as Map<string, SyncEntityRecord>;
       const snapshotRow = table.get(entry.id);
       if (shouldOverlayOutboxOnSnapshot(entry, snapshotRow, this.#syncMeta.clientId)) {
-        table.set(entry.id, { ...entry.record });
+        table.set(
+          entry.id,
+          normalizeSyncEntityRecord(
+            entry.entity,
+            entry.record as SyncEntityRecordMap[typeof entry.entity],
+          ),
+        );
       } else {
         this.#outbox.delete(key);
       }

@@ -1,10 +1,11 @@
-import type {
-  AiBranchNode,
-  CanvasEdge,
-  CanvasNode,
-  TimelineTaskItem,
-  Workspace,
-  WorkspaceLink,
+import {
+  type AiBranchNode,
+  type CanvasEdge,
+  type CanvasNode,
+  serializeTableToMarkdown,
+  type TimelineTaskItem,
+  type Workspace,
+  type WorkspaceLink,
 } from "@adhd-brainstorm/shared";
 
 const MAX_MARKDOWN_FILENAME_BASE_LENGTH = 120;
@@ -320,6 +321,27 @@ function renderWorkspaceMarkdownBody(
         }
       }
       sections.push(noteLines.join("\n"));
+      continue;
+    }
+
+    if (node.kind === "table") {
+      const tableTitle = flattenSingleLine(node.title) || "表格";
+      const tableLines = [`${hSection} 表格：${tableTitle}`];
+      const renderedTable = serializeTableToMarkdown(node.table).trim();
+      if (renderedTable.length > 0) {
+        tableLines.push("", renderedTable);
+      }
+      if (nodeCrossLinks.length > 0) {
+        tableLines.push("");
+        for (const link of nodeCrossLinks) {
+          const target = nodeById.get(link.targetNodeId);
+          const targetLabel = target ? getNodeDisplayLabel(target) : link.targetNodeId;
+          const cleanLabel = flattenSingleLine(link.label);
+          const suffix = cleanLabel.length > 0 ? `（${cleanLabel}）` : "";
+          tableLines.push(`- 跨分支关联：[[${targetLabel}]]${suffix}`);
+        }
+      }
+      sections.push(tableLines.join("\n"));
       continue;
     }
 

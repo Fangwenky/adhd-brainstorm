@@ -1,6 +1,12 @@
 import {
+  convertNodeKind,
+  createAiBranchNode,
+  createSourceSelection,
+  createTableNode,
   createTimelineTaskItem,
+  createWorkspace,
   type SyncNodeRecord,
+  type SyncWorkspaceRecord,
   type TimelineTaskNode,
 } from "@adhd-brainstorm/shared";
 import { describe, expect, it, vi } from "vitest";
@@ -14,9 +20,11 @@ import {
 import { createDemoDataset, DEMO_SEED_TIMESTAMP } from "../data/demoDataset.js";
 import {
   canvasNodeToSyncInput,
+  loadSpatialStateFromStorage,
   migrateLegacyDemoSatellites,
   resetDemoDatasetInStorage,
   seedDemoDatasetIntoStorage,
+  workspaceToSyncInput,
 } from "./spatialPersistence.js";
 
 describe("spatialPersistence demo seed LWW, insert-if-absent, tombstone safety, and hydration", () => {
@@ -1026,5 +1034,377 @@ describe("spatialPersistence demo seed LWW, insert-if-absent, tombstone safety, 
 
       await storage.close();
     }
+  });
+
+  it("normalizes legacy v0.1 records on read without wiping storage and round-trips v0.2 table/isRoot/defaultCardKind/aiMeta", async () => {
+    const storage = new MemoryStorage({ clientId: "v02-compat-client", now: () => 5000 });
+
+    // Simulate legacy v0.1 remote records missing default_card_kind, is_root, and table_json
+    const legacyWs: SyncWorkspaceRecord = {
+      id: "ws-legacy-v01",
+      title: "旧版画布",
+      summary: "历史数据",
+      x: 10,
+      y: 20,
+      theme_token: "paper",
+      pinned: 0,
+      viewport_json: '{"x":0,"y":0,"zoom":0.8}',
+      created_at: 1000,
+      updated_at: 1000,
+      deleted_at: null,
+      client_rev: 1,
+      client_id: "old-client",
+      seq: 5,
+    };
+    const legacyNode: SyncNodeRecord = {
+      id: "node-legacy-v01",
+      workspace_id: "ws-legacy-v01",
+      kind: "note",
+      parent_id: null,
+      x: 0,
+      y: 0,
+      width: 340,
+      height: null,
+      title: "旧笔记",
+      prompt: "",
+      content: "旧内容",
+      summary: "旧内容",
+      source_selection_json: null,
+      timeline_json: null,
+      ai_meta_json: null,
+      collapsed: 0,
+      created_at: 1100,
+      updated_at: 1100,
+      deleted_at: null,
+      client_rev: 1,
+      client_id: "old-client",
+      seq: 6,
+    };
+
+    await storage.applyRemoteChanges({
+      workspaces: [legacyWs],
+      nodes: [legacyNode],
+    });
+
+    const readWs = await storage.getEntity("workspaces", "ws-legacy-v01");
+    expect(readWs?.default_card_kind).toBe("ai_branch");
+    const readNode = await storage.getEntity("nodes", "node-legacy-v01");
+    expect(readNode?.is_root).toBe(0);
+    expect(readNode?.table_json).toBeNull();
+
+    // Write v0.2 entities: workspace with defaultCardKind="table", rooted TableNode, and AI node with keyPoints + cache usage
+    const v02Ws = createWorkspace({
+      id: "ws-v02",
+      title: "v0.2 表格画布",
+      defaultCardKind: "table",
+      createdAt: 2000,
+      updatedAt: 2000,
+    });
+    const v02Table = createTableNode({
+      id: "node-v02-table",
+      workspaceId: "ws-v02",
+      title: "方案表",
+      isRoot: true,
+      table: {
+        columns: [
+          { id: "c1", label: "维度" },
+          { id: "c2", label: "结论", align: "right" },
+        ],
+        rows: [{ id: "r1", cells: { c1: "兼容", c2: "无损" } }],
+      },
+      createdAt: 2100,
+      updatedAt: 2100,
+    });
+    const v02Ai = createAiBranchNode({
+      id: "node-v02-ai",
+      workspaceId: "ws-v02",
+      prompt: "总结",
+      content: "完整正文",
+      isRoot: true,
+      collapsed: true,
+      aiMeta: {
+        providerId: "anthropic",
+        model: "claude-sonnet",
+        status: "completed",
+        timestampLabel: "10:18",
+        keyPoints: ["要点 1", "要点 2"],
+        keyPointsSource: "stream",
+        usage: {
+          inputTokens: 1000,
+          outputTokens: 300,
+          cacheReadInputTokens: 800,
+          cacheCreationInputTokens: 0,
+        },
+      },
+      createdAt: 2200,
+      updatedAt: 2200,
+    });
+
+    await storage.putEntity("workspaces", workspaceToSyncInput(v02Ws));
+    await storage.putEntity("nodes", canvasNodeToSyncInput(v02Table));
+    await storage.putEntity("nodes", canvasNodeToSyncInput(v02Ai));
+
+    const hydrated = await loadSpatialStateFromStorage(storage);
+    const loadedLegacyWs = hydrated.workspaces.find((w) => w.id === "ws-legacy-v01");
+    expect(loadedLegacyWs?.defaultCardKind).toBe("ai_branch");
+    const loadedV02Ws = hydrated.workspaces.find((w) => w.id === "ws-v02");
+    expect(loadedV02Ws?.defaultCardKind).toBe("table");
+
+    const loadedNodes = hydrated.workspaceContent["ws-v02"]?.nodes ?? [];
+    const loadedTable = loadedNodes.find((n) => n.id === "node-v02-table");
+    expect(loadedTable?.kind).toBe("table");
+    expect(loadedTable?.isRoot).toBe(true);
+    if (loadedTable?.kind === "table") {
+      expect(loadedTable.table).toEqual(v02Table.table);
+    }
+
+    const loadedAi = loadedNodes.find((n) => n.id === "node-v02-ai");
+    expect(loadedAi?.kind).toBe("ai_branch");
+    expect(loadedAi?.isRoot).toBe(true);
+    expect(loadedAi?.collapsed).toBe(true);
+    if (loadedAi?.kind === "ai_branch") {
+      expect(loadedAi.aiMeta.keyPoints).toEqual(["要点 1", "要点 2"]);
+      expect(loadedAi.aiMeta.keyPointsSource).toBe("stream");
+      expect(loadedAi.aiMeta.usage).toEqual({
+        inputTokens: 1000,
+        outputTokens: 300,
+        cacheReadInputTokens: 800,
+        cacheCreationInputTokens: 0,
+      });
+    }
+  });
+
+  it("[PR11 R2 P2-5/P2-1] normalizes bare legacy v0.1 IndexedDB records read-only (0 write tx, 0 outbox, untouched updated_at) and round-trips ai_branch -> note -> reload -> ai_branch sidecars losslessly", async () => {
+    const stores = new Map<
+      string,
+      { keyPath: string; rows: Map<string, Record<string, unknown>> }
+    >();
+    let readwriteTxCount = 0;
+    let entityPutCount = 0;
+
+    const makeReq = <T>(getValue: () => T) => {
+      const req: Record<string, unknown> = { result: undefined, error: null };
+      queueMicrotask(() => {
+        req.result = getValue();
+        (req.onsuccess as (() => void) | undefined)?.();
+      });
+      return req as unknown as IDBRequest<T>;
+    };
+
+    const fakeFactory = {
+      open: () => {
+        const openReq: Record<string, unknown> = { result: undefined, error: null };
+        queueMicrotask(() => {
+          const db = {
+            objectStoreNames: { contains: (name: string) => stores.has(name) },
+            createObjectStore: (name: string, opts: { keyPath: string }) => {
+              if (!stores.has(name)) {
+                stores.set(name, { keyPath: opts.keyPath, rows: new Map() });
+              }
+              return { createIndex: () => ({}) };
+            },
+            transaction: (_names: string[], mode?: string) => {
+              if (mode === "readwrite") {
+                readwriteTxCount += 1;
+              }
+              const tx: Record<string, unknown> = {
+                oncomplete: null,
+                onerror: null,
+                onabort: null,
+                error: null,
+                abort: () => {
+                  queueMicrotask(() => (tx.onabort as (() => void) | undefined)?.());
+                },
+                objectStore: (storeName: string) => {
+                  const store = stores.get(storeName);
+                  if (!store) throw new Error(`Missing store ${storeName}`);
+                  const keyPath = store.keyPath;
+                  return {
+                    indexNames: { contains: () => false },
+                    get: (key: string) => makeReq(() => store.rows.get(key)),
+                    getAll: () => makeReq(() => Array.from(store.rows.values())),
+                    count: () => makeReq(() => store.rows.size),
+                    put: (value: Record<string, unknown>) => {
+                      entityPutCount += 1;
+                      const key = String(value[keyPath]);
+                      store.rows.set(key, { ...value });
+                      return makeReq(() => key);
+                    },
+                    delete: (key: string) => {
+                      store.rows.delete(key);
+                      return makeReq(() => undefined);
+                    },
+                    clear: () => {
+                      store.rows.clear();
+                      return makeReq(() => undefined);
+                    },
+                  };
+                },
+              };
+              setTimeout(() => (tx.oncomplete as (() => void) | undefined)?.(), 0);
+              return tx;
+            },
+            close: () => {},
+          };
+          openReq.result = db;
+          if (stores.size === 0) {
+            (openReq.onupgradeneeded as (() => void) | undefined)?.();
+          }
+          (openReq.onsuccess as (() => void) | undefined)?.();
+        });
+        return openReq as unknown as IDBOpenDBRequest;
+      },
+    } as unknown as IDBFactory;
+
+    const idbStorage = new IndexedDBStorage({
+      indexedDB: fakeFactory,
+      clientId: "v01-readonly-check",
+      now: () => 9_999_999,
+    });
+
+    // Open DB once to create object stores, then inject BARE legacy v0.1 rows directly into IDB stores
+    // (omitting default_card_kind, is_root, table_json completely — mimicking pre-v0.2 browser storage!)
+    await idbStorage.listEntities("workspaces");
+    const bareV01WsUpdatedAt = 1_700_000_001_000;
+    const bareV01NodeUpdatedAt = 1_700_000_002_000;
+
+    stores.get("workspaces")?.rows.set("ws-bare-v01", {
+      id: "ws-bare-v01",
+      title: "原生 v0.1 画布",
+      summary: "旧摘要",
+      x: 0,
+      y: 0,
+      theme_token: "paper",
+      pinned: 0,
+      viewport_json: '{"x":0,"y":0,"zoom":0.8}',
+      created_at: bareV01WsUpdatedAt,
+      updated_at: bareV01WsUpdatedAt,
+      deleted_at: null,
+      client_rev: 1,
+      client_id: "old-device",
+      seq: 12,
+    });
+    stores.get("nodes")?.rows.set("node-bare-v01", {
+      id: "node-bare-v01",
+      workspace_id: "ws-bare-v01",
+      kind: "note",
+      parent_id: null,
+      x: 10,
+      y: 20,
+      width: 340,
+      height: null,
+      title: "原生 v0.1 笔记",
+      prompt: "",
+      content: "内容",
+      summary: "内容",
+      source_selection_json: null,
+      timeline_json: null,
+      ai_meta_json: null,
+      collapsed: 0,
+      created_at: bareV01NodeUpdatedAt,
+      updated_at: bareV01NodeUpdatedAt,
+      deleted_at: null,
+      client_rev: 1,
+      client_id: "old-device",
+      seq: 13,
+    });
+
+    readwriteTxCount = 0;
+    entityPutCount = 0;
+
+    // 1. Read-only hydration & direct entity reads MUST produce 0 write transactions, 0 outbox entries, and untouched updated_at!
+    const wsRead = await idbStorage.getEntity("workspaces", "ws-bare-v01");
+    const nodeRead = await idbStorage.getEntity("nodes", "node-bare-v01");
+    const hydratedV01 = await loadSpatialStateFromStorage(idbStorage);
+
+    expect(readwriteTxCount).toBe(0);
+    expect(entityPutCount).toBe(0);
+    expect(await idbStorage.countOutbox()).toBe(0);
+    expect(wsRead?.default_card_kind).toBe("ai_branch");
+    expect(wsRead?.updated_at).toBe(bareV01WsUpdatedAt);
+    expect(nodeRead?.is_root).toBe(0);
+    expect(nodeRead?.table_json).toBeNull();
+    expect(nodeRead?.updated_at).toBe(bareV01NodeUpdatedAt);
+    expect(hydratedV01.workspaces[0]?.defaultCardKind).toBe("ai_branch");
+    expect(hydratedV01.workspaceContent["ws-bare-v01"]?.nodes[0]?.isRoot).toBe(false);
+    // Underlying raw IDB row updated_at was NEVER modified!
+    expect(stores.get("workspaces")?.rows.get("ws-bare-v01")?.updated_at).toBe(bareV01WsUpdatedAt);
+    expect(stores.get("nodes")?.rows.get("node-bare-v01")?.updated_at).toBe(bareV01NodeUpdatedAt);
+
+    // 2. onlyIfAbsent return branch ALSO normalizes bare legacy v0.1 records
+    const skippedAttempt = await idbStorage.putEntity(
+      "nodes",
+      canvasNodeToSyncInput(
+        createTableNode({ id: "node-bare-v01", workspaceId: "ws-bare-v01", title: "Ignored" }),
+      ),
+      { onlyIfAbsent: true, skipOutbox: true },
+    );
+    expect(skippedAttempt.skipped).toBe(true);
+    expect(skippedAttempt.record.is_root).toBe(0);
+    expect(skippedAttempt.record.table_json).toBeNull();
+
+    // 3. [P2-5/P2-1] ai_branch -> note (with extraAiMeta) -> storage reload -> ai_branch lossless sidecar round-trip!
+    const parentNote = createTableNode({
+      id: "parent-root",
+      workspaceId: "ws-bare-v01",
+      title: "父卡片",
+      isRoot: true,
+    });
+    const originalAi = createAiBranchNode({
+      id: "ai-sidecar-rt",
+      workspaceId: "ws-bare-v01",
+      parentId: "parent-root",
+      sourceSelection: createSourceSelection({
+        sourceNodeId: "parent-root",
+        quote: "多巴胺信号",
+        startOffset: 0,
+        endOffset: 5,
+      }),
+      prompt: "如何设计低阻力启动？",
+      content: "把第一步缩小到 2 分钟并立即给视觉反馈。",
+      isRoot: false,
+      aiMeta: {
+        providerId: "anthropic",
+        model: "claude-sonnet",
+        status: "completed",
+        timestampLabel: "11:20",
+        keyPoints: ["缩小到 2 分钟", "即时视觉反馈"],
+        keyPointsSource: "stream",
+        usage: { inputTokens: 900, outputTokens: 210, cacheReadInputTokens: 700 },
+      },
+      createdAt: 3000,
+      updatedAt: 3000,
+    });
+
+    const convertedToNote = convertNodeKind(originalAi, "note", { now: 4000 });
+    await idbStorage.putEntity("nodes", canvasNodeToSyncInput(parentNote));
+    await idbStorage.putEntity(
+      "nodes",
+      canvasNodeToSyncInput(convertedToNote, { thinking: "内部推理链摘要" }),
+    );
+
+    // Reload completely from storage
+    const reloaded = await loadSpatialStateFromStorage(idbStorage);
+    const reloadedNote = reloaded.workspaceContent["ws-bare-v01"]?.nodes.find(
+      (n) => n.id === "ai-sidecar-rt",
+    );
+    expect(reloadedNote?.kind).toBe("note");
+    expect(reloadedNote?.aiMeta?.thinking).toBe("内部推理链摘要");
+    expect(reloadedNote?.aiMeta?.keyPoints).toEqual(["缩小到 2 分钟", "即时视觉反馈"]);
+    expect(reloadedNote?.sourceSelection).toEqual(originalAi.sourceSelection);
+
+    // Convert back to ai_branch after reload -> 100% lossless!
+    if (!reloadedNote) {
+      throw new Error("Expected reloaded note node");
+    }
+    const restoredAi = convertNodeKind(reloadedNote, "ai_branch", { now: 5000 });
+    expect(restoredAi.prompt).toBe(originalAi.prompt);
+    expect(restoredAi.content).toBe(originalAi.content);
+    expect(restoredAi.sourceSelection).toEqual(originalAi.sourceSelection);
+    expect(restoredAi.aiMeta.keyPoints).toEqual(originalAi.aiMeta.keyPoints);
+    expect(restoredAi.aiMeta.usage).toEqual(originalAi.aiMeta.usage);
+    expect(restoredAi.aiMeta.thinking).toBe("内部推理链摘要");
+
+    await idbStorage.close();
   });
 });

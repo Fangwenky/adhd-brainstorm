@@ -3,6 +3,7 @@ import {
   type CanvasNode,
   createWorkspace,
   createWorkspaceLink,
+  isCanvasNodeKind,
   isThemeId,
   MOTION_TOKENS,
   type ProviderProfile,
@@ -59,6 +60,7 @@ export function workspaceToSyncInput(ws: Workspace): SyncEntityWriteInput<"works
     y: ws.y,
     theme_token: ws.themeToken,
     pinned: ws.pinned ? 1 : 0,
+    default_card_kind: ws.defaultCardKind,
     viewport_json: JSON.stringify({
       x: ws.viewport.x,
       y: ws.viewport.y,
@@ -111,6 +113,9 @@ export function syncWorkspaceToDomain(
     y: record.y,
     themeToken: isThemeId(record.theme_token) ? record.theme_token : "paper",
     pinned: record.pinned !== 0,
+    defaultCardKind: isCanvasNodeKind(record.default_card_kind)
+      ? record.default_card_kind
+      : "ai_branch",
     viewport,
     hub,
     cardCount: Math.max(0, activeNodeCount),
@@ -155,78 +160,74 @@ export function canvasNodeToSyncInput(
   node: CanvasNode,
   extraAiMeta?: Partial<StoredAiNodeMeta>,
 ): SyncEntityWriteInput<"nodes"> {
-  if (node.kind === "ai_branch") {
-    const aiMeta: StoredAiNodeMeta = {
-      ...node.aiMeta,
-      ...(extraAiMeta ?? {}),
-    };
-    return {
-      id: node.id,
-      workspace_id: node.workspaceId,
-      kind: "ai_branch",
-      parent_id: node.parentId,
-      x: node.x,
-      y: node.y,
-      width: node.width,
-      height: node.height,
-      title: node.title,
-      prompt: node.prompt,
-      content: node.content,
-      summary: node.summary,
-      source_selection_json: node.sourceSelection ? JSON.stringify(node.sourceSelection) : null,
-      timeline_json: null,
-      ai_meta_json: JSON.stringify(aiMeta),
-      collapsed: node.collapsed ? 1 : 0,
-      created_at: node.createdAt,
-      updated_at: node.updatedAt,
-      deleted_at: node.deletedAt,
-    };
-  }
+  const validSourceSelection =
+    node.sourceSelection && node.sourceSelection.sourceNodeId === node.parentId
+      ? node.sourceSelection
+      : null;
 
-  if (node.kind === "timeline_task") {
-    return {
-      id: node.id,
-      workspace_id: node.workspaceId,
-      kind: "timeline_task",
-      parent_id: node.parentId,
-      x: node.x,
-      y: node.y,
-      width: node.width,
-      height: node.height,
-      title: node.title,
-      prompt: "",
-      content: node.content,
-      summary: node.summary,
-      source_selection_json: null,
-      timeline_json: JSON.stringify(node.timeline),
-      ai_meta_json: null,
-      collapsed: node.collapsed ? 1 : 0,
-      created_at: node.createdAt,
-      updated_at: node.updatedAt,
-      deleted_at: node.deletedAt,
-    };
-  }
+  const mergedSidecarAiMeta: StoredAiNodeMeta | undefined =
+    node.aiMeta !== undefined
+      ? {
+          ...node.aiMeta,
+          ...(extraAiMeta ?? {}),
+        }
+      : undefined;
 
-  return {
+  const baseSync = {
     id: node.id,
     workspace_id: node.workspaceId,
-    kind: "note",
     parent_id: node.parentId,
     x: node.x,
     y: node.y,
     width: node.width,
     height: node.height,
     title: node.title,
-    prompt: "",
+    prompt: node.prompt ?? "",
     content: node.content,
     summary: node.summary,
-    source_selection_json: null,
-    timeline_json: null,
-    ai_meta_json: null,
+    source_selection_json: validSourceSelection ? JSON.stringify(validSourceSelection) : null,
+    timeline_json: node.timeline !== undefined ? JSON.stringify(node.timeline) : null,
+    ai_meta_json: mergedSidecarAiMeta !== undefined ? JSON.stringify(mergedSidecarAiMeta) : null,
+    table_json: node.table !== undefined ? JSON.stringify(node.table) : null,
+    is_root: node.isRoot ? 1 : 0,
     collapsed: node.collapsed ? 1 : 0,
     created_at: node.createdAt,
     updated_at: node.updatedAt,
     deleted_at: node.deletedAt,
+  };
+
+  if (node.kind === "ai_branch") {
+    const aiMeta: StoredAiNodeMeta = mergedSidecarAiMeta ?? {
+      ...node.aiMeta,
+      ...(extraAiMeta ?? {}),
+    };
+    return {
+      ...baseSync,
+      kind: "ai_branch",
+      prompt: node.prompt,
+      ai_meta_json: JSON.stringify(aiMeta),
+    };
+  }
+
+  if (node.kind === "table") {
+    return {
+      ...baseSync,
+      kind: "table",
+      table_json: JSON.stringify(node.table),
+    };
+  }
+
+  if (node.kind === "timeline_task") {
+    return {
+      ...baseSync,
+      kind: "timeline_task",
+      timeline_json: JSON.stringify(node.timeline),
+    };
+  }
+
+  return {
+    ...baseSync,
+    kind: "note",
   };
 }
 

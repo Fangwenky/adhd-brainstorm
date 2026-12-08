@@ -6,6 +6,7 @@ import {
   createCanvasEdge,
   createNoteNode,
   createSourceSelection,
+  createTableNode,
   createTimelineTaskItem,
   createTimelineTaskNode,
 } from "../schema/domain.js";
@@ -681,5 +682,130 @@ describe("buildPromptMessages", () => {
         expect(msg.content.length).toBeLessThanOrEqual(shortMid.content.length);
       }
     }
+  });
+
+  it("serializes TableNode ancestors as GFM Markdown tables and strictly obeys maxContextChars", () => {
+    const tableParent = createTableNode({
+      id: "n-table",
+      workspaceId: "ws-1",
+      title: "学习策略对比",
+      table: {
+        columns: [
+          { id: "c1", label: "策略" },
+          { id: "c2", label: "效果说明" },
+        ],
+        rows: [
+          { id: "r1", cells: { c1: "小块化", c2: "降低启动阻力，每 10 分钟可见正反馈" } },
+          { id: "r2", cells: { c1: "换媒介", c2: "纸笔与屏幕交替制造新奇刺激" } },
+        ],
+      },
+      createdAt: 100,
+    });
+    const followUp = createAiBranchNode({
+      id: "n-followup",
+      workspaceId: "ws-1",
+      parentId: "n-table",
+      prompt: "基于上表给出今天下午的执行顺序",
+      createdAt: 200,
+    });
+    const edge = createCanvasEdge({
+      id: "e-table-followup",
+      workspaceId: "ws-1",
+      sourceNodeId: "n-table",
+      targetNodeId: "n-followup",
+      kind: "branch",
+    });
+
+    const fullMessages = buildPromptMessages(
+      { nodes: [tableParent, followUp], edges: [edge] },
+      "n-followup",
+    );
+    expect(fullMessages).toHaveLength(2);
+    expect(fullMessages[0]?.role).toBe("user");
+    expect(fullMessages[0]?.content).toContain("[参考表格: 学习策略对比]");
+    expect(fullMessages[0]?.content).toContain("| 策略 | 效果说明 |");
+    expect(fullMessages[0]?.content).toContain("| 小块化 | 降低启动阻力，每 10 分钟可见正反馈 |");
+    expect(fullMessages[1]?.content).toBe("基于上表给出今天下午的执行顺序");
+
+    // Large TableNode ancestor under tight maxContextChars MUST stay strictly <= maxContextChars
+    const hugeTable = createTableNode({
+      id: "n-huge-table",
+      workspaceId: "ws-1",
+      title: "超大数据对照表",
+      table: {
+        columns: [
+          { id: "c1", label: "指标" },
+          { id: "c2", label: "详情" },
+        ],
+        rows: Array.from({ length: 40 }, (_, i) => ({
+          id: `r-${i}`,
+          cells: { c1: `项 ${i}`, c2: `详细说明内容_${"数据".repeat(20)}_${i}` },
+        })),
+      },
+      createdAt: 100,
+    });
+    const targetFromHuge = createAiBranchNode({
+      id: "n-huge-target",
+      workspaceId: "ws-1",
+      parentId: "n-huge-table",
+      prompt: "提炼前三条结论",
+      createdAt: 200,
+    });
+    const hugeEdge = createCanvasEdge({
+      id: "e-huge",
+      workspaceId: "ws-1",
+      sourceNodeId: "n-huge-table",
+      targetNodeId: "n-huge-target",
+      kind: "branch",
+    });
+
+    for (const budget of [60, 140, 300]) {
+      const trimmed = buildPromptMessages(
+        { nodes: [hugeTable, targetFromHuge], edges: [hugeEdge] },
+        "n-huge-target",
+        { maxContextChars: budget },
+      );
+      const totalChars = trimmed.reduce((sum, msg) => sum + msg.content.length, 0);
+      expect(totalChars, `table budget ${budget}`).toBeLessThanOrEqual(budget);
+      expect(trimmed[trimmed.length - 1]?.content).toBe("提炼前三条结论");
+    }
+  });
+
+  it("[PR11 R2 P2-2] sanitizes CRLF/newlines in TableNode title and caption headings", () => {
+    const tableWithNewlines = createTableNode({
+      id: "n-tbl-nl",
+      workspaceId: "ws-1",
+      title: "表格标题\r\n注入行",
+      table: {
+        columns: [{ id: "c1", label: "项" }],
+        rows: [{ id: "r1", cells: { c1: "值" } }],
+        caption: "表注第一行\r\n表注第二行",
+      },
+      createdAt: 100,
+    });
+    const target = createAiBranchNode({
+      id: "n-nl-target",
+      workspaceId: "ws-1",
+      parentId: "n-tbl-nl",
+      prompt: "继续",
+      createdAt: 200,
+    });
+    const edge = createCanvasEdge({
+      id: "e-nl",
+      workspaceId: "ws-1",
+      sourceNodeId: "n-tbl-nl",
+      targetNodeId: "n-nl-target",
+      kind: "branch",
+    });
+
+    const messages = buildPromptMessages(
+      { nodes: [tableWithNewlines, target], edges: [edge] },
+      "n-nl-target",
+    );
+    const refContent = messages[0]?.content ?? "";
+    const lines = refContent.split("\n");
+    expect(lines[0]).toBe("[参考表格: 表格标题 注入行]");
+    expect(lines[1]).toBe("表注第一行 表注第二行");
+    expect(refContent).not.toContain("\r");
   });
 });
