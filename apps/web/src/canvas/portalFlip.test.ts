@@ -261,6 +261,33 @@ describe("PortalFlipController", () => {
     expect(vis.portalClipPath.includes("NaN")).toBe(false);
     expect(vis.transformOrigin.includes("NaN")).toBe(false);
   });
+
+  it("expands rounded-rect inset clip-path from document card with zero pause when Zoom-to-Dive commits (Spec §3.1 & §7 #9)", () => {
+    const controller = new PortalFlipController();
+    controller.startEnter("ws-hub-0", 1000, { initialVelocity: 2, skipPress: true });
+    expect(controller.isPressActive()).toBe(false);
+    expect(controller.getVelocity()).toBe(2);
+
+    // First frame immediately advances progress (zero press pause!)
+    controller.step(1 / 60, 1016.67);
+    expect(controller.getProgress()).toBeGreaterThan(0.03);
+
+    const cardRect = { x: 420, y: 280, w: 180, h: 64, r: 24 };
+    const vis = controller.computeVisualState(510, 312, 12, 1280, 800, cardRect);
+    expect(vis.portalClipPath).toMatch(
+      /^inset\([\d.]+px [\d.]+px [\d.]+px [\d.]+px round [\d.]+px\)$/,
+    );
+
+    let now = 1016.67;
+    for (let i = 0; i < 60 && controller.getMode() !== "workspace"; i += 1) {
+      now += 16.67;
+      controller.step(1 / 60, now);
+    }
+    expect(controller.getMode()).toBe("workspace");
+    expect(controller.computeVisualState(510, 312, 12, 1280, 800, cardRect).clearTransforms).toBe(
+      true,
+    );
+  });
 });
 
 describe("OverPullController rubber spring (k=260, c=32)", () => {

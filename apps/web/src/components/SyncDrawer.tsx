@@ -30,6 +30,19 @@ export interface SyncDrawerProps {
   readonly onSyncNow: () => Promise<SyncNowResult>;
 }
 
+function isImeComposingEvent(e: {
+  readonly isComposing?: boolean;
+  readonly keyCode?: number;
+  readonly nativeEvent?: { readonly isComposing?: boolean; readonly keyCode?: number };
+}): boolean {
+  return Boolean(
+    e.isComposing ||
+      e.nativeEvent?.isComposing ||
+      e.keyCode === 229 ||
+      e.nativeEvent?.keyCode === 229,
+  );
+}
+
 function formatSyncStateLabel(
   authStatus: CloudAuthStatus,
   syncSnapshot: SyncEngineSnapshot | null,
@@ -294,6 +307,7 @@ export function SyncDrawer({
       role="dialog"
       aria-label="云端同步抽屉"
       onKeyDown={(e) => {
+        if (isImeComposingEvent(e)) return;
         if (e.key === "Escape") {
           e.stopPropagation();
           onClose();

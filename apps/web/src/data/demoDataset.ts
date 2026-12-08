@@ -9,7 +9,6 @@ import {
   createTimelineTaskNode,
   createWorkspace,
   createWorkspaceLink,
-  MOTION_TOKENS,
   type Workspace,
   type WorkspaceLink,
 } from "@adhd-brainstorm/shared";
@@ -28,99 +27,36 @@ export interface DemoDataset {
   readonly workspaceContent: Record<string, { nodes: CanvasNode[]; edges: CanvasEdge[] }>;
 }
 
-const TOPIC_CLUSTERS: readonly (readonly [string, readonly string[]])[] = [
-  [
-    "注意力与 ADHD",
-    ["多巴胺", "执行功能", "时间盲", "番茄钟实验", "新奇偏好", "睡眠", "药物机制", "环境设计"],
-  ],
-  ["Rust 所有权", ["借用检查", "生命周期", "Pin", "Send/Sync", "智能指针"]],
-  ["量子计算入门", ["量子比特", "纠缠", "Shor 算法", "量子测量"]],
-  ["2027 Q1 规划", ["开源发布", "体能训练", "读书清单", "预算模型", "系统设计", "搬家清单"]],
-  ["长文写作结构", ["开头钩子", "论证骨架", "删改节奏", "案例密度"]],
-  ["京都慢旅行", ["町屋住宿", "清晨寺院", "手冲咖啡"]],
-];
-
-const WEAK_CROSS_TOPIC_PAIRS: readonly (readonly [number, number])[] = [
-  [2, 22],
-  [5, 27],
-  [9, 16],
-  [1, 31],
-  [13, 24],
-  [18, 35],
-];
-
-function createSeededRandom(initialSeed = 11): () => number {
-  let seed = initialSeed;
-  return () => {
-    seed = (seed * 16807) % 2147483647;
-    return seed / 2147483647;
-  };
+interface DemoDocSeed {
+  readonly id: string;
+  readonly title: string;
+  readonly x: number;
+  readonly y: number;
+  readonly lastVisitedDaysAgo: number;
+  readonly blank?: boolean;
 }
 
 /**
- * Deterministic one-shot static force layout for Atlas home anchor coordinates.
- * Mirrors Designer prototype §5.3 offline layout calculation so nodes never jitter at rest.
+ * v0.1.1 Plan B Home Atlas: 6 quiet, independent floating document-card workspaces
+ * (exact coordinates from Designer spec §2.2, zero satellite dots).
  */
-function runOfflineAtlasLayout(workspaces: Workspace[], links: readonly WorkspaceLink[]): void {
-  const byId = new Map<string, Workspace>();
-  const vx = new Map<string, number>();
-  const vy = new Map<string, number>();
+const DEMO_DOCUMENT_SEEDS: readonly DemoDocSeed[] = [
+  { id: "ws-hub-0", title: "注意力与 ADHD", x: -430, y: -150, lastVisitedDaysAgo: 0 },
+  { id: "ws-hub-1", title: "Rust 所有权", x: -330, y: 110, lastVisitedDaysAgo: 21 },
+  { id: "ws-hub-2", title: "量子计算入门", x: 60, y: 170, lastVisitedDaysAgo: 42 },
+  { id: "ws-hub-3", title: "2027 Q1 规划", x: 40, y: -250, lastVisitedDaysAgo: 2 },
+  { id: "ws-hub-4", title: "长文写作结构", x: 300, y: -40, lastVisitedDaysAgo: 5 },
+  { id: "ws-hub-5", title: "京都慢旅行", x: -120, y: -30, lastVisitedDaysAgo: 0, blank: true },
+];
 
-  for (const ws of workspaces) {
-    byId.set(ws.id, ws);
-    vx.set(ws.id, 0);
-    vy.set(ws.id, 0);
-  }
+export const DEMO_WORKSPACE_AGE_DAYS: Readonly<Record<string, number>> = Object.fromEntries(
+  DEMO_DOCUMENT_SEEDS.map((seed) => [seed.id, seed.lastVisitedDaysAgo]),
+);
 
-  for (let iter = 0; iter < 420; iter += 1) {
-    const alpha = 1 - iter / 420;
-    for (let i = 0; i < workspaces.length; i += 1) {
-      const a = workspaces[i];
-      if (!a) continue;
-      for (let j = i + 1; j < workspaces.length; j += 1) {
-        const b = workspaces[j];
-        if (!b) continue;
-        const dx = a.x - b.x;
-        const dy = a.y - b.y;
-        const d2 = dx * dx + dy * dy + 1;
-        const dist = Math.sqrt(d2);
-        const force = ((a.hub && b.hub ? 9000 : 2600) / d2) * alpha;
-        const fx = (dx / dist) * force;
-        const fy = (dy / dist) * force;
-        vx.set(a.id, (vx.get(a.id) ?? 0) + fx);
-        vy.set(a.id, (vy.get(a.id) ?? 0) + fy);
-        vx.set(b.id, (vx.get(b.id) ?? 0) - fx);
-        vy.set(b.id, (vy.get(b.id) ?? 0) - fy);
-      }
-    }
-
-    for (const link of links) {
-      const a = byId.get(link.sourceWorkspaceId);
-      const b = byId.get(link.targetWorkspaceId);
-      if (!a || !b) continue;
-      const idealLen = link.weak ? 380 : a.hub || b.hub ? 112 : 80;
-      const dx = b.x - a.x;
-      const dy = b.y - a.y;
-      const dist = Math.hypot(dx, dy) || 1;
-      const force = (dist - idealLen) * 0.04 * link.weight * alpha;
-      const fx = (dx / dist) * force;
-      const fy = (dy / dist) * force;
-      vx.set(a.id, (vx.get(a.id) ?? 0) + fx);
-      vy.set(a.id, (vy.get(a.id) ?? 0) + fy);
-      vx.set(b.id, (vx.get(b.id) ?? 0) - fx);
-      vy.set(b.id, (vy.get(b.id) ?? 0) - fy);
-    }
-
-    for (const ws of workspaces) {
-      const nvx = ((vx.get(ws.id) ?? 0) - ws.x * 0.0015) * 0.6;
-      const nvy = ((vy.get(ws.id) ?? 0) - ws.y * 0.0015) * 0.6;
-      ws.x += nvx * 0.5;
-      ws.y += nvy * 0.5;
-      vx.set(ws.id, nvx);
-      vy.set(ws.id, nvy);
-    }
-  }
-}
+const DEMO_WORKSPACE_LINK_PAIRS: readonly (readonly [string, string])[] = [
+  ["ws-hub-0", "ws-hub-3"],
+  ["ws-hub-3", "ws-hub-4"],
+];
 
 function buildAdhdWorkspaceContent(workspaceId: string): {
   nodes: CanvasNode[];
@@ -441,97 +377,46 @@ function buildGenericTopicContent(workspace: Workspace): {
 }
 
 export function createDemoDataset(): DemoDataset {
-  const rnd = createSeededRandom(11);
   const workspaces: Workspace[] = [];
   const workspaceLinks: WorkspaceLink[] = [];
+  const workspaceContent: Record<string, { nodes: CanvasNode[]; edges: CanvasEdge[] }> = {};
 
-  TOPIC_CLUSTERS.forEach(([hubTitle, children], hubIndex) => {
-    const angle = (hubIndex / TOPIC_CLUSTERS.length) * Math.PI * 2 + 0.4;
-    const radius = 330;
-    const hubId = `ws-hub-${hubIndex}`;
-    const hubWs = createWorkspace({
-      id: hubId,
-      title: hubTitle,
+  for (const seed of DEMO_DOCUMENT_SEEDS) {
+    const ws = createWorkspace({
+      id: seed.id,
+      title: seed.title,
       hub: true,
-      cardCount: Math.round(30 + rnd() * 70),
-      x: Math.cos(angle) * radius,
-      y: Math.sin(angle) * radius,
-      lastVisitedDaysAgo: rnd() * 6,
+      cardCount: 0,
+      x: seed.x,
+      y: seed.y,
+      lastVisitedDaysAgo: seed.lastVisitedDaysAgo,
       streaming: false,
       createdAt: DEMO_SEED_TIMESTAMP,
       updatedAt: DEMO_SEED_TIMESTAMP,
     });
-    workspaces.push(hubWs);
+    const content = seed.blank
+      ? { nodes: [] as CanvasNode[], edges: [] as CanvasEdge[] }
+      : seed.id === "ws-hub-0"
+        ? buildAdhdWorkspaceContent(seed.id)
+        : buildGenericTopicContent(ws);
 
-    let prevChildId: string | null = null;
-    children.forEach((childTitle, childIndex) => {
-      const childAngle = angle + (childIndex - (children.length - 1) / 2) * 0.55;
-      const childId = `ws-${hubIndex}-${childIndex}`;
-      const childWs = createWorkspace({
-        id: childId,
-        title: childTitle,
-        hub: false,
-        cardCount: Math.round(2 + rnd() * 16),
-        x: hubWs.x + Math.cos(childAngle) * 95,
-        y: hubWs.y + Math.sin(childAngle) * 95,
-        lastVisitedDaysAgo: rnd() * 40,
-        streaming: false,
+    ws.cardCount = content.nodes.length;
+    workspaces.push(ws);
+    workspaceContent[ws.id] = content;
+  }
+
+  for (const [sourceId, targetId] of DEMO_WORKSPACE_LINK_PAIRS) {
+    workspaceLinks.push(
+      createWorkspaceLink({
+        id: `link-${sourceId}-${targetId}`,
+        sourceWorkspaceId: sourceId,
+        targetWorkspaceId: targetId,
+        weight: 1.0,
+        weak: false,
         createdAt: DEMO_SEED_TIMESTAMP,
         updatedAt: DEMO_SEED_TIMESTAMP,
-      });
-      workspaces.push(childWs);
-      workspaceLinks.push(
-        createWorkspaceLink({
-          id: `link-${hubId}-${childId}`,
-          sourceWorkspaceId: hubId,
-          targetWorkspaceId: childId,
-          weight: 1.0,
-          weak: false,
-          createdAt: DEMO_SEED_TIMESTAMP,
-          updatedAt: DEMO_SEED_TIMESTAMP,
-        }),
-      );
-      if (prevChildId && rnd() < 0.35) {
-        workspaceLinks.push(
-          createWorkspaceLink({
-            id: `link-${prevChildId}-${childId}`,
-            sourceWorkspaceId: prevChildId,
-            targetWorkspaceId: childId,
-            weight: 1.0,
-            weak: false,
-            createdAt: DEMO_SEED_TIMESTAMP,
-            updatedAt: DEMO_SEED_TIMESTAMP,
-          }),
-        );
-      }
-      prevChildId = childId;
-    });
-  });
-
-  WEAK_CROSS_TOPIC_PAIRS.forEach(([idxA, idxB], pairIndex) => {
-    const a = workspaces[idxA];
-    const b = workspaces[idxB];
-    if (a && b) {
-      workspaceLinks.push(
-        createWorkspaceLink({
-          id: `weak-link-${pairIndex}`,
-          sourceWorkspaceId: a.id,
-          targetWorkspaceId: b.id,
-          weight: MOTION_TOKENS.network.weakWeight,
-          weak: true,
-          createdAt: DEMO_SEED_TIMESTAMP,
-          updatedAt: DEMO_SEED_TIMESTAMP,
-        }),
-      );
-    }
-  });
-
-  runOfflineAtlasLayout(workspaces, workspaceLinks);
-
-  const workspaceContent: Record<string, { nodes: CanvasNode[]; edges: CanvasEdge[] }> = {};
-  for (const ws of workspaces) {
-    workspaceContent[ws.id] =
-      ws.id === "ws-hub-0" ? buildAdhdWorkspaceContent(ws.id) : buildGenericTopicContent(ws);
+      }),
+    );
   }
 
   return {

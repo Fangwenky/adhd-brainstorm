@@ -14,10 +14,12 @@ import {
   filterEntityMatchesOptions,
   isLocalOnlyProviderProfile,
   type ListEntitiesOptions,
+  type LocalEntityPurgeTarget,
   type LocalSecretRecord,
   makeOutboxKey,
   type OutboxAck,
   type OutboxEntry,
+  type PurgeLocalEntitiesOptions,
   type PutEntityOptions,
   type PutEntityResult,
   prepareLocalEntityWrite,
@@ -25,6 +27,7 @@ import {
   type StorageAdapter,
   type SyncEntityWriteInput,
   type SyncMetaState,
+  satisfiesPurgePrecondition,
   shouldApplyConflictServerRecord,
   shouldApplyRemoteRecord,
   shouldClearOutboxOnRemoteRecord,
@@ -328,6 +331,70 @@ export class IndexedDBStorage implements StorageAdapter {
         ? { ...prepared.outboxEntry, record: { ...prepared.outboxEntry.record } }
         : null,
     };
+  }
+
+  async purgeLocalEntities(
+    targets: readonly LocalEntityPurgeTarget[],
+    options?: PurgeLocalEntitiesOptions,
+  ): Promise<number> {
+    if (targets.length === 0) {
+      return 0;
+    }
+
+    const uniqueTargets: LocalEntityPurgeTarget[] = [];
+    const seen = new Set<string>();
+    for (const target of targets) {
+      const key = makeOutboxKey(target.entity, target.id);
+      if (!seen.has(key)) {
+        seen.add(key);
+        uniqueTargets.push(target);
+      }
+    }
+
+    const db = await this.#openDb();
+    const involvedStores = new Set<string>([STORE_LOCAL_OUTBOX]);
+    for (const target of uniqueTargets) {
+      involvedStores.add(target.entity);
+    }
+    const tx = db.transaction(Array.from(involvedStores), "readwrite");
+    const outboxStore = tx.objectStore(STORE_LOCAL_OUTBOX);
+
+    // Phase 1: Re-verify EVERY target record against both entity store and local_outbox
+    // inside this single readwrite transaction before deleting anything.
+    const checks = await Promise.all(
+      uniqueTargets.map(async (target) => {
+        const entityStore = tx.objectStore(target.entity);
+        const key = makeOutboxKey(target.entity, target.id);
+        const [existing, existingOutbox] = await Promise.all([
+          idbRequestToPromise(
+            entityStore.get(target.id) as IDBRequest<SyncEntityRecord | undefined>,
+          ),
+          idbRequestToPromise(outboxStore.get(key) as IDBRequest<OutboxEntry | undefined>),
+        ]);
+        return { target, existing, existingOutbox };
+      }),
+    );
+
+    const verifiedExistingTargets: LocalEntityPurgeTarget[] = [];
+    for (const { target, existing, existingOutbox } of checks) {
+      if (!satisfiesPurgePrecondition(existing, existingOutbox, options)) {
+        await idbTransactionDone(tx);
+        return 0;
+      }
+      if (existing !== undefined) {
+        verifiedExistingTargets.push(target);
+      }
+    }
+
+    // Phase 2: Delete ONLY verified untouched entity rows; NEVER delete from local_outbox.
+    let purged = 0;
+    for (const target of verifiedExistingTargets) {
+      const entityStore = tx.objectStore(target.entity);
+      entityStore.delete(target.id);
+      purged += 1;
+    }
+    await idbTransactionDone(tx);
+    return purged;
   }
 
   async getLocalSecret(profileId: string): Promise<string | null> {

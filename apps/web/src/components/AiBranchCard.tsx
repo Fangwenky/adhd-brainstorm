@@ -24,11 +24,6 @@ export interface AvailableModelOption {
   readonly model: string;
 }
 
-export interface PendingEdgeLinkState {
-  readonly sourceNodeId: string;
-  readonly kind: "cross_link" | "branch";
-}
-
 export interface AiBranchCardProps {
   readonly node: AiBranchNode;
   readonly childCount: number;
@@ -36,10 +31,9 @@ export interface AiBranchCardProps {
   readonly selected: boolean;
   readonly flashing: boolean;
   readonly dragging: boolean;
-  readonly isDemoMode?: boolean;
   readonly thinking?: string;
+  readonly shortcutsDisabled?: boolean;
   readonly availableModels?: readonly AvailableModelOption[];
-  readonly pendingEdgeLink?: PendingEdgeLinkState | null;
   readonly onSelect: (nodeId: string) => void;
   readonly onHoverChange: (nodeId: string, hovered: boolean) => void;
   readonly onFocusChange: (nodeId: string, focused: boolean) => void;
@@ -49,10 +43,22 @@ export interface AiBranchCardProps {
   readonly onSpawnFollowUps: (parentNodeId: string, prompts: string[]) => void;
   readonly onAbortStream: (nodeId: string) => void;
   readonly onRetryStream?: (nodeId: string, profileId?: string, model?: string) => void;
-  readonly onStartEdgeLink?: (sourceNodeId: string, kind: "cross_link" | "branch") => void;
-  readonly onCompleteEdgeLink?: (targetNodeId: string) => void;
   readonly onDeleteNode?: (nodeId: string) => void;
+  readonly onMenuOpenChange?: (nodeId: string, open: boolean) => void;
   readonly onRegisterElement: (nodeId: string, element: HTMLDivElement | null) => void;
+}
+
+function isImeComposingEvent(e: {
+  readonly isComposing?: boolean;
+  readonly keyCode?: number;
+  readonly nativeEvent?: { readonly isComposing?: boolean; readonly keyCode?: number };
+}): boolean {
+  return Boolean(
+    e.isComposing ||
+      e.nativeEvent?.isComposing ||
+      e.keyCode === 229 ||
+      e.nativeEvent?.keyCode === 229,
+  );
 }
 
 interface ParagraphSlice {
@@ -130,7 +136,6 @@ function renderParagraphWithAnchors(
       }
     }
 
-    // Fallback to first matching occurrence only if this anchor has no exact-span match anywhere.
     if (!exactMatchedIds.has(anchor.targetNodeId) && !fallbackMatchedIds.has(anchor.targetNodeId)) {
       const idx = text.indexOf(anchor.quote);
       if (idx >= 0) {
@@ -188,10 +193,9 @@ export const AiBranchCard = memo(function AiBranchCard({
   selected,
   flashing,
   dragging,
-  isDemoMode = false,
   thinking,
+  shortcutsDisabled = false,
   availableModels,
-  pendingEdgeLink,
   onSelect,
   onHoverChange,
   onFocusChange,
@@ -201,16 +205,72 @@ export const AiBranchCard = memo(function AiBranchCard({
   onSpawnFollowUps,
   onAbortStream,
   onRetryStream,
-  onStartEdgeLink,
-  onCompleteEdgeLink,
   onDeleteNode,
+  onMenuOpenChange,
   onRegisterElement,
 }: AiBranchCardProps) {
   const [composerMode, setComposerMode] = useState<"closed" | "single" | "fork">("closed");
   const [draftText, setDraftText] = useState("");
   const [copied, setCopied] = useState(false);
   const [thinkingExpanded, setThinkingExpanded] = useState(false);
+  const [menuOpen, setMenuOpen] = useState(false);
+  const [modelSubmenuOpen, setModelSubmenuOpen] = useState(false);
   const copyTimerRef = useRef<number | null>(null);
+  const menuWrapRef = useRef<HTMLDivElement | null>(null);
+  const composerInputRef = useRef<HTMLTextAreaElement | null>(null);
+
+  const isStreaming = node.aiMeta.status === "streaming";
+  const isQueued = node.aiMeta.status === "queued";
+  const isActiveRun = isStreaming || isQueued;
+  const isError = node.aiMeta.status === "error";
+  const isTerminal =
+    node.aiMeta.status === "completed" ||
+    node.aiMeta.status === "aborted" ||
+    node.aiMeta.status === "error";
+
+  const closeMenu = useCallback(() => {
+    setMenuOpen(false);
+    setModelSubmenuOpen(false);
+  }, []);
+
+  useEffect(() => {
+    onMenuOpenChange?.(node.id, menuOpen);
+    return () => {
+      onMenuOpenChange?.(node.id, false);
+    };
+  }, [menuOpen, node.id, onMenuOpenChange]);
+
+  useEffect(() => {
+    if (composerMode !== "closed") {
+      composerInputRef.current?.focus();
+    }
+  }, [composerMode]);
+
+  useEffect(() => {
+    if (!menuOpen) {
+      return;
+    }
+    const handleOutsidePointerDown = (ev: globalThis.PointerEvent) => {
+      if (menuWrapRef.current && !menuWrapRef.current.contains(ev.target as Node)) {
+        closeMenu();
+      }
+    };
+    const handleKey = (ev: KeyboardEvent) => {
+      if (isImeComposingEvent(ev)) {
+        return;
+      }
+      if (ev.key === "Escape") {
+        ev.stopPropagation();
+        closeMenu();
+      }
+    };
+    document.addEventListener("pointerdown", handleOutsidePointerDown, true);
+    window.addEventListener("keydown", handleKey, true);
+    return () => {
+      document.removeEventListener("pointerdown", handleOutsidePointerDown, true);
+      window.removeEventListener("keydown", handleKey, true);
+    };
+  }, [closeMenu, menuOpen]);
 
   useEffect(() => {
     return () => {
@@ -221,6 +281,64 @@ export const AiBranchCard = memo(function AiBranchCard({
     };
   }, []);
 
+  const handleCopy = useCallback(() => {
+    if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
+      void navigator.clipboard.writeText(`${node.prompt}\n\n${node.content}`);
+    }
+    setCopied(true);
+    if (copyTimerRef.current !== null) {
+      window.clearTimeout(copyTimerRef.current);
+    }
+    copyTimerRef.current = window.setTimeout(() => {
+      copyTimerRef.current = null;
+      setCopied(false);
+    }, 1200);
+  }, [node.content, node.prompt]);
+
+  // Card keyboard shortcuts when selected and not typing in an input (Spec §5.1)
+  useEffect(() => {
+    if (!selected || shortcutsDisabled) {
+      return;
+    }
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (isImeComposingEvent(e)) {
+        return;
+      }
+      const target = e.target as HTMLElement | null;
+      const isEditing =
+        target?.tagName === "INPUT" ||
+        target?.tagName === "TEXTAREA" ||
+        target?.tagName === "SELECT" ||
+        target?.isContentEditable;
+      if (isEditing) {
+        return;
+      }
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "c") {
+        const sel = window.getSelection();
+        if (!sel || sel.isCollapsed || sel.toString().trim().length === 0) {
+          e.preventDefault();
+          handleCopy();
+        }
+        return;
+      }
+      if (e.metaKey || e.ctrlKey || e.altKey) {
+        return;
+      }
+      const lower = e.key.toLowerCase();
+      if (lower === "f") {
+        e.preventDefault();
+        closeMenu();
+        setComposerMode("fork");
+      } else if (lower === "r" && isTerminal && onRetryStream) {
+        e.preventDefault();
+        closeMenu();
+        onRetryStream(node.id);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [closeMenu, handleCopy, isTerminal, node.id, onRetryStream, selected, shortcutsDisabled]);
+
   const setArticleRef = useCallback(
     (el: HTMLElement | null) => {
       onRegisterElement(node.id, el as HTMLDivElement | null);
@@ -228,15 +346,6 @@ export const AiBranchCard = memo(function AiBranchCard({
     [node.id, onRegisterElement],
   );
 
-  const isStreaming = node.aiMeta.status === "streaming";
-  const isQueued = node.aiMeta.status === "queued";
-  const isActiveRun = isStreaming || isQueued;
-  const isError = node.aiMeta.status === "error";
-  const isTerminal =
-    node.aiMeta.status === "completed" ||
-    node.aiMeta.status === "aborted" ||
-    node.aiMeta.status === "error";
-  const showDemoBadge = isDemoMode || node.aiMeta.providerId === "mock-local";
   const phaseDelay = staggeredPhaseDelaySec(node.id, 2.4);
 
   const style: CSSProperties = {
@@ -248,7 +357,6 @@ export const AiBranchCard = memo(function AiBranchCard({
 
   const paragraphs = splitParagraphsWithOffsets(node.id, node.content);
 
-  // Pre-compute which anchors match their exact character offset span in any paragraph.
   const exactMatchedIds = new Set<string>();
   for (const anchor of anchors) {
     if (anchor.startOffset !== undefined && anchor.endOffset !== undefined) {
@@ -281,20 +389,6 @@ export const AiBranchCard = memo(function AiBranchCard({
     onFocusChange(node.id, false);
   };
 
-  const handleCopy = () => {
-    if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
-      void navigator.clipboard.writeText(`${node.prompt}\n\n${node.content}`);
-    }
-    setCopied(true);
-    if (copyTimerRef.current !== null) {
-      window.clearTimeout(copyTimerRef.current);
-    }
-    copyTimerRef.current = window.setTimeout(() => {
-      copyTimerRef.current = null;
-      setCopied(false);
-    }, 1200);
-  };
-
   const statusText = isQueued
     ? "排队中"
     : isStreaming
@@ -305,10 +399,7 @@ export const AiBranchCard = memo(function AiBranchCard({
           ? "已停止"
           : node.aiMeta.timestampLabel;
 
-  const canCompleteLinkHere =
-    pendingEdgeLink !== null &&
-    pendingEdgeLink !== undefined &&
-    pendingEdgeLink.sourceNodeId !== node.id;
+  const hasModels = Boolean(availableModels && availableModels.length > 0);
 
   return (
     <article
@@ -324,6 +415,7 @@ export const AiBranchCard = memo(function AiBranchCard({
         selected ? "is-selected" : "",
         flashing ? "is-flashing" : "",
         dragging ? "is-dragging" : "",
+        menuOpen ? "has-menu-open" : "",
       ]
         .filter(Boolean)
         .join(" ")}
@@ -340,33 +432,7 @@ export const AiBranchCard = memo(function AiBranchCard({
             <span>
               {node.aiMeta.model} · {statusText}
             </span>
-            {showDemoBadge ? <span className="card__demo-badge">Demo</span> : null}
           </span>
-          {isActiveRun ? (
-            <button
-              type="button"
-              className="card__action-btn"
-              onPointerDown={(e) => e.stopPropagation()}
-              onClick={(e) => {
-                e.stopPropagation();
-                onAbortStream(node.id);
-              }}
-            >
-              停止
-            </button>
-          ) : canCompleteLinkHere && onCompleteEdgeLink ? (
-            <button
-              type="button"
-              className="card__link-target-btn"
-              onPointerDown={(e) => e.stopPropagation()}
-              onClick={(e) => {
-                e.stopPropagation();
-                onCompleteEdgeLink(node.id);
-              }}
-            >
-              {pendingEdgeLink.kind === "branch" ? "作为汇聚目标" : "连接到此"}
-            </button>
-          ) : null}
         </div>
 
         {node.sourceSelection ? (
@@ -439,115 +505,170 @@ export const AiBranchCard = memo(function AiBranchCard({
           </div>
         ) : null}
 
-        <div className="card__foot">
-          <button
-            type="button"
-            className="card__action-btn"
-            onClick={(e) => {
-              e.stopPropagation();
-              setComposerMode((prev) => (prev === "single" ? "closed" : "single"));
-            }}
-          >
-            追问
-          </button>
-          <button
-            type="button"
-            className="card__action-btn"
-            onClick={(e) => {
-              e.stopPropagation();
-              setComposerMode((prev) => (prev === "fork" ? "closed" : "fork"));
-            }}
-          >
-            分叉 ×N
-          </button>
-          {isTerminal && onRetryStream ? (
+        {/* Strict v0.1.1 2-button footer: [追问 / 停止] + [···] */}
+        <div
+          ref={menuWrapRef}
+          className={`card__foot ${menuOpen ? "is-open" : ""}`}
+          data-card-footer={node.id}
+        >
+          {isActiveRun ? (
             <button
               type="button"
               className="card__action-btn"
-              onClick={(e) => {
-                e.stopPropagation();
-                onRetryStream(node.id);
-              }}
-            >
-              重试
-            </button>
-          ) : null}
-          {isTerminal && onRetryStream && availableModels && availableModels.length > 0 ? (
-            <select
-              className="card__model-switch"
-              aria-label="切换模型重新生成"
-              value=""
               onPointerDown={(e) => e.stopPropagation()}
-              onClick={(e) => e.stopPropagation()}
-              onChange={(e) => {
-                const selectedId = e.target.value;
-                if (!selectedId) return;
-                const found = availableModels.find((m) => m.profileId === selectedId);
-                if (found) {
-                  onRetryStream(node.id, found.profileId, found.model);
-                }
+              onClick={(e) => {
+                e.stopPropagation();
+                onAbortStream(node.id);
               }}
             >
-              <option value="">换模型…</option>
-              {availableModels.map((opt) => (
-                <option key={opt.profileId} value={opt.profileId}>
-                  {opt.name} ({opt.model})
-                </option>
-              ))}
-            </select>
-          ) : null}
-          {onStartEdgeLink ? (
-            <>
-              <button
-                type="button"
-                className="card__action-btn"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  onStartEdgeLink(node.id, "cross_link");
-                }}
-              >
-                关联
-              </button>
-              <button
-                type="button"
-                className="card__action-btn"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  onStartEdgeLink(node.id, "branch");
-                }}
-              >
-                汇聚
-              </button>
-            </>
-          ) : null}
-          <button
-            type="button"
-            className="card__action-btn"
-            onClick={(e) => {
-              e.stopPropagation();
-              handleCopy();
-            }}
-          >
-            {copied ? "已复制" : "复制"}
-          </button>
-          {onDeleteNode ? (
+              停止
+            </button>
+          ) : (
             <button
               type="button"
               className="card__action-btn"
-              aria-label="删除卡片"
+              onPointerDown={(e) => e.stopPropagation()}
               onClick={(e) => {
                 e.stopPropagation();
-                onDeleteNode(node.id);
+                closeMenu();
+                setComposerMode((prev) => (prev === "single" ? "closed" : "single"));
               }}
             >
-              删除
+              追问
             </button>
+          )}
+          <span className="card__foot-spacer" />
+          <button
+            type="button"
+            className="card__action-btn card__more-btn"
+            aria-label="卡片更多操作"
+            aria-haspopup="menu"
+            aria-expanded={menuOpen}
+            onPointerDown={(e) => e.stopPropagation()}
+            onClick={(e) => {
+              e.stopPropagation();
+              setMenuOpen((prev) => {
+                if (prev) setModelSubmenuOpen(false);
+                return !prev;
+              });
+            }}
+          >
+            ···
+          </button>
+
+          {menuOpen ? (
+            <div
+              className="popover-menu card__menu"
+              role="menu"
+              aria-label="卡片操作菜单"
+              onPointerDown={(e) => e.stopPropagation()}
+            >
+              <button
+                type="button"
+                role="menuitem"
+                className="popover-menu__item"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  closeMenu();
+                  setComposerMode("fork");
+                }}
+              >
+                <span>分叉 ×N</span>
+                <kbd>F</kbd>
+              </button>
+
+              <button
+                type="button"
+                role="menuitem"
+                className="popover-menu__item"
+                disabled={!isTerminal || !onRetryStream}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  closeMenu();
+                  onRetryStream?.(node.id);
+                }}
+              >
+                <span>重试</span>
+                <kbd>R</kbd>
+              </button>
+
+              <button
+                type="button"
+                role="menuitem"
+                className="popover-menu__item"
+                aria-expanded={modelSubmenuOpen}
+                disabled={!isTerminal || !onRetryStream || !hasModels}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setModelSubmenuOpen((prev) => !prev);
+                }}
+              >
+                <span>换模型</span>
+                <kbd>›</kbd>
+              </button>
+
+              {modelSubmenuOpen && availableModels && availableModels.length > 0 ? (
+                <div className="popover-menu__submenu" role="menu" aria-label="选择模型">
+                  {availableModels.map((opt) => (
+                    <button
+                      key={opt.profileId}
+                      type="button"
+                      role="menuitem"
+                      className="popover-menu__item popover-menu__subitem"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        closeMenu();
+                        onRetryStream?.(node.id, opt.profileId, opt.model);
+                      }}
+                    >
+                      <span>{opt.name}</span>
+                      <kbd>{opt.model}</kbd>
+                    </button>
+                  ))}
+                </div>
+              ) : null}
+
+              <button
+                type="button"
+                role="menuitem"
+                className="popover-menu__item"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  handleCopy();
+                  closeMenu();
+                }}
+              >
+                <span>{copied ? "已复制" : "复制全文"}</span>
+                <kbd>⌘C</kbd>
+              </button>
+
+              {onDeleteNode ? (
+                <>
+                  <hr className="popover-menu__sep" />
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className="popover-menu__item"
+                    aria-label="删除卡片"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      closeMenu();
+                      onDeleteNode(node.id);
+                    }}
+                  >
+                    <span>删除</span>
+                    <kbd>⌫</kbd>
+                  </button>
+                </>
+              ) : null}
+            </div>
           ) : null}
         </div>
 
         {composerMode !== "closed" ? (
           <div className="card__composer" onPointerDown={(e) => e.stopPropagation()}>
             <textarea
+              ref={composerInputRef}
               className="card__composer-input"
               value={draftText}
               onFocus={() => onFocusChange(node.id, true)}
@@ -556,9 +677,12 @@ export const AiBranchCard = memo(function AiBranchCard({
               placeholder={
                 composerMode === "fork"
                   ? "每行输入一个并行问题，⌘/Ctrl + Enter 同时并发生成…"
-                  : "输入追问问题…"
+                  : "输入追问问题，⌘/Ctrl + Enter 发送…"
               }
               onKeyDown={(e) => {
+                if (isImeComposingEvent(e)) {
+                  return;
+                }
                 if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
                   e.preventDefault();
                   handleSubmitComposer();
@@ -571,22 +695,19 @@ export const AiBranchCard = memo(function AiBranchCard({
               }}
             />
             <div className="card__composer-actions">
-              <span>{composerMode === "fork" ? "每行一条并行分支" : "单条追问"}</span>
-              <div>
-                <button
-                  type="button"
-                  className="card__action-btn"
-                  onClick={() => {
-                    setComposerMode("closed");
-                    onFocusChange(node.id, false);
-                  }}
-                >
-                  取消
-                </button>
-                <button type="button" className="card__action-btn" onClick={handleSubmitComposer}>
-                  {composerMode === "fork" ? "并发发出" : "发送"}
-                </button>
-              </div>
+              <button
+                type="button"
+                className="card__action-btn"
+                onClick={() => {
+                  setComposerMode("closed");
+                  onFocusChange(node.id, false);
+                }}
+              >
+                取消
+              </button>
+              <button type="button" className="card__action-btn" onClick={handleSubmitComposer}>
+                {composerMode === "fork" ? "并发发出" : "发送"}
+              </button>
             </div>
           </div>
         ) : null}

@@ -40,6 +40,28 @@ function createOfflineFetch(): typeof fetch {
   ) as unknown as typeof fetch;
 }
 
+function openSystemMenuItem(name: RegExp | string) {
+  const sysBtn = screen.getByRole("button", { name: "系统菜单" });
+  if (sysBtn.getAttribute("aria-expanded") !== "true") {
+    fireEvent.click(sysBtn);
+  }
+  fireEvent.click(screen.getByRole("menuitem", { name }));
+}
+
+function openCardMoreMenu(card: HTMLElement) {
+  const moreBtn = card.querySelector('button[aria-label="卡片更多操作"]') as HTMLButtonElement;
+  expect(moreBtn).toBeTruthy();
+  fireEvent.click(moreBtn);
+}
+
+function getSyncStatusAttr(): string | null {
+  return document.querySelector("[data-sync-status]")?.getAttribute("data-sync-status") ?? null;
+}
+
+function getActiveModelAttr(): string | null {
+  return document.querySelector("[data-active-model]")?.getAttribute("data-active-model") ?? null;
+}
+
 function createControlledSseStream() {
   const encoder = new TextEncoder();
   let controllerRef: ReadableStreamDefaultController<Uint8Array> | null = null;
@@ -404,7 +426,7 @@ describe("PR #6 Round 2 regression suite (5 P0 + 9 P1 + P2)", () => {
     expect(window.location.hash).toBe("#top");
 
     // Profile is activated as default and status notice is visible in ModelDrawer
-    fireEvent.click(screen.getByRole("button", { name: /模型/ }));
+    openSystemMenuItem(/模型/);
     await waitFor(() => {
       expect(screen.getByRole("status").textContent).toContain("OpenRouter PKCE 授权成功");
     });
@@ -625,8 +647,8 @@ describe("PR #6 Round 2 regression suite (5 P0 + 9 P1 + P2)", () => {
     );
 
     await waitFor(() => {
-      expect(document.querySelector("[data-sync-badge]")?.textContent).toBe("已同步");
-      expect(screen.queryAllByText("gpt-4o-mini").length).toBeGreaterThan(0);
+      expect(getSyncStatusAttr()).toBe("已同步");
+      expect(getActiveModelAttr()).toBe("gpt-4o-mini");
     });
 
     // Start a real streaming branch and emit live thinking + delta (not yet checkpointed!)
@@ -842,12 +864,12 @@ describe("PR #6 Round 2 regression suite (5 P0 + 9 P1 + P2)", () => {
 
     // Same-origin initial probe uses credentials: "same-origin" and starts SyncEngine
     await waitFor(() => {
-      expect(document.querySelector("[data-sync-badge]")?.textContent).toBe("已同步");
+      expect(getSyncStatusAttr()).toBe("已同步");
     });
     expect(seenRequests.find((r) => r.url === "/api/auth/status")?.credentials).toBe("same-origin");
 
     // Open SyncDrawer and enter an invalid plaintext http:// URL -> rejected with alert, no fetch
-    fireEvent.click(screen.getByRole("button", { name: /同步/ }));
+    openSystemMenuItem(/同步/);
     const urlInput = screen.getByLabelText("自定义 Worker API 地址");
     fireEvent.change(urlInput, { target: { value: "http://evil.example.com" } });
     fireEvent.click(screen.getByRole("button", { name: "保存并检测连接" }));
@@ -903,7 +925,7 @@ describe("PR #6 Round 2 regression suite (5 P0 + 9 P1 + P2)", () => {
     });
 
     // Create a brand new offline blank workspace (enters local_outbox!)
-    fireEvent.click(screen.getByRole("button", { name: "导出" }));
+    openSystemMenuItem(/^导出$/);
     fireEvent.change(screen.getByRole("textbox", { name: "空白画布名称" }), {
       target: { value: "离线私有草稿画布" },
     });
@@ -916,7 +938,7 @@ describe("PR #6 Round 2 regression suite (5 P0 + 9 P1 + P2)", () => {
     });
 
     // Reset demo dataset -> MUST drain offline canvas outbox and NOT resurrect "离线私有草稿画布"!
-    fireEvent.click(screen.getByRole("button", { name: "导出" }));
+    openSystemMenuItem(/^导出$/);
     fireEvent.click(screen.getByRole("button", { name: "重置演示知识网络" }));
 
     await waitFor(async () => {
@@ -1002,16 +1024,14 @@ describe("PR #6 Round 2 regression suite (5 P0 + 9 P1 + P2)", () => {
 
     await waitFor(() => {
       expect(document.querySelector('[data-view-mode="workspace"]')).toBeTruthy();
-      expect(document.querySelector("[data-sync-badge]")?.textContent).toBe("已同步");
+      expect(getSyncStatusAttr()).toBe("已同步");
     });
 
-    // Select card A and enter pendingEdgeLink mode
+    // Select card A and enter keyboard edge-linking mode (press L)
     const cardA = document.querySelector('[data-node-id="A"]') as HTMLElement;
-    const linkBtn = Array.from(cardA.querySelectorAll("button")).find(
-      (b) => b.textContent?.trim() === "关联",
-    );
-    fireEvent.click(linkBtn as HTMLButtonElement);
-    expect(screen.getByText(/跨分支关联模式/)).toBeTruthy();
+    fireEvent.pointerDown(cardA);
+    fireEvent.keyDown(window, { key: "l" });
+    expect(document.body.classList.contains("is-edge-linking")).toBe(true);
 
     // Sync a remote tombstone for active workspace ws-hub-0
     shouldDeleteWs = true;
@@ -1022,7 +1042,7 @@ describe("PR #6 Round 2 regression suite (5 P0 + 9 P1 + P2)", () => {
     await waitFor(() => {
       expect(document.querySelector('[data-view-mode="atlas"]')).toBeTruthy();
     });
-    expect(screen.queryByText(/跨分支关联模式/)).toBeNull();
+    expect(document.body.classList.contains("is-edge-linking")).toBe(false);
     app.unmount();
   });
 
@@ -1088,7 +1108,7 @@ describe("PR #6 Round 2 regression suite (5 P0 + 9 P1 + P2)", () => {
     );
 
     await waitFor(() => {
-      expect(screen.queryAllByText("deepseek-r1").length).toBeGreaterThan(0);
+      expect(getActiveModelAttr()).toBe("deepseek-r1");
     });
 
     // Spawn a real child branch from A
@@ -1147,11 +1167,18 @@ describe("PR #6 Round 2 regression suite (5 P0 + 9 P1 + P2)", () => {
     const branchCard = document.querySelector(`[data-node-id="${createdBranchId}"]`) as HTMLElement;
     expect(branchCard.textContent).toContain("展开思考过程");
 
-    // [P1-6] Switch model to Fast Model (which produces NO thinking) -> stale thinking MUST clear!
-    const modelSelect = branchCard.querySelector(
-      'select[aria-label="切换模型重新生成"]',
-    ) as HTMLSelectElement;
-    fireEvent.change(modelSelect, { target: { value: "prof-fast" } });
+    // [P1-6] Switch model to Fast Model via ··· -> 换模型 submenu (which produces NO thinking) -> stale thinking MUST clear!
+    openCardMoreMenu(branchCard);
+    const switchModelBtn = Array.from(branchCard.querySelectorAll('[role="menuitem"]')).find((b) =>
+      b.textContent?.includes("换模型"),
+    );
+    expect(switchModelBtn).toBeTruthy();
+    fireEvent.click(switchModelBtn as HTMLButtonElement);
+    const fastModelItem = Array.from(branchCard.querySelectorAll('[role="menuitem"]')).find((b) =>
+      b.textContent?.includes("Fast Model"),
+    );
+    expect(fastModelItem).toBeTruthy();
+    fireEvent.click(fastModelItem as HTMLButtonElement);
 
     await waitFor(() => {
       expect(streams).toHaveLength(2);
@@ -1246,10 +1273,10 @@ describe("PR #6 Round 2 regression suite (5 P0 + 9 P1 + P2)", () => {
     });
 
     // 1. ModelDrawer clears uncommitted API key on close and resets editingId when deleting edited profile
-    fireEvent.click(screen.getByRole("button", { name: /模型/ }));
+    openSystemMenuItem(/模型/);
     fireEvent.change(screen.getByLabelText("API Key"), { target: { value: "sk-uncommitted" } });
     fireEvent.click(screen.getByRole("button", { name: "关闭模型抽屉" }));
-    fireEvent.click(screen.getByRole("button", { name: /模型/ }));
+    openSystemMenuItem(/模型/);
     expect((screen.getByLabelText("API Key") as HTMLInputElement).value).toBe("");
 
     fireEvent.change(screen.getByRole("textbox", { name: "配置名称" }), {
@@ -1268,20 +1295,18 @@ describe("PR #6 Round 2 regression suite (5 P0 + 9 P1 + P2)", () => {
     });
     fireEvent.click(screen.getByRole("button", { name: "关闭模型抽屉" }));
 
-    // 2. Deleting pendingEdgeLink.sourceNodeId clears pendingEdgeLink banner
+    // 2. Deleting active edge-linking source card cleanly cancels active edge-linking state
     const cardA = document.querySelector('[data-node-id="A"]') as HTMLElement;
-    const linkBtn = Array.from(cardA.querySelectorAll("button")).find(
-      (b) => b.textContent?.trim() === "关联",
-    );
-    fireEvent.click(linkBtn as HTMLButtonElement);
-    expect(screen.getByText(/跨分支关联模式/)).toBeTruthy();
+    fireEvent.pointerDown(cardA);
+    fireEvent.keyDown(window, { key: "l" });
+    expect(document.body.classList.contains("is-edge-linking")).toBe(true);
+    openCardMoreMenu(cardA);
     const deleteBtn = cardA.querySelector('button[aria-label="删除卡片"]') as HTMLButtonElement;
     fireEvent.click(deleteBtn);
-    expect(screen.queryByText(/跨分支关联模式/)).toBeNull();
+    expect(document.body.classList.contains("is-edge-linking")).toBe(false);
 
     // 3. TimelineTaskCard empty ratio input falls back cleanly to item.startRatio / item.endRatio
-    const editTaskBtn = screen.getByRole("button", { name: /编辑任务 设计番茄钟对照实验/ });
-    fireEvent.click(editTaskBtn);
+    fireEvent.doubleClick(screen.getByRole("button", { name: "设计番茄钟对照实验" }));
     fireEvent.change(screen.getByLabelText("编辑开始比例"), { target: { value: "" } });
     fireEvent.change(screen.getByLabelText("编辑结束比例"), { target: { value: "" } });
     fireEvent.click(screen.getByRole("button", { name: "保存" }));
@@ -1335,10 +1360,10 @@ describe("PR #6 Round 2 regression suite (5 P0 + 9 P1 + P2)", () => {
 
     const app3 = render(<App storage={new MemoryStorage()} fetchImpl={setupFetch} />);
     await waitFor(() => {
-      expect(document.querySelector("[data-sync-badge]")?.textContent).toBe("需解锁");
+      expect(getSyncStatusAttr()).toBe("需解锁");
     });
-    fireEvent.click(screen.getByRole("button", { name: /同步/ }));
-    // Press '[' while drawer is open -> must NOT rotate Atlas or show compass button!
+    openSystemMenuItem(/同步/);
+    // Press '[' while drawer is open -> Atlas has no rotation & no compass button in v0.1.1!
     fireEvent.keyDown(window, { key: "[" });
     expect(screen.queryByRole("button", { name: "旋转回正北" })).toBeNull();
 
@@ -1351,7 +1376,7 @@ describe("PR #6 Round 2 regression suite (5 P0 + 9 P1 + P2)", () => {
 
     // Closing drawer clears uncommitted password state
     fireEvent.click(screen.getByRole("button", { name: "关闭同步抽屉" }));
-    fireEvent.click(screen.getByRole("button", { name: /同步/ }));
+    openSystemMenuItem(/同步/);
     expect((screen.getByLabelText("设置个人主密码") as HTMLInputElement).value).toBe("");
     app3.unmount();
   });
@@ -1474,8 +1499,8 @@ describe("PR #6 Round 3 regression suite (5 P1 + 4 P2)", () => {
     );
 
     await waitFor(() => {
-      expect(document.querySelector("[data-sync-badge]")?.textContent).toBe("已同步");
-      expect(screen.queryAllByText("gpt-4o-mini").length).toBeGreaterThan(0);
+      expect(getSyncStatusAttr()).toBe("已同步");
+      expect(getActiveModelAttr()).toBe("gpt-4o-mini");
     });
 
     // 1. Start a real AI stream and emit first delta so card is actively streaming
@@ -1633,7 +1658,7 @@ describe("PR #6 Round 3 regression suite (5 P1 + 4 P2)", () => {
       <App initialWorkspaceId="ws-hub-0" storage={storage} fetchImpl={mockFetch} />,
     );
     await waitFor(() => {
-      expect(screen.queryAllByText("gpt-4o-mini").length).toBeGreaterThan(0);
+      expect(getActiveModelAttr()).toBe("gpt-4o-mini");
     });
 
     const cardA = document.querySelector('[data-node-id="A"]') as HTMLElement;
@@ -1706,8 +1731,9 @@ describe("PR #6 Round 3 regression suite (5 P1 + 4 P2)", () => {
       });
 
     const branchCard = document.querySelector(`[data-node-id="${failedBranchId}"]`) as HTMLElement;
-    const retryBtn1 = Array.from(branchCard.querySelectorAll("button")).find(
-      (b) => b.textContent?.trim() === "重试",
+    openCardMoreMenu(branchCard);
+    const retryBtn1 = Array.from(branchCard.querySelectorAll('[role="menuitem"]')).find((b) =>
+      b.textContent?.includes("重试"),
     );
     fireEvent.click(retryBtn1 as HTMLButtonElement);
 
@@ -1737,8 +1763,9 @@ describe("PR #6 Round 3 regression suite (5 P1 + 4 P2)", () => {
     putSpy.mockRestore();
 
     // Attempt 3: Clean retry completion -> recovers persisted seq=0 branch edge into local_outbox!
-    const retryBtn2 = Array.from(branchCard.querySelectorAll("button")).find(
-      (b) => b.textContent?.trim() === "重试",
+    openCardMoreMenu(branchCard);
+    const retryBtn2 = Array.from(branchCard.querySelectorAll('[role="menuitem"]')).find((b) =>
+      b.textContent?.includes("重试"),
     );
     fireEvent.click(retryBtn2 as HTMLButtonElement);
 
@@ -1837,8 +1864,8 @@ describe("PR #6 Round 3 regression suite (5 P1 + 4 P2)", () => {
     );
 
     await waitFor(() => {
-      expect(document.querySelector("[data-sync-badge]")?.textContent).toBe("已同步");
-      expect(screen.queryAllByText("gpt-4o-mini").length).toBeGreaterThan(0);
+      expect(getSyncStatusAttr()).toBe("已同步");
+      expect(getActiveModelAttr()).toBe("gpt-4o-mini");
     });
 
     // Make a local edit so SyncEngine tracks pendingOutboxCount > 0 (debounceMs=60s keeps it pending)
@@ -1898,7 +1925,7 @@ describe("PR #6 Round 3 regression suite (5 P1 + 4 P2)", () => {
       });
 
     // Trigger reset demo dataset
-    fireEvent.click(screen.getByRole("button", { name: "导出" }));
+    openSystemMenuItem(/^导出$/);
     fireEvent.click(screen.getByRole("button", { name: "重置演示知识网络" }));
 
     await waitFor(async () => {
@@ -1915,11 +1942,11 @@ describe("PR #6 Round 3 regression suite (5 P1 + 4 P2)", () => {
     expect(document.querySelector(`[data-node-id="${streamingNodeId}"]`)).toBeNull();
 
     // Open SyncDrawer to verify SyncEngine snapshot / UI outbox badge was refreshed to 0!
-    fireEvent.click(screen.getByRole("button", { name: /同步/ }));
+    openSystemMenuItem(/同步/);
     await waitFor(() => {
       const pendingLabel = screen.getByText("待推变更");
       expect(pendingLabel.nextElementSibling?.textContent).toBe("0");
-      expect(document.querySelector("[data-sync-badge]")?.textContent).toBe("已同步");
+      expect(getSyncStatusAttr()).toBe("已同步");
     });
 
     putSpy.mockRestore();
@@ -2051,8 +2078,8 @@ describe("PR #6 Round 3 regression suite (5 P1 + 4 P2)", () => {
     // P2-2: Already-authenticated mount with cached token triggers immediate sync pull without waiting 60s!
     await waitFor(() => {
       expect(pullCount).toBeGreaterThanOrEqual(1);
-      expect(document.querySelector("[data-sync-badge]")?.textContent).toBe("已同步");
-      expect(screen.queryAllByText("gpt-4o-mini").length).toBeGreaterThan(0);
+      expect(getSyncStatusAttr()).toBe("已同步");
+      expect(getActiveModelAttr()).toBe("gpt-4o-mini");
     });
 
     // Start Stream #1 via proxy -> uses tok-v1
@@ -2074,7 +2101,7 @@ describe("PR #6 Round 3 regression suite (5 P1 + 4 P2)", () => {
       window.dispatchEvent(new Event("focus"));
     });
     await waitFor(() => {
-      expect(document.querySelector("[data-sync-badge]")?.textContent).toBe("需解锁");
+      expect(getSyncStatusAttr()).toBe("需解锁");
     });
 
     // StreamCoordinator MUST NOT have been disposed and Stream #1 MUST NOT have been aborted!
@@ -2082,7 +2109,7 @@ describe("PR #6 Round 3 regression suite (5 P1 + 4 P2)", () => {
     expect(proxyStreams[0]?.signal?.aborted).toBe(false);
 
     // Log back in with SyncDrawer -> receives new token tok-v2
-    fireEvent.click(screen.getByRole("button", { name: /同步/ }));
+    openSystemMenuItem(/同步/);
     fireEvent.change(screen.getByLabelText("输入个人主密码"), {
       target: { value: "owner-pass-123" },
     });
@@ -2162,7 +2189,7 @@ describe("PR #6 Round 3 regression suite (5 P1 + 4 P2)", () => {
       <App initialWorkspaceId="ws-hub-0" storage={storage} fetchImpl={mockFetch} />,
     );
     await waitFor(() => {
-      expect(screen.queryAllByText("gpt-4o-mini").length).toBeGreaterThan(0);
+      expect(getActiveModelAttr()).toBe("gpt-4o-mini");
     });
 
     fireEvent.click(screen.getByRole("button", { name: "+ 提问" }));
@@ -2295,7 +2322,7 @@ describe("PR #6 Round 3 regression suite (5 P1 + 4 P2)", () => {
     );
 
     await waitFor(() => {
-      expect(screen.queryAllByText("mock-gpt-4o-stream").length).toBeGreaterThan(0);
+      expect(getActiveModelAttr()).toBe("mock-gpt-4o-stream");
     });
 
     fireEvent.click(screen.getByRole("button", { name: "+ 提问" }));

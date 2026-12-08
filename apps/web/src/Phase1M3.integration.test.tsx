@@ -17,6 +17,28 @@ function createOfflineFetch(): typeof fetch {
   ) as unknown as typeof fetch;
 }
 
+function openSystemMenuItem(name: RegExp | string) {
+  const sysBtn = screen.getByRole("button", { name: "系统菜单" });
+  if (sysBtn.getAttribute("aria-expanded") !== "true") {
+    fireEvent.click(sysBtn);
+  }
+  fireEvent.click(screen.getByRole("menuitem", { name }));
+}
+
+function openCardMoreMenu(card: HTMLElement) {
+  const moreBtn = card.querySelector('button[aria-label="卡片更多操作"]') as HTMLButtonElement;
+  expect(moreBtn).toBeTruthy();
+  fireEvent.click(moreBtn);
+}
+
+function getSyncStatusAttr(): string | null {
+  return document.querySelector("[data-sync-status]")?.getAttribute("data-sync-status") ?? null;
+}
+
+function getActiveModelAttr(): string | null {
+  return document.querySelector("[data-active-model]")?.getAttribute("data-active-model") ?? null;
+}
+
 function createControlledSseStream() {
   const encoder = new TextEncoder();
   let controllerRef: ReadableStreamDefaultController<Uint8Array> | null = null;
@@ -100,7 +122,7 @@ describe("Phase 1 M3 UI end-to-end integration", () => {
     expect(reloadedCheckbox.getAttribute("aria-checked")).toBe("mixed");
 
     // 3. Export drawer: create blank workspace canvas & reset demo dataset
-    fireEvent.click(screen.getByRole("button", { name: "导出" }));
+    openSystemMenuItem(/^导出$/);
     const blankNameInput = screen.getByRole("textbox", { name: "空白画布名称" });
     fireEvent.change(blankNameInput, { target: { value: "全新研究空白画布" } });
     fireEvent.click(screen.getByRole("button", { name: "新建空白画布" }));
@@ -111,7 +133,7 @@ describe("Phase 1 M3 UI end-to-end integration", () => {
     });
 
     // Reset demo knowledge network
-    fireEvent.click(screen.getByRole("button", { name: "导出" }));
+    openSystemMenuItem(/^导出$/);
     fireEvent.click(screen.getByRole("button", { name: "重置演示知识网络" }));
 
     await waitFor(async () => {
@@ -167,11 +189,11 @@ describe("Phase 1 M3 UI end-to-end integration", () => {
 
     render(<App initialWorkspaceId="ws-hub-0" storage={storage} fetchImpl={mockFetch} />);
 
-    // Confirm Demo badge shown before configuring real models
-    expect(screen.getAllByText("Demo").length).toBeGreaterThan(0);
+    // Confirm Demo active model state before configuring real models (no Demo card badge per v0.1.1)
+    expect(getActiveModelAttr()).toBe("Demo");
 
-    // Open Model Drawer
-    fireEvent.click(screen.getByRole("button", { name: /模型/ }));
+    // Open Model Drawer via ··· system menu
+    openSystemMenuItem(/模型/);
     expect(screen.getByRole("dialog", { name: "模型配置抽屉" })).toBeTruthy();
 
     // Escape inside open drawer closes drawer WITHOUT exiting child workspace!
@@ -180,7 +202,7 @@ describe("Phase 1 M3 UI end-to-end integration", () => {
     expect(document.querySelector('[data-view-mode="workspace"]')).toBeTruthy();
 
     // Reopen drawer and save Primary & Secondary BYOK profiles
-    fireEvent.click(screen.getByRole("button", { name: /模型/ }));
+    openSystemMenuItem(/模型/);
     fireEvent.change(screen.getByRole("textbox", { name: "配置名称" }), {
       target: { value: "Primary OpenAI" },
     });
@@ -221,9 +243,10 @@ describe("Phase 1 M3 UI end-to-end integration", () => {
     // Close Model Drawer
     fireEvent.click(screen.getByRole("button", { name: "关闭模型抽屉" }));
 
-    // Fork 2 concurrent branches from card A
+    // Fork 2 concurrent branches from card A via ··· menu
     const cardA = document.querySelector('[data-node-id="A"]') as HTMLElement;
-    const forkBtn = Array.from(cardA.querySelectorAll("button")).find((b) =>
+    openCardMoreMenu(cardA);
+    const forkBtn = Array.from(cardA.querySelectorAll('[role="menuitem"]')).find((b) =>
       b.textContent?.includes("分叉 ×N"),
     );
     fireEvent.click(forkBtn as HTMLButtonElement);
@@ -300,16 +323,19 @@ describe("Phase 1 M3 UI end-to-end integration", () => {
     fireEvent.click(toggleThinkingBtn as HTMLButtonElement);
     expect(screen.getByText("先分析核心变量再归纳。")).toBeTruthy();
 
-    // Switch model on aborted branch 1 to DeepSeek Reasoner and verify regeneration preserves original prompt!
-    const modelSelect = branch1Card?.querySelector(
-      'select[aria-label="切换模型重新生成"]',
-    ) as HTMLSelectElement;
-    expect(modelSelect).toBeTruthy();
-    const deepseekOption = Array.from(modelSelect.options).find((o) =>
-      o.textContent?.includes("DeepSeek Reasoner"),
+    // Switch model on aborted branch 1 to DeepSeek Reasoner via ··· -> 换模型 submenu and verify regeneration preserves original prompt!
+    expect(branch1Card).toBeTruthy();
+    openCardMoreMenu(branch1Card as HTMLElement);
+    const switchModelItem = Array.from(
+      branch1Card?.querySelectorAll('[role="menuitem"]') ?? [],
+    ).find((b) => b.textContent?.includes("换模型"));
+    expect(switchModelItem).toBeTruthy();
+    fireEvent.click(switchModelItem as HTMLButtonElement);
+    const deepseekItem = Array.from(branch1Card?.querySelectorAll('[role="menuitem"]') ?? []).find(
+      (b) => b.textContent?.includes("DeepSeek Reasoner"),
     );
-    expect(deepseekOption).toBeTruthy();
-    fireEvent.change(modelSelect, { target: { value: deepseekOption?.value ?? "" } });
+    expect(deepseekItem).toBeTruthy();
+    fireEvent.click(deepseekItem as HTMLButtonElement);
 
     await waitFor(() => {
       expect(streamControls).toHaveLength(3);
@@ -334,7 +360,7 @@ describe("Phase 1 M3 UI end-to-end integration", () => {
 
     const first = render(<App storage={deviceAStorage} fetchImpl={offlineFetch} />);
 
-    fireEvent.click(screen.getByRole("button", { name: /模型/ }));
+    openSystemMenuItem(/模型/);
     fireEvent.change(screen.getByRole("textbox", { name: "配置名称" }), {
       target: { value: "E2EE Anthropic" },
     });
@@ -368,7 +394,7 @@ describe("Phase 1 M3 UI end-to-end integration", () => {
     });
 
     const second = render(<App storage={deviceBStorage} fetchImpl={offlineFetch} />);
-    fireEvent.click(screen.getByRole("button", { name: /模型/ }));
+    openSystemMenuItem(/模型/);
 
     await waitFor(() => {
       expect(screen.getByRole("button", { name: "解锁密钥" })).toBeTruthy();
@@ -439,7 +465,7 @@ describe("Phase 1 M3 UI end-to-end integration", () => {
 
     const offlineApp = render(<App storage={offlineStorage} fetchImpl={failingFetch} />);
     await waitFor(() => {
-      expect(document.querySelector("[data-sync-badge]")?.textContent).toBe("离线");
+      expect(getSyncStatusAttr()).toBe("离线");
     });
     expect(screen.queryByRole("alert")).toBeNull();
     offlineApp.unmount();
@@ -512,10 +538,10 @@ describe("Phase 1 M3 UI end-to-end integration", () => {
 
     // Initially needs unlock/setup
     await waitFor(() => {
-      expect(document.querySelector("[data-sync-badge]")?.textContent).toBe("需解锁");
+      expect(getSyncStatusAttr()).toBe("需解锁");
     });
 
-    fireEvent.click(screen.getByRole("button", { name: /同步/ }));
+    openSystemMenuItem(/同步/);
     expect(screen.getByText("首次部署：设置个人主密码")).toBeTruthy();
 
     fireEvent.change(screen.getByLabelText("设置个人主密码"), {
@@ -527,7 +553,7 @@ describe("Phase 1 M3 UI end-to-end integration", () => {
     fireEvent.click(screen.getByRole("button", { name: "设置主密码并开启同步" }));
 
     await waitFor(() => {
-      expect(document.querySelector("[data-sync-badge]")?.textContent).toBe("已同步");
+      expect(getSyncStatusAttr()).toBe("已同步");
     });
 
     // Logout stops SyncEngine and switches to Login form (initialized: true, authenticated: false)
@@ -543,7 +569,7 @@ describe("Phase 1 M3 UI end-to-end integration", () => {
     });
     fireEvent.click(screen.getByRole("button", { name: "解锁云端知识库" }));
     await waitFor(() => {
-      expect(document.querySelector("[data-sync-badge]")?.textContent).toBe("已同步");
+      expect(getSyncStatusAttr()).toBe("已同步");
     });
 
     const stopCountBeforeUnmount = stopSpy.mock.calls.length;
@@ -564,7 +590,7 @@ describe("Phase 1 M3 UI end-to-end integration", () => {
     });
 
     // 1. Add a new task with out-of-range ratios (startRatio=0.99, endRatio=1.5)
-    fireEvent.click(screen.getByRole("button", { name: "+ 添加任务" }));
+    fireEvent.click(screen.getByRole("button", { name: "+ 任务" }));
     const titleInput = screen.getByRole("textbox", { name: "新任务标题" });
     fireEvent.change(titleInput, { target: { value: "边界比例测试任务" } });
     fireEvent.change(screen.getByLabelText("新任务开始比例"), { target: { value: "0.99" } });
@@ -585,8 +611,8 @@ describe("Phase 1 M3 UI end-to-end integration", () => {
       expect((added?.endRatio ?? 0) > (added?.startRatio ?? 1)).toBe(true);
     });
 
-    // 2. Open inline edit, press Escape inside input -> must NOT exit child workspace!
-    fireEvent.click(screen.getByRole("button", { name: "编辑任务 边界比例测试任务" }));
+    // 2. Open inline edit via double-clicking task label, press Escape inside input -> must NOT exit child workspace!
+    fireEvent.doubleClick(screen.getByRole("button", { name: "边界比例测试任务" }));
     const editTitleInput = screen.getByRole("textbox", { name: "编辑任务标题" });
     editTitleInput.focus();
     fireEvent.keyDown(editTitleInput, { key: "Escape" });
@@ -594,7 +620,7 @@ describe("Phase 1 M3 UI end-to-end integration", () => {
     expect(document.querySelector('[data-view-mode="workspace"]')).toBeTruthy();
 
     // 3. Edit title and save
-    fireEvent.click(screen.getByRole("button", { name: "编辑任务 边界比例测试任务" }));
+    fireEvent.doubleClick(screen.getByRole("button", { name: "边界比例测试任务" }));
     fireEvent.change(screen.getByRole("textbox", { name: "编辑任务标题" }), {
       target: { value: "已重命名任务" },
     });
@@ -614,7 +640,7 @@ describe("Phase 1 M3 UI end-to-end integration", () => {
     });
   });
 
-  it("blocks cyclic multi-parent Merge edges via wouldCreateCycle and persists valid DAG Merge and cross_link edges", async () => {
+  it("connects workspace cards via unified edge-connect: manual connections ALWAYS persist as cross_link (never branch)", async () => {
     const storage = new MemoryStorage();
     render(
       <App initialWorkspaceId="ws-hub-0" storage={storage} fetchImpl={createOfflineFetch()} />,
@@ -627,64 +653,94 @@ describe("Phase 1 M3 UI end-to-end integration", () => {
 
     const cardA = document.querySelector('[data-node-id="A"]') as HTMLElement;
     const cardB = document.querySelector('[data-node-id="B"]') as HTMLElement;
-    const cardC = document.querySelector('[data-node-id="C"]') as HTMLElement;
     const cardF = document.querySelector('[data-node-id="F"]') as HTMLElement;
-    expect(cardA && cardB && cardC && cardF).toBeTruthy();
+    expect(cardA && cardB && cardF).toBeTruthy();
 
-    // 1. Attempt cyclic branch merge F -> A (since A -> C -> F already exists)
-    const mergeBtnF = Array.from(cardF.querySelectorAll("button")).find(
-      (b) => b.textContent?.trim() === "汇聚",
-    );
-    fireEvent.click(mergeBtnF as HTMLButtonElement);
-    const targetBtnA = Array.from(cardA.querySelectorAll("button")).find(
-      (b) => b.textContent?.trim() === "作为汇聚目标",
-    );
-    expect(targetBtnA).toBeTruthy();
-    fireEvent.click(targetBtnA as HTMLButtonElement);
+    // Wait for RAF to apply initial workspace camera transform to the world container
+    await waitFor(() => {
+      const worldEl = document.querySelector(".workspace-layer .world-container") as HTMLElement;
+      expect(worldEl?.style.transform).toContain("translate(");
+    });
 
-    // Must block with crisp B&W inline warning
-    expect(screen.getByRole("alert").textContent).toContain("无法汇聚");
-    const edgesAfterCycle = await storage.listEntities("edges", { workspaceId: "ws-hub-0" });
-    expect(edgesAfterCycle.some((e) => e.source_node_id === "F" && e.target_node_id === "A")).toBe(
-      false,
-    );
+    const getCardScreenRect = (el: HTMLElement) => {
+      const worldEl = document.querySelector(".workspace-layer .world-container") as HTMLElement;
+      const m = worldEl.style.transform.match(
+        /translate\(([-\d.]+)px,\s*([-\d.]+)px\)\s*scale\(([-\d.]+)\)/,
+      );
+      const camX = Number(m?.[1] ?? 0);
+      const camY = Number(m?.[2] ?? 0);
+      const zoom = Number(m?.[3] ?? 1);
+      const wx = Number.parseFloat(el.style.left || "0");
+      const wy = Number.parseFloat(el.style.top || "0");
+      const ww = Number.parseFloat(el.style.width || "360");
+      const wh = 210;
+      return {
+        left: camX + wx * zoom,
+        top: camY + wy * zoom,
+        right: camX + (wx + ww) * zoom,
+        bottom: camY + (wy + wh) * zoom,
+        width: ww * zoom,
+        height: wh * zoom,
+      };
+    };
 
-    // 2. Valid DAG multi-parent merge B -> F succeeds and persists!
-    const mergeBtnB = Array.from(cardB.querySelectorAll("button")).find(
-      (b) => b.textContent?.trim() === "汇聚",
-    );
-    fireEvent.click(mergeBtnB as HTMLButtonElement);
-    const targetBtnF = Array.from(cardF.querySelectorAll("button")).find(
-      (b) => b.textContent?.trim() === "作为汇聚目标",
-    );
-    fireEvent.click(targetBtnF as HTMLButtonElement);
+    const connectByEdgeDrag = async (srcEl: HTMLElement, dstEl: HTMLElement) => {
+      const srcRect = getCardScreenRect(srcEl);
+      const dstRect = getCardScreenRect(dstEl);
+      const srcX = srcRect.right + 3;
+      const srcY = srcRect.top + srcRect.height / 2;
+      const dstX = dstRect.left - 3;
+      const dstY = dstRect.top + dstRect.height / 2;
+      // Hover outer edge for >60ms dwell so hotspot activates, then press-drag to target
+      fireEvent.pointerMove(document, { clientX: srcX, clientY: srcY, buttons: 0 });
+      await new Promise((r) => setTimeout(r, 75));
+      fireEvent.pointerMove(document, { clientX: srcX, clientY: srcY, buttons: 0 });
+      fireEvent.pointerDown(document, {
+        clientX: srcX,
+        clientY: srcY,
+        button: 0,
+        buttons: 1,
+      });
+      fireEvent.pointerMove(document, { clientX: dstX, clientY: dstY, buttons: 1 });
+      fireEvent.pointerUp(document, { clientX: dstX, clientY: dstY, button: 0, buttons: 0 });
+    };
+
+    // 1. Cyclic F -> A (since A -> C -> F exists) MUST gracefully downgrade to kind: "cross_link" (never 400!)
+    await connectByEdgeDrag(cardF, cardA);
 
     await waitFor(async () => {
       const edges = await storage.listEntities("edges", { workspaceId: "ws-hub-0" });
+      expect(
+        edges.some(
+          (e) => e.kind === "cross_link" && e.source_node_id === "F" && e.target_node_id === "A",
+        ),
+      ).toBe(true);
+    });
+    expect(screen.queryByRole("alert")).toBeNull();
+
+    // 2. Acyclic B -> F MUST ALSO persist as kind: "cross_link" (Designer §4.6 / P1-10: manual connect never creates branch)
+    await connectByEdgeDrag(cardB, cardF);
+
+    await waitFor(async () => {
+      const edges = await storage.listEntities("edges", { workspaceId: "ws-hub-0" });
+      expect(
+        edges.some(
+          (e) => e.kind === "cross_link" && e.source_node_id === "B" && e.target_node_id === "F",
+        ),
+      ).toBe(true);
       expect(
         edges.some(
           (e) => e.kind === "branch" && e.source_node_id === "B" && e.target_node_id === "F",
         ),
-      ).toBe(true);
+      ).toBe(false);
     });
 
-    // 3. Cross-branch weak link B -> C succeeds and persists!
-    const crossBtnB = Array.from(cardB.querySelectorAll("button")).find(
-      (b) => b.textContent?.trim() === "关联",
-    );
-    fireEvent.click(crossBtnB as HTMLButtonElement);
-    const connectBtnC = Array.from(cardC.querySelectorAll("button")).find(
-      (b) => b.textContent?.trim() === "连接到此",
-    );
-    fireEvent.click(connectBtnC as HTMLButtonElement);
-
-    await waitFor(async () => {
-      const edges = await storage.listEntities("edges", { workspaceId: "ws-hub-0" });
-      expect(
-        edges.some(
-          (e) => e.kind === "cross_link" && e.source_node_id === "B" && e.target_node_id === "C",
-        ),
-      ).toBe(true);
-    });
+    // 3. Re-connecting an already connected pair (F -> B in reverse) MUST deduplicate and NOT create a duplicate edge!
+    const countBeforeDup = (await storage.listEntities("edges", { workspaceId: "ws-hub-0" }))
+      .length;
+    await connectByEdgeDrag(cardF, cardB);
+    await new Promise((r) => setTimeout(r, 40));
+    const countAfterDup = (await storage.listEntities("edges", { workspaceId: "ws-hub-0" })).length;
+    expect(countAfterDup).toBe(countBeforeDup);
   });
 });

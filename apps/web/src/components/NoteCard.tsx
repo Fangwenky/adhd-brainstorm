@@ -1,38 +1,86 @@
 import type { NoteNode } from "@adhd-brainstorm/shared";
-import { type CSSProperties, memo, type PointerEvent, useCallback } from "react";
-import type { PendingEdgeLinkState } from "./AiBranchCard.js";
+import {
+  type CSSProperties,
+  memo,
+  type PointerEvent,
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+} from "react";
 
 export interface NoteCardProps {
   readonly node: NoteNode;
   readonly selected: boolean;
   readonly dragging: boolean;
-  readonly pendingEdgeLink?: PendingEdgeLinkState | null;
   readonly onSelect: (nodeId: string) => void;
   readonly onHoverChange: (nodeId: string, hovered: boolean) => void;
   readonly onFocusChange: (nodeId: string, focused: boolean) => void;
   readonly onDragStart: (nodeId: string, event: PointerEvent<HTMLElement>) => void;
   readonly onUpdateNote: (nodeId: string, patch: { title?: string; content?: string }) => void;
-  readonly onStartEdgeLink?: (sourceNodeId: string, kind: "cross_link" | "branch") => void;
-  readonly onCompleteEdgeLink?: (targetNodeId: string) => void;
   readonly onDeleteNode?: (nodeId: string) => void;
+  readonly onMenuOpenChange?: (nodeId: string, open: boolean) => void;
   readonly onRegisterElement: (nodeId: string, element: HTMLDivElement | null) => void;
+}
+
+function isImeComposingEvent(e: {
+  readonly isComposing?: boolean;
+  readonly keyCode?: number;
+  readonly nativeEvent?: { readonly isComposing?: boolean; readonly keyCode?: number };
+}): boolean {
+  return Boolean(
+    e.isComposing ||
+      e.nativeEvent?.isComposing ||
+      e.keyCode === 229 ||
+      e.nativeEvent?.keyCode === 229,
+  );
 }
 
 export const NoteCard = memo(function NoteCard({
   node,
   selected,
   dragging,
-  pendingEdgeLink,
   onSelect,
   onHoverChange,
   onFocusChange,
   onDragStart,
   onUpdateNote,
-  onStartEdgeLink,
-  onCompleteEdgeLink,
   onDeleteNode,
+  onMenuOpenChange,
   onRegisterElement,
 }: NoteCardProps) {
+  const [menuOpen, setMenuOpen] = useState(false);
+  const menuWrapRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    onMenuOpenChange?.(node.id, menuOpen);
+    return () => {
+      onMenuOpenChange?.(node.id, false);
+    };
+  }, [menuOpen, node.id, onMenuOpenChange]);
+
+  useEffect(() => {
+    if (!menuOpen) return;
+    const handleOutside = (ev: globalThis.PointerEvent) => {
+      if (menuWrapRef.current && !menuWrapRef.current.contains(ev.target as Node)) {
+        setMenuOpen(false);
+      }
+    };
+    const handleKey = (ev: KeyboardEvent) => {
+      if (isImeComposingEvent(ev)) return;
+      if (ev.key === "Escape") {
+        ev.stopPropagation();
+        setMenuOpen(false);
+      }
+    };
+    document.addEventListener("pointerdown", handleOutside, true);
+    window.addEventListener("keydown", handleKey, true);
+    return () => {
+      document.removeEventListener("pointerdown", handleOutside, true);
+      window.removeEventListener("keydown", handleKey, true);
+    };
+  }, [menuOpen]);
+
   const setArticleRef = useCallback(
     (el: HTMLElement | null) => {
       onRegisterElement(node.id, el as HTMLDivElement | null);
@@ -40,16 +88,18 @@ export const NoteCard = memo(function NoteCard({
     [node.id, onRegisterElement],
   );
 
+  const handleCopy = () => {
+    if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
+      void navigator.clipboard.writeText(`${node.title}\n\n${node.content}`);
+    }
+    setMenuOpen(false);
+  };
+
   const style: CSSProperties = {
     left: `${node.x}px`,
     top: `${node.y}px`,
     width: `${node.width}px`,
   };
-
-  const canCompleteLinkHere =
-    pendingEdgeLink !== null &&
-    pendingEdgeLink !== undefined &&
-    pendingEdgeLink.sourceNodeId !== node.id;
 
   return (
     <article
@@ -61,6 +111,7 @@ export const NoteCard = memo(function NoteCard({
         "card--note",
         selected ? "is-selected" : "",
         dragging ? "is-dragging" : "",
+        menuOpen ? "has-menu-open" : "",
       ]
         .filter(Boolean)
         .join(" ")}
@@ -76,20 +127,61 @@ export const NoteCard = memo(function NoteCard({
           onPointerDown={(e) => onDragStart(node.id, e)}
           title="拖动笔记卡"
         />
-        {canCompleteLinkHere && onCompleteEdgeLink ? (
-          <div className="note__link-banner" onPointerDown={(e) => e.stopPropagation()}>
-            <button
-              type="button"
-              className="card__link-target-btn"
-              onClick={(e) => {
-                e.stopPropagation();
-                onCompleteEdgeLink(node.id);
-              }}
-            >
-              {pendingEdgeLink.kind === "branch" ? "作为汇聚目标" : "连接到此"}
-            </button>
-          </div>
-        ) : null}
+
+        <div
+          ref={menuWrapRef}
+          className="note__menu-wrap"
+          onPointerDown={(e) => e.stopPropagation()}
+        >
+          <button
+            type="button"
+            className="card__action-btn card__more-btn note__more-btn"
+            aria-label="笔记更多操作"
+            aria-haspopup="menu"
+            aria-expanded={menuOpen}
+            onClick={(e) => {
+              e.stopPropagation();
+              setMenuOpen((prev) => !prev);
+            }}
+          >
+            ···
+          </button>
+
+          {menuOpen ? (
+            <div className="popover-menu note__menu" role="menu" aria-label="笔记操作菜单">
+              <button
+                type="button"
+                role="menuitem"
+                className="popover-menu__item"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  handleCopy();
+                }}
+              >
+                <span>复制</span>
+              </button>
+              {onDeleteNode ? (
+                <>
+                  <hr className="popover-menu__sep" />
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className="popover-menu__item"
+                    aria-label="删除笔记"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      setMenuOpen(false);
+                      onDeleteNode(node.id);
+                    }}
+                  >
+                    <span>删除</span>
+                  </button>
+                </>
+              ) : null}
+            </div>
+          ) : null}
+        </div>
+
         <input
           type="text"
           className="note__title-input"
@@ -99,6 +191,7 @@ export const NoteCard = memo(function NoteCard({
           onFocus={() => onFocusChange(node.id, true)}
           onBlur={() => onFocusChange(node.id, false)}
           onKeyDown={(e) => {
+            if (isImeComposingEvent(e)) return;
             if (e.key === "Escape") {
               e.stopPropagation();
               e.currentTarget.blur();
@@ -114,6 +207,7 @@ export const NoteCard = memo(function NoteCard({
           onFocus={() => onFocusChange(node.id, true)}
           onBlur={() => onFocusChange(node.id, false)}
           onKeyDown={(e) => {
+            if (isImeComposingEvent(e)) return;
             if (e.key === "Escape") {
               e.stopPropagation();
               e.currentTarget.blur();
@@ -121,35 +215,6 @@ export const NoteCard = memo(function NoteCard({
           }}
           onChange={(e) => onUpdateNote(node.id, { content: e.target.value })}
         />
-        {onStartEdgeLink || onDeleteNode ? (
-          <div className="card__foot">
-            {onStartEdgeLink ? (
-              <button
-                type="button"
-                className="card__action-btn"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  onStartEdgeLink(node.id, "cross_link");
-                }}
-              >
-                关联
-              </button>
-            ) : null}
-            {onDeleteNode ? (
-              <button
-                type="button"
-                className="card__action-btn"
-                aria-label="删除笔记"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  onDeleteNode(node.id);
-                }}
-              >
-                删除
-              </button>
-            ) : null}
-          </div>
-        ) : null}
       </div>
 
       <div className="card__mid" aria-hidden="true">
