@@ -173,9 +173,13 @@ export function deriveWorkspaceGroups(graph: WorkspaceGroupGraph): DeriveWorkspa
     adjacency.set(node.id, []);
   }
 
+  const seenEdgeIds = new Set<string>();
   const activeEdges: CanvasEdge[] = [];
   for (const edge of graph.edges) {
     if (edge.deletedAt !== null) {
+      continue;
+    }
+    if (seenEdgeIds.has(edge.id)) {
       continue;
     }
     if (edge.sourceNodeId === edge.targetNodeId) {
@@ -184,6 +188,7 @@ export function deriveWorkspaceGroups(graph: WorkspaceGroupGraph): DeriveWorkspa
     if (!nodeById.has(edge.sourceNodeId) || !nodeById.has(edge.targetNodeId)) {
       continue;
     }
+    seenEdgeIds.add(edge.id);
     activeEdges.push(edge);
     adjacency.get(edge.sourceNodeId)?.push({
       neighborId: edge.targetNodeId,
@@ -344,6 +349,7 @@ export function deriveWorkspaceGroups(graph: WorkspaceGroupGraph): DeriveWorkspa
           continue;
         }
         const uOwnerOrder = rootOrder.get(uOwner) ?? Number.POSITIVE_INFINITY;
+        const uPenalty = bestEdgePenalty.get(u) ?? 0;
         const neighbors = adjacency.get(u);
         if (!neighbors) {
           continue;
@@ -354,7 +360,7 @@ export function deriveWorkspaceGroups(graph: WorkspaceGroupGraph): DeriveWorkspa
           if (rootSet.has(v)) {
             continue;
           }
-          const candPenalty = isForwardBranch ? 0 : 1;
+          const candPenalty = uPenalty + (isForwardBranch ? 0 : 1);
           const existingDist = dist.get(v);
 
           if (existingDist === undefined) {
@@ -363,7 +369,7 @@ export function deriveWorkspaceGroups(graph: WorkspaceGroupGraph): DeriveWorkspa
             owner.set(v, uOwner);
             nextLayer.push(v);
           } else if (existingDist === nextDepth) {
-            const prevPenalty = bestEdgePenalty.get(v) ?? 1;
+            const prevPenalty = bestEdgePenalty.get(v) ?? Number.POSITIVE_INFINITY;
             const prevOwner = owner.get(v);
             const prevOwnerOrder =
               prevOwner !== undefined

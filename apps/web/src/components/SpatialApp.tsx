@@ -1635,7 +1635,13 @@ export function SpatialApp({
       if (!bundle) return;
 
       const idPrefix =
-        pending.node.kind === "ai_branch" ? "branch" : pending.node.kind === "note" ? "note" : "tl";
+        pending.node.kind === "ai_branch"
+          ? "branch"
+          : pending.node.kind === "note"
+            ? "note"
+            : pending.node.kind === "table"
+              ? "tbl"
+              : "tl";
       const oldNodeId = pending.node.id;
       const newNodeId = generateStorageId(idPrefix);
       const existingNodeIds = new Set(bundle.nodes.map((n) => n.id));
@@ -1674,38 +1680,42 @@ export function SpatialApp({
               ...pending.node,
               id: newNodeId,
               parentId: parentStillExists ? pending.node.parentId : null,
+              ...(pending.node.sourceSelection !== undefined
+                ? {
+                    sourceSelection:
+                      pending.node.sourceSelection &&
+                      parentStillExists &&
+                      existingNodeIds.has(pending.node.sourceSelection.sourceNodeId) &&
+                      pending.node.sourceSelection.sourceNodeId === pending.node.parentId
+                        ? pending.node.sourceSelection
+                        : null,
+                  }
+                : {}),
               createdAt: nowMs,
               updatedAt: nowMs,
               deletedAt: null,
             };
 
       // P1-2: Remap surviving child cards' `parentId` and `sourceSelection.sourceNodeId` to `newNodeId`
+      // (including child cards converted away from `ai_branch` that carry sidecar `sourceSelection`)
       // so quote jump-back, source highlight underlines, and D1 references stay 100% consistent.
       const remapChildNode = (node: CanvasNode): CanvasNode => {
         const matchesParent = node.parentId === oldNodeId;
-        const matchesSourceSelection =
-          node.kind === "ai_branch" && node.sourceSelection?.sourceNodeId === oldNodeId;
+        const matchesSourceSelection = node.sourceSelection?.sourceNodeId === oldNodeId;
         if (!matchesParent && !matchesSourceSelection) {
           return node;
         }
-        if (node.kind === "ai_branch") {
-          return {
-            ...node,
-            ...(matchesParent ? { parentId: newNodeId } : {}),
-            ...(matchesSourceSelection && node.sourceSelection
-              ? {
-                  sourceSelection: {
-                    ...node.sourceSelection,
-                    sourceNodeId: newNodeId,
-                  },
-                }
-              : {}),
-            updatedAt: nowMs,
-          };
-        }
+        const remappedSelection =
+          matchesSourceSelection && node.sourceSelection
+            ? {
+                ...node.sourceSelection,
+                sourceNodeId: newNodeId,
+              }
+            : undefined;
         return {
           ...node,
-          parentId: newNodeId,
+          ...(matchesParent ? { parentId: newNodeId } : {}),
+          ...(remappedSelection !== undefined ? { sourceSelection: remappedSelection } : {}),
           updatedAt: nowMs,
         };
       };

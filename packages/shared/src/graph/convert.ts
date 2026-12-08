@@ -45,8 +45,13 @@ function clampString(value: string, maxChars: number): string {
   return value.slice(0, maxChars);
 }
 
+function getOwnCell(cells: Record<string, string>, colId: string): string {
+  return Object.hasOwn(cells, colId) ? (cells[colId] ?? "") : "";
+}
+
 /**
- * Splits a single GFM pipe-table row into trimmed cell strings while respecting escaped pipes `\|`.
+ * Splits a single GFM pipe-table row into trimmed cell strings while symmetrically unescaping
+ * `\\` -> `\` and `\|` -> `|`, and tracking trailing unescaped pipe boundaries accurately.
  */
 function splitGfmTableRow(line: string): string[] | null {
   const trimmed = line.trim();
@@ -57,6 +62,9 @@ function splitGfmTableRow(line: string): string[] | null {
   const cells: string[] = [];
   let current = "";
   let escaped = false;
+  let hasUnescapedPipe = false;
+  let endedWithUnescapedPipe = false;
+  const startedWithPipe = trimmed.startsWith("|");
 
   for (let i = 0; i < trimmed.length; i += 1) {
     const ch = trimmed[i];
@@ -64,8 +72,8 @@ function splitGfmTableRow(line: string): string[] | null {
       break;
     }
     if (escaped) {
-      if (ch === "|") {
-        current += "|";
+      if (ch === "|" || ch === "\\") {
+        current += ch;
       } else {
         current += `\\${ch}`;
       }
@@ -77,22 +85,29 @@ function splitGfmTableRow(line: string): string[] | null {
       continue;
     }
     if (ch === "|") {
+      hasUnescapedPipe = true;
+      if (i === trimmed.length - 1) {
+        endedWithUnescapedPipe = true;
+      }
       cells.push(current);
       current = "";
       continue;
     }
     current += ch;
   }
+  if (!hasUnescapedPipe) {
+    return null;
+  }
   if (escaped) {
     current += "\\";
   }
   cells.push(current);
 
-  // Strip optional leading and trailing empty segments caused by outer pipes `| a | b |`.
-  if (trimmed.startsWith("|") && cells.length > 0) {
+  // Strip optional leading and trailing empty segments caused by unescaped outer pipes `| a | b |`.
+  if (startedWithPipe && cells.length > 0) {
     cells.shift();
   }
-  if (trimmed.endsWith("|") && !trimmed.endsWith("\\|") && cells.length > 0) {
+  if (endedWithUnescapedPipe && cells.length > 0) {
     cells.pop();
   }
 
@@ -147,17 +162,38 @@ export function parseMarkdownTable(
   );
 
   const lines = markdown.replace(/\r\n?/g, "\n").split("\n");
-  let insideFence = false;
+  let fenceChar: "`" | "~" | null = null;
+  let fenceLen = 0;
 
   for (let i = 0; i < lines.length - 1; i += 1) {
     const rawLine = lines[i] ?? "";
     const trimmed = rawLine.trim();
-    if (trimmed.startsWith("```") || trimmed.startsWith("~~~")) {
-      insideFence = !insideFence;
+
+    if (fenceChar !== null) {
+      const closeMatch = trimmed.match(/^(`{3,}|~{3,})[ \t]*$/);
+      if (
+        closeMatch &&
+        closeMatch[1] !== undefined &&
+        closeMatch[1][0] === fenceChar &&
+        closeMatch[1].length >= fenceLen
+      ) {
+        fenceChar = null;
+        fenceLen = 0;
+      }
       continue;
     }
-    if (insideFence) {
-      continue;
+
+    const openMatch = trimmed.match(/^(`{3,}|~{3,})(.*)$/);
+    if (openMatch && openMatch[1] !== undefined) {
+      const marker = openMatch[1];
+      const info = openMatch[2] ?? "";
+      const ch = marker[0] as "`" | "~";
+      // CommonMark: backtick fence info strings cannot contain backticks (excludes single-line ```inline``` spans).
+      if (!(ch === "`" && info.includes("`"))) {
+        fenceChar = ch;
+        fenceLen = marker.length;
+        continue;
+      }
     }
 
     const headerCells = splitGfmTableRow(rawLine);
@@ -223,6 +259,7 @@ export function parseMarkdownTable(
 
 function escapeMarkdownTableCell(value: string): string {
   return value
+    .replace(/\\/g, "\\\\")
     .replace(/\|/g, "\\|")
     .replace(/\r\n?|\n/g, " ")
     .trim();
@@ -239,7 +276,7 @@ function formatDelimiterCell(align?: TableColumnAlign): string {
 }
 
 /**
- * Serializes a `TableData` object into a standard GFM pipe table with proper pipe/newline escaping.
+ * Serializes a `TableData` object into a standard GFM pipe table with proper backslash/pipe/newline escaping.
  */
 export function serializeTableToMarkdown(table: TableData): string {
   if (table.columns.length === 0) {
@@ -252,7 +289,7 @@ export function serializeTableToMarkdown(table: TableData): string {
   const sepLine = `| ${cols.map((col) => formatDelimiterCell(col.align)).join(" | ")} |`;
   const bodyLines = rows.map(
     (row) =>
-      `| ${cols.map((col) => escapeMarkdownTableCell(row.cells[col.id] ?? "")).join(" | ")} |`,
+      `| ${cols.map((col) => escapeMarkdownTableCell(getOwnCell(row.cells, col.id))).join(" | ")} |`,
   );
 
   return [headerLine, sepLine, ...bodyLines].join("\n");
@@ -426,9 +463,9 @@ function buildTimelineFromNode(node: CanvasNode, now: number): TimelineTask {
     if (firstColId) {
       entries = node.table.rows
         .map((row) => ({
-          title: (row.cells[firstColId] ?? "").trim(),
-          status: secondColId ? parseStatusHint(row.cells[secondColId] ?? "") : "todo",
-          priority: thirdColId ? parsePriorityHint(row.cells[thirdColId] ?? "") : "medium",
+          title: getOwnCell(row.cells, firstColId).trim(),
+          status: secondColId ? parseStatusHint(getOwnCell(row.cells, secondColId)) : "todo",
+          priority: thirdColId ? parsePriorityHint(getOwnCell(row.cells, thirdColId)) : "medium",
         }))
         .filter((entry) => entry.title.length > 0);
     }
@@ -498,11 +535,24 @@ function cloneTimelineTask(timeline: TimelineTask): TimelineTask {
 }
 
 function cloneAiNodeMeta(meta: AiNodeMeta): AiNodeMeta {
+  const normalizedStatus: AiNodeMeta["status"] =
+    meta.status === "queued" || meta.status === "streaming" ? "aborted" : meta.status;
   return {
     ...meta,
+    status: normalizedStatus,
     ...(meta.keyPoints !== undefined ? { keyPoints: [...meta.keyPoints] } : {}),
     ...(meta.usage !== undefined ? { usage: { ...meta.usage } } : {}),
   };
+}
+
+function timelineItemsMatch(
+  a: readonly TimelineTaskItem[],
+  b: readonly TimelineTaskItem[],
+): boolean {
+  return (
+    a.length === b.length &&
+    a.every((item, idx) => item.title === b[idx]?.title && item.status === b[idx]?.status)
+  );
 }
 
 function tablesStructurallyEqual(a: TableData, b: TableData): boolean {
@@ -533,7 +583,43 @@ function tablesStructurallyEqual(a: TableData, b: TableData): boolean {
       return false;
     }
     for (const col of a.columns) {
-      if ((rowA.cells[col.id] ?? "") !== (rowB.cells[col.id] ?? "")) {
+      if (getOwnCell(rowA.cells, col.id) !== getOwnCell(rowB.cells, col.id)) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+function tableValuesEqual(a: TableData, b: TableData): boolean {
+  if (a.columns.length !== b.columns.length || a.rows.length !== b.rows.length) {
+    return false;
+  }
+  for (let c = 0; c < a.columns.length; c += 1) {
+    const colA = a.columns[c];
+    const colB = b.columns[c];
+    if (
+      !colA ||
+      !colB ||
+      colA.label !== colB.label ||
+      (colA.align ?? "left") !== (colB.align ?? "left")
+    ) {
+      return false;
+    }
+  }
+  for (let r = 0; r < a.rows.length; r += 1) {
+    const rowA = a.rows[r];
+    const rowB = b.rows[r];
+    if (!rowA || !rowB) {
+      return false;
+    }
+    for (let c = 0; c < a.columns.length; c += 1) {
+      const colA = a.columns[c];
+      const colB = b.columns[c];
+      if (!colA || !colB) {
+        return false;
+      }
+      if (getOwnCell(rowA.cells, colA.id) !== getOwnCell(rowB.cells, colB.id)) {
         return false;
       }
     }
@@ -647,15 +733,23 @@ export function convertNodeKind<K extends CanvasNodeKind>(
           { ...node, kind: "note" } as NoteNode,
           node.timeline.startAt,
         );
-        const itemsMatch =
-          projectedFromContent.items.length === node.timeline.items.length &&
-          projectedFromContent.items.every(
-            (item, idx) =>
-              item.title === node.timeline.items[idx]?.title &&
-              item.status === node.timeline.items[idx]?.status,
-          );
-        if (itemsMatch) {
+        if (timelineItemsMatch(projectedFromContent.items, node.timeline.items)) {
           return node.content;
+        }
+        if (node.aiMeta?.keyPoints && node.aiMeta.keyPoints.length > 0) {
+          const projectedFromAi = buildTimelineFromNode(
+            {
+              ...node,
+              kind: "ai_branch",
+              prompt: node.prompt ?? "",
+              sourceSelection: preservedSelection,
+              aiMeta: node.aiMeta,
+            },
+            node.timeline.startAt,
+          );
+          if (timelineItemsMatch(projectedFromAi.items, node.timeline.items)) {
+            return node.content;
+          }
         }
         return checklist.length > 0 ? checklist : node.content;
       }
@@ -715,21 +809,21 @@ export function convertNodeKind<K extends CanvasNodeKind>(
   if (targetKind === "table") {
     let table: TableData;
     if (preservedTable !== undefined) {
-      // Restore preserved sidecar losslessly unless the note content was explicitly edited away from it.
+      // Restore preserved sidecar losslessly unless text content was explicitly modified while in note/ai_branch.
       const serializedPreserved = serializeTableToMarkdown(preservedTable).trim();
       const currentTrimmed = node.content.trim();
-      const parsedFromContent =
-        currentTrimmed.length > 0 ? parseMarkdownTable(currentTrimmed) : null;
-      if (
+      const projectedFromText = currentTrimmed.length > 0 ? buildTableFromText(node.content) : null;
+      const isUnmodifiedText =
         node.kind === "timeline_task" ||
         currentTrimmed.length === 0 ||
         currentTrimmed === serializedPreserved ||
-        parsedFromContent === null
-      ) {
-        table = preservedTable;
-      } else {
-        table = parsedFromContent;
-      }
+        (projectedFromText !== null &&
+          (tablesStructurallyEqual(preservedTable, projectedFromText) ||
+            tableValuesEqual(preservedTable, projectedFromText)));
+
+      table = isUnmodifiedText
+        ? preservedTable
+        : (projectedFromText ?? buildTableFromText(node.content));
     } else if (node.kind === "timeline_task") {
       table = buildTableFromTimeline(node.timeline);
     } else {
@@ -756,7 +850,34 @@ export function convertNodeKind<K extends CanvasNodeKind>(
   }
 
   // targetKind === "timeline_task"
-  const timeline = preservedTimeline ?? buildTimelineFromNode(node, updatedAt);
+  let timeline: TimelineTask;
+  if (preservedTimeline !== undefined) {
+    if (node.kind === "table") {
+      timeline = preservedTimeline;
+    } else {
+      const currentTrimmed = node.content.trim();
+      const serializedChecklist = serializeTimelineToChecklist(preservedTimeline).trim();
+      const projectedFromCurrent = buildTimelineFromNode(node, preservedTimeline.startAt);
+      const matchesChecklist = currentTrimmed.length > 0 && currentTrimmed === serializedChecklist;
+      const matchesProjected = timelineItemsMatch(
+        projectedFromCurrent.items,
+        preservedTimeline.items,
+      );
+      const matchesEmptyContent =
+        currentTrimmed.length === 0 && preservedTimeline.items.length === 0;
+      const matchesAiKeyPoints =
+        node.kind === "ai_branch" &&
+        node.aiMeta.keyPoints !== undefined &&
+        node.aiMeta.keyPoints.length > 0 &&
+        timelineItemsMatch(projectedFromCurrent.items, preservedTimeline.items);
+      timeline =
+        matchesChecklist || matchesProjected || matchesEmptyContent || matchesAiKeyPoints
+          ? preservedTimeline
+          : buildTimelineFromNode(node, updatedAt);
+    }
+  } else {
+    timeline = buildTimelineFromNode(node, updatedAt);
+  }
   const title =
     node.title.trim().length > 0
       ? node.title

@@ -98,7 +98,7 @@ export class MemoryStorage implements StorageAdapter {
       const existingRecord = existing ?? existingOutbox?.record;
       if (existingRecord !== undefined) {
         return {
-          record: { ...existingRecord },
+          record: normalizeSyncEntityRecord(entity, existingRecord),
           outboxEntry: null,
           skipped: true,
         };
@@ -241,7 +241,10 @@ export class MemoryStorage implements StorageAdapter {
     const sliced = limit !== undefined ? entries.slice(0, Math.max(0, limit)) : entries;
     return sliced.map((entry) => ({
       ...entry,
-      record: { ...entry.record },
+      record: normalizeSyncEntityRecord(
+        entry.entity,
+        entry.record as SyncEntityRecordMap[typeof entry.entity],
+      ),
     }));
   }
 
@@ -406,7 +409,13 @@ export class MemoryStorage implements StorageAdapter {
       const table = this.#entities[entry.entity] as Map<string, SyncEntityRecord>;
       const snapshotRow = table.get(entry.id);
       if (shouldOverlayOutboxOnSnapshot(entry, snapshotRow, this.#syncMeta.clientId)) {
-        table.set(entry.id, { ...entry.record });
+        table.set(
+          entry.id,
+          normalizeSyncEntityRecord(
+            entry.entity,
+            entry.record as SyncEntityRecordMap[typeof entry.entity],
+          ),
+        );
       } else {
         this.#outbox.delete(key);
       }

@@ -402,4 +402,54 @@ describe("shared domain schema contracts", () => {
     expect(isAiNodeMeta({ ...aiNode.aiMeta, keyPointsSource: "invalid-source" })).toBe(false);
     expect(isAiNodeMeta({ ...aiNode.aiMeta, usage: { cacheReadInputTokens: -5 } })).toBe(false);
   });
+
+  it("[PR11 R2 P1-1/P1-2/P2-1] rejects prototype-polluting & Object.prototype keys in tables, enforces row.cells membership, and requires boolean isRoot", () => {
+    // Reject forbidden & Object.prototype keys in TableColumn.id
+    for (const badKey of [
+      "__proto__",
+      "constructor",
+      "prototype",
+      "toString",
+      "valueOf",
+      "hasOwnProperty",
+    ]) {
+      expect(
+        isTableData({
+          columns: [{ id: badKey, label: "Bad" }],
+          rows: [],
+        }),
+      ).toBe(false);
+
+      // Also reject in row.cells (including JSON.parse-produced own __proto__ key)
+      const parsedBadCells = JSON.parse(
+        `{"columns":[{"id":"c1","label":"Safe"}],"rows":[{"id":"r1","cells":{"${badKey}":"pwn"}}]}`,
+      ) as unknown;
+      expect(isTableData(parsedBadCells)).toBe(false);
+    }
+
+    // [P1-2] Reject undeclared orphan cell keys in row.cells while allowing sparse rows
+    expect(
+      isTableData({
+        columns: [{ id: "c1", label: "A" }],
+        rows: [{ id: "r1", cells: { c1: "ok", "col-orphan": "undeclared" } }],
+      }),
+    ).toBe(false);
+    expect(
+      isTableData({
+        columns: [
+          { id: "c1", label: "A" },
+          { id: "c2", label: "B" },
+        ],
+        rows: [{ id: "r1", cells: { c1: "sparse-ok" } }],
+      }),
+    ).toBe(true);
+
+    // [P2-1] isCanvasNode strictly enforces boolean isRoot
+    const validNote = createNoteNode({ id: "n-root-check", workspaceId: "ws-1" });
+    expect(isCanvasNode(validNote)).toBe(true);
+    const { isRoot: _omitIsRoot, ...withoutIsRoot } = validNote;
+    expect(isCanvasNode(withoutIsRoot)).toBe(false);
+    expect(isCanvasNode({ ...validNote, isRoot: 1 })).toBe(false);
+    expect(isCanvasNode({ ...validNote, isRoot: "true" })).toBe(false);
+  });
 });

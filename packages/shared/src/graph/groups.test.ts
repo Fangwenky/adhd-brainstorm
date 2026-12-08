@@ -390,4 +390,99 @@ describe("deterministic O(V + E) root-node connected-groups algorithm", () => {
       memberIds: ["r1", "n2"],
     });
   });
+
+  it("[PR11 R2 P2-2] deduplicates duplicate edge IDs and accumulates multi-root BFS path penalties for d >= 2", () => {
+    // Earlier root A reaches `target` at d=2 via cross_link -> branch (cumulative penalty = 1).
+    // Later root B reaches `target` at d=2 via branch -> branch (cumulative penalty = 0).
+    // Root B MUST win `target` despite A being earlier and both last hops being forward branches!
+    const rootA = createNoteNode({
+      id: "root-a",
+      workspaceId: "ws-1",
+      title: "Root A",
+      isRoot: true,
+      createdAt: 100,
+    });
+    const rootB = createNoteNode({
+      id: "root-b",
+      workspaceId: "ws-1",
+      title: "Root B",
+      isRoot: true,
+      createdAt: 200,
+    });
+    const midA = createNoteNode({
+      id: "mid-a",
+      workspaceId: "ws-1",
+      title: "Mid A",
+      createdAt: 300,
+    });
+    const midB = createNoteNode({
+      id: "mid-b",
+      workspaceId: "ws-1",
+      title: "Mid B",
+      createdAt: 310,
+    });
+    const target = createNoteNode({
+      id: "target-d2",
+      workspaceId: "ws-1",
+      title: "Target d=2",
+      createdAt: 400,
+    });
+
+    const dupCrossEdge = createCanvasEdge({
+      id: "e-mid-a-target",
+      workspaceId: "ws-1",
+      sourceNodeId: "mid-a",
+      targetNodeId: "target-d2",
+      kind: "branch",
+      createdAt: 502,
+    });
+
+    const edges: CanvasEdge[] = [
+      createCanvasEdge({
+        id: "e-a-mida",
+        workspaceId: "ws-1",
+        sourceNodeId: "root-a",
+        targetNodeId: "mid-a",
+        kind: "cross_link",
+        createdAt: 500,
+      }),
+      createCanvasEdge({
+        id: "e-b-midb",
+        workspaceId: "ws-1",
+        sourceNodeId: "root-b",
+        targetNodeId: "mid-b",
+        kind: "branch",
+        createdAt: 501,
+      }),
+      dupCrossEdge,
+      // Duplicate edge with identical ID must be deduplicated in crossGroupEdgeIds!
+      { ...dupCrossEdge },
+      createCanvasEdge({
+        id: "e-mid-b-target",
+        workspaceId: "ws-1",
+        sourceNodeId: "mid-b",
+        targetNodeId: "target-d2",
+        kind: "branch",
+        createdAt: 503,
+      }),
+    ];
+
+    const nodes = [rootA, rootB, midA, midB, target];
+    const res = deriveWorkspaceGroups({ nodes, edges });
+    const rev = deriveWorkspaceGroups({
+      nodes: [...nodes].reverse(),
+      edges: [...edges].reverse(),
+    });
+    expect(res.groups).toEqual(rev.groups);
+    expect(res.crossGroupEdgeIds).toEqual(rev.crossGroupEdgeIds);
+
+    expect(res.groupKeyByNodeId.get("target-d2")).toBe("root:root-b");
+    expect(res.crossGroupEdgeIds).toEqual(["e-mid-a-target"]);
+    expect(res.groups.find((g) => g.rootNodeId === "root-a")?.crossGroupEdgeIds).toEqual([
+      "e-mid-a-target",
+    ]);
+    expect(res.groups.find((g) => g.rootNodeId === "root-b")?.crossGroupEdgeIds).toEqual([
+      "e-mid-a-target",
+    ]);
+  });
 });

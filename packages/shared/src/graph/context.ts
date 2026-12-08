@@ -161,10 +161,17 @@ function formatTimelineBody(node: TimelineTaskNode): string {
   return parts.join("\n");
 }
 
+function sanitizeInlineText(value: string): string {
+  return value.replace(/[\r\n]+/g, " ").trim();
+}
+
 function formatTableBody(node: TableNode): string {
   const parts: string[] = [];
-  if (node.table.caption && node.table.caption.trim().length > 0) {
-    parts.push(node.table.caption.trim());
+  if (node.table.caption) {
+    const cleanCaption = sanitizeInlineText(node.table.caption);
+    if (cleanCaption.length > 0) {
+      parts.push(cleanCaption);
+    }
   }
   const markdownTable = serializeTableToMarkdown(node.table).trim();
   if (markdownTable.length > 0) {
@@ -178,25 +185,38 @@ function formatTableBody(node: TableNode): string {
 }
 
 function formatReferenceHeader(node: CanvasNode): string {
-  const title = node.title.trim() || node.id;
+  const title = sanitizeInlineText(node.title) || node.id;
   if (node.kind === "table") {
     return `[参考表格: ${title}]`;
   }
   return `[参考笔记/任务块: ${title}]`;
 }
 
-function resolveFullNodeBody(node: CanvasNode): string {
+function resolveFullNodeBody(node: CanvasNode, bodyCache?: Map<string, string>): string {
+  if (bodyCache) {
+    const cached = bodyCache.get(node.id);
+    if (cached !== undefined) {
+      return cached;
+    }
+  }
+  let body: string;
   if (node.kind === "timeline_task") {
-    return formatTimelineBody(node);
+    body = formatTimelineBody(node);
+  } else if (node.kind === "table") {
+    body = formatTableBody(node);
+  } else {
+    body = node.content.trim();
   }
-  if (node.kind === "table") {
-    return formatTableBody(node);
-  }
-  return node.content.trim();
+  bodyCache?.set(node.id, body);
+  return body;
 }
 
-function resolveNodeBody(node: CanvasNode, mode: NodeRenderMode): string {
-  const fullBody = resolveFullNodeBody(node);
+function resolveNodeBody(
+  node: CanvasNode,
+  mode: NodeRenderMode,
+  bodyCache?: Map<string, string>,
+): string {
+  const fullBody = resolveFullNodeBody(node, bodyCache);
 
   if (mode.kind === "full") {
     return fullBody;
@@ -243,6 +263,7 @@ function allocateParentExcerptMode(
   node: CanvasNode,
   contentBudget: number,
   insideBranch: boolean,
+  bodyCache?: Map<string, string>,
 ): NodeRenderMode {
   const budget = Math.floor(contentBudget);
   if (budget <= 0) {
@@ -299,7 +320,7 @@ function allocateParentExcerptMode(
 
   // note, table, or timeline_task parent
   const headerLen = formatReferenceHeader(node).length;
-  const fullBody = resolveFullNodeBody(node);
+  const fullBody = resolveFullNodeBody(node, bodyCache);
   if (fullBody.length > 0 && budget >= headerLen + 2) {
     return { kind: "excerpt", promptMaxChars: 0, bodyMaxChars: budget - headerLen - 1 };
   }
@@ -421,13 +442,14 @@ function appendNormalTurn(
   messages: ContextMessage[],
   node: CanvasNode,
   mode: NodeRenderMode,
+  bodyCache?: Map<string, string>,
 ): void {
   if (mode.kind === "dropped") {
     return;
   }
   if (node.kind === "ai_branch") {
     const prompt = resolveNodePrompt(node, mode);
-    const body = resolveNodeBody(node, mode);
+    const body = resolveNodeBody(node, mode, bodyCache);
     if (prompt.length > 0) {
       messages.push({ role: "user", content: prompt });
     }
@@ -439,18 +461,22 @@ function appendNormalTurn(
 
   // note, table, or timeline_task ancestor
   const header = formatReferenceHeader(node);
-  const body = resolveNodeBody(node, mode);
+  const body = resolveNodeBody(node, mode, bodyCache);
   const content = body.length > 0 ? `${header}\n${body}` : header;
   messages.push({ role: "user", content });
 }
 
-function formatNodeInsideBranch(node: CanvasNode, mode: NodeRenderMode): string | null {
+function formatNodeInsideBranch(
+  node: CanvasNode,
+  mode: NodeRenderMode,
+  bodyCache?: Map<string, string>,
+): string | null {
   if (mode.kind === "dropped") {
     return null;
   }
   if (node.kind === "ai_branch") {
     const prompt = resolveNodePrompt(node, mode);
-    const body = resolveNodeBody(node, mode);
+    const body = resolveNodeBody(node, mode, bodyCache);
     const lines: string[] = [];
     if (prompt.length > 0) {
       lines.push(`${BRANCH_PROMPT_PREFIX}${prompt}`);
@@ -462,7 +488,7 @@ function formatNodeInsideBranch(node: CanvasNode, mode: NodeRenderMode): string 
   }
 
   const header = formatReferenceHeader(node);
-  const body = resolveNodeBody(node, mode);
+  const body = resolveNodeBody(node, mode, bodyCache);
   return body.length > 0 ? `${header}\n${body}` : header;
 }
 
@@ -674,6 +700,7 @@ export function buildPromptMessages(
     modes.set(node.id, { kind: "full" });
   }
 
+  const fullBodyCache = new Map<string, string>();
   const targetMessage = buildTargetUserMessage(targetNode);
   const systemMessage: ContextMessage | null =
     options.systemPrompt && options.systemPrompt.trim().length > 0
@@ -687,7 +714,7 @@ export function buildPromptMessages(
     }
 
     for (const node of sharedOrdered) {
-      appendNormalTurn(out, node, modes.get(node.id) ?? { kind: "full" });
+      appendNormalTurn(out, node, modes.get(node.id) ?? { kind: "full" }, fullBodyCache);
     }
 
     if (isMerge && parallelBranches.length > 0) {
@@ -696,7 +723,11 @@ export function buildPromptMessages(
       for (const branch of parallelBranches) {
         const blocks: string[] = [];
         for (const node of branch.nodes) {
-          const formatted = formatNodeInsideBranch(node, modes.get(node.id) ?? { kind: "full" });
+          const formatted = formatNodeInsideBranch(
+            node,
+            modes.get(node.id) ?? { kind: "full" },
+            fullBodyCache,
+          );
           if (formatted) {
             blocks.push(formatted);
           }
@@ -808,7 +839,10 @@ export function buildPromptMessages(
           const perParentBudget = Math.floor(totalContentBudget / activeParents.length);
           for (const parent of activeParents) {
             const insideBranch = isMerge && branchParentIds.has(parent.id);
-            modes.set(parent.id, allocateParentExcerptMode(parent, perParentBudget, insideBranch));
+            modes.set(
+              parent.id,
+              allocateParentExcerptMode(parent, perParentBudget, insideBranch, fullBodyCache),
+            );
           }
           messages = render();
           if (countMessageChars(messages) <= maxContextChars) {

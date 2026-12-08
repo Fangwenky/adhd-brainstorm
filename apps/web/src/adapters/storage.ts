@@ -503,14 +503,15 @@ export function prepareLocalEntityWrite<E extends SyncEntityName>(
   // Hard tombstone non-resurrection invariant: a lagging non-deleted local write must NEVER
   // overwrite or resurrect a locally deleted entity or clobber its pending delete outbox entry.
   if (existingDeletedAt !== null && requestedDeletedAt === null) {
-    const preservedTombstone = (
-      existing !== undefined && existing.deleted_at !== null
+    const preservedTombstone = normalizeSyncEntityRecord(
+      entity,
+      (existing !== undefined && existing.deleted_at !== null
         ? { ...existing }
         : {
             ...(existingOutbox?.record ?? existing),
             deleted_at: existingDeletedAt,
-          }
-    ) as SyncEntityRecordMap[E];
+          }) as SyncEntityRecordMap[E],
+    );
     return {
       record: preservedTombstone,
       outboxEntry: null,

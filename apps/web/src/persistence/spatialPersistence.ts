@@ -165,6 +165,14 @@ export function canvasNodeToSyncInput(
       ? node.sourceSelection
       : null;
 
+  const mergedSidecarAiMeta: StoredAiNodeMeta | undefined =
+    node.aiMeta !== undefined
+      ? {
+          ...node.aiMeta,
+          ...(extraAiMeta ?? {}),
+        }
+      : undefined;
+
   const baseSync = {
     id: node.id,
     workspace_id: node.workspaceId,
@@ -179,7 +187,7 @@ export function canvasNodeToSyncInput(
     summary: node.summary,
     source_selection_json: validSourceSelection ? JSON.stringify(validSourceSelection) : null,
     timeline_json: node.timeline !== undefined ? JSON.stringify(node.timeline) : null,
-    ai_meta_json: node.aiMeta !== undefined ? JSON.stringify(node.aiMeta) : null,
+    ai_meta_json: mergedSidecarAiMeta !== undefined ? JSON.stringify(mergedSidecarAiMeta) : null,
     table_json: node.table !== undefined ? JSON.stringify(node.table) : null,
     is_root: node.isRoot ? 1 : 0,
     collapsed: node.collapsed ? 1 : 0,
@@ -189,7 +197,7 @@ export function canvasNodeToSyncInput(
   };
 
   if (node.kind === "ai_branch") {
-    const aiMeta: StoredAiNodeMeta = {
+    const aiMeta: StoredAiNodeMeta = mergedSidecarAiMeta ?? {
       ...node.aiMeta,
       ...(extraAiMeta ?? {}),
     };

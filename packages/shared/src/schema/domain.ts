@@ -98,6 +98,7 @@ export const TABLE_BOUNDS = {
   maxCaptionChars: 500,
   minColumnWidth: 40,
   maxColumnWidth: 1_200,
+  maxJsonBytes: 256 * 1024,
 } as const;
 
 export interface StreamUsageStats {
@@ -709,13 +710,28 @@ export function isAiNodeMeta(value: unknown): value is AiNodeMeta {
   );
 }
 
+const FORBIDDEN_TABLE_COLUMN_IDS: ReadonlySet<string> = new Set([
+  "__proto__",
+  "constructor",
+  "prototype",
+]);
+
+function isSafeTableColumnId(id: string): boolean {
+  return (
+    id.trim().length > 0 &&
+    id.length <= TABLE_BOUNDS.maxIdChars &&
+    !FORBIDDEN_TABLE_COLUMN_IDS.has(id) &&
+    !(id in Object.prototype)
+  );
+}
+
 export function isTableColumn(value: unknown): value is TableColumn {
   if (!isPlainRecord(value)) {
     return false;
   }
   return (
-    isNonEmptyString(value.id) &&
-    value.id.length <= TABLE_BOUNDS.maxIdChars &&
+    typeof value.id === "string" &&
+    isSafeTableColumnId(value.id) &&
     typeof value.label === "string" &&
     value.label.length <= TABLE_BOUNDS.maxLabelChars &&
     (value.align === undefined ||
@@ -743,8 +759,7 @@ export function isTableRow(value: unknown): value is TableRow {
   }
   for (const [colId, cellValue] of entries) {
     if (
-      colId.trim().length === 0 ||
-      colId.length > TABLE_BOUNDS.maxIdChars ||
+      !isSafeTableColumnId(colId) ||
       typeof cellValue !== "string" ||
       cellValue.length > TABLE_BOUNDS.maxCellChars
     ) {
@@ -783,6 +798,11 @@ export function isTableData(value: unknown): value is TableData {
   for (const row of value.rows) {
     if (!isTableRow(row) || rowIds.has(row.id)) {
       return false;
+    }
+    for (const colId of Object.keys(row.cells)) {
+      if (!columnIds.has(colId)) {
+        return false;
+      }
     }
     rowIds.add(row.id);
   }
@@ -861,7 +881,7 @@ export function isCanvasNode(value: unknown): value is CanvasNode {
     typeof value.title === "string" &&
     typeof value.content === "string" &&
     typeof value.summary === "string" &&
-    (value.isRoot === undefined || typeof value.isRoot === "boolean") &&
+    typeof value.isRoot === "boolean" &&
     typeof value.collapsed === "boolean" &&
     isFiniteNumber(value.createdAt) &&
     isFiniteNumber(value.updatedAt) &&

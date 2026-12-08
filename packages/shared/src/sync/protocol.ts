@@ -13,6 +13,7 @@ import {
   isKeyPointsSource,
   isStreamUsageStats,
   isTableData,
+  TABLE_BOUNDS,
 } from "../schema/domain.js";
 
 export const SYNC_ENTITY_NAMES = [
@@ -343,8 +344,21 @@ export function isCloudSafeProviderProfilePayload(record: unknown): boolean {
   return true;
 }
 
+const utf8Encoder = new TextEncoder();
+
+function exceedsTableJsonByteCap(serialized: string): boolean {
+  // Every UTF-16 code unit encodes to at least 1 UTF-8 byte, so `.length` is a safe O(1) lower bound.
+  if (serialized.length > TABLE_BOUNDS.maxJsonBytes) {
+    return true;
+  }
+  return utf8Encoder.encode(serialized).byteLength > TABLE_BOUNDS.maxJsonBytes;
+}
+
 export function isValidTableJson(value: unknown): value is string {
   if (typeof value !== "string") {
+    return false;
+  }
+  if (exceedsTableJsonByteCap(value)) {
     return false;
   }
   try {
@@ -418,8 +432,18 @@ export function isValidNodeSyncPayload(record: unknown): boolean {
       if (!isValidTableJson(rawTable)) {
         return false;
       }
-    } else if (!isTableData(rawTable)) {
-      return false;
+    } else {
+      if (!isTableData(rawTable)) {
+        return false;
+      }
+      try {
+        const serialized = JSON.stringify(rawTable);
+        if (typeof serialized !== "string" || exceedsTableJsonByteCap(serialized)) {
+          return false;
+        }
+      } catch {
+        return false;
+      }
     }
   }
   const rawAiMeta = "ai_meta_json" in record ? record.ai_meta_json : record.aiMeta;

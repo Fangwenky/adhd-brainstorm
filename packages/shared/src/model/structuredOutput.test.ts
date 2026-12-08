@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { AI_META_BOUNDS, isAiNodeMeta } from "../schema/domain.js";
 import {
   createStructuredOutputParser,
   extractFallbackKeyPoints,
@@ -177,5 +178,209 @@ describe("Plan-A streaming structured output parser (<!--POINTS--> / <!--DETAIL-
       "第一句解释核心原因。",
       "第二句给出具体动作！",
     ]);
+  });
+
+  it("[PR11 R2 P1-7] drops truncated <!--DET prefixes in in_points and never swallows trailing < during DoneRepair", () => {
+    // 1. Stream ends mid-marker `<!--DET` before `<!--DETAIL-->` arrives -> NEVER leaks into keyPoints!
+    const truncatedMarker = "<!--POINTS-->\n- 第一条结论\n- 第二条结论\n<!--DET";
+    const single = parseStructuredOutput(truncatedMarker);
+    const charByCharParser = createStructuredOutputParser();
+    for (const ch of truncatedMarker) {
+      charByCharParser.push(ch);
+    }
+    const streamed = charByCharParser.finish();
+
+    expect(single.keyPoints).toEqual(["第一条结论", "第二条结论"]);
+    expect(streamed.keyPoints).toEqual(["第一条结论", "第二条结论"]);
+    expect(single.detailMarkdown).not.toContain("<!--DET");
+    expect(streamed.detailMarkdown).toBe(single.detailMarkdown);
+
+    // 2. DoneRepair backfilling text ending with `<` MUST NOT swallow the trailing `<`!
+    const trailingLt = "<!--POINTS-->\n- Condition a < b\n- Trailing check x <";
+    const repairedSingle = parseStructuredOutput(trailingLt);
+    const repairedStreamParser = createStructuredOutputParser();
+    let acc = "";
+    for (const ch of trailingLt) {
+      acc += repairedStreamParser.push(ch).detailDelta;
+    }
+    const repairedStream = repairedStreamParser.finish();
+    acc += repairedStream.detailDelta;
+
+    expect(repairedSingle.detailMarkdown).toBe("- Condition a < b\n- Trailing check x <");
+    expect(repairedStream.detailMarkdown).toBe(repairedSingle.detailMarkdown);
+    expect(acc).toBe(repairedStream.detailMarkdown);
+    expect(repairedSingle.keyPoints).toEqual(["Condition a < b", "Trailing check x <"]);
+  });
+
+  it("[PR11 R2 P1-8] strictly enforces AI_META_BOUNDS (<= 20 points, <= 500 UTF-16 chars, surrogate-pair safe) on streamed keyPoints", () => {
+    const emojiFiller = "🚀".repeat(300); // 600 UTF-16 code units (300 surrogate pairs)
+    const manyPoints = Array.from({ length: 30 }, (_, i) => `- Point ${i + 1}: ${emojiFiller}`);
+    const raw = ["<!--POINTS-->", ...manyPoints, "<!--DETAIL-->", "Body text."].join("\n");
+
+    const parsed = parseStructuredOutput(raw, { maxKeyPoints: 50 });
+    expect(parsed.keyPoints).toHaveLength(AI_META_BOUNDS.maxKeyPoints);
+    for (const point of parsed.keyPoints) {
+      expect(point.length).toBeLessThanOrEqual(AI_META_BOUNDS.maxKeyPointChars);
+      // Verify no unpaired high/low surrogates
+      for (let i = 0; i < point.length; i += 1) {
+        const code = point.charCodeAt(i);
+        if (code >= 0xd800 && code <= 0xdbff) {
+          const next = point.charCodeAt(i + 1);
+          expect(next).toBeGreaterThanOrEqual(0xdc00);
+          expect(next).toBeLessThanOrEqual(0xdfff);
+          i += 1;
+        }
+      }
+    }
+
+    // Produced aiMeta MUST pass strict isAiNodeMeta contract!
+    expect(
+      isAiNodeMeta({
+        providerId: "anthropic",
+        model: "claude-sonnet",
+        status: "completed",
+        timestampLabel: "10:18",
+        keyPoints: [...parsed.keyPoints],
+        keyPointsSource: parsed.keyPointsSource,
+      }),
+    ).toBe(true);
+  });
+
+  it("[PR11 R2 P1-9] preserves markers inside ``` / ~~~ fences & inline code spans and guarantees 100% 1-char vs single-chunk equivalence", () => {
+    const cases: Array<{
+      readonly name: string;
+      readonly input: string;
+      readonly expectedDetail: string;
+    }> = [
+      {
+        name: "markers inside ``` fence, ~~~ fence with inner ```, and inline backticks",
+        input: [
+          "<!--POINTS-->",
+          "- Protocol guide",
+          "<!--DETAIL-->",
+          "Inline example: `<!--DETAIL-->` and ``<!--POINTS-->`` and ```<!--DETAIL-->```.",
+          "",
+          "```html",
+          "<!--POINTS-->",
+          "<!--DETAIL-->",
+          "```",
+          "",
+          "~~~md",
+          "```",
+          "<!--DETAIL-->",
+          "~~~",
+          "",
+          "<!--DETAIL-->",
+          "<!--POINTS-->",
+          "After real markers.",
+        ].join("\n"),
+        expectedDetail: [
+          "Inline example: `<!--DETAIL-->` and ``<!--POINTS-->`` and ```<!--DETAIL-->```.",
+          "",
+          "```html",
+          "<!--POINTS-->",
+          "<!--DETAIL-->",
+          "```",
+          "",
+          "~~~md",
+          "```",
+          "<!--DETAIL-->",
+          "~~~",
+          "",
+          "After real markers.",
+        ].join("\n"),
+      },
+      {
+        name: "inline marker at end of non-empty line preserves trailing newline",
+        input: "<!--POINTS-->\n- A\n<!--DETAIL-->\nHello <!--DETAIL-->\nNext line",
+        expectedDetail: "Hello \nNext line",
+      },
+      {
+        name: "consecutive standalone markers with spaces and CRLF",
+        input:
+          "<!--POINTS-->\r\n- A\r\n<!--DETAIL-->\r\nLine 1\r\n  <!--DETAIL-->  \r\n<!--POINTS-->\r\nLine 2",
+        expectedDetail: "Line 1\r\nLine 2",
+      },
+      {
+        name: "trailing < inside detail is preserved on finish",
+        input: "<!--POINTS-->\n- A\n<!--DETAIL-->\nValue x <",
+        expectedDetail: "Value x <",
+      },
+    ];
+
+    for (const testCase of cases) {
+      const single = parseStructuredOutput(testCase.input);
+      const p = createStructuredOutputParser();
+      let streamedDetail = "";
+      for (const ch of testCase.input) {
+        streamedDetail += p.push(ch).detailDelta;
+      }
+      const finalSnap = p.finish();
+      streamedDetail += finalSnap.detailDelta;
+
+      expect(single.detailMarkdown, `${testCase.name} (single)`).toBe(testCase.expectedDetail);
+      expect(finalSnap.detailMarkdown, `${testCase.name} (1-char)`).toBe(single.detailMarkdown);
+      expect(streamedDetail, `${testCase.name} (delta sum)`).toBe(single.detailMarkdown);
+      expect(finalSnap.keyPoints, `${testCase.name} (keyPoints)`).toEqual(single.keyPoints);
+      expect(finalSnap.usedFallback, `${testCase.name} (usedFallback)`).toBe(single.usedFallback);
+    }
+  });
+
+  it("[PR11 R2 P2-3] preserves snake_case & arithmetic *, avoids splitting URLs with ?/!, filters punctuation-only, guards NaN, and keeps 64-char whitespace threshold chunk-equivalent", () => {
+    // 1. snake_case and `*` arithmetic expressions are NOT mangled by stripInlineMarkdown
+    const rawIdentifiers = [
+      "<!--POINTS-->",
+      "- Keep foo_bar_baz and compute 2 * 3 * 4 = 24 with **bold** and _italic_.",
+      "<!--DETAIL-->",
+      "Body.",
+    ].join("\n");
+    const parsedIds = parseStructuredOutput(rawIdentifiers);
+    expect(parsedIds.keyPoints).toEqual([
+      "Keep foo_bar_baz and compute 2 * 3 * 4 = 24 with bold and italic.",
+    ]);
+
+    // 2. extractFallbackKeyPoints never splits inside URLs with ? or ! and filters punctuation-only fragments
+    const urlProse = [
+      "...",
+      "!!!",
+      "---",
+      "Read https://example.com/search?q=adhd&mode=1!fast for full benchmarks. Next takeaway works cleanly.",
+    ].join("\n");
+    const fallbackPoints = extractFallbackKeyPoints(urlProse, 4);
+    expect(fallbackPoints).toEqual([
+      "Read https://example.com/search?q=adhd&mode=1!fast for full benchmarks.",
+      "Next takeaway works cleanly.",
+    ]);
+
+    // 3. NaN / invalid numeric options are guarded cleanly
+    expect(extractFallbackKeyPoints("Valid sentence one.", Number.NaN)).toEqual([
+      "Valid sentence one.",
+    ]);
+    const nanOptParsed = parseStructuredOutput("<!--POINTS-->\n- A\n<!--DETAIL-->\nBody", {
+      maxKeyPoints: Number.NaN,
+      detectMaxChars: Number.NaN,
+    });
+    expect(nanOptParsed.keyPoints).toEqual(["A"]);
+    expect(nanOptParsed.detailMarkdown).toBe("Body");
+
+    // 4. Chunk-equivalence when leading whitespace + `<!--POINTS-->` sits right at / crosses 64-char threshold
+    for (const spaces of [51, 52, 60]) {
+      const payload = `${" ".repeat(spaces)}<!--POINTS-->\n- Point A\n<!--DETAIL-->\nBody text`;
+      const single = parseStructuredOutput(payload);
+      const p = createStructuredOutputParser();
+      let acc = "";
+      for (const ch of payload) {
+        acc += p.push(ch).detailDelta;
+      }
+      const streamed = p.finish();
+      acc += streamed.detailDelta;
+
+      expect(streamed.usedFallback, `spaces=${spaces}`).toBe(single.usedFallback);
+      expect(streamed.detailMarkdown, `spaces=${spaces}`).toBe(single.detailMarkdown);
+      expect(acc, `spaces=${spaces}`).toBe(single.detailMarkdown);
+      expect(streamed.keyPoints, `spaces=${spaces}`).toEqual(single.keyPoints);
+      // 51 + 13 = 64 <= 64 -> protocol recognized; 52 + 13 = 65 > 64 -> lossless fallback_raw
+      expect(single.usedFallback, `spaces=${spaces} fallback expectation`).toBe(spaces > 51);
+    }
   });
 });

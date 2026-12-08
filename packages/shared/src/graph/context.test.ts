@@ -770,4 +770,42 @@ describe("buildPromptMessages", () => {
       expect(trimmed[trimmed.length - 1]?.content).toBe("提炼前三条结论");
     }
   });
+
+  it("[PR11 R2 P2-2] sanitizes CRLF/newlines in TableNode title and caption headings", () => {
+    const tableWithNewlines = createTableNode({
+      id: "n-tbl-nl",
+      workspaceId: "ws-1",
+      title: "表格标题\r\n注入行",
+      table: {
+        columns: [{ id: "c1", label: "项" }],
+        rows: [{ id: "r1", cells: { c1: "值" } }],
+        caption: "表注第一行\r\n表注第二行",
+      },
+      createdAt: 100,
+    });
+    const target = createAiBranchNode({
+      id: "n-nl-target",
+      workspaceId: "ws-1",
+      parentId: "n-tbl-nl",
+      prompt: "继续",
+      createdAt: 200,
+    });
+    const edge = createCanvasEdge({
+      id: "e-nl",
+      workspaceId: "ws-1",
+      sourceNodeId: "n-tbl-nl",
+      targetNodeId: "n-nl-target",
+      kind: "branch",
+    });
+
+    const messages = buildPromptMessages(
+      { nodes: [tableWithNewlines, target], edges: [edge] },
+      "n-nl-target",
+    );
+    const refContent = messages[0]?.content ?? "";
+    const lines = refContent.split("\n");
+    expect(lines[0]).toBe("[参考表格: 表格标题 注入行]");
+    expect(lines[1]).toBe("表注第一行 表注第二行");
+    expect(refContent).not.toContain("\r");
+  });
 });

@@ -634,4 +634,146 @@ describe("Cloudflare D1 0002_v02_schema.sql lossless migration & v0.2 sync compa
     );
     expect(badWsKindRes.status).toBe(400);
   });
+
+  it("[PR11 R2 P2-5] preserves existing v0.2 workspace/node columns when a legacy v0.1 client pushes an UPDATE omitting v0.2 fields", async () => {
+    const handle = createTestD1Database({ schemaVersion: "v0.2" });
+    handles.push(handle);
+    const app = createApp({ now: () => 1_700_000_100_000 });
+    const env: Bindings = {
+      DB: handle.db,
+      ALLOWED_ORIGINS: "tauri://localhost",
+    };
+
+    const setupRes = await app.request(
+      "https://worker.example/api/auth/setup",
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ password: "v02-legacy-update-pass", client: "desktop" }),
+      },
+      env,
+    );
+    expect(setupRes.status).toBe(201);
+    const { token } = (await setupRes.json()) as { token: string };
+    const authHeaders = {
+      "content-type": "application/json",
+      authorization: `Bearer ${token}`,
+    };
+
+    const existingTableJson = JSON.stringify({
+      columns: [
+        { id: "c1", label: "指标" },
+        { id: "c2", label: "数值" },
+      ],
+      rows: [{ id: "r1", cells: { c1: "延迟", c2: "< 2ms" } }],
+    });
+
+    // 1. v0.2 client creates workspace (`default_card_kind="table"`) and rooted table node (`is_root=1`, `table_json`)
+    const createRes = await app.request(
+      "https://worker.example/api/sync/push",
+      {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({
+          clientId: "client-v02",
+          ops: [
+            {
+              opId: "op-create-ws",
+              entity: "workspaces",
+              id: "ws-v02-preserve",
+              record: {
+                title: "v0.2 原画布",
+                default_card_kind: "table",
+              },
+              updatedAt: 10_000,
+              clientRev: 1,
+              deletedAt: null,
+            },
+            {
+              opId: "op-create-node",
+              entity: "nodes",
+              id: "node-v02-preserve",
+              record: {
+                workspace_id: "ws-v02-preserve",
+                kind: "table",
+                title: "v0.2 原表格",
+                is_root: 1,
+                table_json: existingTableJson,
+              },
+              updatedAt: 10_001,
+              clientRev: 1,
+              deletedAt: null,
+            },
+          ],
+        }),
+      },
+      env,
+    );
+    expect(createRes.status).toBe(200);
+
+    // 2. Legacy v0.1 client pushes a newer UPDATE to BOTH rows, omitting `default_card_kind`, `is_root`, and `table_json`
+    const legacyUpdateRes = await app.request(
+      "https://worker.example/api/sync/push",
+      {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({
+          clientId: "client-v01-legacy",
+          ops: [
+            {
+              opId: "op-legacy-update-ws",
+              entity: "workspaces",
+              id: "ws-v02-preserve",
+              record: {
+                title: "旧客户端改名后的画布",
+                summary: "旧客户端更新了摘要",
+              },
+              updatedAt: 20_000,
+              clientRev: 2,
+              deletedAt: null,
+            },
+            {
+              opId: "op-legacy-update-node",
+              entity: "nodes",
+              id: "node-v02-preserve",
+              record: {
+                workspace_id: "ws-v02-preserve",
+                title: "旧客户端改名后的节点",
+                content: "旧客户端更新了文本",
+              },
+              updatedAt: 20_001,
+              clientRev: 2,
+              deletedAt: null,
+            },
+          ],
+        }),
+      },
+      env,
+    );
+    expect(legacyUpdateRes.status).toBe(200);
+    const legacyUpdateBody = (await legacyUpdateRes.json()) as SyncPushResponse;
+    expect(legacyUpdateBody.accepted).toHaveLength(2);
+    expect(legacyUpdateBody.conflicts).toHaveLength(0);
+
+    // 3. Assert server applied the v0.1 title/summary/content edits WHILE preserving ALL v0.2 columns intact!
+    const pullRes = await app.request(
+      "https://worker.example/api/sync/pull?cursor=0&limit=50",
+      { headers: authHeaders },
+      env,
+    );
+    expect(pullRes.status).toBe(200);
+    const pullBody = (await pullRes.json()) as SyncPullResponse;
+
+    const updatedWs = pullBody.changes.workspaces.find((w) => w.id === "ws-v02-preserve");
+    expect(updatedWs?.title).toBe("旧客户端改名后的画布");
+    expect(updatedWs?.summary).toBe("旧客户端更新了摘要");
+    expect(updatedWs?.default_card_kind).toBe("table");
+
+    const updatedNode = pullBody.changes.nodes.find((n) => n.id === "node-v02-preserve");
+    expect(updatedNode?.title).toBe("旧客户端改名后的节点");
+    expect(updatedNode?.content).toBe("旧客户端更新了文本");
+    expect(updatedNode?.kind).toBe("table");
+    expect(updatedNode?.is_root).toBe(1);
+    expect(updatedNode?.table_json).toBe(existingTableJson);
+  });
 });

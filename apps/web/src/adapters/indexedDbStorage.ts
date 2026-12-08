@@ -232,7 +232,7 @@ export class IndexedDBStorage implements StorageAdapter {
       if (existingRecord !== undefined) {
         await idbTransactionDone(tx);
         return {
-          record: { ...existingRecord },
+          record: normalizeSyncEntityRecord(entity, existingRecord),
           outboxEntry: null,
           skipped: true,
         };
@@ -469,7 +469,13 @@ export class IndexedDBStorage implements StorageAdapter {
       (a, b) => a.enqueuedAt - b.enqueuedAt || (a.key < b.key ? -1 : a.key > b.key ? 1 : 0),
     );
     const sliced = limit !== undefined ? rows.slice(0, Math.max(0, limit)) : rows;
-    return sliced.map((entry) => ({ ...entry, record: { ...entry.record } }));
+    return sliced.map((entry) => ({
+      ...entry,
+      record: normalizeSyncEntityRecord(
+        entry.entity,
+        entry.record as SyncEntityRecordMap[typeof entry.entity],
+      ),
+    }));
   }
 
   async countOutbox(): Promise<number> {
@@ -694,7 +700,12 @@ export class IndexedDBStorage implements StorageAdapter {
     for (const entry of outboxEntries) {
       const snapshotRow = snapshotByEntity.get(entry.entity)?.get(entry.id);
       if (shouldOverlayOutboxOnSnapshot(entry, snapshotRow, meta.clientId)) {
-        tx.objectStore(entry.entity).put({ ...entry.record });
+        tx.objectStore(entry.entity).put(
+          normalizeSyncEntityRecord(
+            entry.entity,
+            entry.record as SyncEntityRecordMap[typeof entry.entity],
+          ),
+        );
       } else {
         outboxStore.delete(entry.key);
       }

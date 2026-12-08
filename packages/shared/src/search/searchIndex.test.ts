@@ -207,4 +207,188 @@ describe("pure in-memory zero-dependency search index", () => {
     expect(hits[0]?.id).toBe("perf-node-777");
     expect(elapsedMs).toBeLessThan(250);
   });
+
+  it("[PR11 R2 P1-1/P1-10/P1-11/P2-4] handles Unicode İ case-fold offset drift, end-of-text & tight-budget snippets, primary activeWorkspace ranking, NaN/negative limits, surrogate safety, and Object.hasOwn guards", () => {
+    const wsActive = createWorkspace({ id: "ws-active", title: "Active WS", updatedAt: 1000 });
+    const wsOther = createWorkspace({ id: "ws-other", title: "Other WS", updatedAt: 9000 });
+
+    // 1. [P1-10] Unicode Turkish İ (\u0130 -> "i\u0307" length change) exact highlight ranges with zero drift/OOB
+    const turkishNode = createNoteNode({
+      id: "n-turkish",
+      workspaceId: "ws-active",
+      title: "İSTANBUL Guide",
+      content: "Prefix İSTANBUL tail BUL suffix",
+      updatedAt: 2000,
+    });
+    const turkishHits = searchWorkspaceGraph(
+      { workspaces: [wsActive], nodes: [turkishNode] },
+      "bul",
+    );
+    expect(turkishHits).toHaveLength(1);
+    const tHit = turkishHits[0];
+    expect(tHit).toBeDefined();
+    if (tHit) {
+      expect(tHit.titleRanges.length).toBeGreaterThan(0);
+      for (const r of tHit.titleRanges) {
+        expect(r.start).toBeGreaterThanOrEqual(0);
+        expect(r.end).toBeLessThanOrEqual(tHit.title.length);
+        expect(tHit.title.slice(r.start, r.end)).toBe("BUL");
+      }
+      expect(tHit.snippetRanges.length).toBeGreaterThan(0);
+      for (const r of tHit.snippetRanges) {
+        expect(r.start).toBeGreaterThanOrEqual(0);
+        expect(r.end).toBeLessThanOrEqual(tHit.snippet.length);
+        expect(tHit.snippet.slice(r.start, r.end)).toBe("BUL");
+      }
+    }
+
+    // 2. [P1-11] End-of-text match & tight-budget long match term are NEVER truncated
+    const endMatchNode = createNoteNode({
+      id: "n-end",
+      workspaceId: "ws-active",
+      title: "End Match",
+      content: `${"a".repeat(80)} ENDNEEDLE`,
+      updatedAt: 2100,
+    });
+    const endHits = searchWorkspaceGraph(
+      { workspaces: [wsActive], nodes: [endMatchNode] },
+      "endneedle",
+      { snippetMaxChars: 30 },
+    );
+    expect(endHits[0]?.snippet).toContain("ENDNEEDLE");
+    expect(endHits[0]?.snippet.endsWith("ENDNEEDLE")).toBe(true);
+    expect(endHits[0]?.snippet.length).toBeLessThanOrEqual(30);
+
+    const longTermNode = createNoteNode({
+      id: "n-longterm",
+      workspaceId: "ws-active",
+      title: "Tight Budget",
+      content: `${"x".repeat(40)} LONGMATCHTERM123 ${"y".repeat(40)}`,
+      updatedAt: 2200,
+    });
+    const tightHits = searchWorkspaceGraph(
+      { workspaces: [wsActive], nodes: [longTermNode] },
+      "longmatchterm123",
+      { snippetMaxChars: 20 },
+    );
+    expect(tightHits[0]?.snippet).toContain("LONGMATCHTERM123");
+    expect(tightHits[0]?.snippet.length).toBeLessThanOrEqual(20);
+
+    // 3. [P2-4] activeWorkspaceId is the PRIMARY sort key (beats multi-field cross-workspace hit)
+    const activeLowScore = createNoteNode({
+      id: "n-active-low",
+      workspaceId: "ws-active",
+      title: "Unrelated Title",
+      content: "Contains focus somewhere deep inside body text.",
+      updatedAt: 1000,
+    });
+    const otherHighScore = createAiBranchNode({
+      id: "n-other-high",
+      workspaceId: "ws-other",
+      title: "focus",
+      prompt: "focus",
+      content: "focus",
+      aiMeta: {
+        providerId: "anthropic",
+        model: "claude-sonnet",
+        status: "completed",
+        timestampLabel: "10:18",
+        keyPoints: ["focus"],
+        keyPointsSource: "stream",
+      },
+      updatedAt: 99_999,
+    });
+    const ranked = searchWorkspaceGraph(
+      { workspaces: [wsActive, wsOther], nodes: [otherHighScore, activeLowScore] },
+      "focus",
+      { activeWorkspaceId: "ws-active" },
+    );
+    expect(ranked[0]?.id).toBe("n-active-low");
+    expect(ranked[1]?.id).toBe("n-other-high");
+
+    // 4. [P2-4] NaN / negative limit guards & surrogate-pair-safe snippet truncation
+    expect(
+      searchWorkspaceGraph({ workspaces: [wsActive], nodes: [activeLowScore] }, "focus", {
+        limit: -5,
+      }),
+    ).toEqual([]);
+    expect(
+      searchWorkspaceGraph({ workspaces: [wsActive], nodes: [activeLowScore] }, "focus", {
+        limit: Number.NaN,
+      }),
+    ).toHaveLength(1);
+
+    const emojiNode = createNoteNode({
+      id: "n-emoji",
+      workspaceId: "ws-active",
+      title: "Emoji Snippet",
+      content: `${"🚀".repeat(20)} target ${"🔥".repeat(20)}`,
+      updatedAt: 2300,
+    });
+    const emojiHit = searchWorkspaceGraph(
+      { workspaces: [wsActive], nodes: [emojiNode] },
+      "target",
+      { snippetMaxChars: 21 },
+    )[0];
+    expect(emojiHit?.snippet).toContain("target");
+    if (emojiHit) {
+      // No lone surrogates in snippet
+      for (let i = 0; i < emojiHit.snippet.length; i += 1) {
+        const code = emojiHit.snippet.charCodeAt(i);
+        if (code >= 0xd800 && code <= 0xdbff) {
+          const next = emojiHit.snippet.charCodeAt(i + 1);
+          expect(next).toBeGreaterThanOrEqual(0xdc00);
+          expect(next).toBeLessThanOrEqual(0xdfff);
+          i += 1;
+        } else {
+          expect(code < 0xdc00 || code > 0xdfff).toBe(true);
+        }
+      }
+    }
+
+    // 5. [P1-1] Defensive Object.hasOwn guard on malformed table column id "toString"
+    const malformedTableNode = {
+      ...createTableNode({ id: "n-proto-tbl", workspaceId: "ws-active", title: "Safe" }),
+      table: {
+        columns: [{ id: "toString", label: "Safe" }],
+        rows: [{ id: "r1", cells: {} }],
+      },
+    };
+    const protoHits = searchWorkspaceGraph(
+      { workspaces: [wsActive], nodes: [malformedTableNode] },
+      "native code",
+    );
+    expect(protoHits).toHaveLength(0);
+  });
+
+  it("[PR11 R2 P1-12] executes 2,000-node broad 2-term queries in a few milliseconds by highlighting only top-limit winners", () => {
+    const ws = createWorkspace({ id: "ws-broad", title: "Broad Perf Workspace", updatedAt: 1000 });
+    const nodes = Array.from({ length: 2_000 }, (_, i) =>
+      createNoteNode({
+        id: `broad-node-${i}`,
+        workspaceId: "ws-broad",
+        title: `Focus Strategy Note ${i}`,
+        content: `Brainstorm entry ${i}: dopamine focus planning workflow with repeatable execution notes and context ${"detail ".repeat(15)}.`,
+        updatedAt: 1000 + i,
+      }),
+    );
+
+    const index = createSearchIndex({ workspaces: [ws], nodes });
+    // Warm up JIT once
+    const warmup = index.search("dopamine focus", { limit: 20 });
+    expect(warmup).toHaveLength(20);
+
+    const samples: number[] = [];
+    for (let run = 0; run < 15; run += 1) {
+      const t0 = performance.now();
+      const hits = index.search("dopamine focus", { limit: 20 });
+      samples.push(performance.now() - t0);
+      expect(hits).toHaveLength(20);
+      expect(hits[0]?.snippetRanges.length).toBeGreaterThan(0);
+    }
+    samples.sort((a, b) => a - b);
+    const medianMs = samples[Math.floor(samples.length / 2)] ?? Number.POSITIVE_INFINITY;
+    // Locally < 2ms (typically ~0.5-1.2ms); CI-safe threshold still catches any regression to ~59ms!
+    expect(medianMs).toBeLessThan(15);
+  });
 });

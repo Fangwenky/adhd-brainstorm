@@ -1,4 +1,5 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+import { TABLE_BOUNDS } from "../schema/domain.js";
 import {
   compareLwwStamp,
   isCloudSafeProviderProfilePayload,
@@ -292,6 +293,77 @@ describe("sync protocol deterministic LWW & contracts", () => {
         kind: "ai_branch",
         ai_meta_json: JSON.stringify({ keyPointsSource: "bogus" }),
       }),
+    ).toBe(false);
+  });
+
+  it("[PR11 R2 P1-1/P1-2/P1-3] enforces 256 KiB UTF-8 pre-parse cap on table_json/table and rejects prototype/orphan keys", () => {
+    // 1. Pre-parse UTF-8 byte cap: multibyte CJK string (< 262,144 UTF-16 code units, > 262,144 UTF-8 bytes)
+    // MUST fast-reject BEFORE calling JSON.parse!
+    const multiBytePayload = JSON.stringify({
+      columns: [{ id: "c1", label: "Col" }],
+      rows: Array.from({ length: 180 }, (_, i) => ({
+        id: `r-${i}`,
+        cells: { c1: "汉".repeat(500) },
+      })),
+    });
+    expect(multiBytePayload.length).toBeLessThan(TABLE_BOUNDS.maxJsonBytes);
+    expect(new TextEncoder().encode(multiBytePayload).byteLength).toBeGreaterThan(
+      TABLE_BOUNDS.maxJsonBytes,
+    );
+
+    const parseSpy = vi.spyOn(JSON, "parse");
+    try {
+      expect(isValidTableJson(multiBytePayload)).toBe(false);
+      expect(parseSpy).not.toHaveBeenCalled();
+
+      // Huge ASCII string also fast-rejects without calling JSON.parse
+      const hugeAscii = `{"columns":[],"rows":[],"padding":"${"a".repeat(TABLE_BOUNDS.maxJsonBytes + 10)}"}`;
+      expect(isValidTableJson(hugeAscii)).toBe(false);
+      expect(parseSpy).not.toHaveBeenCalled();
+    } finally {
+      parseSpy.mockRestore();
+    }
+
+    // 2. Object `table` branch in isValidNodeSyncPayload ALSO enforces 256 KiB UTF-8 serialized byte cap
+    const oversizedTableObject = {
+      columns: [{ id: "c1", label: "Col" }],
+      rows: Array.from({ length: 180 }, (_, i) => ({
+        id: `r-${i}`,
+        cells: { c1: "汉".repeat(500) },
+      })),
+    };
+    expect(
+      isValidNodeSyncPayload({
+        workspace_id: "ws-1",
+        kind: "table",
+        table: oversizedTableObject,
+      }),
+    ).toBe(false);
+
+    // 3. Valid table strictly under 256 KiB passes cleanly
+    const compactTable = {
+      columns: [{ id: "c1", label: "Col" }],
+      rows: [{ id: "r1", cells: { c1: "汉".repeat(100) } }],
+    };
+    expect(isValidTableJson(JSON.stringify(compactTable))).toBe(true);
+    expect(
+      isValidNodeSyncPayload({
+        workspace_id: "ws-1",
+        kind: "table",
+        table: compactTable,
+      }),
+    ).toBe(true);
+
+    // 4. Prototype keys & undeclared orphan cell keys rejected via sync payload
+    expect(
+      isValidTableJson(
+        '{"columns":[{"id":"c1","label":"A"}],"rows":[{"id":"r1","cells":{"__proto__":"pwn"}}]}',
+      ),
+    ).toBe(false);
+    expect(
+      isValidTableJson(
+        '{"columns":[{"id":"c1","label":"A"}],"rows":[{"id":"r1","cells":{"c1":"ok","orphan":"bad"}}]}',
+      ),
     ).toBe(false);
   });
 });
