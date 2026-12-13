@@ -25,6 +25,7 @@ export interface MockStreamHandle {
 
 export interface MockStreamTickUpdate {
   readonly nodeId: string;
+  readonly streamMode: "table" | "ai_branch";
   readonly content: string;
   readonly completed: boolean;
   readonly keyPoints?: readonly string[];
@@ -138,6 +139,7 @@ export class MockStreamEngine {
               : "";
         updates.push({
           nodeId,
+          streamMode: "table",
           content: finalContent,
           completed,
           ...(nextTable !== undefined
@@ -163,6 +165,7 @@ export class MockStreamEngine {
         (snap.keyPoints.length > 0 || completed);
       updates.push({
         nodeId,
+        streamMode: "ai_branch",
         content: snap.detailMarkdown,
         completed,
         ...(isPlanAStructured

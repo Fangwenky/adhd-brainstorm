@@ -14,8 +14,8 @@ describe("MockStreamEngine", () => {
 
     const tick1 = engine.tick();
     expect(tick1).toEqual([
-      { nodeId: "node-a", content: "ABCD", completed: false },
-      { nodeId: "node-b", content: "1234", completed: false },
+      { nodeId: "node-a", streamMode: "ai_branch", content: "ABCD", completed: false },
+      { nodeId: "node-b", streamMode: "ai_branch", content: "1234", completed: false },
     ]);
 
     // Abort node-a mid-stream; node-b must continue uninterrupted to completion
@@ -24,7 +24,9 @@ describe("MockStreamEngine", () => {
     expect(engine.activeCount()).toBe(1);
 
     const tick2 = engine.tick();
-    expect(tick2).toEqual([{ nodeId: "node-b", content: "12345678", completed: true }]);
+    expect(tick2).toEqual([
+      { nodeId: "node-b", streamMode: "ai_branch", content: "12345678", completed: true },
+    ]);
     expect(engine.activeCount()).toBe(0);
   });
 
@@ -33,11 +35,15 @@ describe("MockStreamEngine", () => {
     engine.start("emoji-node", "🧠🚀✨完成");
 
     const tick1 = engine.tick();
-    expect(tick1).toEqual([{ nodeId: "emoji-node", content: "🧠🚀✨", completed: false }]);
+    expect(tick1).toEqual([
+      { nodeId: "emoji-node", streamMode: "ai_branch", content: "🧠🚀✨", completed: false },
+    ]);
     expect(tick1[0]?.content.includes("\uFFFD")).toBe(false);
 
     const tick2 = engine.tick();
-    expect(tick2).toEqual([{ nodeId: "emoji-node", content: "🧠🚀✨完成", completed: true }]);
+    expect(tick2).toEqual([
+      { nodeId: "emoji-node", streamMode: "ai_branch", content: "🧠🚀✨完成", completed: true },
+    ]);
   });
 
   it("streams Plan-A demo responses through createStructuredOutputParser with zero marker leakage, live keyPoints, and rich Markdown", () => {

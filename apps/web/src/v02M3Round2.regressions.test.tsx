@@ -1030,8 +1030,8 @@ describe("PR #13 Round 2 Regressions (P0-1..P0-4, P1-1..P1-13 & Core P2s)", () =
     expect(cardB.classList.contains("is-selected")).toBe(true);
   });
 
-  it("[P1-5 #3, P1-9 & P2-3] single Escape inside auto-focused newly spawned card exits & cleans up across all 4 kinds, blank-canvas spawn avoids overlaps, and sync hydration preserves active transient card", async () => {
-    // 1. [P1-9] Single Escape directly on document.activeElement exits & auto-cleans blank cards for all 4 kinds
+  it("[P1-5 #3, P1-9 & P2-3] Escape inside auto-focused newly spawned card exits & cleans up across all 4 kinds (two-stage Escape on TableCard cells per Spec §8.1), and sync hydration preserves active transient card", async () => {
+    // 1. [P1-9 / Round 3 P1-5] Single Escape for ai_branch/note/timeline_task; two-stage Escape on TableCard cells
     for (const kind of ["ai_branch", "note", "table", "timeline_task"] as const) {
       cleanup();
       const s = new MemoryStorage({ clientId: `r2-p1-9-esc-${kind}` });
@@ -1054,12 +1054,23 @@ describe("PR #13 Round 2 Regressions (P0-1..P0-4, P1-1..P1-13 & Core P2s)", () =
       const spawnedId = editingCard.getAttribute("data-node-id") as string;
       const focused = document.activeElement as HTMLElement;
       expect(editingCard.contains(focused)).toBe(true);
-      // For table cards, verify P1-13 §3.4 auto-focuses top-left (0, 0) cell!
       if (kind === "table") {
+        // For table cards, verify P1-13 §3.4 auto-focuses top-left (0, 0) cell,
+        // and Round 3 P1-5 (Design Spec §8.1) enforces two-stage Escape:
+        // Stage 1: blurs cell input while keeping table card in editing mode.
+        // Stage 2: exits table editing mode AND auto-cleans blank table.
         expect(focused.getAttribute("data-table-cell")).toBe("0:0");
+        fireEvent.keyDown(focused, { key: "Escape" });
+        expect(document.activeElement).not.toBe(focused);
+        const stillEditing = document.querySelector<HTMLElement>(`[data-node-id="${spawnedId}"]`);
+        expect(stillEditing).toBeTruthy();
+        expect(stillEditing?.getAttribute("data-editing")).toBe("true");
+        // Stage 2: global Escape exits table editing & auto-cleans blank table
+        fireEvent.keyDown(window, { key: "Escape" });
+      } else {
+        // Single Escape directly on the auto-focused input exits editing AND auto-cleans blank card!
+        fireEvent.keyDown(focused, { key: "Escape" });
       }
-      // Single Escape directly on the auto-focused input exits editing AND auto-cleans blank card!
-      fireEvent.keyDown(focused, { key: "Escape" });
       await waitFor(() => {
         expect(document.querySelector(`[data-node-id="${spawnedId}"]`)).toBeNull();
       });

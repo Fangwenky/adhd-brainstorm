@@ -70,9 +70,12 @@ export interface StreamUsageSummary extends StreamUsageStats {
   readonly cacheCreationInputTokens?: number;
 }
 
+export type StreamMode = "table" | "ai_branch";
+
 export interface StreamJobResult {
   readonly requestId: string;
   readonly nodeId: string;
+  readonly streamMode: StreamMode;
   readonly status: "completed" | "aborted" | "error";
   readonly content: string;
   readonly thinking: string;
@@ -105,11 +108,13 @@ export type StreamCoordinatorEvent =
       readonly type: "queued";
       readonly nodeId: string;
       readonly requestId: string;
+      readonly streamMode: StreamMode;
     }
   | {
       readonly type: "start";
       readonly nodeId: string;
       readonly requestId: string;
+      readonly streamMode: StreamMode;
       readonly model: string;
       readonly startedAt: number;
     }
@@ -117,6 +122,7 @@ export type StreamCoordinatorEvent =
       readonly type: "delta";
       readonly nodeId: string;
       readonly requestId: string;
+      readonly streamMode: StreamMode;
       readonly delta: string;
       readonly content: string;
       readonly keyPoints?: readonly string[];
@@ -128,6 +134,7 @@ export type StreamCoordinatorEvent =
       readonly type: "thinking";
       readonly nodeId: string;
       readonly requestId: string;
+      readonly streamMode: StreamMode;
       readonly delta: string;
       readonly thinking: string;
     }
@@ -135,6 +142,7 @@ export type StreamCoordinatorEvent =
       readonly type: "usage";
       readonly nodeId: string;
       readonly requestId: string;
+      readonly streamMode: StreamMode;
       readonly inputTokens?: number;
       readonly outputTokens?: number;
       readonly cacheReadInputTokens?: number;
@@ -142,6 +150,7 @@ export type StreamCoordinatorEvent =
     }
   | {
       readonly type: "terminal";
+      readonly streamMode: StreamMode;
       readonly result: StreamJobResult;
     };
 
@@ -459,7 +468,12 @@ export class StreamCoordinator {
         this.#startingNodeIds.delete(input.nodeId);
         this.#abortedStartingNodeIds.delete(input.nodeId);
         this.#skipOutboxStartingNodeIds.delete(input.nodeId);
-        this.#emit({ type: "queued", nodeId: input.nodeId, requestId });
+        this.#emit({
+          type: "queued",
+          nodeId: input.nodeId,
+          requestId,
+          streamMode: isTableNode ? "table" : "ai_branch",
+        });
         this.#pumpQueue();
 
         return {
@@ -797,6 +811,7 @@ export class StreamCoordinator {
         ? [...initialMeta.keyPoints]
         : null;
 
+    const streamMode: StreamMode = node?.kind === "table" ? "table" : "ai_branch";
     try {
       const latestNode = queuedWritten
         ? await this.#storage.getEntity("nodes", input.nodeId)
@@ -804,7 +819,7 @@ export class StreamCoordinator {
       if (
         latestNode &&
         latestNode.deleted_at === null &&
-        (node?.kind !== "table" || latestNode.kind === "table")
+        (streamMode === "table" ? latestNode.kind === "table" : latestNode.kind !== "table")
       ) {
         const meta = parseStoredAiNodeMeta(latestNode.ai_meta_json);
         if (meta.keyPointsSource === "manual" && Array.isArray(meta.keyPoints)) {
@@ -847,6 +862,7 @@ export class StreamCoordinator {
     const result: StreamJobResult = {
       requestId,
       nodeId: input.nodeId,
+      streamMode,
       status: "aborted",
       content: preservedContent,
       thinking: "",
@@ -860,7 +876,7 @@ export class StreamCoordinator {
       ...(retryable !== undefined ? { retryable } : {}),
     };
 
-    this.#emit({ type: "terminal", result });
+    this.#emit({ type: "terminal", streamMode, result });
     if (shouldSync && !this.#disposed) {
       void this.#triggerSyncPush().catch(() => {});
     }
@@ -888,13 +904,14 @@ export class StreamCoordinator {
 
     const nowMs = this.#now();
     const terminalTimestampLabel = formatClockLabel(nowMs);
+    const streamMode: StreamMode = job.isTableNode ? "table" : "ai_branch";
 
     try {
       const latestNode = await this.#storage.getEntity("nodes", job.input.nodeId);
       if (
         latestNode &&
         latestNode.deleted_at === null &&
-        (!job.isTableNode || latestNode.kind === "table")
+        (job.isTableNode ? latestNode.kind === "table" : latestNode.kind !== "table")
       ) {
         const finalMeta: StoredAiNodeMeta = {
           providerId: job.profile.id,
@@ -927,6 +944,7 @@ export class StreamCoordinator {
       const result: StreamJobResult = {
         requestId: job.requestId,
         nodeId: job.input.nodeId,
+        streamMode,
         status: "aborted",
         content: job.content,
         thinking: job.thinking,
@@ -940,7 +958,7 @@ export class StreamCoordinator {
         ...(retryable !== undefined ? { retryable } : {}),
       };
       try {
-        this.#emit({ type: "terminal", result });
+        this.#emit({ type: "terminal", streamMode, result });
       } finally {
         this.#finalizingNodeIds.delete(job.input.nodeId);
         if (shouldSync && !this.#disposed) {
@@ -1001,7 +1019,7 @@ export class StreamCoordinator {
       !latestNode ||
       latestNode.deleted_at !== null ||
       job.status !== "streaming" ||
-      (job.isTableNode && latestNode.kind !== "table")
+      (job.isTableNode ? latestNode.kind !== "table" : latestNode.kind === "table")
     ) {
       return;
     }
@@ -1066,6 +1084,7 @@ export class StreamCoordinator {
 
   async #runJob(job: InternalJob): Promise<void> {
     job.status = "streaming";
+    const streamMode: StreamMode = job.isTableNode ? "table" : "ai_branch";
     let finishReason: "stop" | "length" | "aborted" = "stop";
     let errorCode: StreamErrorCode | undefined;
     let errorMessage: string | undefined;
@@ -1162,6 +1181,7 @@ export class StreamCoordinator {
               type: "start",
               nodeId: job.input.nodeId,
               requestId: job.requestId,
+              streamMode,
               model: chunk.model,
               startedAt: chunk.startedAt,
             });
@@ -1190,6 +1210,7 @@ export class StreamCoordinator {
                   type: "delta",
                   nodeId: job.input.nodeId,
                   requestId: job.requestId,
+                  streamMode,
                   delta: chunk.text,
                   content: job.content,
                   ...(incrementalTable !== undefined ? { table: incrementalTable } : {}),
@@ -1222,6 +1243,7 @@ export class StreamCoordinator {
                 type: "delta",
                 nodeId: job.input.nodeId,
                 requestId: job.requestId,
+                streamMode,
                 delta: snap.detailDelta,
                 content: job.content,
                 ...(job.keyPoints.length > 0 || job.manualKeyPoints !== null
@@ -1244,6 +1266,7 @@ export class StreamCoordinator {
               type: "thinking",
               nodeId: job.input.nodeId,
               requestId: job.requestId,
+              streamMode,
               delta: chunk.text,
               thinking: job.thinking,
             });
@@ -1274,6 +1297,7 @@ export class StreamCoordinator {
               type: "usage",
               nodeId: job.input.nodeId,
               requestId: job.requestId,
+              streamMode,
               ...(usage.inputTokens !== undefined ? { inputTokens: usage.inputTokens } : {}),
               ...(usage.outputTokens !== undefined ? { outputTokens: usage.outputTokens } : {}),
               ...(usage.cacheReadInputTokens !== undefined
@@ -1344,7 +1368,7 @@ export class StreamCoordinator {
       if (finalParsed && finalParsed.columns.length > 0) {
         job.parsedTable = finalParsed;
         job.content = serializeTableToMarkdown(finalParsed);
-      } else if (job.parsedTable !== undefined && isAborted) {
+      } else if (job.parsedTable !== undefined && (isAborted || errorCode !== undefined)) {
         job.content = serializeTableToMarkdown(job.parsedTable);
       } else {
         job.parsedTable = undefined;
@@ -1383,7 +1407,7 @@ export class StreamCoordinator {
       if (
         latestNode &&
         latestNode.deleted_at === null &&
-        (!job.isTableNode || latestNode.kind === "table")
+        (job.isTableNode ? latestNode.kind === "table" : latestNode.kind !== "table")
       ) {
         terminalNowMs = this.#now();
         terminalTimestampLabel =
@@ -1492,6 +1516,7 @@ export class StreamCoordinator {
       const result: StreamJobResult = {
         requestId: job.requestId,
         nodeId: job.input.nodeId,
+        streamMode,
         status: terminalStatus,
         content: job.content,
         thinking: job.thinking,
@@ -1523,7 +1548,7 @@ export class StreamCoordinator {
       };
 
       try {
-        this.#emit({ type: "terminal", result });
+        this.#emit({ type: "terminal", streamMode, result });
       } finally {
         this.#finalizingNodeIds.delete(job.input.nodeId);
         // Fire Sync Push asynchronously AFTER releasing finalizing guard & emitting terminal event.

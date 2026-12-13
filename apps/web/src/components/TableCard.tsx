@@ -390,9 +390,9 @@ export const TableCard = memo(function TableCard({
       }
       if (e.key === "Escape") {
         e.stopPropagation();
+        e.nativeEvent.stopPropagation();
         onFocusChange(node.id, false);
         e.currentTarget.blur();
-        onExitEdit?.(node.id);
         return;
       }
       if ((e.metaKey || e.ctrlKey) && e.key === "Backspace") {
@@ -439,7 +439,6 @@ export const TableCard = memo(function TableCard({
       handleDeleteRow,
       handleInsertRowAt,
       node.id,
-      onExitEdit,
       onFocusChange,
       rows,
       streaming,

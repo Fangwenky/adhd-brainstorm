@@ -141,6 +141,14 @@ export const SearchBar = memo(function SearchBar({
   const [activeIndex, setActiveIndex] = useState(0);
   const wrapRef = useRef<HTMLDivElement | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
+  const clickInterceptorCleanupRef = useRef<(() => void) | null>(null);
+
+  useEffect(() => {
+    return () => {
+      clickInterceptorCleanupRef.current?.();
+      clickInterceptorCleanupRef.current = null;
+    };
+  }, []);
 
   // Memoize search index so keystrokes filter in milliseconds without frame drops.
   const searchIndex = useMemo(() => createSearchIndex({ workspaces, nodes }), [workspaces, nodes]);
@@ -194,8 +202,8 @@ export const SearchBar = memo(function SearchBar({
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [disabled, openSearch]);
 
-  // Close dropdown on outside click and consume the pointerdown so it NEVER passes through
-  // to the canvas or cards underneath (window capture runs before document/canvas listeners).
+  // Close dropdown on outside click and consume both pointerdown and the trailing click from
+  // the same gesture so it NEVER passes through to an underlying button or canvas underneath.
   useEffect(() => {
     if (!open) {
       return;
@@ -204,6 +212,25 @@ export const SearchBar = memo(function SearchBar({
       if (wrapRef.current && !wrapRef.current.contains(e.target as Node)) {
         e.preventDefault();
         e.stopPropagation();
+        clickInterceptorCleanupRef.current?.();
+        let cleaned = false;
+        const swallowTrailingClick = (clickEvent: MouseEvent) => {
+          clickEvent.preventDefault();
+          clickEvent.stopPropagation();
+          cleanupInterceptor();
+        };
+        const cleanupInterceptor = () => {
+          if (cleaned) return;
+          cleaned = true;
+          window.removeEventListener("click", swallowTrailingClick, true);
+          window.clearTimeout(timerId);
+          if (clickInterceptorCleanupRef.current === cleanupInterceptor) {
+            clickInterceptorCleanupRef.current = null;
+          }
+        };
+        const timerId = window.setTimeout(cleanupInterceptor, 400);
+        window.addEventListener("click", swallowTrailingClick, { capture: true, once: true });
+        clickInterceptorCleanupRef.current = cleanupInterceptor;
         closeSearch(false);
       }
     };

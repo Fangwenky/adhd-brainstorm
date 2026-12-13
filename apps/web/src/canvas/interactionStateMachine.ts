@@ -325,7 +325,7 @@ export function isNodeBlankForCleanup(node: CanvasNode): boolean {
     return node.title.trim().length === 0 && node.content.trim().length === 0;
   }
   if (node.kind === "table") {
-    if (node.title.trim().length > 0 || node.content.trim().length > 0) {
+    if (node.title.trim().length > 0) {
       return false;
     }
     const defaultHeaders = node.table.columns.every(

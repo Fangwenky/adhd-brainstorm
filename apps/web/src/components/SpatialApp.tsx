@@ -612,9 +612,30 @@ export function SpatialApp({
   const [focusedAtlasId, setFocusedAtlasId] = useState<string | null>(null);
   const [editingAtlasSummaryId, setEditingAtlasSummaryId] = useState<string | null>(null);
   const [atlasSummaryDraft, setAtlasSummaryDraft] = useState<string>("");
+  const handleSelectCardRef = useRef<((id: string) => void) | null>(null);
   const [streamingTableNodeIds, setStreamingTableNodeIds] = useState<ReadonlySet<string>>(
     () => new Set(),
   );
+  const streamingTableNodeIdsRef = useRef<Set<string>>(new Set());
+  const markTableNodeStreaming = useCallback((nodeId: string, streaming: boolean) => {
+    if (streaming) {
+      streamingTableNodeIdsRef.current.add(nodeId);
+    } else {
+      streamingTableNodeIdsRef.current.delete(nodeId);
+    }
+    setStreamingTableNodeIds((prev) => {
+      if (streaming) {
+        if (prev.has(nodeId)) return prev;
+        const next = new Set(prev);
+        next.add(nodeId);
+        return next;
+      }
+      if (!prev.has(nodeId)) return prev;
+      const next = new Set(prev);
+      next.delete(nodeId);
+      return next;
+    });
+  }, []);
   const [tableAiErrorByNodeId, setTableAiErrorByNodeId] = useState<Record<string, string>>({});
 
   const [draftWorkspace, setDraftWorkspace] = useState<{
@@ -1357,6 +1378,8 @@ export function SpatialApp({
     (event: StreamCoordinatorEvent) => {
       const targetNodeId = event.type === "terminal" ? event.result.nodeId : event.nodeId;
       const eventRequestId = event.type === "terminal" ? event.result.requestId : event.requestId;
+      const eventStreamMode =
+        event.type === "terminal" ? event.result.streamMode : event.streamMode;
 
       if (supersededStreamNodeIdsRef.current.has(targetNodeId)) {
         return;
@@ -1378,25 +1401,34 @@ export function SpatialApp({
       }
 
       if (event.type === "thinking") {
-        setThinkingByNodeId((prev) => ({ ...prev, [event.nodeId]: event.thinking }));
+        if (eventStreamMode === "ai_branch") {
+          setThinkingByNodeId((prev) => ({ ...prev, [event.nodeId]: event.thinking }));
+        }
         return;
       }
 
       if (event.type === "queued" || event.type === "start") {
-        clearThinkingForNode(event.nodeId);
+        if (eventStreamMode === "ai_branch") {
+          clearThinkingForNode(event.nodeId);
+        }
       } else if (event.type === "terminal") {
         localMutationSeqRef.current += 1;
         const res = event.result;
-        if (res.thinking.length > 0) {
-          setThinkingByNodeId((prev) => ({ ...prev, [res.nodeId]: res.thinking }));
-        } else {
-          clearThinkingForNode(res.nodeId);
+        if (eventStreamMode === "ai_branch") {
+          if (res.thinking.length > 0) {
+            setThinkingByNodeId((prev) => ({ ...prev, [res.nodeId]: res.thinking }));
+          } else {
+            clearThinkingForNode(res.nodeId);
+          }
         }
 
         // Flush deferred branch edges into local_outbox ONLY once the real stream finishes
         // cleanly (`completed` or clean `aborted` without persistence `errorCode`), preventing
         // dangling edges in D1 while streaming, on error, or when node persistence itself failed.
-        if (res.status === "completed" || (res.status === "aborted" && !res.errorCode)) {
+        if (
+          eventStreamMode === "ai_branch" &&
+          (res.status === "completed" || (res.status === "aborted" && !res.errorCode))
+        ) {
           const deferredEdges = pendingDeferredBranchEdgesRef.current.get(res.nodeId) ?? [];
           pendingDeferredBranchEdgesRef.current.delete(res.nodeId);
           void enqueuePersist(async () => {
@@ -1443,29 +1475,31 @@ export function SpatialApp({
 
       const clock = formatCurrentClock();
       if (event.type === "terminal") {
-        setStreamingTableNodeIds((prev) => {
-          if (!prev.has(event.result.nodeId)) return prev;
-          const next = new Set(prev);
-          next.delete(event.result.nodeId);
-          return next;
-        });
         const res = event.result;
-        if (res.table && isTableData(res.table) && isValidTableJson(JSON.stringify(res.table))) {
-          setTableAiErrorByNodeId((prev) => {
-            if (!(res.nodeId in prev)) return prev;
-            const next = { ...prev };
-            delete next[res.nodeId];
-            return next;
-          });
-        } else if (res.status === "error" || res.errorMessage) {
-          const isTableTarget = Object.values(workspaceContentRef.current).some((b) =>
-            b.nodes.some((n) => n.id === res.nodeId && n.kind === "table"),
-          );
-          if (isTableTarget) {
-            setTableAiErrorByNodeId((prev) => ({
-              ...prev,
-              [res.nodeId]: res.errorMessage ?? "AI 输出未能解析为有效表格，已保留原表格内容",
-            }));
+        if (eventStreamMode === "table") {
+          markTableNodeStreaming(res.nodeId, false);
+          const hasError = res.status === "error" || Boolean(res.errorMessage);
+          const hasValidTable =
+            Boolean(res.table) &&
+            isTableData(res.table) &&
+            isValidTableJson(JSON.stringify(res.table));
+          if (hasError) {
+            const isTableTarget = Object.values(workspaceContentRef.current).some((b) =>
+              b.nodes.some((n) => n.id === res.nodeId && n.kind === "table"),
+            );
+            if (isTableTarget) {
+              setTableAiErrorByNodeId((prev) => ({
+                ...prev,
+                [res.nodeId]: res.errorMessage ?? "AI 输出未能解析为有效表格，已保留原表格内容",
+              }));
+            }
+          } else if (hasValidTable) {
+            setTableAiErrorByNodeId((prev) => {
+              if (!(res.nodeId in prev)) return prev;
+              const next = { ...prev };
+              delete next[res.nodeId];
+              return next;
+            });
           }
         }
       }
@@ -1477,6 +1511,7 @@ export function SpatialApp({
           const nextNodes = bundle.nodes.map((node) => {
             const targetId = event.type === "terminal" ? event.result.nodeId : event.nodeId;
             if (node.id !== targetId) return node;
+            if (node.kind !== eventStreamMode) return node;
             if (node.kind === "table") {
               if (
                 event.type === "delta" &&
@@ -1626,7 +1661,7 @@ export function SpatialApp({
         return changed ? next : prev;
       });
     },
-    [clearThinkingForNode, enqueuePersist, storage],
+    [clearThinkingForNode, enqueuePersist, markTableNodeStreaming, storage],
   );
 
   const cloudRuntime = useCloudAndModelRuntime({
@@ -2870,12 +2905,18 @@ export function SpatialApp({
       const completedTableIds: string[] = [];
       const tableErrorsToSet: Record<string, string> = {};
       const tableErrorsToClear: string[] = [];
+      for (const upd of updates) {
+        if (upd.completed && upd.streamMode === "table") {
+          completedTableIds.push(upd.nodeId);
+          streamingTableNodeIdsRef.current.delete(upd.nodeId);
+        }
+      }
       for (const bundle of Object.values(workspaceContentRef.current)) {
         for (const node of bundle.nodes) {
           const upd = updateMap.get(node.id);
           if (!upd?.completed) continue;
+          if (node.kind !== upd.streamMode) continue;
           if (node.kind === "table") {
-            completedTableIds.push(node.id);
             if (
               upd.table &&
               isTableData(upd.table) &&
@@ -2954,6 +2995,7 @@ export function SpatialApp({
           const nextNodes = bundle.nodes.map((node) => {
             const upd = updateMap.get(node.id);
             if (!upd) return node;
+            if (node.kind !== upd.streamMode) return node;
             if (node.kind === "table") {
               if (
                 !upd.table ||
@@ -4110,8 +4152,9 @@ export function SpatialApp({
         return;
       }
 
-      // P2-1: Clicking any .hud button cancels an active edge-connect session first
+      // P2-1: Clicking any .hud button cancels an active edge-connect session & pending Atlas click first
       if (targetEl?.closest(".hud")) {
+        cancelAtlasPendingClick();
         if (edgeLinkRef.current) {
           cancelActiveEdgeLink();
         }
@@ -4245,6 +4288,17 @@ export function SpatialApp({
         }
       }
 
+      // P2-5: Clicking a button/control on card B while editing card A must exit card A's editing
+      // mode on the pointerdown path too (compatible with Safari/Firefox where buttons don't focus
+      // and card buttons call stopPropagation() on bubble-phase pointerdown).
+      if (board === "workspace" && editingNodeIdRef.current !== null) {
+        const clickedCardEl = targetEl?.closest<HTMLElement>(".card[data-node-id]");
+        const clickedNodeId = clickedCardEl?.getAttribute("data-node-id") ?? null;
+        if (clickedNodeId && clickedNodeId !== editingNodeIdRef.current) {
+          handleSelectCardRef.current?.(clickedNodeId);
+        }
+      }
+
       // Priority 3: Clicking directly on an edge curve selects it (for Delete / Backspace disconnect)
       if (e.button === 0 && !targetEl?.closest(".doc-card, .card")) {
         const routedList =
@@ -4325,13 +4379,16 @@ export function SpatialApp({
     };
 
     const onDocumentClickCapture = (e: MouseEvent) => {
+      const targetEl = e.target instanceof Element ? e.target : null;
+      if (targetEl?.closest(".hud")) {
+        cancelAtlasPendingClick();
+      }
       const pending = suppressNextClickRef.current;
       if (!pending) return;
       if (performance.now() > pending.expiresAtMs) {
         suppressNextClickRef.current = null;
         return;
       }
-      const targetEl = e.target instanceof Element ? e.target : null;
       if (
         targetEl?.closest(".edge-disconnect-btn, .edge-undo-pill, .hud, .popover-menu, .drawer")
       ) {
@@ -4371,6 +4428,7 @@ export function SpatialApp({
     };
   }, [
     cancelActiveEdgeLink,
+    cancelAtlasPendingClick,
     clearEdgeHighlightClasses,
     clearHoveredEdgeOverlay,
     completeMagneticLink,
@@ -4535,7 +4593,15 @@ export function SpatialApp({
             atlasPressedIdRef.current = null;
             docCardElementsRef.current.get(targetWsId)?.classList.remove("is-pressed");
           }
-          if (atlasDragRef.current !== null || atlasPanRef.current !== null) {
+          if (
+            atlasDragRef.current !== null ||
+            atlasPanRef.current !== null ||
+            searchOpenRef.current ||
+            openDrawerRef.current !== "none" ||
+            sysMenuOpenRef.current ||
+            draftWorkspaceRef.current !== null ||
+            edgeLinkRef.current !== null
+          ) {
             return;
           }
           if (
@@ -5027,7 +5093,8 @@ export function SpatialApp({
   }, [cleanupOrPromoteTransientNode, syncFrozenCards]);
 
   const selectWordInAiBodyFromDoubleClick = useCallback((event: ReactMouseEvent<HTMLElement>) => {
-    const NON_SELECTABLE_SELECTOR = ".md__code-head, .md__code-lang, sup, [data-non-selectable]";
+    const NON_SELECTABLE_SELECTOR =
+      ".md__code-head, .md__code-lang, sup, .card__anchor, [data-non-selectable]";
     const target = event.target as HTMLElement | null;
     if (target?.closest(NON_SELECTABLE_SELECTOR)) {
       return;
@@ -5713,9 +5780,11 @@ export function SpatialApp({
                   const message = err instanceof Error ? err.message : "启动流式生成失败";
                   handleStreamCoordinatorEvent({
                     type: "terminal",
+                    streamMode: "ai_branch",
                     result: {
                       requestId: "init-error",
                       nodeId: job.nodeId,
+                      streamMode: "ai_branch",
                       status: "error",
                       content: "",
                       thinking: "",
@@ -5976,9 +6045,12 @@ export function SpatialApp({
           return;
         }
         // When focus is inside an input/textarea/select, ONLY blur / exit card editing and NEVER exit child workspace!
+        // Stage-1 Escape on a TableCard cell only blurs the cell (Design Spec §8.1); Stage-2 exits card editing.
         if (isEditingInput) {
+          const isTableCellInput = target?.hasAttribute("data-table-cell") ?? false;
           target?.blur();
           if (
+            !isTableCellInput &&
             editingNodeIdRef.current !== null &&
             target?.closest(`[data-node-id="${editingNodeIdRef.current}"]`)
           ) {
@@ -6114,6 +6186,7 @@ export function SpatialApp({
         }
         if (
           portalRef.current.getMode() === "workspace" &&
+          cardDragRef.current === null &&
           edgeLinkRef.current === null &&
           openCardMenuIdsRef.current.size === 0 &&
           editingNodeIdRef.current === null &&
@@ -6139,6 +6212,15 @@ export function SpatialApp({
         !e.altKey
       ) {
         if (e.key === "Enter") {
+          const activeEl =
+            document.activeElement instanceof Element ? document.activeElement : null;
+          const targetEl = e.target instanceof Element ? e.target : null;
+          if (
+            activeEl?.closest('button, a, [role="button"]') ||
+            targetEl?.closest('button, a, [role="button"]')
+          ) {
+            return;
+          }
           e.preventDefault();
           enterEditingNode(selectedNodeIdRef.current);
           return;
@@ -6710,6 +6792,15 @@ export function SpatialApp({
 
   const handleUpdateTable = useCallback(
     (nodeId: string, patch: { title?: string; table?: TableData }) => {
+      const coordinatorStatus =
+        cloudRuntime.streamCoordinatorRef.current?.getNodeStatus(nodeId) ?? null;
+      if (
+        streamingTableNodeIdsRef.current.has(nodeId) ||
+        coordinatorStatus !== null ||
+        streamEngineRef.current.isStreaming(nodeId)
+      ) {
+        return;
+      }
       const wsId = activeWorkspaceIdRef.current;
       if (!wsId) return;
       const bundle = workspaceContentRef.current[wsId];
@@ -6756,7 +6847,7 @@ export function SpatialApp({
         void persistNodeToStorage(updatedNode);
       }
     },
-    [persistNodeToStorage, showCanvasBanner],
+    [cloudRuntime.streamCoordinatorRef, persistNodeToStorage, showCanvasBanner],
   );
 
   const handleUpdateAiDraftPrompt = useCallback(
@@ -6811,12 +6902,7 @@ export function SpatialApp({
       const wasSuperseded = supersededStreamNodeIdsRef.current.delete(nodeId);
       activeRequestIdByNodeIdRef.current.delete(nodeId);
 
-      setStreamingTableNodeIds((prev) => {
-        if (!prev.has(nodeId)) return prev;
-        const next = new Set(prev);
-        next.delete(nodeId);
-        return next;
-      });
+      markTableNodeStreaming(nodeId, false);
 
       const coordinator = cloudRuntime.streamCoordinatorRef.current;
       if (coordinator && coordinator.getNodeStatus(nodeId) !== null) {
@@ -6859,7 +6945,12 @@ export function SpatialApp({
         }
       }
     },
-    [cloudRuntime.streamCoordinatorRef, enqueuePersist, persistNodeToStorage],
+    [
+      cloudRuntime.streamCoordinatorRef,
+      enqueuePersist,
+      markTableNodeStreaming,
+      persistNodeToStorage,
+    ],
   );
 
   const handleGenerateTableWithAi = useCallback(
@@ -6888,10 +6979,30 @@ export function SpatialApp({
         delete next[nodeId];
         return next;
       });
-      setStreamingTableNodeIds((prev) => {
-        const next = new Set(prev);
-        next.add(nodeId);
-        return next;
+      markTableNodeStreaming(nodeId, true);
+
+      const withPromptNode: TableNode = {
+        ...existing,
+        prompt: trimmed,
+        updatedAt: Date.now(),
+      };
+      workspaceContentRef.current = {
+        ...workspaceContentRef.current,
+        [wsId]: {
+          ...bundle,
+          nodes: bundle.nodes.map((n) => (n.id === nodeId ? withPromptNode : n)),
+        },
+      };
+      setWorkspaceContent((prev) => {
+        const cur = prev[wsId];
+        if (!cur) return prev;
+        return {
+          ...prev,
+          [wsId]: {
+            ...cur,
+            nodes: cur.nodes.map((n) => (n.id === nodeId ? withPromptNode : n)),
+          },
+        };
       });
 
       const activeProfile = activeProfileRef.current;
@@ -6903,29 +7014,6 @@ export function SpatialApp({
         coordinator.abort(nodeId, { skipOutbox: true });
 
         const resolvedModel = activeProfile.defaultModel || activeProfile.name;
-        const withPromptNode: TableNode = {
-          ...existing,
-          prompt: trimmed,
-          updatedAt: Date.now(),
-        };
-        workspaceContentRef.current = {
-          ...workspaceContentRef.current,
-          [wsId]: {
-            ...bundle,
-            nodes: bundle.nodes.map((n) => (n.id === nodeId ? withPromptNode : n)),
-          },
-        };
-        setWorkspaceContent((prev) => {
-          const cur = prev[wsId];
-          if (!cur) return prev;
-          return {
-            ...prev,
-            [wsId]: {
-              ...cur,
-              nodes: cur.nodes.map((n) => (n.id === nodeId ? withPromptNode : n)),
-            },
-          };
-        });
 
         void enqueuePersist(async () => {
           if (wasTransient) {
@@ -6949,12 +7037,7 @@ export function SpatialApp({
           const latestNode = await storage.getEntity("nodes", nodeId);
           if (!latestNode || latestNode.deleted_at !== null || latestNode.kind !== "table") {
             supersededStreamNodeIdsRef.current.delete(nodeId);
-            setStreamingTableNodeIds((prev) => {
-              if (!prev.has(nodeId)) return prev;
-              const next = new Set(prev);
-              next.delete(nodeId);
-              return next;
-            });
+            markTableNodeStreaming(nodeId, false);
             return;
           }
 
@@ -6995,12 +7078,7 @@ export function SpatialApp({
             activeRequestIdByNodeIdRef.current.delete(nodeId);
             const message = err instanceof Error ? err.message : "启动表格生成失败";
             setTableAiErrorByNodeId((prev) => ({ ...prev, [nodeId]: message }));
-            setStreamingTableNodeIds((prev) => {
-              if (!prev.has(nodeId)) return prev;
-              const next = new Set(prev);
-              next.delete(nodeId);
-              return next;
-            });
+            markTableNodeStreaming(nodeId, false);
           }
         });
         return;
@@ -7009,10 +7087,16 @@ export function SpatialApp({
       // Zero-config Demo fallback: stream realistic GFM pipe-table via MockStreamEngine!
       supersededStreamNodeIdsRef.current.delete(nodeId);
       const mockTableMd = buildMockTableMarkdown(trimmed);
-      void persistNodeToStorage({ ...existing, prompt: trimmed }, { skipOutbox: true });
+      void persistNodeToStorage(withPromptNode, { skipOutbox: true });
       streamEngineRef.current.start(nodeId, mockTableMd, "table");
     },
-    [cloudRuntime.streamCoordinatorRef, enqueuePersist, persistNodeToStorage, storage],
+    [
+      cloudRuntime.streamCoordinatorRef,
+      enqueuePersist,
+      markTableNodeStreaming,
+      persistNodeToStorage,
+      storage,
+    ],
   );
 
   const handleAbortStream = useCallback(
@@ -7344,9 +7428,11 @@ export function SpatialApp({
             activeRequestIdByNodeIdRef.current.delete(nodeId);
             handleStreamCoordinatorEvent({
               type: "terminal",
+              streamMode: "ai_branch",
               result: {
                 requestId: "resend-error",
                 nodeId,
+                streamMode: "ai_branch",
                 status: "error",
                 content: "",
                 thinking: "",
@@ -7551,9 +7637,11 @@ export function SpatialApp({
             activeRequestIdByNodeIdRef.current.delete(nodeId);
             handleStreamCoordinatorEvent({
               type: "terminal",
+              streamMode: "ai_branch",
               result: {
                 requestId: "retry-error",
                 nodeId,
+                streamMode: "ai_branch",
                 status: "error",
                 content: target.content,
                 thinking: "",
@@ -7643,12 +7731,7 @@ export function SpatialApp({
       if (isUnpersistedTransient) {
         transientNewNodeIdRef.current = null;
       }
-      setStreamingTableNodeIds((prev) => {
-        if (!prev.has(nodeId)) return prev;
-        const next = new Set(prev);
-        next.delete(nodeId);
-        return next;
-      });
+      markTableNodeStreaming(nodeId, false);
       setTableAiErrorByNodeId((prev) => {
         if (!(nodeId in prev)) return prev;
         const next = { ...prev };
@@ -7756,6 +7839,7 @@ export function SpatialApp({
       clearThinkingForNode,
       cloudRuntime.streamCoordinatorRef,
       enqueuePersist,
+      markTableNodeStreaming,
       scheduleUndoAction,
       storage,
     ],
@@ -7820,6 +7904,8 @@ export function SpatialApp({
     clearUndoAction();
     reloadSeqRef.current += 1;
     streamEngineRef.current.clear();
+    streamingTableNodeIdsRef.current.clear();
+    setStreamingTableNodeIds(new Set());
     demoPreviewStreamNodeIdsRef.current.clear();
     pendingDeferredBranchEdgesRef.current.clear();
     localMutationSeqRef.current += 1;
@@ -8091,13 +8177,16 @@ export function SpatialApp({
   const handleSearchOpenChange = useCallback(
     (isOpen: boolean) => {
       searchOpenRef.current = isOpen;
-      // P2-3: Clear stale edgeHotRef & highlight classes when opening SearchBar
-      if (isOpen && edgeHotRef.current) {
-        edgeHotRef.current = null;
-        clearEdgeHighlightClasses();
+      // P1-4 & P2-3: Cancel pending Atlas click & clear stale edgeHotRef when opening SearchBar
+      if (isOpen) {
+        cancelAtlasPendingClick();
+        if (edgeHotRef.current) {
+          edgeHotRef.current = null;
+          clearEdgeHighlightClasses();
+        }
       }
     },
-    [clearEdgeHighlightClasses],
+    [cancelAtlasPendingClick, clearEdgeHighlightClasses],
   );
 
   const handleJumpToNode = useCallback(
@@ -8136,6 +8225,7 @@ export function SpatialApp({
     },
     [exitEditingNode, syncFrozenCards],
   );
+  handleSelectCardRef.current = handleSelectCard;
 
   const handleExitEditNode = useCallback(
     (nodeId: string) => {
