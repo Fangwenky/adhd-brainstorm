@@ -5927,6 +5927,7 @@ export function SpatialApp({
           prompt: "",
           content: "",
           summary: "",
+          collapsed: true,
           aiMeta: {
             providerId: activeProfile?.id ?? "mock-local",
             model: activeProfile?.defaultModel ?? "claude-sonnet",
@@ -9246,6 +9247,7 @@ export function SpatialApp({
             prompt: "",
             content: "",
             summary: "",
+            collapsed: true,
             isRoot: existing.isRoot,
             createdAt: existing.createdAt,
             updatedAt: nowMs,

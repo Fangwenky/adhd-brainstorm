@@ -5,6 +5,7 @@ import {
   type CanvasNodeKind,
   clampCardWidth,
   createTimelineTaskItem,
+  DEFAULT_CARD_WIDTHS,
   deriveSummary,
   isSourceSelection,
   isTableData,
@@ -888,6 +889,7 @@ export function convertNodeKind<K extends CanvasNodeKind>(
     const result: TableNode = {
       ...sharedBase,
       ...sidecarFields,
+      width: clampCardWidth(Math.max(node.width, DEFAULT_CARD_WIDTHS.table)),
       kind: "table",
       title,
       content: node.content,

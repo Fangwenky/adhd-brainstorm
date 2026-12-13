@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   CANVAS_NODE_KINDS,
+  CARD_WIDTH_BOUNDS,
   type CanvasNode,
   createAiBranchNode,
   createNoteNode,
@@ -8,6 +9,7 @@ import {
   createTableNode,
   createTimelineTaskItem,
   createTimelineTaskNode,
+  DEFAULT_CARD_WIDTHS,
   isCanvasNode,
   isTableData,
   TABLE_BOUNDS,
@@ -695,5 +697,34 @@ describe("lossless 4-kind card conversion & GFM pipe-table serialization", () =>
     expect(isValidTableJson(noopJson)).toBe(true);
     expect(encoder.encode(noopJson).byteLength).toBeLessThanOrEqual(TABLE_BOUNDS.maxJsonBytes);
     expect(isValidNodeSyncPayload(toSyncCheckPayload(noopTable))).toBe(true);
+  });
+
+  it("relaxes converted table card width to at least DEFAULT_CARD_WIDTHS.table (480px) within CARD_WIDTH_BOUNDS while preserving wider cards", () => {
+    expect(DEFAULT_CARD_WIDTHS.table).toBe(480);
+    expect(DEFAULT_CARD_WIDTHS.table).toBeGreaterThanOrEqual(CARD_WIDTH_BOUNDS.min);
+    expect(DEFAULT_CARD_WIDTHS.table).toBeLessThanOrEqual(CARD_WIDTH_BOUNDS.max);
+
+    const narrowNote = createNoteNode({
+      id: "note-narrow-width",
+      workspaceId: "ws-1",
+      title: "三列对比",
+      content:
+        "| 策略 | 核心机制 | 适用场景 |\n| --- | --- | --- |\n| 小块化 | 缩短反馈回路 | 启动阻力高 |",
+      width: 340,
+    });
+    const convertedFromNote = convertNodeKind(narrowNote, "table", { now: 7000 });
+    expect(convertedFromNote.width).toBe(480);
+    expect(convertedFromNote.width).toBeGreaterThanOrEqual(CARD_WIDTH_BOUNDS.min);
+    expect(convertedFromNote.width).toBeLessThanOrEqual(CARD_WIDTH_BOUNDS.max);
+
+    const wideNote = createNoteNode({
+      id: "note-wide-width",
+      workspaceId: "ws-1",
+      title: "宽卡片对比",
+      content: "| A | B | C |\n| --- | --- | --- |\n| 1 | 2 | 3 |",
+      width: 560,
+    });
+    const convertedFromWide = convertNodeKind(wideNote, "table", { now: 7100 });
+    expect(convertedFromWide.width).toBe(560);
   });
 });
