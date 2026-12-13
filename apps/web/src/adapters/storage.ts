@@ -16,8 +16,10 @@ import {
   isSourceSelection,
   isStreamUsageStats,
   isTableData,
+  isValidUserSettingsSyncPayload,
   nextMonotonicTimestamp,
   type ProviderProfile,
+  parseSyncedUserSettingsJson,
   type SourceSelection,
   type StreamUsageStats,
   SYNC_ENTITY_NAMES,
@@ -31,6 +33,7 @@ import {
   type SyncNodeRecord,
   type SyncOp,
   type SyncProviderProfileRecord,
+  type SyncUserSettingsRecord,
   type SyncWorkspaceRecord,
   summarizeTableData,
   type TableData,
@@ -41,6 +44,13 @@ export interface LocalSecretRecord {
   profileId: string;
   secret: string;
   updatedAt: number;
+}
+
+export interface VaultKeyRecord {
+  readonly id: string;
+  readonly vaultSalt: string;
+  readonly key: CryptoKey;
+  readonly updatedAt: number;
 }
 
 export interface SyncMetaState {
@@ -175,6 +185,11 @@ export interface StorageAdapter {
   setLocalSecret(profileId: string, secret: string, now?: number): Promise<void>;
   deleteLocalSecret(profileId: string): Promise<void>;
   listLocalSecretProfileIds(): Promise<string[]>;
+
+  getVaultKey(id: string): Promise<VaultKeyRecord | null>;
+  putVaultKey(record: VaultKeyRecord): Promise<void>;
+  deleteVaultKey(id: string): Promise<void>;
+  clearVaultKeys(): Promise<void>;
 
   getSyncMeta(): Promise<SyncMetaState>;
   updateSyncMeta(patch: Partial<SyncMetaState>): Promise<SyncMetaState>;
@@ -332,7 +347,7 @@ export function sanitizeProviderProfileRecord(
       : strippedTop.encrypted_secret;
   if (encryptedSecret !== null && !isEncryptedSecretJson(encryptedSecret)) {
     throw new StorageSecurityError(
-      "Provider profile encrypted_secret must be null or a valid v1 encrypted envelope.",
+      "Provider profile encrypted_secret must be null or a valid v1/v2 encrypted envelope.",
     );
   }
 
@@ -363,6 +378,45 @@ export function sanitizeProviderProfileRecord(
   }
 
   return sanitized;
+}
+
+/**
+ * Validates and canonicalizes a `user_settings` sync record, failing closed on any
+ * plaintext secret fields, prototype pollution keys, or invalid setting values.
+ */
+export function sanitizeUserSettingsRecord(raw: SyncUserSettingsRecord): SyncUserSettingsRecord {
+  if (containsPlaintextSecretField(raw)) {
+    throw new StorageSecurityError(
+      "User settings rejected: plaintext secret fields are forbidden.",
+    );
+  }
+
+  const deletedAt =
+    raw.deleted_at === null || raw.deleted_at === undefined ? null : Number(raw.deleted_at);
+
+  let cleanSettingsJson: string;
+  if (deletedAt !== null && (raw.settings_json === "{}" || raw.settings_json === "")) {
+    cleanSettingsJson = "{}";
+  } else {
+    const parsed = parseSyncedUserSettingsJson(raw.settings_json);
+    if (!parsed) {
+      throw new StorageSecurityError(
+        "User settings rejected: settings_json failed strict schema and safety validation.",
+      );
+    }
+    cleanSettingsJson = JSON.stringify(parsed);
+  }
+
+  return {
+    id: String(raw.id),
+    settings_json: cleanSettingsJson,
+    created_at: Number(raw.created_at),
+    updated_at: Number(raw.updated_at),
+    deleted_at: deletedAt,
+    client_rev: Number(raw.client_rev),
+    client_id: String(raw.client_id),
+    seq: Number(raw.seq),
+  };
 }
 
 export function syncProviderProfileToDomain(record: SyncProviderProfileRecord): ProviderProfile {
@@ -428,6 +482,19 @@ export function isEligibleForCloudOutbox<E extends SyncEntityName>(
   entity: E,
   record: SyncEntityRecordMap[E],
 ): boolean {
+  if (entity === "user_settings") {
+    const settingsRec = record as SyncUserSettingsRecord;
+    if (
+      containsPlaintextSecretField(settingsRec) ||
+      !isValidUserSettingsSyncPayload(settingsRec, settingsRec.deleted_at !== null)
+    ) {
+      throw new StorageSecurityError(
+        "User settings rejected from cloud outbox: failed schema or plaintext-secret verification.",
+      );
+    }
+    return true;
+  }
+
   if (entity !== "provider_profiles") {
     return true;
   }
@@ -582,6 +649,8 @@ export function prepareLocalEntityWrite<E extends SyncEntityName>(
     record = sanitizeProviderProfileRecord(
       record as SyncProviderProfileRecord,
     ) as SyncEntityRecordMap[E];
+  } else if (entity === "user_settings") {
+    record = sanitizeUserSettingsRecord(record as SyncUserSettingsRecord) as SyncEntityRecordMap[E];
   }
 
   if (skipOutbox) {

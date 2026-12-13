@@ -11,7 +11,17 @@ import { IndexedDBStorage } from "../adapters/indexedDbStorage.js";
 import { MemoryStorage } from "../adapters/memoryStorage.js";
 import { StorageSecurityError } from "../adapters/storage.js";
 import { encryptSecret } from "../crypto/secretVault.js";
-import { SyncEngine, type SyncEngineState } from "./syncEngine.js";
+import {
+  DEFAULT_DEBOUNCE_MS,
+  DEFAULT_POLL_INTERVAL_MS,
+  SyncEngine,
+  type SyncEngineState,
+} from "./syncEngine.js";
+import {
+  type BroadcastChannelFactory,
+  type BroadcastChannelLike,
+  TabSyncChannel,
+} from "./tabSyncChannel.js";
 
 function makeNodeInput(
   id: string,
@@ -266,6 +276,8 @@ describe("StorageAdapter outbox & provider security invariants", () => {
       "nodes",
       "provider_profiles",
       "sync_meta",
+      "user_settings",
+      "vault_keys",
       "workspace_links",
       "workspaces",
     ]);
@@ -1560,5 +1572,940 @@ describe("SyncEngine state machine", () => {
     expect(restartEngine.getState()).toBe("offline");
     expect(restartFetchCalls).toBe(0);
     restartEngine.stop();
+  });
+
+  it("upgrades IndexedDBStorage from v1 to v2 losslessly (creates user_settings & vault_keys without touching existing v1 records)", async () => {
+    // Pre-populate a v1 IndexedDB layout with existing records across v1 object stores
+    const storeMaps = new Map<string, Map<string, unknown>>([
+      [
+        "workspaces",
+        new Map([
+          [
+            "ws-v1",
+            {
+              id: "ws-v1",
+              title: "Legacy V1 Canvas",
+              summary: "Must survive v2 upgrade",
+              x: 0,
+              y: 0,
+              theme_token: "paper",
+              pinned: 0,
+              viewport_json: '{"x":0,"y":0,"zoom":1}',
+              created_at: 100,
+              updated_at: 200,
+              deleted_at: null,
+              client_rev: 1,
+              client_id: "c-v1",
+              seq: 3,
+            },
+          ],
+        ]),
+      ],
+      ["workspace_links", new Map()],
+      [
+        "nodes",
+        new Map([
+          [
+            "n-v1",
+            makeNodeInput("n-v1", {
+              workspace_id: "ws-v1",
+              content: "Preserved v1 node content",
+              created_at: 110,
+              updated_at: 210,
+              deleted_at: null,
+              client_rev: 2,
+              client_id: "c-v1",
+              seq: 4,
+            }),
+          ],
+        ]),
+      ],
+      ["edges", new Map()],
+      ["provider_profiles", new Map()],
+      [
+        "local_secrets",
+        new Map([["prof-1", { profileId: "prof-1", secret: "sk-v1-local", updatedAt: 120 }]]),
+      ],
+      [
+        "sync_meta",
+        new Map([
+          [
+            "singleton",
+            {
+              key: "singleton",
+              value: {
+                clientId: "c-v1",
+                cursor: 4,
+                lastSyncAt: 300,
+                lastPushAt: 300,
+                lastPullAt: 300,
+              },
+            },
+          ],
+        ]),
+      ],
+      ["local_outbox", new Map()],
+    ]);
+
+    let openedVersion = 0;
+    const newlyCreatedStores: string[] = [];
+    const clearedStores: string[] = [];
+
+    const v1ToV2Factory = {
+      open: (_name: string, version: number) => {
+        openedVersion = version;
+        const openReq: Record<string, unknown> = {};
+        queueMicrotask(() => {
+          const db = {
+            objectStoreNames: {
+              contains: (storeName: string) => storeMaps.has(storeName),
+            },
+            createObjectStore: (storeName: string) => {
+              newlyCreatedStores.push(storeName);
+              storeMaps.set(storeName, new Map());
+              return { createIndex: () => {} };
+            },
+            transaction: (storeNames: string[]) => {
+              const tx: Record<string, unknown> = {};
+              let pendingOps = 0;
+              const scheduleComplete = () => {
+                if (pendingOps === 0) {
+                  setTimeout(() => (tx.oncomplete as (() => void) | undefined)?.(), 0);
+                }
+              };
+              const wrapReq = <T>(result: T) => {
+                pendingOps += 1;
+                const req: Record<string, unknown> = { result };
+                queueMicrotask(() => {
+                  (req.onsuccess as (() => void) | undefined)?.();
+                  pendingOps -= 1;
+                  scheduleComplete();
+                });
+                return req as unknown as IDBRequest<T>;
+              };
+              tx.abort = () => {};
+              tx.objectStore = (name: string) => {
+                if (!storeNames.includes(name)) {
+                  throw new Error(`Store ${name} not in tx`);
+                }
+                const map = storeMaps.get(name);
+                const keyField =
+                  name === "local_secrets"
+                    ? "profileId"
+                    : name === "local_outbox" || name === "sync_meta"
+                      ? "key"
+                      : "id";
+                return {
+                  indexNames: { contains: () => false },
+                  get: (k: string) => wrapReq(map?.get(k)),
+                  getAll: () => wrapReq(Array.from(map?.values() ?? [])),
+                  count: () => wrapReq(map?.size ?? 0),
+                  clear: () => {
+                    clearedStores.push(name);
+                    map?.clear();
+                    scheduleComplete();
+                  },
+                  put: (val: Record<string, unknown>) => {
+                    map?.set(String(val[keyField]), val);
+                    scheduleComplete();
+                    return wrapReq(val[keyField]);
+                  },
+                  delete: (k: string) => {
+                    map?.delete(k);
+                    scheduleComplete();
+                    return wrapReq(undefined);
+                  },
+                };
+              };
+              return tx;
+            },
+            close: () => {},
+          };
+          openReq.result = db;
+          (openReq.onupgradeneeded as (() => void) | undefined)?.();
+          (openReq.onsuccess as (() => void) | undefined)?.();
+        });
+        return openReq as unknown as IDBOpenDBRequest;
+      },
+    } as unknown as IDBFactory;
+
+    const idb = new IndexedDBStorage({ indexedDB: v1ToV2Factory });
+    const ws = await idb.getEntity("workspaces", "ws-v1");
+    const node = await idb.getEntity("nodes", "n-v1");
+    const secret = await idb.getLocalSecret("prof-1");
+    const meta = await idb.getSyncMeta();
+
+    expect(openedVersion).toBe(2);
+    expect(newlyCreatedStores.sort()).toEqual(["user_settings", "vault_keys"]);
+    expect(clearedStores).toEqual([]);
+    expect(ws?.title).toBe("Legacy V1 Canvas");
+    expect(node?.content).toBe("Preserved v1 node content");
+    expect(secret).toBe("sk-v1-local");
+    expect(meta.cursor).toBe(4);
+    await idb.close();
+  });
+
+  it("enforces 280ms default push debounce, 4s visible polling, pauses polling when hidden, and pulls immediately on visible/focus/online", async () => {
+    vi.useFakeTimers();
+    try {
+      expect(DEFAULT_DEBOUNCE_MS).toBe(280);
+      expect(DEFAULT_POLL_INTERVAL_MS).toBe(4_000);
+
+      const storage = new MemoryStorage({ clientId: "client-rt", now: () => 5_000 });
+      const winTarget = new MockEventTarget();
+      const docTarget = new MockEventTarget() as MockEventTarget & {
+        visibilityState: string;
+        hidden: boolean;
+      };
+      docTarget.visibilityState = "visible";
+      docTarget.hidden = false;
+
+      let pullCalls = 0;
+      let pushCalls = 0;
+      let online = true;
+
+      const engine = new SyncEngine({
+        storage,
+        isOnline: () => online,
+        windowTarget: winTarget,
+        documentTarget: docTarget,
+        tabSyncChannel: null,
+        fetchImpl: async (input, init) => {
+          const url = String(input);
+          if (url.includes("/api/sync/push")) {
+            pushCalls += 1;
+            const payload = JSON.parse(String(init?.body ?? "{}")) as SyncPushRequest;
+            return jsonResponse({
+              serverSeq: pushCalls,
+              accepted: payload.ops.map((op) => ({ opId: op.opId, seq: pushCalls })),
+              conflicts: [],
+            } satisfies SyncPushResponse);
+          }
+          pullCalls += 1;
+          return jsonResponse({
+            headSeq: pushCalls,
+            nextCursor: pushCalls,
+            hasMore: false,
+            changes: emptyChanges(),
+          } satisfies SyncPullResponse);
+        },
+      });
+
+      await engine.start();
+
+      // 1. Default 280ms push debounce: not fired at 250ms, fires at 280ms
+      await engine.putEntity("nodes", makeNodeInput("n-rt-1"));
+      await vi.advanceTimersByTimeAsync(250);
+      expect(pushCalls).toBe(0);
+      await vi.advanceTimersByTimeAsync(40);
+      expect(pushCalls).toBe(1);
+
+      // 2. Default 4s visible polling
+      const pullsBeforePoll = pullCalls;
+      await vi.advanceTimersByTimeAsync(4_000);
+      expect(pullCalls).toBe(pullsBeforePoll + 1);
+
+      // 3. Switching to document.hidden === true pauses poll timer completely (0 polls for 30s!)
+      docTarget.visibilityState = "hidden";
+      docTarget.hidden = true;
+      docTarget.dispatch("visibilitychange");
+      const pullsWhileHiddenStart = pullCalls;
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect(pullCalls).toBe(pullsWhileHiddenStart);
+
+      // 4. Returning to visible immediately triggers a pull and resumes 4s polling
+      docTarget.visibilityState = "visible";
+      docTarget.hidden = false;
+      docTarget.dispatch("visibilitychange");
+      await vi.advanceTimersByTimeAsync(10);
+      expect(pullCalls).toBe(pullsWhileHiddenStart + 1);
+
+      await vi.advanceTimersByTimeAsync(4_000);
+      expect(pullCalls).toBe(pullsWhileHiddenStart + 2);
+
+      // 5. Window focus triggers immediate pull
+      const pullsBeforeFocus = pullCalls;
+      winTarget.dispatch("focus");
+      await vi.advanceTimersByTimeAsync(10);
+      expect(pullCalls).toBe(pullsBeforeFocus + 1);
+
+      // 6. Offline -> Online triggers immediate pull
+      online = false;
+      winTarget.dispatch("offline");
+      expect(engine.getState()).toBe("offline");
+      const pullsBeforeOnline = pullCalls;
+      online = true;
+      winTarget.dispatch("online");
+      await vi.advanceTimersByTimeAsync(10);
+      expect(pullCalls).toBe(pullsBeforeOnline + 1);
+
+      engine.stop();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("delivers 0ms BroadcastChannel cross-tab sync between two tabs with zero extra network calls and zero echo loops", async () => {
+    // In-memory BroadcastChannel bus shared by Tab A and Tab B
+    const peers = new Set<{
+      onmessage: ((event: MessageEvent<unknown>) => void) | null;
+      closed: boolean;
+    }>();
+    let totalBroadcastPosts = 0;
+
+    const sharedChannelFactory: BroadcastChannelFactory = (): BroadcastChannelLike => {
+      const peer = {
+        onmessage: null as ((event: MessageEvent<unknown>) => void) | null,
+        closed: false,
+      };
+      peers.add(peer);
+      return {
+        get onmessage() {
+          return peer.onmessage;
+        },
+        set onmessage(fn) {
+          peer.onmessage = fn;
+        },
+        postMessage(message: unknown) {
+          totalBroadcastPosts += 1;
+          for (const target of peers) {
+            if (!target.closed && target.onmessage) {
+              // Deliver even to self to prove TabSyncChannel filters its own senderTabId!
+              target.onmessage({ data: structuredClone(message) } as MessageEvent<unknown>);
+            }
+          }
+        },
+        close() {
+          peer.closed = true;
+          peers.delete(peer);
+        },
+      };
+    };
+
+    const sharedStorage = new MemoryStorage({ clientId: "shared-browser-idb" });
+    const channelA = new TabSyncChannel({ tabId: "tab-a", channelFactory: sharedChannelFactory });
+    const channelB = new TabSyncChannel({ tabId: "tab-b", channelFactory: sharedChannelFactory });
+
+    let tabAFetchCount = 0;
+    let tabBFetchCount = 0;
+    let tabADataEvents = 0;
+    let tabBDataEvents = 0;
+    let tabAAuthEvents = 0;
+    let tabBAuthEvents = 0;
+
+    const engineA = new SyncEngine({
+      storage: sharedStorage,
+      pollIntervalMs: 0,
+      debounceMs: 60_000,
+      windowTarget: null,
+      documentTarget: null,
+      tabSyncChannel: channelA,
+      onCrossTabDataChanged: () => {
+        tabADataEvents += 1;
+      },
+      onCrossTabAuthChanged: () => {
+        tabAAuthEvents += 1;
+      },
+      fetchImpl: async () => {
+        tabAFetchCount += 1;
+        return jsonResponse({
+          headSeq: 2,
+          nextCursor: 2,
+          hasMore: false,
+          changes: {
+            ...emptyChanges(),
+            nodes: [
+              {
+                ...makeNodeInput("n-remote-tab"),
+                created_at: 100,
+                updated_at: 200,
+                deleted_at: null,
+                client_rev: 1,
+                client_id: "remote-device",
+                seq: 2,
+              },
+            ],
+          },
+        } satisfies SyncPullResponse);
+      },
+    });
+
+    const engineB = new SyncEngine({
+      storage: sharedStorage,
+      pollIntervalMs: 0,
+      debounceMs: 60_000,
+      windowTarget: null,
+      documentTarget: null,
+      tabSyncChannel: channelB,
+      onCrossTabDataChanged: () => {
+        tabBDataEvents += 1;
+      },
+      onCrossTabAuthChanged: () => {
+        tabBAuthEvents += 1;
+      },
+      fetchImpl: async () => {
+        tabBFetchCount += 1;
+        return jsonResponse({
+          headSeq: 0,
+          nextCursor: 0,
+          hasMore: false,
+          changes: emptyChanges(),
+        } satisfies SyncPullResponse);
+      },
+    });
+
+    await engineA.start();
+    await engineB.start();
+
+    // 1. Tab A writes a local mutation -> Tab B receives 0ms cross-tab notification with 0 network calls & 0 echo back to A
+    await engineA.putEntity("nodes", makeNodeInput("n-tab-a", { content: "From Tab A" }));
+    await new Promise((r) => setTimeout(r, 0));
+
+    expect(tabBDataEvents).toBe(1);
+    expect(tabADataEvents).toBe(0); // Self-message filtered, zero echo loop!
+    expect(tabBFetchCount).toBe(0); // Read directly from shared IDB, zero network call!
+    expect((await sharedStorage.getEntity("nodes", "n-tab-a"))?.content).toBe("From Tab A");
+
+    // 2. Tab A pulls remote change -> Tab B notified immediately without extra fetch or echo
+    const postsBeforePull = totalBroadcastPosts;
+    await engineA.syncNow();
+    await new Promise((r) => setTimeout(r, 0));
+
+    expect(tabAFetchCount).toBeGreaterThanOrEqual(1);
+    expect(tabBFetchCount).toBe(0);
+    expect(tabBDataEvents).toBeGreaterThanOrEqual(2);
+    expect(tabADataEvents).toBe(0);
+    expect(totalBroadcastPosts).toBeLessThanOrEqual(postsBeforePull + 2);
+
+    // 3. Tab A broadcasts auth_changed (logout / 401) -> Tab B transitions to auth_required WITHOUT echoing back!
+    const postsBeforeAuth = totalBroadcastPosts;
+    engineA.broadcastAuthChanged();
+    await new Promise((r) => setTimeout(r, 0));
+
+    expect(engineB.getState()).toBe("auth_required");
+    expect(tabBAuthEvents).toBe(1);
+    expect(tabAAuthEvents).toBe(0);
+    expect(totalBroadcastPosts).toBe(postsBeforeAuth + 1); // Exactly 1 broadcast, 0 echo!
+
+    engineA.stop();
+    engineB.stop();
+    channelA.close();
+    channelB.close();
+  });
+
+  it("[PR17 R2 P1-3 & P1-4] distinguishes vault_rotated from logged_out and prevents an in-flight cycle from escaping auth_required on cross-tab logout", async () => {
+    const peers = new Set<{ onmessage: ((ev: MessageEvent<unknown>) => void) | null }>();
+    const sharedChannelFactory = () => {
+      const peer = {
+        onmessage: null as ((ev: MessageEvent<unknown>) => void) | null,
+        postMessage(message: unknown) {
+          for (const target of peers) {
+            if (target.onmessage) {
+              target.onmessage({ data: message } as MessageEvent<unknown>);
+            }
+          }
+        },
+        close() {
+          peers.delete(peer);
+        },
+      };
+      peers.add(peer);
+      return peer;
+    };
+
+    const storage = new MemoryStorage({ clientId: "shared-idb" });
+    const channelA = new TabSyncChannel({ tabId: "tab-a", channelFactory: sharedChannelFactory });
+    const channelB = new TabSyncChannel({ tabId: "tab-b", channelFactory: sharedChannelFactory });
+
+    const tabBReasons: string[] = [];
+    const inFlightBox: { resolve: ((resp: Response) => void) | null } = { resolve: null };
+    let inFlightAborted = false;
+
+    const engineA = new SyncEngine({
+      storage,
+      pollIntervalMs: 0,
+      debounceMs: 60_000,
+      windowTarget: null,
+      documentTarget: null,
+      tabSyncChannel: channelA,
+      fetchImpl: async () =>
+        jsonResponse({
+          headSeq: 0,
+          nextCursor: 0,
+          hasMore: false,
+          changes: emptyChanges(),
+        } satisfies SyncPullResponse),
+    });
+
+    const engineB = new SyncEngine({
+      storage,
+      pollIntervalMs: 0,
+      debounceMs: 60_000,
+      windowTarget: null,
+      documentTarget: null,
+      tabSyncChannel: channelB,
+      onCrossTabAuthChanged: (reason) => {
+        tabBReasons.push(reason);
+      },
+      fetchImpl: (_url, init) =>
+        new Promise<Response>((resolve, reject) => {
+          inFlightBox.resolve = resolve;
+          init?.signal?.addEventListener("abort", () => {
+            inFlightAborted = true;
+            reject(new DOMException("Aborted", "AbortError"));
+          });
+        }),
+    });
+
+    await engineA.start();
+    await engineB.start();
+
+    // 1. vault_rotated notifies Tab B with reason="vault_rotated" WITHOUT forcing auth_required!
+    engineA.broadcastVaultRotated();
+    await new Promise((r) => setTimeout(r, 0));
+    expect(tabBReasons).toEqual(["vault_rotated"]);
+    expect(engineB.getState()).toBe("idle");
+
+    // 2. Start an in-flight pull on Tab B; while fetch is pending, Tab A broadcasts logout ->
+    // Tab B MUST abort the fetch, enter auth_required, and NEVER escape back to idle/backoff!
+    const pullPromise = engineB.syncNow();
+    await new Promise((r) => setTimeout(r, 0));
+    expect(engineB.getState()).toBe("pulling");
+
+    engineA.broadcastAuthChanged("logged_out");
+    expect(inFlightAborted).toBe(true);
+    expect(engineB.getState()).toBe("auth_required");
+
+    // Even if a mock fetch still tried to resolve, state MUST stay auth_required
+    inFlightBox.resolve?.(
+      jsonResponse({
+        headSeq: 1,
+        nextCursor: 1,
+        hasMore: false,
+        changes: emptyChanges(),
+      } satisfies SyncPullResponse),
+    );
+    await pullPromise;
+    await new Promise((r) => setTimeout(r, 0));
+    expect(engineB.getState()).toBe("auth_required");
+    expect(tabBReasons).toEqual(["vault_rotated", "logged_out"]);
+
+    engineA.stop();
+    engineB.stop();
+    channelA.close();
+    channelB.close();
+  });
+
+  it("[PR17 R2 P2-5 & P2-7] deduplicates simultaneous visibilitychange+focus pulls, restarts poll timer on offline flushNow, and preserves user_settings outbox on legacy snapshot", async () => {
+    const storage = new MemoryStorage({ clientId: "fg-dedupe" });
+
+    // P2-7: Legacy snapshot omitting user_settings MUST preserve pending user_settings outbox in MemoryStorage
+    await storage.putEntity("user_settings", {
+      id: "default",
+      settings_json: JSON.stringify({
+        theme: "star",
+        enablePromptCache: true,
+        defaultNewWorkspaceCardKind: "note",
+        motionPreference: "system",
+        atlasFloatEnabled: true,
+        defaultProfileId: null,
+      }),
+    });
+    expect(await storage.countOutbox()).toBe(1);
+    await storage.replaceAllSyncedEntities(
+      {
+        workspaces: [],
+        workspace_links: [],
+        nodes: [],
+        edges: [],
+        provider_profiles: [],
+      },
+      { headSeq: 3, syncedAt: 5_000 },
+    );
+    expect(await storage.countOutbox()).toBe(1);
+    expect(await storage.getEntity("user_settings", "default")).not.toBeNull();
+
+    // P2-5: visibilitychange + focus in the same tick triggers only ONE pull, and flushNow from offline restarts poll timer
+    const windowListeners = new Map<string, Set<() => void>>();
+    const docListeners = new Map<string, Set<() => void>>();
+    const windowTarget = {
+      addEventListener(type: string, cb: () => void) {
+        const set = windowListeners.get(type) ?? new Set();
+        set.add(cb);
+        windowListeners.set(type, set);
+      },
+      removeEventListener(type: string, cb: () => void) {
+        windowListeners.get(type)?.delete(cb);
+      },
+    };
+    const documentTarget = {
+      hidden: false,
+      visibilityState: "visible",
+      addEventListener(type: string, cb: () => void) {
+        const set = docListeners.get(type) ?? new Set();
+        set.add(cb);
+        docListeners.set(type, set);
+      },
+      removeEventListener(type: string, cb: () => void) {
+        docListeners.get(type)?.delete(cb);
+      },
+    };
+
+    let pollTimerActive = false;
+    let pullCount = 0;
+    let online = true;
+    const fakeTimers = {
+      setTimeout: (cb: () => void, ms: number) => globalThis.setTimeout(cb, ms),
+      clearTimeout: (h: ReturnType<typeof setTimeout>) => globalThis.clearTimeout(h),
+      setInterval: (_cb: () => void, _ms: number) => {
+        pollTimerActive = true;
+        return 1 as unknown as ReturnType<typeof setInterval>;
+      },
+      clearInterval: (_h: ReturnType<typeof setInterval>) => {
+        pollTimerActive = false;
+      },
+    };
+
+    const storage2 = new MemoryStorage({ clientId: "fg-client" });
+    const engine = new SyncEngine({
+      storage: storage2,
+      pollIntervalMs: 4_000,
+      debounceMs: 60_000,
+      windowTarget,
+      documentTarget,
+      tabSyncChannel: null,
+      timers: fakeTimers,
+      isOnline: () => online,
+      fetchImpl: async (url) => {
+        if (String(url).includes("/api/sync/pull")) {
+          pullCount += 1;
+        }
+        return jsonResponse({
+          headSeq: 0,
+          nextCursor: 0,
+          hasMore: false,
+          changes: emptyChanges(),
+        } satisfies SyncPullResponse);
+      },
+    });
+
+    await engine.start();
+    expect(pollTimerActive).toBe(true);
+
+    // Fire visibilitychange and focus back-to-back synchronously
+    for (const cb of docListeners.get("visibilitychange") ?? []) cb();
+    for (const cb of windowListeners.get("focus") ?? []) cb();
+    await new Promise((r) => setTimeout(r, 20));
+    expect(pullCount).toBe(1);
+
+    // Go offline (clears poll timer), come back online via flushNow -> poll timer MUST restart!
+    online = false;
+    engine.handleOffline();
+    expect(pollTimerActive).toBe(false);
+    online = true;
+    await engine.flushNow();
+    expect(pollTimerActive).toBe(true);
+
+    engine.stop();
+  });
+
+  it("[PR17 R3 P1-1] handles 409 VAULT_SALT_MISMATCH via pull convergence first and isolates/quarantines only persistent offending ops without infinite backoff", async () => {
+    // Part 1: 409 resolved via pull convergence (server has newer rotated profile that clears stale local outbox entry)
+    const storage1 = new MemoryStorage({ clientId: "client-409-converge" });
+    await storage1.putEntity(
+      "workspaces",
+      {
+        id: "ws-ok-1",
+        title: "Healthy WS 1",
+        summary: "",
+        x: 0,
+        y: 0,
+        theme_token: "paper",
+        pinned: 0,
+        default_card_kind: "ai_branch",
+        viewport_json: '{"x":0,"y":0,"zoom":1}',
+      },
+      { now: 2_000 },
+    );
+    await storage1.putEntity(
+      "provider_profiles",
+      {
+        id: "prof-stale-1",
+        name: "Stale Local Profile",
+        adapter_kind: "openai_compat",
+        base_url: "https://api.openai.com/v1",
+        default_model: "gpt-4o-mini",
+        config_json: "{}",
+        encrypted_secret: JSON.stringify({
+          v: 2,
+          salt: "b2xkLXNhbHQtMzItYnl0ZXM=",
+          iv: "MTIzNDU2Nzg5MDEy",
+          ct: "Y2lwaGVydGV4dA==",
+        }),
+        sync_scope: "cloud",
+      },
+      { now: 2_000 },
+    );
+
+    let pullCalls1 = 0;
+    let pushCalls1 = 0;
+    const accepted1: string[] = [];
+    const errors1: string[] = [];
+
+    const engine1 = new SyncEngine({
+      storage: storage1,
+      pollIntervalMs: 0,
+      debounceMs: 60_000,
+      windowTarget: null,
+      documentTarget: null,
+      tabSyncChannel: null,
+      fetchImpl: async (input, init) => {
+        const url = String(input);
+        if (url.includes("/api/sync/pull")) {
+          pullCalls1 += 1;
+          return jsonResponse({
+            headSeq: 10,
+            nextCursor: 10,
+            hasMore: false,
+            changes: {
+              ...emptyChanges(),
+              provider_profiles: [
+                {
+                  id: "prof-stale-1",
+                  name: "Rotated Server Profile",
+                  adapter_kind: "openai_compat",
+                  base_url: "https://api.openai.com/v1",
+                  default_model: "gpt-4o-mini",
+                  config_json: "{}",
+                  encrypted_secret: JSON.stringify({
+                    v: 2,
+                    salt: "bmV3LXNhbHQtMzItYnl0ZXM=",
+                    iv: "MTIzNDU2Nzg5MDEy",
+                    ct: "bmV3Y2lwaGVydGV4dA==",
+                  }),
+                  sync_scope: "cloud",
+                  created_at: 1_000,
+                  updated_at: 9_000,
+                  deleted_at: null,
+                  client_rev: 5,
+                  client_id: "tab-a",
+                  seq: 10,
+                },
+              ],
+            },
+          } satisfies SyncPullResponse);
+        }
+        if (url.endsWith("/api/sync/push")) {
+          pushCalls1 += 1;
+          const body = JSON.parse(String(init?.body)) as SyncPushRequest;
+          if (body.ops.some((op) => op.entity === "provider_profiles")) {
+            return jsonResponse({ error: "Vault salt mismatch", code: "VAULT_SALT_MISMATCH" }, 409);
+          }
+          for (const op of body.ops) {
+            accepted1.push(`${op.entity}:${op.id}`);
+          }
+          return jsonResponse({
+            serverSeq: 11,
+            accepted: body.ops.map((op, i) => ({ opId: op.opId, seq: 11 + i })),
+            conflicts: [],
+          } satisfies SyncPushResponse);
+        }
+        return jsonResponse({ error: "Not found" }, 404);
+      },
+    });
+    engine1.subscribe((ev) => {
+      if (ev.type === "error") {
+        errors1.push(ev.message);
+      }
+    });
+
+    await engine1.start();
+    await engine1.flushNow();
+
+    expect(pullCalls1).toBeGreaterThanOrEqual(1);
+    expect(pushCalls1).toBe(2); // Initial 409 + clean push of ws-ok-1 after pull cleared prof-stale-1
+    expect(accepted1).toEqual(["workspaces:ws-ok-1"]);
+    expect(await storage1.countOutbox()).toBe(0);
+    expect(engine1.getState()).toBe("idle");
+    expect(errors1).toEqual([]);
+    engine1.stop();
+
+    // Part 2: Persistent 409 (e.g. newly created profile with stale salt not cleared by pull) ->
+    // pulls once to converge, then isolates & quarantines ONLY the offending provider_profiles op while
+    // sibling workspaces/nodes/user_settings ops push cleanly without infinite backoff!
+    const storage2 = new MemoryStorage({ clientId: "client-409-quarantine" });
+    await storage2.putEntity(
+      "workspaces",
+      {
+        id: "ws-ok-2",
+        title: "Healthy WS 2",
+        summary: "",
+        x: 0,
+        y: 0,
+        theme_token: "paper",
+        pinned: 0,
+        default_card_kind: "ai_branch",
+        viewport_json: '{"x":0,"y":0,"zoom":1}',
+      },
+      { now: 3_000 },
+    );
+    await storage2.putEntity(
+      "provider_profiles",
+      {
+        id: "prof-new-stale",
+        name: "Brand New Stale Salt Profile",
+        adapter_kind: "openai_compat",
+        base_url: "https://api.openai.com/v1",
+        default_model: "gpt-4o-mini",
+        config_json: "{}",
+        encrypted_secret: JSON.stringify({
+          v: 2,
+          salt: "b2xkLXNhbHQtMzItYnl0ZXM=",
+          iv: "MTIzNDU2Nzg5MDEy",
+          ct: "Y2lwaGVydGV4dA==",
+        }),
+        sync_scope: "cloud",
+      },
+      { now: 3_001 },
+    );
+    await storage2.putEntity(
+      "user_settings",
+      {
+        id: "default",
+        settings_json: JSON.stringify({
+          theme: "paper",
+          enablePromptCache: true,
+          defaultNewWorkspaceCardKind: "ai_branch",
+          motionPreference: "system",
+          atlasFloatEnabled: true,
+          defaultProfileId: null,
+        }),
+      },
+      { now: 3_002 },
+    );
+
+    let pullCalls2 = 0;
+    const accepted2: string[] = [];
+    const errors2: string[] = [];
+    let seq2 = 5;
+
+    const engine2 = new SyncEngine({
+      storage: storage2,
+      pollIntervalMs: 0,
+      debounceMs: 60_000,
+      windowTarget: null,
+      documentTarget: null,
+      tabSyncChannel: null,
+      fetchImpl: async (input, init) => {
+        const url = String(input);
+        if (url.includes("/api/sync/pull")) {
+          pullCalls2 += 1;
+          return jsonResponse({
+            headSeq: seq2,
+            nextCursor: seq2,
+            hasMore: false,
+            changes: emptyChanges(),
+          } satisfies SyncPullResponse);
+        }
+        if (url.endsWith("/api/sync/push")) {
+          const body = JSON.parse(String(init?.body)) as SyncPushRequest;
+          if (
+            body.ops.some((op) => op.entity === "provider_profiles" && op.id === "prof-new-stale")
+          ) {
+            return jsonResponse({ error: "Vault salt mismatch", code: "VAULT_SALT_MISMATCH" }, 409);
+          }
+          for (const op of body.ops) {
+            accepted2.push(`${op.entity}:${op.id}`);
+          }
+          const acceptedOps = body.ops.map((op) => {
+            seq2 += 1;
+            return { opId: op.opId, seq: seq2 };
+          });
+          return jsonResponse({
+            serverSeq: seq2,
+            accepted: acceptedOps,
+            conflicts: [],
+          } satisfies SyncPushResponse);
+        }
+        return jsonResponse({ error: "Not found" }, 404);
+      },
+    });
+    engine2.subscribe((ev) => {
+      if (ev.type === "error") {
+        errors2.push(ev.message);
+      }
+    });
+
+    await engine2.start();
+    await engine2.flushNow();
+
+    expect(pullCalls2).toBeGreaterThanOrEqual(1);
+    expect(accepted2).toEqual(["workspaces:ws-ok-2", "user_settings:default"]);
+    expect(await storage2.countOutbox()).toBe(0);
+    expect(engine2.getState()).toBe("idle");
+    expect(
+      errors2.some(
+        (m) => m.includes("Quarantined") && m.includes("prof-new-stale") && m.includes("409"),
+      ),
+    ).toBe(true);
+    engine2.stop();
+  });
+
+  it("[PR17 R3 P2-1] handleOffline preserves auth_required so an offline -> online transition never bypasses auth_required or restarts polling", async () => {
+    const storage = new MemoryStorage({ clientId: "auth-offline-guard" });
+    let online = true;
+    let pollTimerActive = false;
+    let fetchCalls = 0;
+
+    const fakeTimers = {
+      setTimeout: (cb: () => void, ms: number) => globalThis.setTimeout(cb, ms),
+      clearTimeout: (h: ReturnType<typeof setTimeout>) => globalThis.clearTimeout(h),
+      setInterval: (_cb: () => void, _ms: number) => {
+        pollTimerActive = true;
+        return 1 as unknown as ReturnType<typeof setInterval>;
+      },
+      clearInterval: (_h: ReturnType<typeof setInterval>) => {
+        pollTimerActive = false;
+      },
+    };
+
+    const engine = new SyncEngine({
+      storage,
+      pollIntervalMs: 4_000,
+      debounceMs: 60_000,
+      windowTarget: null,
+      documentTarget: null,
+      tabSyncChannel: null,
+      timers: fakeTimers,
+      isOnline: () => online,
+      fetchImpl: async () => {
+        fetchCalls += 1;
+        return jsonResponse({ error: "Unauthorized" }, 401);
+      },
+    });
+
+    await engine.start();
+    expect(pollTimerActive).toBe(true);
+
+    // 401 -> enters auth_required and stops poll timer
+    await engine.syncNow();
+    expect(engine.getState()).toBe("auth_required");
+    expect(pollTimerActive).toBe(false);
+    const callsBeforeOffline = fetchCalls;
+
+    // Going offline MUST preserve auth_required (NOT overwrite to offline)
+    online = false;
+    engine.handleOffline();
+    expect(engine.getState()).toBe("auth_required");
+    expect(pollTimerActive).toBe(false);
+
+    // Coming back online MUST stay auth_required with zero fetches and poll timer still stopped
+    online = true;
+    await engine.handleOnline();
+    expect(engine.getState()).toBe("auth_required");
+    expect(pollTimerActive).toBe(false);
+    expect(fetchCalls).toBe(callsBeforeOffline);
+
+    engine.stop();
   });
 });

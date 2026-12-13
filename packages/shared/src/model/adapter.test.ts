@@ -84,10 +84,27 @@ describe("model adapter & cloud-safe ProviderProfile contracts", () => {
     expect(isStreamChunk({ type: "done", finishReason: "crash" })).toBe(false);
   });
 
-  it("accepts valid cloud ProviderProfile with null or encryptedSecret envelope", () => {
+  it("accepts valid cloud ProviderProfile with null or v1/v2 encryptedSecret envelope and rejects invalid base64", () => {
+    const validV2EncryptedSecret = JSON.stringify({
+      v: 2,
+      salt: "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=",
+      iv: "aXYxMmJ5dGVz",
+      ct: "Y2lwaGVydGV4dA==",
+    });
+
     expect(isEncryptedSecretJson(validEncryptedSecret)).toBe(true);
+    expect(isEncryptedSecretJson(validV2EncryptedSecret)).toBe(true);
+    expect(
+      isEncryptedSecretJson(JSON.stringify({ v: 3, salt: "c2FsdA==", iv: "aXY=", ct: "Y3Q=" })),
+    ).toBe(false);
+    expect(
+      isEncryptedSecretJson(JSON.stringify({ v: 2, salt: "not!base64", iv: "aXY=", ct: "Y3Q=" })),
+    ).toBe(false);
     expect(isProviderProfile(validCloudProfile)).toBe(true);
     expect(isCloudSafeProviderProfile(validCloudProfile)).toBe(true);
+    expect(
+      isCloudSafeProviderProfile({ ...validCloudProfile, encryptedSecret: validV2EncryptedSecret }),
+    ).toBe(true);
     expect(isCloudSafeProviderProfile({ ...validCloudProfile, encryptedSecret: null })).toBe(true);
   });
 

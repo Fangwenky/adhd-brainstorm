@@ -1,8 +1,19 @@
 import { isEncryptedSecretJson } from "@adhd-brainstorm/shared";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+import { MemoryStorage } from "../adapters/memoryStorage.js";
+import {
+  MasterKeyStore,
+  migrateLegacyVaultSecretsWithPassphrase,
+  prepareAtomicPasswordChangeReencryption,
+  upgradeSamePasswordLegacySecrets,
+} from "./masterKeyStore.js";
 import {
   decryptSecret,
+  decryptSecretWithMasterKey,
+  deriveMasterKey,
   encryptSecret,
+  encryptSecretWithMasterKey,
+  generateVaultSaltBase64,
   parseSecretEnvelope,
   SECRET_VAULT_MAX_PASSPHRASE_LENGTH,
   SecretVaultError,
@@ -162,6 +173,274 @@ describe("secretVault (PBKDF2-SHA256 + AES-256-GCM)", () => {
         expect(message).not.toContain(oversizedPass);
         expect(message).not.toContain("secret-pass-");
       }
+    }
+  });
+});
+
+describe("v2 non-extractable CryptoKey E2EE, MasterKeyStore & legacy migration", () => {
+  it("derives an extractable=false AES-256-GCM CryptoKey that rejects exportKey('raw')", async () => {
+    const salt = generateVaultSaltBase64(32);
+    const key = await deriveMasterKey("owner-login-password-v3", salt);
+
+    expect(key.extractable).toBe(false);
+    expect(key.algorithm.name).toBe("AES-GCM");
+    expect(key.usages).toEqual(expect.arrayContaining(["encrypt", "decrypt"]));
+    await expect(globalThis.crypto.subtle.exportKey("raw", key)).rejects.toThrow();
+
+    const secret = "sk-ant-v2-中文-🔐-secret";
+    const enc1 = await encryptSecretWithMasterKey(secret, key, salt);
+    const enc2 = await encryptSecretWithMasterKey(secret, key, salt);
+
+    expect(isEncryptedSecretJson(enc1)).toBe(true);
+    const env1 = parseSecretEnvelope(enc1);
+    const env2 = parseSecretEnvelope(enc2);
+    expect(env1.v).toBe(2);
+    expect(env1.salt).toBe(salt);
+    expect(env1.iv).not.toBe(env2.iv);
+    expect(env1.ct).not.toBe(env2.ct);
+
+    expect(await decryptSecretWithMasterKey(enc1, key)).toBe(secret);
+    expect(await decryptSecretWithMasterKey(enc2, key)).toBe(secret);
+
+    const otherKey = await deriveMasterKey("wrong-password", salt);
+    await expect(decryptSecretWithMasterKey(enc1, otherKey)).rejects.toMatchObject({
+      code: "DECRYPTION_FAILED",
+    });
+  });
+
+  it("persists CryptoKey in vault_keys across simulated reload, evicts on salt mismatch, and wipes on clear", async () => {
+    const storage = new MemoryStorage({ clientId: "tab-reload" });
+    const salt1 = generateVaultSaltBase64(32);
+    const salt2 = generateVaultSaltBase64(32);
+    const key1 = await deriveMasterKey("reload-password-123", salt1);
+    const encrypted = await encryptSecretWithMasterKey("sk-reload-secret-key", key1, salt1);
+
+    const storeBeforeReload = new MasterKeyStore(storage);
+    await storeBeforeReload.saveMasterKey(key1, salt1, 10_000);
+
+    // Simulated reload: fresh MasterKeyStore reading from same storage reuses CryptoKey with 0 prompts
+    const storeAfterReload = new MasterKeyStore(storage);
+    const reloadedKey = await storeAfterReload.loadMasterKey(salt1);
+    expect(reloadedKey).not.toBeNull();
+    expect(reloadedKey?.extractable).toBe(false);
+    expect(await decryptSecretWithMasterKey(encrypted, reloadedKey as CryptoKey)).toBe(
+      "sk-reload-secret-key",
+    );
+
+    // Salt mismatch (another device changed password) auto-evicts stale key and returns null
+    const mismatched = await storeAfterReload.loadMasterKey(salt2);
+    expect(mismatched).toBeNull();
+    expect(await storeAfterReload.loadMasterKey(salt1)).toBeNull();
+
+    // Save again and verify explicit logout clear wipes vault_keys
+    await storeAfterReload.saveMasterKey(key1, salt1, 20_000);
+    await storeAfterReload.clear();
+    expect(await storeAfterReload.loadMasterKey(salt1)).toBeNull();
+  });
+
+  it("silently upgrades same-password v1 secrets, migrates mismatched v1 via legacy passphrase, and prepares atomic password-change re-encryption fail-closed", async () => {
+    const loginPass = "owner-login-pass-v2";
+    const separateLegacyPass = "old-separate-vault-pass";
+    const salt = generateVaultSaltBase64(32);
+    const masterKey = await deriveMasterKey(loginPass, salt);
+
+    const v1SamePass = await encryptSecret("sk-same-pass-key", loginPass);
+    const v1DifferentPass = await encryptSecret("sk-diff-pass-key", separateLegacyPass);
+
+    const profiles = [
+      { id: "p-same", encryptedSecret: v1SamePass, deletedAt: null },
+      { id: "p-diff", encryptedSecret: v1DifferentPass, deletedAt: null },
+      { id: "p-deleted", encryptedSecret: v1SamePass, deletedAt: 9_999 },
+    ];
+
+    // 1. Silent upgrade for same-password v1 -> v2; different-passphrase returned in failedProfileIds
+    const silentRes = await upgradeSamePasswordLegacySecrets({
+      password: loginPass,
+      masterKey,
+      vaultSalt: salt,
+      profiles,
+    });
+    expect(silentRes.upgraded).toHaveLength(1);
+    expect(silentRes.upgraded[0]?.profileId).toBe("p-same");
+    expect(silentRes.upgraded[0]?.plaintext).toBe("sk-same-pass-key");
+    expect(parseSecretEnvelope(silentRes.upgraded[0]?.encryptedSecret ?? "").v).toBe(2);
+    expect(
+      await decryptSecretWithMasterKey(silentRes.upgraded[0]?.encryptedSecret ?? "", masterKey),
+    ).toBe("sk-same-pass-key");
+    expect(silentRes.failedProfileIds).toEqual(["p-diff"]);
+
+    // 2. One-time legacy passphrase migration for remaining v1 profile
+    const migratedRes = await migrateLegacyVaultSecretsWithPassphrase({
+      legacyPassphrase: separateLegacyPass,
+      masterKey,
+      vaultSalt: salt,
+      profiles: [{ id: "p-diff", encryptedSecret: v1DifferentPass, deletedAt: null }],
+    });
+    expect(migratedRes.failedProfileIds).toEqual([]);
+    expect(migratedRes.migrated).toHaveLength(1);
+    expect(
+      await decryptSecretWithMasterKey(migratedRes.migrated[0]?.encryptedSecret ?? "", masterKey),
+    ).toBe("sk-diff-pass-key");
+
+    // 3. Atomic password change re-encryption: succeeds when all v2 decrypt cleanly
+    const v2Profiles = [
+      {
+        id: "p-same",
+        encryptedSecret: silentRes.upgraded[0]?.encryptedSecret ?? null,
+        deletedAt: null,
+      },
+      {
+        id: "p-diff",
+        encryptedSecret: migratedRes.migrated[0]?.encryptedSecret ?? null,
+        deletedAt: null,
+      },
+    ];
+    const rotated = await prepareAtomicPasswordChangeReencryption({
+      currentMasterKey: masterKey,
+      newPassword: "brand-new-owner-password",
+      profiles: v2Profiles,
+    });
+    expect(rotated.newVaultSalt).not.toBe(salt);
+    expect(rotated.nextMasterKey.extractable).toBe(false);
+    expect(rotated.reencryptedSecrets).toHaveLength(2);
+    for (const entry of rotated.reencryptedSecrets) {
+      const env = parseSecretEnvelope(entry.encryptedSecret);
+      expect(env.v).toBe(2);
+      expect(env.salt).toBe(rotated.newVaultSalt);
+    }
+    expect(
+      await decryptSecretWithMasterKey(
+        rotated.reencryptedSecrets.find((e) => e.profileId === "p-same")?.encryptedSecret ?? "",
+        rotated.nextMasterKey,
+      ),
+    ).toBe("sk-same-pass-key");
+    expect(
+      await decryptSecretWithMasterKey(
+        rotated.reencryptedSecrets.find((e) => e.profileId === "p-diff")?.encryptedSecret ?? "",
+        rotated.nextMasterKey,
+      ),
+    ).toBe("sk-diff-pass-key");
+
+    // 4. Fail-closed abort: if ANY active v2 profile cannot be decrypted, throw immediately
+    const wrongKey = await deriveMasterKey("completely-wrong-key", salt);
+    await expect(
+      prepareAtomicPasswordChangeReencryption({
+        currentMasterKey: wrongKey,
+        newPassword: "brand-new-owner-password",
+        profiles: v2Profiles,
+      }),
+    ).rejects.toMatchObject({ code: "DECRYPTION_FAILED" });
+  });
+
+  it("[PR17 R2 P2-7] authenticates v2 envelope metadata via AES-GCM AAD and enforces expectedVaultSalt", async () => {
+    const saltA = generateVaultSaltBase64(32);
+    const saltB = generateVaultSaltBase64(32);
+    const key = await deriveMasterKey("aad-protected-pass", saltA);
+    const encrypted = await encryptSecretWithMasterKey("sk-aad-verified-key", key, saltA);
+
+    // Succeeds with matching expectedVaultSalt
+    expect(await decryptSecretWithMasterKey(encrypted, key, saltA)).toBe("sk-aad-verified-key");
+
+    // Rejects mismatched expectedVaultSalt before decryption
+    await expect(decryptSecretWithMasterKey(encrypted, key, saltB)).rejects.toMatchObject({
+      code: "DECRYPTION_FAILED",
+    });
+
+    // Tampering with envelope.salt breaks AES-GCM AAD tag verification even WITHOUT expectedVaultSalt!
+    const parsed = parseSecretEnvelope(encrypted);
+    const tampered = JSON.stringify({ ...parsed, salt: saltB });
+    await expect(decryptSecretWithMasterKey(tampered, key)).rejects.toMatchObject({
+      code: "DECRYPTION_FAILED",
+    });
+  });
+
+  it("[PR17 R2 P1-7] MasterKeyStore falls back to in-memory session key when IndexedDB vault_keys throws", async () => {
+    const salt1 = generateVaultSaltBase64(32);
+    const salt2 = generateVaultSaltBase64(32);
+    const key = await deriveMasterKey("private-browsing-pass", salt1);
+
+    const brokenStorage = new MemoryStorage({ clientId: "private-mode" });
+    brokenStorage.putVaultKey = async () => {
+      throw new DOMException("DataCloneError", "DataCloneError");
+    };
+    brokenStorage.getVaultKey = async () => {
+      throw new DOMException("SecurityError", "SecurityError");
+    };
+    brokenStorage.clearVaultKeys = async () => {
+      throw new DOMException("QuotaExceededError", "QuotaExceededError");
+    };
+
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const store = new MasterKeyStore(brokenStorage);
+      // Save must NOT throw when IDB write fails
+      const saved = await store.saveMasterKey(key, salt1, 1234);
+      expect(saved.key).toBe(key);
+      expect(warnSpy).toHaveBeenCalled();
+
+      // Load falls back to in-memory key and enforces salt match
+      const loaded = await store.loadMasterKey(salt1);
+      expect(loaded).toBe(key);
+
+      // Salt mismatch evicts in-memory fallback cleanly
+      expect(await store.loadMasterKey(salt2)).toBeNull();
+      expect(await store.loadMasterKey(salt1)).toBeNull();
+
+      // Clear wipes in-memory fallback even when IDB clear throws
+      await store.saveMasterKey(key, salt1, 5678);
+      await store.clear();
+      expect(await store.loadMasterKey(salt1)).toBeNull();
+    } finally {
+      warnSpy.mockRestore();
+    }
+  });
+
+  it("[PR17 R3 P2-2] MasterKeyStore prioritizes matching memory fallback over stale IDB record and never resurrects a logged-out key from memory", async () => {
+    const oldSalt = generateVaultSaltBase64(32);
+    const newSalt = generateVaultSaltBase64(32);
+    const oldKey = await deriveMasterKey("old-pass-123", oldSalt);
+    const newKey = await deriveMasterKey("new-pass-456", newSalt);
+
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      // 1. Memory fallback priority: IDB still holds oldSalt while saveMasterKey(newKey, newSalt) fails IDB write
+      const fallbackStorage = new MemoryStorage({ clientId: "fallback-priority" });
+      await fallbackStorage.putVaultKey({
+        id: "owner_master_key",
+        vaultSalt: oldSalt,
+        key: oldKey,
+        updatedAt: 1_000,
+      });
+      const store1 = new MasterKeyStore(fallbackStorage);
+      const originalPut = fallbackStorage.putVaultKey.bind(fallbackStorage);
+      fallbackStorage.putVaultKey = async () => {
+        throw new DOMException("QuotaExceededError", "QuotaExceededError");
+      };
+      await store1.saveMasterKey(newKey, newSalt, 2_000);
+
+      // loadMasterKey(newSalt) MUST return newKey from #memoryRecord and clear stale oldSalt in IDB!
+      expect(await store1.loadMasterKey(newSalt)).toBe(newKey);
+      expect(await fallbackStorage.getVaultKey("owner_master_key")).toBeNull();
+      fallbackStorage.putVaultKey = originalPut;
+
+      // 2. Logout non-resurrection: IDB succeeded with null while #usingMemoryFallback === false ->
+      // clears #memoryRecord so a subsequent IDB read failure can NEVER resurrect the logged-out key!
+      const logoutStorage = new MemoryStorage({ clientId: "logout-non-resurrect" });
+      const store2 = new MasterKeyStore(logoutStorage);
+      await store2.saveMasterKey(oldKey, oldSalt, 1_000);
+      expect(await store2.loadMasterKey(oldSalt)).toBe(oldKey);
+
+      // Another tab clears shared IDB vault_keys
+      await logoutStorage.clearVaultKeys();
+      expect(await store2.loadMasterKey(oldSalt)).toBeNull();
+
+      // Now simulate a transient IDB read failure -> logged-out key MUST NOT resurrect!
+      logoutStorage.getVaultKey = async () => {
+        throw new DOMException("UnknownError", "UnknownError");
+      };
+      expect(await store2.loadMasterKey(oldSalt)).toBeNull();
+    } finally {
+      warnSpy.mockRestore();
     }
   });
 });

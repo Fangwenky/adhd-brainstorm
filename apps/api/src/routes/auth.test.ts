@@ -48,6 +48,9 @@ describe("single-owner auth, CORS allowlist & security headers", () => {
       initialized: false,
       authenticated: false,
       hasEnvPassword: false,
+      hasUsername: false,
+      username: null,
+      vaultSalt: null,
     });
     expect(beforeRes.headers.get("x-content-type-options")).toBe("nosniff");
     expect(beforeRes.headers.get("referrer-policy")).toBe("no-referrer");
@@ -88,11 +91,16 @@ describe("single-owner auth, CORS allowlist & security headers", () => {
       env,
     );
     expect(afterRes.status).toBe(200);
-    expect(await afterRes.json()).toEqual({
+    const afterBody = (await afterRes.json()) as Record<string, unknown>;
+    expect(afterBody).toMatchObject({
       initialized: true,
       authenticated: true,
       hasEnvPassword: false,
+      hasUsername: false,
+      username: null,
     });
+    expect(typeof afterBody.vaultSalt).toBe("string");
+    expect((afterBody.vaultSalt as string).length).toBeGreaterThan(20);
 
     // Second setup attempt must be atomically rejected with 409
     const secondSetup = await app.request(
@@ -116,6 +124,9 @@ describe("single-owner auth, CORS allowlist & security headers", () => {
       initialized: true,
       authenticated: false,
       hasEnvPassword: true,
+      hasUsername: false,
+      username: null,
+      vaultSalt: null,
     });
 
     const setupRes = await app.request(
@@ -157,11 +168,33 @@ describe("single-owner auth, CORS allowlist & security headers", () => {
       { headers: { authorization: `Bearer ${body.token}` } },
       env,
     );
-    expect(await authStatus.json()).toEqual({
+    const authStatusBody = (await authStatus.json()) as Record<string, unknown>;
+    expect(authStatusBody).toMatchObject({
       initialized: true,
       authenticated: true,
       hasEnvPassword: true,
+      hasUsername: false,
+      username: null,
     });
+    expect(typeof authStatusBody.vaultSalt).toBe("string");
+
+    // Env-managed OWNER_PASSWORD rejects /change-password
+    const envChangeRes = await app.request(
+      "https://worker.example/api/auth/change-password",
+      {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: `Bearer ${body.token}`,
+        },
+        body: JSON.stringify({
+          currentPassword: "env-bootstrap-password",
+          newPassword: "cannot-rotate-env-pass",
+        }),
+      },
+      env,
+    );
+    expect(envChangeRes.status).toBe(409);
   });
 
   it("enforces 5-attempt 60s brute-force lockout persisted in D1 and resets on valid login", async () => {
@@ -646,5 +679,323 @@ describe("single-owner auth, CORS allowlist & security headers", () => {
       );
       expect(okRes.status).toBe(200);
     }
+  });
+
+  it("[PR17 R2 P1-2, P2-1, P2-4] rejects same-salt rotation, rolls back atomically on concurrent v2 profile insert (409), avoids bumping last_seq on 0-row updates, and returns 409 for env-managed username", async () => {
+    const { app, env, handle } = setupTestEnv();
+
+    // 1. Atomic /setup consolidates all meta writes in one batch
+    const setupRes = await app.request(
+      "https://worker.example/api/auth/setup",
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          password: "initial-owner-pass",
+          username: "owner_one",
+          client: "desktop",
+        }),
+      },
+      env,
+    );
+    expect(setupRes.status).toBe(201);
+    const { token, vaultSalt: initialSalt } = (await setupRes.json()) as {
+      token: string;
+      vaultSalt: string;
+    };
+    expect(initialSalt).toBeTruthy();
+
+    // Duplicate /setup returns 409
+    const dupSetup = await app.request(
+      "https://worker.example/api/auth/setup",
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ password: "another-owner-pass" }),
+      },
+      env,
+    );
+    expect(dupSetup.status).toBe(409);
+
+    // 2. Env-managed OWNER_USERNAME rejects /set-username with 409 Conflict
+    const envUsernameRes = await app.request(
+      "https://worker.example/api/auth/set-username",
+      {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({ username: "other_user", currentPassword: "initial-owner-pass" }),
+      },
+      { ...env, OWNER_USERNAME: "env_locked_user" },
+    );
+    expect(envUsernameRes.status).toBe(409);
+
+    // Seed an active v2 provider_profile bound to initialSalt
+    const v2SecretInitial = JSON.stringify({
+      v: 2,
+      salt: initialSalt,
+      iv: "MTIzNDU2Nzg5MDEy",
+      ct: "Y2lwaGVydGV4dC1pbmktMQ==",
+    });
+    handle.sqlite
+      .prepare(
+        `INSERT INTO provider_profiles (
+          id, name, adapter_kind, base_url, default_model, config_json,
+          encrypted_secret, sync_scope, created_at, updated_at, deleted_at,
+          client_rev, client_id, seq
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        "prof-rot-1",
+        "Primary Cloud",
+        "openai_compat",
+        "https://api.openai.com/v1",
+        "gpt-4o-mini",
+        "{}",
+        v2SecretInitial,
+        "cloud",
+        1000,
+        1000,
+        null,
+        1,
+        "client-a",
+        1,
+      );
+    handle.sqlite.exec("UPDATE sync_state SET last_seq = 1 WHERE id = 1");
+
+    // 3. Reject same-salt rotation with HTTP 400
+    const sameSaltRes = await app.request(
+      "https://worker.example/api/auth/change-password",
+      {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          currentPassword: "initial-owner-pass",
+          newPassword: "rotated-owner-pass",
+          newVaultSalt: initialSalt,
+          reencryptedSecrets: [{ profileId: "prof-rot-1", encryptedSecret: v2SecretInitial }],
+          client: "desktop",
+        }),
+      },
+      env,
+    );
+    expect(sameSaltRes.status).toBe(400);
+
+    // 4. Simulate TOCTOU race: a concurrent sync/push inserts a NEW active v2 profile (with old salt)
+    // right before db.batch() executes -> atomic SQL assertion MUST roll back the entire batch and return 409!
+    const nextSalt = btoa("brand-new-rotated-salt-32-bytes!");
+    const v2SecretRotated = JSON.stringify({
+      v: 2,
+      salt: nextSalt,
+      iv: "MTIzNDU2Nzg5MDEy",
+      ct: "Y2lwaGVydGV4dC1yb3RhdGVk",
+    });
+
+    const originalBatch = env.DB.batch.bind(env.DB);
+    let injectedRace = false;
+    const racingDb = Object.create(env.DB) as D1Database;
+    racingDb.batch = async <T = unknown>(statements: D1PreparedStatement[]) => {
+      if (!injectedRace) {
+        injectedRace = true;
+        handle.sqlite
+          .prepare(
+            `INSERT INTO provider_profiles (
+              id, name, adapter_kind, base_url, default_model, config_json,
+              encrypted_secret, sync_scope, created_at, updated_at, deleted_at,
+              client_rev, client_id, seq
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          )
+          .run(
+            "prof-raced-in",
+            "Raced Profile",
+            "openai_compat",
+            "https://api.openai.com/v1",
+            "gpt-4o-mini",
+            "{}",
+            v2SecretInitial,
+            "cloud",
+            1500,
+            1500,
+            null,
+            1,
+            "client-b",
+            2,
+          );
+        handle.sqlite.exec("UPDATE sync_state SET last_seq = 2 WHERE id = 1");
+      }
+      return originalBatch<T>(statements);
+    };
+
+    const raceRes = await app.request(
+      "https://worker.example/api/auth/change-password",
+      {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          currentPassword: "initial-owner-pass",
+          newPassword: "rotated-owner-pass",
+          newVaultSalt: nextSalt,
+          reencryptedSecrets: [{ profileId: "prof-rot-1", encryptedSecret: v2SecretRotated }],
+          client: "desktop",
+        }),
+      },
+      { ...env, DB: racingDb },
+    );
+    expect(raceRes.status).toBe(409);
+
+    // Verify full rollback: auth_vault_salt, token_version, prof-rot-1 secret, and last_seq are untouched!
+    const saltAfterRollback = handle.sqlite
+      .prepare("SELECT value FROM meta WHERE key = 'auth_vault_salt'")
+      .get() as { value: string };
+    expect(saltAfterRollback.value).toBe(initialSalt);
+    const prof1AfterRollback = handle.sqlite
+      .prepare("SELECT encrypted_secret FROM provider_profiles WHERE id = 'prof-rot-1'")
+      .get() as { encrypted_secret: string };
+    expect(prof1AfterRollback.encrypted_secret).toBe(v2SecretInitial);
+    const seqAfterRollback = handle.sqlite
+      .prepare("SELECT last_seq FROM sync_state WHERE id = 1")
+      .get() as { last_seq: number };
+    expect(seqAfterRollback.last_seq).toBe(2);
+
+    // 5. Concurrent deletion of prof-raced-in right before batch -> 0-row update does NOT bump last_seq!
+    let injectedDelete = false;
+    const deletingRaceDb = Object.create(env.DB) as D1Database;
+    deletingRaceDb.batch = async <T = unknown>(statements: D1PreparedStatement[]) => {
+      if (!injectedDelete) {
+        injectedDelete = true;
+        handle.sqlite
+          .prepare("UPDATE provider_profiles SET deleted_at = 2000 WHERE id = 'prof-raced-in'")
+          .run();
+      }
+      return originalBatch<T>(statements);
+    };
+
+    const successRes = await app.request(
+      "https://worker.example/api/auth/change-password",
+      {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          currentPassword: "initial-owner-pass",
+          newPassword: "rotated-owner-pass",
+          newVaultSalt: nextSalt,
+          reencryptedSecrets: [
+            { profileId: "prof-rot-1", encryptedSecret: v2SecretRotated },
+            { profileId: "prof-raced-in", encryptedSecret: v2SecretRotated },
+          ],
+          client: "desktop",
+        }),
+      },
+      { ...env, DB: deletingRaceDb },
+    );
+    expect(successRes.status).toBe(200);
+    const successBody = (await successRes.json()) as {
+      reencryptedCount: number;
+      serverSeq: number;
+      vaultSalt: string;
+    };
+    // Only prof-rot-1 was active and updated; prof-raced-in was 0-row so last_seq advanced by 1 (2 -> 3), NOT 2!
+    expect(successBody.reencryptedCount).toBe(1);
+    expect(successBody.serverSeq).toBe(3);
+    expect(successBody.vaultSalt).toBe(nextSalt);
+  });
+
+  it("[PR17 R3 P2-5] rejects password rotation when an active v2 provider_profile has malformed salt: null (IS NOT ? guard)", async () => {
+    const { app, env, handle } = setupTestEnv();
+    const setupRes = await app.request(
+      "https://worker.example/api/auth/setup",
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          password: "initial-owner-pass",
+          client: "desktop",
+        }),
+      },
+      env,
+    );
+    expect(setupRes.status).toBe(201);
+    const { token, vaultSalt: initialSalt } = (await setupRes.json()) as {
+      token: string;
+      vaultSalt: string;
+    };
+
+    // Insert a malformed v2 provider_profile where $.salt is JSON null (NULL != ? would bypass in SQLite!)
+    const malformedNullSaltSecret = JSON.stringify({
+      v: 2,
+      alg: "AES-256-GCM",
+      salt: null,
+      iv: "aXZudWxs",
+      ct: "Y3RudWxs",
+    });
+    handle.sqlite
+      .prepare(
+        `INSERT INTO provider_profiles (
+          id, name, adapter_kind, base_url, default_model, config_json,
+          encrypted_secret, sync_scope, created_at, updated_at, deleted_at,
+          client_rev, client_id, seq
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        "prof-null-salt",
+        "Malformed Null Salt",
+        "openai_compat",
+        "https://api.openai.com/v1",
+        "gpt-4o-mini",
+        "{}",
+        malformedNullSaltSecret,
+        "cloud",
+        1_000,
+        1_000,
+        null,
+        1,
+        "client-a",
+        1,
+      );
+    handle.sqlite.exec("UPDATE sync_state SET last_seq = 1 WHERE id = 1");
+
+    const nextSalt = btoa("rotated-salt-null-guard-32bytes!");
+    const rotateRes = await app.request(
+      "https://worker.example/api/auth/change-password",
+      {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          currentPassword: "initial-owner-pass",
+          newPassword: "new-owner-pass-123",
+          newVaultSalt: nextSalt,
+          reencryptedSecrets: [],
+          client: "desktop",
+        }),
+      },
+      env,
+    );
+    expect(rotateRes.status).toBe(409);
+    const rotateBody = (await rotateRes.json()) as { code?: string };
+    expect(rotateBody.code).toBe("PASSWORD_ROTATION_CONFLICT");
+
+    // Atomic rollback preserved initial auth_vault_salt and sync_state.last_seq
+    const saltRow = handle.sqlite
+      .prepare("SELECT value FROM meta WHERE key = 'auth_vault_salt'")
+      .get() as { value: string };
+    expect(saltRow.value).toBe(initialSalt);
+    const seqRow = handle.sqlite.prepare("SELECT last_seq FROM sync_state WHERE id = 1").get() as {
+      last_seq: number;
+    };
+    expect(seqRow.last_seq).toBe(1);
   });
 });

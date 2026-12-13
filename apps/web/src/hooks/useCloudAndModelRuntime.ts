@@ -1,4 +1,9 @@
-import type { ProviderProfile } from "@adhd-brainstorm/shared";
+import {
+  DEFAULT_USER_SETTINGS_ID,
+  type ProviderProfile,
+  parseSyncedUserSettingsJson,
+  type SyncedUserSettings,
+} from "@adhd-brainstorm/shared";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   beginOpenRouterOAuth,
@@ -8,13 +13,32 @@ import {
 } from "../adapters/model/index.js";
 import {
   generateStorageId,
+  type OutboxAck,
   providerProfileToSyncRecord,
   type StorageAdapter,
   syncProviderProfileToDomain,
 } from "../adapters/storage.js";
 import type { AvailableModelOption } from "../components/AiBranchCard.js";
 import type { SaveProviderProfileInput } from "../components/ModelDrawer.js";
-import { decryptSecret, encryptSecret } from "../crypto/secretVault.js";
+import {
+  MasterKeyStore,
+  migrateLegacyVaultSecretsWithPassphrase,
+  prepareAtomicPasswordChangeReencryption,
+  upgradeSamePasswordLegacySecrets,
+} from "../crypto/masterKeyStore.js";
+import {
+  decryptSecret,
+  decryptSecretWithMasterKey,
+  deriveMasterKey,
+  encryptSecret,
+  encryptSecretWithMasterKey,
+  getEncryptedSecretVersion,
+} from "../crypto/secretVault.js";
+import {
+  LOCAL_PREFERENCES_STORAGE_KEY,
+  loadLocalPreferences,
+  saveLocalPreferences,
+} from "../persistence/localPreferences.js";
 import { StreamCoordinator, type StreamCoordinatorEvent } from "../stream/streamCoordinator.js";
 import {
   type AuthActionResult,
@@ -26,10 +50,12 @@ import {
   loginOwnerPassword,
   logoutOwnerSession,
   probeCloudAuthStatus,
+  setOwnerUsername,
   setupOwnerPassword,
   validateAndNormalizeApiBaseUrl,
 } from "../sync/authClient.js";
 import { SyncEngine, type SyncEngineSnapshot } from "../sync/syncEngine.js";
+import type { TabSyncAuthReason, TabSyncChannel } from "../sync/tabSyncChannel.js";
 
 export interface SyncRuntimeConfig {
   readonly apiBaseUrl?: string;
@@ -42,15 +68,90 @@ export interface SyncNowResult {
   readonly error?: string;
 }
 
+export interface LegacyVaultMigrationResult {
+  readonly ok: boolean;
+  readonly migratedCount: number;
+  readonly failedProfileIds: string[];
+  readonly error?: string;
+}
+
 export interface UseCloudAndModelRuntimeOptions {
   readonly storage: StorageAdapter;
   readonly fetchImpl?: typeof fetch;
   readonly syncConfig?: SyncRuntimeConfig;
+  readonly tabSyncChannel?: TabSyncChannel | null;
   readonly onNavigate?: (url: string) => void;
   readonly onRemoteDataApplied: () => Promise<void>;
   readonly onFlushPendingPersistence?: () => Promise<void>;
+  readonly onSyncedSettingsApplied?: (settings: SyncedUserSettings) => void;
+  readonly getBusyIds?: () => ReadonlySet<string>;
   readonly getEnablePromptCache?: () => boolean;
   readonly onStreamEvent: (event: StreamCoordinatorEvent) => void;
+}
+
+/**
+ * Pure non-interrupting hydration merge guard (Planner §3.2):
+ * Merges incoming remote entities onto current UI state while skipping any entity IDs
+ * currently in `busyIds` (editing / dragging / streaming), returning those skipped IDs
+ * as `deferredIds` so they can be cleanly re-hydrated once the user finishes interacting.
+ */
+export function mergeEntitiesPreservingBusy<T extends { readonly id: string }>(options: {
+  readonly current: readonly T[];
+  readonly incoming: readonly T[];
+  readonly busyIds: ReadonlySet<string>;
+}): {
+  readonly merged: T[];
+  readonly deferredIds: string[];
+} {
+  if (options.busyIds.size === 0) {
+    return { merged: [...options.incoming], deferredIds: [] };
+  }
+
+  const currentById = new Map<string, T>();
+  for (const item of options.current) {
+    currentById.set(item.id, item);
+  }
+  const incomingById = new Map<string, T>();
+  for (const item of options.incoming) {
+    incomingById.set(item.id, item);
+  }
+
+  const deferredSet = new Set<string>();
+  const merged: T[] = [];
+  const emittedIds = new Set<string>();
+
+  for (const incomingItem of options.incoming) {
+    if (options.busyIds.has(incomingItem.id)) {
+      deferredSet.add(incomingItem.id);
+      const localVersion = currentById.get(incomingItem.id);
+      if (localVersion) {
+        merged.push(localVersion);
+        emittedIds.add(localVersion.id);
+        continue;
+      }
+    }
+    merged.push(incomingItem);
+    emittedIds.add(incomingItem.id);
+  }
+
+  // If a currently-busy local entity was deleted remotely, preserve it temporarily in UI
+  // and record its ID in `deferredIds` so editing/dragging/streaming is never abruptly torn down.
+  for (const currentItem of options.current) {
+    if (
+      !emittedIds.has(currentItem.id) &&
+      options.busyIds.has(currentItem.id) &&
+      !incomingById.has(currentItem.id)
+    ) {
+      deferredSet.add(currentItem.id);
+      merged.push(currentItem);
+      emittedIds.add(currentItem.id);
+    }
+  }
+
+  return {
+    merged,
+    deferredIds: Array.from(deferredSet),
+  };
 }
 
 const OFFLINE_AUTH_STATUS: CloudAuthStatus = {
@@ -58,7 +159,54 @@ const OFFLINE_AUTH_STATUS: CloudAuthStatus = {
   initialized: false,
   authenticated: false,
   hasEnvPassword: false,
+  hasUsername: false,
+  username: null,
+  vaultSalt: null,
 };
+
+function readInitialSyncedSettings(defaultProfileId: string | null = null): SyncedUserSettings {
+  const local = loadLocalPreferences();
+  return {
+    theme: local.theme,
+    enablePromptCache: local.enablePromptCache,
+    defaultNewWorkspaceCardKind: local.defaultNewWorkspaceCardKind,
+    motionPreference: local.motionPreference,
+    atlasFloatEnabled: local.atlasFloatEnabled,
+    defaultProfileId,
+  };
+}
+
+function hasPersistedLocalPreferences(): boolean {
+  if (typeof window === "undefined") {
+    return false;
+  }
+  try {
+    return window.localStorage.getItem(LOCAL_PREFERENCES_STORAGE_KEY) !== null;
+  } catch {
+    return false;
+  }
+}
+
+function mirrorSyncedSettingsToLocalPreferences(settings: SyncedUserSettings): void {
+  saveLocalPreferences({
+    theme: settings.theme,
+    enablePromptCache: settings.enablePromptCache,
+    defaultNewWorkspaceCardKind: settings.defaultNewWorkspaceCardKind,
+    motionPreference: settings.motionPreference,
+    atlasFloatEnabled: settings.atlasFloatEnabled,
+  });
+}
+
+function sameSyncedSettings(a: SyncedUserSettings, b: SyncedUserSettings): boolean {
+  return (
+    a.theme === b.theme &&
+    a.enablePromptCache === b.enablePromptCache &&
+    a.defaultNewWorkspaceCardKind === b.defaultNewWorkspaceCardKind &&
+    a.motionPreference === b.motionPreference &&
+    a.atlasFloatEnabled === b.atlasFloatEnabled &&
+    a.defaultProfileId === b.defaultProfileId
+  );
+}
 
 type OpenRouterCallbackOutcome =
   | { readonly ok: true; readonly profileId: string }
@@ -150,7 +298,10 @@ function sameAuthStatus(a: CloudAuthStatus, b: CloudAuthStatus): boolean {
     a.reachable === b.reachable &&
     a.initialized === b.initialized &&
     a.authenticated === b.authenticated &&
-    a.hasEnvPassword === b.hasEnvPassword
+    a.hasEnvPassword === b.hasEnvPassword &&
+    a.hasUsername === b.hasUsername &&
+    a.username === b.username &&
+    a.vaultSalt === b.vaultSalt
   );
 }
 
@@ -174,9 +325,12 @@ export function useCloudAndModelRuntime({
   storage,
   fetchImpl,
   syncConfig,
+  tabSyncChannel,
   onNavigate,
   onRemoteDataApplied,
   onFlushPendingPersistence,
+  onSyncedSettingsApplied,
+  getBusyIds,
   getEnablePromptCache,
   onStreamEvent,
 }: UseCloudAndModelRuntimeOptions) {
@@ -194,6 +348,20 @@ export function useCloudAndModelRuntime({
   const [defaultProfileId, setDefaultProfileIdState] = useState<string | null>(null);
   const [oauthNotice, setOauthNotice] = useState<string | null>(null);
 
+  const [masterKeyReady, setMasterKeyReady] = useState<boolean>(false);
+  const [legacyVaultProfileIds, setLegacyVaultProfileIds] = useState<string[]>([]);
+  const [syncedSettings, setSyncedSettings] = useState<SyncedUserSettings>(() =>
+    readInitialSyncedSettings(null),
+  );
+  const [busyIds, setBusyIds] = useState<ReadonlySet<string>>(() => new Set());
+  const [deferredHydrationIds, setDeferredHydrationIds] = useState<ReadonlySet<string>>(
+    () => new Set(),
+  );
+
+  const masterKeyStore = useMemo(() => new MasterKeyStore(storage), [storage]);
+  const masterKeyRef = useRef<CryptoKey | null>(null);
+  const authEpochRef = useRef<number>(0);
+  const isMountedRef = useRef<boolean>(true);
   const syncEngineRef = useRef<SyncEngine | null>(null);
   const syncEngineBaseUrlRef = useRef<string | null>(null);
   const syncUnsubRef = useRef<(() => void) | null>(null);
@@ -203,6 +371,10 @@ export function useCloudAndModelRuntime({
   onRemoteDataAppliedRef.current = onRemoteDataApplied;
   const onFlushPendingPersistenceRef = useRef(onFlushPendingPersistence);
   onFlushPendingPersistenceRef.current = onFlushPendingPersistence;
+  const onSyncedSettingsAppliedRef = useRef(onSyncedSettingsApplied);
+  onSyncedSettingsAppliedRef.current = onSyncedSettingsApplied;
+  const getBusyIdsRef = useRef(getBusyIds);
+  getBusyIdsRef.current = getBusyIds;
   const onStreamEventRef = useRef(onStreamEvent);
   onStreamEventRef.current = onStreamEvent;
   const getEnablePromptCacheRef = useRef(getEnablePromptCache);
@@ -211,6 +383,129 @@ export function useCloudAndModelRuntime({
   authStatusRef.current = authStatus;
   const apiBaseUrlRef = useRef(apiBaseUrl);
   apiBaseUrlRef.current = apiBaseUrl;
+  const defaultProfileIdRef = useRef(defaultProfileId);
+  defaultProfileIdRef.current = defaultProfileId;
+  const syncedSettingsRef = useRef(syncedSettings);
+  syncedSettingsRef.current = syncedSettings;
+  const busyIdsRef = useRef<Set<string>>(new Set());
+  const deferredHydrationIdsRef = useRef<Set<string>>(new Set());
+  const hasPendingDeferredHydrationRef = useRef<boolean>(false);
+  const pendingCleanupRef = useRef<Promise<void> | null>(null);
+  const reprobeRef = useRef<((overrideBaseUrl?: string) => Promise<CloudAuthStatus>) | null>(null);
+
+  const commitAuthStatus = useCallback((next: CloudAuthStatus) => {
+    if (!sameAuthStatus(authStatusRef.current, next)) {
+      authStatusRef.current = next;
+      setAuthStatus(next);
+    }
+  }, []);
+
+  const isCurrentAuthContext = useCallback((epoch: number, expectedBaseUrl: string): boolean => {
+    return (
+      isMountedRef.current &&
+      authEpochRef.current === epoch &&
+      apiBaseUrlRef.current === expectedBaseUrl
+    );
+  }, []);
+
+  const getCombinedBusyIds = useCallback((): ReadonlySet<string> => {
+    const external = getBusyIdsRef.current?.();
+    if (!external || external.size === 0) {
+      return busyIdsRef.current;
+    }
+    const merged = new Set<string>(busyIdsRef.current);
+    for (const id of external) {
+      merged.add(id);
+    }
+    return merged;
+  }, []);
+
+  const markEntityBusy = useCallback((id: string) => {
+    if (!id || busyIdsRef.current.has(id)) {
+      return;
+    }
+    const next = new Set(busyIdsRef.current);
+    next.add(id);
+    busyIdsRef.current = next;
+    setBusyIds(next);
+  }, []);
+
+  const flushDeferredHydration = useCallback(async (): Promise<boolean> => {
+    if (!hasPendingDeferredHydrationRef.current) {
+      return false;
+    }
+    if (getCombinedBusyIds().size > 0) {
+      return false;
+    }
+    hasPendingDeferredHydrationRef.current = false;
+    if (deferredHydrationIdsRef.current.size > 0) {
+      const empty = new Set<string>();
+      deferredHydrationIdsRef.current = empty;
+      setDeferredHydrationIds(empty);
+    }
+    await onRemoteDataAppliedRef.current();
+    return true;
+  }, [getCombinedBusyIds]);
+
+  const triggerRemoteDataAppliedGuarded = useCallback(
+    async (affectedIds?: readonly string[]) => {
+      const activeBusy = getCombinedBusyIds();
+      if (activeBusy.size > 0) {
+        const deferredToAdd =
+          affectedIds && affectedIds.length > 0
+            ? affectedIds.filter((id) => activeBusy.has(id))
+            : Array.from(activeBusy);
+        if (deferredToAdd.length > 0) {
+          hasPendingDeferredHydrationRef.current = true;
+          const nextDeferred = new Set(deferredHydrationIdsRef.current);
+          let changed = false;
+          for (const id of deferredToAdd) {
+            if (!nextDeferred.has(id)) {
+              nextDeferred.add(id);
+              changed = true;
+            }
+          }
+          if (changed) {
+            deferredHydrationIdsRef.current = nextDeferred;
+            setDeferredHydrationIds(nextDeferred);
+          }
+          // If callers didn't provide per-entity granularity and busy locks are active,
+          // defer the UI re-hydration until busy locks release (IDB already has the remote rows).
+          if (!affectedIds || deferredToAdd.length === affectedIds.length) {
+            return;
+          }
+        }
+      }
+      await onRemoteDataAppliedRef.current();
+    },
+    [getCombinedBusyIds],
+  );
+
+  const releaseEntityBusy = useCallback(
+    (id: string) => {
+      if (!busyIdsRef.current.has(id)) {
+        return;
+      }
+      const nextBusy = new Set(busyIdsRef.current);
+      nextBusy.delete(id);
+      busyIdsRef.current = nextBusy;
+      setBusyIds(nextBusy);
+
+      if (deferredHydrationIdsRef.current.has(id)) {
+        const nextDeferred = new Set(deferredHydrationIdsRef.current);
+        nextDeferred.delete(id);
+        deferredHydrationIdsRef.current = nextDeferred;
+        setDeferredHydrationIds(nextDeferred);
+      }
+
+      if (hasPendingDeferredHydrationRef.current && getCombinedBusyIds().size === 0) {
+        void flushDeferredHydration().catch((err: unknown) => {
+          console.error("[useCloudAndModelRuntime] Failed to flush deferred hydration:", err);
+        });
+      }
+    },
+    [flushDeferredHydration, getCombinedBusyIds],
+  );
 
   const refreshProfilesAndOutbox = useCallback(async () => {
     const [rawProfiles, secretIds, outboxCount] = await Promise.all([
@@ -220,8 +515,15 @@ export function useCloudAndModelRuntime({
     ]);
     const domainProfiles = rawProfiles.map(syncProviderProfileToDomain);
     const secretSet = new Set(secretIds);
+    const v1ProfileIds = rawProfiles
+      .filter(
+        (rec) => rec.deleted_at === null && getEncryptedSecretVersion(rec.encrypted_secret) === 1,
+      )
+      .map((rec) => rec.id);
+
     setProviderProfiles(domainProfiles);
     setLocalSecretProfileIds(secretSet);
+    setLegacyVaultProfileIds(v1ProfileIds);
     setDefaultProfileIdState((prev) => resolveDefaultProfileId(domainProfiles, secretSet, prev));
     if (syncEngineRef.current) {
       const engine = syncEngineRef.current;
@@ -234,6 +536,245 @@ export function useCloudAndModelRuntime({
     }
     setPendingOutboxCount(outboxCount);
   }, [storage]);
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+      authEpochRef.current += 1;
+    };
+  }, []);
+
+  const autoDecryptV2Profiles = useCallback(
+    async (
+      masterKey: CryptoKey | null,
+      expectedAuthEpoch?: number,
+      expectedVaultSalt?: string | null,
+    ) => {
+      if (!masterKey) {
+        return;
+      }
+      const epoch = expectedAuthEpoch ?? authEpochRef.current;
+      const saltToEnforce =
+        expectedVaultSalt !== undefined
+          ? (expectedVaultSalt ?? undefined)
+          : (authStatusRef.current.vaultSalt ?? undefined);
+      const rawProfiles = await storage.listEntities("provider_profiles");
+      if (
+        !isMountedRef.current ||
+        authEpochRef.current !== epoch ||
+        masterKeyRef.current !== masterKey
+      ) {
+        return;
+      }
+      let decryptedAny = false;
+      for (const rec of rawProfiles) {
+        if (rec.deleted_at !== null || !rec.encrypted_secret) {
+          continue;
+        }
+        if (getEncryptedSecretVersion(rec.encrypted_secret) !== 2) {
+          continue;
+        }
+        try {
+          const plaintext = await decryptSecretWithMasterKey(
+            rec.encrypted_secret,
+            masterKey,
+            saltToEnforce,
+          );
+          if (
+            !isMountedRef.current ||
+            authEpochRef.current !== epoch ||
+            masterKeyRef.current !== masterKey
+          ) {
+            return;
+          }
+          const existingLocal = await storage.getLocalSecret(rec.id);
+          if (
+            !isMountedRef.current ||
+            authEpochRef.current !== epoch ||
+            masterKeyRef.current !== masterKey
+          ) {
+            return;
+          }
+          if (existingLocal !== plaintext) {
+            await storage.setLocalSecret(rec.id, plaintext);
+            decryptedAny = true;
+          }
+        } catch {
+          // Master key or vault salt mismatch for this record; skip cleanly without throwing.
+        }
+      }
+      if (decryptedAny && isMountedRef.current && authEpochRef.current === epoch) {
+        await refreshProfilesAndOutbox();
+      }
+    },
+    [refreshProfilesAndOutbox, storage],
+  );
+
+  const clearCachedCloudSecretsAndVaultKey = useCallback(
+    async (
+      expectedAuthEpoch?: number,
+      options?: {
+        readonly clearSharedStorage?: boolean;
+      },
+    ) => {
+      const epoch = expectedAuthEpoch ?? authEpochRef.current;
+      if (authEpochRef.current !== epoch) {
+        return;
+      }
+      masterKeyRef.current = null;
+      if (isMountedRef.current) {
+        setMasterKeyReady(false);
+      }
+      if (options?.clearSharedStorage === false) {
+        return;
+      }
+      await masterKeyStore.clear().catch(() => {});
+      if (authEpochRef.current !== epoch) {
+        return;
+      }
+      try {
+        const rawProfiles = await storage.listEntities("provider_profiles", {
+          includeDeleted: true,
+        });
+        if (authEpochRef.current !== epoch) {
+          return;
+        }
+        for (const rec of rawProfiles) {
+          if (rec.sync_scope === "cloud" && rec.encrypted_secret !== null) {
+            await storage.deleteLocalSecret(rec.id);
+            if (authEpochRef.current !== epoch) {
+              return;
+            }
+          }
+        }
+        if (isMountedRef.current && authEpochRef.current === epoch) {
+          await refreshProfilesAndOutbox();
+        }
+      } catch {
+        // Best-effort cleanup on auth revocation/logout.
+      }
+    },
+    [masterKeyStore, refreshProfilesAndOutbox, storage],
+  );
+
+  const scheduleCachedCloudSecretsCleanup = useCallback(
+    (
+      epoch: number,
+      options?: {
+        readonly clearSharedStorage?: boolean;
+      },
+    ): Promise<void> => {
+      const prevCleanup = pendingCleanupRef.current;
+      const cleanup = (async () => {
+        if (prevCleanup) {
+          await prevCleanup.catch(() => {});
+        }
+        await clearCachedCloudSecretsAndVaultKey(epoch, options);
+      })();
+      pendingCleanupRef.current = cleanup;
+      void cleanup.finally(() => {
+        if (pendingCleanupRef.current === cleanup) {
+          pendingCleanupRef.current = null;
+        }
+      });
+      return cleanup;
+    },
+    [clearCachedCloudSecretsAndVaultKey],
+  );
+
+  const reconcileUserSettingsFromStorage = useCallback(
+    async (options?: {
+      readonly promoteLocalIfAbsent?: boolean;
+      readonly expectedAuthEpoch?: number;
+    }) => {
+      const epoch = options?.expectedAuthEpoch ?? authEpochRef.current;
+      const existing = await storage.getEntity("user_settings", DEFAULT_USER_SETTINGS_ID);
+      if (!isMountedRef.current || authEpochRef.current !== epoch) {
+        return;
+      }
+      if (existing && existing.deleted_at === null) {
+        const parsed = parseSyncedUserSettingsJson(existing.settings_json);
+        if (parsed) {
+          mirrorSyncedSettingsToLocalPreferences(parsed);
+          if (!sameSyncedSettings(syncedSettingsRef.current, parsed)) {
+            syncedSettingsRef.current = parsed;
+            setSyncedSettings(parsed);
+          }
+          const [rawProfiles, secretIds] = await Promise.all([
+            storage.listEntities("provider_profiles"),
+            storage.listLocalSecretProfileIds(),
+          ]);
+          if (!isMountedRef.current || authEpochRef.current !== epoch) {
+            return;
+          }
+          const domainProfiles = rawProfiles.map(syncProviderProfileToDomain);
+          const secretSet = new Set(secretIds);
+          const candidateId = parsed.defaultProfileId;
+          const canAdoptRemoteDefault =
+            candidateId !== null &&
+            domainProfiles.some((p) => p.id === candidateId && secretSet.has(p.id));
+          setDefaultProfileIdState((prev) =>
+            canAdoptRemoteDefault
+              ? candidateId
+              : resolveDefaultProfileId(domainProfiles, secretSet, prev),
+          );
+          onSyncedSettingsAppliedRef.current?.(parsed);
+          return;
+        }
+      }
+
+      const syncSnap = syncEngineRef.current?.getSnapshot() ?? null;
+      const initialSyncSucceeded =
+        syncSnap !== null &&
+        syncSnap.lastSyncAt !== null &&
+        syncSnap.state === "idle" &&
+        syncSnap.lastError === null;
+
+      if (
+        options?.promoteLocalIfAbsent &&
+        existing === null &&
+        authStatusRef.current.authenticated &&
+        initialSyncSucceeded &&
+        hasPersistedLocalPreferences()
+      ) {
+        const currentDefaultId = defaultProfileIdRef.current;
+        let syncedDefaultProfileId: string | null = null;
+        if (currentDefaultId) {
+          const defaultProfileRecord = await storage.getEntity(
+            "provider_profiles",
+            currentDefaultId,
+          );
+          if (!isMountedRef.current || authEpochRef.current !== epoch) {
+            return;
+          }
+          if (
+            defaultProfileRecord &&
+            defaultProfileRecord.deleted_at === null &&
+            defaultProfileRecord.sync_scope === "cloud"
+          ) {
+            syncedDefaultProfileId = defaultProfileRecord.id;
+          }
+        }
+        const localSettings = readInitialSyncedSettings(syncedDefaultProfileId);
+        syncedSettingsRef.current = localSettings;
+        setSyncedSettings(localSettings);
+        await storage.putEntity("user_settings", {
+          id: DEFAULT_USER_SETTINGS_ID,
+          settings_json: JSON.stringify(localSettings),
+        });
+        if (!isMountedRef.current || authEpochRef.current !== epoch) {
+          return;
+        }
+        if (syncEngineRef.current) {
+          await syncEngineRef.current.notifyLocalMutation();
+        } else {
+          setPendingOutboxCount(await storage.countOutbox());
+        }
+      }
+    },
+    [storage],
+  );
 
   const stopSyncEngine = useCallback(() => {
     if (syncUnsubRef.current) {
@@ -249,28 +790,87 @@ export function useCloudAndModelRuntime({
   }, []);
 
   const startSyncEngine = useCallback(
-    async (baseUrl: string, options?: { readonly triggerImmediateSync?: boolean }) => {
+    async (
+      baseUrl: string,
+      options?: {
+        readonly triggerImmediateSync?: boolean;
+        readonly expectedAuthEpoch?: number;
+        readonly expectedBaseUrl?: string;
+      },
+    ) => {
       const validated = validateAndNormalizeApiBaseUrl(baseUrl);
       if (!validated.ok) {
         stopSyncEngine();
         return;
       }
       const normalizedUrl = validated.value;
+      const isEngineContextStale = (): boolean =>
+        !isMountedRef.current ||
+        (options?.expectedAuthEpoch !== undefined &&
+          authEpochRef.current !== options.expectedAuthEpoch) ||
+        (options?.expectedBaseUrl !== undefined &&
+          apiBaseUrlRef.current !== options.expectedBaseUrl);
+
+      if (isEngineContextStale()) {
+        return;
+      }
 
       if (syncEngineRef.current && syncEngineBaseUrlRef.current !== normalizedUrl) {
         stopSyncEngine();
       }
 
       if (syncEngineRef.current) {
-        await syncEngineRef.current.resumeAfterAuth();
-        if (syncEngineRef.current) {
-          setSyncSnapshot(syncEngineRef.current.getSnapshot());
-          setPendingOutboxCount(syncEngineRef.current.getSnapshot().pendingOutboxCount);
+        const existingEngine = syncEngineRef.current;
+        await existingEngine.resumeAfterAuth();
+        if (isEngineContextStale()) {
+          if (syncEngineRef.current === existingEngine) {
+            stopSyncEngine();
+          }
+          return;
+        }
+        if (syncEngineRef.current === existingEngine) {
+          setSyncSnapshot(existingEngine.getSnapshot());
+          setPendingOutboxCount(existingEngine.getSnapshot().pendingOutboxCount);
         }
         return;
       }
 
       const crossOrigin = isCrossOriginApiBaseUrl(normalizedUrl);
+      const handleAuthRevoked = (options?: {
+        readonly clearSharedStorage?: boolean;
+        readonly stopEngine?: boolean;
+      }): void => {
+        const prev = authStatusRef.current;
+        const shouldClearShared = options?.clearSharedStorage ?? !crossOrigin;
+        const alreadyRevoked =
+          !prev.authenticated && prev.vaultSalt === null && masterKeyRef.current === null;
+        if (alreadyRevoked && !shouldClearShared) {
+          if (options?.stopEngine) {
+            stopSyncEngine();
+          }
+          return;
+        }
+        authEpochRef.current += 1;
+        const nextEpoch = authEpochRef.current;
+        probeControllerRef.current?.abort();
+        probeControllerRef.current = null;
+        if (crossOrigin) {
+          clearCrossOriginAuthToken(normalizedUrl);
+        }
+        if (options?.stopEngine) {
+          stopSyncEngine();
+        }
+        commitAuthStatus({
+          ...prev,
+          authenticated: false,
+          username: null,
+          vaultSalt: null,
+        });
+        void scheduleCachedCloudSecretsCleanup(nextEpoch, {
+          clearSharedStorage: shouldClearShared,
+        });
+      };
+
       const engine = new SyncEngine({
         storage,
         apiBaseUrl: normalizedUrl,
@@ -284,57 +884,118 @@ export function useCloudAndModelRuntime({
             }
           : {}),
         ...(fetchImpl ? { fetchImpl } : {}),
+        ...(tabSyncChannel !== undefined ? { tabSyncChannel } : {}),
         ...(syncConfig?.debounceMs !== undefined ? { debounceMs: syncConfig.debounceMs } : {}),
         ...(syncConfig?.pollIntervalMs !== undefined
           ? { pollIntervalMs: syncConfig.pollIntervalMs }
           : {}),
+        onCrossTabDataChanged: async () => {
+          await triggerRemoteDataAppliedGuarded();
+          await autoDecryptV2Profiles(masterKeyRef.current);
+          await refreshProfilesAndOutbox();
+          await reconcileUserSettingsFromStorage({ promoteLocalIfAbsent: false });
+        },
+        onCrossTabAuthChanged: async (reason: TabSyncAuthReason) => {
+          if (reason === "vault_rotated") {
+            // Advance authEpoch immediately and abort any in-flight probe so stale PBKDF2 or
+            // probe callbacks can never overwrite the newly rotated key.
+            authEpochRef.current += 1;
+            const rotationEpoch = authEpochRef.current;
+            probeControllerRef.current?.abort();
+            probeControllerRef.current = null;
+            // Immediately drop the retired in-memory master key so this tab can never encrypt
+            // with the old salt while re-probing and loading the rotated key from vault_keys.
+            masterKeyRef.current = null;
+            if (isMountedRef.current) {
+              setMasterKeyReady(false);
+            }
+            if (crossOrigin) {
+              // Cross-origin mode stores per-tab Bearer tokens in sessionStorage while sharing
+              // IndexedDB across tabs: clear ONLY this tab's Bearer token and stop its own
+              // SyncEngine so Tab A's freshly saved shared vault_keys & local_secrets stay intact.
+              clearCrossOriginAuthToken(normalizedUrl);
+              stopSyncEngine();
+            }
+            if (pendingCleanupRef.current) {
+              await pendingCleanupRef.current;
+              if (!isCurrentAuthContext(rotationEpoch, normalizedUrl)) {
+                return;
+              }
+            }
+            if (reprobeRef.current) {
+              await reprobeRef.current(normalizedUrl);
+            }
+            return;
+          }
+          handleAuthRevoked({ clearSharedStorage: true });
+        },
       });
       syncEngineRef.current = engine;
       syncEngineBaseUrlRef.current = normalizedUrl;
       setSyncSnapshot(engine.getSnapshot());
       syncUnsubRef.current = engine.subscribe((event) => {
+        if (syncEngineRef.current !== engine) {
+          return;
+        }
         setSyncSnapshot(event.snapshot);
         setPendingOutboxCount(event.snapshot.pendingOutboxCount);
         if (event.type === "state_changed" && event.nextState === "auth_required") {
-          if (crossOrigin) {
-            clearCrossOriginAuthToken(normalizedUrl);
-          }
-          setAuthStatus((prev) => (prev.authenticated ? { ...prev, authenticated: false } : prev));
+          handleAuthRevoked({ clearSharedStorage: !crossOrigin, stopEngine: crossOrigin });
         }
         if (
           (event.type === "pull_completed" && event.appliedCount > 0) ||
           event.type === "full_resync_completed" ||
           (event.type === "push_completed" && event.conflictCount > 0)
         ) {
-          void onRemoteDataAppliedRef.current().catch((err: unknown) => {
+          void triggerRemoteDataAppliedGuarded().catch((err: unknown) => {
             console.error("[useCloudAndModelRuntime] Failed to apply remote state:", err);
           });
-          void refreshProfilesAndOutbox().catch((err: unknown) => {
-            console.error("[useCloudAndModelRuntime] Failed to refresh profiles/outbox:", err);
+          void (async () => {
+            await autoDecryptV2Profiles(masterKeyRef.current);
+            await refreshProfilesAndOutbox();
+            await reconcileUserSettingsFromStorage({ promoteLocalIfAbsent: false });
+          })().catch((err: unknown) => {
+            console.error("[useCloudAndModelRuntime] Failed to refresh profiles/settings:", err);
           });
         }
       });
       await engine.start();
-      if (syncEngineRef.current !== engine) {
+      if (isEngineContextStale() || syncEngineRef.current !== engine) {
+        if (syncEngineRef.current === engine) {
+          stopSyncEngine();
+        } else {
+          engine.stop();
+        }
         return;
       }
       setSyncSnapshot(engine.getSnapshot());
       setPendingOutboxCount(engine.getSnapshot().pendingOutboxCount);
       if (options?.triggerImmediateSync) {
         await engine.syncNow();
-        if (syncEngineRef.current === engine) {
-          setSyncSnapshot(engine.getSnapshot());
-          setPendingOutboxCount(engine.getSnapshot().pendingOutboxCount);
+        if (isEngineContextStale() || syncEngineRef.current !== engine) {
+          if (syncEngineRef.current === engine) {
+            stopSyncEngine();
+          }
+          return;
         }
+        setSyncSnapshot(engine.getSnapshot());
+        setPendingOutboxCount(engine.getSnapshot().pendingOutboxCount);
       }
     },
     [
+      autoDecryptV2Profiles,
+      commitAuthStatus,
       fetchImpl,
+      isCurrentAuthContext,
+      reconcileUserSettingsFromStorage,
       refreshProfilesAndOutbox,
+      scheduleCachedCloudSecretsCleanup,
       stopSyncEngine,
       storage,
       syncConfig?.debounceMs,
       syncConfig?.pollIntervalMs,
+      tabSyncChannel,
+      triggerRemoteDataAppliedGuarded,
     ],
   );
 
@@ -385,27 +1046,91 @@ export function useCloudAndModelRuntime({
       const validated = validateAndNormalizeApiBaseUrl(baseUrl);
       if (!validated.ok) {
         stopSyncEngine();
-        if (!sameAuthStatus(authStatusRef.current, OFFLINE_AUTH_STATUS)) {
-          setAuthStatus(OFFLINE_AUTH_STATUS);
-        }
+        masterKeyRef.current = null;
+        setMasterKeyReady(false);
+        commitAuthStatus(OFFLINE_AUTH_STATUS);
         return OFFLINE_AUTH_STATUS;
       }
+      const probeEpoch = authEpochRef.current;
       const normalizedUrl = validated.value;
+      if (pendingCleanupRef.current) {
+        await pendingCleanupRef.current;
+        if (signal?.aborted || !isCurrentAuthContext(probeEpoch, normalizedUrl)) {
+          return authStatusRef.current;
+        }
+      }
       const nextStatus = await probeCloudAuthStatus(normalizedUrl, fetchImpl, signal);
-      if (signal?.aborted) {
+      if (signal?.aborted || !isCurrentAuthContext(probeEpoch, normalizedUrl)) {
         return nextStatus;
       }
-      if (!sameAuthStatus(authStatusRef.current, nextStatus)) {
-        setAuthStatus(nextStatus);
-      }
+      commitAuthStatus(nextStatus);
       if (nextStatus.reachable && nextStatus.authenticated) {
-        await startSyncEngine(normalizedUrl, { triggerImmediateSync: true });
+        if (nextStatus.vaultSalt) {
+          const loadedKey = await masterKeyStore.loadMasterKey(nextStatus.vaultSalt);
+          if (signal?.aborted || !isCurrentAuthContext(probeEpoch, normalizedUrl)) {
+            return nextStatus;
+          }
+          masterKeyRef.current = loadedKey;
+          setMasterKeyReady(loadedKey !== null);
+          if (loadedKey) {
+            await autoDecryptV2Profiles(loadedKey, probeEpoch, nextStatus.vaultSalt);
+          }
+        } else {
+          masterKeyRef.current = null;
+          setMasterKeyReady(false);
+        }
+        if (signal?.aborted || !isCurrentAuthContext(probeEpoch, normalizedUrl)) {
+          return nextStatus;
+        }
+        await startSyncEngine(normalizedUrl, {
+          triggerImmediateSync: true,
+          expectedAuthEpoch: probeEpoch,
+          expectedBaseUrl: normalizedUrl,
+        });
+        if (signal?.aborted || !isCurrentAuthContext(probeEpoch, normalizedUrl)) {
+          return nextStatus;
+        }
+        await autoDecryptV2Profiles(masterKeyRef.current, probeEpoch, nextStatus.vaultSalt);
+        if (signal?.aborted || !isCurrentAuthContext(probeEpoch, normalizedUrl)) {
+          return nextStatus;
+        }
+        await refreshProfilesAndOutbox();
+        if (signal?.aborted || !isCurrentAuthContext(probeEpoch, normalizedUrl)) {
+          return nextStatus;
+        }
+        await reconcileUserSettingsFromStorage({
+          promoteLocalIfAbsent: true,
+          expectedAuthEpoch: probeEpoch,
+        });
       } else {
         stopSyncEngine();
+        if (nextStatus.reachable) {
+          const crossOrigin = isCrossOriginApiBaseUrl(normalizedUrl);
+          if (crossOrigin) {
+            clearCrossOriginAuthToken(normalizedUrl);
+          }
+          await scheduleCachedCloudSecretsCleanup(probeEpoch, {
+            clearSharedStorage: !crossOrigin,
+          });
+        } else {
+          masterKeyRef.current = null;
+          setMasterKeyReady(false);
+        }
       }
       return nextStatus;
     },
-    [fetchImpl, startSyncEngine, stopSyncEngine],
+    [
+      autoDecryptV2Profiles,
+      commitAuthStatus,
+      fetchImpl,
+      isCurrentAuthContext,
+      masterKeyStore,
+      reconcileUserSettingsFromStorage,
+      refreshProfilesAndOutbox,
+      scheduleCachedCloudSecretsCleanup,
+      startSyncEngine,
+      stopSyncEngine,
+    ],
   );
 
   useEffect(() => {
@@ -473,6 +1198,36 @@ export function useCloudAndModelRuntime({
     }
   }, [storage]);
 
+  const updateSyncedSettings = useCallback(
+    async (patch: Partial<SyncedUserSettings>) => {
+      const next: SyncedUserSettings = {
+        ...syncedSettingsRef.current,
+        ...patch,
+      };
+      syncedSettingsRef.current = next;
+      setSyncedSettings(next);
+      const hasLocalPreferencePatch =
+        patch.theme !== undefined ||
+        patch.enablePromptCache !== undefined ||
+        patch.defaultNewWorkspaceCardKind !== undefined ||
+        patch.motionPreference !== undefined ||
+        patch.atlasFloatEnabled !== undefined;
+      if (hasLocalPreferencePatch) {
+        mirrorSyncedSettingsToLocalPreferences(next);
+      }
+      onSyncedSettingsAppliedRef.current?.(next);
+
+      if (authStatusRef.current.authenticated || syncEngineRef.current !== null) {
+        await storage.putEntity("user_settings", {
+          id: DEFAULT_USER_SETTINGS_ID,
+          settings_json: JSON.stringify(next),
+        });
+        await notifyLocalMutation();
+      }
+    },
+    [notifyLocalMutation, storage],
+  );
+
   const saveProfile = useCallback(
     async (input: SaveProviderProfileInput): Promise<{ ok: boolean; error?: string }> => {
       try {
@@ -490,7 +1245,17 @@ export function useCloudAndModelRuntime({
 
         if (input.enableE2eeSync) {
           try {
-            encryptedSecret = await encryptSecret(effectiveKey, input.e2eePassphrase);
+            const hasExplicitPassphrase = input.e2eePassphrase.trim().length > 0;
+            const currentVaultSalt = authStatusRef.current.vaultSalt;
+            if (!hasExplicitPassphrase && masterKeyRef.current && currentVaultSalt) {
+              encryptedSecret = await encryptSecretWithMasterKey(
+                effectiveKey,
+                masterKeyRef.current,
+                currentVaultSalt,
+              );
+            } else {
+              encryptedSecret = await encryptSecret(effectiveKey, input.e2eePassphrase);
+            }
             syncScope = "cloud";
           } catch (err) {
             return {
@@ -527,6 +1292,15 @@ export function useCloudAndModelRuntime({
         await refreshProfilesAndOutbox();
         if (input.setAsDefault && effectiveKey.length > 0) {
           setDefaultProfileIdState(profileId);
+          const nextCloudDefaultId = syncScope === "cloud" ? profileId : null;
+          if (syncedSettingsRef.current.defaultProfileId !== nextCloudDefaultId) {
+            await updateSyncedSettings({ defaultProfileId: nextCloudDefaultId });
+          }
+        } else if (
+          syncedSettingsRef.current.defaultProfileId === profileId &&
+          syncScope !== "cloud"
+        ) {
+          await updateSyncedSettings({ defaultProfileId: null });
         }
         await notifyLocalMutation();
         return { ok: true };
@@ -537,7 +1311,7 @@ export function useCloudAndModelRuntime({
         };
       }
     },
-    [notifyLocalMutation, refreshProfilesAndOutbox, storage],
+    [notifyLocalMutation, refreshProfilesAndOutbox, storage, updateSyncedSettings],
   );
 
   const deleteProfile = useCallback(
@@ -545,9 +1319,12 @@ export function useCloudAndModelRuntime({
       await storage.deleteEntity("provider_profiles", profileId);
       await storage.deleteLocalSecret(profileId);
       await refreshProfilesAndOutbox();
+      if (syncedSettingsRef.current.defaultProfileId === profileId) {
+        await updateSyncedSettings({ defaultProfileId: null });
+      }
       await notifyLocalMutation();
     },
-    [notifyLocalMutation, refreshProfilesAndOutbox, storage],
+    [notifyLocalMutation, refreshProfilesAndOutbox, storage, updateSyncedSettings],
   );
 
   const setDefaultProfile = useCallback(
@@ -556,6 +1333,7 @@ export function useCloudAndModelRuntime({
       void (async () => {
         try {
           const profiles = await storage.listEntities("provider_profiles");
+          const targetProfile = profiles.find((rec) => rec.id === profileId);
           for (const rec of profiles) {
             const domain = syncProviderProfileToDomain(rec);
             const shouldBeDefault = rec.id === profileId;
@@ -567,13 +1345,22 @@ export function useCloudAndModelRuntime({
             }
           }
           await refreshProfilesAndOutbox();
+          const nextCloudDefaultId =
+            targetProfile &&
+            targetProfile.deleted_at === null &&
+            targetProfile.sync_scope === "cloud"
+              ? targetProfile.id
+              : null;
+          if (syncedSettingsRef.current.defaultProfileId !== nextCloudDefaultId) {
+            await updateSyncedSettings({ defaultProfileId: nextCloudDefaultId });
+          }
           await notifyLocalMutation();
         } catch (err) {
           console.error("[useCloudAndModelRuntime] Failed to update default profile:", err);
         }
       })();
     },
-    [notifyLocalMutation, refreshProfilesAndOutbox, storage],
+    [notifyLocalMutation, refreshProfilesAndOutbox, storage, updateSyncedSettings],
   );
 
   const unlockEncryptedSecret = useCallback(
@@ -583,7 +1370,17 @@ export function useCloudAndModelRuntime({
         if (!rec?.encrypted_secret) {
           return { ok: false, error: "该配置档没有端到端加密密钥" };
         }
-        const plaintext = await decryptSecret(rec.encrypted_secret, passphrase);
+        const version = getEncryptedSecretVersion(rec.encrypted_secret);
+        let plaintext: string;
+        if (version === 2 && masterKeyRef.current) {
+          plaintext = await decryptSecretWithMasterKey(
+            rec.encrypted_secret,
+            masterKeyRef.current,
+            authStatusRef.current.vaultSalt ?? undefined,
+          );
+        } else {
+          plaintext = await decryptSecret(rec.encrypted_secret, passphrase);
+        }
         await storage.setLocalSecret(profileId, plaintext);
         await refreshProfilesAndOutbox();
         return { ok: true };
@@ -595,6 +1392,64 @@ export function useCloudAndModelRuntime({
       }
     },
     [refreshProfilesAndOutbox, storage],
+  );
+
+  const migrateLegacyVaultSecrets = useCallback(
+    async (legacyPassphrase: string): Promise<LegacyVaultMigrationResult> => {
+      const currentMasterKey = masterKeyRef.current;
+      const currentVaultSalt = authStatusRef.current.vaultSalt;
+      if (!currentMasterKey || !currentVaultSalt) {
+        return {
+          ok: false,
+          migratedCount: 0,
+          failedProfileIds: legacyVaultProfileIds,
+          error: "主密钥尚未就绪，请先重新登录",
+        };
+      }
+
+      try {
+        const rawProfiles = await storage.listEntities("provider_profiles");
+        const { migrated, failedProfileIds } = await migrateLegacyVaultSecretsWithPassphrase({
+          legacyPassphrase,
+          masterKey: currentMasterKey,
+          vaultSalt: currentVaultSalt,
+          profiles: rawProfiles,
+        });
+
+        for (const entry of migrated) {
+          const existing = await storage.getEntity("provider_profiles", entry.profileId);
+          if (existing && existing.deleted_at === null) {
+            await storage.putEntity("provider_profiles", {
+              ...existing,
+              encrypted_secret: entry.encryptedSecret,
+              sync_scope: "cloud",
+            });
+            await storage.setLocalSecret(entry.profileId, entry.plaintext);
+          }
+        }
+
+        await refreshProfilesAndOutbox();
+        if (migrated.length > 0) {
+          await notifyLocalMutation();
+        }
+        return {
+          ok: migrated.length > 0 || failedProfileIds.length === 0,
+          migratedCount: migrated.length,
+          failedProfileIds,
+          ...(migrated.length === 0 && failedProfileIds.length > 0
+            ? { error: "旧版加密口令不正确，未能解密任何配置档" }
+            : {}),
+        };
+      } catch (err) {
+        return {
+          ok: false,
+          migratedCount: 0,
+          failedProfileIds: legacyVaultProfileIds,
+          error: err instanceof Error ? err.message : "迁移旧版加密密钥失败",
+        };
+      }
+    },
+    [legacyVaultProfileIds, notifyLocalMutation, refreshProfilesAndOutbox, storage],
   );
 
   const connectOpenRouter = useCallback(
@@ -641,59 +1496,462 @@ export function useCloudAndModelRuntime({
     [onNavigate, refreshProfilesAndOutbox, storage],
   );
 
+  const finalizePostAuthVaultAndSync = useCallback(
+    async (
+      password: string,
+      vaultSalt: string | null | undefined,
+      currentBaseUrl: string,
+      epoch: number,
+      broadcastVaultRotation: boolean,
+    ) => {
+      if (!isCurrentAuthContext(epoch, currentBaseUrl)) {
+        return;
+      }
+      let derivedKey: CryptoKey | null = null;
+      if (vaultSalt) {
+        derivedKey = await deriveMasterKey(password, vaultSalt);
+        if (!isCurrentAuthContext(epoch, currentBaseUrl)) {
+          return;
+        }
+        await masterKeyStore.saveMasterKey(derivedKey, vaultSalt);
+        if (!isCurrentAuthContext(epoch, currentBaseUrl)) {
+          return;
+        }
+        masterKeyRef.current = derivedKey;
+        setMasterKeyReady(true);
+      } else {
+        masterKeyRef.current = null;
+        setMasterKeyReady(false);
+      }
+
+      await startSyncEngine(currentBaseUrl, {
+        triggerImmediateSync: true,
+        expectedAuthEpoch: epoch,
+        expectedBaseUrl: currentBaseUrl,
+      });
+      if (!isCurrentAuthContext(epoch, currentBaseUrl)) {
+        return;
+      }
+
+      if (broadcastVaultRotation && vaultSalt) {
+        syncEngineRef.current?.broadcastVaultRotated();
+      }
+
+      if (derivedKey && vaultSalt) {
+        const rawProfiles = await storage.listEntities("provider_profiles");
+        if (!isCurrentAuthContext(epoch, currentBaseUrl)) {
+          return;
+        }
+        const { upgraded, failedProfileIds } = await upgradeSamePasswordLegacySecrets({
+          password,
+          masterKey: derivedKey,
+          vaultSalt,
+          profiles: rawProfiles,
+        });
+        if (!isCurrentAuthContext(epoch, currentBaseUrl)) {
+          return;
+        }
+        for (const entry of upgraded) {
+          const existing = await storage.getEntity("provider_profiles", entry.profileId);
+          if (!isCurrentAuthContext(epoch, currentBaseUrl)) {
+            return;
+          }
+          if (existing && existing.deleted_at === null) {
+            await storage.putEntity("provider_profiles", {
+              ...existing,
+              encrypted_secret: entry.encryptedSecret,
+              sync_scope: "cloud",
+            });
+            if (!isCurrentAuthContext(epoch, currentBaseUrl)) {
+              return;
+            }
+            await storage.setLocalSecret(entry.profileId, entry.plaintext);
+          }
+        }
+        if (!isCurrentAuthContext(epoch, currentBaseUrl)) {
+          return;
+        }
+        setLegacyVaultProfileIds(failedProfileIds);
+        await autoDecryptV2Profiles(derivedKey, epoch, vaultSalt);
+        if (!isCurrentAuthContext(epoch, currentBaseUrl)) {
+          return;
+        }
+        await refreshProfilesAndOutbox();
+        if (!isCurrentAuthContext(epoch, currentBaseUrl)) {
+          return;
+        }
+        if (upgraded.length > 0) {
+          await notifyLocalMutation();
+          if (!isCurrentAuthContext(epoch, currentBaseUrl)) {
+            return;
+          }
+        }
+      }
+
+      await reconcileUserSettingsFromStorage({
+        promoteLocalIfAbsent: true,
+        expectedAuthEpoch: epoch,
+      });
+    },
+    [
+      autoDecryptV2Profiles,
+      isCurrentAuthContext,
+      masterKeyStore,
+      notifyLocalMutation,
+      reconcileUserSettingsFromStorage,
+      refreshProfilesAndOutbox,
+      startSyncEngine,
+      storage,
+    ],
+  );
+
   const handleSetupPassword = useCallback(
-    async (password: string): Promise<AuthActionResult> => {
+    async (password: string, username?: string): Promise<AuthActionResult> => {
+      authEpochRef.current += 1;
+      const epoch = authEpochRef.current;
+      probeControllerRef.current?.abort();
+      probeControllerRef.current = null;
       const currentBaseUrl = apiBaseUrlRef.current;
-      const res = await setupOwnerPassword(password, currentBaseUrl, fetchImpl);
+      const previousSalt = authStatusRef.current.vaultSalt;
+
+      if (pendingCleanupRef.current) {
+        await pendingCleanupRef.current;
+        if (!isCurrentAuthContext(epoch, currentBaseUrl)) {
+          return { ok: false, error: "操作已被更新的认证状态取消" };
+        }
+      }
+
+      const res = await setupOwnerPassword(
+        password,
+        currentBaseUrl,
+        fetchImpl,
+        username !== undefined ? { username } : undefined,
+      );
+      if (!isCurrentAuthContext(epoch, currentBaseUrl)) {
+        return res;
+      }
       if (res.ok) {
-        setAuthStatus({
+        const nextStatus: CloudAuthStatus = {
           reachable: true,
           initialized: true,
           authenticated: true,
           hasEnvPassword: false,
-        });
-        await startSyncEngine(currentBaseUrl, { triggerImmediateSync: true });
+          hasUsername: res.hasUsername ?? Boolean(username && username.trim().length > 0),
+          username: res.username ?? (username?.trim() || null),
+          vaultSalt: res.vaultSalt ?? null,
+        };
+        commitAuthStatus(nextStatus);
+        await finalizePostAuthVaultAndSync(
+          password,
+          nextStatus.vaultSalt,
+          currentBaseUrl,
+          epoch,
+          Boolean(nextStatus.vaultSalt && nextStatus.vaultSalt !== previousSalt),
+        );
       }
       return res;
     },
-    [fetchImpl, startSyncEngine],
+    [commitAuthStatus, fetchImpl, finalizePostAuthVaultAndSync, isCurrentAuthContext],
   );
 
   const handleLogin = useCallback(
-    async (password: string): Promise<AuthActionResult> => {
+    async (password: string, username?: string): Promise<AuthActionResult> => {
+      authEpochRef.current += 1;
+      const epoch = authEpochRef.current;
+      probeControllerRef.current?.abort();
+      probeControllerRef.current = null;
       const currentBaseUrl = apiBaseUrlRef.current;
-      const res = await loginOwnerPassword(password, currentBaseUrl, fetchImpl);
+      const previousSalt = authStatusRef.current.vaultSalt;
+
+      if (pendingCleanupRef.current) {
+        await pendingCleanupRef.current;
+        if (!isCurrentAuthContext(epoch, currentBaseUrl)) {
+          return { ok: false, error: "操作已被更新的认证状态取消" };
+        }
+      }
+
+      const res = await loginOwnerPassword(
+        password,
+        currentBaseUrl,
+        fetchImpl,
+        username !== undefined ? { username } : undefined,
+      );
+      if (!isCurrentAuthContext(epoch, currentBaseUrl)) {
+        return res;
+      }
       if (res.ok) {
-        setAuthStatus((prev) => ({
+        const prev = authStatusRef.current;
+        const nextStatus: CloudAuthStatus = {
           ...prev,
           reachable: true,
           initialized: true,
           authenticated: true,
-        }));
-        await startSyncEngine(currentBaseUrl, { triggerImmediateSync: true });
+          hasUsername: res.hasUsername ?? prev.hasUsername,
+          username: res.username !== undefined ? res.username : prev.username,
+          vaultSalt: res.vaultSalt !== undefined ? res.vaultSalt : prev.vaultSalt,
+        };
+        commitAuthStatus(nextStatus);
+        await finalizePostAuthVaultAndSync(
+          password,
+          nextStatus.vaultSalt,
+          currentBaseUrl,
+          epoch,
+          Boolean(nextStatus.vaultSalt && nextStatus.vaultSalt !== previousSalt),
+        );
       }
       return res;
     },
-    [fetchImpl, startSyncEngine],
+    [commitAuthStatus, fetchImpl, finalizePostAuthVaultAndSync, isCurrentAuthContext],
+  );
+
+  const handleSetUsername = useCallback(
+    async (username: string, currentPassword?: string): Promise<AuthActionResult> => {
+      authEpochRef.current += 1;
+      const epoch = authEpochRef.current;
+      probeControllerRef.current?.abort();
+      probeControllerRef.current = null;
+      const currentBaseUrl = apiBaseUrlRef.current;
+      const res = await setOwnerUsername(username, currentPassword, currentBaseUrl, fetchImpl);
+      if (!isCurrentAuthContext(epoch, currentBaseUrl)) {
+        return res;
+      }
+      if (res.ok) {
+        commitAuthStatus({
+          ...authStatusRef.current,
+          hasUsername: true,
+          username: res.username ?? username.trim(),
+        });
+      }
+      return res;
+    },
+    [commitAuthStatus, fetchImpl, isCurrentAuthContext],
   );
 
   const handleLogout = useCallback(async () => {
     const currentBaseUrl = apiBaseUrlRef.current;
+    // Immediately invalidate any in-flight startup probe / login / auto-decrypt / settings reconcile.
+    authEpochRef.current += 1;
+    const epoch = authEpochRef.current;
+    probeControllerRef.current?.abort();
+    probeControllerRef.current = null;
+    syncEngineRef.current?.broadcastAuthChanged("logged_out");
+    stopSyncEngine();
+    masterKeyRef.current = null;
+    setMasterKeyReady(false);
+    commitAuthStatus({
+      ...authStatusRef.current,
+      authenticated: false,
+      username: null,
+      vaultSalt: null,
+    });
     try {
       await logoutOwnerSession(currentBaseUrl, fetchImpl);
     } finally {
-      clearCrossOriginAuthToken(currentBaseUrl);
-      stopSyncEngine();
-      setAuthStatus((prev) => ({ ...prev, authenticated: false }));
+      if (authEpochRef.current === epoch && apiBaseUrlRef.current === currentBaseUrl) {
+        clearCrossOriginAuthToken(currentBaseUrl);
+        await scheduleCachedCloudSecretsCleanup(epoch);
+      }
     }
-  }, [fetchImpl, stopSyncEngine]);
+  }, [commitAuthStatus, fetchImpl, scheduleCachedCloudSecretsCleanup, stopSyncEngine]);
 
   const handleChangePassword = useCallback(
     async (currentPassword: string, newPassword: string): Promise<AuthActionResult> => {
+      authEpochRef.current += 1;
+      const epoch = authEpochRef.current;
+      probeControllerRef.current?.abort();
+      probeControllerRef.current = null;
       const currentBaseUrl = apiBaseUrlRef.current;
-      return await changeOwnerPassword(currentPassword, newPassword, currentBaseUrl, fetchImpl);
+
+      // Flush local persistence & align local provider_profiles with D1 BEFORE re-encrypting.
+      if (onFlushPendingPersistenceRef.current) {
+        await onFlushPendingPersistenceRef.current().catch(() => {});
+        if (!isCurrentAuthContext(epoch, currentBaseUrl)) {
+          return { ok: false, error: "操作已被更新的认证状态取消" };
+        }
+      }
+      if (syncEngineRef.current) {
+        await syncEngineRef.current.flushNow();
+        if (!isCurrentAuthContext(epoch, currentBaseUrl)) {
+          return { ok: false, error: "操作已被更新的认证状态取消" };
+        }
+        await syncEngineRef.current.syncNow();
+        if (!isCurrentAuthContext(epoch, currentBaseUrl)) {
+          return { ok: false, error: "操作已被更新的认证状态取消" };
+        }
+        const preRotationSnap = syncEngineRef.current.getSnapshot();
+        if (preRotationSnap.state === "auth_required") {
+          return { ok: false, error: "登录会话已失效，请重新登录后再修改密码" };
+        }
+        if (
+          preRotationSnap.state === "offline" ||
+          preRotationSnap.state === "backoff" ||
+          preRotationSnap.lastError !== null
+        ) {
+          return {
+            ok: false,
+            error: "云端同步尚未完成或存在同步异常，请先完成同步后再修改密码",
+          };
+        }
+      }
+      const pendingOutboxBeforeRotation = await storage.listOutbox();
+      if (!isCurrentAuthContext(epoch, currentBaseUrl)) {
+        return { ok: false, error: "操作已被更新的认证状态取消" };
+      }
+      if (pendingOutboxBeforeRotation.some((entry) => entry.entity === "provider_profiles")) {
+        return {
+          ok: false,
+          error: "仍有未同步到云端的模型配置变更，请先完成同步后再修改密码",
+        };
+      }
+
+      const rawProfiles = await storage.listEntities("provider_profiles");
+      if (!isCurrentAuthContext(epoch, currentBaseUrl)) {
+        return { ok: false, error: "操作已被更新的认证状态取消" };
+      }
+      const hasActiveV2Profiles = rawProfiles.some(
+        (rec) => rec.deleted_at === null && getEncryptedSecretVersion(rec.encrypted_secret) === 2,
+      );
+
+      let prepared: Awaited<ReturnType<typeof prepareAtomicPasswordChangeReencryption>> | null =
+        null;
+      if (hasActiveV2Profiles || masterKeyRef.current !== null) {
+        try {
+          prepared = await prepareAtomicPasswordChangeReencryption({
+            currentMasterKey: masterKeyRef.current,
+            ...(authStatusRef.current.vaultSalt
+              ? { currentVaultSalt: authStatusRef.current.vaultSalt }
+              : {}),
+            newPassword,
+            profiles: rawProfiles,
+          });
+        } catch (err) {
+          return {
+            ok: false,
+            error:
+              err instanceof Error
+                ? err.message
+                : "无法解密现有云端模型密钥，已中止修改密码以防丢失密钥",
+          };
+        }
+      }
+      if (!isCurrentAuthContext(epoch, currentBaseUrl)) {
+        return { ok: false, error: "操作已被更新的认证状态取消" };
+      }
+
+      const res = await changeOwnerPassword(
+        currentPassword,
+        newPassword,
+        currentBaseUrl,
+        fetchImpl,
+        prepared
+          ? {
+              newVaultSalt: prepared.newVaultSalt,
+              reencryptedSecrets: prepared.reencryptedSecrets,
+            }
+          : undefined,
+      );
+      if (!isCurrentAuthContext(epoch, currentBaseUrl)) {
+        return res;
+      }
+
+      if (res.ok) {
+        const resolvedSalt = res.vaultSalt ?? prepared?.newVaultSalt ?? null;
+        let nextKey: CryptoKey | null = null;
+        if (resolvedSalt) {
+          nextKey =
+            prepared && prepared.newVaultSalt === resolvedSalt
+              ? prepared.nextMasterKey
+              : await deriveMasterKey(newPassword, resolvedSalt);
+          if (!isCurrentAuthContext(epoch, currentBaseUrl)) {
+            return res;
+          }
+        }
+
+        // Align local IDB provider_profiles directly with the newly re-encrypted v2 ciphertexts
+        // (skipOutbox: true) and remove any stale provider_profiles outbox entries so an old-salt
+        // outbox op can NEVER push after vault rotation.
+        if (prepared && prepared.reencryptedSecrets.length > 0) {
+          const rotatedProfileIds = new Set<string>();
+          for (const entry of prepared.reencryptedSecrets) {
+            rotatedProfileIds.add(entry.profileId);
+            const existing = await storage.getEntity("provider_profiles", entry.profileId);
+            if (!isCurrentAuthContext(epoch, currentBaseUrl)) {
+              return res;
+            }
+            if (existing && existing.deleted_at === null) {
+              await storage.putEntity(
+                "provider_profiles",
+                {
+                  ...existing,
+                  encrypted_secret: entry.encryptedSecret,
+                  ...(res.serverSeq !== undefined ? { seq: res.serverSeq } : {}),
+                },
+                {
+                  skipOutbox: true,
+                  now: existing.updated_at + 1,
+                },
+              );
+            }
+          }
+
+          const outboxEntries = await storage.listOutbox();
+          if (!isCurrentAuthContext(epoch, currentBaseUrl)) {
+            return res;
+          }
+          const staleAcks: OutboxAck[] = outboxEntries
+            .filter(
+              (entry) => entry.entity === "provider_profiles" && rotatedProfileIds.has(entry.id),
+            )
+            .map((entry) => ({
+              opId: entry.opId,
+              entity: entry.entity,
+              id: entry.id,
+              updatedAt: entry.updatedAt,
+              clientRev: entry.clientRev,
+            }));
+          if (staleAcks.length > 0) {
+            await storage.acknowledgeOutboxEntries(staleAcks);
+            if (!isCurrentAuthContext(epoch, currentBaseUrl)) {
+              return res;
+            }
+          }
+        }
+
+        if (resolvedSalt && nextKey) {
+          await masterKeyStore.saveMasterKey(nextKey, resolvedSalt);
+          if (!isCurrentAuthContext(epoch, currentBaseUrl)) {
+            return res;
+          }
+          masterKeyRef.current = nextKey;
+          setMasterKeyReady(true);
+        }
+        commitAuthStatus({
+          ...authStatusRef.current,
+          vaultSalt: resolvedSalt,
+        });
+
+        // Notify sibling tabs so they reload the rotated master key instead of using the retired key.
+        syncEngineRef.current?.broadcastVaultRotated();
+
+        await refreshProfilesAndOutbox();
+        if (!isCurrentAuthContext(epoch, currentBaseUrl)) {
+          return res;
+        }
+        if (syncEngineRef.current) {
+          await syncEngineRef.current.syncNow();
+        }
+      }
+
+      return res;
     },
-    [fetchImpl],
+    [
+      commitAuthStatus,
+      fetchImpl,
+      isCurrentAuthContext,
+      masterKeyStore,
+      refreshProfilesAndOutbox,
+      storage,
+    ],
   );
 
   const handleSyncNow = useCallback(async (): Promise<SyncNowResult> => {
@@ -733,22 +1991,38 @@ export function useCloudAndModelRuntime({
         return { ok: false, error: validated.error };
       }
       if (validated.value !== apiBaseUrlRef.current) {
+        authEpochRef.current += 1;
+        const epoch = authEpochRef.current;
+        probeControllerRef.current?.abort();
+        probeControllerRef.current = null;
         stopSyncEngine();
+        commitAuthStatus(OFFLINE_AUTH_STATUS);
+        void scheduleCachedCloudSecretsCleanup(epoch);
         apiBaseUrlRef.current = validated.value;
         setApiBaseUrlState(validated.value);
       }
       return { ok: true, value: validated.value };
     },
-    [stopSyncEngine],
+    [commitAuthStatus, scheduleCachedCloudSecretsCleanup, stopSyncEngine],
   );
 
   const handleReprobe = useCallback(
     async (overrideBaseUrl?: string): Promise<CloudAuthStatus> => {
       const targetUrl = overrideBaseUrl !== undefined ? overrideBaseUrl : apiBaseUrlRef.current;
+      const validatedTarget = validateAndNormalizeApiBaseUrl(targetUrl);
+      const expectedBaseUrl = validatedTarget.ok ? validatedTarget.value : apiBaseUrlRef.current;
+      authEpochRef.current += 1;
+      const epoch = authEpochRef.current;
       probeControllerRef.current?.abort();
       const controller = new AbortController();
       probeControllerRef.current = controller;
       try {
+        if (pendingCleanupRef.current) {
+          await pendingCleanupRef.current;
+          if (controller.signal.aborted || !isCurrentAuthContext(epoch, expectedBaseUrl)) {
+            return authStatusRef.current;
+          }
+        }
         return await probeAndMaybeStartSync(targetUrl, controller.signal);
       } finally {
         if (probeControllerRef.current === controller) {
@@ -756,8 +2030,9 @@ export function useCloudAndModelRuntime({
         }
       }
     },
-    [probeAndMaybeStartSync],
+    [isCurrentAuthContext, probeAndMaybeStartSync],
   );
+  reprobeRef.current = handleReprobe;
 
   const activeProfile = useMemo(() => {
     if (!defaultProfileId) {
@@ -784,6 +2059,18 @@ export function useCloudAndModelRuntime({
     apiBaseUrl,
     setApiBaseUrl,
     authStatus,
+    username: authStatus.username,
+    hasUsername: authStatus.hasUsername,
+    vaultSalt: authStatus.vaultSalt,
+    masterKeyReady,
+    legacyVaultProfileIds,
+    syncedSettings,
+    updateSyncedSettings,
+    busyIds,
+    deferredHydrationIds,
+    markEntityBusy,
+    releaseEntityBusy,
+    flushDeferredHydration,
     syncSnapshot,
     pendingOutboxCount,
     providerProfiles,
@@ -800,11 +2087,15 @@ export function useCloudAndModelRuntime({
     deleteProfile,
     setDefaultProfile,
     unlockEncryptedSecret,
+    migrateLegacyVaultSecrets,
     connectOpenRouter,
     handleSetupPassword,
     handleLogin,
+    handleSetUsername,
+    setUsername: handleSetUsername,
     handleLogout,
     handleChangePassword,
+    changePassword: handleChangePassword,
     handleSyncNow,
     handleReprobe,
   };

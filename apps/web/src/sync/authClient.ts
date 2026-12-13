@@ -3,11 +3,30 @@ export interface CloudAuthStatus {
   readonly initialized: boolean;
   readonly authenticated: boolean;
   readonly hasEnvPassword: boolean;
+  readonly hasUsername: boolean;
+  readonly username: string | null;
+  readonly vaultSalt: string | null;
 }
 
 export interface AuthActionResult {
   readonly ok: boolean;
   readonly error?: string;
+  readonly expiresAt?: number;
+  readonly hasUsername?: boolean;
+  readonly username?: string | null;
+  readonly vaultSalt?: string | null;
+  readonly reencryptedCount?: number;
+  readonly serverSeq?: number;
+}
+
+export interface ReencryptedSecretPayload {
+  readonly profileId: string;
+  readonly encryptedSecret: string;
+}
+
+export interface ChangePasswordAuthOptions {
+  readonly newVaultSalt?: string;
+  readonly reencryptedSecrets?: readonly ReencryptedSecretPayload[];
 }
 
 export type ApiBaseUrlValidationResult =
@@ -16,6 +35,16 @@ export type ApiBaseUrlValidationResult =
 
 const CROSS_ORIGIN_TOKEN_STORAGE_KEY = "adhd_brainstorm_worker_tokens_v1";
 const crossOriginTokens = new Map<string, string>();
+
+const UNREACHABLE_AUTH_STATUS: CloudAuthStatus = {
+  reachable: false,
+  initialized: false,
+  authenticated: false,
+  hasEnvPassword: false,
+  hasUsername: false,
+  username: null,
+  vaultSalt: null,
+};
 
 function isLoopbackHostname(hostname: string): boolean {
   const normalized = hostname.toLowerCase();
@@ -205,6 +234,29 @@ function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+function extractActionPayloadFields(
+  parsed: Record<string, unknown>,
+): Omit<AuthActionResult, "ok" | "error"> {
+  return {
+    ...(typeof parsed.expiresAt === "number" && Number.isFinite(parsed.expiresAt)
+      ? { expiresAt: parsed.expiresAt }
+      : {}),
+    ...(typeof parsed.hasUsername === "boolean" ? { hasUsername: parsed.hasUsername } : {}),
+    ...(parsed.username === null || typeof parsed.username === "string"
+      ? { username: parsed.username }
+      : {}),
+    ...(parsed.vaultSalt === null || typeof parsed.vaultSalt === "string"
+      ? { vaultSalt: parsed.vaultSalt }
+      : {}),
+    ...(typeof parsed.reencryptedCount === "number" && Number.isFinite(parsed.reencryptedCount)
+      ? { reencryptedCount: parsed.reencryptedCount }
+      : {}),
+    ...(typeof parsed.serverSeq === "number" && Number.isFinite(parsed.serverSeq)
+      ? { serverSeq: parsed.serverSeq }
+      : {}),
+  };
+}
+
 /**
  * Lightweight silent probe against `GET /api/auth/status`.
  * Never throws and cleanly reports `{ reachable: false }` when running in static preview / offline.
@@ -216,12 +268,12 @@ export async function probeCloudAuthStatus(
 ): Promise<CloudAuthStatus> {
   const fetcher = resolveFetch(fetchImpl);
   if (!fetcher) {
-    return { reachable: false, initialized: false, authenticated: false, hasEnvPassword: false };
+    return UNREACHABLE_AUTH_STATUS;
   }
 
   const validated = validateAndNormalizeApiBaseUrl(apiBaseUrl);
   if (!validated.ok) {
-    return { reachable: false, initialized: false, authenticated: false, hasEnvPassword: false };
+    return UNREACHABLE_AUTH_STATUS;
   }
 
   const baseUrl = validated.value;
@@ -241,11 +293,11 @@ export async function probeCloudAuthStatus(
       ...(signal ? { signal } : {}),
     });
     if (!response.ok) {
-      return { reachable: false, initialized: false, authenticated: false, hasEnvPassword: false };
+      return UNREACHABLE_AUTH_STATUS;
     }
     const contentType = response.headers.get("content-type") ?? "";
     if (!contentType.toLowerCase().includes("application/json")) {
-      return { reachable: false, initialized: false, authenticated: false, hasEnvPassword: false };
+      return UNREACHABLE_AUTH_STATUS;
     }
     const parsed: unknown = await response.json();
     if (
@@ -253,19 +305,29 @@ export async function probeCloudAuthStatus(
       typeof parsed.initialized !== "boolean" ||
       typeof parsed.authenticated !== "boolean"
     ) {
-      return { reachable: false, initialized: false, authenticated: false, hasEnvPassword: false };
+      return UNREACHABLE_AUTH_STATUS;
     }
     if (crossOrigin && !parsed.authenticated && bearerToken) {
       clearCrossOriginAuthToken(baseUrl);
     }
+    const authenticated = parsed.authenticated;
     return {
       reachable: true,
       initialized: parsed.initialized,
-      authenticated: parsed.authenticated,
+      authenticated,
       hasEnvPassword: parsed.hasEnvPassword === true,
+      hasUsername: parsed.hasUsername === true,
+      username:
+        authenticated && typeof parsed.username === "string" && parsed.username.length > 0
+          ? parsed.username
+          : null,
+      vaultSalt:
+        authenticated && typeof parsed.vaultSalt === "string" && parsed.vaultSalt.length > 0
+          ? parsed.vaultSalt
+          : null,
     };
   } catch {
-    return { reachable: false, initialized: false, authenticated: false, hasEnvPassword: false };
+    return UNREACHABLE_AUTH_STATUS;
   }
 }
 
@@ -315,20 +377,23 @@ async function postAuthJson(
       ...(effectiveBody !== null ? { body: JSON.stringify(effectiveBody) } : {}),
     });
     if (response.ok) {
+      let parsed: unknown = null;
+      let parseFailed = false;
+      try {
+        parsed = await response.json();
+      } catch {
+        parseFailed = true;
+      }
+
       if (crossOrigin && options?.clearTokenOnSuccess) {
         clearCrossOriginAuthToken(baseUrl);
       } else if (crossOrigin && options?.includeDesktopClientOnCrossOrigin) {
-        let parsed: unknown = null;
-        try {
-          parsed = await response.json();
-        } catch {
-          return {
-            ok: false,
-            error:
-              "云端 Worker 未返回有效的跨源会话令牌（token），请检查 Worker 版本与 ALLOWED_ORIGINS 配置",
-          };
-        }
-        if (!isPlainRecord(parsed) || typeof parsed.token !== "string" || !parsed.token.trim()) {
+        if (
+          parseFailed ||
+          !isPlainRecord(parsed) ||
+          typeof parsed.token !== "string" ||
+          !parsed.token.trim()
+        ) {
           return {
             ok: false,
             error:
@@ -337,7 +402,9 @@ async function postAuthJson(
         }
         setCrossOriginAuthToken(baseUrl, parsed.token.trim());
       }
-      return { ok: true };
+
+      const fields = isPlainRecord(parsed) ? extractActionPayloadFields(parsed) : {};
+      return { ok: true, ...fields };
     }
     let detail = `请求失败 (HTTP ${response.status})`;
     try {
@@ -358,8 +425,13 @@ export function setupOwnerPassword(
   password: string,
   apiBaseUrl?: string,
   fetchImpl?: typeof fetch,
+  options?: { readonly username?: string },
 ): Promise<AuthActionResult> {
-  return postAuthJson("/api/auth/setup", { password }, apiBaseUrl, fetchImpl, {
+  const payload: Record<string, unknown> = { password };
+  if (options?.username !== undefined) {
+    payload.username = options.username;
+  }
+  return postAuthJson("/api/auth/setup", payload, apiBaseUrl, fetchImpl, {
     includeDesktopClientOnCrossOrigin: true,
   });
 }
@@ -368,10 +440,28 @@ export function loginOwnerPassword(
   password: string,
   apiBaseUrl?: string,
   fetchImpl?: typeof fetch,
+  options?: { readonly username?: string },
 ): Promise<AuthActionResult> {
-  return postAuthJson("/api/auth/login", { password }, apiBaseUrl, fetchImpl, {
+  const payload: Record<string, unknown> = { password };
+  if (options?.username !== undefined) {
+    payload.username = options.username;
+  }
+  return postAuthJson("/api/auth/login", payload, apiBaseUrl, fetchImpl, {
     includeDesktopClientOnCrossOrigin: true,
   });
+}
+
+export function setOwnerUsername(
+  username: string,
+  currentPassword?: string,
+  apiBaseUrl?: string,
+  fetchImpl?: typeof fetch,
+): Promise<AuthActionResult> {
+  const payload: Record<string, unknown> = { username };
+  if (currentPassword !== undefined) {
+    payload.currentPassword = currentPassword;
+  }
+  return postAuthJson("/api/auth/set-username", payload, apiBaseUrl, fetchImpl);
 }
 
 export function logoutOwnerSession(
@@ -388,14 +478,16 @@ export function changeOwnerPassword(
   newPassword: string,
   apiBaseUrl?: string,
   fetchImpl?: typeof fetch,
+  options?: ChangePasswordAuthOptions,
 ): Promise<AuthActionResult> {
-  return postAuthJson(
-    "/api/auth/change-password",
-    { currentPassword, newPassword },
-    apiBaseUrl,
-    fetchImpl,
-    {
-      includeDesktopClientOnCrossOrigin: true,
-    },
-  );
+  const payload: Record<string, unknown> = { currentPassword, newPassword };
+  if (options?.newVaultSalt !== undefined) {
+    payload.newVaultSalt = options.newVaultSalt;
+  }
+  if (options?.reencryptedSecrets !== undefined) {
+    payload.reencryptedSecrets = options.reencryptedSecrets;
+  }
+  return postAuthJson("/api/auth/change-password", payload, apiBaseUrl, fetchImpl, {
+    includeDesktopClientOnCrossOrigin: true,
+  });
 }
