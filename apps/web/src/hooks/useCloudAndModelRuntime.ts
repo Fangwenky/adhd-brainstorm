@@ -1089,10 +1089,18 @@ export function useCloudAndModelRuntime({
     const coordinator = new StreamCoordinator({
       storage,
       getProxyUrl: () => {
-        const currentBaseUrl = apiBaseUrlRef.current;
-        return currentBaseUrl
-          ? `${currentBaseUrl}${DEFAULT_WORKER_PROXY_PATH}`
-          : DEFAULT_WORKER_PROXY_PATH;
+        const currentBaseUrl = apiBaseUrlRef.current.trim();
+        if (currentBaseUrl.length > 0) {
+          return `${currentBaseUrl}${DEFAULT_WORKER_PROXY_PATH}`;
+        }
+        if (
+          typeof window === "undefined" ||
+          window.location?.protocol === "http:" ||
+          window.location?.protocol === "https:"
+        ) {
+          return DEFAULT_WORKER_PROXY_PATH;
+        }
+        return undefined;
       },
       getAuthToken: () => getCrossOriginAuthToken(apiBaseUrlRef.current),
       getEnablePromptCache: () =>

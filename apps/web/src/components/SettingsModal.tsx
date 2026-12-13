@@ -357,6 +357,7 @@ export const SettingsModal = memo(function SettingsModal({
                 defaultProfileId={defaultProfileId}
                 localSecretProfileIds={localSecretProfileIds}
                 statusNotice={statusNotice}
+                cloudProxyAvailable={authStatus.reachable && authStatus.authenticated}
                 masterKeyReady={masterKeyReady}
                 legacyVaultProfileIds={legacyVaultProfileIds}
                 enablePromptCache={enablePromptCache}

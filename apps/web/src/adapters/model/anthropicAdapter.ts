@@ -149,7 +149,10 @@ export class AnthropicAdapter implements ModelAdapter {
       body.temperature = req.temperature;
     }
 
-    const fetched = await executeStreamingFetch({
+    const sentPromptCachePayload =
+      enablePromptCache && (systemParts.length > 0 || cacheBreakpointIdx >= 0);
+
+    let fetched = await executeStreamingFetch({
       targetUrl,
       headers,
       body,
@@ -157,6 +160,51 @@ export class AnthropicAdapter implements ModelAdapter {
       signal: req.signal,
       secretsToRedact: secrets,
     });
+
+    // Anthropic-compatible gateways (e.g. MiniMax) may reject `cache_control` or block-array
+    // `system` with HTTP 400 / 422. Retry ONCE cleanly with plain-string `system` and zero
+    // `cache_control` fields across both direct and Worker proxy paths.
+    if (
+      !fetched.ok &&
+      sentPromptCachePayload &&
+      (fetched.httpStatus === 400 || fetched.httpStatus === 422) &&
+      !req.signal.aborted
+    ) {
+      const compatBody: Record<string, unknown> = {
+        model,
+        messages: mergedMessages,
+        max_tokens: req.maxTokens ?? configuredMaxTokens,
+        stream: true,
+      };
+      if (systemParts.length > 0) {
+        compatBody.system = systemParts.join("\n\n");
+      }
+      if (req.temperature !== undefined) {
+        compatBody.temperature = req.temperature;
+      }
+      const retryRuntime: AdapterRuntimeContext =
+        fetched.usedProxy &&
+        runtime.profile.config.useProxy !== true &&
+        typeof runtime.fallbackProxyUrl === "string" &&
+        runtime.fallbackProxyUrl.trim().length > 0
+          ? {
+              ...runtime,
+              profile: {
+                ...runtime.profile,
+                config: { ...runtime.profile.config, useProxy: true },
+              },
+              proxyUrl: runtime.fallbackProxyUrl.trim(),
+            }
+          : runtime;
+      fetched = await executeStreamingFetch({
+        targetUrl,
+        headers,
+        body: compatBody,
+        runtime: retryRuntime,
+        signal: req.signal,
+        secretsToRedact: secrets,
+      });
+    }
 
     if (!fetched.ok) {
       yield fetched.errorChunk;

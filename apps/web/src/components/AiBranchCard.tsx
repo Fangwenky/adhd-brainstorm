@@ -16,6 +16,7 @@ import {
   useState,
 } from "react";
 import { isNonDraggableControlTarget } from "../canvas/interactionStateMachine.js";
+import { CardQuickDeleteButton } from "./CardQuickDeleteButton.js";
 import { SafeMarkdown } from "./SafeMarkdown.js";
 
 export interface AnchorLinkTarget {
@@ -62,6 +63,7 @@ export interface AiBranchCardProps {
   readonly onResendPrompt?: (nodeId: string, prompt: string) => void;
   readonly onForkEditedPrompt?: (nodeId: string, prompt: string) => void;
   readonly onDeleteNode?: (nodeId: string) => void;
+  readonly quickDeleteHidden?: boolean;
   readonly menuCloseSeq?: number;
   readonly onMenuOpenChange?: (nodeId: string, open: boolean) => void;
   readonly onRegisterElement: (nodeId: string, element: HTMLDivElement | null) => void;
@@ -125,6 +127,7 @@ export const AiBranchCard = memo(function AiBranchCard({
   onResendPrompt,
   onForkEditedPrompt,
   onDeleteNode,
+  quickDeleteHidden = false,
   menuCloseSeq = 0,
   onMenuOpenChange,
   onRegisterElement,
@@ -556,6 +559,13 @@ export const AiBranchCard = memo(function AiBranchCard({
       }}
       onFocus={() => onSelect(node.id)}
     >
+      {onDeleteNode && !editing && !dragging && !quickDeleteHidden ? (
+        <CardQuickDeleteButton
+          targetId={node.id}
+          ariaLabel="删除卡片"
+          onDelete={() => onDeleteNode(node.id)}
+        />
+      ) : null}
       <div className="card__full">
         <div
           className="card__meta"

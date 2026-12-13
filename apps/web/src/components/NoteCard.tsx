@@ -17,6 +17,7 @@ import {
 import { isNonDraggableControlTarget } from "../canvas/interactionStateMachine.js";
 import { exportDocumentToMarkdown } from "../export/markdownExport.js";
 import type { AnchorLinkTarget } from "./AiBranchCard.js";
+import { CardQuickDeleteButton } from "./CardQuickDeleteButton.js";
 import { SafeMarkdown } from "./SafeMarkdown.js";
 import {
   UnifiedMarkdownEditor,
@@ -41,6 +42,7 @@ export interface NoteCardProps {
   readonly onHighlightEdge?: (targetNodeId: string | null) => void;
   readonly onUpdateNote: (nodeId: string, patch: { title?: string; content?: string }) => void;
   readonly onDeleteNode?: (nodeId: string) => void;
+  readonly quickDeleteHidden?: boolean;
   readonly menuCloseSeq?: number;
   readonly onMenuOpenChange?: (nodeId: string, open: boolean) => void;
   readonly onRegisterEditorFlush?: (nodeId: string, flush: (() => void) | null) => void;
@@ -78,6 +80,7 @@ export const NoteCard = memo(function NoteCard({
   onHighlightEdge,
   onUpdateNote,
   onDeleteNode,
+  quickDeleteHidden = false,
   menuCloseSeq = 0,
   onMenuOpenChange,
   onRegisterEditorFlush,
@@ -253,6 +256,13 @@ export const NoteCard = memo(function NoteCard({
       }}
       onFocus={() => onSelect(node.id)}
     >
+      {onDeleteNode && !editing && !dragging && !quickDeleteHidden ? (
+        <CardQuickDeleteButton
+          targetId={node.id}
+          ariaLabel="删除卡片"
+          onDelete={() => onDeleteNode(node.id)}
+        />
+      ) : null}
       <div className="card__full">
         <div
           className="note__drag-bar"

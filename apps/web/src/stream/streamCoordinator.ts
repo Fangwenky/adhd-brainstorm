@@ -1165,16 +1165,17 @@ export class StreamCoordinator {
         signal: job.controller.signal,
       };
 
-      const proxyUrl =
-        profileDomain.config.useProxy === true
-          ? this.#resolveProxyUrl(job.input.proxyUrl)
-          : undefined;
+      const resolvedProxyUrl = this.#resolveProxyUrl(job.input.proxyUrl);
+      const proxyUrl = profileDomain.config.useProxy === true ? resolvedProxyUrl : undefined;
+      const fallbackProxyUrl =
+        profileDomain.config.useProxy !== true ? resolvedProxyUrl : undefined;
       const authToken = this.#resolveAuthToken();
       resolvedAuthToken = authToken ?? null;
       const runtime: AdapterRuntimeContext = {
         profile: profileDomain,
         resolveSecret: trackedResolveSecret,
         ...(proxyUrl !== undefined ? { proxyUrl } : {}),
+        ...(fallbackProxyUrl !== undefined ? { fallbackProxyUrl } : {}),
         ...(authToken !== undefined ? { authToken } : {}),
         ...(this.#fetchImpl !== undefined ? { fetchImpl: this.#fetchImpl } : {}),
       };

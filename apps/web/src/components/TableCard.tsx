@@ -24,6 +24,8 @@ import {
   useState,
 } from "react";
 import { generateStorageId } from "../adapters/storage.js";
+import { isNonDraggableControlTarget } from "../canvas/interactionStateMachine.js";
+import { CardQuickDeleteButton } from "./CardQuickDeleteButton.js";
 import {
   UnifiedMarkdownEditor,
   type UnifiedMarkdownEditorHandle,
@@ -52,6 +54,7 @@ export interface TableCardProps {
   readonly onGenerateTableWithAi?: (nodeId: string, prompt: string) => void;
   readonly onAbortTableStream?: (nodeId: string) => void;
   readonly onDeleteNode?: (nodeId: string) => void;
+  readonly quickDeleteHidden?: boolean;
   readonly menuCloseSeq?: number;
   readonly onMenuOpenChange?: (nodeId: string, open: boolean) => void;
   readonly onRegisterEditorFlush?: (nodeId: string, flush: (() => void) | null) => void;
@@ -115,6 +118,7 @@ export const TableCard = memo(function TableCard({
   onGenerateTableWithAi,
   onAbortTableStream,
   onDeleteNode,
+  quickDeleteHidden = false,
   menuCloseSeq = 0,
   onMenuOpenChange,
   onRegisterEditorFlush,
@@ -585,7 +589,7 @@ export const TableCard = memo(function TableCard({
       onMouseLeave={() => onHoverChange(node.id, false)}
       onPointerDown={(e) => {
         onSelect(node.id);
-        if (!editing) {
+        if (!editing && !isNonDraggableControlTarget(e.target as Element | null, false)) {
           onDragStart(node.id, e);
         }
       }}
@@ -604,6 +608,13 @@ export const TableCard = memo(function TableCard({
       }}
       onFocus={() => onSelect(node.id)}
     >
+      {onDeleteNode && !editing && !dragging && !quickDeleteHidden ? (
+        <CardQuickDeleteButton
+          targetId={node.id}
+          ariaLabel="删除卡片"
+          onDelete={() => onDeleteNode(node.id)}
+        />
+      ) : null}
       <div className="card__full">
         <div
           className="card__meta table-card__meta"

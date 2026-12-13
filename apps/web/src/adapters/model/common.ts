@@ -2,6 +2,190 @@ import type { AdapterRuntimeContext, StreamChunk, StreamErrorCode } from "@adhd-
 
 export const DEFAULT_WORKER_PROXY_PATH = "/api/proxy/stream";
 
+export const PROXY_AUTH_REQUIRED_ERROR_MESSAGE =
+  "云端代理需要先登录账号（或该接口不支持浏览器直连 CORS）";
+
+export const DIRECT_CORS_FAILED_ERROR_MESSAGE =
+  "浏览器直连失败（多为接口未开放 CORS），请开启「经由我的 Worker 代理」或检查 URL";
+
+export const LOCAL_MODEL_UNREACHABLE_ERROR_MESSAGE =
+  "无法连接到本地模型服务，请确认服务已启动并检查 URL";
+
+export const PROXY_UNREACHABLE_ERROR_MESSAGE = "云端代理连接失败，请检查网络或代理地址配置";
+
+function stripTrailingDotsAndBrackets(hostname: string): string {
+  let clean = hostname.trim().toLowerCase();
+  if (clean.startsWith("[") && clean.endsWith("]")) {
+    clean = clean.slice(1, -1);
+  }
+  return clean.replace(/\.+$/, "");
+}
+
+function parseDottedIpv4Octets(host: string): readonly [number, number, number, number] | null {
+  const parts = host.split(".");
+  if (parts.length !== 4) {
+    return null;
+  }
+  const nums: number[] = [];
+  for (const part of parts) {
+    if (!/^(?:0|[1-9][0-9]{0,2})$/.test(part)) {
+      return null;
+    }
+    const n = Number.parseInt(part, 10);
+    if (n < 0 || n > 255) {
+      return null;
+    }
+    nums.push(n);
+  }
+  return [nums[0] ?? 0, nums[1] ?? 0, nums[2] ?? 0, nums[3] ?? 0];
+}
+
+/**
+ * Returns `true` when `hostname` refers to a loopback address (`localhost`, `*.localhost`,
+ * `127.*`, `0.0.0.0`, `::1`, `[::1]`).
+ */
+export function isLoopbackHostname(hostname: string): boolean {
+  const host = stripTrailingDotsAndBrackets(hostname);
+  if (host.length === 0) {
+    return false;
+  }
+  if (host === "localhost" || host.endsWith(".localhost") || host === "::1" || host === "0.0.0.0") {
+    return true;
+  }
+  if (host.startsWith("::ffff:")) {
+    const tail = host.slice("::ffff:".length);
+    if (tail === "7f00:1" || tail === "0:0" || isLoopbackHostname(tail)) {
+      return true;
+    }
+  }
+  const ipv4 = parseDottedIpv4Octets(host);
+  if (ipv4) {
+    return ipv4[0] === 127 || (ipv4[0] === 0 && ipv4[1] === 0 && ipv4[2] === 0 && ipv4[3] === 0);
+  }
+  return false;
+}
+
+function isPrivateOrLocalHostname(hostname: string): boolean {
+  const host = stripTrailingDotsAndBrackets(hostname);
+  if (host.length === 0) {
+    return true;
+  }
+  if (
+    isLoopbackHostname(host) ||
+    host === "::" ||
+    host.endsWith(".local") ||
+    host.endsWith(".internal")
+  ) {
+    return true;
+  }
+  if (host.includes(":")) {
+    // Reject IPv6 loopback/unspecified, ULA (fc00::/7), link-local (fe80::/10), and mapped private IPv4.
+    if (host.startsWith("::ffff:")) {
+      const tail = host.slice("::ffff:".length);
+      if (tail.includes(".")) {
+        return isPrivateOrLocalHostname(tail);
+      }
+      return true;
+    }
+    if (
+      host.startsWith("fc") ||
+      host.startsWith("fd") ||
+      host.startsWith("fe8") ||
+      host.startsWith("fe9") ||
+      host.startsWith("fea") ||
+      host.startsWith("feb")
+    ) {
+      return true;
+    }
+    return false;
+  }
+  const ipv4 = parseDottedIpv4Octets(host);
+  if (ipv4) {
+    const [a, b] = ipv4;
+    if (
+      a === 0 ||
+      a === 10 ||
+      a === 127 ||
+      (a === 169 && b === 254) ||
+      (a === 172 && b >= 16 && b <= 31) ||
+      (a === 192 && b === 168) ||
+      (a === 100 && b >= 64 && b <= 127)
+    ) {
+      return true;
+    }
+    return false;
+  }
+  // Single-label hostnames (e.g. intranet, ollama) cannot be reached via public Worker proxy.
+  return !host.includes(".");
+}
+
+/**
+ * Returns `true` ONLY for public remote `https://` URLs eligible for Worker `/api/proxy/stream`
+ * fallback (strictly excluding `http://`, loopback, RFC1918/link-local IPs, `::1`, and `*.local`).
+ */
+export function isRemoteHttpsProxyEligible(rawUrl: string): boolean {
+  const trimmed = rawUrl.trim();
+  if (trimmed.length === 0) {
+    return false;
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return false;
+  }
+  if (parsed.protocol !== "https:") {
+    return false;
+  }
+  return !isPrivateOrLocalHostname(parsed.hostname);
+}
+
+/**
+ * Determines the recommended default `useProxy` toggle state for a new model profile:
+ * - Requires cloud proxy availability (same-origin Worker deployment OR configured API base URL).
+ * - Defaults `true` for remote `https://` endpoints, and `false` for loopback/local endpoints.
+ */
+export function shouldDefaultUseProxyForUrl(
+  rawBaseUrl: string,
+  cloudProxyAvailable: boolean,
+): boolean {
+  if (!cloudProxyAvailable) {
+    return false;
+  }
+  const trimmed = rawBaseUrl.trim();
+  if (trimmed.length === 0) {
+    return true;
+  }
+  return isRemoteHttpsProxyEligible(trimmed);
+}
+
+function isAbortError(err: unknown, signal: AbortSignal): boolean {
+  return (
+    signal.aborted ||
+    (err instanceof DOMException && err.name === "AbortError") ||
+    (err instanceof Error && err.name === "AbortError")
+  );
+}
+
+function isRawBrowserFetchFailureMessage(lowerMessage: string): boolean {
+  return (
+    lowerMessage === "failed to fetch" ||
+    lowerMessage.includes("failed to fetch") ||
+    lowerMessage === "load failed" ||
+    lowerMessage.includes("load failed") ||
+    lowerMessage.includes("networkerror when attempting to fetch") ||
+    lowerMessage.includes("fetch failed")
+  );
+}
+
+function isExplicitCorsMessage(lowerMessage: string): boolean {
+  return (
+    lowerMessage.includes("cors") ||
+    lowerMessage.includes("cross-origin") ||
+    lowerMessage.includes("access-control-allow-origin")
+  );
+}
+
 export interface ProxyStreamEnvelope {
   readonly targetUrl: string;
   readonly method: "POST";
@@ -103,11 +287,7 @@ export function mapThrownErrorToStreamError(
   signal: AbortSignal,
   secrets: readonly (string | null | undefined)[],
 ): Extract<StreamChunk, { type: "error" }> {
-  if (
-    signal.aborted ||
-    (err instanceof DOMException && err.name === "AbortError") ||
-    (err instanceof Error && err.name === "AbortError")
-  ) {
+  if (isAbortError(err, signal)) {
     return {
       type: "error",
       code: "ABORTED",
@@ -120,16 +300,21 @@ export function mapThrownErrorToStreamError(
   const sanitized = sanitizeErrorMessage(rawMessage, secrets);
   const lower = sanitized.toLowerCase();
 
-  if (
-    lower.includes("cors") ||
-    lower.includes("cross-origin") ||
-    lower.includes("access-control-allow-origin")
-  ) {
+  if (isExplicitCorsMessage(lower)) {
     return {
       type: "error",
       code: "CORS_BLOCKED",
-      message: sanitized || "Request blocked by browser CORS policy.",
+      message: sanitized || DIRECT_CORS_FAILED_ERROR_MESSAGE,
       retryable: false,
+    };
+  }
+
+  if (isRawBrowserFetchFailureMessage(lower)) {
+    return {
+      type: "error",
+      code: "NETWORK_ERROR",
+      message: DIRECT_CORS_FAILED_ERROR_MESSAGE,
+      retryable: true,
     };
   }
 
@@ -139,6 +324,71 @@ export function mapThrownErrorToStreamError(
     message: sanitized || "Network error during model stream.",
     retryable: true,
   };
+}
+
+function buildDirectFetchFailureChunk(
+  err: unknown,
+  targetUrl: string,
+  secrets: readonly (string | null | undefined)[],
+): Extract<StreamChunk, { type: "error" }> {
+  const rawMessage = err instanceof Error ? err.message : String(err);
+  const sanitized = sanitizeErrorMessage(rawMessage, secrets);
+  const lower = sanitized.toLowerCase();
+  const explicitCors = isExplicitCorsMessage(lower);
+
+  let isLocalOrNonHttpsTarget = false;
+  try {
+    const parsed = new URL(targetUrl);
+    isLocalOrNonHttpsTarget =
+      parsed.protocol !== "https:" || isPrivateOrLocalHostname(parsed.hostname);
+  } catch {
+    isLocalOrNonHttpsTarget = false;
+  }
+
+  if (isLocalOrNonHttpsTarget && !explicitCors) {
+    return {
+      type: "error",
+      code: "NETWORK_ERROR",
+      message: LOCAL_MODEL_UNREACHABLE_ERROR_MESSAGE,
+      retryable: true,
+    };
+  }
+
+  return {
+    type: "error",
+    code: explicitCors ? "CORS_BLOCKED" : "NETWORK_ERROR",
+    message: DIRECT_CORS_FAILED_ERROR_MESSAGE,
+    retryable: !explicitCors,
+  };
+}
+
+async function fetchViaWorkerProxy(
+  proxyUrl: string,
+  options: AdapterFetchOptions,
+  fetchImpl: typeof fetch,
+): Promise<Response> {
+  const { targetUrl, headers, body, runtime, signal } = options;
+  const proxyHeaders: Record<string, string> = {
+    "Content-Type": "application/json",
+  };
+  const trimmedAuthToken = runtime.authToken?.trim() ?? "";
+  if (trimmedAuthToken.length > 0) {
+    proxyHeaders.Authorization = `Bearer ${trimmedAuthToken}`;
+  }
+  const envelope: ProxyStreamEnvelope = {
+    targetUrl,
+    method: "POST",
+    headers,
+    body,
+  };
+  const crossOriginProxy = isCrossOriginProxyUrl(proxyUrl);
+  return fetchImpl(proxyUrl, {
+    method: "POST",
+    headers: proxyHeaders,
+    body: JSON.stringify(envelope),
+    credentials: trimmedAuthToken.length > 0 || crossOriginProxy ? "omit" : "include",
+    signal,
+  });
 }
 
 const MAX_ERROR_BODY_CHARS = 500;
@@ -181,49 +431,100 @@ export function resolveProxyUrl(
   return DEFAULT_WORKER_PROXY_PATH;
 }
 
-export async function readSafeErrorBody(
+interface SafeErrorBodyInfo {
+  readonly detail: string;
+  readonly isJsonObject: boolean;
+  readonly isWorkerUnauthorized: boolean;
+}
+
+async function readSafeErrorBodyInfo(
   response: Response,
   secrets: readonly (string | null | undefined)[],
-): Promise<string> {
+): Promise<SafeErrorBodyInfo> {
   try {
     const raw = await response.text();
+    const trimmedRaw = raw.trim();
     try {
       const parsed: unknown = JSON.parse(raw);
-      if (typeof parsed === "object" && parsed !== null) {
+      if (typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)) {
         const rec = parsed as Record<string, unknown>;
+        const keys = Object.keys(rec);
+        const isWorkerUnauthorized = keys.length === 1 && rec.error === "Unauthorized";
         const nestedError = rec.error;
         if (typeof nestedError === "string" && nestedError.trim().length > 0) {
-          return truncateErrorBody(sanitizeErrorMessage(nestedError, secrets));
+          return {
+            detail: truncateErrorBody(sanitizeErrorMessage(nestedError, secrets)),
+            isJsonObject: true,
+            isWorkerUnauthorized,
+          };
         }
         if (
           typeof nestedError === "object" &&
           nestedError !== null &&
           typeof (nestedError as Record<string, unknown>).message === "string"
         ) {
-          return truncateErrorBody(
-            sanitizeErrorMessage(String((nestedError as Record<string, unknown>).message), secrets),
-          );
+          return {
+            detail: truncateErrorBody(
+              sanitizeErrorMessage(
+                String((nestedError as Record<string, unknown>).message),
+                secrets,
+              ),
+            ),
+            isJsonObject: true,
+            isWorkerUnauthorized: false,
+          };
         }
         if (typeof rec.message === "string" && rec.message.trim().length > 0) {
-          return truncateErrorBody(sanitizeErrorMessage(rec.message, secrets));
+          return {
+            detail: truncateErrorBody(sanitizeErrorMessage(rec.message, secrets)),
+            isJsonObject: true,
+            isWorkerUnauthorized: false,
+          };
         }
+        return {
+          detail: truncateErrorBody(sanitizeErrorMessage(raw, secrets)),
+          isJsonObject: true,
+          isWorkerUnauthorized: false,
+        };
       }
     } catch {
       // Plain text error body
     }
     // Sanitize secrets FIRST, then truncate, so keys straddling the 500-char boundary never leak.
-    return truncateErrorBody(sanitizeErrorMessage(raw, secrets));
+    return {
+      detail: truncateErrorBody(sanitizeErrorMessage(raw, secrets)),
+      isJsonObject: false,
+      isWorkerUnauthorized: trimmedRaw.length === 0 || trimmedRaw === "Unauthorized",
+    };
   } catch {
-    return "";
+    return {
+      detail: "",
+      isJsonObject: false,
+      isWorkerUnauthorized: true,
+    };
   }
 }
 
+export async function readSafeErrorBody(
+  response: Response,
+  secrets: readonly (string | null | undefined)[],
+): Promise<string> {
+  const { detail } = await readSafeErrorBodyInfo(response, secrets);
+  return detail;
+}
+
+export type StreamingFetchResult =
+  | { readonly ok: true; readonly response: Response; readonly usedProxy: boolean }
+  | {
+      readonly ok: false;
+      readonly errorChunk: Extract<StreamChunk, { type: "error" }>;
+      readonly httpStatus?: number;
+      readonly usedProxy?: boolean;
+    };
+
 export async function executeStreamingFetch(
   options: AdapterFetchOptions,
-): Promise<
-  | { readonly ok: true; readonly response: Response }
-  | { readonly ok: false; readonly errorChunk: Extract<StreamChunk, { type: "error" }> }
-> {
+): Promise<StreamingFetchResult> {
   const { targetUrl, headers, body, runtime, signal, secretsToRedact } = options;
   const fetchImpl =
     runtime.fetchImpl ?? ((input: RequestInfo | URL, init?: RequestInit) => fetch(input, init));
@@ -243,29 +544,13 @@ export async function executeStreamingFetch(
   const proxyUrl = resolveProxyUrl(runtime);
 
   let response: Response;
+  let usedProxy = proxyUrl !== null;
+  let usedFallbackProxy = false;
+  let directError: unknown = null;
+
   try {
     if (proxyUrl) {
-      const proxyHeaders: Record<string, string> = {
-        "Content-Type": "application/json",
-      };
-      const trimmedAuthToken = runtime.authToken?.trim() ?? "";
-      if (trimmedAuthToken.length > 0) {
-        proxyHeaders.Authorization = `Bearer ${trimmedAuthToken}`;
-      }
-      const envelope: ProxyStreamEnvelope = {
-        targetUrl,
-        method: "POST",
-        headers,
-        body,
-      };
-      const crossOriginProxy = isCrossOriginProxyUrl(proxyUrl);
-      response = await fetchImpl(proxyUrl, {
-        method: "POST",
-        headers: proxyHeaders,
-        body: JSON.stringify(envelope),
-        credentials: trimmedAuthToken.length > 0 || crossOriginProxy ? "omit" : "include",
-        signal,
-      });
+      response = await fetchViaWorkerProxy(proxyUrl, options, fetchImpl);
     } else {
       response = await fetchImpl(targetUrl, {
         method: "POST",
@@ -275,23 +560,140 @@ export async function executeStreamingFetch(
       });
     }
   } catch (err) {
-    return {
-      ok: false,
-      errorChunk: mapThrownErrorToStreamError(err, signal, secretsToRedact),
-    };
+    if (isAbortError(err, signal)) {
+      return {
+        ok: false,
+        usedProxy,
+        errorChunk: mapThrownErrorToStreamError(err, signal, secretsToRedact),
+      };
+    }
+
+    if (proxyUrl) {
+      const mapped = mapThrownErrorToStreamError(err, signal, secretsToRedact);
+      const rawLower = (err instanceof Error ? err.message : String(err)).toLowerCase();
+      return {
+        ok: false,
+        usedProxy: true,
+        errorChunk: isRawBrowserFetchFailureMessage(rawLower)
+          ? {
+              type: "error",
+              code: "NETWORK_ERROR",
+              message: PROXY_UNREACHABLE_ERROR_MESSAGE,
+              retryable: true,
+            }
+          : mapped,
+      };
+    }
+
+    // Direct browser fetch failed with a non-abort network/CORS error.
+    // If targetUrl is a remote public https:// endpoint and fallbackProxyUrl is available
+    // while online, transparently retry ONCE via Worker `/api/proxy/stream`.
+    directError = err;
+    const fallbackProxyUrl =
+      typeof runtime.fallbackProxyUrl === "string" && runtime.fallbackProxyUrl.trim().length > 0
+        ? runtime.fallbackProxyUrl.trim()
+        : null;
+    const isOnline = typeof navigator === "undefined" || navigator.onLine !== false;
+    const canFallbackToProxy =
+      fallbackProxyUrl !== null &&
+      isRemoteHttpsProxyEligible(targetUrl) &&
+      isOnline &&
+      !signal.aborted;
+
+    if (!canFallbackToProxy) {
+      return {
+        ok: false,
+        usedProxy: false,
+        errorChunk: buildDirectFetchFailureChunk(err, targetUrl, secretsToRedact),
+      };
+    }
+
+    try {
+      usedProxy = true;
+      usedFallbackProxy = true;
+      response = await fetchViaWorkerProxy(fallbackProxyUrl, options, fetchImpl);
+    } catch (fallbackErr) {
+      if (isAbortError(fallbackErr, signal)) {
+        return {
+          ok: false,
+          usedProxy: true,
+          errorChunk: mapThrownErrorToStreamError(fallbackErr, signal, secretsToRedact),
+        };
+      }
+      return {
+        ok: false,
+        usedProxy: true,
+        errorChunk: buildDirectFetchFailureChunk(directError, targetUrl, secretsToRedact),
+      };
+    }
   }
 
   if (!response.ok) {
-    const detail = await readSafeErrorBody(response, secretsToRedact);
+    const { detail, isJsonObject, isWorkerUnauthorized } = await readSafeErrorBodyInfo(
+      response,
+      secretsToRedact,
+    );
+    if (
+      usedProxy &&
+      response.status === 401 &&
+      (detail.trim().length === 0 || isWorkerUnauthorized)
+    ) {
+      return {
+        ok: false,
+        httpStatus: 401,
+        usedProxy: true,
+        errorChunk: {
+          type: "error",
+          code: "AUTH_FAILED",
+          message: PROXY_AUTH_REQUIRED_ERROR_MESSAGE,
+          retryable: false,
+        },
+      };
+    }
+    if (
+      usedFallbackProxy &&
+      (response.status === 404 || response.status === 405) &&
+      !isJsonObject
+    ) {
+      return {
+        ok: false,
+        httpStatus: response.status,
+        usedProxy: true,
+        errorChunk: buildDirectFetchFailureChunk(directError, targetUrl, secretsToRedact),
+      };
+    }
     return {
       ok: false,
+      httpStatus: response.status,
+      usedProxy,
       errorChunk: mapHttpStatusToStreamError(response.status, detail, secretsToRedact),
     };
+  }
+
+  if (usedProxy) {
+    const contentType = response.headers.get("content-type")?.toLowerCase() ?? "";
+    if (contentType.includes("text/html")) {
+      await response.body?.cancel().catch(() => {});
+      return {
+        ok: false,
+        httpStatus: response.status,
+        usedProxy: true,
+        errorChunk: usedFallbackProxy
+          ? buildDirectFetchFailureChunk(directError, targetUrl, secretsToRedact)
+          : {
+              type: "error",
+              code: "NETWORK_ERROR",
+              message: PROXY_UNREACHABLE_ERROR_MESSAGE,
+              retryable: true,
+            },
+      };
+    }
   }
 
   if (!response.body) {
     return {
       ok: false,
+      usedProxy,
       errorChunk: {
         type: "error",
         code: "PROVIDER_ERROR",
@@ -301,5 +703,5 @@ export async function executeStreamingFetch(
     };
   }
 
-  return { ok: true, response };
+  return { ok: true, response, usedProxy };
 }

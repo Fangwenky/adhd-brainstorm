@@ -392,6 +392,22 @@ export function computeVisibleDotLabelIds(
 }
 
 /**
+ * Conservative zero-DOM height fallback for an Atlas document card before `ResizeObserver` /
+ * post-render layout measurement populates `docCardSizesRef`.
+ */
+export function estimateDocCardHeight(summary: string): number {
+  const trimmed = summary.trim();
+  if (trimmed.length === 0) {
+    return 64;
+  }
+  const hasNewline = trimmed.includes("\n");
+  if (!hasNewline && trimmed.length <= 18) {
+    return 88;
+  }
+  return 108;
+}
+
+/**
  * Clamps `Workspace.summary` safely to `ATLAS_LOD_METRICS.summaryMaxChars` (120 chars)
  * without splitting UTF-16 surrogate pairs.
  */
