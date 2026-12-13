@@ -1,0 +1,412 @@
+import { memo, useEffect, useRef, useState } from "react";
+import type { SyncNowResult } from "../hooks/useCloudAndModelRuntime.js";
+import type { CloudAuthStatus } from "../sync/authClient.js";
+import type { SyncEngineSnapshot } from "../sync/syncEngine.js";
+
+export interface SyncStatusIndicatorProps {
+  readonly authStatus: CloudAuthStatus;
+  readonly syncSnapshot: SyncEngineSnapshot | null;
+  readonly pendingOutboxCount: number;
+  readonly localTrialDismissed?: boolean;
+  readonly inspectorOpen?: boolean;
+  readonly inert?: boolean;
+  readonly sessionExpiresAt: number | null;
+  readonly labelDelayMs?: number;
+  readonly onOpenAuthGate: () => void;
+  readonly onOpenSyncSettings: () => void;
+  readonly onRetrySync: () => Promise<SyncNowResult>;
+}
+
+export type SyncVisualKind =
+  | "idle"
+  | "syncing"
+  | "pending"
+  | "offline"
+  | "backoff"
+  | "auth_required"
+  | "error"
+  | "local_only";
+
+export function formatSyncClock(timestamp: number | null): string {
+  if (!timestamp || !Number.isFinite(timestamp)) {
+    return "刚刚";
+  }
+  const deltaMs = Date.now() - timestamp;
+  if (deltaMs >= 0 && deltaMs < 60_000) {
+    return "刚刚";
+  }
+  const d = new Date(timestamp);
+  const hh = String(d.getHours()).padStart(2, "0");
+  const mm = String(d.getMinutes()).padStart(2, "0");
+  return `${hh}:${mm}`;
+}
+
+export function formatSessionExpiryDate(timestamp: number | null): string {
+  if (!timestamp || !Number.isFinite(timestamp)) {
+    return "—";
+  }
+  const d = new Date(timestamp);
+  const yyyy = d.getFullYear();
+  const mm = String(d.getMonth() + 1).padStart(2, "0");
+  const dd = String(d.getDate()).padStart(2, "0");
+  return `${yyyy}-${mm}-${dd}`;
+}
+
+export function deriveSyncVisualKind(
+  authStatus: CloudAuthStatus,
+  syncSnapshot: SyncEngineSnapshot | null,
+  pendingOutboxCount: number,
+  localTrialDismissed = false,
+): SyncVisualKind {
+  if (!authStatus.reachable) {
+    if (syncSnapshot?.state === "offline") {
+      return "offline";
+    }
+    return "local_only";
+  }
+  if (
+    !authStatus.initialized ||
+    !authStatus.authenticated ||
+    syncSnapshot?.state === "auth_required" ||
+    (localTrialDismissed && !authStatus.authenticated)
+  ) {
+    return "auth_required";
+  }
+  const state = syncSnapshot?.state ?? "idle";
+  if (state === "offline") {
+    return "offline";
+  }
+  if (state === "backoff") {
+    return "backoff";
+  }
+  if (state === "pushing" || state === "pulling" || state === "full_resync") {
+    return "syncing";
+  }
+  if (syncSnapshot?.lastError) {
+    return "error";
+  }
+  const pending = syncSnapshot ? syncSnapshot.pendingOutboxCount : pendingOutboxCount;
+  if (pending > 0) {
+    return "pending";
+  }
+  return "idle";
+}
+
+export function formatSyncReadOnlySummary(
+  authStatus: CloudAuthStatus,
+  syncSnapshot: SyncEngineSnapshot | null,
+  pendingOutboxCount: number,
+): string {
+  const kind = deriveSyncVisualKind(authStatus, syncSnapshot, pendingOutboxCount);
+  const pending = syncSnapshot ? syncSnapshot.pendingOutboxCount : pendingOutboxCount;
+  switch (kind) {
+    case "local_only":
+      return "仅保存在本机";
+    case "auth_required":
+      return "未登录";
+    case "offline":
+      return pending > 0 ? `离线，恢复后自动同步 · ${pending} 项待同步` : "离线，恢复后自动同步";
+    case "backoff":
+      return "重新连接中…";
+    case "syncing":
+      return "同步中…";
+    case "error":
+      return `同步出错 · ${syncSnapshot?.lastError ?? "请重试"}`;
+    case "pending":
+      return `待同步 ${pending}`;
+    case "idle":
+      return `已同步 · ${formatSyncClock(syncSnapshot?.lastSyncAt ?? null)}`;
+  }
+}
+
+export const SyncStatusIndicator = memo(function SyncStatusIndicator({
+  authStatus,
+  syncSnapshot,
+  pendingOutboxCount,
+  localTrialDismissed = false,
+  inspectorOpen = false,
+  inert = false,
+  sessionExpiresAt,
+  labelDelayMs = 800,
+  onOpenAuthGate,
+  onOpenSyncSettings,
+  onRetrySync,
+}: SyncStatusIndicatorProps) {
+  const [popoverOpen, setPopoverOpen] = useState(false);
+  const [syncingLabelVisible, setSyncingLabelVisible] = useState(false);
+  const [retrying, setRetrying] = useState(false);
+  const retryingRef = useRef(false);
+  const wrapRef = useRef<HTMLDivElement | null>(null);
+  const clickInterceptorCleanupRef = useRef<(() => void) | null>(null);
+
+  useEffect(() => {
+    return () => {
+      clickInterceptorCleanupRef.current?.();
+      clickInterceptorCleanupRef.current = null;
+    };
+  }, []);
+
+  const visualKind = deriveSyncVisualKind(
+    authStatus,
+    syncSnapshot,
+    pendingOutboxCount,
+    localTrialDismissed,
+  );
+  const pending = syncSnapshot ? syncSnapshot.pendingOutboxCount : pendingOutboxCount;
+
+  // Designer §2.1: ONLY reveal "同步中…" if active sync lasts > 800ms
+  useEffect(() => {
+    if (visualKind !== "syncing") {
+      setSyncingLabelVisible(false);
+      return;
+    }
+    setSyncingLabelVisible(false);
+    const timer = setTimeout(() => {
+      setSyncingLabelVisible(true);
+    }, labelDelayMs);
+    return () => {
+      clearTimeout(timer);
+    };
+  }, [labelDelayMs, visualKind]);
+
+  // P1-10: Close popover on outside click and consume BOTH pointerdown and the trailing capture-phase
+  // click so outside clicks NEVER leak through to trigger Atlas dive or card selection/drag underneath.
+  useEffect(() => {
+    if (!popoverOpen) {
+      return;
+    }
+    const handleOutside = (ev: globalThis.PointerEvent) => {
+      if (wrapRef.current && !wrapRef.current.contains(ev.target as Node)) {
+        ev.preventDefault();
+        ev.stopPropagation();
+        clickInterceptorCleanupRef.current?.();
+        let cleaned = false;
+        const swallowTrailingClick = (clickEvent: MouseEvent) => {
+          clickEvent.preventDefault();
+          clickEvent.stopPropagation();
+          cleanupInterceptor();
+        };
+        const cleanupInterceptor = () => {
+          if (cleaned) return;
+          cleaned = true;
+          window.removeEventListener("click", swallowTrailingClick, true);
+          window.clearTimeout(timerId);
+          if (clickInterceptorCleanupRef.current === cleanupInterceptor) {
+            clickInterceptorCleanupRef.current = null;
+          }
+        };
+        const timerId = window.setTimeout(cleanupInterceptor, 400);
+        window.addEventListener("click", swallowTrailingClick, { capture: true, once: true });
+        clickInterceptorCleanupRef.current = cleanupInterceptor;
+        setPopoverOpen(false);
+      }
+    };
+    const handleKey = (ev: KeyboardEvent) => {
+      if (ev.isComposing || ev.keyCode === 229) {
+        return;
+      }
+      if (ev.key === "Escape") {
+        ev.preventDefault();
+        ev.stopPropagation();
+        setPopoverOpen(false);
+      }
+    };
+    window.addEventListener("pointerdown", handleOutside, true);
+    window.addEventListener("keydown", handleKey, true);
+    return () => {
+      window.removeEventListener("pointerdown", handleOutside, true);
+      window.removeEventListener("keydown", handleKey, true);
+    };
+  }, [popoverOpen]);
+
+  // Close popover if status transitions to local_only or auth_required
+  useEffect(() => {
+    if (visualKind === "local_only" || visualKind === "auth_required") {
+      setPopoverOpen(false);
+    }
+  }, [visualKind]);
+
+  const triggerRetry = () => {
+    if (retryingRef.current) {
+      return;
+    }
+    retryingRef.current = true;
+    setRetrying(true);
+    void onRetrySync().finally(() => {
+      retryingRef.current = false;
+      setRetrying(false);
+    });
+  };
+
+  if (visualKind === "local_only") {
+    return (
+      <div
+        className={`hud hud--sync ${inspectorOpen ? "is-inspector-open" : ""}`.trim()}
+        data-sync-indicator="local_only"
+        data-ui-overlay="true"
+        title="仅保存在本机"
+        inert={inert}
+        aria-hidden={inert || undefined}
+      >
+        <span className="sync-pill sync-pill--static" title="仅保存在本机">
+          <i className="sync-dot sync-dot--hollow" aria-hidden="true" />
+        </span>
+      </div>
+    );
+  }
+
+  const handlePillClick = () => {
+    if (visualKind === "auth_required") {
+      onOpenAuthGate();
+      return;
+    }
+    if (visualKind === "error") {
+      setPopoverOpen(true);
+      triggerRetry();
+      return;
+    }
+    setPopoverOpen((prev) => !prev);
+  };
+
+  let pillText: string | null = null;
+  let tooltip = "";
+  let dotClass = "sync-dot sync-dot--solid";
+  let isBordered = false;
+
+  switch (visualKind) {
+    case "idle":
+      tooltip = `已同步 · ${formatSyncClock(syncSnapshot?.lastSyncAt ?? null)}`;
+      dotClass = "sync-dot sync-dot--solid";
+      break;
+    case "syncing":
+      tooltip = "同步中…";
+      dotClass = "sync-dot sync-dot--breathing";
+      pillText = syncingLabelVisible ? "同步中…" : null;
+      break;
+    case "pending":
+      tooltip = `待同步 ${pending}`;
+      dotClass = "sync-dot sync-dot--solid";
+      pillText = `待同步 ${pending}`;
+      break;
+    case "offline":
+      pillText =
+        pending > 0 ? `离线，恢复后自动同步 · ${pending} 项待同步` : "离线，恢复后自动同步";
+      tooltip = pillText;
+      dotClass = "sync-dot sync-dot--hollow";
+      break;
+    case "backoff":
+      pillText = "重新连接中…";
+      tooltip = pillText;
+      dotClass = "sync-dot sync-dot--breathing";
+      break;
+    case "auth_required":
+      pillText = "未登录 · 点击登录";
+      tooltip = pillText;
+      dotClass = "sync-dot sync-dot--hollow";
+      isBordered = true;
+      break;
+    case "error":
+      pillText = "同步出错 · 点击重试";
+      tooltip = syncSnapshot?.lastError ?? pillText;
+      dotClass = "sync-dot sync-dot--dashed";
+      isBordered = true;
+      break;
+  }
+
+  const popoverStatusLine =
+    visualKind === "idle"
+      ? `已同步 · 上次 ${formatSyncClock(syncSnapshot?.lastSyncAt ?? null)}`
+      : visualKind === "error"
+        ? `同步出错 · ${syncSnapshot?.lastError ?? "连接失败"}`
+        : visualKind === "offline"
+          ? "离线，恢复后自动同步"
+          : visualKind === "backoff"
+            ? "重新连接中…"
+            : visualKind === "syncing"
+              ? "同步中…"
+              : `待同步 ${pending} 项`;
+
+  return (
+    <div
+      ref={wrapRef}
+      className={`hud hud--sync ${inspectorOpen ? "is-inspector-open" : ""}`.trim()}
+      data-sync-indicator={visualKind}
+      data-ui-overlay="true"
+      inert={inert}
+      aria-hidden={inert || undefined}
+    >
+      <button
+        type="button"
+        className={`sync-pill ${isBordered ? "is-bordered" : ""} ${pillText ? "has-label" : ""}`}
+        aria-label={pillText ?? tooltip}
+        title={tooltip}
+        aria-haspopup={visualKind === "auth_required" ? "dialog" : "true"}
+        aria-expanded={visualKind === "auth_required" ? undefined : popoverOpen}
+        onPointerDown={(e) => e.stopPropagation()}
+        onDoubleClick={(e) => e.stopPropagation()}
+        onClick={handlePillClick}
+      >
+        <i className={dotClass} aria-hidden="true" />
+        {pillText ? <span className="sync-pill__label">{pillText}</span> : null}
+      </button>
+
+      {popoverOpen ? (
+        <div
+          className="sync-popover"
+          role="dialog"
+          aria-label="同步状态详情"
+          data-sync-popover="true"
+          onPointerDown={(e) => e.stopPropagation()}
+          onDoubleClick={(e) => e.stopPropagation()}
+        >
+          <div className="sync-popover__head">
+            <div className="sync-popover__user">{authStatus.username || "未设置账号"}</div>
+            <div className="sync-popover__status">{popoverStatusLine}</div>
+          </div>
+
+          <div className="sync-popover__rows">
+            {visualKind === "error" ? (
+              <button
+                type="button"
+                className="sync-popover__row sync-popover__row--action"
+                disabled={retrying}
+                onClick={() => {
+                  triggerRetry();
+                }}
+              >
+                <span>{retrying ? "正在重试…" : "重试"}</span>
+                <span className="sync-popover__arrow" aria-hidden="true">
+                  ↻
+                </span>
+              </button>
+            ) : null}
+
+            <div className="sync-popover__row">
+              <span>待同步</span>
+              <strong>{pending} 项</strong>
+            </div>
+
+            <div className="sync-popover__row">
+              <span>本设备登录至</span>
+              <strong>{formatSessionExpiryDate(sessionExpiresAt)}</strong>
+            </div>
+
+            <button
+              type="button"
+              className="sync-popover__row sync-popover__row--action"
+              onClick={() => {
+                setPopoverOpen(false);
+                onOpenSyncSettings();
+              }}
+            >
+              <span>同步设置</span>
+              <span className="sync-popover__arrow" aria-hidden="true">
+                ›
+              </span>
+            </button>
+          </div>
+        </div>
+      ) : null}
+    </div>
+  );
+});

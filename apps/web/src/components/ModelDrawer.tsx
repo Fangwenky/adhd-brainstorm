@@ -6,6 +6,7 @@ import {
   DEFAULT_OPENAI_BASE_URL,
   OPENROUTER_API_BASE_URL,
 } from "../adapters/model/index.js";
+import type { LegacyVaultMigrationResult } from "../hooks/useCloudAndModelRuntime.js";
 
 export type ConfigurableAdapterKind = Exclude<AdapterKind, "local_cli">;
 
@@ -28,6 +29,8 @@ export interface ModelSettingsContentProps {
   readonly defaultProfileId: string | null;
   readonly localSecretProfileIds: ReadonlySet<string>;
   readonly statusNotice: string | null;
+  readonly masterKeyReady?: boolean;
+  readonly legacyVaultProfileIds?: readonly string[];
   readonly enablePromptCache?: boolean;
   readonly onTogglePromptCache?: (enabled: boolean) => void;
   readonly onSaveProfile: (
@@ -35,10 +38,10 @@ export interface ModelSettingsContentProps {
   ) => Promise<{ ok: boolean; error?: string }>;
   readonly onDeleteProfile: (profileId: string) => Promise<void>;
   readonly onSetDefaultProfile: (profileId: string) => void;
-  readonly onUnlockEncryptedSecret: (
-    profileId: string,
-    passphrase: string,
-  ) => Promise<{ ok: boolean; error?: string }>;
+  readonly onMigrateLegacyVaultSecrets?: (
+    legacyPassphrase: string,
+  ) => Promise<LegacyVaultMigrationResult>;
+  readonly onDismissLegacyVaultMigration?: () => void;
   readonly onConnectOpenRouter: (input: {
     readonly profileId?: string;
     readonly name: string;
@@ -80,12 +83,15 @@ export function ModelSettingsContent({
   defaultProfileId,
   localSecretProfileIds,
   statusNotice,
+  masterKeyReady = false,
+  legacyVaultProfileIds = [],
   enablePromptCache,
   onTogglePromptCache,
   onSaveProfile,
   onDeleteProfile,
   onSetDefaultProfile,
-  onUnlockEncryptedSecret,
+  onMigrateLegacyVaultSecrets,
+  onDismissLegacyVaultMigration,
   onConnectOpenRouter,
 }: ModelSettingsContentProps) {
   const [editingId, setEditingId] = useState<string | null>(null);
@@ -95,25 +101,21 @@ export function ModelSettingsContent({
   const [defaultModel, setDefaultModel] = useState("gpt-4o-mini");
   const [apiKey, setApiKey] = useState("");
   const [useProxy, setUseProxy] = useState(false);
-  const [enableE2eeSync, setEnableE2eeSync] = useState(false);
-  const [e2eePassphrase, setE2eePassphrase] = useState("");
   const [submitting, setSubmitting] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
   const [formSuccess, setFormSuccess] = useState<string | null>(null);
 
-  const [unlockTargetId, setUnlockTargetId] = useState<string | null>(null);
-  const [unlockPassphrase, setUnlockPassphrase] = useState("");
-  const [unlockError, setUnlockError] = useState<string | null>(null);
+  const [legacyPassphrase, setLegacyPassphrase] = useState("");
+  const [migratingLegacy, setMigratingLegacy] = useState(false);
+  const [legacyError, setLegacyError] = useState<string | null>(null);
 
   useEffect(() => {
     if (!active) {
       setApiKey("");
-      setE2eePassphrase("");
-      setUnlockTargetId(null);
-      setUnlockPassphrase("");
+      setLegacyPassphrase("");
       setFormError(null);
       setFormSuccess(null);
-      setUnlockError(null);
+      setLegacyError(null);
     }
   }, [active]);
 
@@ -128,8 +130,6 @@ export function ModelSettingsContent({
     setDefaultModel(preset.model);
     setApiKey("");
     setUseProxy(false);
-    setEnableE2eeSync(false);
-    setE2eePassphrase("");
     setFormError(null);
   };
 
@@ -157,8 +157,6 @@ export function ModelSettingsContent({
     setDefaultModel(profile.defaultModel || ADAPTER_DEFAULTS[profile.adapterKind].model);
     setApiKey("");
     setUseProxy(profile.config.useProxy === true);
-    setEnableE2eeSync(profile.syncScope === "cloud" && profile.encryptedSecret !== null);
-    setE2eePassphrase("");
     setFormError(null);
     setFormSuccess(null);
   };
@@ -178,10 +176,10 @@ export function ModelSettingsContent({
       setFormError("请填写默认模型名称");
       return;
     }
-    if (enableE2eeSync && e2eePassphrase.trim().length === 0) {
-      setFormError("开启端到端加密同步密钥时必须提供加密口令");
-      return;
-    }
+
+    const trimmedKey = apiKey.trim();
+    const hasExistingKey = editingId !== null && localSecretProfileIds.has(editingId);
+    const autoEncryptToCloud = masterKeyReady && (trimmedKey.length > 0 || hasExistingKey);
 
     setSubmitting(true);
     try {
@@ -191,10 +189,10 @@ export function ModelSettingsContent({
         adapterKind,
         baseUrl: baseUrl.trim(),
         defaultModel: trimmedModel,
-        apiKey: apiKey.trim(),
+        apiKey: trimmedKey,
         useProxy,
-        enableE2eeSync,
-        e2eePassphrase,
+        enableE2eeSync: autoEncryptToCloud,
+        e2eePassphrase: "",
         setAsDefault: !hasActiveRealModel || editingId === defaultProfileId,
       });
       if (!result.ok) {
@@ -234,29 +232,34 @@ export function ModelSettingsContent({
       if (editingId === profileId) {
         resetForm("openai_compat");
       }
-      if (unlockTargetId === profileId) {
-        setUnlockTargetId(null);
-        setUnlockPassphrase("");
-        setUnlockError(null);
-      }
     } catch (err) {
       setFormError(err instanceof Error ? err.message : "删除模型配置失败");
     }
   };
 
-  const handleUnlockSubmit = async (profileId: string) => {
-    setUnlockError(null);
+  const handleLegacyMigrateSubmit = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!onMigrateLegacyVaultSecrets || migratingLegacy) {
+      return;
+    }
+    setLegacyError(null);
+    if (legacyPassphrase.trim().length === 0) {
+      setLegacyError("请输入旧版加密口令");
+      return;
+    }
+    setMigratingLegacy(true);
     try {
-      const res = await onUnlockEncryptedSecret(profileId, unlockPassphrase);
+      const res = await onMigrateLegacyVaultSecrets(legacyPassphrase);
       if (!res.ok) {
-        setUnlockError(res.error ?? "口令不正确或密文无效");
-        return;
+        setLegacyError(res.error ?? "旧口令不正确，迁移失败");
+      } else {
+        setLegacyPassphrase("");
+        setFormSuccess(`已迁移 ${res.migratedCount} 个模型 Key，后续自动使用登录密码同步`);
       }
-      setUnlockTargetId(null);
-      setUnlockPassphrase("");
-      setFormSuccess("端到端加密密钥已解锁至本机");
     } catch (err) {
-      setUnlockError(err instanceof Error ? err.message : "解密失败，请核对口令");
+      setLegacyError(err instanceof Error ? err.message : "迁移失败，请重试");
+    } finally {
+      setMigratingLegacy(false);
     }
   };
 
@@ -266,6 +269,50 @@ export function ModelSettingsContent({
         <div className="drawer__notice" role="status">
           {statusNotice}
         </div>
+      ) : null}
+
+      {/* One-time Legacy v1 Vault Migration Card (Designer §1.4) */}
+      {legacyVaultProfileIds.length > 0 && onMigrateLegacyVaultSecrets ? (
+        <form
+          className="legacy-migration-card"
+          data-legacy-vault-migration="true"
+          onSubmit={(e) => void handleLegacyMigrateSubmit(e)}
+        >
+          <div className="legacy-migration-card__head">迁移模型 Key</div>
+          <p className="drawer__desc">
+            检测到 {legacyVaultProfileIds.length} 个使用旧版独立加密口令保存的模型
+            Key。输入一次旧口令即可无缝升级为当前登录密码自动加密同步。
+          </p>
+          <input
+            type="password"
+            className="drawer__input"
+            aria-label="旧版加密口令"
+            placeholder="输入旧版加密口令"
+            value={legacyPassphrase}
+            onChange={(e) => setLegacyPassphrase(e.target.value)}
+            autoComplete="off"
+          />
+          {legacyError ? (
+            <div className="drawer__error" role="alert">
+              {legacyError}
+            </div>
+          ) : null}
+          <div className="drawer__form-actions">
+            <button type="submit" className="drawer__btn-primary" disabled={migratingLegacy}>
+              {migratingLegacy ? "迁移中…" : "迁移"}
+            </button>
+            {onDismissLegacyVaultMigration ? (
+              <button
+                type="button"
+                className="drawer__btn-ghost"
+                disabled={migratingLegacy}
+                onClick={onDismissLegacyVaultMigration}
+              >
+                跳过：这些 Key 需要重新填写
+              </button>
+            ) : null}
+          </div>
+        </form>
       ) : null}
 
       {!hasActiveRealModel ? (
@@ -303,7 +350,6 @@ export function ModelSettingsContent({
             {profiles.map((profile) => {
               const hasLocalKey = localSecretProfileIds.has(profile.id);
               const isDefault = profile.id === defaultProfileId;
-              const needsUnlock = !hasLocalKey && profile.encryptedSecret !== null;
               const isProxy = profile.config.useProxy === true;
 
               return (
@@ -314,8 +360,6 @@ export function ModelSettingsContent({
                       {isDefault ? <span className="drawer__tag is-solid">默认</span> : null}
                       {hasLocalKey ? (
                         <span className="drawer__tag">已就绪</span>
-                      ) : needsUnlock ? (
-                        <span className="drawer__tag">待解锁</span>
                       ) : (
                         <span className="drawer__tag">未设 Key</span>
                       )}
@@ -338,19 +382,6 @@ export function ModelSettingsContent({
                         设为默认
                       </button>
                     ) : null}
-                    {needsUnlock ? (
-                      <button
-                        type="button"
-                        className="drawer__btn-ghost"
-                        onClick={() => {
-                          setUnlockTargetId(unlockTargetId === profile.id ? null : profile.id);
-                          setUnlockPassphrase("");
-                          setUnlockError(null);
-                        }}
-                      >
-                        解锁密钥
-                      </button>
-                    ) : null}
                     {profile.adapterKind !== "local_cli" ? (
                       <button
                         type="button"
@@ -368,27 +399,6 @@ export function ModelSettingsContent({
                       删除
                     </button>
                   </div>
-
-                  {unlockTargetId === profile.id ? (
-                    <div className="drawer__subform">
-                      <input
-                        type="password"
-                        className="drawer__input"
-                        aria-label="输入加密口令解锁密钥"
-                        placeholder="输入端到端加密口令…"
-                        value={unlockPassphrase}
-                        onChange={(e) => setUnlockPassphrase(e.target.value)}
-                      />
-                      <button
-                        type="button"
-                        className="drawer__btn-primary"
-                        onClick={() => void handleUnlockSubmit(profile.id)}
-                      >
-                        解密并保存到本机
-                      </button>
-                      {unlockError ? <div className="drawer__error">{unlockError}</div> : null}
-                    </div>
-                  ) : null}
                 </div>
               );
             })}
@@ -453,19 +463,23 @@ export function ModelSettingsContent({
             </label>
 
             <label className="drawer__field">
-              <span className="drawer__label">
-                API Key（默认仅存本机 local_secrets，永不明文入云）
-              </span>
+              <span className="drawer__label">API Key</span>
               <input
                 type="password"
                 className="drawer__input"
                 aria-label="API Key"
                 value={apiKey}
                 onChange={(e) => setApiKey(e.target.value)}
-                placeholder={editingId ? "留空则保持当前本机密钥不变" : "sk-..."}
+                placeholder={editingId ? "留空则保持当前密钥不变" : "sk-..."}
                 autoComplete="off"
               />
             </label>
+
+            <p className="drawer__caption">
+              {masterKeyReady
+                ? "已用登录密码在本机加密，跨设备自动同步"
+                : "本机未解锁，重新登录后自动加密同步"}
+            </p>
 
             <label className="drawer__check">
               <input
@@ -475,30 +489,6 @@ export function ModelSettingsContent({
               />
               <span>经由我的 Worker 代理解决 CORS</span>
             </label>
-
-            <label className="drawer__check">
-              <input
-                type="checkbox"
-                checked={enableE2eeSync}
-                onChange={(e) => setEnableE2eeSync(e.target.checked)}
-              />
-              <span>跨设备端到端加密同步 API Key (AES-256-GCM)</span>
-            </label>
-
-            {enableE2eeSync ? (
-              <label className="drawer__field">
-                <span className="drawer__label">端到端加密口令</span>
-                <input
-                  type="password"
-                  className="drawer__input"
-                  aria-label="端到端加密口令"
-                  value={e2eePassphrase}
-                  onChange={(e) => setE2eePassphrase(e.target.value)}
-                  placeholder="用于本地加密密钥，服务端不可见"
-                  autoComplete="new-password"
-                />
-              </label>
-            ) : null}
 
             <div className="drawer__form-actions">
               {editingId ? (

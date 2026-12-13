@@ -1,6 +1,9 @@
 import {
+  clampUtf16Safe,
+  composeMarkdownDoc,
   isTableData,
   isValidTableJson,
+  parseMarkdownDoc,
   serializeTableToMarkdown,
   summarizeTableData,
   TABLE_BOUNDS,
@@ -16,10 +19,15 @@ import {
   type KeyboardEvent as ReactKeyboardEvent,
   useCallback,
   useEffect,
+  useMemo,
   useRef,
   useState,
 } from "react";
 import { generateStorageId } from "../adapters/storage.js";
+import {
+  UnifiedMarkdownEditor,
+  type UnifiedMarkdownEditorHandle,
+} from "./UnifiedMarkdownEditor.js";
 
 export interface TableCardProps {
   readonly node: TableNode;
@@ -46,6 +54,7 @@ export interface TableCardProps {
   readonly onDeleteNode?: (nodeId: string) => void;
   readonly menuCloseSeq?: number;
   readonly onMenuOpenChange?: (nodeId: string, open: boolean) => void;
+  readonly onRegisterEditorFlush?: (nodeId: string, flush: (() => void) | null) => void;
   readonly onRegisterElement: (nodeId: string, element: HTMLDivElement | null) => void;
 }
 
@@ -108,6 +117,7 @@ export const TableCard = memo(function TableCard({
   onDeleteNode,
   menuCloseSeq = 0,
   onMenuOpenChange,
+  onRegisterEditorFlush,
   onRegisterElement,
 }: TableCardProps) {
   const [menuOpen, setMenuOpen] = useState(false);
@@ -116,11 +126,14 @@ export const TableCard = memo(function TableCard({
   const [boundsNotice, setBoundsNotice] = useState<string | null>(null);
   const menuWrapRef = useRef<HTMLDivElement | null>(null);
   const cardElRef = useRef<HTMLElement | null>(null);
-  const titleInputRef = useRef<HTMLInputElement | null>(null);
+  const headerEditorHandleRef = useRef<UnifiedMarkdownEditorHandle | null>(null);
   const aiInputRef = useRef<HTMLInputElement | null>(null);
   const pendingFocusCellRef = useRef<{ rowIdx: number; colIdx: number } | null>(null);
   const pendingFocusHeaderIdxRef = useRef<number | null>(null);
   const pendingFocusTitleRef = useRef<boolean>(false);
+  const pendingHeaderClickCoordsRef = useRef<{ readonly x: number; readonly y: number } | null>(
+    null,
+  );
   const prevEditingRef = useRef<boolean>(false);
 
   const columns = node.table.columns;
@@ -190,6 +203,24 @@ export const TableCard = memo(function TableCard({
     }
   }, []);
 
+  // P1-1: Register synchronous header editor flush while editing so fast pointerdown exits persist typed text.
+  useEffect(() => {
+    if (!editing) {
+      pendingHeaderClickCoordsRef.current = null;
+      pendingFocusTitleRef.current = false;
+      return;
+    }
+    if (!onRegisterEditorFlush) {
+      return;
+    }
+    onRegisterEditorFlush(node.id, () => {
+      headerEditorHandleRef.current?.flush();
+    });
+    return () => {
+      onRegisterEditorFlush(node.id, null);
+    };
+  }, [editing, node.id, onRegisterEditorFlush]);
+
   // Apply queued focus (cell / header / title) or auto-focus top-left (0, 0) cell on entering edit mode (§3.4)
   useEffect(() => {
     const enteredEditing = editing && !prevEditingRef.current;
@@ -199,7 +230,9 @@ export const TableCard = memo(function TableCard({
     }
     if (pendingFocusTitleRef.current) {
       pendingFocusTitleRef.current = false;
-      titleInputRef.current?.focus();
+      if (pendingHeaderClickCoordsRef.current === null) {
+        headerEditorHandleRef.current?.focus();
+      }
       return;
     }
     if (pendingFocusHeaderIdxRef.current !== null) {
@@ -222,10 +255,52 @@ export const TableCard = memo(function TableCard({
       if (rows.length > 0 && columns.length > 0) {
         focusCellAt(0, 0);
       } else {
-        titleInputRef.current?.focus();
+        headerEditorHandleRef.current?.focus();
       }
     }
   }, [editing, streaming, focusCellAt, focusHeaderAt, rows.length, columns.length]);
+
+  const composedHeaderDoc = useMemo(
+    () => composeMarkdownDoc(node.title, node.table.caption ?? ""),
+    [node.table.caption, node.title],
+  );
+
+  const handleHeaderDocChange = useCallback(
+    (nextDoc: string) => {
+      if (streaming || nextDoc === composedHeaderDoc) return;
+      const parsed = parseMarkdownDoc(nextDoc);
+      // P1-5: Clamp caption to TABLE_BOUNDS.maxCaptionChars (500) and enforce 256 KiB table_json budget.
+      const nextCaption = clampUtf16Safe(parsed.body.trim(), TABLE_BOUNDS.maxCaptionChars);
+      const prevCaption = (node.table.caption ?? "").trim();
+      const patch: { title?: string; table?: TableData } = {};
+      if (parsed.title !== node.title) {
+        patch.title = parsed.title;
+      }
+      if (nextCaption !== prevCaption) {
+        const { caption: _prevCap, ...tableRest } = node.table;
+        const candidateTable: TableData =
+          nextCaption.length > 0 ? { ...tableRest, caption: nextCaption } : tableRest;
+        if (isTableData(candidateTable) && isValidTableJson(JSON.stringify(candidateTable))) {
+          setBoundsNotice(null);
+          patch.table = candidateTable;
+        } else {
+          setBoundsNotice("已达表格容量上限（最多 20 列 × 200 行，256 KiB），说明未保存");
+        }
+      }
+      if (patch.title !== undefined || patch.table !== undefined) {
+        onUpdateTable(node.id, patch);
+      }
+    },
+    [composedHeaderDoc, node.id, node.table, node.title, onUpdateTable, streaming],
+  );
+
+  const handleHeaderSaveAndExit = useCallback(
+    (finalDoc: string) => {
+      handleHeaderDocChange(finalDoc);
+      onExitEdit?.(node.id);
+    },
+    [handleHeaderDocChange, node.id, onExitEdit],
+  );
 
   const setArticleRef = useCallback(
     (el: HTMLElement | null) => {
@@ -519,6 +594,10 @@ export const TableCard = memo(function TableCard({
           const targetEl = e.target as Element | null;
           if (!targetEl?.closest("button, [data-no-drag], .popover-menu")) {
             e.stopPropagation();
+            if (targetEl?.closest(".table-card__title-row")) {
+              pendingFocusTitleRef.current = true;
+              pendingHeaderClickCoordsRef.current = { x: e.clientX, y: e.clientY };
+            }
             onEnterEdit(node.id);
           }
         }
@@ -643,39 +722,35 @@ export const TableCard = memo(function TableCard({
               aria-label="根节点"
             />
           ) : null}
-          <input
-            ref={titleInputRef}
-            type="text"
-            className="table-card__title-input"
-            aria-label="表格标题"
-            placeholder="未命名表格"
-            value={node.title}
-            readOnly={!canEditFields}
-            disabled={streaming}
-            tabIndex={canEditFields ? 0 : -1}
-            onFocus={() => onFocusChange(node.id, true)}
-            onBlur={() => onFocusChange(node.id, false)}
-            onDoubleClick={(e) => {
-              if (!editing && onEnterEdit) {
-                e.stopPropagation();
-                pendingFocusTitleRef.current = true;
-                onEnterEdit(node.id);
+          {editing ? (
+            <UnifiedMarkdownEditor
+              value={composedHeaderDoc}
+              ariaLabel="表格标题"
+              placeholder="未命名表格"
+              variant="header"
+              autoFocus={
+                pendingFocusTitleRef.current ||
+                pendingHeaderClickCoordsRef.current !== null ||
+                rows.length === 0 ||
+                columns.length === 0
               }
-            }}
-            onKeyDown={(e) => {
-              if (!editing || streaming || isImeComposingEvent(e)) return;
-              if (e.key === "Escape") {
-                e.stopPropagation();
-                onFocusChange(node.id, false);
-                e.currentTarget.blur();
-                onExitEdit?.(node.id);
-              }
-            }}
-            onChange={(e) => {
-              if (streaming) return;
-              onUpdateTable(node.id, { title: e.target.value });
-            }}
-          />
+              disabled={streaming}
+              initialClickCoords={pendingHeaderClickCoordsRef.current}
+              editorHandleRef={headerEditorHandleRef}
+              onChange={handleHeaderDocChange}
+              onSaveAndExit={handleHeaderSaveAndExit}
+              onFocusChange={(focused) => onFocusChange(node.id, focused)}
+            />
+          ) : (
+            <div className="card__header-browse">
+              <h4 className="table-card__title" data-table-title="true">
+                {node.title || "未命名表格"}
+              </h4>
+              {node.table.caption && node.table.caption.trim().length > 0 ? (
+                <p className="card__header-desc table-card__desc">{node.table.caption}</p>
+              ) : null}
+            </div>
+          )}
         </div>
 
         {aiBarOpen && onGenerateTableWithAi ? (

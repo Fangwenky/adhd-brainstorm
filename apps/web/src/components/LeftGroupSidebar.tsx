@@ -19,6 +19,7 @@ export interface LeftGroupSidebarProps {
   readonly groups: readonly DerivedWorkspaceGroup[];
   readonly nodes: readonly CanvasNode[];
   readonly activeNodeId: string | null;
+  readonly inert?: boolean;
   readonly onTogglePin: () => void;
   readonly onHoverGroup: (memberIds: readonly string[] | null) => void;
   readonly onFocusGroup: (memberIds: readonly string[]) => void;
@@ -49,6 +50,7 @@ export const LeftGroupSidebar = memo(function LeftGroupSidebar({
   groups,
   nodes,
   activeNodeId,
+  inert = false,
   onTogglePin,
   onHoverGroup,
   onFocusGroup,
@@ -108,7 +110,8 @@ export const LeftGroupSidebar = memo(function LeftGroupSidebar({
       data-left-sidebar-pinned={pinned ? "true" : "false"}
       data-ui-overlay="true"
       aria-label={mode === "atlas" ? "画布列表侧边栏" : "群与节点侧边栏"}
-      aria-hidden={!open}
+      inert={inert}
+      aria-hidden={!open || inert}
       onPointerDown={(e) => e.stopPropagation()}
       onDoubleClick={(e) => e.stopPropagation()}
       onMouseLeave={() => onHoverGroup(null)}

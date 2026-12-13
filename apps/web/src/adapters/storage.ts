@@ -209,6 +209,12 @@ export interface StorageAdapter {
 
   replaceAllSyncedEntities(changes: SyncEntityChanges, options: ReplaceAllOptions): Promise<void>;
 
+  /**
+   * Atomically wipes ALL local stores (all synced entities including `local_only` provider_profiles,
+   * `local_outbox`, `local_secrets`, `vault_keys`, and sync metadata) for logout-with-clear.
+   */
+  clearAllLocalData(): Promise<void>;
+
   close(): Promise<void>;
 }
 
@@ -973,6 +979,9 @@ function parseTimelineJson(raw: string | null, fallbackTitle: string, now: numbe
             ? parsed.axisLabels.filter((x): x is string => typeof x === "string")
             : ["一", "二", "三", "四", "五", "六", "日"],
           items: Array.isArray(parsed.items) ? (parsed.items as TimelineTask["items"]) : [],
+          ...(typeof parsed.description === "string" && parsed.description.length > 0
+            ? { description: parsed.description }
+            : {}),
         };
       }
     } catch {

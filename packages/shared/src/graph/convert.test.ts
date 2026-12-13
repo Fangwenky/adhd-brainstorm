@@ -727,4 +727,63 @@ describe("lossless 4-kind card conversion & GFM pipe-table serialization", () =>
     const convertedFromWide = convertNodeKind(wideNote, "table", { now: 7100 });
     expect(convertedFromWide.width).toBe(560);
   });
+
+  it("[PR18 R3 P1-2] losslessly restores timeline.description and original tasks on unmodified timeline_task -> note -> timeline_task round-trip without splitting description into fake tasks", () => {
+    const originalItems = [
+      createTimelineTaskItem({
+        id: "t-design",
+        title: "确定视觉规范",
+        status: "done",
+        priority: "high",
+        startRatio: 0.05,
+        endRatio: 0.35,
+      }),
+      createTimelineTaskItem({
+        id: "t-impl",
+        title: "实现统一编辑器",
+        status: "doing",
+        priority: "medium",
+        startRatio: 0.35,
+        endRatio: 0.85,
+      }),
+    ];
+    const original = createTimelineTaskNode({
+      id: "tl-with-desc",
+      workspaceId: "ws-1",
+      title: "v0.3 M2 冲刺",
+      timeline: {
+        lane: "前端",
+        description: "第一阶段目标：统一单区编辑器\n同时保持零卡顿与无损切换",
+        items: originalItems,
+      },
+    });
+
+    const asNote = convertNodeKind(original, "note", { now: 8000 });
+    expect(asNote.content).toBe(
+      "第一阶段目标：统一单区编辑器\n同时保持零卡顿与无损切换\n\n- [x] 确定视觉规范\n- [-] 实现统一编辑器",
+    );
+
+    const backToTimeline = convertNodeKind(asNote, "timeline_task", { now: 8100 });
+    expect(backToTimeline.timeline.description).toBe(
+      "第一阶段目标：统一单区编辑器\n同时保持零卡顿与无损切换",
+    );
+    expect(backToTimeline.timeline.items).toEqual(originalItems);
+    expect(backToTimeline.timeline.lane).toBe("前端");
+
+    // Description-only timeline_task (zero tasks) -> note -> timeline_task must also preserve description without fake tasks
+    const descOnly = createTimelineTaskNode({
+      id: "tl-desc-only",
+      workspaceId: "ws-1",
+      title: "阶段说明",
+      timeline: {
+        description: "仅说明文字，暂无子任务",
+        items: [],
+      },
+    });
+    const descAsNote = convertNodeKind(descOnly, "note", { now: 8200 });
+    expect(descAsNote.content).toBe("仅说明文字，暂无子任务");
+    const descBack = convertNodeKind(descAsNote, "timeline_task", { now: 8300 });
+    expect(descBack.timeline.description).toBe("仅说明文字，暂无子任务");
+    expect(descBack.timeline.items).toEqual([]);
+  });
 });

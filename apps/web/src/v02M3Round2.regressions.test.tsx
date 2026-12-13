@@ -640,16 +640,16 @@ describe("PR #13 Round 2 Regressions (P0-1..P0-4, P1-1..P1-13 & Core P2s)", () =
         ) as HTMLElement,
     );
     const noteId = noteCard.getAttribute("data-node-id") as string;
-    const titleInput = noteCard.querySelector<HTMLInputElement>(
-      ".note__title-input",
-    ) as HTMLInputElement;
+    const unifiedEditor = noteCard.querySelector<HTMLTextAreaElement>(
+      'textarea[aria-label="笔记内容"]',
+    ) as HTMLTextAreaElement;
 
     // Type spaces then clear back to empty
-    fireEvent.change(titleInput, { target: { value: "   " } });
-    fireEvent.change(titleInput, { target: { value: "" } });
+    fireEvent.change(unifiedEditor, { target: { value: "   " } });
+    fireEvent.change(unifiedEditor, { target: { value: "" } });
 
-    // Single Escape inside input exits editing AND auto-cleans blank transient card with 0 storage/outbox writes!
-    fireEvent.keyDown(titleInput, { key: "Escape" });
+    // Single Escape inside editor exits editing AND auto-cleans blank transient card with 0 storage/outbox writes!
+    fireEvent.keyDown(unifiedEditor, { key: "Escape" });
 
     await waitFor(() => {
       expect(document.querySelector(`[data-node-id="${noteId}"]`)).toBeNull();
@@ -1176,26 +1176,21 @@ describe("PR #13 Round 2 Regressions (P0-1..P0-4, P1-1..P1-13 & Core P2s)", () =
         ) as HTMLElement,
     );
     const transientId = transientEl.getAttribute("data-node-id") as string;
-    const titleInput = transientEl.querySelector<HTMLInputElement>(
-      ".note__title-input",
-    ) as HTMLInputElement;
-    fireEvent.change(titleInput, { target: { value: "同步期间不可丢失的瞬态笔记" } });
+    const unifiedEditor = transientEl.querySelector<HTMLTextAreaElement>(
+      'textarea[aria-label="笔记内容"]',
+    ) as HTMLTextAreaElement;
+    fireEvent.change(unifiedEditor, { target: { value: "同步期间不可丢失的瞬态笔记" } });
 
-    // Trigger remote sync via SettingsModal (⌘, -> 同步与安全 -> "立即同步") -> reloadStateFromStorage -> applyHydratedStateSafely
-    fireEvent.keyDown(window, { key: ",", metaKey: true });
-    fireEvent.click(screen.getByRole("tab", { name: /同步与安全/ }));
-    const syncNowBtn = screen.queryByRole("button", { name: /立即同步/ });
-    if (syncNowBtn) {
-      fireEvent.click(syncNowBtn);
-    }
+    // Trigger background focus pull while editing -> applyHydratedStateSafely MUST preserve transient card!
+    fireEvent(window, new Event("focus"));
 
     // Transient card MUST still be mounted with its text intact!
     await waitFor(() => {
       const stillThere = document.querySelector<HTMLElement>(`[data-node-id="${transientId}"]`);
       expect(stillThere).toBeTruthy();
-      expect(stillThere?.querySelector<HTMLInputElement>(".note__title-input")?.value).toBe(
-        "同步期间不可丢失的瞬态笔记",
-      );
+      expect(
+        stillThere?.querySelector<HTMLTextAreaElement>('textarea[aria-label="笔记内容"]')?.value,
+      ).toBe("同步期间不可丢失的瞬态笔记");
     });
   });
 });

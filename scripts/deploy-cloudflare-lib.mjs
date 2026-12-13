@@ -11,22 +11,34 @@ const DB_ID_KV_REGEX =
   /(?:database_id|uuid)\s*[:=]\s*["']?([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})["']?/i;
 const STANDALONE_UUID_REGEX = /\b([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\b/i;
 const ALREADY_EXISTS_REGEX = /already\s+exists|code:\s*7502|duplicate\s+database/i;
+const OWNER_USERNAME_REGEX = /^[a-zA-Z0-9_.\-@]{2,64}$/;
+const MAX_OWNER_PASSWORD_LENGTH = 256;
+const WORKERS_DEV_URL_REGEX = /https:\/\/[a-z0-9-]+(?:\.[a-z0-9-]+)*\.workers\.dev\b/i;
+const DEPLOYED_HTTPS_URL_REGEX =
+  /(?:https:\/\/[a-z0-9-]+(?:\.[a-z0-9-]+)+(?::\d+)?(?:\/[^\s"']*)?)/i;
+
+export const POST_DEPLOY_SYNC_GUIDANCE =
+  "首次打开网址填写账号密码，之后任意浏览器登录即可自动实时全量同步";
 
 export const USAGE_TEXT = [
   "Usage: node scripts/deploy-cloudflare.mjs [options]",
   "",
   "Options:",
-  "  --dry-run          Validate config & bundle via `wrangler deploy --dry-run` (no remote D1 calls)",
-  "  --no-create        Fail instead of auto-creating the D1 database if it does not exist",
-  "  --skip-migrations  Skip applying remote D1 SQL migrations",
-  "  --skip-build       Skip building apps/web even if apps/web/dist/index.html is missing",
-  "  -h, --help         Show this usage message",
+  "  --dry-run           Validate config & bundle via `wrangler deploy --dry-run` (no remote D1 calls)",
+  "  --no-create         Fail instead of auto-creating the D1 database if it does not exist",
+  "  --skip-migrations   Skip applying remote D1 SQL migrations",
+  "  --skip-build        Skip building apps/web even if apps/web/dist/index.html is missing",
+  "  --username <value>  Optional owner username pushed ONLY via `wrangler secret put OWNER_USERNAME`",
+  "  --password <value>  Optional owner password pushed ONLY via `wrangler secret put OWNER_PASSWORD` (prefer OWNER_PASSWORD env var to avoid shell history leakage)",
+  "  -h, --help          Show this usage message",
   "",
-  "Optional environment variables:",
+  "Optional environment variables (recommended for secrets to avoid shell history leakage):",
   "  ADHD_WORKER_NAME       Override Worker name from wrangler.toml",
   "  ADHD_D1_DATABASE_NAME  Override D1 database name from wrangler.toml",
   "  ADHD_D1_DATABASE_ID    Use an explicit D1 database UUID (skips d1 list/create)",
   "  ADHD_ALLOWED_ORIGINS   Override [vars] ALLOWED_ORIGINS in the temporary deploy config",
+  "  OWNER_USERNAME         Recommended: owner username pushed via `wrangler secret put` (stdin)",
+  "  OWNER_PASSWORD         Recommended: owner password pushed via `wrangler secret put` (stdin; avoids shell history)",
 ].join("\n");
 
 /**
@@ -36,6 +48,8 @@ export const USAGE_TEXT = [
  *   skipMigrations: boolean;
  *   skipBuild: boolean;
  *   help: boolean;
+ *   username?: string;
+ *   password?: string;
  * }} CliFlags
  */
 
@@ -69,6 +83,7 @@ export const USAGE_TEXT = [
  *   cwd?: string;
  *   env?: Record<string, string | undefined>;
  *   encoding?: "utf8";
+ *   input?: string;
  *   shell: false;
  *   stdio?: "inherit" | "pipe" | Array<"inherit" | "pipe" | "ignore">;
  * }} CommandRunOptions
@@ -107,6 +122,8 @@ export const USAGE_TEXT = [
  *   dbName: string;
  *   dbId: string;
  *   tempConfigName: string;
+ *   deployedUrl?: string;
+ *   secretsPushed?: string[];
  * }} DeployResult
  */
 
@@ -148,7 +165,24 @@ export function parseCliArgs(argv) {
     help: false,
   };
 
-  for (const arg of argv) {
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i] ?? "";
+    if (arg.startsWith("--username=")) {
+      const val = arg.slice("--username=".length);
+      if (val.length === 0) {
+        throw new CliUsageError(`Missing value for --username\n\n${USAGE_TEXT}`);
+      }
+      flags.username = val;
+      continue;
+    }
+    if (arg.startsWith("--password=")) {
+      const val = arg.slice("--password=".length);
+      if (val.length === 0) {
+        throw new CliUsageError(`Missing value for --password\n\n${USAGE_TEXT}`);
+      }
+      flags.password = val;
+      continue;
+    }
     switch (arg) {
       case "--dry-run":
         flags.dryRun = true;
@@ -162,6 +196,24 @@ export function parseCliArgs(argv) {
       case "--skip-build":
         flags.skipBuild = true;
         break;
+      case "--username": {
+        const nextVal = argv[i + 1];
+        if (nextVal === undefined || nextVal.length === 0 || nextVal.startsWith("-")) {
+          throw new CliUsageError(`Missing value for --username\n\n${USAGE_TEXT}`);
+        }
+        flags.username = nextVal;
+        i += 1;
+        break;
+      }
+      case "--password": {
+        const nextVal = argv[i + 1];
+        if (nextVal === undefined || nextVal.length === 0 || nextVal.startsWith("-")) {
+          throw new CliUsageError(`Missing value for --password\n\n${USAGE_TEXT}`);
+        }
+        flags.password = nextVal;
+        i += 1;
+        break;
+      }
       case "-h":
       case "--help":
         flags.help = true;
@@ -172,6 +224,113 @@ export function parseCliArgs(argv) {
   }
 
   return flags;
+}
+
+/**
+ * Extract the live deployed HTTPS Worker URL from `wrangler deploy` output.
+ * @param {string} output
+ * @returns {string | undefined}
+ */
+export function extractDeployedUrlFromOutput(output) {
+  const workersMatch = WORKERS_DEV_URL_REGEX.exec(output);
+  if (workersMatch?.[0]) {
+    return workersMatch[0];
+  }
+  const lines = output.split(/\r?\n/);
+  for (const line of lines) {
+    if (/workers\.dev|deployed|published|https:\/\//i.test(line)) {
+      const match = DEPLOYED_HTTPS_URL_REGEX.exec(line);
+      if (match?.[0]) {
+        return match[0].replace(/[),.;]+$/, "");
+      }
+    }
+  }
+  return undefined;
+}
+
+/**
+ * Validate optional owner credentials resolved from CLI flags or environment variables
+ * without ever echoing plaintext values in error messages.
+ * @param {CliFlags} flags
+ * @param {Record<string, string | undefined>} env
+ * @returns {{ username?: string; password?: string }}
+ */
+function resolveOwnerSecrets(flags, env) {
+  const rawUsername = flags.username !== undefined ? flags.username : env.OWNER_USERNAME;
+  const rawPassword = flags.password !== undefined ? flags.password : env.OWNER_PASSWORD;
+
+  /** @type {{ username?: string; password?: string }} */
+  const resolved = {};
+
+  if (rawUsername !== undefined && rawUsername.length > 0) {
+    const trimmed = rawUsername.trim();
+    if (hasControlCharacters(trimmed) || !OWNER_USERNAME_REGEX.test(trimmed)) {
+      throw new Error(
+        "Invalid OWNER_USERNAME / --username: must be 2–64 characters matching [a-zA-Z0-9_.-@] with no whitespace or control characters.",
+      );
+    }
+    resolved.username = trimmed;
+  }
+
+  if (rawPassword !== undefined && rawPassword.length > 0) {
+    if (rawPassword !== rawPassword.trim()) {
+      throw new Error(
+        "Invalid OWNER_PASSWORD / --password: leading or trailing whitespace is not allowed.",
+      );
+    }
+    if (
+      hasControlCharacters(rawPassword) ||
+      rawPassword.length < 8 ||
+      rawPassword.length > MAX_OWNER_PASSWORD_LENGTH
+    ) {
+      throw new Error(
+        `Invalid OWNER_PASSWORD / --password: must be at least 8 and at most ${MAX_OWNER_PASSWORD_LENGTH} characters with no control characters.`,
+      );
+    }
+    resolved.password = rawPassword;
+  }
+
+  return resolved;
+}
+
+/**
+ * Push a Worker secret via `wrangler secret put <NAME>` over stdin ONLY (never CLI args, never echoed).
+ * @param {CommandRunner} runCommand
+ * @param {string} execPath
+ * @param {string} wranglerBin
+ * @param {string} repoRoot
+ * @param {Record<string, string | undefined>} ciEnv
+ * @param {string} tempConfigPath
+ * @param {"OWNER_USERNAME" | "OWNER_PASSWORD"} secretName
+ * @param {string} secretValue
+ */
+function pushWranglerSecret(
+  runCommand,
+  execPath,
+  wranglerBin,
+  repoRoot,
+  ciEnv,
+  tempConfigPath,
+  secretName,
+  secretValue,
+) {
+  const result = runCommand(
+    execPath,
+    [wranglerBin, "secret", "put", secretName, "--config", tempConfigPath],
+    {
+      cwd: repoRoot,
+      env: ciEnv,
+      encoding: "utf8",
+      input: `${secretValue}\n`,
+      shell: false,
+      stdio: "pipe",
+    },
+  );
+  if (result.error || result.status !== 0) {
+    throw new Error(
+      `\`wrangler secret put ${secretName}\` failed (exit code ${result.status ?? "unknown"}). Secret value redacted.`,
+    );
+  }
 }
 
 /**
@@ -711,6 +870,7 @@ function defaultRunCommand(cmd, args, options) {
     cwd: options.cwd,
     env: options.env,
     encoding: options.encoding,
+    input: options.input,
     stdio: options.stdio,
     shell: false,
   });
@@ -747,6 +907,7 @@ export function runCloudflareDeploy(params) {
   const baseToml = readFileSync(baseWranglerPath, "utf8");
   const defaults = parseWranglerDefaults(baseToml);
   const options = resolveDeployOptions(defaults, env);
+  const ownerSecrets = resolveOwnerSecrets(flags, env);
   const wranglerBin = params.wranglerBin ?? resolveWranglerEntrypoint(repoRoot);
   const ciEnv = { ...env, CI: "true" };
 
@@ -905,7 +1066,7 @@ export function runCloudflareDeploy(params) {
       env: ciEnv,
       encoding: "utf8",
       shell: false,
-      stdio: "inherit",
+      stdio: flags.dryRun ? "inherit" : "pipe",
     });
 
     if (deployResult.error || deployResult.status !== 0) {
@@ -917,12 +1078,64 @@ export function runCloudflareDeploy(params) {
       );
     }
 
+    /** @type {string[]} */
+    const secretsPushed = [];
+    if (flags.dryRun) {
+      if (ownerSecrets.username !== undefined || ownerSecrets.password !== undefined) {
+        log("[deploy:cloudflare] Dry-run mode: skipping `wrangler secret put` for owner secrets.");
+      }
+    } else {
+      if (ownerSecrets.username !== undefined) {
+        log("[deploy:cloudflare] Pushing OWNER_USERNAME via `wrangler secret put` (stdin)...");
+        pushWranglerSecret(
+          runCommand,
+          execPath,
+          wranglerBin,
+          repoRoot,
+          ciEnv,
+          tempConfigPath,
+          "OWNER_USERNAME",
+          ownerSecrets.username,
+        );
+        secretsPushed.push("OWNER_USERNAME");
+      }
+      if (ownerSecrets.password !== undefined) {
+        log("[deploy:cloudflare] Pushing OWNER_PASSWORD via `wrangler secret put` (stdin)...");
+        pushWranglerSecret(
+          runCommand,
+          execPath,
+          wranglerBin,
+          repoRoot,
+          ciEnv,
+          tempConfigPath,
+          "OWNER_PASSWORD",
+          ownerSecrets.password,
+        );
+        secretsPushed.push("OWNER_PASSWORD");
+      }
+    }
+
+    const deployOutput = `${deployResult.stdout ?? ""}\n${deployResult.stderr ?? ""}`;
+    if (!flags.dryRun && deployOutput.trim().length > 0) {
+      log(deployOutput.trim());
+    }
+    const deployedUrl = flags.dryRun ? undefined : extractDeployedUrlFromOutput(deployOutput);
+
+    if (!flags.dryRun) {
+      if (deployedUrl) {
+        log(`[deploy:cloudflare] Live URL: ${deployedUrl}`);
+      }
+      log(`[deploy:cloudflare] ${POST_DEPLOY_SYNC_GUIDANCE}`);
+    }
+
     return {
       dryRun: flags.dryRun,
       workerName: options.workerName,
       dbName: options.dbName,
       dbId: resolvedDbId,
       tempConfigName,
+      ...(deployedUrl ? { deployedUrl } : {}),
+      ...(secretsPushed.length > 0 ? { secretsPushed } : {}),
     };
   } finally {
     process.off("SIGINT", handleSigInt);

@@ -1,6 +1,6 @@
 # Deploy ADHD-Brainstorm on Cloudflare (Zero-Edit Guide)
 
-> **Zero R2 · Zero Credit Card · Zero Upstream Sync Conflicts**: ADHD-Brainstorm stores all canvas graphs and sync metadata strictly in **Cloudflare D1** (Free Tier) and serves both the SPA and `/api/*` from a single **Cloudflare Worker** (Free Tier). The built-in `pnpm deploy:cloudflare` engine automatically resolves or creates your D1 database, applies remote SQL migrations, and deploys using a temporary gitignored config — so you edit **zero** tracked files in your Fork (including `wrangler.toml`).
+> **Zero R2 · Zero Credit Card · Zero Upstream Sync Conflicts**: ADHD-Brainstorm stores all canvas graphs, synced settings (`user_settings`), and client-encrypted model key envelopes strictly in **Cloudflare D1** (Free Tier) and serves both the SPA and `/api/*` from a single **Cloudflare Worker** (Free Tier). The built-in `pnpm deploy:cloudflare` engine automatically resolves or creates your D1 database, applies remote SQL migrations (`0001`–`0003`), and deploys using a temporary gitignored config — so you edit **zero** tracked files in your Fork (including `wrangler.toml`).
 
 ---
 
@@ -33,10 +33,10 @@
    - **Permissions note**: Ensure your Cloudflare Workers Builds / API Token permissions include **Workers Scripts (Edit)** and **D1 (Edit)** so `pnpm deploy:cloudflare` can look up or auto-create D1 and apply remote migrations on first deploy.
 3. **Click Save and Deploy**:
    - On first deploy, `pnpm deploy:cloudflare` automatically creates the `adhd-brainstorm-db` D1 database (or reuses it if it already exists), applies all SQL migrations in `migrations/` via `wrangler d1 migrations apply DB --remote`, and deploys the single Worker (`apps/api/src/index.ts`) + Static Assets (`apps/web/dist`) without modifying `wrangler.toml`.
-4. **Initialize your personal owner password**:
+4. **Open your URL & create your account**:
    - Open your deployed `https://adhd-brainstorm.<your-subdomain>.workers.dev` URL.
-   - Click the bottom-right **设置 (Settings)** gear button (or press `⌘,` / `Ctrl+,`), open the **同步与安全 (Sync & Security)** tab, and submit **设置个人主密码 (Set Owner Password)** (`POST /api/auth/setup`, minimum 8 characters).
-   - Your password is hashed with PBKDF2-SHA256 in D1 and an `HttpOnly; Secure; SameSite=Lax` session cookie is issued immediately.
+   - On first visit, the centered **创建你的空间** setup card lets you create your username + password once (`POST /api/auth/setup`, 30-day `HttpOnly; Secure; SameSite=Lax` session cookie).
+   - From that point on, logging into any browser automatically syncs all canvases, user settings (`theme`, `enablePromptCache`, default card kinds, motion & float preferences), and AES-256-GCM client-encrypted model API keys in near-realtime (`280ms` push debounce, `4s` visible poll, `0ms` same-browser `BroadcastChannel`). You can also click **"暂不同步，仅本地试用"** to try locally first.
 
 ---
 
@@ -55,7 +55,9 @@ You can also run a local dry-run before deploying (no Cloudflare login or remote
 pnpm deploy:cloudflare:dry-run
 ```
 
-> **Supported optional CLI flags**: `--dry-run`, `--no-create` (fail instead of auto-creating a missing D1 database), `--skip-migrations`, `--skip-build`.
+> **Supported optional CLI flags**: `--dry-run`, `--no-create` (fail instead of auto-creating a missing D1 database), `--skip-migrations`, `--skip-build`, `--username <value>`, `--password <value>` (optional owner secrets pushed ONLY over `wrangler secret put` stdin — never written to `wrangler.toml` and never echoed to stdout/stderr).
+>
+> **Security recommendation**: Prefer passing `OWNER_PASSWORD` (and `OWNER_USERNAME`) via environment variables (or interactive `wrangler secret put OWNER_PASSWORD`) rather than the `--password` CLI flag so your password is never recorded in shell history or process listings.
 
 ---
 
@@ -69,17 +71,27 @@ All deploy environment variables are optional — defaults come straight from ro
 | `ADHD_D1_DATABASE_NAME` | Build / Deploy env | Overrides D1 `database_name` (default: `adhd-brainstorm-db`)                                                         |
 | `ADHD_D1_DATABASE_ID`   | Build / Deploy env | Uses an explicit D1 database UUID directly (skips `d1 list` / `d1 create`)                                           |
 | `ADHD_ALLOWED_ORIGINS`  | Build / Deploy env | Overrides `[vars] ALLOWED_ORIGINS` in the temporary deploy config                                                    |
-| `OWNER_PASSWORD`        | Worker Secret      | Optional bootstrap password (disables `/api/auth/setup`; unlock via `/api/auth/login`)                               |
+| `OWNER_USERNAME`        | Worker Secret      | Optional bootstrap username pushed via `wrangler secret put OWNER_USERNAME` (stdin)                                  |
+| `OWNER_PASSWORD`        | Worker Secret      | Optional bootstrap password pushed via `wrangler secret put OWNER_PASSWORD` (stdin; disables `/api/auth/setup`)      |
 | `SESSION_SECRET`        | Worker Secret      | Optional HMAC-SHA256 signing secret (if omitted, the Worker generates & stores a 32-byte secret in D1 on first init) |
 
 Set optional runtime Worker secrets via Wrangler CLI (or Cloudflare Dashboard → Workers → **Settings → Variables and Secrets**):
 
 ```sh
+pnpm exec wrangler secret put OWNER_USERNAME
 pnpm exec wrangler secret put OWNER_PASSWORD
 pnpm exec wrangler secret put SESSION_SECRET
 ```
 
-> **Security note**: Never commit `CLOUDFLARE_API_TOKEN`, `OWNER_PASSWORD`, `SESSION_SECRET`, or AI API keys into git or `wrangler.toml`.
+> **Security note**: Never commit `CLOUDFLARE_API_TOKEN`, `OWNER_USERNAME`, `OWNER_PASSWORD`, `SESSION_SECRET`, or AI API keys into git or `wrangler.toml`. When automating deploys locally, set `OWNER_PASSWORD` via environment variable instead of `--password` CLI arguments to avoid shell history leakage.
+
+---
+
+## Upgrading an Existing v0.1 / v0.2 Deployment (100% Zero Data Loss)
+
+- Running `pnpm deploy:cloudflare` applies additive migration `0003_v03_sync_settings.sql` without touching any existing tables or passwords.
+- Existing deployments with a master password but no username stay 100% unlocked: opening the URL shows the password-only login card, and after login a one-time bottom-center prompt lets you optionally add a username.
+- If you previously encrypted model API keys with a separate v0.2 vault passphrase, **设置 (`⌘,`) → 模型** displays a one-time **"迁移模型 Key"** card to upgrade them to your login password automatically.
 
 ---
 
@@ -101,7 +113,7 @@ pnpm exec wrangler secret put SESSION_SECRET
    - 部署命令：`pnpm deploy:cloudflare`
    - 确保 Workers Builds / Cloudflare API Token 具备 **Workers + D1 Edit** 权限。
 3. **点击保存并部署**：`pnpm deploy:cloudflare` 会自动查找或创建 D1 数据库 `adhd-brainstorm-db`、自动执行远程 `migrations/` 数据库迁移，并用临时 gitignored 配置完成部署。
-4. **首次打开网址**：点击右下角 **设置 (`⌘,`)** 齿轮按钮，在 **「同步与安全」** 标签页设置个人主密码，在 **「模型」** 标签页配置 BYOK API Key 或 OpenRouter PKCE OAuth 即可开始使用。
+4. **首次打开网址填写账号密码**：打开部署后的 `https://*.workers.dev` 网址，按引导填一次账号密码即可进入应用；之后在任意浏览器登录都会自动实时全量同步所有画布、偏好设置与本机加密的模型 Key。
 
 ### 方式 B：本地两行命令一键部署（同样零修改文件）
 
@@ -109,6 +121,8 @@ pnpm exec wrangler secret put SESSION_SECRET
 pnpm install --frozen-lockfile && pnpm build
 pnpm exec wrangler login && pnpm deploy:cloudflare
 ```
+
+部署完成后终端会直接输出专属网址与提示：`首次打开网址填写账号密码，之后任意浏览器登录即可自动实时全量同步`。
 
 ### 自动追更上游（永久零冲突）
 

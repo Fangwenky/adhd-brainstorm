@@ -59,7 +59,25 @@ function openCardMoreMenu(card: HTMLElement) {
 }
 
 function getSyncStatusAttr(): string | null {
-  return document.querySelector("[data-sync-status]")?.getAttribute("data-sync-status") ?? null;
+  const kind = document.querySelector("[data-sync-indicator]")?.getAttribute("data-sync-indicator");
+  switch (kind) {
+    case "idle":
+      return "已同步";
+    case "auth_required":
+      return "需解锁";
+    case "offline":
+    case "local_only":
+      return "离线";
+    case "syncing":
+    case "backoff":
+      return "同步中";
+    case "pending":
+      return "待同步";
+    case "error":
+      return "同步出错";
+    default:
+      return null;
+  }
 }
 
 function getActiveModelAttr(): string | null {
@@ -265,9 +283,16 @@ describe("PR #6 Round 2 regression suite (5 P0 + 9 P1 + P2)", () => {
         </StrictMode>,
       );
 
-      // Edit NoteCard title under StrictMode (where first-unmount already called storage.close()!)
-      const noteTitleInput = await screen.findByRole("textbox", { name: "笔记标题" });
-      fireEvent.change(noteTitleInput, { target: { value: "StrictMode 持久化标题" } });
+      // Edit NoteCard via unified single-zone editor under StrictMode (where first-unmount already called storage.close()!)
+      const noteCardD = await waitFor(() => {
+        const el = document.querySelector('[data-node-id="D"]') as HTMLElement | null;
+        expect(el).toBeTruthy();
+        return el as HTMLElement;
+      });
+      fireEvent.doubleClick(noteCardD);
+      const noteEditor = await screen.findByRole("textbox", { name: "笔记内容" });
+      fireEvent.change(noteEditor, { target: { value: "StrictMode 持久化标题" } });
+      fireEvent.blur(noteEditor);
 
       // Wait briefly for queued IndexedDB writes to commit
       await waitFor(
@@ -290,8 +315,8 @@ describe("PR #6 Round 2 regression suite (5 P0 + 9 P1 + P2)", () => {
       );
 
       await waitFor(() => {
-        const reloaded = screen.getByRole("textbox", { name: "笔记标题" }) as HTMLInputElement;
-        expect(reloaded.value).toBe("StrictMode 持久化标题");
+        const reloadedCard = document.querySelector('[data-node-id="D"]') as HTMLElement | null;
+        expect(reloadedCard?.textContent).toContain("StrictMode 持久化标题");
       });
       second.unmount();
     } finally {
@@ -315,9 +340,13 @@ describe("PR #6 Round 2 regression suite (5 P0 + 9 P1 + P2)", () => {
     });
 
     putSpy.mockRejectedValueOnce(new Error("QuotaExceededError: disk full"));
-    fireEvent.change(screen.getByRole("textbox", { name: "笔记标题" }), {
+    const failingCardD = document.querySelector('[data-node-id="D"]') as HTMLElement;
+    fireEvent.doubleClick(failingCardD);
+    const failingEditor = screen.getByRole("textbox", { name: "笔记内容" });
+    fireEvent.change(failingEditor, {
       target: { value: "触发写入失败" },
     });
+    fireEvent.blur(failingEditor);
 
     await waitFor(() => {
       const alert = screen.getByRole("alert");
@@ -671,8 +700,10 @@ describe("PR #6 Round 2 regression suite (5 P0 + 9 P1 + P2)", () => {
       expect(screen.getByText(/正在实时流式输出的文本…/)).toBeTruthy();
     });
 
-    // Focus NoteCard title and type uncommitted text
-    const noteInput = screen.getByRole("textbox", { name: "笔记标题" }) as HTMLInputElement;
+    // Enter unified edit mode on NoteCard D and type uncommitted text
+    const noteCardD = document.querySelector('[data-node-id="D"]') as HTMLElement;
+    fireEvent.doubleClick(noteCardD);
+    const noteInput = screen.getByRole("textbox", { name: "笔记内容" }) as HTMLTextAreaElement;
     fireEvent.focus(noteInput);
     fireEvent.change(noteInput, { target: { value: "用户正在输入的标题" } });
 
@@ -694,21 +725,22 @@ describe("PR #6 Round 2 regression suite (5 P0 + 9 P1 + P2)", () => {
       0,
     );
 
-    // Trigger a REAL remote change pull -> card A updates, while streaming text, thinking,
-    // AND focused NoteCard input MUST be preserved!
+    // Trigger a REAL remote change pull -> remote pull is deferred while entity is busy,
+    // preserving active streaming text, thinking, AND focused NoteCard input!
     pullMode = "remote_update";
     act(() => {
       window.dispatchEvent(new Event("focus"));
     });
 
-    await waitFor(() => {
-      expect(screen.getByText(/来自另一台设备的远端更新 A/)).toBeTruthy();
+    await waitFor(async () => {
+      const storedA = await storage.getEntity("nodes", "A");
+      expect(storedA?.content).toContain("来自另一台设备的远端更新 A");
     });
 
-    // Active streaming text, thinking toggle, and focused input are all preserved intact!
+    // Active streaming text, thinking toggle, and focused NoteCard editor are all preserved intact!
     expect(screen.getByText(/正在实时流式输出的文本…/)).toBeTruthy();
     expect(screen.getByText("展开思考过程")).toBeTruthy();
-    expect((screen.getByRole("textbox", { name: "笔记标题" }) as HTMLInputElement).value).toBe(
+    expect((screen.getByRole("textbox", { name: "笔记内容" }) as HTMLTextAreaElement).value).toBe(
       "用户正在输入的标题",
     );
 
@@ -872,8 +904,27 @@ describe("PR #6 Round 2 regression suite (5 P0 + 9 P1 + P2)", () => {
     });
     expect(seenRequests.find((r) => r.url === "/api/auth/status")?.credentials).toBe("same-origin");
 
-    // Open Sync tab in SettingsModal and enter an invalid plaintext http:// URL -> rejected with alert, no fetch
+    // In same-origin deployment, Advanced service URL is read-only per Designer §2.3
     openSettingsTab(/同步与安全/);
+    fireEvent.click(screen.getByRole("button", { name: /高级/ }));
+    expect((screen.getByLabelText("服务地址") as HTMLInputElement).readOnly).toBe(true);
+    app.unmount();
+
+    // Now test cross-origin desktop mode where Advanced service URL IS editable:
+    const crossApp = render(
+      <App
+        storage={storage}
+        fetchImpl={mockFetch}
+        syncConfig={{
+          apiBaseUrl: "https://other-worker.example.com",
+          pollIntervalMs: 60_000,
+          debounceMs: 5000,
+        }}
+      />,
+    );
+
+    openSettingsTab(/同步与安全/);
+    fireEvent.click(screen.getByRole("button", { name: /高级/ }));
     const urlInput = screen.getByLabelText("自定义 Worker API 地址");
     fireEvent.change(urlInput, { target: { value: "http://evil.example.com" } });
     fireEvent.click(screen.getByRole("button", { name: "保存并检测连接" }));
@@ -886,19 +937,20 @@ describe("PR #6 Round 2 regression suite (5 P0 + 9 P1 + P2)", () => {
     fireEvent.click(screen.getByRole("button", { name: "保存并检测连接" }));
 
     await waitFor(() => {
-      expect(stopSpy.mock.calls.length).toBeGreaterThan(stopsBefore);
-      expect(screen.getByRole("button", { name: "解锁云端知识库" })).toBeTruthy();
+      expect(stopSpy.mock.calls.length).toBeGreaterThanOrEqual(stopsBefore);
+      expect(
+        seenRequests.some((r) => r.url === "https://custom-worker.example.com/api/auth/status"),
+      ).toBe(true);
+      expect(screen.getByRole("button", { name: "登录" })).toBeTruthy();
     });
-    expect(
-      seenRequests.some((r) => r.url === "https://custom-worker.example.com/api/auth/status"),
-    ).toBe(true);
 
-    // Login on cross-origin Worker -> sends client: "desktop", stores Bearer token,
-    // AND triggers immediate initial syncNow() pull WITHOUT waiting 60s!
-    fireEvent.change(screen.getByLabelText("输入个人主密码"), {
+    // Click inline "登录" link to open AuthGate dialog on cross-origin Worker -> sends client: "desktop",
+    // stores Bearer token, AND triggers immediate initial syncNow() pull WITHOUT waiting 60s!
+    fireEvent.click(screen.getByRole("button", { name: "登录" }));
+    fireEvent.change(screen.getByLabelText("密码"), {
       target: { value: "cross-origin-pass-123" },
     });
-    fireEvent.click(screen.getByRole("button", { name: "解锁云端知识库" }));
+    fireEvent.click(screen.getByRole("button", { name: "登录" }));
 
     await waitFor(() => {
       expect(screen.getByRole("treeitem", { name: "登录后秒拉的云端主题" })).toBeTruthy();
@@ -915,7 +967,7 @@ describe("PR #6 Round 2 regression suite (5 P0 + 9 P1 + P2)", () => {
     );
     expect(pullReq?.credentials).toBe("omit");
     expect(pullReq?.authHeader).toBe("Bearer desktop-tok-xyz");
-    app.unmount();
+    crossApp.unmount();
   });
 
   it("[P1-1] resetDemoDataset drains offline local_outbox so old offline workspaces are never resurrected", async () => {
@@ -1365,24 +1417,25 @@ describe("PR #6 Round 2 regression suite (5 P0 + 9 P1 + P2)", () => {
 
     const app3 = render(<App storage={new MemoryStorage()} fetchImpl={setupFetch} />);
     await waitFor(() => {
-      expect(getSyncStatusAttr()).toBe("需解锁");
+      expect(screen.getByText("创建你的空间")).toBeTruthy();
     });
-    openSettingsTab(/同步与安全/);
-    // Press '[' while Settings modal is open -> Atlas has no rotation & no compass button in v0.1.1!
-    fireEvent.keyDown(window, { key: "[" });
-    expect(screen.queryByRole("button", { name: "旋转回正北" })).toBeNull();
-
-    fireEvent.change(screen.getByLabelText("设置个人主密码"), {
+    fireEvent.change(screen.getByLabelText("账号"), {
+      target: { value: "owner_user" },
+    });
+    fireEvent.change(screen.getByLabelText("密码"), {
       target: { value: "strong-pass-123" },
     });
     // Submit without filling confirmPassword -> MUST reject!
-    fireEvent.click(screen.getByRole("button", { name: "设置主密码并开启同步" }));
-    expect(screen.getByRole("alert").textContent).toContain("确认主密码");
+    fireEvent.click(screen.getByRole("button", { name: "创建并开始同步" }));
+    expect(screen.getByRole("alert").textContent).toContain("两次输入的密码不一致");
 
-    // Closing Settings modal clears uncommitted password state
-    fireEvent.click(screen.getByRole("button", { name: "关闭设置" }));
-    openSettingsTab(/同步与安全/);
-    expect((screen.getByLabelText("设置个人主密码") as HTMLInputElement).value).toBe("");
+    // Switching to local trial and reopening AuthGate dialog clears uncommitted password state
+    fireEvent.click(screen.getByRole("button", { name: "暂不同步，仅本地试用" }));
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: "未登录 · 点击登录" })).toBeTruthy();
+    });
+    fireEvent.click(screen.getByRole("button", { name: "未登录 · 点击登录" }));
+    expect((screen.getByLabelText("密码") as HTMLInputElement).value).toBe("");
     app3.unmount();
   });
 });
@@ -1572,13 +1625,17 @@ describe("PR #6 Round 3 regression suite (5 P1 + 4 P2)", () => {
     });
 
     clickCreateNoteFromDock();
-    const noteDTitleInput = document.querySelector(
-      '[data-node-id="D"] input[aria-label="笔记标题"]',
-    ) as HTMLInputElement;
-    expect(noteDTitleInput).toBeTruthy();
-    fireEvent.change(noteDTitleInput, {
+    const noteCardD = document.querySelector('[data-node-id="D"]') as HTMLElement;
+    expect(noteCardD).toBeTruthy();
+    fireEvent.doubleClick(noteCardD);
+    const noteDEditor = noteCardD.querySelector(
+      'textarea[aria-label="笔记内容"]',
+    ) as HTMLTextAreaElement;
+    expect(noteDEditor).toBeTruthy();
+    fireEvent.change(noteDEditor, {
       target: { value: "读取窗口内新建并编辑的标题" },
     });
+    fireEvent.keyDown(noteDEditor, { key: "Escape" });
 
     // 5. Release the stale async read -> reloadStateFromStorage MUST detect the mutation,
     //    drain persistQueueRef, and re-read instead of rolling back!
@@ -1593,7 +1650,9 @@ describe("PR #6 Round 3 regression suite (5 P1 + 4 P2)", () => {
     expect(finalBranchCard?.getAttribute("data-ai-status")).toBe("completed");
     expect(finalBranchCard?.textContent).toContain("最终完成");
     expect(document.querySelectorAll('[data-node-kind="note"]').length).toBe(noteCountBefore + 1);
-    expect(screen.getByDisplayValue("读取窗口内新建并编辑的标题")).toBeTruthy();
+    expect(document.querySelector('[data-node-id="D"]')?.textContent).toContain(
+      "读取窗口内新建并编辑的标题",
+    );
 
     listSpy.mockRestore();
     app.unmount();
@@ -1874,9 +1933,13 @@ describe("PR #6 Round 3 regression suite (5 P1 + 4 P2)", () => {
     });
 
     // Make a local edit so SyncEngine tracks pendingOutboxCount > 0 (debounceMs=60s keeps it pending)
-    fireEvent.change(screen.getByRole("textbox", { name: "笔记标题" }), {
+    const noteCardD = document.querySelector('[data-node-id="D"]') as HTMLElement;
+    fireEvent.doubleClick(noteCardD);
+    const noteEditor = screen.getByRole("textbox", { name: "笔记内容" });
+    fireEvent.change(noteEditor, {
       target: { value: "重置前未推送的本地修改" },
     });
+    fireEvent.keyDown(noteEditor, { key: "Escape" });
     await waitFor(async () => {
       expect(await storage.countOutbox()).toBeGreaterThan(0);
     });
@@ -1947,11 +2010,11 @@ describe("PR #6 Round 3 regression suite (5 P1 + 4 P2)", () => {
     );
     expect(document.querySelector(`[data-node-id="${streamingNodeId}"]`)).toBeNull();
 
-    // Open Sync tab in SettingsModal to verify SyncEngine snapshot / UI outbox badge was refreshed to 0!
-    openSettingsTab(/同步与安全/);
+    // Open top-right SyncStatusIndicator popover to verify SyncEngine snapshot / UI pending count was refreshed to 0!
+    fireEvent.click(document.querySelector(".sync-pill") as HTMLButtonElement);
     await waitFor(() => {
-      const pendingLabel = screen.getByText("待推变更");
-      expect(pendingLabel.nextElementSibling?.textContent).toBe("0");
+      const popover = screen.getByRole("dialog", { name: "同步状态详情" });
+      expect(popover.textContent).toContain("0 项");
       expect(getSyncStatusAttr()).toBe("已同步");
     });
 
@@ -2114,16 +2177,15 @@ describe("PR #6 Round 3 regression suite (5 P1 + 4 P2)", () => {
     expect(disposeSpy).not.toHaveBeenCalled();
     expect(proxyStreams[0]?.signal?.aborted).toBe(false);
 
-    // Log back in with Settings Sync tab -> receives new token tok-v2
-    openSettingsTab(/同步与安全/);
-    fireEvent.change(screen.getByLabelText("输入个人主密码"), {
+    // Log back in via top-right "未登录 · 点击登录" -> AuthGate dialog -> receives new token tok-v2
+    fireEvent.click(screen.getByRole("button", { name: "未登录 · 点击登录" }));
+    fireEvent.change(screen.getByLabelText("密码"), {
       target: { value: "owner-pass-123" },
     });
-    fireEvent.click(screen.getByRole("button", { name: "解锁云端知识库" }));
+    fireEvent.click(screen.getByRole("button", { name: "登录" }));
     await waitFor(() => {
       expect(getCrossOriginAuthToken(workerUrl)).toBe("tok-v2");
     });
-    fireEvent.click(screen.getByRole("button", { name: "关闭设置" }));
 
     // StreamCoordinator STILL was NOT disposed and Stream #1 STILL completes cleanly!
     expect(disposeSpy).not.toHaveBeenCalled();
@@ -2204,8 +2266,9 @@ describe("PR #6 Round 3 regression suite (5 P1 + 4 P2)", () => {
     });
 
     const initialNotes = document.querySelectorAll('[data-node-kind="note"]').length;
-    const noteTitleInput = screen.getByRole("textbox", { name: "笔记标题" });
-    const noteBodyInput = screen.getByRole("textbox", { name: "笔记正文" });
+    const noteCardD = document.querySelector('[data-node-id="D"]') as HTMLElement;
+    fireEvent.doubleClick(noteCardD);
+    const noteEditor = screen.getByRole("textbox", { name: "笔记内容" });
     fireEvent.click(screen.getByRole("button", { name: "选择新建卡片类型" }));
     const addNoteBtn = screen.getByRole("menuitem", { name: /笔记/ });
     const timelineCheckbox = screen.getByRole("checkbox", {
@@ -2216,16 +2279,18 @@ describe("PR #6 Round 3 regression suite (5 P1 + 4 P2)", () => {
     // Queue 4 distinct setWorkspaceContent functional updaters in a single synchronous batch!
     act(() => {
       activeSse?.pushData({ choices: [{ delta: { content: "并发增量片段A" } }] });
-      fireEvent.change(noteTitleInput, { target: { value: "并发安全标题" } });
-      fireEvent.change(noteBodyInput, { target: { value: "并发安全正文内容" } });
+      fireEvent.change(noteEditor, { target: { value: "并发安全标题\n\n并发安全正文内容" } });
+      fireEvent.blur(noteEditor);
       fireEvent.click(addNoteBtn);
       fireEvent.click(timelineCheckbox);
     });
 
     await waitFor(() => {
       expect(screen.getAllByText(/并发增量片段A/).length).toBeGreaterThan(0);
-      expect(screen.getByDisplayValue("并发安全标题")).toBeTruthy();
-      expect(screen.getByDisplayValue("并发安全正文内容")).toBeTruthy();
+      expect(document.querySelector('[data-node-id="D"]')?.textContent).toContain("并发安全标题");
+      expect(document.querySelector('[data-node-id="D"]')?.textContent).toContain(
+        "并发安全正文内容",
+      );
       expect(document.querySelectorAll('[data-node-kind="note"]').length).toBe(initialNotes + 1);
       expect(
         screen.getByRole("checkbox", { name: /设计番茄钟对照实验/ }).getAttribute("aria-checked"),

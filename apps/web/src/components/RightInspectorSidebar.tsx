@@ -25,6 +25,7 @@ export interface RightInspectorSidebarProps {
   readonly tableStreaming: boolean;
   readonly tableAiError: string | null;
   readonly lossyConversionHint: boolean;
+  readonly inert?: boolean;
   readonly onConvertKind: (nodeId: string, targetKind: CanvasNodeKind) => void;
   readonly onToggleRoot: (nodeId: string) => void;
   readonly onSwitchAiModel: (nodeId: string, profileId: string, model: string) => void;
@@ -75,6 +76,7 @@ export const RightInspectorSidebar = memo(function RightInspectorSidebar({
   tableStreaming,
   tableAiError,
   lossyConversionHint,
+  inert = false,
   onConvertKind,
   onToggleRoot,
   onSwitchAiModel,
@@ -273,6 +275,8 @@ export const RightInspectorSidebar = memo(function RightInspectorSidebar({
       data-inspector-node-id={node.id}
       data-ui-overlay="true"
       aria-label="卡片检查器"
+      inert={inert}
+      aria-hidden={inert || undefined}
       onPointerDown={(e) => e.stopPropagation()}
       onDoubleClick={(e) => e.stopPropagation()}
     >

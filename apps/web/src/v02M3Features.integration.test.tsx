@@ -90,16 +90,21 @@ describe("v0.2-M3 Integration Suite: Atlas Summary/LOD, SearchBar, 4-Way Interac
     });
     expect(document.querySelector('[data-view-mode="atlas"]')).toBeTruthy();
 
-    const summaryInput = screen.getByLabelText("画布简介") as HTMLTextAreaElement;
-    fireEvent.change(summaryInput, { target: { value: "专注系统与时间块实验记录" } });
+    const editor = screen.getByLabelText("画布标题与简介") as HTMLTextAreaElement;
+    fireEvent.change(editor, { target: { value: "注意力与 ADHD\n\n专注系统与时间块实验记录" } });
 
-    // IME composing Enter MUST NOT commit
-    fireEvent.keyDown(summaryInput, { key: "Enter", isComposing: true, keyCode: 229 });
-    expect(screen.queryByLabelText("画布简介")).toBeTruthy();
+    // IME composing Cmd+Enter MUST NOT commit
+    fireEvent.keyDown(editor, {
+      key: "Enter",
+      metaKey: true,
+      isComposing: true,
+      keyCode: 229,
+    });
+    expect(screen.queryByLabelText("画布标题与简介")).toBeTruthy();
 
-    // Real Enter commits and persists to StorageAdapter + outbox
-    fireEvent.keyDown(summaryInput, { key: "Enter" });
-    expect(screen.queryByLabelText("画布简介")).toBeNull();
+    // Real Cmd+Enter commits and persists BOTH title & summary to StorageAdapter + outbox
+    fireEvent.keyDown(editor, { key: "Enter", metaKey: true });
+    expect(screen.queryByLabelText("画布标题与简介")).toBeNull();
     expect(wsCard.querySelector(".doc-card__summary")?.textContent).toBe(
       "专注系统与时间块实验记录",
     );
@@ -112,11 +117,13 @@ describe("v0.2-M3 Integration Suite: Atlas Summary/LOD, SearchBar, 4-Way Interac
       expect(outbox.some((o) => o.entity === "workspaces" && o.id === "ws-hub-0")).toBe(true);
     });
 
-    // 2. Re-enter summary edit and press Escape -> restores previous summary untouched
+    // 2. Re-enter unified edit, press Escape (v0.3 saves & exits), then ⌘Z restores previous summary
     fireEvent.doubleClick(wsCard);
-    const editAgain = screen.getByLabelText("画布简介") as HTMLTextAreaElement;
-    fireEvent.change(editAgain, { target: { value: "临时废弃草稿" } });
+    const editAgain = screen.getByLabelText("画布标题与简介") as HTMLTextAreaElement;
+    fireEvent.change(editAgain, { target: { value: "注意力与 ADHD\n\n临时修改草稿" } });
     fireEvent.keyDown(editAgain, { key: "Escape" });
+    expect(wsCard.querySelector(".doc-card__summary")?.textContent).toBe("临时修改草稿");
+    fireEvent.keyDown(window, { key: "z", metaKey: true });
     expect(wsCard.querySelector(".doc-card__summary")?.textContent).toBe(
       "专注系统与时间块实验记录",
     );
@@ -160,7 +167,7 @@ describe("v0.2-M3 Integration Suite: Atlas Summary/LOD, SearchBar, 4-Way Interac
 
     const nameInput = await waitFor(() => screen.getByLabelText("新画布名称"));
     fireEvent.change(nameInput, { target: { value: "双击创建的新画布" } });
-    fireEvent.keyDown(nameInput, { key: "Enter" });
+    fireEvent.keyDown(nameInput, { key: "Enter", metaKey: true });
 
     await waitFor(async () => {
       const workspaces = await storage.listEntities("workspaces");
@@ -209,7 +216,7 @@ describe("v0.2-M3 Integration Suite: Atlas Summary/LOD, SearchBar, 4-Way Interac
       expect(el).toBeTruthy();
       return el as HTMLElement;
     });
-    const noteBody = cardEl.querySelector<HTMLTextAreaElement>(".note__body-input");
+    const noteBody = cardEl.querySelector<HTMLElement>('[data-note-browse="true"]');
     expect(noteBody).toBeTruthy();
     expect(cardEl.getAttribute("data-editing")).toBe("false");
 

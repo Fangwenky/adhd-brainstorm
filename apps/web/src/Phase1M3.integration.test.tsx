@@ -30,10 +30,6 @@ function openCardMoreMenu(card: HTMLElement) {
   fireEvent.click(moreBtn);
 }
 
-function getSyncStatusAttr(): string | null {
-  return document.querySelector("[data-sync-status]")?.getAttribute("data-sync-status") ?? null;
-}
-
 function getActiveModelAttr(): string | null {
   return document.querySelector("[data-active-model]")?.getAttribute("data-active-model") ?? null;
 }
@@ -86,11 +82,15 @@ describe("Phase 1 M3 UI end-to-end integration", () => {
       expect(ws.length).toBeGreaterThan(0);
     });
 
-    // Edit NoteCard title & content
-    const noteTitleInput = screen.getByRole("textbox", { name: "笔记标题" });
-    fireEvent.change(noteTitleInput, { target: { value: "持久化观察标题" } });
-    const noteBodyInput = screen.getByRole("textbox", { name: "笔记正文" });
-    fireEvent.change(noteBodyInput, { target: { value: "刷新后依然存在的笔记正文。" } });
+    // Edit NoteCard title & content via unified single-zone Markdown editor
+    const noteCardD = document.querySelector('[data-node-id="D"]') as HTMLElement;
+    expect(noteCardD).toBeTruthy();
+    fireEvent.doubleClick(noteCardD);
+    const noteEditor = screen.getByRole("textbox", { name: "笔记内容" });
+    fireEvent.change(noteEditor, {
+      target: { value: "持久化观察标题\n\n刷新后依然存在的笔记正文。" },
+    });
+    fireEvent.keyDown(noteEditor, { key: "Escape" });
 
     // Cycle a timeline checkbox (todo -> doing)
     const todoCheckbox = screen.getByRole("checkbox", { name: /设计番茄钟对照实验/ });
@@ -112,10 +112,9 @@ describe("Phase 1 M3 UI end-to-end integration", () => {
     );
 
     await waitFor(() => {
-      const reloadedTitle = screen.getByRole("textbox", { name: "笔记标题" }) as HTMLInputElement;
-      expect(reloadedTitle.value).toBe("持久化观察标题");
-      const reloadedBody = screen.getByRole("textbox", { name: "笔记正文" }) as HTMLTextAreaElement;
-      expect(reloadedBody.value).toBe("刷新后依然存在的笔记正文。");
+      const reloadedCardD = document.querySelector('[data-node-id="D"]') as HTMLElement;
+      expect(reloadedCardD?.textContent).toContain("持久化观察标题");
+      expect(reloadedCardD?.textContent).toContain("刷新后依然存在的笔记正文。");
     });
     const reloadedCheckbox = screen.getByRole("checkbox", { name: /设计番茄钟对照实验/ });
     expect(reloadedCheckbox.getAttribute("aria-checked")).toBe("mixed");
@@ -188,6 +187,9 @@ describe("Phase 1 M3 UI end-to-end integration", () => {
     }) as unknown as typeof fetch;
 
     render(<App initialWorkspaceId="ws-hub-0" storage={storage} fetchImpl={mockFetch} />);
+
+    // Wait for initial same-origin auth probe to settle (unreachable -> reveals HUD)
+    await screen.findByRole("button", { name: "设置" });
 
     // Confirm Demo active model state before configuring real models (no Demo card badge per v0.1.1)
     expect(getActiveModelAttr()).toBe("Demo");
@@ -354,13 +356,84 @@ describe("Phase 1 M3 UI end-to-end integration", () => {
     });
   });
 
-  it("encrypts API key with opt-in E2EE into provider_profiles and unlocks it via passphrase on another device", async () => {
+  it("encrypts API key automatically via login master key into provider_profiles and auto-decrypts on another device with zero second passphrase", async () => {
     const deviceAStorage = new MemoryStorage({ clientId: "device-a" });
-    const offlineFetch = createOfflineFetch();
+    const vaultSalt = "MDEyMzQ1Njc4OWFiY2RlZg==";
+    let authenticated = false;
 
-    const first = render(<App storage={deviceAStorage} fetchImpl={offlineFetch} />);
+    const cloudFetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith("/api/auth/status")) {
+        return new Response(
+          JSON.stringify({
+            initialized: true,
+            authenticated,
+            hasEnvPassword: false,
+            hasUsername: true,
+            username: authenticated ? "fang" : null,
+            vaultSalt: authenticated ? vaultSalt : null,
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (url.endsWith("/api/auth/login") && init?.method === "POST") {
+        authenticated = true;
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            expiresAt: Date.now() + 30 * 24 * 60 * 60 * 1000,
+            hasUsername: true,
+            username: "fang",
+            vaultSalt,
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (url.includes("/api/sync/pull")) {
+        return new Response(
+          JSON.stringify({
+            headSeq: 0,
+            nextCursor: 0,
+            hasMore: false,
+            changes: {
+              workspaces: [],
+              workspace_links: [],
+              nodes: [],
+              edges: [],
+              provider_profiles: [],
+              user_settings: [],
+            },
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (url.includes("/api/sync/push")) {
+        return new Response(JSON.stringify({ serverSeq: 1, accepted: [], conflicts: [] }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      return new Response("Not Found", { status: 404 });
+    }) as unknown as typeof fetch;
+
+    const first = render(<App storage={deviceAStorage} fetchImpl={cloudFetch} />);
+
+    // Log in via AuthGate on Device A
+    await waitFor(() => {
+      expect(screen.getByLabelText("账号")).toBeTruthy();
+    });
+    fireEvent.change(screen.getByLabelText("账号"), { target: { value: "fang" } });
+    fireEvent.change(screen.getByLabelText("密码"), { target: { value: "login-pass-2026" } });
+    fireEvent.click(screen.getByRole("button", { name: "登录" }));
+
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: "设置" })).toBeTruthy();
+      expect(document.querySelector('[data-sync-indicator="idle"]')).toBeTruthy();
+    });
 
     openSettingsTab(/^模型$/);
+    // Legacy separate E2EE passphrase box is GONE in v0.3
+    expect(screen.queryByLabelText("端到端加密口令")).toBeNull();
     fireEvent.change(screen.getByRole("textbox", { name: "配置名称" }), {
       target: { value: "E2EE Anthropic" },
     });
@@ -369,10 +442,6 @@ describe("Phase 1 M3 UI end-to-end integration", () => {
     });
     fireEvent.change(screen.getByLabelText("API Key"), {
       target: { value: "sk-ant-super-secret-e2ee" },
-    });
-    fireEvent.click(screen.getByLabelText(/跨设备端到端加密同步/));
-    fireEvent.change(screen.getByLabelText("端到端加密口令"), {
-      target: { value: "vault-passphrase-2026" },
     });
     fireEvent.click(screen.getByRole("button", { name: "保存模型" }));
 
@@ -388,22 +457,19 @@ describe("Phase 1 M3 UI end-to-end integration", () => {
     first.unmount();
 
     // Simulate Device B receiving only the synced encrypted profile (no local secret yet)
+    authenticated = false;
     const deviceBStorage = new MemoryStorage({ clientId: "device-b" });
     await deviceBStorage.applyRemoteChanges({
       provider_profiles: syncedProfileRecord ? [syncedProfileRecord] : [],
     });
 
-    const second = render(<App storage={deviceBStorage} fetchImpl={offlineFetch} />);
-    openSettingsTab(/^模型$/);
-
+    const second = render(<App storage={deviceBStorage} fetchImpl={cloudFetch} />);
     await waitFor(() => {
-      expect(screen.getByRole("button", { name: "解锁密钥" })).toBeTruthy();
+      expect(screen.getByLabelText("账号")).toBeTruthy();
     });
-    fireEvent.click(screen.getByRole("button", { name: "解锁密钥" }));
-    fireEvent.change(screen.getByLabelText("输入加密口令解锁密钥"), {
-      target: { value: "vault-passphrase-2026" },
-    });
-    fireEvent.click(screen.getByRole("button", { name: "解密并保存到本机" }));
+    fireEvent.change(screen.getByLabelText("账号"), { target: { value: "fang" } });
+    fireEvent.change(screen.getByLabelText("密码"), { target: { value: "login-pass-2026" } });
+    fireEvent.click(screen.getByRole("button", { name: "登录" }));
 
     await waitFor(async () => {
       const decrypted = await deviceBStorage.getLocalSecret(syncedProfileRecord?.id ?? "");
@@ -465,38 +531,69 @@ describe("Phase 1 M3 UI end-to-end integration", () => {
 
     const offlineApp = render(<App storage={offlineStorage} fetchImpl={failingFetch} />);
     await waitFor(() => {
-      expect(getSyncStatusAttr()).toBe("离线");
+      expect(document.querySelector('[data-sync-indicator="local_only"]')).toBeTruthy();
     });
     expect(screen.queryByRole("alert")).toBeNull();
     offlineApp.unmount();
 
-    // 2. Cloud setup (initialized: false) -> POST /api/auth/setup -> SyncEngine active -> unmount calls stop & dispose
+    // 2. Cloud setup (initialized: false) -> AuthGate setup -> SyncEngine active -> logout -> login -> unmount cleanup
     const cloudStorage = new MemoryStorage();
     let initialized = false;
     let authenticated = false;
+    let hasUsername = false;
+    let username: string | null = null;
 
     const cloudFetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
       if (url.endsWith("/api/auth/status")) {
-        return new Response(JSON.stringify({ initialized, authenticated, hasEnvPassword: false }), {
-          status: 200,
-          headers: { "Content-Type": "application/json" },
-        });
+        return new Response(
+          JSON.stringify({
+            initialized,
+            authenticated,
+            hasEnvPassword: false,
+            hasUsername,
+            username: authenticated ? username : null,
+            vaultSalt: null,
+          }),
+          {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          },
+        );
       }
       if (url.endsWith("/api/auth/setup") && init?.method === "POST") {
+        const parsed = JSON.parse(String(init.body ?? "{}")) as { username?: string };
         initialized = true;
         authenticated = true;
-        return new Response(JSON.stringify({ ok: true, expiresAt: Date.now() + 60_000 }), {
-          status: 201,
-          headers: { "Content-Type": "application/json" },
-        });
+        hasUsername = Boolean(parsed.username);
+        username = parsed.username ?? null;
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            expiresAt: Date.now() + 60_000,
+            hasUsername,
+            username,
+          }),
+          {
+            status: 201,
+            headers: { "Content-Type": "application/json" },
+          },
+        );
       }
       if (url.endsWith("/api/auth/login") && init?.method === "POST") {
         authenticated = true;
-        return new Response(JSON.stringify({ ok: true, expiresAt: Date.now() + 60_000 }), {
-          status: 200,
-          headers: { "Content-Type": "application/json" },
-        });
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            expiresAt: Date.now() + 60_000,
+            hasUsername,
+            username,
+          }),
+          {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          },
+        );
       }
       if (url.endsWith("/api/auth/logout") && init?.method === "POST") {
         authenticated = false;
@@ -517,6 +614,7 @@ describe("Phase 1 M3 UI end-to-end integration", () => {
               nodes: [],
               edges: [],
               provider_profiles: [],
+              user_settings: [],
             },
           }),
           { status: 200, headers: { "Content-Type": "application/json" } },
@@ -536,40 +634,37 @@ describe("Phase 1 M3 UI end-to-end integration", () => {
 
     const cloudApp = render(<App storage={cloudStorage} fetchImpl={cloudFetch} />);
 
-    // Initially needs unlock/setup
+    // Initially shows AuthGate first-time setup card
     await waitFor(() => {
-      expect(getSyncStatusAttr()).toBe("需解锁");
+      expect(screen.getByText("创建你的空间")).toBeTruthy();
     });
 
+    fireEvent.change(screen.getByLabelText("账号"), { target: { value: "fang" } });
+    fireEvent.change(screen.getByLabelText("密码"), { target: { value: "my-strong-pass-123" } });
+    fireEvent.change(screen.getByLabelText("确认密码"), {
+      target: { value: "my-strong-pass-123" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "创建并开始同步" }));
+
+    await waitFor(() => {
+      expect(document.querySelector('[data-sync-indicator="idle"]')).toBeTruthy();
+    });
+
+    // Logout from Settings -> 同步与安全 stops SyncEngine and returns to AuthGate Login card
     openSettingsTab(/同步与安全/);
-    expect(screen.getByText("首次部署：设置个人主密码")).toBeTruthy();
-
-    fireEvent.change(screen.getByLabelText("设置个人主密码"), {
-      target: { value: "my-strong-pass-123" },
-    });
-    fireEvent.change(screen.getByLabelText("确认个人主密码"), {
-      target: { value: "my-strong-pass-123" },
-    });
-    fireEvent.click(screen.getByRole("button", { name: "设置主密码并开启同步" }));
-
+    fireEvent.click(screen.getByRole("button", { name: "退出" }));
+    fireEvent.click(screen.getByRole("button", { name: "确认退出" }));
     await waitFor(() => {
-      expect(getSyncStatusAttr()).toBe("已同步");
-    });
-
-    // Logout stops SyncEngine and switches to Login form (initialized: true, authenticated: false)
-    fireEvent.click(screen.getByRole("button", { name: "退出登录" }));
-    await waitFor(() => {
-      expect(screen.getByRole("button", { name: "解锁云端知识库" })).toBeTruthy();
+      expect(screen.getByRole("button", { name: "登录" })).toBeTruthy();
       expect(stopSpy).toHaveBeenCalled();
     });
 
     // Login restarts SyncEngine
-    fireEvent.change(screen.getByLabelText("输入个人主密码"), {
-      target: { value: "my-strong-pass-123" },
-    });
-    fireEvent.click(screen.getByRole("button", { name: "解锁云端知识库" }));
+    fireEvent.change(screen.getByLabelText("账号"), { target: { value: "fang" } });
+    fireEvent.change(screen.getByLabelText("密码"), { target: { value: "my-strong-pass-123" } });
+    fireEvent.click(screen.getByRole("button", { name: "登录" }));
     await waitFor(() => {
-      expect(getSyncStatusAttr()).toBe("已同步");
+      expect(document.querySelector('[data-sync-indicator="idle"]')).toBeTruthy();
     });
 
     const stopCountBeforeUnmount = stopSpy.mock.calls.length;

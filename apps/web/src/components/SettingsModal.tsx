@@ -1,7 +1,7 @@
 import type { CanvasNodeKind, ProviderProfile, ThemeId, Workspace } from "@adhd-brainstorm/shared";
 import { memo, useEffect, useState } from "react";
 import { ATLAS_LOD_METRICS, clampWorkspaceSummary } from "../canvas/atlasLod.js";
-import type { SyncNowResult } from "../hooks/useCloudAndModelRuntime.js";
+import type { LegacyVaultMigrationResult } from "../hooks/useCloudAndModelRuntime.js";
 import type { MotionPreference } from "../persistence/localPreferences.js";
 import type { AuthActionResult, CloudAuthStatus } from "../sync/authClient.js";
 import type { SyncEngineSnapshot } from "../sync/syncEngine.js";
@@ -34,6 +34,8 @@ export interface SettingsModalProps {
   readonly defaultProfileId: string | null;
   readonly localSecretProfileIds: ReadonlySet<string>;
   readonly statusNotice: string | null;
+  readonly masterKeyReady?: boolean;
+  readonly legacyVaultProfileIds?: readonly string[];
   readonly enablePromptCache: boolean;
   readonly onTogglePromptCache: (enabled: boolean) => void;
   readonly onSaveProfile: (
@@ -41,10 +43,10 @@ export interface SettingsModalProps {
   ) => Promise<{ ok: boolean; error?: string }>;
   readonly onDeleteProfile: (profileId: string) => Promise<void>;
   readonly onSetDefaultProfile: (profileId: string) => void;
-  readonly onUnlockEncryptedSecret: (
-    profileId: string,
-    passphrase: string,
-  ) => Promise<{ ok: boolean; error?: string }>;
+  readonly onMigrateLegacyVaultSecrets?: (
+    legacyPassphrase: string,
+  ) => Promise<LegacyVaultMigrationResult>;
+  readonly onDismissLegacyVaultMigration?: () => void;
   readonly onConnectOpenRouter: (input: {
     readonly profileId?: string;
     readonly name: string;
@@ -62,14 +64,13 @@ export interface SettingsModalProps {
     readonly value?: string;
   };
   readonly onReprobe: (overrideBaseUrl?: string) => Promise<CloudAuthStatus>;
-  readonly onSetupPassword: (password: string) => Promise<AuthActionResult>;
-  readonly onLogin: (password: string) => Promise<AuthActionResult>;
-  readonly onLogout: () => Promise<void>;
+  readonly onOpenAuthGate?: () => void;
+  readonly onSetUsername: (username: string, currentPassword?: string) => Promise<AuthActionResult>;
+  readonly onLogout: (options?: { readonly clearLocalData?: boolean }) => Promise<void>;
   readonly onChangePassword: (
     currentPassword: string,
     newPassword: string,
   ) => Promise<AuthActionResult>;
-  readonly onSyncNow: () => Promise<SyncNowResult>;
 
   // Tab 3: Canvas
   readonly defaultNewWorkspaceCardKind: CanvasNodeKind;
@@ -226,12 +227,15 @@ export const SettingsModal = memo(function SettingsModal({
   defaultProfileId,
   localSecretProfileIds,
   statusNotice,
+  masterKeyReady = false,
+  legacyVaultProfileIds = [],
   enablePromptCache,
   onTogglePromptCache,
   onSaveProfile,
   onDeleteProfile,
   onSetDefaultProfile,
-  onUnlockEncryptedSecret,
+  onMigrateLegacyVaultSecrets,
+  onDismissLegacyVaultMigration,
   onConnectOpenRouter,
   authStatus,
   syncSnapshot,
@@ -239,11 +243,10 @@ export const SettingsModal = memo(function SettingsModal({
   apiBaseUrl,
   onChangeApiBaseUrl,
   onReprobe,
-  onSetupPassword,
-  onLogin,
+  onOpenAuthGate,
+  onSetUsername,
   onLogout,
   onChangePassword,
-  onSyncNow,
   defaultNewWorkspaceCardKind,
   onChangeDefaultNewWorkspaceCardKind,
   onUpdateWorkspace,
@@ -354,12 +357,15 @@ export const SettingsModal = memo(function SettingsModal({
                 defaultProfileId={defaultProfileId}
                 localSecretProfileIds={localSecretProfileIds}
                 statusNotice={statusNotice}
+                masterKeyReady={masterKeyReady}
+                legacyVaultProfileIds={legacyVaultProfileIds}
                 enablePromptCache={enablePromptCache}
                 onTogglePromptCache={onTogglePromptCache}
                 onSaveProfile={onSaveProfile}
                 onDeleteProfile={onDeleteProfile}
                 onSetDefaultProfile={onSetDefaultProfile}
-                onUnlockEncryptedSecret={onUnlockEncryptedSecret}
+                onMigrateLegacyVaultSecrets={onMigrateLegacyVaultSecrets}
+                onDismissLegacyVaultMigration={onDismissLegacyVaultMigration}
                 onConnectOpenRouter={onConnectOpenRouter}
               />
             ) : null}
@@ -373,11 +379,10 @@ export const SettingsModal = memo(function SettingsModal({
                 apiBaseUrl={apiBaseUrl}
                 onChangeApiBaseUrl={onChangeApiBaseUrl}
                 onReprobe={onReprobe}
-                onSetupPassword={onSetupPassword}
-                onLogin={onLogin}
+                onOpenAuthGate={onOpenAuthGate}
+                onSetUsername={onSetUsername}
                 onLogout={onLogout}
                 onChangePassword={onChangePassword}
-                onSyncNow={onSyncNow}
               />
             ) : null}
 

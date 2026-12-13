@@ -397,6 +397,15 @@ function serializeTimelineToChecklist(timeline: TimelineTask): string {
     .join("\n");
 }
 
+function projectTimelineToMarkdown(timeline: TimelineTask): string {
+  const desc = (timeline.description ?? "").trim();
+  const checklist = serializeTimelineToChecklist(timeline).trim();
+  if (desc.length > 0 && checklist.length > 0) {
+    return `${desc}\n\n${checklist}`;
+  }
+  return desc.length > 0 ? desc : checklist;
+}
+
 function buildTimelineItemsFromEntries(
   entries: ReadonlyArray<{
     title: string;
@@ -758,11 +767,18 @@ export function convertNodeKind<K extends CanvasNodeKind>(
       return md.length > 0 ? md : node.content;
     }
     if (node.kind === "timeline_task") {
+      const desc = (node.timeline.description ?? "").trim();
+      const checklist = serializeTimelineToChecklist(node.timeline);
+      const combinedTimelineMarkdown = projectTimelineToMarkdown(node.timeline);
+
+      // If the user explicitly authored a timeline description, always preserve BOTH description & checklist.
+      if (desc.length > 0) {
+        return combinedTimelineMarkdown;
+      }
       if (node.content.trim().length > 0 && node.timeline.items.length === 0) {
         return node.content;
       }
       if (node.content.trim().length > 0) {
-        const checklist = serializeTimelineToChecklist(node.timeline);
         const projectedFromContent = buildTimelineFromNode(
           { ...node, kind: "note" } as NoteNode,
           node.timeline.startAt,
@@ -787,7 +803,7 @@ export function convertNodeKind<K extends CanvasNodeKind>(
         }
         return checklist.length > 0 ? checklist : node.content;
       }
-      return serializeTimelineToChecklist(node.timeline);
+      return checklist;
     }
     return node.content;
   };
@@ -911,22 +927,26 @@ export function convertNodeKind<K extends CanvasNodeKind>(
       timeline = isUnmodifiedTable ? preservedTimeline : buildTimelineFromNode(node, updatedAt);
     } else {
       const currentTrimmed = node.content.trim();
-      const serializedChecklist = serializeTimelineToChecklist(preservedTimeline).trim();
+      const preservedDesc = (preservedTimeline.description ?? "").trim();
+      const serializedProjection = projectTimelineToMarkdown(preservedTimeline);
       const projectedFromCurrent = buildTimelineFromNode(node, preservedTimeline.startAt);
-      const matchesChecklist = currentTrimmed.length > 0 && currentTrimmed === serializedChecklist;
-      const matchesProjected = timelineItemsMatch(
-        projectedFromCurrent.items,
-        preservedTimeline.items,
-      );
+      const matchesProjection =
+        currentTrimmed.length > 0 && currentTrimmed === serializedProjection;
+      const matchesProjected =
+        preservedDesc.length === 0 &&
+        timelineItemsMatch(projectedFromCurrent.items, preservedTimeline.items);
       const matchesEmptyContent =
-        currentTrimmed.length === 0 && preservedTimeline.items.length === 0;
+        currentTrimmed.length === 0 &&
+        preservedDesc.length === 0 &&
+        preservedTimeline.items.length === 0;
       const matchesAiKeyPoints =
+        preservedDesc.length === 0 &&
         node.kind === "ai_branch" &&
         node.aiMeta.keyPoints !== undefined &&
         node.aiMeta.keyPoints.length > 0 &&
         timelineItemsMatch(projectedFromCurrent.items, preservedTimeline.items);
       timeline =
-        matchesChecklist || matchesProjected || matchesEmptyContent || matchesAiKeyPoints
+        matchesProjection || matchesProjected || matchesEmptyContent || matchesAiKeyPoints
           ? preservedTimeline
           : buildTimelineFromNode(node, updatedAt);
     }

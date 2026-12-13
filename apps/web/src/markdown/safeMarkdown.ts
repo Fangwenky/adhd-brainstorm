@@ -1381,6 +1381,7 @@ export function resolveMarkdownAnchorSpans(
   source: string,
   anchors: readonly MarkdownAnchorInput[],
   preParsedDoc?: SafeMarkdownDocument,
+  options?: { readonly minOffset?: number },
 ): {
   readonly spans: readonly ResolvedAnchorSpan[];
   readonly unresolvedAnchors: readonly MarkdownAnchorInput[];
@@ -1389,6 +1390,7 @@ export function resolveMarkdownAnchorSpans(
     return { spans: [], unresolvedAnchors: [] };
   }
 
+  const minOffset = Math.max(0, options?.minOffset ?? 0);
   const doc = preParsedDoc ?? parseSafeMarkdown(source);
   const leaves = collectRenderedTextLeaves(doc);
 
@@ -1402,7 +1404,7 @@ export function resolveMarkdownAnchorSpans(
     if (
       anchor.startOffset !== undefined &&
       anchor.endOffset !== undefined &&
-      anchor.startOffset >= 0 &&
+      anchor.startOffset >= minOffset &&
       anchor.endOffset <= source.length &&
       anchor.endOffset > anchor.startOffset
     ) {
@@ -1424,12 +1426,12 @@ export function resolveMarkdownAnchorSpans(
     }
   }
 
-  // Pass 2: quote-fallback for anchors without valid exact offsets
+  // Pass 2: quote-fallback for anchors without valid exact offsets (scoped to >= minOffset body text)
   for (const anchor of anchors) {
     if (resolvedIds.has(anchor.targetNodeId) || anchor.quote.length === 0) {
       continue;
     }
-    const idx = source.indexOf(anchor.quote);
+    const idx = source.indexOf(anchor.quote, minOffset);
     if (idx >= 0) {
       spans.push({ start: idx, end: idx + anchor.quote.length, anchor });
       resolvedIds.add(anchor.targetNodeId);
@@ -1767,6 +1769,28 @@ export interface ResolvedMarkdownSelection {
   readonly quote: string;
 }
 
+export interface ResolveMarkdownSelectionOptions {
+  /**
+   * UTF-16 length of any synthetic title prefix prepended to `rawContent` (e.g. `# Title\n\n`
+   * in `NoteCard` `firstLineAsTitle` mode). Selections starting inside `[0, contentOffset)` are
+   * rejected (`null`), and body selections have `contentOffset` subtracted to align with `rawContent`.
+   */
+  readonly contentOffset?: number;
+}
+
+function readContainerContentOffset(container: HTMLElement): number {
+  const direct = container.dataset.contentOffset;
+  const raw =
+    direct !== undefined
+      ? direct
+      : container.querySelector<HTMLElement>("[data-content-offset]")?.dataset.contentOffset;
+  if (raw === undefined) {
+    return 0;
+  }
+  const parsed = Number(raw);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : 0;
+}
+
 /**
  * Resolves a browser DOM `Range` inside a `SafeMarkdown` container back into exact UTF-16
  * `[startOffset, endOffset]` character indices inside `rawContent`, including selections that
@@ -1777,6 +1801,7 @@ export function resolveMarkdownSelectionRange(
   range: Range,
   rawContent: string,
   explicitQuote?: string,
+  options?: ResolveMarkdownSelectionOptions,
 ): ResolvedMarkdownSelection | null {
   const rawRangeText =
     explicitQuote !== undefined ? explicitQuote : extractRangeTextWithoutSup(range);
@@ -1784,6 +1809,11 @@ export function resolveMarkdownSelectionRange(
   if (quote.length === 0) {
     return null;
   }
+
+  const contentOffset = Math.max(
+    0,
+    options?.contentOffset ?? readContainerContentOffset(container),
+  );
 
   // Primary path: exact DOM start/end boundary mapping via `data-src-start` / `data-src-end`
   if (range.startContainer && range.endContainer) {
@@ -1800,6 +1830,14 @@ export function resolveMarkdownSelectionRange(
         const tmp = startOffset;
         startOffset = endOffset;
         endOffset = tmp;
+      }
+      if (contentOffset > 0) {
+        // Reject selections inside or overlapping the prepended H1 title prefix
+        if (startOffset < contentOffset) {
+          return null;
+        }
+        startOffset -= contentOffset;
+        endOffset -= contentOffset;
       }
       // Trim outer whitespace if raw selection had leading/trailing spaces
       while (startOffset < endOffset && /\s/.test(rawContent[startOffset] ?? "")) {
@@ -1828,8 +1866,13 @@ export function resolveMarkdownSelectionRange(
         const minStart = Number(spans[0]?.dataset.srcStart);
         const maxEnd = Number(spans[spans.length - 1]?.dataset.srcEnd);
         if (Number.isFinite(minStart) && Number.isFinite(maxEnd) && maxEnd >= minStart) {
-          const localIdx = rawContent.indexOf(quote, minStart);
-          if (localIdx !== -1 && localIdx + quote.length <= maxEnd) {
+          if (contentOffset > 0 && minStart < contentOffset) {
+            return null;
+          }
+          const bodyMinStart = Math.max(0, minStart - contentOffset);
+          const bodyMaxEnd = Math.max(bodyMinStart, maxEnd - contentOffset);
+          const localIdx = rawContent.indexOf(quote, bodyMinStart);
+          if (localIdx !== -1 && localIdx + quote.length <= bodyMaxEnd) {
             return {
               startOffset: localIdx,
               endOffset: localIdx + quote.length,

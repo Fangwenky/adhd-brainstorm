@@ -8,6 +8,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { App } from "./App.js";
 import { createCamera } from "./canvas/camera.js";
 import { AiBranchCard } from "./components/AiBranchCard.js";
+import { LOCAL_TRIAL_STORAGE_KEY } from "./components/AuthGateModal.js";
 import { findReadingCardId } from "./components/SpatialApp.js";
 
 function mockBrowserSelection(targetNode: Node, text: string) {
@@ -56,6 +57,7 @@ function walkFiles(dir: string): string[] {
 beforeEach(() => {
   vi.useFakeTimers();
   window.history.replaceState({}, "", "/");
+  window.localStorage.setItem(LOCAL_TRIAL_STORAGE_KEY, "1");
   document.documentElement.dataset.theme = "paper";
   // JSDOM does not implement Canvas 2D context natively; return null cleanly so Canvas2DRenderer no-ops.
   vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(null);
@@ -63,6 +65,7 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup();
+  window.localStorage.clear();
   vi.restoreAllMocks();
   vi.useRealTimers();
 });
@@ -97,7 +100,7 @@ describe("Phase 0 Spatial Prototype UI behaviors", () => {
     fireEvent.click(screen.getByRole("button", { name: "+ 新画布" }));
     const input = screen.getByRole("textbox", { name: "新画布名称" });
     fireEvent.change(input, { target: { value: "具身认知实验" } });
-    fireEvent.keyDown(input, { key: "Enter" });
+    fireEvent.keyDown(input, { key: "Enter", metaKey: true });
 
     expect(screen.getByRole("treeitem", { name: "具身认知实验" })).toBeTruthy();
   });
@@ -354,13 +357,16 @@ describe("Phase 0 Spatial Prototype UI behaviors", () => {
     expect(cardA.querySelector("textarea")).toBeNull();
     expect(document.querySelector('[data-view-mode="workspace"]')).toBeTruthy();
 
-    // 2. Focus NoteCard input and press Escape
-    const noteTitleInput = screen.getByRole("textbox", { name: "笔记标题" }) as HTMLInputElement;
-    noteTitleInput.focus();
-    expect(document.activeElement).toBe(noteTitleInput);
-    fireEvent.keyDown(noteTitleInput, { key: "Escape" });
+    // 2. Double-click NoteCard to enter unified editor, focus it, and press Escape -> exits edit without leaving workspace
+    const cardD = document.querySelector('[data-node-id="D"]') as HTMLElement;
+    expect(cardD).toBeTruthy();
+    fireEvent.doubleClick(cardD);
+    const noteEditor = screen.getByRole("textbox", { name: "笔记内容" }) as HTMLTextAreaElement;
+    noteEditor.focus();
+    expect(document.activeElement).toBe(noteEditor);
+    fireEvent.keyDown(noteEditor, { key: "Escape" });
 
-    expect(document.activeElement).not.toBe(noteTitleInput);
+    expect(cardD.getAttribute("data-editing")).toBe("false");
     expect(document.querySelector('[data-view-mode="workspace"]')).toBeTruthy();
   });
 

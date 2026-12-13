@@ -25,6 +25,9 @@ export interface SafeMarkdownProps {
   readonly content: string;
   readonly anchors?: readonly MarkdownAnchorInput[];
   readonly showCaret?: boolean;
+  readonly firstLineAsTitle?: boolean;
+  readonly contentOffset?: number;
+  readonly titlePrefix?: ReactNode;
   readonly onJumpToNode?: (nodeId: string) => void;
   readonly onHighlightEdge?: (targetNodeId: string | null) => void;
 }
@@ -34,6 +37,7 @@ interface RenderContext {
   readonly spanSupOffset: ReadonlyMap<ResolvedAnchorSpan, number>;
   readonly unresolvedAnchors: readonly MarkdownAnchorInput[];
   readonly matchedUnresolvedIds: Set<string>;
+  readonly minAnchorOffset: number;
   readonly onJumpToNode?: (nodeId: string) => void;
   readonly onHighlightEdge?: (targetNodeId: string | null) => void;
 }
@@ -80,9 +84,13 @@ function collectLeafMatches(
   ctx: RenderContext,
 ): LeafMatch[] {
   const matches: LeafMatch[] = [];
+  if (srcEnd <= ctx.minAnchorOffset) {
+    return matches;
+  }
+  const effectiveSrcStart = Math.max(srcStart, ctx.minAnchorOffset);
   for (const span of ctx.spans) {
-    if (span.start < srcEnd && span.end > srcStart) {
-      const clippedStart = Math.max(srcStart, span.start);
+    if (span.start < srcEnd && span.end > effectiveSrcStart) {
+      const clippedStart = Math.max(effectiveSrcStart, span.start);
       const clippedEnd = Math.min(srcEnd, span.end);
       if (clippedEnd > clippedStart) {
         const supOffset = ctx.spanSupOffset.get(span) ?? span.end;
@@ -97,7 +105,7 @@ function collectLeafMatches(
   }
 
   // Fallback for anchors whose quote could not be found contiguously in raw source
-  if (ctx.unresolvedAnchors.length > 0) {
+  if (ctx.unresolvedAnchors.length > 0 && srcStart >= ctx.minAnchorOffset) {
     for (const anchor of ctx.unresolvedAnchors) {
       if (ctx.matchedUnresolvedIds.has(anchor.targetNodeId) || anchor.quote.length === 0) {
         continue;
@@ -621,7 +629,14 @@ function renderBlocks(
   ctx: RenderContext,
   keyPrefix: string,
   showTrailingCaret: boolean,
+  options?: {
+    readonly firstLineAsTitle?: boolean;
+    readonly titlePrefix?: ReactNode;
+  },
 ): ReactNode {
+  const firstLineAsTitle = options?.firstLineAsTitle === true;
+  const titlePrefix = options?.titlePrefix;
+
   return blocks.map((block, idx) => {
     const key = `${keyPrefix}-b-${idx}`;
     const isLast = idx === blocks.length - 1;
@@ -629,32 +644,40 @@ function renderBlocks(
 
     switch (block.type) {
       case "heading": {
+        const isCardTitleHeading = firstLineAsTitle && idx === 0 && block.level === 1;
+        const bodyHeadingClass = firstLineAsTitle && !isCardTitleHeading ? " md__h-body" : "";
         const content = (
           <>
+            {isCardTitleHeading ? titlePrefix : null}
             {renderInlines(block.children, ctx, key)}
             {caretHere ? <span className="card__caret" aria-hidden="true" /> : null}
           </>
         );
         if (block.level === 1)
           return (
-            <h1 key={key} className="md__h1">
+            <h1
+              key={key}
+              className={
+                isCardTitleHeading ? "md__h1 md__h1--card-title" : `md__h1${bodyHeadingClass}`
+              }
+            >
               {content}
             </h1>
           );
         if (block.level === 2)
           return (
-            <h2 key={key} className="md__h2">
+            <h2 key={key} className={`md__h2${bodyHeadingClass}`}>
               {content}
             </h2>
           );
         if (block.level === 3)
           return (
-            <h3 key={key} className="md__h3">
+            <h3 key={key} className={`md__h3${bodyHeadingClass}`}>
               {content}
             </h3>
           );
         return (
-          <h4 key={key} className="md__h4">
+          <h4 key={key} className={`md__h4${bodyHeadingClass}`}>
             {content}
           </h4>
         );
@@ -759,13 +782,17 @@ export const SafeMarkdown = memo(function SafeMarkdown({
   content,
   anchors = [],
   showCaret = false,
+  firstLineAsTitle = false,
+  contentOffset = 0,
+  titlePrefix,
   onJumpToNode,
   onHighlightEdge,
 }: SafeMarkdownProps) {
+  const minAnchorOffset = Math.max(0, contentOffset);
   const doc = useMemo(() => parseSafeMarkdown(content), [content]);
   const resolvedAnchors = useMemo(
-    () => resolveMarkdownAnchorSpans(content, anchors, doc),
-    [anchors, content, doc],
+    () => resolveMarkdownAnchorSpans(content, anchors, doc, { minOffset: minAnchorOffset }),
+    [anchors, content, doc, minAnchorOffset],
   );
   const spanSupOffset = useMemo(
     () => computeSpanSupOffsets(doc, resolvedAnchors.spans),
@@ -773,7 +800,15 @@ export const SafeMarkdown = memo(function SafeMarkdown({
   );
 
   if (doc.blocks.length === 0) {
-    return <p>{showCaret ? <span className="card__caret" aria-hidden="true" /> : null}</p>;
+    return (
+      <div
+        className={firstLineAsTitle ? "md md--first-line-title" : "md"}
+        data-content-offset={contentOffset > 0 ? contentOffset : undefined}
+      >
+        {titlePrefix ? <div className="md__title-prefix-standalone">{titlePrefix}</div> : null}
+        <p>{showCaret ? <span className="card__caret" aria-hidden="true" /> : null}</p>
+      </div>
+    );
   }
 
   const ctx: RenderContext = {
@@ -781,9 +816,27 @@ export const SafeMarkdown = memo(function SafeMarkdown({
     spanSupOffset,
     unresolvedAnchors: resolvedAnchors.unresolvedAnchors,
     matchedUnresolvedIds: new Set<string>(),
+    minAnchorOffset,
     onJumpToNode,
     onHighlightEdge,
   };
 
-  return <div className="md">{renderBlocks(doc.blocks, ctx, "md", showCaret)}</div>;
+  const firstBlock = doc.blocks[0];
+  const hasLeadingCardTitle =
+    firstLineAsTitle && firstBlock?.type === "heading" && firstBlock.level === 1;
+
+  return (
+    <div
+      className={firstLineAsTitle ? "md md--first-line-title" : "md"}
+      data-content-offset={contentOffset > 0 ? contentOffset : undefined}
+    >
+      {titlePrefix && !hasLeadingCardTitle ? (
+        <div className="md__title-prefix-standalone">{titlePrefix}</div>
+      ) : null}
+      {renderBlocks(doc.blocks, ctx, "md", showCaret, {
+        firstLineAsTitle,
+        titlePrefix: hasLeadingCardTitle ? titlePrefix : undefined,
+      })}
+    </div>
+  );
 });
