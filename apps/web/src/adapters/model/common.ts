@@ -336,14 +336,16 @@ function buildDirectFetchFailureChunk(
   const lower = sanitized.toLowerCase();
   const explicitCors = isExplicitCorsMessage(lower);
 
-  let isLoopbackTarget = false;
+  let isLocalOrNonHttpsTarget = false;
   try {
-    isLoopbackTarget = isLoopbackHostname(new URL(targetUrl).hostname);
+    const parsed = new URL(targetUrl);
+    isLocalOrNonHttpsTarget =
+      parsed.protocol !== "https:" || isPrivateOrLocalHostname(parsed.hostname);
   } catch {
-    isLoopbackTarget = false;
+    isLocalOrNonHttpsTarget = false;
   }
 
-  if (isLoopbackTarget && !explicitCors) {
+  if (isLocalOrNonHttpsTarget && !explicitCors) {
     return {
       type: "error",
       code: "NETWORK_ERROR",
@@ -429,41 +431,86 @@ export function resolveProxyUrl(
   return DEFAULT_WORKER_PROXY_PATH;
 }
 
-export async function readSafeErrorBody(
+interface SafeErrorBodyInfo {
+  readonly detail: string;
+  readonly isJsonObject: boolean;
+  readonly isWorkerUnauthorized: boolean;
+}
+
+async function readSafeErrorBodyInfo(
   response: Response,
   secrets: readonly (string | null | undefined)[],
-): Promise<string> {
+): Promise<SafeErrorBodyInfo> {
   try {
     const raw = await response.text();
+    const trimmedRaw = raw.trim();
     try {
       const parsed: unknown = JSON.parse(raw);
-      if (typeof parsed === "object" && parsed !== null) {
+      if (typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)) {
         const rec = parsed as Record<string, unknown>;
+        const keys = Object.keys(rec);
+        const isWorkerUnauthorized = keys.length === 1 && rec.error === "Unauthorized";
         const nestedError = rec.error;
         if (typeof nestedError === "string" && nestedError.trim().length > 0) {
-          return truncateErrorBody(sanitizeErrorMessage(nestedError, secrets));
+          return {
+            detail: truncateErrorBody(sanitizeErrorMessage(nestedError, secrets)),
+            isJsonObject: true,
+            isWorkerUnauthorized,
+          };
         }
         if (
           typeof nestedError === "object" &&
           nestedError !== null &&
           typeof (nestedError as Record<string, unknown>).message === "string"
         ) {
-          return truncateErrorBody(
-            sanitizeErrorMessage(String((nestedError as Record<string, unknown>).message), secrets),
-          );
+          return {
+            detail: truncateErrorBody(
+              sanitizeErrorMessage(
+                String((nestedError as Record<string, unknown>).message),
+                secrets,
+              ),
+            ),
+            isJsonObject: true,
+            isWorkerUnauthorized: false,
+          };
         }
         if (typeof rec.message === "string" && rec.message.trim().length > 0) {
-          return truncateErrorBody(sanitizeErrorMessage(rec.message, secrets));
+          return {
+            detail: truncateErrorBody(sanitizeErrorMessage(rec.message, secrets)),
+            isJsonObject: true,
+            isWorkerUnauthorized: false,
+          };
         }
+        return {
+          detail: truncateErrorBody(sanitizeErrorMessage(raw, secrets)),
+          isJsonObject: true,
+          isWorkerUnauthorized: false,
+        };
       }
     } catch {
       // Plain text error body
     }
     // Sanitize secrets FIRST, then truncate, so keys straddling the 500-char boundary never leak.
-    return truncateErrorBody(sanitizeErrorMessage(raw, secrets));
+    return {
+      detail: truncateErrorBody(sanitizeErrorMessage(raw, secrets)),
+      isJsonObject: false,
+      isWorkerUnauthorized: trimmedRaw.length === 0 || trimmedRaw === "Unauthorized",
+    };
   } catch {
-    return "";
+    return {
+      detail: "",
+      isJsonObject: false,
+      isWorkerUnauthorized: true,
+    };
   }
+}
+
+export async function readSafeErrorBody(
+  response: Response,
+  secrets: readonly (string | null | undefined)[],
+): Promise<string> {
+  const { detail } = await readSafeErrorBodyInfo(response, secrets);
+  return detail;
 }
 
 export type StreamingFetchResult =
@@ -582,36 +629,65 @@ export async function executeStreamingFetch(
   }
 
   if (!response.ok) {
-    if (usedFallbackProxy) {
-      if (response.status === 401) {
-        return {
-          ok: false,
-          httpStatus: 401,
-          usedProxy: true,
-          errorChunk: {
-            type: "error",
-            code: "AUTH_FAILED",
-            message: PROXY_AUTH_REQUIRED_ERROR_MESSAGE,
-            retryable: false,
-          },
-        };
-      }
-      if (response.status === 404 || response.status === 405) {
-        return {
-          ok: false,
-          httpStatus: response.status,
-          usedProxy: true,
-          errorChunk: buildDirectFetchFailureChunk(directError, targetUrl, secretsToRedact),
-        };
-      }
+    const { detail, isJsonObject, isWorkerUnauthorized } = await readSafeErrorBodyInfo(
+      response,
+      secretsToRedact,
+    );
+    if (
+      usedProxy &&
+      response.status === 401 &&
+      (detail.trim().length === 0 || isWorkerUnauthorized)
+    ) {
+      return {
+        ok: false,
+        httpStatus: 401,
+        usedProxy: true,
+        errorChunk: {
+          type: "error",
+          code: "AUTH_FAILED",
+          message: PROXY_AUTH_REQUIRED_ERROR_MESSAGE,
+          retryable: false,
+        },
+      };
     }
-    const detail = await readSafeErrorBody(response, secretsToRedact);
+    if (
+      usedFallbackProxy &&
+      (response.status === 404 || response.status === 405) &&
+      !isJsonObject
+    ) {
+      return {
+        ok: false,
+        httpStatus: response.status,
+        usedProxy: true,
+        errorChunk: buildDirectFetchFailureChunk(directError, targetUrl, secretsToRedact),
+      };
+    }
     return {
       ok: false,
       httpStatus: response.status,
       usedProxy,
       errorChunk: mapHttpStatusToStreamError(response.status, detail, secretsToRedact),
     };
+  }
+
+  if (usedProxy) {
+    const contentType = response.headers.get("content-type")?.toLowerCase() ?? "";
+    if (contentType.includes("text/html")) {
+      await response.body?.cancel().catch(() => {});
+      return {
+        ok: false,
+        httpStatus: response.status,
+        usedProxy: true,
+        errorChunk: usedFallbackProxy
+          ? buildDirectFetchFailureChunk(directError, targetUrl, secretsToRedact)
+          : {
+              type: "error",
+              code: "NETWORK_ERROR",
+              message: PROXY_UNREACHABLE_ERROR_MESSAGE,
+              retryable: true,
+            },
+      };
+    }
   }
 
   if (!response.body) {

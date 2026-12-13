@@ -9,6 +9,7 @@ import { App } from "./App.js";
 import { MemoryStorage } from "./adapters/memoryStorage.js";
 import type { ProxyStreamEnvelope } from "./adapters/model/common.js";
 import { ModelSettingsContent } from "./components/ModelDrawer.js";
+import { SettingsModal, type SettingsModalProps } from "./components/SettingsModal.js";
 import { workspaceToSyncInput } from "./persistence/spatialPersistence.js";
 import { StreamCoordinator } from "./stream/streamCoordinator.js";
 
@@ -693,5 +694,430 @@ describe("ADHD-Brainstorm v0.3.1: Model CORS Proxy, Atlas Auto-Height Doc Cards,
     const notesBeforeUndo = document.querySelectorAll('[data-node-kind="note"]').length;
     fireEvent.keyDown(window, { key: "z", metaKey: true });
     expect(document.querySelectorAll('[data-node-kind="note"]').length).toBe(notesBeforeUndo);
+  });
+
+  it("[v0.3.1 R2 P1-1] SettingsModal requires authStatus.reachable && authStatus.authenticated for cloudProxyAvailable so unauthenticated local-trial users default to useProxy=false", () => {
+    const baseProps: SettingsModalProps = {
+      open: true,
+      activeTab: "models",
+      onSelectTab: vi.fn(),
+      onClose: vi.fn(),
+      mode: "atlas",
+      activeWorkspace: null,
+      workspaces: [],
+      profiles: [],
+      defaultProfileId: null,
+      localSecretProfileIds: new Set(),
+      statusNotice: null,
+      enablePromptCache: true,
+      onTogglePromptCache: vi.fn(),
+      onSaveProfile: vi.fn(async () => ({ ok: true })),
+      onDeleteProfile: vi.fn(async () => {}),
+      onSetDefaultProfile: vi.fn(),
+      onConnectOpenRouter: vi.fn(async () => ({ ok: true })),
+      authStatus: {
+        reachable: true,
+        initialized: true,
+        authenticated: false,
+        hasEnvPassword: false,
+        hasUsername: false,
+        username: null,
+        vaultSalt: null,
+      },
+      syncSnapshot: null,
+      pendingOutboxCount: 0,
+      apiBaseUrl: "https://worker.example.com",
+      onChangeApiBaseUrl: vi.fn(() => ({ ok: true })),
+      onReprobe: vi.fn(async () => ({
+        reachable: true,
+        initialized: true,
+        authenticated: false,
+        hasEnvPassword: false,
+        hasUsername: false,
+        username: null,
+        vaultSalt: null,
+      })),
+      onSetUsername: vi.fn(async () => ({ ok: true })),
+      onLogout: vi.fn(async () => {}),
+      onChangePassword: vi.fn(async () => ({ ok: true })),
+      defaultNewWorkspaceCardKind: "ai_branch",
+      onChangeDefaultNewWorkspaceCardKind: vi.fn(),
+      onUpdateWorkspace: vi.fn(),
+      theme: "paper",
+      onChangeTheme: vi.fn(),
+      reducedMotion: false,
+      motionPreference: "system",
+      onChangeMotionPreference: vi.fn(),
+      atlasFloatEnabled: true,
+      onToggleAtlasFloat: vi.fn(),
+      onExportCurrentWorkspace: vi.fn(),
+      onExportAtlas: vi.fn(),
+      onExportCurrentWorkspaceJson: vi.fn(),
+      onExportAtlasJson: vi.fn(),
+      onCreateBlankWorkspace: vi.fn(async () => {}),
+      onResetDemoDataset: vi.fn(async () => {}),
+    };
+
+    // 1. Reachable Worker + configured apiBaseUrl, but NOT authenticated (local trial) -> useProxy defaults FALSE
+    const { rerender } = render(<SettingsModal {...baseProps} />);
+    const proxyCheckbox = screen.getByRole("checkbox", {
+      name: /经由我的 Worker 代理解决 CORS/,
+    }) as HTMLInputElement;
+    expect(proxyCheckbox.checked).toBe(false);
+
+    // 2. Reachable AND authenticated -> cloudProxyAvailable=true -> useProxy defaults TRUE
+    rerender(
+      <SettingsModal
+        {...baseProps}
+        authStatus={{
+          ...baseProps.authStatus,
+          reachable: true,
+          authenticated: true,
+        }}
+      />,
+    );
+    expect(proxyCheckbox.checked).toBe(true);
+
+    // 3. Unreachable even if stale authenticated flag -> cloudProxyAvailable=false -> useProxy defaults FALSE
+    rerender(
+      <SettingsModal
+        {...baseProps}
+        authStatus={{
+          ...baseProps.authStatus,
+          reachable: false,
+          authenticated: true,
+        }}
+      />,
+    );
+    expect(proxyCheckbox.checked).toBe(false);
+  });
+
+  it("[v0.3.1 R2 P1-3] Atlas × button blocks Enter/Space bubbling into workspace entry and is excluded from tab order in dot-LOD mode", async () => {
+    const rafQueue: FrameRequestCallback[] = [];
+    vi.spyOn(window, "requestAnimationFrame").mockImplementation((cb) => {
+      rafQueue.push(cb);
+      return rafQueue.length;
+    });
+    const flushRaf = (ts: number) => {
+      const pending = rafQueue.splice(0, rafQueue.length);
+      for (const cb of pending) {
+        cb(ts);
+      }
+    };
+
+    const storage = new MemoryStorage({ clientId: "atlas-kbd-and-dot-lod" });
+    render(<App storage={storage} fetchImpl={createOfflineFetch()} />);
+
+    await waitFor(() => {
+      expect(document.querySelector('[data-workspace-id="ws-hub-0"]')).toBeTruthy();
+      expect(document.querySelector('[data-workspace-id="ws-hub-1"]')).toBeTruthy();
+    });
+
+    // 1. Focus ws-hub-0's top-right × button and dispatch Enter & Space -> MUST NOT enter workspace!
+    const ws0Card = document.querySelector('[data-workspace-id="ws-hub-0"]') as HTMLElement;
+    const ws0DeleteBtn = ws0Card.querySelector(
+      'button[data-card-quick-delete="true"]',
+    ) as HTMLButtonElement;
+    expect(ws0DeleteBtn).toBeTruthy();
+
+    ws0DeleteBtn.focus();
+    fireEvent.keyDown(ws0DeleteBtn, { key: "Enter" });
+    fireEvent.keyDown(ws0DeleteBtn, { key: " " });
+    expect(document.querySelector('[data-view-mode="atlas"]')).toBeTruthy();
+    expect(document.querySelector('[data-workspace-id="ws-hub-0"]')).toBeTruthy();
+
+    // Browser keyboard activation (keydown Enter + synthetic detail=0 click) deletes ONLY without entering workspace
+    fireEvent.keyDown(ws0DeleteBtn, { key: "Enter" });
+    fireEvent.click(ws0DeleteBtn, { detail: 0 });
+    expect(document.querySelector('[data-view-mode="atlas"]')).toBeTruthy();
+    expect(document.querySelector('[data-workspace-id="ws-hub-0"]')).toBeNull();
+
+    // 2. Zoom Atlas out below dot-LOD threshold (< 0.60) and step RAF -> × buttons removed from DOM/tab order!
+    const atlasLayer = document.querySelector(".atlas-layer") as HTMLElement;
+    expect(atlasLayer).toBeTruthy();
+    for (let i = 0; i < 12; i += 1) {
+      fireEvent.wheel(atlasLayer, { deltaY: 300, ctrlKey: true, clientX: 640, clientY: 400 });
+    }
+    act(() => {
+      flushRaf(100);
+      flushRaf(200);
+    });
+
+    await waitFor(() => {
+      const ws1Card = document.querySelector('[data-workspace-id="ws-hub-1"]') as HTMLElement;
+      expect(ws1Card.classList.contains("is-dot-mode")).toBe(true);
+      expect(ws1Card.querySelector('button[data-card-quick-delete="true"]')).toBeNull();
+    });
+
+    // 3. Zoom back in above card threshold (> 0.68) -> × buttons return to tab order!
+    for (let i = 0; i < 18; i += 1) {
+      fireEvent.wheel(atlasLayer, { deltaY: -300, ctrlKey: true, clientX: 640, clientY: 400 });
+    }
+    act(() => {
+      flushRaf(300);
+      flushRaf(400);
+    });
+
+    await waitFor(() => {
+      const ws1Card = document.querySelector('[data-workspace-id="ws-hub-1"]') as HTMLElement;
+      expect(ws1Card.classList.contains("is-dot-mode")).toBe(false);
+      expect(ws1Card.querySelector('button[data-card-quick-delete="true"]')).toBeTruthy();
+    });
+  });
+
+  it("[v0.3.1 R2 P1-4] clicking × on a typed draft workspace (+ 新画布) with realistic pointerdown/mousedown/blur/click order discards cleanly with ZERO persisted workspaces or Outbox entries", async () => {
+    const storage = new MemoryStorage({ clientId: "draft-ws-blur-discard" });
+    render(<App storage={storage} fetchImpl={createOfflineFetch()} />);
+
+    await waitFor(async () => {
+      expect(
+        document.querySelectorAll(".doc-card[data-workspace-id]").length,
+      ).toBeGreaterThanOrEqual(2);
+      expect((await storage.listEntities("workspaces")).length).toBeGreaterThanOrEqual(2);
+    });
+
+    const workspacesBefore = await storage.listEntities("workspaces");
+    const outboxBefore = await storage.listOutbox();
+
+    // 1. Open draft workspace via + 新画布 and type a non-empty title
+    fireEvent.click(screen.getByRole("button", { name: "+ 新画布" }));
+    const draftInput = screen.getByRole("textbox", { name: "新画布名称" });
+    fireEvent.change(draftInput, { target: { value: "不应被保存的草稿画布" } });
+
+    const draftCard = document.querySelector(".doc-card.is-creating") as HTMLElement;
+    expect(draftCard).toBeTruthy();
+    const draftDeleteBtn = draftCard.querySelector(
+      'button[data-card-quick-delete="true"]',
+    ) as HTMLButtonElement;
+    expect(draftDeleteBtn).toBeTruthy();
+
+    // 2. Fire realistic browser sequence: pointerdown -> mousedown -> blur on editor -> click on ×
+    const pointerDownEvt = new MouseEvent("pointerdown", { bubbles: true, cancelable: true });
+    draftDeleteBtn.dispatchEvent(pointerDownEvt);
+    expect(pointerDownEvt.defaultPrevented).toBe(true);
+
+    const mouseDownEvt = new MouseEvent("mousedown", { bubbles: true, cancelable: true });
+    draftDeleteBtn.dispatchEvent(mouseDownEvt);
+    expect(mouseDownEvt.defaultPrevented).toBe(true);
+
+    // Even if a browser engine still fires blur on the editor before click, guard MUST skip commit!
+    fireEvent.blur(draftInput);
+    fireEvent.click(draftDeleteBtn);
+
+    expect(document.querySelector(".doc-card.is-creating")).toBeNull();
+    expect(screen.queryByRole("treeitem", { name: "不应被保存的草稿画布" })).toBeNull();
+
+    // ZERO new workspaces persisted and ZERO new Outbox entries written
+    const workspacesAfter = await storage.listEntities("workspaces");
+    const outboxAfter = await storage.listOutbox();
+    expect(workspacesAfter).toHaveLength(workspacesBefore.length);
+    expect(workspacesAfter.some((w) => w.title === "不应被保存的草稿画布")).toBe(false);
+    expect(outboxAfter).toHaveLength(outboxBefore.length);
+  });
+
+  it("[v0.3.1 R2 P2-3 & P2-4] stabilizes .doc-card ResizeObserver callbacks, ignores is-editing height, guards cross-workspace Cmd+Z selection, and resets overQuickDelete on pointercancel", async () => {
+    const storage = new MemoryStorage({ clientId: "r2-p23-p24" });
+    const observeCalls: HTMLElement[] = [];
+    const unobserveCalls: HTMLElement[] = [];
+    let observerCallback: ResizeObserverCallback | null = null;
+    const OriginalRO = globalThis.ResizeObserver;
+    class TrackingResizeObserver {
+      constructor(cb: ResizeObserverCallback) {
+        observerCallback = cb;
+      }
+      observe(target: Element) {
+        observeCalls.push(target as HTMLElement);
+      }
+      unobserve(target: Element) {
+        unobserveCalls.push(target as HTMLElement);
+      }
+      disconnect() {}
+    }
+    globalThis.ResizeObserver = TrackingResizeObserver as unknown as typeof ResizeObserver;
+
+    try {
+      render(<App storage={storage} fetchImpl={createOfflineFetch()} />);
+      await waitFor(() => {
+        expect(document.querySelector('[data-workspace-id="ws-hub-0"]')).toBeTruthy();
+        expect(document.querySelector('[data-workspace-id="ws-hub-1"]')).toBeTruthy();
+      });
+
+      const ws0Card = document.querySelector('[data-workspace-id="ws-hub-0"]') as HTMLDivElement;
+      const wsLeft = Number.parseFloat(ws0Card.style.left);
+      const wsTop = Number.parseFloat(ws0Card.style.top);
+
+      // 1. Re-renders MUST NOT churn ResizeObserver observe/unobserve on unchanged .doc-card elements
+      const observeCountBefore = observeCalls.filter((el) => el === ws0Card).length;
+      const unobserveCountBefore = unobserveCalls.filter((el) => el === ws0Card).length;
+      expect(observeCountBefore).toBe(1);
+      expect(unobserveCountBefore).toBe(0);
+
+      fireEvent.focus(ws0Card);
+      fireEvent.keyDown(window, { key: ",", metaKey: true });
+      fireEvent.keyDown(window, { key: "Escape" });
+
+      expect(observeCalls.filter((el) => el === ws0Card)).toHaveLength(observeCountBefore);
+      expect(unobserveCalls.filter((el) => el === ws0Card)).toHaveLength(unobserveCountBefore);
+
+      // 2. Editing-state .doc-card height (e.g., 240px) MUST NOT pollute browse-mode cached height (88px)
+      Object.defineProperty(ws0Card, "offsetWidth", { configurable: true, value: 200 });
+      Object.defineProperty(ws0Card, "offsetHeight", { configurable: true, value: 88 });
+      act(() => {
+        observerCallback?.(
+          [{ target: ws0Card } as unknown as ResizeObserverEntry],
+          {} as ResizeObserver,
+        );
+      });
+
+      // Enter summary edit mode -> card gets `.is-editing` and temporarily grows to 240px
+      fireEvent.doubleClick(ws0Card, { clientX: 200, clientY: 200 });
+      await waitFor(() => {
+        expect(ws0Card.classList.contains("is-editing")).toBe(true);
+      });
+      Object.defineProperty(ws0Card, "offsetHeight", { configurable: true, value: 240 });
+      act(() => {
+        observerCallback?.(
+          [{ target: ws0Card } as unknown as ResizeObserverEntry],
+          {} as ResizeObserver,
+        );
+      });
+
+      // Exit edit mode (revert DOM height to 88px before blur so only cached height matters)
+      const editInput = screen.getByRole("textbox", { name: "画布标题与简介" });
+      Object.defineProperty(ws0Card, "offsetHeight", { configurable: true, value: 0 });
+      fireEvent.keyDown(editInput, { key: "Escape" });
+      await waitFor(() => {
+        expect(ws0Card.classList.contains("is-editing")).toBe(false);
+      });
+
+      // Hover at 88px bottom -> still hits cached browse-mode 88px height (NOT polluted 240px!)
+      const camX = (window.innerWidth || 1280) / 2;
+      const camY = (window.innerHeight || 800) / 2;
+      const nowSpy = vi.spyOn(performance, "now").mockReturnValue(2000);
+      fireEvent.pointerMove(document, {
+        clientX: camX + wsLeft + 100,
+        clientY: camY + wsTop + 88,
+        buttons: 0,
+      });
+      nowSpy.mockReturnValue(2100);
+      fireEvent.pointerMove(document, {
+        clientX: camX + wsLeft + 100,
+        clientY: camY + wsTop + 88,
+        buttons: 0,
+      });
+      expect(ws0Card.classList.contains("is-edge-hot")).toBe(true);
+
+      // 3. Hovering × sets overQuickDelete; pointercancel MUST reset it so edge hover works again!
+      const deleteBtn = ws0Card.querySelector(
+        'button[data-card-quick-delete="true"]',
+      ) as HTMLButtonElement;
+      nowSpy.mockReturnValue(2200);
+      fireEvent.pointerMove(deleteBtn, {
+        clientX: camX + wsLeft + 198,
+        clientY: camY + wsTop + 2,
+        buttons: 0,
+      });
+      expect(ws0Card.classList.contains("is-edge-hot")).toBe(false);
+
+      fireEvent.pointerCancel(document);
+
+      nowSpy.mockReturnValue(2300);
+      fireEvent.pointerMove(document, {
+        clientX: camX + wsLeft + 100,
+        clientY: camY + wsTop + 88,
+        buttons: 0,
+      });
+      nowSpy.mockReturnValue(2400);
+      fireEvent.pointerMove(document, {
+        clientX: camX + wsLeft + 100,
+        clientY: camY + wsTop + 88,
+        buttons: 0,
+      });
+      expect(ws0Card.classList.contains("is-edge-hot")).toBe(true);
+      nowSpy.mockRestore();
+    } finally {
+      globalThis.ResizeObserver = OriginalRO;
+    }
+
+    // 4. Cross-workspace Cmd+Z node undo MUST NOT hijack selectedNodeId in another active workspace
+    cleanup();
+    const rafQueue: FrameRequestCallback[] = [];
+    vi.spyOn(window, "requestAnimationFrame").mockImplementation((cb) => {
+      rafQueue.push(cb);
+      return rafQueue.length;
+    });
+    let simNowMs = 10_000;
+    const portalNowSpy = vi.spyOn(performance, "now").mockImplementation(() => simNowMs);
+    const stepPortalFrames = (count = 50) => {
+      for (let i = 0; i < count; i += 1) {
+        simNowMs += 20;
+        const pending = rafQueue.splice(0, rafQueue.length);
+        for (const cb of pending) {
+          cb(simNowMs);
+        }
+      }
+    };
+
+    try {
+      const crossWsStorage = new MemoryStorage({ clientId: "cross-ws-undo-selection" });
+      render(
+        <App
+          initialWorkspaceId="ws-hub-0"
+          storage={crossWsStorage}
+          fetchImpl={createOfflineFetch()}
+        />,
+      );
+
+      await waitFor(() => {
+        expect(document.querySelector('[data-node-id="D"]')).toBeTruthy();
+      });
+
+      // Delete NoteCard D in ws-hub-0
+      const noteD = document.querySelector('[data-node-id="D"]') as HTMLElement;
+      fireEvent.click(
+        noteD.querySelector('button[data-card-quick-delete="true"]') as HTMLButtonElement,
+      );
+      expect(document.querySelector('[data-node-id="D"]')).toBeNull();
+
+      // Return to Atlas and step portal spring to completion, then enter ws-hub-1
+      fireEvent.click(screen.getByRole("button", { name: "Atlas" }));
+      act(() => {
+        stepPortalFrames(60);
+      });
+      await waitFor(() => {
+        expect(document.querySelector('[data-view-mode="atlas"]')).toBeTruthy();
+        expect(document.querySelector('[data-workspace-id="ws-hub-1"]')).toBeTruthy();
+      });
+
+      const ws1Card = document.querySelector('[data-workspace-id="ws-hub-1"]') as HTMLElement;
+      fireEvent.click(ws1Card, { detail: 0 });
+      act(() => {
+        stepPortalFrames(60);
+      });
+      await waitFor(() => {
+        expect(document.querySelector('[data-view-mode="workspace"]')).toBeTruthy();
+        expect(document.querySelectorAll(".card[data-node-id]").length).toBeGreaterThan(0);
+      });
+
+      // Select a card inside ws-hub-1
+      const ws1CardNode = document.querySelector(".card[data-node-id]") as HTMLElement;
+      const ws1SelectedId = ws1CardNode.getAttribute("data-node-id");
+      expect(ws1SelectedId).toBeTruthy();
+      fireEvent.pointerDown(ws1CardNode, { button: 0, clientX: 200, clientY: 200 });
+      fireEvent.pointerUp(window, { button: 0, clientX: 200, clientY: 200 });
+      await waitFor(() => {
+        expect(ws1CardNode.classList.contains("is-selected")).toBe(true);
+      });
+
+      // Press Cmd+Z -> restores ws-hub-0's deleted note in storage WITHOUT unselecting ws-hub-1's active card!
+      fireEvent.keyDown(window, { key: "z", metaKey: true });
+      await waitFor(async () => {
+        const ws0Nodes = await crossWsStorage.listEntities("nodes", { workspaceId: "ws-hub-0" });
+        expect(ws0Nodes.some((n) => n.kind === "note" && n.id !== "D")).toBe(true);
+      });
+      expect(ws1CardNode.classList.contains("is-selected")).toBe(true);
+    } finally {
+      portalNowSpy.mockRestore();
+    }
   });
 });

@@ -15,6 +15,7 @@ import {
   isRemoteHttpsProxyEligible,
   LOCAL_MODEL_UNREACHABLE_ERROR_MESSAGE,
   PROXY_AUTH_REQUIRED_ERROR_MESSAGE,
+  PROXY_UNREACHABLE_ERROR_MESSAGE,
   type ProxyStreamEnvelope,
   readSafeErrorBody,
   resolveProxyUrl,
@@ -1412,8 +1413,9 @@ describe("Provider Prompt Caching Pass-Through & Cache Hit Telemetry (v0.2-M2)",
           if (String(input).startsWith("https://")) {
             throw new TypeError(`Failed to fetch with ${secretKey}`);
           }
-          return new Response(JSON.stringify({ error: `Unauthorized ${authToken}` }), {
+          return new Response(JSON.stringify({ error: "Unauthorized" }), {
             status: 401,
+            headers: { "Content-Type": "application/json" },
           });
         },
       },
@@ -1616,5 +1618,272 @@ describe("Provider Prompt Caching Pass-Through & Cache Hit Telemetry (v0.2-M2)",
     expect(proxyChunks.some((c) => c.type === "delta" && c.text === "Proxy 422 compat OK")).toBe(
       true,
     );
+  });
+
+  it("[v0.3.1 R2 P1-2] executeStreamingFetch distinguishes Worker proxy 401/404/405 from real upstream LLM errors across explicit and fallback proxy paths", async () => {
+    const secretKey = "sk-ant-secret-key-xyz";
+
+    // 1. Explicit useProxy=true with Worker requireOwnerAuth 401 -> PROXY_AUTH_REQUIRED_ERROR_MESSAGE
+    const explicitWorker401 = await executeStreamingFetch({
+      targetUrl: "https://api.anthropic.com/v1/messages",
+      headers: { "x-api-key": secretKey },
+      body: { model: "claude-sonnet-4-5" },
+      runtime: {
+        profile: makeProfile({
+          adapterKind: "anthropic",
+          baseUrl: "https://api.anthropic.com",
+          config: { useProxy: true },
+        }),
+        proxyUrl: "/api/proxy/stream",
+        fetchImpl: async () =>
+          new Response(JSON.stringify({ error: "Unauthorized" }), {
+            status: 401,
+            headers: { "Content-Type": "application/json" },
+          }),
+      },
+      signal: new AbortController().signal,
+      secretsToRedact: [secretKey],
+    });
+    expect(explicitWorker401.ok).toBe(false);
+    if (!explicitWorker401.ok) {
+      expect(explicitWorker401.errorChunk.code).toBe("AUTH_FAILED");
+      expect(explicitWorker401.errorChunk.message).toBe(PROXY_AUTH_REQUIRED_ERROR_MESSAGE);
+    }
+
+    // 2. Fallback proxy with empty 401 body -> PROXY_AUTH_REQUIRED_ERROR_MESSAGE
+    const fallbackEmpty401 = await executeStreamingFetch({
+      targetUrl: "https://api.anthropic.com/v1/messages",
+      headers: { "x-api-key": secretKey },
+      body: { model: "claude-sonnet-4-5" },
+      runtime: {
+        profile: makeProfile({
+          adapterKind: "anthropic",
+          baseUrl: "https://api.anthropic.com",
+          config: { useProxy: false },
+        }),
+        fallbackProxyUrl: "/api/proxy/stream",
+        fetchImpl: async (input) => {
+          if (String(input).startsWith("https://")) {
+            throw new TypeError("Failed to fetch");
+          }
+          return new Response("", { status: 401 });
+        },
+      },
+      signal: new AbortController().signal,
+      secretsToRedact: [secretKey],
+    });
+    expect(fallbackEmpty401.ok).toBe(false);
+    if (!fallbackEmpty401.ok) {
+      expect(fallbackEmpty401.errorChunk.code).toBe("AUTH_FAILED");
+      expect(fallbackEmpty401.errorChunk.message).toBe(PROXY_AUTH_REQUIRED_ERROR_MESSAGE);
+    }
+
+    // 3. Real upstream Anthropic authentication_error 401 through proxy (both explicit and fallback)
+    // MUST surface real upstream auth error (with secrets redacted), NOT PROXY_AUTH_REQUIRED_ERROR_MESSAGE!
+    for (const useProxy of [true, false]) {
+      const upstream401 = await executeStreamingFetch({
+        targetUrl: "https://api.anthropic.com/v1/messages",
+        headers: { "x-api-key": secretKey },
+        body: { model: "claude-sonnet-4-5" },
+        runtime: {
+          profile: makeProfile({
+            adapterKind: "anthropic",
+            baseUrl: "https://api.anthropic.com",
+            config: { useProxy },
+          }),
+          ...(useProxy
+            ? { proxyUrl: "/api/proxy/stream" }
+            : { fallbackProxyUrl: "/api/proxy/stream" }),
+          fetchImpl: async (input) => {
+            if (!useProxy && String(input).startsWith("https://")) {
+              throw new TypeError("Failed to fetch");
+            }
+            return new Response(
+              JSON.stringify({
+                type: "error",
+                error: {
+                  type: "authentication_error",
+                  message: `invalid x-api-key ${secretKey}`,
+                },
+              }),
+              { status: 401, headers: { "Content-Type": "application/json" } },
+            );
+          },
+        },
+        signal: new AbortController().signal,
+        secretsToRedact: [secretKey],
+      });
+      expect(upstream401.ok).toBe(false);
+      if (!upstream401.ok) {
+        expect(upstream401.errorChunk.code).toBe("AUTH_FAILED");
+        expect(upstream401.errorChunk.message).not.toBe(PROXY_AUTH_REQUIRED_ERROR_MESSAGE);
+        expect(upstream401.errorChunk.message).toContain("invalid x-api-key");
+        expect(upstream401.errorChunk.message).toContain("[REDACTED]");
+        expect(upstream401.errorChunk.message).not.toContain(secretKey);
+      }
+    }
+
+    // 4. Fallback proxy 404/405 HTML or empty (static host) -> DIRECT_CORS_FAILED_ERROR_MESSAGE
+    for (const [status, body, contentType] of [
+      [404, "<!doctype html><html><body>404 Not Found</body></html>", "text/html"],
+      [405, "", "text/plain"],
+    ] as const) {
+      const staticFail = await executeStreamingFetch({
+        targetUrl: "https://api.minimaxi.com/anthropic/v1/messages",
+        headers: { "x-api-key": secretKey },
+        body: { model: "MiniMax-M1" },
+        runtime: {
+          profile: makeProfile({
+            adapterKind: "anthropic",
+            baseUrl: "https://api.minimaxi.com/anthropic",
+            config: { useProxy: false },
+          }),
+          fallbackProxyUrl: "/api/proxy/stream",
+          fetchImpl: async (input) => {
+            if (String(input).startsWith("https://")) {
+              throw new TypeError("Failed to fetch");
+            }
+            return new Response(body, { status, headers: { "Content-Type": contentType } });
+          },
+        },
+        signal: new AbortController().signal,
+        secretsToRedact: [secretKey],
+      });
+      expect(staticFail.ok).toBe(false);
+      if (!staticFail.ok) {
+        expect(staticFail.errorChunk.message).toBe(DIRECT_CORS_FAILED_ERROR_MESSAGE);
+      }
+    }
+
+    // 5. Fallback proxy 404 JSON upstream error (e.g., wrong model ID) -> surfaces real upstream error!
+    const upstreamModelNotFound = await executeStreamingFetch({
+      targetUrl: "https://api.openai.com/v1/chat/completions",
+      headers: { Authorization: `Bearer ${secretKey}` },
+      body: { model: "nonexistent-model" },
+      runtime: {
+        profile: makeProfile({
+          baseUrl: "https://api.openai.com/v1",
+          config: { useProxy: false },
+        }),
+        fallbackProxyUrl: "/api/proxy/stream",
+        fetchImpl: async (input) => {
+          if (String(input).startsWith("https://")) {
+            throw new TypeError("Failed to fetch");
+          }
+          return new Response(JSON.stringify({ error: { message: "model not found" } }), {
+            status: 404,
+            headers: { "Content-Type": "application/json" },
+          });
+        },
+      },
+      signal: new AbortController().signal,
+      secretsToRedact: [secretKey],
+    });
+    expect(upstreamModelNotFound.ok).toBe(false);
+    if (!upstreamModelNotFound.ok) {
+      expect(upstreamModelNotFound.errorChunk.message).not.toBe(DIRECT_CORS_FAILED_ERROR_MESSAGE);
+      expect(upstreamModelNotFound.errorChunk.message).toContain("model not found");
+    }
+  });
+
+  it("[v0.3.1 R2 P2-1 & P2-2] rejects 200 text/html SPA fallback from proxy and classifies unreachable LAN/HTTP models as local connection errors", async () => {
+    // 1. Explicit proxy returning 200 text/html (SPA index.html) cancels body and reports PROXY_UNREACHABLE_ERROR_MESSAGE
+    let explicitCanceled = false;
+    const explicitHtmlStream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode("<!doctype html><html></html>"));
+      },
+      cancel() {
+        explicitCanceled = true;
+      },
+    });
+    const explicitHtmlRes = await executeStreamingFetch({
+      targetUrl: "https://api.openai.com/v1/chat/completions",
+      headers: {},
+      body: { model: "gpt-4o-mini" },
+      runtime: {
+        profile: makeProfile({ config: { useProxy: true } }),
+        proxyUrl: "/api/proxy/stream",
+        fetchImpl: async () =>
+          new Response(explicitHtmlStream, {
+            status: 200,
+            headers: { "Content-Type": "text/html; charset=utf-8" },
+          }),
+      },
+      signal: new AbortController().signal,
+      secretsToRedact: [],
+    });
+    expect(explicitCanceled).toBe(true);
+    expect(explicitHtmlRes.ok).toBe(false);
+    if (!explicitHtmlRes.ok) {
+      expect(explicitHtmlRes.errorChunk.message).toBe(PROXY_UNREACHABLE_ERROR_MESSAGE);
+    }
+
+    // 2. Fallback proxy returning 200 text/html cancels body and reports DIRECT_CORS_FAILED_ERROR_MESSAGE
+    let fallbackCanceled = false;
+    const fallbackHtmlStream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode("<!doctype html><html></html>"));
+      },
+      cancel() {
+        fallbackCanceled = true;
+      },
+    });
+    const fallbackHtmlRes = await executeStreamingFetch({
+      targetUrl: "https://api.openai.com/v1/chat/completions",
+      headers: {},
+      body: { model: "gpt-4o-mini" },
+      runtime: {
+        profile: makeProfile({ config: { useProxy: false } }),
+        fallbackProxyUrl: "/api/proxy/stream",
+        fetchImpl: async (input) => {
+          if (String(input).startsWith("https://")) {
+            throw new TypeError("Failed to fetch");
+          }
+          return new Response(fallbackHtmlStream, {
+            status: 200,
+            headers: { "Content-Type": "text/html; charset=utf-8" },
+          });
+        },
+      },
+      signal: new AbortController().signal,
+      secretsToRedact: [],
+    });
+    expect(fallbackCanceled).toBe(true);
+    expect(fallbackHtmlRes.ok).toBe(false);
+    if (!fallbackHtmlRes.ok) {
+      expect(fallbackHtmlRes.errorChunk.message).toBe(DIRECT_CORS_FAILED_ERROR_MESSAGE);
+    }
+
+    // 3. Unreachable LAN / private IP / non-HTTPS models report LOCAL_MODEL_UNREACHABLE_ERROR_MESSAGE
+    // instead of wrongly advising to enable Cloudflare Worker proxy!
+    for (const lanTarget of [
+      "http://192.168.1.10:11434/v1/chat/completions",
+      "https://192.168.1.10:8443/v1/chat/completions",
+      "http://10.0.0.5:8000/v1/chat/completions",
+      "http://intranet-llm.example.com:8000/v1/chat/completions",
+    ]) {
+      const seenUrls: string[] = [];
+      const lanFail = await executeStreamingFetch({
+        targetUrl: lanTarget,
+        headers: {},
+        body: { model: "llama3.2" },
+        runtime: {
+          profile: makeProfile({ baseUrl: lanTarget, config: { useProxy: false } }),
+          fallbackProxyUrl: "/api/proxy/stream",
+          fetchImpl: async (input) => {
+            seenUrls.push(String(input));
+            throw new TypeError("Failed to fetch");
+          },
+        },
+        signal: new AbortController().signal,
+        secretsToRedact: [],
+      });
+      expect(seenUrls).toEqual([lanTarget]);
+      expect(lanFail.ok).toBe(false);
+      if (!lanFail.ok) {
+        expect(lanFail.errorChunk.message).toBe(LOCAL_MODEL_UNREACHABLE_ERROR_MESSAGE);
+      }
+    }
   });
 });

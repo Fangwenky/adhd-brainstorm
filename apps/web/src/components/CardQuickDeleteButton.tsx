@@ -33,8 +33,17 @@ export const CardQuickDeleteButton = memo(function CardQuickDeleteButton({
       aria-label={ariaLabel}
       title={ariaLabel}
       onPointerDown={(e) => {
+        e.preventDefault();
         e.stopPropagation();
         onBeforeInteract?.();
+      }}
+      onMouseDown={(e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        onBeforeInteract?.();
+      }}
+      onKeyDown={(e) => {
+        e.stopPropagation();
       }}
       onDoubleClick={(e) => {
         e.stopPropagation();

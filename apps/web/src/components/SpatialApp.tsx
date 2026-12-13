@@ -898,6 +898,7 @@ export function SpatialApp({
   } | null>(null);
   const [domMounted, setDomMounted] = useState(true);
   const [edgeConnectActive, setEdgeConnectActive] = useState(false);
+  const [atlasDotMode, setAtlasDotMode] = useState(false);
   const [thinkingByNodeId, setThinkingByNodeId] = useState<Record<string, string>>({});
   const [undoAction, setUndoAction] = useState<PendingUndoAction | null>(null);
   const [canvasBanner, setCanvasBanner] = useState<{
@@ -942,6 +943,7 @@ export function SpatialApp({
     readonly y: number;
     readonly title: string;
   } | null>(null);
+  const discardingDraftWorkspaceRef = useRef<boolean>(false);
 
   const atlasRendererRef = useRef<CanvasRenderer | null>(null);
   const wsRendererRef = useRef<CanvasRenderer | null>(null);
@@ -963,6 +965,9 @@ export function SpatialApp({
   const viewportSizeRef = useRef<{ width: number; height: number }>(initialViewport);
 
   const docCardElementsRef = useRef<Map<string, HTMLDivElement>>(new Map());
+  const docCardRefCallbacksRef = useRef<Map<string, (el: HTMLDivElement | null) => void>>(
+    new Map(),
+  );
   const docCardChildElsRef = useRef<
     Map<
       string,
@@ -2747,7 +2752,7 @@ export function SpatialApp({
                     timestampLabel: formatClockLabel(nowMs),
                   }
                 : oldNode.aiMeta;
-            return {
+            return ensureSafeTableNode({
               ...oldNode,
               id: newNodeId,
               workspaceId: newWsId,
@@ -2757,7 +2762,7 @@ export function SpatialApp({
               createdAt: nowMs,
               updatedAt: nowMs,
               deletedAt: null,
-            };
+            });
           }
 
           return ensureSafeTableNode({
@@ -3072,7 +3077,7 @@ export function SpatialApp({
               : pending.node.aiMeta
             : null;
 
-        const restoredNode: CanvasNode =
+        const restoredNode: CanvasNode = ensureSafeTableNode(
           pending.node.kind === "ai_branch" && restoredAiMeta !== null
             ? {
                 ...pending.node,
@@ -3106,7 +3111,8 @@ export function SpatialApp({
                 createdAt: nowMs,
                 updatedAt: nowMs,
                 deletedAt: null,
-              };
+              },
+        );
 
         // P1-2: Remap surviving child cards' `parentId` and `sourceSelection.sourceNodeId` to `newNodeId`
         // (including child cards converted away from `ai_branch` that carry sidecar `sourceSelection`)
@@ -3219,8 +3225,10 @@ export function SpatialApp({
         setWorkspaces((prev) =>
           prev.map((ws) => (ws.id === wsId ? { ...ws, cardCount: ws.cardCount + 1 } : ws)),
         );
-        selectedNodeIdRef.current = newNodeId;
-        setSelectedNodeId(newNodeId);
+        if (activeWorkspaceIdRef.current === wsId) {
+          selectedNodeIdRef.current = newNodeId;
+          setSelectedNodeId(newNodeId);
+        }
 
         const restoredThinking = pending.thinking;
         void enqueuePersist(async () => {
@@ -3477,8 +3485,9 @@ export function SpatialApp({
   }, []);
 
   const measureDocCardLayout = useCallback((wsId: string, el: HTMLElement) => {
-    // Dot-mode removes card frame padding; never overwrite card-mode measured dimensions with dot-mode layout.
-    if (el.classList.contains("is-dot-mode")) {
+    // Dot-mode removes card frame padding and editing mode expands height for the editor/hint;
+    // never overwrite browse-mode measured dimensions with dot-mode or editing-state layout.
+    if (el.classList.contains("is-dot-mode") || el.classList.contains("is-editing")) {
       return;
     }
     const w = el.offsetWidth;
@@ -4505,11 +4514,12 @@ export function SpatialApp({
         if (Math.abs(atlasZoomNow - lastAtlasZoomRef.current) > 1e-4) {
           atlasZoomLastChangedAtMsRef.current = nowMs;
         }
-        const nextAtlasMode = stepAtlasInteractionMode(
-          atlasInteractionModeRef.current,
-          atlasZoomNow,
-        );
+        const prevAtlasMode = atlasInteractionModeRef.current;
+        const nextAtlasMode = stepAtlasInteractionMode(prevAtlasMode, atlasZoomNow);
         atlasInteractionModeRef.current = nextAtlasMode;
+        if (nextAtlasMode !== prevAtlasMode) {
+          setAtlasDotMode(nextAtlasMode === "dot");
+        }
         // Designer §5: Zooming below dot threshold (0.60) while editing an Atlas card auto-saves & exits.
         if (
           atlasZoomNow < ATLAS_LOD_METRICS.dotMaxZoom &&
@@ -5585,7 +5595,13 @@ export function SpatialApp({
     };
 
     const onPointerCancel = (e: globalThis.PointerEvent) => {
-      pointerStateRef.current = { ...pointerStateRef.current, buttons: 0, inside: false };
+      discardingDraftWorkspaceRef.current = false;
+      pointerStateRef.current = {
+        ...pointerStateRef.current,
+        buttons: 0,
+        inside: false,
+        overQuickDelete: false,
+      };
       if (cardDragRef.current && e.pointerId === cardDragRef.current.pointerId) {
         finishCardDragRef.current?.(false);
       }
@@ -5693,6 +5709,7 @@ export function SpatialApp({
       ) {
         return;
       }
+      discardingDraftWorkspaceRef.current = false;
       const mode = portalRef.current.getMode();
       if (mode !== "atlas") {
         return;
@@ -6026,6 +6043,7 @@ export function SpatialApp({
         y: worldPos.y - INTERACTION_METRICS.blankSpawnOffsetY,
         title: "",
       };
+      discardingDraftWorkspaceRef.current = false;
       draftWorkspaceRef.current = nextDraft;
       setDraftWorkspace(nextDraft);
     },
@@ -8082,6 +8100,7 @@ export function SpatialApp({
       ATLAS_MIN_CARD_GAP_PX,
     );
     const nextDraft = { x: slot.x, y: slot.y, title: "" };
+    discardingDraftWorkspaceRef.current = false;
     draftWorkspaceRef.current = nextDraft;
     setDraftWorkspace(nextDraft);
   }, []);
@@ -8090,7 +8109,7 @@ export function SpatialApp({
   // React state updaters, so React 19 <StrictMode> never double-creates canvases or storage writes!
   const handleCommitDraftWorkspace = useCallback(
     (explicitDoc?: string) => {
-      if (clearingLocalDataRef.current) {
+      if (clearingLocalDataRef.current || discardingDraftWorkspaceRef.current) {
         return;
       }
       const current = draftWorkspaceRef.current;
@@ -9539,6 +9558,7 @@ export function SpatialApp({
   handleDeleteNodeRef.current = handleDeleteNode;
 
   const handleDiscardDraftWorkspace = useCallback(() => {
+    discardingDraftWorkspaceRef.current = false;
     cancelAtlasPendingClick();
     pointerStateRef.current.overQuickDelete = false;
     draftWorkspaceRef.current = null;
@@ -9787,6 +9807,7 @@ export function SpatialApp({
     setEditingAtlasSummaryId(null);
     atlasSummaryDraftRef.current = "";
     setAtlasSummaryDraft("");
+    discardingDraftWorkspaceRef.current = false;
     draftWorkspaceRef.current = null;
     setDraftWorkspace(null);
     if (openCardMenuIdsRef.current.size > 0) {
@@ -10747,9 +10768,11 @@ export function SpatialApp({
         resizeObserverRef.current?.unobserve(prevEl);
       }
       if (element) {
-        docCardElementsRef.current.set(wsId, element);
+        if (prevEl !== element) {
+          docCardElementsRef.current.set(wsId, element);
+          resizeObserverRef.current?.observe(element);
+        }
         cacheDocCardChildren(wsId, element);
-        resizeObserverRef.current?.observe(element);
         measureDocCardLayout(wsId, element);
       } else {
         docCardElementsRef.current.delete(wsId);
@@ -10759,6 +10782,28 @@ export function SpatialApp({
     },
     [cacheDocCardChildren, measureDocCardLayout],
   );
+  const handleRegisterDocCardRef = useRef(handleRegisterDocCard);
+  handleRegisterDocCardRef.current = handleRegisterDocCard;
+
+  const getDocCardRefCallback = useCallback((wsId: string) => {
+    let cb = docCardRefCallbacksRef.current.get(wsId);
+    if (!cb) {
+      cb = (el: HTMLDivElement | null) => {
+        handleRegisterDocCardRef.current(wsId, el);
+        if (el === null) {
+          docCardRefCallbacksRef.current.delete(wsId);
+        }
+      };
+      docCardRefCallbacksRef.current.set(wsId, cb);
+    }
+    return cb;
+  }, []);
+
+  useEffect(() => {
+    if (!draftWorkspace) {
+      discardingDraftWorkspaceRef.current = false;
+    }
+  }, [draftWorkspace]);
 
   // Refresh cached Atlas child DOM references and measured heights outside RAF whenever summary presence or edit mode changes
   useLayoutEffect(() => {
@@ -11082,7 +11127,7 @@ export function SpatialApp({
               return (
                 <div
                   key={ws.id}
-                  ref={(el) => handleRegisterDocCard(ws.id, el)}
+                  ref={getDocCardRefCallback(ws.id)}
                   className={[
                     "doc-card",
                     hasSummary || isEditingSummary ? "has-summary" : "",
@@ -11116,6 +11161,7 @@ export function SpatialApp({
                     handleStartAtlasSummaryEdit(ws, { x: e.clientX, y: e.clientY });
                   }}
                   onKeyDown={(e) => {
+                    if (e.target !== e.currentTarget) return;
                     if (authGateVisibleRef.current) return;
                     if (isImeComposingEvent(e)) return;
                     if (isEditingSummary) return;
@@ -11143,7 +11189,7 @@ export function SpatialApp({
                   <div className="doc-card__frame" aria-hidden="true">
                     <i className="doc-card__ink" />
                   </div>
-                  {!isEditingSummary && !edgeConnectActive ? (
+                  {!isEditingSummary && !edgeConnectActive && !atlasDotMode ? (
                     <CardQuickDeleteButton
                       targetId={ws.id}
                       ariaLabel="删除画布"
@@ -11233,7 +11279,10 @@ export function SpatialApp({
                 <CardQuickDeleteButton
                   targetId="__draft_workspace__"
                   ariaLabel="删除画布"
-                  onBeforeInteract={cancelAtlasPendingClick}
+                  onBeforeInteract={() => {
+                    discardingDraftWorkspaceRef.current = true;
+                    cancelAtlasPendingClick();
+                  }}
                   onDelete={handleDiscardDraftWorkspace}
                 />
                 <div className="doc-card__content">
@@ -11248,6 +11297,7 @@ export function SpatialApp({
                     debounceMs={0}
                     editorHandleRef={draftEditorHandleRef}
                     onChange={(nextDoc) => {
+                      discardingDraftWorkspaceRef.current = false;
                       if (draftWorkspaceRef.current) {
                         const next = { ...draftWorkspaceRef.current, title: nextDoc };
                         draftWorkspaceRef.current = next;
@@ -11255,6 +11305,9 @@ export function SpatialApp({
                       }
                     }}
                     onBlurDoc={(finalDoc) => {
+                      if (discardingDraftWorkspaceRef.current) {
+                        return;
+                      }
                       if (draftWorkspaceRef.current) {
                         draftWorkspaceRef.current = {
                           ...draftWorkspaceRef.current,
@@ -11264,6 +11317,7 @@ export function SpatialApp({
                       handleCommitDraftWorkspace(finalDoc);
                     }}
                     onSaveAndExit={(finalDoc) => {
+                      discardingDraftWorkspaceRef.current = false;
                       if (draftWorkspaceRef.current) {
                         draftWorkspaceRef.current = {
                           ...draftWorkspaceRef.current,
