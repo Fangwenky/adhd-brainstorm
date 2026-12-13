@@ -8,29 +8,29 @@ Infinite branching spatial canvas and living knowledge network for parallel AI l
 
 ## Screenshots / 界面预览
 
-### 1. Macro Knowledge Atlas (Paper Theme & Cloud Sync) / 纸白总图谱与云端同步
+### 1. Atlas Overview / 主页 Atlas
 
-![Paper-white macro knowledge atlas and cloud sync status](assets/screenshots/atlas-paper-sync.png)
+![Atlas overview with card summaries, semantic zoom LOD, and top-left search bar](assets/screenshots/v02-atlas.png)
 
-_Paper-white macro knowledge atlas with floating document cards, inline summaries, and synced cloud status (`已同步`). / 纸白主题宏观总图谱，展示浮动文档卡、画布简介与云端同步状态（`已同步`）。_
+_Atlas home view with inline workspace summaries, semantic zoom LOD dot-to-card transitions, and the top-left global search bar. / 主页 Atlas（带卡片简介、缩放 LOD 圆点/卡片过渡与左上角搜索栏）。_
 
-### 2. Child Workspace & Multi-Model BYOK Configuration / 子画布与多模型并发配置
+### 2. Child Workspace & Root-Node Groups / 子画布工作台
 
-![Child workspace with multi-model concurrent streaming and BYOK / OpenRouter PKCE](assets/screenshots/workspace-models-drawer.png)
+![Child workspace with left root-node connected group sidebar and AI Plan A collapsible key points](assets/screenshots/v02-workspace-groups.png)
 
-_Child workspace with branching multi-model cards, inline timeline tasks, and BYOK / OpenRouter PKCE model management (now consolidated into the unified 5-tab Settings Center `⌘,`; keys stay in local `local_secrets` by default, with optional Worker CORS proxy, Prompt Caching toggle, and AES-256-GCM cross-device key sync). / 子画布分叉卡片、内联时间线任务与模型管理（v0.2 已整合进右下角统一 5 标签设置中心 `⌘,`；支持 BYOK、OpenRouter PKCE 与 Prompt Caching 开关，API Key 默认仅存本机 `local_secrets`，可选 Worker CORS 代理与 AES-256-GCM 跨设备加密同步）。_
+_Child workspace with the left root-node connected group sidebar, AI Plan A collapsible key points, and safe React Markdown rendering. / 子画布工作台（左侧根节点连通群边栏 + AI 方案 A 要点折叠与安全 Markdown）。_
 
-### 3. Single-Owner Cloudflare D1 Cloud Sync / 单主人 D1 云端同步
+### 3. Edit Mode & Table Card / 编辑态与表格卡片
 
-![Single-owner Cloudflare D1 cloud sync](assets/screenshots/workspace-sync-drawer.png)
+![Edit mode with 480px Chinese table card and auto-opening right inspector sidebar](assets/screenshots/v02-edit-table.png)
 
-_Single-owner Cloudflare D1 incremental sync panel (`设置 → 同步与安全`) showing sync status, pending changes, server cursor (`seq`), last sync time, and optional custom Worker URL. / 单主人 Cloudflare D1 增量同步面板（`设置 → 同步与安全`），实时显示同步状态、待推变更、服务端游标、上次同步时间与可选自定义 Worker 地址。_
+_Edit mode with a 480px Chinese table card and the right-side card-kind switcher & property inspector that slides open automatically during editing. / 编辑态与表格卡片（480px 中文表格卡 + 随编辑态自动滑出的右侧形态切换与属性边栏）。_
 
-### 4. Starfield Dark Theme Workspace / 星图暗色全功能工作区
+### 4. Unified Settings Center / 统一设置中心
 
-![Starfield dark theme full-featured workspace](assets/screenshots/workspace-star-theme.png)
+![Unified 5-tab settings center covering models, sync, canvas defaults, appearance, and data](assets/screenshots/v02-settings.png)
 
-_Starfield dark theme child workspace with concurrent SSE streams, personal notes, inline timeline tracking, and zero colored pixels. / 星图暗色子画布，完整呈现多模型并发流、个人笔记、内联时间线与纯黑白无彩像素体系。_
+_Unified 5-tab Settings Center (`⌘,`) covering Models & Prompt Caching, Sync & Security, per-workspace default card kinds, Appearance, and Data management. / 统一设置中心（5 个 Tab 涵盖模型与 Prompt Caching、同步与安全、每画布默认卡片类型、外观与数据管理）。_
 
 ---
 
