@@ -8,12 +8,14 @@ import {
   type CSSProperties,
   memo,
   type PointerEvent,
+  type MouseEvent as ReactMouseEvent,
   useCallback,
   useEffect,
   useMemo,
   useRef,
   useState,
 } from "react";
+import { isNonDraggableControlTarget } from "../canvas/interactionStateMachine.js";
 import { SafeMarkdown } from "./SafeMarkdown.js";
 
 export interface AnchorLinkTarget {
@@ -35,12 +37,16 @@ export interface AiBranchCardProps {
   readonly childCount: number;
   readonly anchors: readonly AnchorLinkTarget[];
   readonly selected: boolean;
+  readonly editing?: boolean;
   readonly flashing: boolean;
+  readonly pulsing?: boolean;
   readonly dragging: boolean;
   readonly thinking?: string;
   readonly shortcutsDisabled?: boolean;
   readonly availableModels?: readonly AvailableModelOption[];
   readonly onSelect: (nodeId: string) => void;
+  readonly onEnterEdit?: (nodeId: string, event?: ReactMouseEvent<HTMLElement>) => void;
+  readonly onExitEdit?: (nodeId: string) => void;
   readonly onHoverChange: (nodeId: string, hovered: boolean) => void;
   readonly onFocusChange: (nodeId: string, focused: boolean) => void;
   readonly onDragStart: (nodeId: string, event: PointerEvent<HTMLElement>) => void;
@@ -51,6 +57,7 @@ export interface AiBranchCardProps {
   readonly onRetryStream?: (nodeId: string, profileId?: string, model?: string) => void;
   readonly onToggleCollapsed?: (nodeId: string, collapsed: boolean) => void;
   readonly onUpdateKeyPoints?: (nodeId: string, keyPoints: string[]) => void;
+  readonly onUpdateDraftPrompt?: (nodeId: string, prompt: string) => void;
   readonly onSubmitDraftPrompt?: (nodeId: string, prompt: string) => void;
   readonly onResendPrompt?: (nodeId: string, prompt: string) => void;
   readonly onForkEditedPrompt?: (nodeId: string, prompt: string) => void;
@@ -92,12 +99,16 @@ export const AiBranchCard = memo(function AiBranchCard({
   childCount,
   anchors,
   selected,
+  editing = false,
   flashing,
+  pulsing = false,
   dragging,
   thinking,
   shortcutsDisabled = false,
   availableModels,
   onSelect,
+  onEnterEdit,
+  onExitEdit,
   onHoverChange,
   onFocusChange,
   onDragStart,
@@ -108,6 +119,7 @@ export const AiBranchCard = memo(function AiBranchCard({
   onRetryStream,
   onToggleCollapsed,
   onUpdateKeyPoints,
+  onUpdateDraftPrompt,
   onSubmitDraftPrompt,
   onResendPrompt,
   onForkEditedPrompt,
@@ -131,6 +143,7 @@ export const AiBranchCard = memo(function AiBranchCard({
   const mountedRef = useRef(true);
   const menuWrapRef = useRef<HTMLDivElement | null>(null);
   const composerInputRef = useRef<HTMLTextAreaElement | null>(null);
+  const draftPromptInputRef = useRef<HTMLTextAreaElement | null>(null);
   const promptEditorRef = useRef<HTMLTextAreaElement | null>(null);
   const keyPointsEditorRef = useRef<HTMLTextAreaElement | null>(null);
 
@@ -145,7 +158,16 @@ export const AiBranchCard = memo(function AiBranchCard({
     node.aiMeta.status === "error";
   const isCollapsed = onToggleCollapsed ? node.collapsed : localCollapsed;
   const hasCacheHit = (node.aiMeta.usage?.cacheReadInputTokens ?? 0) > 0;
-  const canEditPrompt = !isDraft && Boolean(onResendPrompt || onForkEditedPrompt);
+  const canEditPrompt = editing && !isDraft && Boolean(onResendPrompt || onForkEditedPrompt);
+
+  const prevEditingRef = useRef(editing);
+  useEffect(() => {
+    if (prevEditingRef.current && !editing) {
+      setEditingPrompt(false);
+      setEditingKeyPoints(false);
+    }
+    prevEditingRef.current = editing;
+  }, [editing]);
 
   const prevCollapsedRef = useRef(node.collapsed);
   useEffect(() => {
@@ -164,6 +186,12 @@ export const AiBranchCard = memo(function AiBranchCard({
       prevDraftPromptRef.current = node.prompt;
     }
   }, [isDraft, node.prompt]);
+
+  useEffect(() => {
+    if (editing && isDraft) {
+      draftPromptInputRef.current?.focus();
+    }
+  }, [editing, isDraft]);
 
   useEffect(() => {
     if (editingPrompt) {
@@ -487,6 +515,7 @@ export const AiBranchCard = memo(function AiBranchCard({
       data-node-kind="ai_branch"
       data-ai-status={node.aiMeta.status}
       data-ai-collapsed={isCollapsed ? "true" : "false"}
+      data-editing={editing ? "true" : "false"}
       className={[
         "card",
         "card--ai",
@@ -494,7 +523,9 @@ export const AiBranchCard = memo(function AiBranchCard({
         isActiveRun ? "is-streaming" : "",
         isError ? "is-error" : "",
         selected ? "is-selected" : "",
+        editing ? "is-editing" : "",
         flashing ? "is-flashing" : "",
+        pulsing ? "is-pulsing" : "",
         dragging ? "is-dragging" : "",
         menuOpen ? "has-menu-open" : "",
       ]
@@ -503,11 +534,27 @@ export const AiBranchCard = memo(function AiBranchCard({
       style={style}
       onMouseEnter={() => onHoverChange(node.id, true)}
       onMouseLeave={() => onHoverChange(node.id, false)}
-      onPointerDown={() => onSelect(node.id)}
+      onPointerDown={(e) => {
+        onSelect(node.id);
+        if (!editing && !isNonDraggableControlTarget(e.target as Element | null, false)) {
+          onDragStart(node.id, e);
+        }
+      }}
+      onDoubleClick={(e) => {
+        if (!isNonDraggableControlTarget(e.target as Element | null, editing)) {
+          e.stopPropagation();
+          onEnterEdit?.(node.id, e);
+        }
+      }}
       onFocus={() => onSelect(node.id)}
     >
       <div className="card__full">
-        <div className="card__meta" onPointerDown={(e) => onDragStart(node.id, e)} title="拖动卡片">
+        <div
+          className="card__meta"
+          data-card-drag-handle="true"
+          onPointerDown={(e) => onDragStart(node.id, e)}
+          title="拖动卡片"
+        >
           <span className="card__meta-left">
             <span className="card__dot" aria-hidden="true" />
             <span>
@@ -533,30 +580,46 @@ export const AiBranchCard = memo(function AiBranchCard({
         ) : null}
 
         {isDraft ? (
-          <div className="card__draft-wrap" onPointerDown={(e) => e.stopPropagation()}>
-            <textarea
-              className="card__draft-input"
-              data-draft-prompt-input={node.id}
-              aria-label="输入 AI 问题"
-              value={draftPrompt}
-              placeholder="输入问题，⌘↵ 发送"
-              onFocus={() => onFocusChange(node.id, true)}
-              onBlur={() => onFocusChange(node.id, false)}
-              onChange={(e) => setDraftPrompt(e.target.value)}
-              onKeyDown={(e) => {
-                if (isImeComposingEvent(e)) {
-                  return;
-                }
-                if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
-                  e.preventDefault();
-                  handleSubmitDraft();
-                } else if (e.key === "Escape") {
-                  e.stopPropagation();
-                  onFocusChange(node.id, false);
-                  e.currentTarget.blur();
-                }
-              }}
-            />
+          <div className="card__title-row">
+            {node.isRoot ? (
+              <span
+                className="card__root-badge"
+                data-root-badge="true"
+                role="img"
+                aria-label="根节点"
+              />
+            ) : null}
+            <div className="card__draft-wrap" onPointerDown={(e) => e.stopPropagation()}>
+              <textarea
+                ref={draftPromptInputRef}
+                className="card__draft-input"
+                data-draft-prompt-input={node.id}
+                aria-label="输入 AI 问题"
+                value={draftPrompt}
+                placeholder="输入问题，⌘↵ 发送"
+                onFocus={() => onFocusChange(node.id, true)}
+                onBlur={() => onFocusChange(node.id, false)}
+                onChange={(e) => {
+                  const nextVal = e.target.value;
+                  setDraftPrompt(nextVal);
+                  onUpdateDraftPrompt?.(node.id, nextVal);
+                }}
+                onKeyDown={(e) => {
+                  if (isImeComposingEvent(e)) {
+                    return;
+                  }
+                  if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
+                    e.preventDefault();
+                    handleSubmitDraft();
+                  } else if (e.key === "Escape") {
+                    e.stopPropagation();
+                    onFocusChange(node.id, false);
+                    e.currentTarget.blur();
+                    onExitEdit?.(node.id);
+                  }
+                }}
+              />
+            </div>
           </div>
         ) : editingPrompt ? (
           <div className="card__prompt-editor" onPointerDown={(e) => e.stopPropagation()}>
@@ -623,20 +686,40 @@ export const AiBranchCard = memo(function AiBranchCard({
             </div>
           </div>
         ) : canEditPrompt ? (
-          <button
-            type="button"
-            className="card__question card__question--editable"
-            title="点击编辑问题"
-            onPointerDown={(e) => e.stopPropagation()}
-            onClick={(e) => {
-              e.stopPropagation();
-              startPromptEdit();
-            }}
-          >
-            {node.prompt}
-          </button>
+          <div className="card__title-row">
+            {node.isRoot ? (
+              <span
+                className="card__root-badge"
+                data-root-badge="true"
+                role="img"
+                aria-label="根节点"
+              />
+            ) : null}
+            <button
+              type="button"
+              className="card__question card__question--editable"
+              title="点击编辑问题"
+              onPointerDown={(e) => e.stopPropagation()}
+              onClick={(e) => {
+                e.stopPropagation();
+                startPromptEdit();
+              }}
+            >
+              {node.prompt}
+            </button>
+          </div>
         ) : (
-          <div className="card__question">{node.prompt}</div>
+          <div className="card__title-row">
+            {node.isRoot ? (
+              <span
+                className="card__root-badge"
+                data-root-badge="true"
+                role="img"
+                aria-label="根节点"
+              />
+            ) : null}
+            <div className="card__question">{node.prompt}</div>
+          </div>
         )}
 
         {!isDraft && thinking && thinking.trim().length > 0 ? (

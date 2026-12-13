@@ -865,6 +865,7 @@ describe("PR #10 Round 2 Root-Cause Regression Suite (2 P0 + 10 P1 + P2s)", () =
 
     // Select card C
     fireEvent.pointerDown(cardC);
+    fireEvent.pointerUp(cardC);
     expect(cardC.classList.contains("is-selected")).toBe(true);
 
     // Open Model drawer -> pressing 'R' MUST NOT trigger retry on background selected card C!
@@ -1077,6 +1078,7 @@ describe("PR #10 Round 3 Surgical Regression Suite (P1-2, P1-3, P1-4)", () => {
 
     // Select parent card A and soft-delete via Backspace
     fireEvent.pointerDown(cardA);
+    fireEvent.pointerUp(cardA);
     fireEvent.keyDown(window, { key: "Backspace" });
 
     await waitFor(async () => {
@@ -1148,6 +1150,7 @@ describe("PR #10 Round 3 Surgical Regression Suite (P1-2, P1-3, P1-4)", () => {
     // Delete the active streaming card via Backspace while still streaming
     const streamingEl = document.querySelector(`[data-node-id="${streamingId}"]`) as HTMLElement;
     fireEvent.pointerDown(streamingEl);
+    fireEvent.pointerUp(streamingEl);
     fireEvent.keyDown(window, { key: "Backspace" });
 
     await waitFor(async () => {
@@ -1239,7 +1242,9 @@ describe("PR #10 Round 3 Surgical Regression Suite (P1-2, P1-3, P1-4)", () => {
       expect(qEl?.getAttribute("data-ai-status")).toBe("queued");
     });
 
-    fireEvent.pointerDown(document.querySelector('[data-node-id="queued-node-1"]') as HTMLElement);
+    const queuedEl = document.querySelector('[data-node-id="queued-node-1"]') as HTMLElement;
+    fireEvent.pointerDown(queuedEl);
+    fireEvent.pointerUp(queuedEl);
     fireEvent.keyDown(window, { key: "Backspace" });
 
     await waitFor(async () => {
