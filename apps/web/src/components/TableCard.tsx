@@ -171,7 +171,7 @@ export const TableCard = memo(function TableCard({
   }, [aiBarOpen]);
 
   const focusCellAt = useCallback((rowIdx: number, colIdx: number) => {
-    const el = cardElRef.current?.querySelector<HTMLInputElement>(
+    const el = cardElRef.current?.querySelector<HTMLTextAreaElement | HTMLInputElement>(
       `[data-table-cell="${rowIdx}:${colIdx}"]`,
     );
     if (el) {
@@ -394,7 +394,11 @@ export const TableCard = memo(function TableCard({
   );
 
   const handleCellKeyDown = useCallback(
-    (e: ReactKeyboardEvent<HTMLInputElement>, rowIdx: number, colIdx: number) => {
+    (
+      e: ReactKeyboardEvent<HTMLTextAreaElement | HTMLInputElement>,
+      rowIdx: number,
+      colIdx: number,
+    ) => {
       if (!editing || streaming) {
         return;
       }
@@ -748,41 +752,46 @@ export const TableCard = memo(function TableCard({
                     }}
                   >
                     <div className="table-card__th-inner">
-                      <input
-                        type="text"
-                        className="table-card__header-input"
-                        data-table-header={colIdx}
-                        aria-label={`列标题 ${colIdx + 1}`}
-                        value={col.label}
-                        readOnly={!canEditFields}
-                        disabled={streaming}
-                        tabIndex={canEditFields ? 0 : -1}
-                        onFocus={() => {
-                          onFocusChange(node.id, true);
-                          onActiveCellChange?.(node.id, { rowIdx: 0, colIdx });
-                        }}
-                        onBlur={() => onFocusChange(node.id, false)}
-                        onKeyDown={(e) => {
-                          if (!editing || streaming || isImeComposingEvent(e)) return;
-                          if (e.key === "Escape") {
-                            e.stopPropagation();
-                            onFocusChange(node.id, false);
-                            e.currentTarget.blur();
-                            onExitEdit?.(node.id);
-                          } else if ((e.metaKey || e.ctrlKey) && e.key === "Backspace") {
-                            e.preventDefault();
-                            e.stopPropagation();
-                            if (columns.length > 1) {
-                              pendingFocusHeaderIdxRef.current = Math.max(
-                                0,
-                                Math.min(colIdx, columns.length - 2),
-                              );
+                      <div className="table-card__cell-wrap">
+                        <div className="table-card__header-display" aria-hidden="true">
+                          {col.label || "\u00a0"}
+                        </div>
+                        <input
+                          type="text"
+                          className="table-card__header-input"
+                          data-table-header={colIdx}
+                          aria-label={`列标题 ${colIdx + 1}`}
+                          value={col.label}
+                          readOnly={!canEditFields}
+                          disabled={streaming}
+                          tabIndex={canEditFields ? 0 : -1}
+                          onFocus={() => {
+                            onFocusChange(node.id, true);
+                            onActiveCellChange?.(node.id, { rowIdx: 0, colIdx });
+                          }}
+                          onBlur={() => onFocusChange(node.id, false)}
+                          onKeyDown={(e) => {
+                            if (!editing || streaming || isImeComposingEvent(e)) return;
+                            if (e.key === "Escape") {
+                              e.stopPropagation();
+                              onFocusChange(node.id, false);
+                              e.currentTarget.blur();
+                              onExitEdit?.(node.id);
+                            } else if ((e.metaKey || e.ctrlKey) && e.key === "Backspace") {
+                              e.preventDefault();
+                              e.stopPropagation();
+                              if (columns.length > 1) {
+                                pendingFocusHeaderIdxRef.current = Math.max(
+                                  0,
+                                  Math.min(colIdx, columns.length - 2),
+                                );
+                              }
+                              handleDeleteColumn(col.id);
                             }
-                            handleDeleteColumn(col.id);
-                          }
-                        }}
-                        onChange={(e) => handleUpdateHeader(col.id, e.target.value)}
-                      />
+                          }}
+                          onChange={(e) => handleUpdateHeader(col.id, e.target.value)}
+                        />
+                      </div>
                       {editing ? (
                         <span className="table-card__col-controls" data-no-drag="true">
                           <button
@@ -841,23 +850,28 @@ export const TableCard = memo(function TableCard({
                           }
                         }}
                       >
-                        <input
-                          type="text"
-                          className="table-card__cell-input"
-                          data-table-cell={`${rowIdx}:${colIdx}`}
-                          aria-label={`第 ${rowIdx + 1} 行第 ${colIdx + 1} 列`}
-                          value={cellValue}
-                          readOnly={!canEditFields}
-                          disabled={streaming}
-                          tabIndex={canEditFields ? 0 : -1}
-                          onFocus={() => {
-                            onFocusChange(node.id, true);
-                            onActiveCellChange?.(node.id, { rowIdx, colIdx });
-                          }}
-                          onBlur={() => onFocusChange(node.id, false)}
-                          onKeyDown={(e) => handleCellKeyDown(e, rowIdx, colIdx)}
-                          onChange={(e) => handleUpdateCell(row.id, col.id, e.target.value)}
-                        />
+                        <div className="table-card__cell-wrap">
+                          <div className="table-card__cell-display" aria-hidden="true">
+                            {cellValue ? `${cellValue}\u200b` : "\u00a0"}
+                          </div>
+                          <textarea
+                            rows={1}
+                            className="table-card__cell-input"
+                            data-table-cell={`${rowIdx}:${colIdx}`}
+                            aria-label={`第 ${rowIdx + 1} 行第 ${colIdx + 1} 列`}
+                            value={cellValue}
+                            readOnly={!canEditFields}
+                            disabled={streaming}
+                            tabIndex={canEditFields ? 0 : -1}
+                            onFocus={() => {
+                              onFocusChange(node.id, true);
+                              onActiveCellChange?.(node.id, { rowIdx, colIdx });
+                            }}
+                            onBlur={() => onFocusChange(node.id, false)}
+                            onKeyDown={(e) => handleCellKeyDown(e, rowIdx, colIdx)}
+                            onChange={(e) => handleUpdateCell(row.id, col.id, e.target.value)}
+                          />
+                        </div>
                       </td>
                     );
                   })}

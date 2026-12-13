@@ -225,7 +225,7 @@ export interface MacroGraphData {
 export const DEFAULT_CARD_WIDTHS: Readonly<Record<CanvasNodeKind, number>> = {
   ai_branch: 420,
   note: 340,
-  table: 430,
+  table: 480,
   timeline_task: 480,
 };
 
