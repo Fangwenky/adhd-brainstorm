@@ -3,6 +3,7 @@ import {
   createCanvasEdge,
   createNoteNode,
   createSourceSelection,
+  createTableNode,
   createTimelineTaskItem,
   createTimelineTaskNode,
   createWorkspace,
@@ -13,6 +14,7 @@ import {
   downloadMarkdownFile,
   exportAtlasToMarkdown,
   exportWorkspaceToMarkdown,
+  sanitizeJsonFilename,
   sanitizeMarkdownFilename,
   sortWorkspaceNodesTopologically,
 } from "./markdownExport.js";
@@ -474,5 +476,81 @@ describe("markdownExport", () => {
       "- [[第一行标题 第二行标题]] ↔ [[目标主题 副标题]]（主关联 · 早主题 关联）",
     );
     expect(atlasA.indexOf("早主题 关联")).toBeLessThan(atlasA.indexOf("晚主题关联"));
+  });
+
+  it("[PR14 R2 P2-6] exports AiBranchNode.aiMeta.keyPoints and isRoot markers, and truncates filenames without splitting UTF-16 surrogate pairs", () => {
+    const ws = createWorkspace({
+      id: "ws-p26",
+      title: "要点与根节点导出测试",
+      createdAt: 100,
+    });
+    const rootAi = createAiBranchNode({
+      id: "ai-root",
+      workspaceId: ws.id,
+      prompt: "核心问题",
+      content: "详细回答正文。",
+      isRoot: true,
+      aiMeta: {
+        model: "claude-sonnet",
+        status: "completed",
+        timestampLabel: "10:00",
+        keyPoints: ["第一要点", "第二要点"],
+        keyPointsSource: "stream",
+      },
+      createdAt: 100,
+    });
+    const rootNote = createNoteNode({
+      id: "note-root",
+      workspaceId: ws.id,
+      title: "根笔记",
+      content: "笔记正文",
+      isRoot: true,
+      createdAt: 200,
+    });
+    const rootTable = createTableNode({
+      id: "tbl-root",
+      workspaceId: ws.id,
+      title: "根表格",
+      isRoot: true,
+      createdAt: 300,
+    });
+    const rootTimeline = createTimelineTaskNode({
+      id: "tl-root",
+      workspaceId: ws.id,
+      title: "根时间线",
+      isRoot: true,
+      createdAt: 400,
+    });
+
+    const md = exportWorkspaceToMarkdown(ws, [rootAi, rootNote, rootTable, rootTimeline], []);
+    expect(md).toContain("_根节点 · 模型：`claude-sonnet`_");
+    expect(md).toContain("**核心要点**");
+    expect(md).toContain("- 第一要点");
+    expect(md).toContain("- 第二要点");
+    expect(md).toContain("## 笔记：根笔记\n_根节点_");
+    expect(md).toContain("## 表格：根表格\n_根节点_");
+    expect(md).toContain("## 时间线：根时间线\n_根节点_");
+
+    // Emoji (2 UTF-16 code units) positioned right at index 119..120 boundary
+    const boundaryName = `${"a".repeat(119)}🚀tail`;
+    const mdName = sanitizeMarkdownFilename(boundaryName);
+    const jsonName = sanitizeJsonFilename(boundaryName);
+    const hasLoneSurrogate = (s: string) => {
+      for (let i = 0; i < s.length; i += 1) {
+        const c = s.charCodeAt(i);
+        if (c >= 0xd800 && c <= 0xdbff) {
+          const next = s.charCodeAt(i + 1);
+          if (!(next >= 0xdc00 && next <= 0xdfff)) return true;
+          i += 1;
+        } else if (c >= 0xdc00 && c <= 0xdfff) {
+          return true;
+        }
+      }
+      return false;
+    };
+    expect(mdName).toBe(`${"a".repeat(119)}.md`);
+    expect(jsonName).toBe(`${"a".repeat(119)}.json`);
+    expect(hasLoneSurrogate(mdName)).toBe(false);
+    expect(hasLoneSurrogate(jsonName)).toBe(false);
   });
 });

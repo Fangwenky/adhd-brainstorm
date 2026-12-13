@@ -59,6 +59,7 @@ export interface WorkspaceRenderFrame {
   readonly hoveredEdgeId: string | null;
   readonly selectedEdgeId: string | null;
   readonly highlightedEdgeTargetId: string | null;
+  readonly highlightedGroupMemberIds?: ReadonlySet<string> | null;
   readonly bornAtMsByEdgeId: ReadonlyMap<string, number>;
   readonly fadingEdges: readonly FadingEdgeGhost[];
   readonly rubberBand: RubberBandRenderState | null;
@@ -360,17 +361,26 @@ export class Canvas2DRenderer implements CanvasRenderer {
             ]
           : routed.curve;
 
+      const groupMembers = frame.highlightedGroupMemberIds ?? null;
+      const inHighlightedGroup = Boolean(
+        groupMembers?.has(routed.sourceId) && groupMembers.has(routed.targetId),
+      );
+      const dimmedByGroupHighlight = groupMembers !== null && !inHighlightedGroup;
+
       const highlighted =
+        inHighlightedGroup ||
         routed.id === frame.hoveredEdgeId ||
         routed.id === frame.selectedEdgeId ||
         (frame.highlightedEdgeTargetId !== null &&
           routed.targetId === frame.highlightedEdgeTargetId);
 
+      const edgeOpacityMult = dimmedByGroupHighlight ? 0.45 : 1;
+
       this.drawRoutedEdgeCurve(
         ctx,
         curve,
         highlighted,
-        1,
+        edgeOpacityMult,
         frame.bornAtMsByEdgeId.get(routed.id),
         frame.nowMs,
         frame.reducedMotion,
@@ -378,7 +388,7 @@ export class Canvas2DRenderer implements CanvasRenderer {
 
       // Preserve subtle 2.5px ink origin dot for AI branch edges spawned from a quoted sourceSelection
       if (routed.hasSourceAnchorDot && u < 0.05) {
-        ctx.fillStyle = this.theme.inkAlpha(highlighted ? 0.85 : 0.6);
+        ctx.fillStyle = this.theme.inkAlpha((highlighted ? 0.85 : 0.6) * edgeOpacityMult);
         ctx.beginPath();
         ctx.arc(curve[0], curve[1], 2.5, 0, Math.PI * 2);
         ctx.fill();
@@ -390,8 +400,14 @@ export class Canvas2DRenderer implements CanvasRenderer {
 
     // 4. Two-step Mid->Far silhouette-to-geometric-node morph (Designer §4.4, preserved untouched)
     if (m > 0) {
+      const groupMembers = frame.highlightedGroupMemberIds ?? null;
       for (const rect of rectById.values()) {
         const { geom } = rect;
+        const dimmedByGroup = groupMembers !== null && !groupMembers.has(geom.node.id);
+        const prevAlpha = ctx.globalAlpha;
+        if (dimmedByGroup) {
+          ctx.globalAlpha = prevAlpha * 0.45;
+        }
         const baseRadius = clamp(4 + Math.sqrt(Math.max(16, geom.textLength)) / 2.2, 6, 15);
         const phaseOffset = staggeredPhaseDelaySec(geom.node.id, 2.4);
         const pulse =
@@ -454,6 +470,9 @@ export class Canvas2DRenderer implements CanvasRenderer {
           ctx.lineWidth = 1;
           ctx.strokeStyle = this.theme.inkAlpha(u);
           ctx.stroke();
+        }
+        if (dimmedByGroup) {
+          ctx.globalAlpha = prevAlpha;
         }
       }
     }

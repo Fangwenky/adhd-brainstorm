@@ -255,4 +255,53 @@ describe("SearchBar (v0.2-M3)", () => {
     fireEvent.pointerDown(canvas, { clientX: 500, clientY: 500 });
     expect(onCanvasPointerDown).toHaveBeenCalledTimes(1);
   });
+
+  it("[PR14 R3 P2-3] tears down trailing click interceptor unconditionally when disabled becomes true even if open is already false", () => {
+    const onModalButtonClick = vi.fn();
+    const { rerender } = render(
+      <div>
+        <SearchBar
+          workspaces={SAMPLE_WORKSPACES}
+          nodes={SAMPLE_NODES}
+          mode="workspace"
+          activeWorkspaceId="ws-1"
+          disabled={false}
+          onSelectHit={vi.fn()}
+        />
+        <button type="button" onClick={onModalButtonClick}>
+          设置项
+        </button>
+      </div>,
+    );
+
+    const searchInput = screen.getByLabelText("搜索画布与卡片");
+    const targetBtn = screen.getByRole("button", { name: "设置项" });
+
+    // Open SearchBar, then outside pointerdown closes it (`open` becomes false) and arms clickInterceptorCleanupRef
+    fireEvent.focus(searchInput);
+    expect(searchInput.closest(".search-bar")?.classList.contains("is-open")).toBe(true);
+    fireEvent.pointerDown(targetBtn, { button: 0 });
+    expect(searchInput.closest(".search-bar")?.classList.contains("is-open")).toBe(false);
+
+    // Before the trailing click arrives, disabled flips to true (e.g. modal opens) while open is ALREADY false
+    rerender(
+      <div>
+        <SearchBar
+          workspaces={SAMPLE_WORKSPACES}
+          nodes={SAMPLE_NODES}
+          mode="workspace"
+          activeWorkspaceId="ws-1"
+          disabled={true}
+          onSelectHit={vi.fn()}
+        />
+        <button type="button" onClick={onModalButtonClick}>
+          设置项
+        </button>
+      </div>,
+    );
+
+    // Click MUST reach the button cleanly instead of being swallowed by a leaked click interceptor!
+    fireEvent.click(targetBtn);
+    expect(onModalButtonClick).toHaveBeenCalledTimes(1);
+  });
 });

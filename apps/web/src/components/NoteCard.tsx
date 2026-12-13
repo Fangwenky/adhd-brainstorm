@@ -25,6 +25,7 @@ export interface NoteCardProps {
   readonly onDragStart: (nodeId: string, event: PointerEvent<HTMLElement>) => void;
   readonly onUpdateNote: (nodeId: string, patch: { title?: string; content?: string }) => void;
   readonly onDeleteNode?: (nodeId: string) => void;
+  readonly menuCloseSeq?: number;
   readonly onMenuOpenChange?: (nodeId: string, open: boolean) => void;
   readonly onRegisterElement: (nodeId: string, element: HTMLDivElement | null) => void;
 }
@@ -57,6 +58,7 @@ export const NoteCard = memo(function NoteCard({
   onDragStart,
   onUpdateNote,
   onDeleteNode,
+  menuCloseSeq = 0,
   onMenuOpenChange,
   onRegisterElement,
 }: NoteCardProps) {
@@ -78,6 +80,12 @@ export const NoteCard = memo(function NoteCard({
       titleInputRef.current?.focus();
     }
   }, [editing]);
+
+  useEffect(() => {
+    if (menuCloseSeq > 0) {
+      setMenuOpen(false);
+    }
+  }, [menuCloseSeq]);
 
   useEffect(() => {
     onMenuOpenChange?.(node.id, menuOpen);

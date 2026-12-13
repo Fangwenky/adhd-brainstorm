@@ -175,6 +175,19 @@ export const SearchBar = memo(function SearchBar({
     [onOpenChange],
   );
 
+  // P1-8: Auto-close SearchBar whenever disabled becomes true (e.g., Cmd/Ctrl+, opens SettingsModal)
+  // so the document-level outside-click capture listener is torn down and never eats the first click.
+  useEffect(() => {
+    if (!disabled) {
+      return;
+    }
+    clickInterceptorCleanupRef.current?.();
+    clickInterceptorCleanupRef.current = null;
+    if (open) {
+      closeSearch(false);
+    }
+  }, [closeSearch, disabled, open]);
+
   // Global keyboard shortcuts: `/` (when not typing in an input) and `⌘K` / `Ctrl+K` (always)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -342,12 +355,14 @@ export const SearchBar = memo(function SearchBar({
           autoComplete="off"
           value={query}
           onFocus={() => {
+            if (disabled) return;
             if (!open) {
               setOpen(true);
               onOpenChange?.(true);
             }
           }}
           onChange={(e) => {
+            if (disabled) return;
             setQuery(e.target.value);
             setActiveIndex(0);
             if (!open) {

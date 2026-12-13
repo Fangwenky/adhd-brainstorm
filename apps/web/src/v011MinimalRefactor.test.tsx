@@ -167,8 +167,9 @@ describe("v0.1.1 Minimalist Interaction Refactor (Spec §7 Acceptance Suite)", (
     }
 
     // Switching to Starfield Dark keeps all 6 document cards mounted and crisp
-    fireEvent.click(screen.getByRole("button", { name: "系统菜单" }));
-    fireEvent.click(screen.getByRole("menuitem", { name: /主题/ }));
+    fireEvent.click(screen.getByRole("button", { name: "设置" }));
+    fireEvent.click(screen.getByRole("tab", { name: "外观" }));
+    fireEvent.click(screen.getByRole("button", { name: "星图" }));
     expect(document.documentElement.dataset.theme).toBe("star");
     expect(document.querySelectorAll(".doc-card")).toHaveLength(6);
   });
@@ -495,15 +496,15 @@ describe("v0.1.1 Minimalist Interaction Refactor (Spec §7 Acceptance Suite)", (
       expect(document.querySelectorAll(".doc-card")).toHaveLength(6);
     });
 
-    // [§7 #12] Atlas HUD: bottom-left ONLY '+ 新画布', bottom-right ONLY '···' system menu
+    // [§7 #12] Atlas HUD: bottom-left ONLY '+ 新画布', bottom-right unified Settings gear button (no retired ··· menu)
     const dock = document.querySelector("[data-hud-dock]") as HTMLElement;
     const dockBtns = Array.from(dock.querySelectorAll("button")).map((b) => b.textContent?.trim());
     expect(dockBtns).toEqual(["+ 新画布"]);
 
-    const sysBtn = screen.getByRole("button", { name: "系统菜单" });
-    expect(sysBtn.textContent?.trim()).toBe("···");
+    const settingsBtn = screen.getByRole("button", { name: "设置" });
+    expect(document.querySelector(".sys-menu")).toBeNull();
     // Offline Demo is NOT an alert -> no alert dot
-    expect(sysBtn.querySelector(".hud__sys-dot")).toBeNull();
+    expect(settingsBtn.querySelector(".hud__sys-dot")).toBeNull();
 
     // Top-right zoom readout, compass N, gesture hint bar, and ?lab=1 panel are strictly ABSENT
     expect(document.querySelector(".hud--top-right")).toBeNull();
@@ -518,11 +519,11 @@ describe("v0.1.1 Minimalist Interaction Refactor (Spec §7 Acceptance Suite)", (
       expect(document.querySelector('[data-node-id="A"]')).toBeTruthy();
     });
 
-    // Workspace bottom-left dock has ONLY '+ 笔记' and '+ 提问'
+    // Workspace bottom-left dock has consolidated '+ {默认类型}' + '▾' kind picker
     const wsDockBtns = Array.from(
-      document.querySelectorAll<HTMLButtonElement>("[data-hud-dock] button"),
+      document.querySelectorAll<HTMLButtonElement>("[data-hud-dock] .hud__split-create > button"),
     ).map((b) => b.textContent?.trim());
-    expect(wsDockBtns).toEqual(["+ 笔记", "+ 提问"]);
+    expect(wsDockBtns).toEqual(["+ AI 问答", "▾"]);
 
     // [§7 #11] AI Branch Card footer has strictly 2 buttons ('追问' + '···' idle), zero old link/merge/Demo buttons
     const cardA = document.querySelector('[data-node-id="A"]') as HTMLElement;
@@ -568,12 +569,12 @@ describe("v0.1.1 Minimalist Interaction Refactor (Spec §7 Acceptance Suite)", (
     );
     expect(tlMenuItems).toEqual(["删除"]);
 
-    // System ··· menu contains 模型, 同步, 导出, 主题
-    fireEvent.click(screen.getByRole("button", { name: "系统菜单" }));
-    const sysMenuItems = Array.from(document.querySelectorAll(".sys-menu [role='menuitem']")).map(
-      (el) => el.querySelector("span")?.textContent?.trim(),
-    );
-    expect(sysMenuItems).toEqual(["模型", "同步", "导出", "主题"]);
+    // Unified Settings modal exposes all 5 tabs: 模型, 同步与安全, 画布, 外观, 数据
+    fireEvent.click(screen.getByRole("button", { name: "设置" }));
+    const settingsTabs = Array.from(
+      document.querySelectorAll('[role="dialog"][aria-label="设置"] [role="tab"]'),
+    ).map((el) => el.textContent?.trim());
+    expect(settingsTabs).toEqual(["模型", "同步与安全", "画布", "外观", "数据"]);
   });
 });
 
@@ -844,8 +845,8 @@ describe("PR #10 Round 2 Root-Cause Regression Suite (2 P0 + 10 P1 + P2s)", () =
     });
     expect(document.body.classList.contains("is-edge-linking")).toBe(true);
 
-    const sysBtn = screen.getByRole("button", { name: "系统菜单" });
-    fireEvent.pointerDown(sysBtn, { button: 0, buttons: 1 });
+    const settingsBtn = screen.getByRole("button", { name: "设置" });
+    fireEvent.pointerDown(settingsBtn, { button: 0, buttons: 1 });
     expect(document.body.classList.contains("is-edge-linking")).toBe(false);
   });
 
@@ -868,17 +869,16 @@ describe("PR #10 Round 2 Root-Cause Regression Suite (2 P0 + 10 P1 + P2s)", () =
     fireEvent.pointerUp(cardC);
     expect(cardC.classList.contains("is-selected")).toBe(true);
 
-    // Open Model drawer -> pressing 'R' MUST NOT trigger retry on background selected card C!
-    fireEvent.click(screen.getByRole("button", { name: "系统菜单" }));
-    fireEvent.click(screen.getByRole("menuitem", { name: /模型/ }));
-    expect(screen.getByRole("dialog", { name: /模型/ })).toBeTruthy();
+    // Open Settings modal -> pressing 'R' MUST NOT trigger retry on background selected card C!
+    fireEvent.click(screen.getByRole("button", { name: "设置" }));
+    expect(screen.getByRole("dialog", { name: "设置" })).toBeTruthy();
 
     fireEvent.keyDown(window, { key: "r" });
     expect(cardC.getAttribute("data-ai-status")).toBe("completed");
 
-    // Close Model drawer via Escape
+    // Close Settings modal via Escape
     fireEvent.keyDown(window, { key: "Escape" });
-    expect(screen.queryByRole("dialog", { name: /模型/ })).toBeNull();
+    expect(screen.queryByRole("dialog", { name: "设置" })).toBeNull();
 
     // Press Backspace on selected card C -> soft-deletes C AND its incident edges (edge-a-c, edge-c-f), shows 3s 「撤销」 pill
     fireEvent.keyDown(window, { key: "Backspace" });
@@ -1030,8 +1030,8 @@ describe("PR #10 Round 2 Root-Cause Regression Suite (2 P0 + 10 P1 + P2s)", () =
     expect(byId.get("ws-hub-5")).toBe("京都慢旅行");
 
     // Alert dot is NOT lit on an uninitialized backend
-    const sysBtn = screen.getByRole("button", { name: "系统菜单" });
-    expect(sysBtn.querySelector(".hud__sys-dot")).toBeNull();
+    const settingsBtn = screen.getByRole("button", { name: "设置" });
+    expect(settingsBtn.querySelector(".hud__sys-dot")).toBeNull();
     expect(document.querySelector(".hud--lab-zoom")).toBeNull();
 
     // When backend IS initialized and needs unlock -> alert dot DOES appear
@@ -1045,8 +1045,8 @@ describe("PR #10 Round 2 Root-Cause Regression Suite (2 P0 + 10 P1 + P2s)", () =
     ) as unknown as typeof fetch;
     render(<App storage={storage} fetchImpl={lockedFetch} />);
     await waitFor(() => {
-      const lockedSysBtn = screen.getByRole("button", { name: "系统菜单" });
-      expect(lockedSysBtn.querySelector(".hud__sys-dot")).toBeTruthy();
+      const lockedSettingsBtn = screen.getByRole("button", { name: "设置" });
+      expect(lockedSettingsBtn.querySelector(".hud__sys-dot")).toBeTruthy();
     });
 
     // Re-render in ?lab=1 mode -> zoom readout IS rendered
@@ -1135,8 +1135,8 @@ describe("PR #10 Round 3 Surgical Regression Suite (P1-2, P1-3, P1-4)", () => {
       expect(nodes.some((n) => n.id === "C")).toBe(true);
     });
 
-    // 1. Spawn a brand-new streaming AI card via "+ 提问" -> immediately in "streaming" status
-    fireEvent.click(screen.getByRole("button", { name: "+ 提问" }));
+    // 1. Spawn a brand-new streaming AI card via "+ AI 问答" -> immediately in "streaming" status
+    fireEvent.click(screen.getByRole("button", { name: "+ AI 问答" }));
 
     let streamingId = "";
     await waitFor(() => {

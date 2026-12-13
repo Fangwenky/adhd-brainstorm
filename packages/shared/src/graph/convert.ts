@@ -25,6 +25,8 @@ import {
   type TimelineTaskStatus,
 } from "../schema/domain.js";
 
+import { clampUtf16Safe, ensureValidTableData, fitTableDataToByteCap } from "./tableClamp.js";
+
 export interface ParseMarkdownTableOptions {
   readonly maxColumns?: number;
   readonly maxRows?: number;
@@ -36,13 +38,6 @@ export interface ConvertNodeKindOptions {
   readonly defaultProviderId?: string;
   readonly defaultModel?: string;
   readonly defaultTimestampLabel?: string;
-}
-
-function clampString(value: string, maxChars: number): string {
-  if (value.length <= maxChars) {
-    return value;
-  }
-  return value.slice(0, maxChars);
 }
 
 function getOwnCell(cells: Record<string, string>, colId: string): string {
@@ -211,7 +206,7 @@ export function parseMarkdownTable(
       const align = alignments[c];
       columns.push({
         id: `col-${c + 1}`,
-        label: clampString(headerCells[c] ?? "", TABLE_BOUNDS.maxLabelChars),
+        label: clampUtf16Safe(headerCells[c] ?? "", TABLE_BOUNDS.maxLabelChars),
         ...(align !== undefined && align !== "left" ? { align } : {}),
       });
     }
@@ -233,7 +228,7 @@ export function parseMarkdownTable(
           continue;
         }
         const rawCell = bodyCells[c] ?? "";
-        cells[col.id] = clampString(
+        cells[col.id] = clampUtf16Safe(
           rawCell.replace(/<br\s*\/?>/gi, "\n"),
           TABLE_BOUNDS.maxCellChars,
         );
@@ -248,10 +243,11 @@ export function parseMarkdownTable(
       columns,
       rows,
       ...(options.caption !== undefined
-        ? { caption: clampString(options.caption, TABLE_BOUNDS.maxCaptionChars) }
+        ? { caption: clampUtf16Safe(options.caption, TABLE_BOUNDS.maxCaptionChars) }
         : {}),
     };
-    return isTableData(table) ? table : null;
+    const fitted = fitTableDataToByteCap(table);
+    return fitted !== null && isTableData(fitted) ? fitted : null;
   }
 
   return null;
@@ -342,14 +338,14 @@ function buildTableFromText(content: string): TableData {
           return {
             id: `row-${idx + 1}`,
             cells: {
-              "col-1": clampString(itemLabel, TABLE_BOUNDS.maxCellChars),
-              "col-2": clampString(itemContent, TABLE_BOUNDS.maxCellChars),
+              "col-1": clampUtf16Safe(itemLabel, TABLE_BOUNDS.maxCellChars),
+              "col-2": clampUtf16Safe(itemContent, TABLE_BOUNDS.maxCellChars),
             },
           };
         })
       : [{ id: "row-1", cells: { "col-1": "", "col-2": "" } }];
 
-  return { columns, rows };
+  return ensureValidTableData({ columns, rows });
 }
 
 function statusToLabel(status: TimelineTaskStatus): string {
@@ -383,12 +379,12 @@ function buildTableFromTimeline(timeline: TimelineTask): TableData {
   const rows: TableRow[] = timeline.items.slice(0, TABLE_BOUNDS.maxRows).map((item, idx) => ({
     id: `row-${idx + 1}`,
     cells: {
-      "col-1": clampString(item.title, TABLE_BOUNDS.maxCellChars),
+      "col-1": clampUtf16Safe(item.title, TABLE_BOUNDS.maxCellChars),
       "col-2": statusToLabel(item.status),
       "col-3": priorityToLabel(item.priority),
     },
   }));
-  return { columns, rows };
+  return ensureValidTableData({ columns, rows });
 }
 
 function serializeTimelineToChecklist(timeline: TimelineTask): string {
@@ -686,12 +682,16 @@ export function convertNodeKind<K extends CanvasNodeKind>(
       : node.aiMeta !== undefined
         ? cloneAiNodeMeta(node.aiMeta)
         : undefined;
-  const preservedTable =
+  const rawPreservedTable =
     node.kind === "table"
       ? cloneTableData(node.table)
       : node.table !== undefined
         ? cloneTableData(node.table)
         : undefined;
+  const preservedTable =
+    rawPreservedTable !== undefined
+      ? (fitTableDataToByteCap(rawPreservedTable) ?? undefined)
+      : undefined;
   const preservedTimeline =
     node.kind === "timeline_task"
       ? cloneTimelineTask(node.timeline)
@@ -708,10 +708,22 @@ export function convertNodeKind<K extends CanvasNodeKind>(
   };
 
   if (node.kind === targetKind) {
+    if (node.kind === "table") {
+      const safeTable = preservedTable ?? ensureValidTableData(node.table);
+      return {
+        ...node,
+        width: clampCardWidth(node.width),
+        isRoot: node.isRoot ?? false,
+        table: safeTable,
+        summary: summarizeTableData(safeTable),
+        updatedAt,
+      } as Extract<CanvasNode, { kind: K }>;
+    }
     return {
       ...node,
       width: clampCardWidth(node.width),
       isRoot: node.isRoot ?? false,
+      ...(preservedTable !== undefined ? { table: preservedTable } : {}),
       updatedAt,
     } as Extract<CanvasNode, { kind: K }>;
   }
@@ -785,7 +797,7 @@ export function convertNodeKind<K extends CanvasNodeKind>(
       node.title.trim().length > 0
         ? node.title
         : node.kind === "ai_branch"
-          ? node.prompt.trim().slice(0, 48)
+          ? clampUtf16Safe(node.prompt.trim(), 48)
           : "";
     const result: NoteNode = {
       ...sharedBase,
@@ -865,11 +877,12 @@ export function convertNodeKind<K extends CanvasNodeKind>(
       table = buildTableFromText(node.content);
     }
 
+    const safeTable = ensureValidTableData(table);
     const title =
       node.title.trim().length > 0
         ? node.title
         : node.kind === "ai_branch"
-          ? node.prompt.trim().slice(0, 48)
+          ? clampUtf16Safe(node.prompt.trim(), 48)
           : "表格";
 
     const result: TableNode = {
@@ -878,8 +891,8 @@ export function convertNodeKind<K extends CanvasNodeKind>(
       kind: "table",
       title,
       content: node.content,
-      summary: summarizeTableData(table),
-      table,
+      summary: summarizeTableData(safeTable),
+      table: safeTable,
     };
     return result as Extract<CanvasNode, { kind: K }>;
   }
@@ -922,7 +935,7 @@ export function convertNodeKind<K extends CanvasNodeKind>(
     node.title.trim().length > 0
       ? node.title
       : node.kind === "ai_branch"
-        ? node.prompt.trim().slice(0, 48)
+        ? clampUtf16Safe(node.prompt.trim(), 48)
         : timeline.lane || "时间线";
   const result: TimelineTaskNode = {
     ...sharedBase,

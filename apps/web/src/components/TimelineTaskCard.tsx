@@ -39,6 +39,7 @@ export interface TimelineTaskCardProps {
   readonly onUpdateTask?: (nodeId: string, taskId: string, patch: TimelineTaskEditPatch) => void;
   readonly onDeleteTask?: (nodeId: string, taskId: string) => void;
   readonly onDeleteNode?: (nodeId: string) => void;
+  readonly menuCloseSeq?: number;
   readonly onMenuOpenChange?: (nodeId: string, open: boolean) => void;
   readonly onRegisterElement: (nodeId: string, element: HTMLDivElement | null) => void;
 }
@@ -81,6 +82,7 @@ export const TimelineTaskCard = memo(function TimelineTaskCard({
   onUpdateTask,
   onDeleteTask,
   onDeleteNode,
+  menuCloseSeq = 0,
   onMenuOpenChange,
   onRegisterElement,
 }: TimelineTaskCardProps) {
@@ -105,6 +107,12 @@ export const TimelineTaskCard = memo(function TimelineTaskCard({
       titleInputRef.current?.focus();
     }
   }, [editing, onUpdateTitle]);
+
+  useEffect(() => {
+    if (menuCloseSeq > 0) {
+      setMenuOpen(false);
+    }
+  }, [menuCloseSeq]);
 
   useEffect(() => {
     onMenuOpenChange?.(node.id, menuOpen);

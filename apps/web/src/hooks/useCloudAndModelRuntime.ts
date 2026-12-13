@@ -49,6 +49,7 @@ export interface UseCloudAndModelRuntimeOptions {
   readonly onNavigate?: (url: string) => void;
   readonly onRemoteDataApplied: () => Promise<void>;
   readonly onFlushPendingPersistence?: () => Promise<void>;
+  readonly getEnablePromptCache?: () => boolean;
   readonly onStreamEvent: (event: StreamCoordinatorEvent) => void;
 }
 
@@ -176,6 +177,7 @@ export function useCloudAndModelRuntime({
   onNavigate,
   onRemoteDataApplied,
   onFlushPendingPersistence,
+  getEnablePromptCache,
   onStreamEvent,
 }: UseCloudAndModelRuntimeOptions) {
   const [apiBaseUrl, setApiBaseUrlState] = useState<string>(() =>
@@ -203,6 +205,8 @@ export function useCloudAndModelRuntime({
   onFlushPendingPersistenceRef.current = onFlushPendingPersistence;
   const onStreamEventRef = useRef(onStreamEvent);
   onStreamEventRef.current = onStreamEvent;
+  const getEnablePromptCacheRef = useRef(getEnablePromptCache);
+  getEnablePromptCacheRef.current = getEnablePromptCache;
   const authStatusRef = useRef(authStatus);
   authStatusRef.current = authStatus;
   const apiBaseUrlRef = useRef(apiBaseUrl);
@@ -347,6 +351,8 @@ export function useCloudAndModelRuntime({
           : DEFAULT_WORKER_PROXY_PATH;
       },
       getAuthToken: () => getCrossOriginAuthToken(apiBaseUrlRef.current),
+      getEnablePromptCache: () =>
+        getEnablePromptCacheRef.current ? getEnablePromptCacheRef.current() : true,
       ...(fetchImpl ? { fetchImpl } : {}),
       onRequestSyncPush: async () => {
         if (onFlushPendingPersistenceRef.current) {

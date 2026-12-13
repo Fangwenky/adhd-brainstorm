@@ -22,13 +22,14 @@ export interface SaveProviderProfileInput {
   readonly setAsDefault: boolean;
 }
 
-export interface ModelDrawerProps {
-  readonly open: boolean;
+export interface ModelSettingsContentProps {
+  readonly active: boolean;
   readonly profiles: readonly ProviderProfile[];
   readonly defaultProfileId: string | null;
   readonly localSecretProfileIds: ReadonlySet<string>;
   readonly statusNotice: string | null;
-  readonly onClose: () => void;
+  readonly enablePromptCache?: boolean;
+  readonly onTogglePromptCache?: (enabled: boolean) => void;
   readonly onSaveProfile: (
     input: SaveProviderProfileInput,
   ) => Promise<{ ok: boolean; error?: string }>;
@@ -43,19 +44,6 @@ export interface ModelDrawerProps {
     readonly name: string;
     readonly defaultModel: string;
   }) => Promise<{ ok: boolean; error?: string }>;
-}
-
-function isImeComposingEvent(e: {
-  readonly isComposing?: boolean;
-  readonly keyCode?: number;
-  readonly nativeEvent?: { readonly isComposing?: boolean; readonly keyCode?: number };
-}): boolean {
-  return Boolean(
-    e.isComposing ||
-      e.nativeEvent?.isComposing ||
-      e.keyCode === 229 ||
-      e.nativeEvent?.keyCode === 229,
-  );
 }
 
 const ADAPTER_DEFAULTS: Readonly<
@@ -86,19 +74,20 @@ const ADAPTER_DEFAULTS: Readonly<
   },
 };
 
-export function ModelDrawer({
-  open,
+export function ModelSettingsContent({
+  active,
   profiles,
   defaultProfileId,
   localSecretProfileIds,
   statusNotice,
-  onClose,
+  enablePromptCache,
+  onTogglePromptCache,
   onSaveProfile,
   onDeleteProfile,
   onSetDefaultProfile,
   onUnlockEncryptedSecret,
   onConnectOpenRouter,
-}: ModelDrawerProps) {
+}: ModelSettingsContentProps) {
   const [editingId, setEditingId] = useState<string | null>(null);
   const [adapterKind, setAdapterKind] = useState<ConfigurableAdapterKind>("openai_compat");
   const [name, setName] = useState("OpenAI");
@@ -117,7 +106,7 @@ export function ModelDrawer({
   const [unlockError, setUnlockError] = useState<string | null>(null);
 
   useEffect(() => {
-    if (!open) {
+    if (!active) {
       setApiKey("");
       setE2eePassphrase("");
       setUnlockTargetId(null);
@@ -126,11 +115,7 @@ export function ModelDrawer({
       setFormSuccess(null);
       setUnlockError(null);
     }
-  }, [open]);
-
-  if (!open) {
-    return null;
-  }
+  }, [active]);
 
   const hasActiveRealModel = profiles.some((p) => localSecretProfileIds.has(p.id));
 
@@ -276,28 +261,7 @@ export function ModelDrawer({
   };
 
   return (
-    <aside
-      className="drawer"
-      role="dialog"
-      aria-label="模型配置抽屉"
-      onKeyDown={(e) => {
-        if (isImeComposingEvent(e)) return;
-        if (e.key === "Escape") {
-          e.stopPropagation();
-          onClose();
-        }
-      }}
-    >
-      <div className="drawer__header">
-        <div className="drawer__title-row">
-          <h2 className="drawer__title">模型配置</h2>
-          <span className="drawer__badge">{hasActiveRealModel ? "BYOK 就绪" : "Demo"}</span>
-        </div>
-        <button type="button" className="drawer__close" onClick={onClose} aria-label="关闭模型抽屉">
-          关闭
-        </button>
-      </div>
-
+    <div className="settings-pane__stack">
       {statusNotice ? (
         <div className="drawer__notice" role="status">
           {statusNotice}
@@ -309,6 +273,25 @@ export function ModelDrawer({
           当前未配置可用 API Key，画布以内置 Demo
           流式演示运行。配置任意模型后即自动切换为真实并发流。
         </p>
+      ) : null}
+
+      {onTogglePromptCache !== undefined && enablePromptCache !== undefined ? (
+        <div className="settings-field">
+          <div className="settings-field__info">
+            <span className="settings-field__label">Prompt Caching（提示词缓存）</span>
+            <span className="settings-field__hint">
+              透传 Anthropic / OpenAI / DeepSeek / Gemini 共享前缀缓存，降低并行分叉延迟与成本
+            </span>
+          </div>
+          <button
+            type="button"
+            role="switch"
+            aria-label="Prompt Caching"
+            aria-checked={enablePromptCache}
+            className={`toggle-switch ${enablePromptCache ? "is-on" : ""}`}
+            onClick={() => onTogglePromptCache(!enablePromptCache)}
+          />
+        </div>
       ) : null}
 
       <section className="drawer__section">
@@ -559,6 +542,6 @@ export function ModelDrawer({
           </div>
         ) : null}
       </form>
-    </aside>
+    </div>
   );
 }

@@ -28,6 +28,11 @@ export {
   type WorkspaceGroupKind,
 } from "./graph/groups.js";
 export {
+  clampUtf16Safe,
+  ensureValidTableData,
+  fitTableDataToByteCap,
+} from "./graph/tableClamp.js";
+export {
   computeTopologicalDepths,
   deterministicHash,
   edgeCurveSign,

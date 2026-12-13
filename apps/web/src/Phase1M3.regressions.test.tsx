@@ -40,12 +40,16 @@ function createOfflineFetch(): typeof fetch {
   ) as unknown as typeof fetch;
 }
 
-function openSystemMenuItem(name: RegExp | string) {
-  const sysBtn = screen.getByRole("button", { name: "系统菜单" });
-  if (sysBtn.getAttribute("aria-expanded") !== "true") {
-    fireEvent.click(sysBtn);
+function openSettingsTab(name: RegExp | string) {
+  if (!screen.queryByRole("dialog", { name: "设置" })) {
+    fireEvent.click(screen.getByRole("button", { name: "设置" }));
   }
-  fireEvent.click(screen.getByRole("menuitem", { name }));
+  fireEvent.click(screen.getByRole("tab", { name }));
+}
+
+function clickCreateNoteFromDock() {
+  fireEvent.click(screen.getByRole("button", { name: "选择新建卡片类型" }));
+  fireEvent.click(screen.getByRole("menuitem", { name: /笔记/ }));
 }
 
 function openCardMoreMenu(card: HTMLElement) {
@@ -337,8 +341,8 @@ describe("PR #6 Round 2 regression suite (5 P0 + 9 P1 + P2)", () => {
       expect((await storage.listEntities("nodes")).length).toBeGreaterThan(0);
     });
 
-    fireEvent.click(screen.getByRole("button", { name: "+ 笔记" }));
-    fireEvent.click(screen.getByRole("button", { name: "+ 提问" }));
+    clickCreateNoteFromDock();
+    fireEvent.click(screen.getByRole("button", { name: "+ AI 问答" }));
 
     let idsAfterFirstRun: string[] = [];
     await waitFor(async () => {
@@ -360,8 +364,8 @@ describe("PR #6 Round 2 regression suite (5 P0 + 9 P1 + P2)", () => {
       expect(document.querySelectorAll('[data-node-kind="note"]').length).toBeGreaterThanOrEqual(2);
     });
 
-    fireEvent.click(screen.getByRole("button", { name: "+ 笔记" }));
-    fireEvent.click(screen.getByRole("button", { name: "+ 提问" }));
+    clickCreateNoteFromDock();
+    fireEvent.click(screen.getByRole("button", { name: "+ AI 问答" }));
 
     await waitFor(async () => {
       const nodes = await storage.listEntities("nodes", { workspaceId: "ws-hub-0" });
@@ -425,8 +429,8 @@ describe("PR #6 Round 2 regression suite (5 P0 + 9 P1 + P2)", () => {
     expect(window.location.search).toBe("?lab=1");
     expect(window.location.hash).toBe("#top");
 
-    // Profile is activated as default and status notice is visible in ModelDrawer
-    openSystemMenuItem(/模型/);
+    // Profile is activated as default and status notice is visible in Settings Models tab
+    openSettingsTab(/^模型$/);
     await waitFor(() => {
       expect(screen.getByRole("status").textContent).toContain("OpenRouter PKCE 授权成功");
     });
@@ -652,7 +656,7 @@ describe("PR #6 Round 2 regression suite (5 P0 + 9 P1 + P2)", () => {
     });
 
     // Start a real streaming branch and emit live thinking + delta (not yet checkpointed!)
-    fireEvent.click(screen.getByRole("button", { name: "+ 提问" }));
+    fireEvent.click(screen.getByRole("button", { name: "+ AI 问答" }));
     await waitFor(() => {
       expect(activeSse).not.toBeNull();
     });
@@ -868,8 +872,8 @@ describe("PR #6 Round 2 regression suite (5 P0 + 9 P1 + P2)", () => {
     });
     expect(seenRequests.find((r) => r.url === "/api/auth/status")?.credentials).toBe("same-origin");
 
-    // Open SyncDrawer and enter an invalid plaintext http:// URL -> rejected with alert, no fetch
-    openSystemMenuItem(/同步/);
+    // Open Sync tab in SettingsModal and enter an invalid plaintext http:// URL -> rejected with alert, no fetch
+    openSettingsTab(/同步与安全/);
     const urlInput = screen.getByLabelText("自定义 Worker API 地址");
     fireEvent.change(urlInput, { target: { value: "http://evil.example.com" } });
     fireEvent.click(screen.getByRole("button", { name: "保存并检测连接" }));
@@ -925,7 +929,7 @@ describe("PR #6 Round 2 regression suite (5 P0 + 9 P1 + P2)", () => {
     });
 
     // Create a brand new offline blank workspace (enters local_outbox!)
-    openSystemMenuItem(/^导出$/);
+    openSettingsTab(/^数据$/);
     fireEvent.change(screen.getByRole("textbox", { name: "空白画布名称" }), {
       target: { value: "离线私有草稿画布" },
     });
@@ -938,8 +942,9 @@ describe("PR #6 Round 2 regression suite (5 P0 + 9 P1 + P2)", () => {
     });
 
     // Reset demo dataset -> MUST drain offline canvas outbox and NOT resurrect "离线私有草稿画布"!
-    openSystemMenuItem(/^导出$/);
+    openSettingsTab(/^数据$/);
     fireEvent.click(screen.getByRole("button", { name: "重置演示知识网络" }));
+    fireEvent.click(screen.getByRole("button", { name: "确认重置演示数据" }));
 
     await waitFor(async () => {
       const ws = await storage.listEntities("workspaces");
@@ -1272,11 +1277,11 @@ describe("PR #6 Round 2 regression suite (5 P0 + 9 P1 + P2)", () => {
       expect(await storage.getEntity("nodes", "E")).not.toBeNull();
     });
 
-    // 1. ModelDrawer clears uncommitted API key on close and resets editingId when deleting edited profile
-    openSystemMenuItem(/模型/);
+    // 1. ModelSettingsContent clears uncommitted API key on close and resets editingId when deleting edited profile
+    openSettingsTab(/^模型$/);
     fireEvent.change(screen.getByLabelText("API Key"), { target: { value: "sk-uncommitted" } });
-    fireEvent.click(screen.getByRole("button", { name: "关闭模型抽屉" }));
-    openSystemMenuItem(/模型/);
+    fireEvent.click(screen.getByRole("button", { name: "关闭设置" }));
+    openSettingsTab(/^模型$/);
     expect((screen.getByLabelText("API Key") as HTMLInputElement).value).toBe("");
 
     fireEvent.change(screen.getByRole("textbox", { name: "配置名称" }), {
@@ -1293,7 +1298,7 @@ describe("PR #6 Round 2 regression suite (5 P0 + 9 P1 + P2)", () => {
     await waitFor(() => {
       expect(screen.getByText("新增模型配置")).toBeTruthy();
     });
-    fireEvent.click(screen.getByRole("button", { name: "关闭模型抽屉" }));
+    fireEvent.click(screen.getByRole("button", { name: "关闭设置" }));
 
     // 2. Deleting active edge-linking source card cleanly cancels active edge-linking state
     const cardA = document.querySelector('[data-node-id="A"]') as HTMLElement;
@@ -1362,8 +1367,8 @@ describe("PR #6 Round 2 regression suite (5 P0 + 9 P1 + P2)", () => {
     await waitFor(() => {
       expect(getSyncStatusAttr()).toBe("需解锁");
     });
-    openSystemMenuItem(/同步/);
-    // Press '[' while drawer is open -> Atlas has no rotation & no compass button in v0.1.1!
+    openSettingsTab(/同步与安全/);
+    // Press '[' while Settings modal is open -> Atlas has no rotation & no compass button in v0.1.1!
     fireEvent.keyDown(window, { key: "[" });
     expect(screen.queryByRole("button", { name: "旋转回正北" })).toBeNull();
 
@@ -1374,9 +1379,9 @@ describe("PR #6 Round 2 regression suite (5 P0 + 9 P1 + P2)", () => {
     fireEvent.click(screen.getByRole("button", { name: "设置主密码并开启同步" }));
     expect(screen.getByRole("alert").textContent).toContain("确认主密码");
 
-    // Closing drawer clears uncommitted password state
-    fireEvent.click(screen.getByRole("button", { name: "关闭同步抽屉" }));
-    openSystemMenuItem(/同步/);
+    // Closing Settings modal clears uncommitted password state
+    fireEvent.click(screen.getByRole("button", { name: "关闭设置" }));
+    openSettingsTab(/同步与安全/);
     expect((screen.getByLabelText("设置个人主密码") as HTMLInputElement).value).toBe("");
     app3.unmount();
   });
@@ -1504,7 +1509,7 @@ describe("PR #6 Round 3 regression suite (5 P1 + 4 P2)", () => {
     });
 
     // 1. Start a real AI stream and emit first delta so card is actively streaming
-    fireEvent.click(screen.getByRole("button", { name: "+ 提问" }));
+    fireEvent.click(screen.getByRole("button", { name: "+ AI 问答" }));
     await waitFor(() => {
       expect(activeSse).not.toBeNull();
     });
@@ -1566,7 +1571,7 @@ describe("PR #6 Round 3 regression suite (5 P1 + 4 P2)", () => {
       expect(card?.getAttribute("data-ai-status")).toBe("completed");
     });
 
-    fireEvent.click(screen.getByRole("button", { name: "+ 笔记" }));
+    clickCreateNoteFromDock();
     const noteDTitleInput = document.querySelector(
       '[data-node-id="D"] input[aria-label="笔记标题"]',
     ) as HTMLInputElement;
@@ -1877,7 +1882,7 @@ describe("PR #6 Round 3 regression suite (5 P1 + 4 P2)", () => {
     });
 
     // Start a real AI stream
-    fireEvent.click(screen.getByRole("button", { name: "+ 提问" }));
+    fireEvent.click(screen.getByRole("button", { name: "+ AI 问答" }));
     await waitFor(() => {
       expect(activeSse).not.toBeNull();
     });
@@ -1924,9 +1929,10 @@ describe("PR #6 Round 3 regression suite (5 P1 + 4 P2)", () => {
         return origReplaceAll(snapshot, opts);
       });
 
-    // Trigger reset demo dataset
-    openSystemMenuItem(/^导出$/);
+    // Trigger reset demo dataset (inline confirmation)
+    openSettingsTab(/^数据$/);
     fireEvent.click(screen.getByRole("button", { name: "重置演示知识网络" }));
+    fireEvent.click(screen.getByRole("button", { name: "确认重置演示数据" }));
 
     await waitFor(async () => {
       expect(eventsOrder).toContain("reset-replace-all");
@@ -1941,8 +1947,8 @@ describe("PR #6 Round 3 regression suite (5 P1 + 4 P2)", () => {
     );
     expect(document.querySelector(`[data-node-id="${streamingNodeId}"]`)).toBeNull();
 
-    // Open SyncDrawer to verify SyncEngine snapshot / UI outbox badge was refreshed to 0!
-    openSystemMenuItem(/同步/);
+    // Open Sync tab in SettingsModal to verify SyncEngine snapshot / UI outbox badge was refreshed to 0!
+    openSettingsTab(/同步与安全/);
     await waitFor(() => {
       const pendingLabel = screen.getByText("待推变更");
       expect(pendingLabel.nextElementSibling?.textContent).toBe("0");
@@ -2083,7 +2089,7 @@ describe("PR #6 Round 3 regression suite (5 P1 + 4 P2)", () => {
     });
 
     // Start Stream #1 via proxy -> uses tok-v1
-    fireEvent.click(screen.getByRole("button", { name: "+ 提问" }));
+    fireEvent.click(screen.getByRole("button", { name: "+ AI 问答" }));
     await waitFor(() => {
       expect(proxyStreams).toHaveLength(1);
     });
@@ -2108,8 +2114,8 @@ describe("PR #6 Round 3 regression suite (5 P1 + 4 P2)", () => {
     expect(disposeSpy).not.toHaveBeenCalled();
     expect(proxyStreams[0]?.signal?.aborted).toBe(false);
 
-    // Log back in with SyncDrawer -> receives new token tok-v2
-    openSystemMenuItem(/同步/);
+    // Log back in with Settings Sync tab -> receives new token tok-v2
+    openSettingsTab(/同步与安全/);
     fireEvent.change(screen.getByLabelText("输入个人主密码"), {
       target: { value: "owner-pass-123" },
     });
@@ -2117,7 +2123,7 @@ describe("PR #6 Round 3 regression suite (5 P1 + 4 P2)", () => {
     await waitFor(() => {
       expect(getCrossOriginAuthToken(workerUrl)).toBe("tok-v2");
     });
-    fireEvent.click(screen.getByRole("button", { name: "关闭同步抽屉" }));
+    fireEvent.click(screen.getByRole("button", { name: "关闭设置" }));
 
     // StreamCoordinator STILL was NOT disposed and Stream #1 STILL completes cleanly!
     expect(disposeSpy).not.toHaveBeenCalled();
@@ -2131,7 +2137,7 @@ describe("PR #6 Round 3 regression suite (5 P1 + 4 P2)", () => {
     });
 
     // Start Stream #2 -> lazily picks up latest tok-v2 via getAuthToken()!
-    fireEvent.click(screen.getByRole("button", { name: "+ 提问" }));
+    fireEvent.click(screen.getByRole("button", { name: "+ AI 问答" }));
     await waitFor(() => {
       expect(proxyStreams).toHaveLength(2);
     });
@@ -2192,7 +2198,7 @@ describe("PR #6 Round 3 regression suite (5 P1 + 4 P2)", () => {
       expect(getActiveModelAttr()).toBe("gpt-4o-mini");
     });
 
-    fireEvent.click(screen.getByRole("button", { name: "+ 提问" }));
+    fireEvent.click(screen.getByRole("button", { name: "+ AI 问答" }));
     await waitFor(() => {
       expect(activeSse).not.toBeNull();
     });
@@ -2200,7 +2206,8 @@ describe("PR #6 Round 3 regression suite (5 P1 + 4 P2)", () => {
     const initialNotes = document.querySelectorAll('[data-node-kind="note"]').length;
     const noteTitleInput = screen.getByRole("textbox", { name: "笔记标题" });
     const noteBodyInput = screen.getByRole("textbox", { name: "笔记正文" });
-    const addNoteBtn = screen.getByRole("button", { name: "+ 笔记" });
+    fireEvent.click(screen.getByRole("button", { name: "选择新建卡片类型" }));
+    const addNoteBtn = screen.getByRole("menuitem", { name: /笔记/ });
     const timelineCheckbox = screen.getByRole("checkbox", {
       name: /设计番茄钟对照实验/,
     });
@@ -2325,7 +2332,7 @@ describe("PR #6 Round 3 regression suite (5 P1 + 4 P2)", () => {
       expect(getActiveModelAttr()).toBe("mock-gpt-4o-stream");
     });
 
-    fireEvent.click(screen.getByRole("button", { name: "+ 提问" }));
+    fireEvent.click(screen.getByRole("button", { name: "+ AI 问答" }));
     await waitFor(() => {
       expect(activeSse).not.toBeNull();
     });

@@ -78,16 +78,16 @@ describe("Phase 0 Spatial Prototype UI behaviors", () => {
     expect(screen.getByRole("complementary", { name: "手感实验调参面板" })).toBeTruthy();
   });
 
-  it("toggles Paper Light and Starfield Dark themes cleanly via system ··· menu and document data-theme", () => {
+  it("toggles Paper Light and Starfield Dark themes cleanly via unified Settings modal and document data-theme", () => {
     render(<App />);
     expect(document.documentElement.dataset.theme).toBe("paper");
 
-    fireEvent.click(screen.getByRole("button", { name: "系统菜单" }));
-    fireEvent.click(screen.getByRole("menuitem", { name: /主题/ }));
+    fireEvent.click(screen.getByRole("button", { name: "设置" }));
+    fireEvent.click(screen.getByRole("tab", { name: "外观" }));
+    fireEvent.click(screen.getByRole("button", { name: "星图" }));
     expect(document.documentElement.dataset.theme).toBe("star");
 
-    fireEvent.click(screen.getByRole("button", { name: "系统菜单" }));
-    fireEvent.click(screen.getByRole("menuitem", { name: /主题/ }));
+    fireEvent.click(screen.getByRole("button", { name: "纸白" }));
     expect(document.documentElement.dataset.theme).toBe("paper");
   });
 
@@ -222,9 +222,10 @@ describe("Phase 0 Spatial Prototype UI behaviors", () => {
     fireEvent.click(todoCheckbox);
     expect(todoCheckbox.getAttribute("aria-checked")).toBe("true");
 
-    // Create a new free note card
+    // Create a new free note card via bottom-left dock picker
     const notesBefore = document.querySelectorAll('[data-node-kind="note"]').length;
-    fireEvent.click(screen.getByRole("button", { name: "+ 笔记" }));
+    fireEvent.click(screen.getByRole("button", { name: "选择新建卡片类型" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: /笔记/ }));
     const notesAfter = document.querySelectorAll('[data-node-kind="note"]').length;
     expect(notesAfter).toBe(notesBefore + 1);
   });
@@ -578,8 +579,9 @@ describe("Phase 0 Spatial Prototype UI behaviors", () => {
         vi.advanceTimersByTime(3000);
       });
 
-      // 3. Trigger 「+ 笔记」 (viewport-centered independent free note)
-      fireEvent.click(screen.getByRole("button", { name: "+ 笔记" }));
+      // 3. Trigger 「笔记」 via bottom-left dock picker (viewport-centered independent free note)
+      fireEvent.click(screen.getByRole("button", { name: "选择新建卡片类型" }));
+      fireEvent.click(screen.getByRole("menuitem", { name: /笔记/ }));
       act(() => {
         vi.advanceTimersByTime(700);
       });

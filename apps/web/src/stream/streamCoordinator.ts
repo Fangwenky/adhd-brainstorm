@@ -169,6 +169,7 @@ export interface StreamCoordinatorOptions {
   readonly getProxyUrl?: () => string | undefined;
   readonly authToken?: string;
   readonly getAuthToken?: () => string | null;
+  readonly getEnablePromptCache?: () => boolean;
   readonly fetchImpl?: typeof fetch;
   readonly now?: () => number;
   readonly generateRequestId?: () => string;
@@ -258,6 +259,7 @@ export class StreamCoordinator {
   readonly #getProxyUrl?: () => string | undefined;
   readonly #authToken?: string;
   readonly #getAuthToken?: () => string | null;
+  readonly #getEnablePromptCache?: () => boolean;
   readonly #fetchImpl?: typeof fetch;
   readonly #now: () => number;
   readonly #generateRequestId: () => string;
@@ -298,6 +300,7 @@ export class StreamCoordinator {
     this.#getProxyUrl = options.getProxyUrl;
     this.#authToken = options.authToken;
     this.#getAuthToken = options.getAuthToken;
+    this.#getEnablePromptCache = options.getEnablePromptCache;
     this.#fetchImpl = options.fetchImpl;
     this.#now = options.now ?? (() => Date.now());
     this.#generateRequestId = options.generateRequestId ?? (() => generateStorageId("stream_req"));
@@ -813,13 +816,11 @@ export class StreamCoordinator {
 
     const streamMode: StreamMode = node?.kind === "table" ? "table" : "ai_branch";
     try {
-      const latestNode = queuedWritten
-        ? await this.#storage.getEntity("nodes", input.nodeId)
-        : node;
+      const latestNode = await this.#storage.getEntity("nodes", input.nodeId);
       if (
         latestNode &&
         latestNode.deleted_at === null &&
-        (streamMode === "table" ? latestNode.kind === "table" : latestNode.kind !== "table")
+        (streamMode === "table" ? latestNode.kind === "table" : latestNode.kind === "ai_branch")
       ) {
         const meta = parseStoredAiNodeMeta(latestNode.ai_meta_json);
         if (meta.keyPointsSource === "manual" && Array.isArray(meta.keyPoints)) {
@@ -911,7 +912,7 @@ export class StreamCoordinator {
       if (
         latestNode &&
         latestNode.deleted_at === null &&
-        (job.isTableNode ? latestNode.kind === "table" : latestNode.kind !== "table")
+        (job.isTableNode ? latestNode.kind === "table" : latestNode.kind === "ai_branch")
       ) {
         const finalMeta: StoredAiNodeMeta = {
           providerId: job.profile.id,
@@ -1019,7 +1020,7 @@ export class StreamCoordinator {
       !latestNode ||
       latestNode.deleted_at !== null ||
       job.status !== "streaming" ||
-      (job.isTableNode ? latestNode.kind !== "table" : latestNode.kind === "table")
+      !(job.isTableNode ? latestNode.kind === "table" : latestNode.kind === "ai_branch")
     ) {
       return;
     }
@@ -1146,8 +1147,12 @@ export class StreamCoordinator {
       }
 
       const profileDomain = syncProviderProfileToDomain(job.profile);
+      const globalPromptCacheEnabled = this.#getEnablePromptCache
+        ? this.#getEnablePromptCache()
+        : true;
       const enablePromptCache =
-        job.input.enablePromptCache ?? profileDomain.config.enablePromptCache !== false;
+        job.input.enablePromptCache ??
+        (globalPromptCacheEnabled && profileDomain.config.enablePromptCache !== false);
       const streamReq: StreamRequest = {
         requestId: job.requestId,
         nodeId: job.input.nodeId,
@@ -1407,7 +1412,7 @@ export class StreamCoordinator {
       if (
         latestNode &&
         latestNode.deleted_at === null &&
-        (job.isTableNode ? latestNode.kind === "table" : latestNode.kind !== "table")
+        (job.isTableNode ? latestNode.kind === "table" : latestNode.kind === "ai_branch")
       ) {
         terminalNowMs = this.#now();
         terminalTimestampLabel =
