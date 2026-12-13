@@ -76,6 +76,7 @@ export interface AdapterRuntimeContext {
   profile: ProviderProfile;
   resolveSecret?: (profileId: string) => Promise<string | null>;
   proxyUrl?: string;
+  fallbackProxyUrl?: string;
   authToken?: string;
   fetchImpl?: typeof fetch;
 }

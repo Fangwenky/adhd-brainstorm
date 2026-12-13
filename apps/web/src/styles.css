@@ -78,7 +78,8 @@ body,
   position: absolute;
   min-width: var(--doc-min-w);
   max-width: var(--doc-max-w);
-  height: var(--doc-h);
+  min-height: var(--doc-h);
+  height: auto;
   padding: 12px 16px 11px;
   background: var(--surface-card);
   border-radius: var(--doc-radius);
@@ -262,6 +263,103 @@ body.is-edge-linking * {
 .edge-disconnect-btn:focus-visible {
   outline: 2px solid var(--ink-1);
   outline-offset: 2px;
+}
+
+/* Unified Pure B&W Top-Right Circular × Quick Delete (Atlas Workspace Cards + Sub-canvas Node Cards) */
+.card-quick-delete {
+  position: absolute;
+  top: -10px;
+  right: -10px;
+  width: calc(var(--x-hit) * 2);
+  height: calc(var(--x-hit) * 2);
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  z-index: 8;
+  cursor: pointer;
+  opacity: 0;
+  pointer-events: none;
+  transition:
+    opacity 0.14s ease,
+    transform 0.12s ease;
+}
+
+.card-quick-delete__circle {
+  position: relative;
+  width: var(--x-size);
+  height: var(--x-size);
+  border-radius: 50%;
+  background: var(--surface-card);
+  box-shadow:
+    inset 0 0 0 1px var(--line-4),
+    0 0 0 var(--x-halo) var(--surface-canvas);
+  color: var(--ink-2);
+  transition:
+    box-shadow 0.12s ease,
+    color 0.12s ease,
+    transform 0.1s ease;
+  pointer-events: none;
+}
+
+.card-quick-delete__circle::before,
+.card-quick-delete__circle::after {
+  content: "";
+  position: absolute;
+  left: 5.5px;
+  top: 9.25px;
+  width: 9px;
+  height: 1.5px;
+  border-radius: 1px;
+  background: currentColor;
+  transform: rotate(45deg);
+  pointer-events: none;
+}
+
+.card-quick-delete__circle::after {
+  transform: rotate(-45deg);
+}
+
+.reduced-motion .card-quick-delete,
+.reduced-motion .card-quick-delete__circle {
+  transition: none;
+}
+
+.card-quick-delete:focus-visible {
+  outline: 2px solid var(--ink-1);
+  outline-offset: 0;
+}
+
+.card-quick-delete:hover .card-quick-delete__circle {
+  color: var(--ink-1);
+  box-shadow:
+    inset 0 0 0 1px var(--ink-1),
+    0 0 0 var(--x-halo) var(--surface-canvas);
+  transform: scale(1.08);
+}
+
+.doc-card:hover > .card-quick-delete,
+.doc-card:focus-within > .card-quick-delete,
+.doc-card > .card-quick-delete:focus-visible,
+.card:hover > .card-quick-delete,
+.card:focus-within > .card-quick-delete,
+.card > .card-quick-delete:focus-visible {
+  opacity: 1;
+  pointer-events: auto;
+}
+
+.doc-card.is-dragging > .card-quick-delete,
+.doc-card.is-dot-mode > .card-quick-delete,
+.card.is-editing > .card-quick-delete,
+.card.is-dragging > .card-quick-delete,
+body.is-edge-linking .doc-card > .card-quick-delete,
+body.is-edge-linking .card > .card-quick-delete,
+.doc-card.is-editing:not(.is-creating) > .card-quick-delete {
+  opacity: 0;
+  pointer-events: none;
 }
 
 .edge-undo-pill {
@@ -1113,7 +1211,7 @@ body.is-edge-linking * {
 .note__menu-wrap {
   position: absolute;
   top: 8px;
-  right: 8px;
+  right: 24px;
 }
 
 .note__more-btn {
@@ -1677,6 +1775,8 @@ body.is-edge-linking * {
   .doc-card,
   .card .card__foot,
   .edge-disconnect-btn .edge-disconnect-btn__circle,
+  .card-quick-delete,
+  .card-quick-delete__circle,
   .hud--overpull {
     transition: none;
   }
@@ -2162,7 +2262,12 @@ body.is-edge-linking * {
 /* ===== v0.2-M3: Atlas Summary, Continuous Morph LOD, SearchBar, Root Badge & TableCard ===== */
 
 .doc-card.has-summary {
-  height: var(--doc-h-summary);
+  min-height: var(--doc-h);
+  height: auto;
+}
+
+.doc-card.has-summary .doc-card__meta {
+  margin-top: 3px;
 }
 
 .doc-card.is-pressed {
@@ -2224,6 +2329,8 @@ body.is-edge-linking * {
 .doc-card__content {
   position: relative;
   z-index: 1;
+  display: flex;
+  flex-direction: column;
 }
 
 .doc-card.is-dot-mode .doc-card__title {

@@ -15,6 +15,7 @@ import {
   useState,
 } from "react";
 import { isNonDraggableControlTarget } from "../canvas/interactionStateMachine.js";
+import { CardQuickDeleteButton } from "./CardQuickDeleteButton.js";
 import {
   UnifiedMarkdownEditor,
   type UnifiedMarkdownEditorHandle,
@@ -52,6 +53,7 @@ export interface TimelineTaskCardProps {
   readonly onUpdateTask?: (nodeId: string, taskId: string, patch: TimelineTaskEditPatch) => void;
   readonly onDeleteTask?: (nodeId: string, taskId: string) => void;
   readonly onDeleteNode?: (nodeId: string) => void;
+  readonly quickDeleteHidden?: boolean;
   readonly menuCloseSeq?: number;
   readonly onMenuOpenChange?: (nodeId: string, open: boolean) => void;
   readonly onRegisterEditorFlush?: (nodeId: string, flush: (() => void) | null) => void;
@@ -97,6 +99,7 @@ export const TimelineTaskCard = memo(function TimelineTaskCard({
   onUpdateTask,
   onDeleteTask,
   onDeleteNode,
+  quickDeleteHidden = false,
   menuCloseSeq = 0,
   onMenuOpenChange,
   onRegisterEditorFlush,
@@ -320,6 +323,13 @@ export const TimelineTaskCard = memo(function TimelineTaskCard({
       }}
       onFocus={() => onSelect(node.id)}
     >
+      {onDeleteNode && !editing && !dragging && !quickDeleteHidden ? (
+        <CardQuickDeleteButton
+          targetId={node.id}
+          ariaLabel="删除卡片"
+          onDelete={() => onDeleteNode(node.id)}
+        />
+      ) : null}
       <div className="card__full">
         <div
           className="timeline__header"

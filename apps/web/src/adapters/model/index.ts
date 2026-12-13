@@ -11,14 +11,22 @@ export {
 } from "./anthropicAdapter.js";
 export {
   DEFAULT_WORKER_PROXY_PATH,
+  DIRECT_CORS_FAILED_ERROR_MESSAGE,
   executeStreamingFetch,
+  isLoopbackHostname,
+  isRemoteHttpsProxyEligible,
+  LOCAL_MODEL_UNREACHABLE_ERROR_MESSAGE,
   mapHttpStatusToStreamError,
   mapThrownErrorToStreamError,
   normalizeBaseUrl,
+  PROXY_AUTH_REQUIRED_ERROR_MESSAGE,
+  PROXY_UNREACHABLE_ERROR_MESSAGE,
   type ProxyStreamEnvelope,
   readSafeErrorBody,
   resolveProxyUrl,
+  type StreamingFetchResult,
   sanitizeErrorMessage,
+  shouldDefaultUseProxyForUrl,
 } from "./common.js";
 export { DEFAULT_GEMINI_BASE_URL, GeminiAdapter } from "./geminiAdapter.js";
 export { DEFAULT_OPENAI_BASE_URL, OpenAICompatAdapter } from "./openaiCompatAdapter.js";

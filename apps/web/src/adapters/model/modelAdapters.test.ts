@@ -10,10 +10,16 @@ import { MemoryStorage } from "../memoryStorage.js";
 import { AnthropicAdapter } from "./anthropicAdapter.js";
 import {
   asNonNegativeInt,
+  DIRECT_CORS_FAILED_ERROR_MESSAGE,
+  executeStreamingFetch,
+  isRemoteHttpsProxyEligible,
+  LOCAL_MODEL_UNREACHABLE_ERROR_MESSAGE,
+  PROXY_AUTH_REQUIRED_ERROR_MESSAGE,
   type ProxyStreamEnvelope,
   readSafeErrorBody,
   resolveProxyUrl,
   sanitizeErrorMessage,
+  shouldDefaultUseProxyForUrl,
 } from "./common.js";
 import { GeminiAdapter } from "./geminiAdapter.js";
 import { OpenAICompatAdapter } from "./openaiCompatAdapter.js";
@@ -1317,5 +1323,298 @@ describe("Provider Prompt Caching Pass-Through & Cache Hit Telemetry (v0.2-M2)",
     expect(asNonNegativeInt(3.9)).toBe(3);
     expect(asNonNegativeInt(-1)).toBeUndefined();
     expect(asNonNegativeInt(Number.NaN)).toBeUndefined();
+  });
+
+  it("[v0.3.1] isRemoteHttpsProxyEligible and shouldDefaultUseProxyForUrl exclude loopback/private targets", () => {
+    expect(isRemoteHttpsProxyEligible("https://api.minimaxi.com/anthropic")).toBe(true);
+    expect(isRemoteHttpsProxyEligible("https://api.openai.com/v1")).toBe(true);
+    expect(isRemoteHttpsProxyEligible("http://api.openai.com/v1")).toBe(false);
+    expect(isRemoteHttpsProxyEligible("https://localhost:8443/v1")).toBe(false);
+    expect(isRemoteHttpsProxyEligible("https://127.0.0.1:8443/v1")).toBe(false);
+    expect(isRemoteHttpsProxyEligible("https://10.0.0.1/v1")).toBe(false);
+    expect(isRemoteHttpsProxyEligible("https://192.168.1.50/v1")).toBe(false);
+    expect(isRemoteHttpsProxyEligible("https://172.16.0.1/v1")).toBe(false);
+    expect(isRemoteHttpsProxyEligible("https://172.31.255.254/v1")).toBe(false);
+    expect(isRemoteHttpsProxyEligible("https://169.254.169.254/latest")).toBe(false);
+    expect(isRemoteHttpsProxyEligible("https://0.0.0.0/v1")).toBe(false);
+    expect(isRemoteHttpsProxyEligible("https://[::1]/v1")).toBe(false);
+    expect(isRemoteHttpsProxyEligible("https://mybox.local/v1")).toBe(false);
+
+    expect(shouldDefaultUseProxyForUrl("https://api.openai.com/v1", true)).toBe(true);
+    expect(shouldDefaultUseProxyForUrl("https://api.openai.com/v1", false)).toBe(false);
+    expect(shouldDefaultUseProxyForUrl("http://localhost:11434/v1", true)).toBe(false);
+    expect(shouldDefaultUseProxyForUrl("http://127.0.0.1:11434/v1", true)).toBe(false);
+    expect(shouldDefaultUseProxyForUrl("http://[::1]:11434/v1", true)).toBe(false);
+    expect(shouldDefaultUseProxyForUrl("http://0.0.0.0:11434/v1", true)).toBe(false);
+  });
+
+  it("[v0.3.1] executeStreamingFetch transparently retries ONCE via fallbackProxyUrl on direct Failed to fetch and streams tokens cleanly", async () => {
+    const secretKey = "sk-minimax-secret-999";
+    const bearerToken = "owner-jwt-secret-888";
+    const calls: Array<{ url: string; init: RequestInit | undefined }> = [];
+
+    const adapter = new OpenAICompatAdapter();
+    const chunks = await collectChunks(
+      adapter.stream(makeRequest({ model: "MiniMax-M1" }), {
+        profile: makeProfile({
+          baseUrl: "https://api.minimaxi.com/v1",
+          defaultModel: "MiniMax-M1",
+          config: { useProxy: false },
+        }),
+        fallbackProxyUrl: "/api/proxy/stream",
+        authToken: bearerToken,
+        resolveSecret: async () => secretKey,
+        fetchImpl: async (input, init) => {
+          const url = String(input);
+          calls.push({ url, init });
+          if (url === "https://api.minimaxi.com/v1/chat/completions") {
+            throw new TypeError("Failed to fetch");
+          }
+          expect(url).toBe("/api/proxy/stream");
+          const proxyHeaders = (init?.headers ?? {}) as Record<string, string>;
+          expect(proxyHeaders.Authorization).toBe(`Bearer ${bearerToken}`);
+          const envelope = JSON.parse(String(init?.body ?? "{}")) as ProxyStreamEnvelope;
+          expect(envelope.targetUrl).toBe("https://api.minimaxi.com/v1/chat/completions");
+          expect(envelope.headers.Authorization).toBe(`Bearer ${secretKey}`);
+          return sseResponse([
+            'data: {"choices":[{"delta":{"content":"Proxy fallback works!"}}]}\n\n',
+            "data: [DONE]\n\n",
+          ]);
+        },
+      }),
+    );
+
+    expect(calls).toHaveLength(2);
+    expect(calls[0]?.url).toBe("https://api.minimaxi.com/v1/chat/completions");
+    expect(calls[1]?.url).toBe("/api/proxy/stream");
+    expect(chunks.some((c) => c.type === "delta" && c.text === "Proxy fallback works!")).toBe(true);
+    expect(chunks.at(-1)).toEqual({ type: "done", finishReason: "stop" });
+  });
+
+  it("[v0.3.1] executeStreamingFetch maps fallback 401 and unavailable/404 proxy to clear Chinese diagnostics with ZERO key leakage or raw Failed to fetch", async () => {
+    const secretKey = "sk-secret-must-not-leak-abc";
+    const authToken = "jwt-must-not-leak-xyz";
+
+    // 1. Fallback proxy returns 401 -> exact Chinese auth/CORS guidance
+    const authFail = await executeStreamingFetch({
+      targetUrl: "https://api.minimaxi.com/anthropic/v1/messages",
+      headers: { "x-api-key": secretKey },
+      body: { model: "MiniMax-M1" },
+      runtime: {
+        profile: makeProfile({
+          adapterKind: "anthropic",
+          baseUrl: "https://api.minimaxi.com/anthropic",
+          config: { useProxy: false },
+        }),
+        fallbackProxyUrl: "/api/proxy/stream",
+        authToken,
+        fetchImpl: async (input) => {
+          if (String(input).startsWith("https://")) {
+            throw new TypeError(`Failed to fetch with ${secretKey}`);
+          }
+          return new Response(JSON.stringify({ error: `Unauthorized ${authToken}` }), {
+            status: 401,
+          });
+        },
+      },
+      signal: new AbortController().signal,
+      secretsToRedact: [secretKey, authToken],
+    });
+    expect(authFail.ok).toBe(false);
+    if (!authFail.ok) {
+      expect(authFail.errorChunk.code).toBe("AUTH_FAILED");
+      expect(authFail.errorChunk.message).toBe(PROXY_AUTH_REQUIRED_ERROR_MESSAGE);
+      expect(authFail.errorChunk.message).not.toContain("Failed to fetch");
+      expect(authFail.errorChunk.message).not.toContain(secretKey);
+      expect(authFail.errorChunk.message).not.toContain(authToken);
+    }
+
+    // 2. Fallback proxy returns 404 (static hosting) -> clear Chinese CORS/proxy guidance
+    const static404 = await executeStreamingFetch({
+      targetUrl: "https://api.minimaxi.com/anthropic/v1/messages",
+      headers: { "x-api-key": secretKey },
+      body: { model: "MiniMax-M1" },
+      runtime: {
+        profile: makeProfile({
+          adapterKind: "anthropic",
+          baseUrl: "https://api.minimaxi.com/anthropic",
+          config: { useProxy: false },
+        }),
+        fallbackProxyUrl: "/api/proxy/stream",
+        fetchImpl: async (input) => {
+          if (String(input).startsWith("https://")) {
+            throw new TypeError("Failed to fetch");
+          }
+          return new Response("Not Found", { status: 404 });
+        },
+      },
+      signal: new AbortController().signal,
+      secretsToRedact: [secretKey],
+    });
+    expect(static404.ok).toBe(false);
+    if (!static404.ok) {
+      expect(static404.errorChunk.message).toBe(DIRECT_CORS_FAILED_ERROR_MESSAGE);
+      expect(static404.errorChunk.message).not.toContain("Failed to fetch");
+      expect(static404.errorChunk.message).not.toContain(secretKey);
+    }
+
+    // 3. No fallbackProxyUrl available -> clear Chinese CORS/proxy guidance
+    const noProxy = await executeStreamingFetch({
+      targetUrl: "https://api.openai.com/v1/chat/completions",
+      headers: { Authorization: `Bearer ${secretKey}` },
+      body: { model: "gpt-4o-mini" },
+      runtime: {
+        profile: makeProfile({ config: { useProxy: false } }),
+        fetchImpl: async () => {
+          throw new TypeError("Failed to fetch");
+        },
+      },
+      signal: new AbortController().signal,
+      secretsToRedact: [secretKey],
+    });
+    expect(noProxy.ok).toBe(false);
+    if (!noProxy.ok) {
+      expect(noProxy.errorChunk.message).toBe(DIRECT_CORS_FAILED_ERROR_MESSAGE);
+      expect(noProxy.errorChunk.message).not.toContain("Failed to fetch");
+    }
+
+    // 4. Loopback URL MUST NEVER retry via fallbackProxyUrl and never surface raw Failed to fetch
+    const loopbackCalls: string[] = [];
+    const loopbackFail = await executeStreamingFetch({
+      targetUrl: "http://127.0.0.1:11434/v1/chat/completions",
+      headers: {},
+      body: { model: "llama3.2" },
+      runtime: {
+        profile: makeProfile({
+          baseUrl: "http://127.0.0.1:11434/v1",
+          config: { useProxy: false },
+        }),
+        fallbackProxyUrl: "/api/proxy/stream",
+        fetchImpl: async (input) => {
+          loopbackCalls.push(String(input));
+          throw new TypeError("Failed to fetch");
+        },
+      },
+      signal: new AbortController().signal,
+      secretsToRedact: [],
+    });
+    expect(loopbackCalls).toEqual(["http://127.0.0.1:11434/v1/chat/completions"]);
+    expect(loopbackFail.ok).toBe(false);
+    if (!loopbackFail.ok) {
+      expect(loopbackFail.errorChunk.message).toBe(LOCAL_MODEL_UNREACHABLE_ERROR_MESSAGE);
+      expect(loopbackFail.errorChunk.message).not.toContain("Failed to fetch");
+    }
+  });
+
+  it("[v0.3.1] AnthropicAdapter retries ONCE with plain-string system and zero cache_control on HTTP 400 and 422 across direct and proxy paths", async () => {
+    const adapter = new AnthropicAdapter();
+
+    // Case A: Direct fetch 400 -> compat retry succeeds with plain string system and plain messages
+    const directPayloads: Array<Record<string, unknown>> = [];
+    const directChunks = await collectChunks(
+      adapter.stream(
+        makeRequest({
+          model: "MiniMax-M1",
+          enablePromptCache: true,
+          messages: [
+            { role: "system", content: "You are concise." },
+            { role: "user", content: "Turn 1" },
+            { role: "assistant", content: "Reply 1" },
+            { role: "user", content: "Turn 2" },
+          ],
+        }),
+        {
+          profile: makeProfile({
+            adapterKind: "anthropic",
+            baseUrl: "https://api.minimaxi.com/anthropic",
+            defaultModel: "MiniMax-M1",
+            config: { useProxy: false },
+          }),
+          resolveSecret: async () => "sk-ant-mm-direct",
+          fetchImpl: async (_input, init) => {
+            const parsed = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+            directPayloads.push(parsed);
+            if (directPayloads.length === 1) {
+              return new Response(
+                JSON.stringify({ error: { message: "cache_control is not supported" } }),
+                { status: 400, headers: { "Content-Type": "application/json" } },
+              );
+            }
+            return sseResponse([
+              'event: content_block_delta\ndata: {"type":"content_block_delta","delta":{"type":"text_delta","text":"Direct compat OK"}}\n\n',
+              'event: message_stop\ndata: {"type":"message_stop"}\n\n',
+            ]);
+          },
+        },
+      ),
+    );
+    expect(directPayloads).toHaveLength(2);
+    expect(Array.isArray(directPayloads[0]?.system)).toBe(true);
+    expect(JSON.stringify(directPayloads[0])).toContain("cache_control");
+    expect(typeof directPayloads[1]?.system).toBe("string");
+    expect(directPayloads[1]?.system).toBe("You are concise.");
+    expect(JSON.stringify(directPayloads[1])).not.toContain("cache_control");
+    const retryMsgs = (directPayloads[1]?.messages ?? []) as Array<{ content: unknown }>;
+    expect(retryMsgs.every((m) => typeof m.content === "string")).toBe(true);
+    expect(directChunks.some((c) => c.type === "delta" && c.text === "Direct compat OK")).toBe(
+      true,
+    );
+
+    // Case B: Transparent CORS fallback -> proxy returns 422 -> compat retry via proxy succeeds!
+    const proxyUrls: string[] = [];
+    const proxyBodies: Array<Record<string, unknown>> = [];
+    const proxyChunks = await collectChunks(
+      adapter.stream(
+        makeRequest({
+          model: "MiniMax-M1",
+          enablePromptCache: true,
+          messages: [
+            { role: "system", content: "System prompt" },
+            { role: "user", content: "Hello" },
+          ],
+        }),
+        {
+          profile: makeProfile({
+            adapterKind: "anthropic",
+            baseUrl: "https://api.minimaxi.com/anthropic",
+            defaultModel: "MiniMax-M1",
+            config: { useProxy: false },
+          }),
+          fallbackProxyUrl: "/api/proxy/stream",
+          resolveSecret: async () => "sk-ant-mm-proxy",
+          fetchImpl: async (input, init) => {
+            const url = String(input);
+            proxyUrls.push(url);
+            if (url.startsWith("https://")) {
+              throw new TypeError("Failed to fetch");
+            }
+            const env = JSON.parse(String(init?.body ?? "{}")) as ProxyStreamEnvelope;
+            proxyBodies.push(env.body as Record<string, unknown>);
+            if (proxyBodies.length === 1) {
+              return new Response(
+                JSON.stringify({ error: { message: "Unprocessable system array" } }),
+                { status: 422, headers: { "Content-Type": "application/json" } },
+              );
+            }
+            return sseResponse([
+              'event: content_block_delta\ndata: {"type":"content_block_delta","delta":{"type":"text_delta","text":"Proxy 422 compat OK"}}\n\n',
+              'event: message_stop\ndata: {"type":"message_stop"}\n\n',
+            ]);
+          },
+        },
+      ),
+    );
+    expect(proxyUrls).toEqual([
+      "https://api.minimaxi.com/anthropic/v1/messages",
+      "/api/proxy/stream",
+      "/api/proxy/stream",
+    ]);
+    expect(proxyBodies).toHaveLength(2);
+    expect(Array.isArray(proxyBodies[0]?.system)).toBe(true);
+    expect(proxyBodies[1]?.system).toBe("System prompt");
+    expect(JSON.stringify(proxyBodies[1])).not.toContain("cache_control");
+    expect(proxyChunks.some((c) => c.type === "delta" && c.text === "Proxy 422 compat OK")).toBe(
+      true,
+    );
   });
 });

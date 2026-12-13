@@ -5,6 +5,7 @@ import {
   DEFAULT_GEMINI_BASE_URL,
   DEFAULT_OPENAI_BASE_URL,
   OPENROUTER_API_BASE_URL,
+  shouldDefaultUseProxyForUrl,
 } from "../adapters/model/index.js";
 import type { LegacyVaultMigrationResult } from "../hooks/useCloudAndModelRuntime.js";
 
@@ -29,6 +30,7 @@ export interface ModelSettingsContentProps {
   readonly defaultProfileId: string | null;
   readonly localSecretProfileIds: ReadonlySet<string>;
   readonly statusNotice: string | null;
+  readonly cloudProxyAvailable?: boolean;
   readonly masterKeyReady?: boolean;
   readonly legacyVaultProfileIds?: readonly string[];
   readonly enablePromptCache?: boolean;
@@ -83,6 +85,7 @@ export function ModelSettingsContent({
   defaultProfileId,
   localSecretProfileIds,
   statusNotice,
+  cloudProxyAvailable = false,
   masterKeyReady = false,
   legacyVaultProfileIds = [],
   enablePromptCache,
@@ -100,7 +103,10 @@ export function ModelSettingsContent({
   const [baseUrl, setBaseUrl] = useState(DEFAULT_OPENAI_BASE_URL);
   const [defaultModel, setDefaultModel] = useState("gpt-4o-mini");
   const [apiKey, setApiKey] = useState("");
-  const [useProxy, setUseProxy] = useState(false);
+  const [useProxyTouched, setUseProxyTouched] = useState(false);
+  const [useProxy, setUseProxy] = useState(() =>
+    shouldDefaultUseProxyForUrl(DEFAULT_OPENAI_BASE_URL, cloudProxyAvailable),
+  );
   const [submitting, setSubmitting] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
   const [formSuccess, setFormSuccess] = useState<string | null>(null);
@@ -116,8 +122,17 @@ export function ModelSettingsContent({
       setFormError(null);
       setFormSuccess(null);
       setLegacyError(null);
+      if (editingId === null) {
+        setUseProxyTouched(false);
+      }
     }
-  }, [active]);
+  }, [active, editingId]);
+
+  useEffect(() => {
+    if (editingId === null && !useProxyTouched) {
+      setUseProxy(shouldDefaultUseProxyForUrl(baseUrl, cloudProxyAvailable));
+    }
+  }, [baseUrl, cloudProxyAvailable, editingId, useProxyTouched]);
 
   const hasActiveRealModel = profiles.some((p) => localSecretProfileIds.has(p.id));
 
@@ -129,7 +144,8 @@ export function ModelSettingsContent({
     setBaseUrl(preset.baseUrl);
     setDefaultModel(preset.model);
     setApiKey("");
-    setUseProxy(false);
+    setUseProxyTouched(false);
+    setUseProxy(shouldDefaultUseProxyForUrl(preset.baseUrl, cloudProxyAvailable));
     setFormError(null);
   };
 
@@ -140,6 +156,9 @@ export function ModelSettingsContent({
       setName(preset.label);
       setBaseUrl(preset.baseUrl);
       setDefaultModel(preset.model);
+      if (!useProxyTouched) {
+        setUseProxy(shouldDefaultUseProxyForUrl(preset.baseUrl, cloudProxyAvailable));
+      }
     } else {
       setBaseUrl(preset.baseUrl);
     }
@@ -156,6 +175,7 @@ export function ModelSettingsContent({
     setBaseUrl(profile.baseUrl || ADAPTER_DEFAULTS[profile.adapterKind].baseUrl);
     setDefaultModel(profile.defaultModel || ADAPTER_DEFAULTS[profile.adapterKind].model);
     setApiKey("");
+    setUseProxyTouched(true);
     setUseProxy(profile.config.useProxy === true);
     setFormError(null);
     setFormSuccess(null);
@@ -457,7 +477,13 @@ export function ModelSettingsContent({
                 className="drawer__input"
                 aria-label="Base URL"
                 value={baseUrl}
-                onChange={(e) => setBaseUrl(e.target.value)}
+                onChange={(e) => {
+                  const nextUrl = e.target.value;
+                  setBaseUrl(nextUrl);
+                  if (editingId === null && !useProxyTouched) {
+                    setUseProxy(shouldDefaultUseProxyForUrl(nextUrl, cloudProxyAvailable));
+                  }
+                }}
                 placeholder={ADAPTER_DEFAULTS[adapterKind].baseUrl}
               />
             </label>
@@ -485,10 +511,17 @@ export function ModelSettingsContent({
               <input
                 type="checkbox"
                 checked={useProxy}
-                onChange={(e) => setUseProxy(e.target.checked)}
+                onChange={(e) => {
+                  setUseProxyTouched(true);
+                  setUseProxy(e.target.checked);
+                }}
               />
               <span>经由我的 Worker 代理解决 CORS</span>
             </label>
+            <p className="drawer__caption">
+              远程 HTTPS 接口默认经由 Worker 代理以避免浏览器 CORS 拦截；本地 Ollama（localhost /
+              127.0.0.1）自动直连。
+            </p>
 
             <div className="drawer__form-actions">
               {editingId ? (
