@@ -8,29 +8,41 @@ Infinite branching spatial canvas and living knowledge network for parallel AI l
 
 ## Screenshots / 界面预览
 
-### 1. Atlas Overview / 主页 Atlas
+### 1. Same-Origin AuthGate / 同源账号密码登录门禁
 
-![Atlas overview with card summaries, semantic zoom LOD, and top-left search bar](assets/screenshots/v02-atlas.png)
+![Same-origin AuthGate first-time setup card with 30-day session and local-only trial option](assets/screenshots/v03-authgate.png)
 
-_Atlas home view with inline workspace summaries, semantic zoom LOD dot-to-card transitions, and the top-left global search bar. / 主页 Atlas（带卡片简介、缩放 LOD 圆点/卡片过渡与左上角搜索栏）。_
+_Same-origin first-time account & password gate with a pure monochrome card, 30-day persistent login, and local-only trial entry. / 同源部署首次账号密码登录门禁（纯黑白极简卡片，支持 30 天保持登录与「暂不同步，仅本地试用」）。_
 
-### 2. Child Workspace & Root-Node Groups / 子画布工作台
+### 2. Atlas Single-Zone Editing / 主页 Atlas 单区双击编辑
+
+![Atlas home view with fixed 280px single-zone H1 title and summary editing, key hints, and top-left search bar](assets/screenshots/v03-atlas-edit.png)
+
+_Atlas home view with double-click single-zone editing for both H1 title and summary (`280px` fixed edit frame), shortcut hints, and the top-left search bar. / 主页 Atlas 单区双击同时编辑 H1 标题与简介（固定 280px 编辑态、键位提示与左上搜索栏）。_
+
+### 3. Single-Zone First-Line H1 Markdown Editing / 子画布单区 Markdown 首行 H1 编辑
+
+![Child workspace single-zone Markdown editing with lazy-loaded CodeMirror 6, right inspector sidebar, and top-right sync status auto-avoidance](assets/screenshots/v03-note-md.png)
+
+_Child workspace single-zone Markdown editing with automatic first-line H1 bolding, lazy-loaded CodeMirror 6, auto-opening right inspector, and top-right sync indicator avoidance. / 子画布单区 Markdown 首行 H1 加粗编辑（懒加载 CodeMirror 6、右侧检查器与右上实时同步微状态自动避让）。_
+
+### 4. Cross-Device Realtime Sync & Settings / 跨设备实时全量同步与设置
+
+![Starfield dark theme with streamlined Sync and Security settings tab showing live sync status](assets/screenshots/v03-sync-settings.png)
+
+_Cross-device realtime full sync in the Starfield dark theme with the streamlined Sync & Security settings tab. / 跨设备实时全量同步（星图深色主题与精简版「同步与安全」设置页）。_
+
+### 5. Child Workspace & Root-Node Groups / 子画布与根节点群边栏
 
 ![Child workspace with left root-node connected group sidebar and AI Plan A collapsible key points](assets/screenshots/v02-workspace-groups.png)
 
 _Child workspace with the left root-node connected group sidebar, AI Plan A collapsible key points, and safe React Markdown rendering. / 子画布工作台（左侧根节点连通群边栏 + AI 方案 A 要点折叠与安全 Markdown）。_
 
-### 3. Edit Mode & Table Card / 编辑态与表格卡片
+### 6. Table Card & Right Conversion Inspector / 表格卡片与形态切换检查器
 
-![Edit mode with 480px Chinese table card and auto-opening right inspector sidebar](assets/screenshots/v02-edit-table.png)
+![Edit mode with 480px Chinese table card and auto-opening right kind-conversion inspector sidebar](assets/screenshots/v02-edit-table.png)
 
-_Edit mode with a 480px Chinese table card and the right-side card-kind switcher & property inspector that slides open automatically during editing. / 编辑态与表格卡片（480px 中文表格卡 + 随编辑态自动滑出的右侧形态切换与属性边栏）。_
-
-### 4. Unified Settings Center / 统一设置中心
-
-![Unified 5-tab settings center covering models, sync, canvas defaults, appearance, and data](assets/screenshots/v02-settings.png)
-
-_Unified 5-tab Settings Center (`⌘,`) covering Models & Prompt Caching, Sync & Security, per-workspace default card kinds, Appearance, and Data management. / 统一设置中心（5 个 Tab 涵盖模型与 Prompt Caching、同步与安全、每画布默认卡片类型、外观与数据管理）。_
+_Edit mode with a 480px Chinese table card and the right-side card-kind switcher & property inspector that opens automatically during editing. / 编辑态与表格卡片（480px 中文表格卡 + 随编辑态自动滑出的右侧形态切换与属性边栏）。_
 
 ---
 
