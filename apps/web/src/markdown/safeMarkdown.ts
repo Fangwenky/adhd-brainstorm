@@ -1381,6 +1381,7 @@ export function resolveMarkdownAnchorSpans(
   source: string,
   anchors: readonly MarkdownAnchorInput[],
   preParsedDoc?: SafeMarkdownDocument,
+  options?: { readonly minOffset?: number },
 ): {
   readonly spans: readonly ResolvedAnchorSpan[];
   readonly unresolvedAnchors: readonly MarkdownAnchorInput[];
@@ -1389,6 +1390,7 @@ export function resolveMarkdownAnchorSpans(
     return { spans: [], unresolvedAnchors: [] };
   }
 
+  const minOffset = Math.max(0, options?.minOffset ?? 0);
   const doc = preParsedDoc ?? parseSafeMarkdown(source);
   const leaves = collectRenderedTextLeaves(doc);
 
@@ -1402,7 +1404,7 @@ export function resolveMarkdownAnchorSpans(
     if (
       anchor.startOffset !== undefined &&
       anchor.endOffset !== undefined &&
-      anchor.startOffset >= 0 &&
+      anchor.startOffset >= minOffset &&
       anchor.endOffset <= source.length &&
       anchor.endOffset > anchor.startOffset
     ) {
@@ -1424,12 +1426,12 @@ export function resolveMarkdownAnchorSpans(
     }
   }
 
-  // Pass 2: quote-fallback for anchors without valid exact offsets
+  // Pass 2: quote-fallback for anchors without valid exact offsets (scoped to >= minOffset body text)
   for (const anchor of anchors) {
     if (resolvedIds.has(anchor.targetNodeId) || anchor.quote.length === 0) {
       continue;
     }
-    const idx = source.indexOf(anchor.quote);
+    const idx = source.indexOf(anchor.quote, minOffset);
     if (idx >= 0) {
       spans.push({ start: idx, end: idx + anchor.quote.length, anchor });
       resolvedIds.add(anchor.targetNodeId);

@@ -475,6 +475,9 @@ export function UnifiedMarkdownEditor({
           rows={1}
           spellCheck={false}
           onDoubleClick={(e) => e.stopPropagation()}
+          onPointerDown={() => {
+            userInteractedTextareaRef.current = true;
+          }}
           onFocus={() => {
             isFocusedRef.current = true;
             pendingBlurAfterCompositionRef.current = false;
@@ -492,11 +495,6 @@ export function UnifiedMarkdownEditor({
             }
             emitNow(latestValueRef.current);
             onBlurDocRef.current?.(latestValueRef.current);
-          }}
-          onSelect={() => {
-            if (isFocusedRef.current) {
-              userInteractedTextareaRef.current = true;
-            }
           }}
           onCompositionStart={() => {
             isComposingRef.current = true;
@@ -534,6 +532,7 @@ export function UnifiedMarkdownEditor({
             resizeFallbackTextarea(e.currentTarget);
           }}
           onKeyDown={(e) => {
+            userInteractedTextareaRef.current = true;
             if (isImeComposingKeyEvent(e) || isComposingRef.current) {
               return;
             }

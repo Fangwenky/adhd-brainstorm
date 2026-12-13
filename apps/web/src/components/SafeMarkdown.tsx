@@ -788,10 +788,11 @@ export const SafeMarkdown = memo(function SafeMarkdown({
   onJumpToNode,
   onHighlightEdge,
 }: SafeMarkdownProps) {
+  const minAnchorOffset = Math.max(0, contentOffset);
   const doc = useMemo(() => parseSafeMarkdown(content), [content]);
   const resolvedAnchors = useMemo(
-    () => resolveMarkdownAnchorSpans(content, anchors, doc),
-    [anchors, content, doc],
+    () => resolveMarkdownAnchorSpans(content, anchors, doc, { minOffset: minAnchorOffset }),
+    [anchors, content, doc, minAnchorOffset],
   );
   const spanSupOffset = useMemo(
     () => computeSpanSupOffsets(doc, resolvedAnchors.spans),
@@ -815,7 +816,7 @@ export const SafeMarkdown = memo(function SafeMarkdown({
     spanSupOffset,
     unresolvedAnchors: resolvedAnchors.unresolvedAnchors,
     matchedUnresolvedIds: new Set<string>(),
-    minAnchorOffset: Math.max(0, contentOffset),
+    minAnchorOffset,
     onJumpToNode,
     onHighlightEdge,
   };

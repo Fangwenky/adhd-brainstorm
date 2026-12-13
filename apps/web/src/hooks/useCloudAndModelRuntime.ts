@@ -1875,6 +1875,81 @@ export function useCloudAndModelRuntime({
       setMasterKeyReady(false);
       writeStoredSessionExpiresAt(null);
       setSessionExpiresAt(null);
+      clearCrossOriginAuthToken(currentBaseUrl);
+
+      if (options?.clearLocalData) {
+        // P1-5: Chain the entire clearLocalData wipe onto pendingCleanupRef BEFORE calling
+        // commitAuthStatus(false), so AuthGateModal is only revealed after IDB wipe completes
+        // and any concurrent handleLogin / handleSetupPassword strictly awaits the wipe!
+        const prevCleanup = pendingCleanupRef.current;
+        const clearCleanup = (async () => {
+          if (prevCleanup) {
+            await prevCleanup.catch(() => {});
+          }
+          try {
+            await logoutOwnerSession(currentBaseUrl, fetchImpl);
+          } catch {
+            // Best-effort server logout; still wipe local data when requested.
+          }
+          try {
+            // P0-3 & P1-5: Abort ALL active AI streams (branch & table) and drain pending write queues
+            // BEFORE wiping local stores so no late chunk or async write resurrects deleted rows!
+            await streamCoordinatorRef.current?.abortAllAndWait();
+            if (onBeforeClearLocalDataRef.current) {
+              await onBeforeClearLocalDataRef.current();
+            } else if (onFlushPendingPersistenceRef.current) {
+              await onFlushPendingPersistenceRef.current().catch(() => {});
+            }
+            await storage.clearAllLocalData();
+            await masterKeyStore.clear().catch(() => {});
+            if (typeof window !== "undefined") {
+              try {
+                window.localStorage.removeItem(LOCAL_PREFERENCES_STORAGE_KEY);
+                window.localStorage.removeItem(LOCAL_TRIAL_STORAGE_KEY);
+                window.localStorage.removeItem(DISMISSED_LEGACY_VAULT_STORAGE_KEY);
+                window.localStorage.removeItem(SESSION_EXPIRES_STORAGE_KEY);
+              } catch {
+                // Ignore storage access errors
+              }
+            }
+            if (isMountedRef.current) {
+              setDismissedLegacyVaultIds(new Set());
+              setLegacyVaultProfileIds([]);
+              const resetSettings: SyncedUserSettings = { ...DEFAULT_SYNCED_USER_SETTINGS };
+              syncedSettingsRef.current = resetSettings;
+              setSyncedSettings(resetSettings);
+            }
+            await refreshProfilesAndOutbox();
+          } catch (err) {
+            console.error("[useCloudAndModelRuntime] Failed to clear local data on logout:", err);
+          } finally {
+            if (onLocalDataClearedRef.current) {
+              try {
+                await onLocalDataClearedRef.current();
+              } catch (err) {
+                console.error("[useCloudAndModelRuntime] Failed in onLocalDataCleared:", err);
+              }
+            }
+            if (isMountedRef.current && apiBaseUrlRef.current === currentBaseUrl) {
+              commitAuthStatus({
+                ...authStatusRef.current,
+                authenticated: false,
+                username: null,
+                vaultSalt: null,
+              });
+            }
+          }
+        })();
+        pendingCleanupRef.current = clearCleanup;
+        void clearCleanup.finally(() => {
+          if (pendingCleanupRef.current === clearCleanup) {
+            pendingCleanupRef.current = null;
+          }
+        });
+        await clearCleanup;
+        return;
+      }
+
       commitAuthStatus({
         ...authStatusRef.current,
         authenticated: false,
@@ -1885,49 +1960,14 @@ export function useCloudAndModelRuntime({
         await logoutOwnerSession(currentBaseUrl, fetchImpl);
       } finally {
         if (authEpochRef.current === epoch && apiBaseUrlRef.current === currentBaseUrl) {
-          clearCrossOriginAuthToken(currentBaseUrl);
-          if (options?.clearLocalData) {
-            try {
-              // P0-3: Abort ALL active AI streams (branch & table) and drain pending write queues
-              // BEFORE wiping local stores so no late chunk or async write resurrects deleted rows!
-              await streamCoordinatorRef.current?.abortAllAndWait();
-              if (onBeforeClearLocalDataRef.current) {
-                await onBeforeClearLocalDataRef.current();
-              } else if (onFlushPendingPersistenceRef.current) {
-                await onFlushPendingPersistenceRef.current().catch(() => {});
-              }
-              await storage.clearAllLocalData();
-              if (typeof window !== "undefined") {
-                try {
-                  window.localStorage.removeItem(LOCAL_PREFERENCES_STORAGE_KEY);
-                  window.localStorage.removeItem(LOCAL_TRIAL_STORAGE_KEY);
-                  window.localStorage.removeItem(DISMISSED_LEGACY_VAULT_STORAGE_KEY);
-                  window.localStorage.removeItem(SESSION_EXPIRES_STORAGE_KEY);
-                } catch {
-                  // Ignore storage access errors
-                }
-              }
-              setDismissedLegacyVaultIds(new Set());
-              setLegacyVaultProfileIds([]);
-              const resetSettings: SyncedUserSettings = { ...DEFAULT_SYNCED_USER_SETTINGS };
-              syncedSettingsRef.current = resetSettings;
-              setSyncedSettings(resetSettings);
-              await refreshProfilesAndOutbox();
-              if (onLocalDataClearedRef.current) {
-                await onLocalDataClearedRef.current();
-              }
-            } catch (err) {
-              console.error("[useCloudAndModelRuntime] Failed to clear local data on logout:", err);
-            }
-          } else {
-            await scheduleCachedCloudSecretsCleanup(epoch);
-          }
+          await scheduleCachedCloudSecretsCleanup(epoch);
         }
       }
     },
     [
       commitAuthStatus,
       fetchImpl,
+      masterKeyStore,
       refreshProfilesAndOutbox,
       scheduleCachedCloudSecretsCleanup,
       stopSyncEngine,

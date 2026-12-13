@@ -192,18 +192,16 @@ export function AuthGateModal({
   }, [onCloseDialog, shouldShowDialogGate, shouldShowFullscreenGate]);
 
   if (shouldProbeGate) {
-    if (!probeDelayElapsed) {
-      return null;
-    }
     return (
       <div
         className="auth-gate auth-gate--connecting"
         data-auth-gate="connecting"
+        data-auth-probe-delayed={probeDelayElapsed ? "true" : "false"}
         data-ui-overlay="true"
         role="status"
         aria-live="polite"
       >
-        <span className="auth-gate__connecting-text">连接中…</span>
+        {probeDelayElapsed ? <span className="auth-gate__connecting-text">连接中…</span> : null}
       </div>
     );
   }

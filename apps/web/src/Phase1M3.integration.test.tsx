@@ -188,6 +188,9 @@ describe("Phase 1 M3 UI end-to-end integration", () => {
 
     render(<App initialWorkspaceId="ws-hub-0" storage={storage} fetchImpl={mockFetch} />);
 
+    // Wait for initial same-origin auth probe to settle (unreachable -> reveals HUD)
+    await screen.findByRole("button", { name: "设置" });
+
     // Confirm Demo active model state before configuring real models (no Demo card badge per v0.1.1)
     expect(getActiveModelAttr()).toBe("Demo");
 

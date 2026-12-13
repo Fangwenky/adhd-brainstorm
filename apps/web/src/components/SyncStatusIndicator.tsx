@@ -9,6 +9,7 @@ export interface SyncStatusIndicatorProps {
   readonly pendingOutboxCount: number;
   readonly localTrialDismissed?: boolean;
   readonly inspectorOpen?: boolean;
+  readonly inert?: boolean;
   readonly sessionExpiresAt: number | null;
   readonly labelDelayMs?: number;
   readonly onOpenAuthGate: () => void;
@@ -124,6 +125,7 @@ export const SyncStatusIndicator = memo(function SyncStatusIndicator({
   pendingOutboxCount,
   localTrialDismissed = false,
   inspectorOpen = false,
+  inert = false,
   sessionExpiresAt,
   labelDelayMs = 800,
   onOpenAuthGate,
@@ -243,6 +245,8 @@ export const SyncStatusIndicator = memo(function SyncStatusIndicator({
         data-sync-indicator="local_only"
         data-ui-overlay="true"
         title="仅保存在本机"
+        inert={inert}
+        aria-hidden={inert || undefined}
       >
         <span className="sync-pill sync-pill--static" title="仅保存在本机">
           <i className="sync-dot sync-dot--hollow" aria-hidden="true" />
@@ -328,6 +332,8 @@ export const SyncStatusIndicator = memo(function SyncStatusIndicator({
       className={`hud hud--sync ${inspectorOpen ? "is-inspector-open" : ""}`.trim()}
       data-sync-indicator={visualKind}
       data-ui-overlay="true"
+      inert={inert}
+      aria-hidden={inert || undefined}
     >
       <button
         type="button"

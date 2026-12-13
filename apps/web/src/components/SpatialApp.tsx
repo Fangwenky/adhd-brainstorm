@@ -661,6 +661,7 @@ export function SpatialApp({
   }
   const storage = storageRef.current;
   const persistQueueRef = useRef<Promise<void>>(Promise.resolve());
+  const clearingLocalDataRef = useRef(false);
   const isMountedRef = useRef<boolean>(true);
 
   useEffect(() => {
@@ -1076,6 +1077,9 @@ export function SpatialApp({
 
   const enqueuePersist = useCallback(
     (task: () => Promise<void>) => {
+      if (clearingLocalDataRef.current) {
+        return Promise.resolve();
+      }
       const next = persistQueueRef.current.then(task).catch((err: unknown) => {
         // Surface persistence failures visibly while keeping subsequent queued writes unblocked.
         console.error("[SpatialApp] Local persistence error:", err);
@@ -1310,6 +1314,9 @@ export function SpatialApp({
   );
 
   const flushActiveNodeEditor = useCallback((expectedNodeId?: string | null) => {
+    if (clearingLocalDataRef.current) {
+      return;
+    }
     const active = activeNodeEditorFlushRef.current;
     if (!active) {
       return;
@@ -1963,6 +1970,12 @@ export function SpatialApp({
   }, []);
 
   const handleBeforeClearLocalData = useCallback(async () => {
+    // P1-5: Immediately block any editor unmount flush() / blur write-back before React unmounts editors!
+    clearingLocalDataRef.current = true;
+    workspacesRef.current = [];
+    workspaceLinksRef.current = [];
+    workspaceContentRef.current = {};
+    thinkingByNodeIdRef.current = {};
     clearUndoAction();
     cancelAtlasPendingClick();
     finishCardDragRef.current?.(false);
@@ -2027,6 +2040,7 @@ export function SpatialApp({
     setWorkspaceContent({});
     setThinkingByNodeId({});
     returnToAtlasImmediately();
+    clearingLocalDataRef.current = false;
   }, [returnToAtlasImmediately]);
 
   const cloudRuntime = useCloudAndModelRuntime({
@@ -5516,6 +5530,9 @@ export function SpatialApp({
 
   const handleCommitAtlasSummaryEdit = useCallback(
     (explicitDoc?: string) => {
+      if (clearingLocalDataRef.current) {
+        return;
+      }
       const wsId = editingAtlasSummaryIdRef.current;
       if (!wsId) {
         return;
@@ -7653,6 +7670,9 @@ export function SpatialApp({
   // React state updaters, so React 19 <StrictMode> never double-creates canvases or storage writes!
   const handleCommitDraftWorkspace = useCallback(
     (explicitDoc?: string) => {
+      if (clearingLocalDataRef.current) {
+        return;
+      }
       const current = draftWorkspaceRef.current;
       if (!current) {
         return;
@@ -7703,6 +7723,7 @@ export function SpatialApp({
 
   const handleUpdateNote = useCallback(
     (nodeId: string, patch: { title?: string; content?: string }) => {
+      if (clearingLocalDataRef.current) return;
       const wsId = activeWorkspaceIdRef.current;
       if (!wsId) return;
       const bundle = workspaceContentRef.current[wsId];
@@ -7954,6 +7975,7 @@ export function SpatialApp({
 
   const handleUpdateTimelineHeader = useCallback(
     (nodeId: string, patch: { title?: string; description?: string }) => {
+      if (clearingLocalDataRef.current) return;
       const wsId = activeWorkspaceIdRef.current;
       if (!wsId) return;
       const bundle = workspaceContentRef.current[wsId];
@@ -8015,6 +8037,7 @@ export function SpatialApp({
 
   const handleUpdateTable = useCallback(
     (nodeId: string, patch: { title?: string; table?: TableData }) => {
+      if (clearingLocalDataRef.current) return;
       const coordinatorStatus =
         cloudRuntime.streamCoordinatorRef.current?.getNodeStatus(nodeId) ?? null;
       if (
@@ -8075,6 +8098,7 @@ export function SpatialApp({
 
   const handleUpdateAiDraftPrompt = useCallback(
     (nodeId: string, nextPrompt: string) => {
+      if (clearingLocalDataRef.current) return;
       const wsId = activeWorkspaceIdRef.current;
       if (!wsId) return;
       const bundle = workspaceContentRef.current[wsId];
@@ -9961,13 +9985,13 @@ export function SpatialApp({
       }
 
       if (currentMode === "workspace" && currentWsId !== hit.workspaceId) {
-        // Cross-workspace switch from another workspace: save current camera, switch cleanly, then fly & pulse
+        // Cross-workspace switch from another workspace: flush active editor BEFORE transient cleanup & switch
+        exitEditingNode();
         if (currentWsId) {
           savedCamerasRef.current.set(currentWsId, { ...wsCamRef.current });
           savedCameraPinnedRef.current.set(currentWsId, wsLeftPinnedOffsetActiveRef.current);
           cleanupOrPromoteTransientNode(currentWsId);
         }
-        exitEditingNode();
         hoveredCardIdsRef.current.clear();
         focusedCardIdsRef.current.clear();
         openCardMenuIdsRef.current.clear();
@@ -10301,6 +10325,8 @@ export function SpatialApp({
   const rightInspectorVisible = editingNode !== null;
 
   const isSameOriginCloud = !isCrossOriginApiBaseUrl(cloudRuntime.apiBaseUrl);
+  const isProbingSameOriginGate =
+    isSameOriginCloud && !cloudRuntime.authProbeSettled && !localTrialDismissed;
   const showBlockingAuthGate =
     isSameOriginCloud &&
     cloudRuntime.authProbeSettled &&
@@ -10311,7 +10337,7 @@ export function SpatialApp({
     authGateDialogOpen &&
     cloudRuntime.authStatus.reachable &&
     !cloudRuntime.authStatus.authenticated;
-  const authGateVisible = showBlockingAuthGate || showDialogAuthGate;
+  const authGateVisible = isProbingSameOriginGate || showBlockingAuthGate || showDialogAuthGate;
   authGateVisibleRef.current = authGateVisible;
 
   // P1-7 & P0-1: Immediately close SettingsModal (on fullscreen gate) and cancel any pending Atlas
@@ -10408,7 +10434,7 @@ export function SpatialApp({
       data-version={APP_METADATA.version}
       data-view-mode={uiMode}
     >
-      <div className="stage">
+      <div className="stage" inert={authGateVisible} aria-hidden={authGateVisible || undefined}>
         {/* Layer 1: Home Atlas Plan B (Canvas 2D background + binary edges + DOM floating document cards) */}
         <div
           ref={atlasLayerRef}
@@ -10485,6 +10511,7 @@ export function SpatialApp({
                   }}
                   onPointerDown={(e) => handleDocCardPointerDown(ws, e)}
                   onDoubleClick={(e) => {
+                    if (authGateVisibleRef.current) return;
                     if (portalRef.current.getMode() !== "atlas" || edgeLinkRef.current) {
                       return;
                     }
@@ -10492,6 +10519,7 @@ export function SpatialApp({
                     handleStartAtlasSummaryEdit(ws, { x: e.clientX, y: e.clientY });
                   }}
                   onKeyDown={(e) => {
+                    if (authGateVisibleRef.current) return;
                     if (isImeComposingEvent(e)) return;
                     if (isEditingSummary) return;
                     if (
@@ -10504,6 +10532,7 @@ export function SpatialApp({
                     }
                   }}
                   onClick={(e) => {
+                    if (authGateVisibleRef.current) return;
                     // Support synthetic click (e.g., keyboard/AT or testing-library fireEvent.click)
                     if (
                       e.detail === 0 &&
@@ -10832,6 +10861,8 @@ export function SpatialApp({
         data-edge-disconnect-btn
         aria-label="断开连线"
         title="断开"
+        inert={authGateVisible}
+        aria-hidden={authGateVisible || undefined}
         onPointerEnter={() => {
           pointerStateRef.current = { ...pointerStateRef.current, inside: true };
           pointerFieldRef.current = { ...pointerFieldRef.current, inside: true };
@@ -10857,6 +10888,8 @@ export function SpatialApp({
           className="edge-undo-pill"
           data-edge-undo-pill
           data-undo-type={undoAction.type}
+          inert={authGateVisible}
+          aria-hidden={authGateVisible || undefined}
           style={{ left: `${undoAction.x}px`, top: `${undoAction.y}px` }}
           onPointerDown={(e) => e.stopPropagation()}
           onClick={(e) => {
@@ -10869,7 +10902,11 @@ export function SpatialApp({
       ) : null}
 
       {/* Top-left Sidebar Toggle + SearchBar + Breadcrumb HUD (Top-right intentionally empty) */}
-      <div className="hud hud--top-left">
+      <div
+        className="hud hud--top-left"
+        inert={authGateVisible}
+        aria-hidden={authGateVisible || undefined}
+      >
         <button
           type="button"
           className={`hud__icon-btn ${leftSidebarOpen ? "is-active" : ""}`}
@@ -10927,6 +10964,7 @@ export function SpatialApp({
         groups={derivedWorkspaceGroups}
         nodes={currentBundle.nodes}
         activeNodeId={editingNodeId ?? selectedNodeId}
+        inert={authGateVisible}
         onTogglePin={handleToggleLeftSidebarPin}
         onHoverGroup={handleHoverGroup}
         onFocusGroup={flyToWorkspaceGroup}
@@ -10943,6 +10981,7 @@ export function SpatialApp({
         tableStreaming={editingNode ? streamingTableNodeIds.has(editingNode.id) : false}
         tableAiError={editingNode ? (tableAiErrorByNodeId[editingNode.id] ?? null) : null}
         lossyConversionHint={editingNode !== null && lossyConversionNodeId === editingNode.id}
+        inert={authGateVisible}
         onConvertKind={handleConvertNodeKind}
         onToggleRoot={handleToggleNodeRoot}
         onSwitchAiModel={handleSwitchAiModel}
@@ -10964,6 +11003,8 @@ export function SpatialApp({
         ref={dockWrapRef}
         className={`hud hud--dock ${leftSidebarOpen ? "is-left-shifted" : ""}`}
         data-hud-dock
+        inert={authGateVisible}
+        aria-hidden={authGateVisible || undefined}
       >
         {uiMode === "atlas" ? (
           <button type="button" className="hud__pill" onClick={handleStartDraftWorkspace}>
@@ -11021,6 +11062,7 @@ export function SpatialApp({
         pendingOutboxCount={cloudRuntime.pendingOutboxCount}
         localTrialDismissed={localTrialDismissed}
         inspectorOpen={rightInspectorVisible}
+        inert={authGateVisible}
         sessionExpiresAt={cloudRuntime.sessionExpiresAt}
         onOpenAuthGate={() => setAuthGateDialogOpen(true)}
         onOpenSyncSettings={() => openSettingsModal("sync")}
@@ -11029,7 +11071,12 @@ export function SpatialApp({
 
       {/* Bottom-right Unified Settings Gear Button (Hidden while RightInspectorSidebar is open; zero notification dot per v0.3) */}
       {!rightInspectorVisible ? (
-        <div className="hud hud--sys" data-hud-sys>
+        <div
+          className="hud hud--sys"
+          data-hud-sys
+          inert={authGateVisible}
+          aria-hidden={authGateVisible || undefined}
+        >
           <button
             type="button"
             className={`hud__pill hud__gear-btn ${settingsTab !== null ? "is-active" : ""}`}
@@ -11070,6 +11117,8 @@ export function SpatialApp({
           data-legacy-username-banner="true"
           role="status"
           aria-live="polite"
+          inert={authGateVisible}
+          aria-hidden={authGateVisible || undefined}
           onPointerDown={(e) => e.stopPropagation()}
         >
           <span>可以给这个空间补一个账号名，换设备时更好记</span>
@@ -11114,6 +11163,8 @@ export function SpatialApp({
         <div
           className={`hud hud--banner ${canvasBanner.warning ? "is-warning" : ""}`}
           role={canvasBanner.warning ? "alert" : "status"}
+          inert={authGateVisible}
+          aria-hidden={authGateVisible || undefined}
         >
           <span>{canvasBanner.text}</span>
           <button type="button" className="hud__link" onClick={() => setCanvasBanner(null)}>
@@ -11179,37 +11230,48 @@ export function SpatialApp({
       />
 
       {/* Pinch-out Over-pull Return Hint (hidden unless over-pulling) */}
-      <div ref={overPullRef} className="hud hud--overpull">
+      <div
+        ref={overPullRef}
+        className="hud hud--overpull"
+        inert={authGateVisible}
+        aria-hidden={authGateVisible || undefined}
+      >
         继续捏合 · 松开返回总图谱
       </div>
 
-      {/* Floating Selection Bar */}
-      <SelectionFloatingBar selection={activeSelection} onAction={handleSelectionBarAction} />
+      {/* Floating Selection Bar & Lab Controls (inert while AuthGateModal is open) */}
+      <div
+        style={{ display: "contents" }}
+        inert={authGateVisible}
+        aria-hidden={authGateVisible || undefined}
+      >
+        <SelectionFloatingBar selection={activeSelection} onAction={handleSelectionBarAction} />
 
-      {/* Lightweight ?lab=1 Tuning Panel & Zoom Readout (Strictly absent unless ?lab=1 is set) */}
-      {labEnabled ? (
-        <>
-          <div
-            ref={labZoomReadoutRef}
-            className="hud hud--lab-zoom"
-            data-lab-zoom
-            title="画布缩放倍率"
-          >
-            100%
-          </div>
-          <LabPanel
-            params={labParams}
-            theme={theme}
-            reducedMotion={reducedMotion}
-            onUpdateParams={(patch) => setLabParams((prev) => ({ ...prev, ...patch }))}
-            onResetParams={() => setLabParams(DEFAULT_LAB_PARAMS)}
-            onChangeTheme={handleChangeTheme}
-            onToggleReducedMotion={(next) =>
-              updateLocalPrefs({ motionPreference: next ? "reduced" : "full" })
-            }
-          />
-        </>
-      ) : null}
+        {/* Lightweight ?lab=1 Tuning Panel & Zoom Readout (Strictly absent unless ?lab=1 is set) */}
+        {labEnabled ? (
+          <>
+            <div
+              ref={labZoomReadoutRef}
+              className="hud hud--lab-zoom"
+              data-lab-zoom
+              title="画布缩放倍率"
+            >
+              100%
+            </div>
+            <LabPanel
+              params={labParams}
+              theme={theme}
+              reducedMotion={reducedMotion}
+              onUpdateParams={(patch) => setLabParams((prev) => ({ ...prev, ...patch }))}
+              onResetParams={() => setLabParams(DEFAULT_LAB_PARAMS)}
+              onChangeTheme={handleChangeTheme}
+              onToggleReducedMotion={(next) =>
+                updateLocalPrefs({ motionPreference: next ? "reduced" : "full" })
+              }
+            />
+          </>
+        ) : null}
+      </div>
     </div>
   );
 }

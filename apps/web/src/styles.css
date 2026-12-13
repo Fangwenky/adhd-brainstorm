@@ -3973,9 +3973,19 @@ body.is-edge-linking * {
   cursor: default;
 }
 
+@keyframes auth-gate-fade-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
 .auth-gate__connecting-text {
   font: 400 12px / 18px var(--font-ui);
   color: var(--ink-3);
+  animation: auth-gate-fade-in 160ms ease-out;
 }
 
 .auth-gate__card {
@@ -4478,22 +4488,42 @@ body.is-edge-linking * {
 /* v0.3 reduced-motion rules (placed after base selectors to preserve ascending specificity) */
 .reduced-motion .sync-dot--breathing,
 [data-motion="reduced"] .sync-dot--breathing,
-[data-reduced-motion="true"] .sync-dot--breathing {
+[data-reduced-motion="true"] .sync-dot--breathing,
+.reduced-motion .auth-gate__connecting-text,
+[data-motion="reduced"] .auth-gate__connecting-text,
+[data-reduced-motion="true"] .auth-gate__connecting-text {
   animation: none;
 }
 
 .reduced-motion .doc-card.is-editing,
-.reduced-motion .hud--sync {
+.reduced-motion .hud--sync,
+.reduced-motion .auth-gate__input,
+.reduced-motion .auth-gate__submit,
+.reduced-motion .sync-pill,
+[data-motion="reduced"] .doc-card.is-editing,
+[data-motion="reduced"] .hud--sync,
+[data-motion="reduced"] .auth-gate__input,
+[data-motion="reduced"] .auth-gate__submit,
+[data-motion="reduced"] .sync-pill,
+[data-reduced-motion="true"] .doc-card.is-editing,
+[data-reduced-motion="true"] .hud--sync,
+[data-reduced-motion="true"] .auth-gate__input,
+[data-reduced-motion="true"] .auth-gate__submit,
+[data-reduced-motion="true"] .sync-pill {
   transition: none;
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .sync-dot--breathing {
+  .sync-dot--breathing,
+  .auth-gate__connecting-text {
     animation: none;
   }
 
   .doc-card.is-editing,
-  .hud--sync {
+  .hud--sync,
+  .auth-gate__input,
+  .auth-gate__submit,
+  .sync-pill {
     transition: none;
   }
 }

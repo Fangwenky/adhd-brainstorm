@@ -64,6 +64,7 @@ export function buildUnifiedMarkdownExtensions(options: {
   readonly ariaLabel: string;
   readonly disableTab: boolean;
   readonly saveOnModEnter: boolean;
+  readonly isDestroyed?: () => boolean;
   readonly onDocChanged: (nextDoc: string, composing: boolean) => void;
   readonly onCompositionEnd: (doc: string) => void;
   readonly onSaveAndExit: (doc: string) => void;
@@ -183,7 +184,12 @@ export function buildUnifiedMarkdownExtensions(options: {
     },
     compositionend: (_event, view) => {
       imeKeyDownActive = false;
-      options.onCompositionEnd(view.state.doc.toString());
+      queueMicrotask(() => {
+        if (options.isDestroyed?.()) {
+          return;
+        }
+        options.onCompositionEnd(view.state.doc.toString());
+      });
       return false;
     },
     keyup: () => {
@@ -193,22 +199,7 @@ export function buildUnifiedMarkdownExtensions(options: {
     keydown: (event, view) => {
       const isIme = Boolean(event.isComposing || event.keyCode === 229 || view.composing);
       imeKeyDownActive = isIme;
-      if (isIme) {
-        if (
-          event.key === "Escape" ||
-          event.code === "Escape" ||
-          (options.saveOnModEnter &&
-            (event.key === "Enter" || event.code === "Enter") &&
-            (event.metaKey || event.ctrlKey))
-        ) {
-          // Intercept for CM6 keymap so Safari keyCode===229 NEVER triggers save/exit,
-          // without calling preventDefault so native IME can cancel/commit composition.
-          event.stopPropagation();
-          return true;
-        }
-        return false;
-      }
-      if (event.key === "Escape") {
+      if (event.key === "Escape" || event.code === "Escape") {
         event.stopPropagation();
       }
       return false;
@@ -222,10 +213,15 @@ export function buildUnifiedMarkdownExtensions(options: {
     spellcheck: "false",
   });
 
+  const filteredDefaultKeymap = defaultKeymap.filter(
+    (binding) =>
+      binding.key !== "Escape" && !(options.saveOnModEnter && binding.key === "Mod-Enter"),
+  );
+
   return [
     history(),
     Prec.highest(domHandlers),
-    keymap.of([...customKeyBindings, ...defaultKeymap, ...historyKeymap]),
+    keymap.of([...customKeyBindings, ...filteredDefaultKeymap, ...historyKeymap]),
     EditorView.lineWrapping,
     firstLineTitle,
     syntaxDim,
@@ -235,11 +231,13 @@ export function buildUnifiedMarkdownExtensions(options: {
 }
 
 export function mountCm6Editor(options: Cm6MountOptions): Cm6MountedEditor {
+  let destroyed = false;
   const extensions = buildUnifiedMarkdownExtensions({
     placeholder: options.placeholder,
     ariaLabel: options.ariaLabel,
     disableTab: options.disableTab,
     saveOnModEnter: options.saveOnModEnter,
+    isDestroyed: () => destroyed,
     onDocChanged: options.onDocChanged,
     onCompositionEnd: options.onCompositionEnd,
     onSaveAndExit: options.onSaveAndExit,
@@ -311,6 +309,7 @@ export function mountCm6Editor(options: Cm6MountOptions): Cm6MountedEditor {
       view.focus();
     },
     destroy: () => {
+      destroyed = true;
       view.destroy();
     },
   };

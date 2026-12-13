@@ -8,6 +8,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { App } from "./App.js";
 import { createCamera } from "./canvas/camera.js";
 import { AiBranchCard } from "./components/AiBranchCard.js";
+import { LOCAL_TRIAL_STORAGE_KEY } from "./components/AuthGateModal.js";
 import { findReadingCardId } from "./components/SpatialApp.js";
 
 function mockBrowserSelection(targetNode: Node, text: string) {
@@ -56,6 +57,7 @@ function walkFiles(dir: string): string[] {
 beforeEach(() => {
   vi.useFakeTimers();
   window.history.replaceState({}, "", "/");
+  window.localStorage.setItem(LOCAL_TRIAL_STORAGE_KEY, "1");
   document.documentElement.dataset.theme = "paper";
   // JSDOM does not implement Canvas 2D context natively; return null cleanly so Canvas2DRenderer no-ops.
   vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(null);
@@ -63,6 +65,7 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup();
+  window.localStorage.clear();
   vi.restoreAllMocks();
   vi.useRealTimers();
 });
