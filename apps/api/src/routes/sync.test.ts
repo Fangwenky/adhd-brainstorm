@@ -1637,4 +1637,207 @@ describe("local-first incremental sync API (/api/sync/*)", () => {
     const settingsTombBody = (await settingsTombPush.json()) as SyncPushResponse;
     expect(settingsTombBody.accepted).toHaveLength(2);
   });
+
+  it("[PR17 R3 P1-1] evaluates LWW and tombstone non-resurrection before VAULT_SALT_MISMATCH so stale losing ops resolve as 200 conflicts while winning stale ops still return 409", async () => {
+    const { app, env, handle, authHeaders } = await setupAuthedApi();
+    const currentSaltRow = handle.sqlite
+      .prepare("SELECT value FROM meta WHERE key = 'auth_vault_salt'")
+      .get() as { value: string };
+    const currentSalt = currentSaltRow.value;
+    const staleSalt = btoa("stale-rotated-vault-salt-32byte!");
+
+    const currentV2Envelope = JSON.stringify({
+      v: 2,
+      salt: currentSalt,
+      iv: "MTIzNDU2Nzg5MDEy",
+      ct: "Y2lwaGVydGV4dC1jdXJyZW50LXNhbHQ=",
+    });
+    const staleV2Envelope = JSON.stringify({
+      v: 2,
+      salt: staleSalt,
+      iv: "MTIzNDU2Nzg5MDEy",
+      ct: "Y2lwaGVydGV4dC1zdGFsZS1zYWx0",
+    });
+
+    // Seed an active current-salt v2 profile at updatedAt = 5_000 and a tombstoned profile at deletedAt = 5_000
+    const seedRes = await app.request(
+      "https://worker.example/api/sync/push",
+      {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({
+          clientId: "client-rotated",
+          ops: [
+            {
+              opId: "op-seed-active-v2",
+              entity: "provider_profiles",
+              id: "prof-active-v2",
+              record: {
+                name: "Active Rotated",
+                adapter_kind: "openai_compat",
+                base_url: "https://api.openai.com/v1",
+                default_model: "gpt-4o-mini",
+                config_json: "{}",
+                encrypted_secret: currentV2Envelope,
+                sync_scope: "cloud",
+              },
+              updatedAt: 5_000,
+              clientRev: 2,
+              deletedAt: null,
+            },
+            {
+              opId: "op-seed-tomb-v2",
+              entity: "provider_profiles",
+              id: "prof-tomb-v2",
+              record: {
+                name: "Tombstoned Profile",
+                adapter_kind: "openai_compat",
+                base_url: "https://api.openai.com/v1",
+                default_model: "gpt-4o-mini",
+                config_json: "{}",
+                encrypted_secret: currentV2Envelope,
+                sync_scope: "cloud",
+              },
+              updatedAt: 5_000,
+              clientRev: 2,
+              deletedAt: 5_000,
+            },
+          ],
+        }),
+      },
+      env,
+    );
+    expect(seedRes.status).toBe(200);
+
+    // 1. Mixed batch: normal workspace + older-timestamp stale-salt profile (loses LWW) + stale-salt resurrection of tombstone ->
+    // MUST return 200 OK with workspace accepted and both stale profile ops returned in conflicts with authoritative serverRecord!
+    const mixedLosingRes = await app.request(
+      "https://worker.example/api/sync/push",
+      {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({
+          clientId: "client-stale",
+          ops: [
+            {
+              opId: "op-ws-sibling-ok",
+              entity: "workspaces",
+              id: "ws-sibling-ok",
+              record: { title: "Unblocked Workspace" },
+              updatedAt: 5_500,
+              clientRev: 1,
+              deletedAt: null,
+            },
+            {
+              opId: "op-stale-lww-loser",
+              entity: "provider_profiles",
+              id: "prof-active-v2",
+              record: {
+                name: "Old Stale Profile",
+                adapter_kind: "openai_compat",
+                base_url: "https://api.openai.com/v1",
+                default_model: "gpt-4o-mini",
+                config_json: "{}",
+                encrypted_secret: staleV2Envelope,
+                sync_scope: "cloud",
+              },
+              updatedAt: 4_000,
+              clientRev: 1,
+              deletedAt: null,
+            },
+            {
+              opId: "op-stale-tomb-resurrect",
+              entity: "provider_profiles",
+              id: "prof-tomb-v2",
+              record: {
+                name: "Resurrect Attempt",
+                adapter_kind: "openai_compat",
+                base_url: "https://api.openai.com/v1",
+                default_model: "gpt-4o-mini",
+                config_json: "{}",
+                encrypted_secret: staleV2Envelope,
+                sync_scope: "cloud",
+              },
+              updatedAt: 9_999,
+              clientRev: 9,
+              deletedAt: null,
+            },
+          ],
+        }),
+      },
+      env,
+    );
+    expect(mixedLosingRes.status).toBe(200);
+    const mixedLosingBody = (await mixedLosingRes.json()) as SyncPushResponse;
+    expect(mixedLosingBody.accepted.map((a) => a.opId)).toEqual(["op-ws-sibling-ok"]);
+    expect(mixedLosingBody.conflicts).toHaveLength(2);
+    const lwwConflict = mixedLosingBody.conflicts.find((c) => c.opId === "op-stale-lww-loser");
+    expect(lwwConflict?.entity).toBe("provider_profiles");
+    expect(
+      (lwwConflict?.serverRecord as { encrypted_secret?: string } | undefined)?.encrypted_secret,
+    ).toBe(currentV2Envelope);
+    const tombConflict = mixedLosingBody.conflicts.find(
+      (c) => c.opId === "op-stale-tomb-resurrect",
+    );
+    expect(
+      (tombConflict?.serverRecord as { deleted_at?: number | null } | undefined)?.deleted_at,
+    ).toBe(5_000);
+
+    // 2. Mixed batch with a LWW-WINNING (newer timestamp) stale-salt v2 profile -> MUST return 409 VAULT_SALT_MISMATCH leaving D1 untouched!
+    const winningStaleRes = await app.request(
+      "https://worker.example/api/sync/push",
+      {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({
+          clientId: "client-stale",
+          ops: [
+            {
+              opId: "op-ws-should-not-write",
+              entity: "workspaces",
+              id: "ws-untouched-on-409",
+              record: { title: "Must Not Commit" },
+              updatedAt: 10_000,
+              clientRev: 1,
+              deletedAt: null,
+            },
+            {
+              opId: "op-stale-lww-winner",
+              entity: "provider_profiles",
+              id: "prof-active-v2",
+              record: {
+                name: "Stale Winner",
+                adapter_kind: "openai_compat",
+                base_url: "https://api.openai.com/v1",
+                default_model: "gpt-4o-mini",
+                config_json: "{}",
+                encrypted_secret: staleV2Envelope,
+                sync_scope: "cloud",
+              },
+              updatedAt: 99_999,
+              clientRev: 99,
+              deletedAt: null,
+            },
+          ],
+        }),
+      },
+      env,
+    );
+    expect(winningStaleRes.status).toBe(409);
+    const winningStaleBody = (await winningStaleRes.json()) as { code?: string };
+    expect(winningStaleBody.code).toBe("VAULT_SALT_MISMATCH");
+
+    // Verify D1 untouched: neither ws-untouched-on-409 nor stale profile overwrite committed
+    const untouchedWs = handle.sqlite
+      .prepare("SELECT id FROM workspaces WHERE id = 'ws-untouched-on-409'")
+      .get();
+    expect(untouchedWs).toBeUndefined();
+    const activeProfileRow = handle.sqlite
+      .prepare(
+        "SELECT encrypted_secret, updated_at FROM provider_profiles WHERE id = 'prof-active-v2'",
+      )
+      .get() as { encrypted_secret: string; updated_at: number };
+    expect(activeProfileRow.encrypted_secret).toBe(currentV2Envelope);
+    expect(activeProfileRow.updated_at).toBe(5_000);
+  });
 });

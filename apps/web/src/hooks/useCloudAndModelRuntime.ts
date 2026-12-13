@@ -612,7 +612,12 @@ export function useCloudAndModelRuntime({
   );
 
   const clearCachedCloudSecretsAndVaultKey = useCallback(
-    async (expectedAuthEpoch?: number) => {
+    async (
+      expectedAuthEpoch?: number,
+      options?: {
+        readonly clearSharedStorage?: boolean;
+      },
+    ) => {
       const epoch = expectedAuthEpoch ?? authEpochRef.current;
       if (authEpochRef.current !== epoch) {
         return;
@@ -620,6 +625,9 @@ export function useCloudAndModelRuntime({
       masterKeyRef.current = null;
       if (isMountedRef.current) {
         setMasterKeyReady(false);
+      }
+      if (options?.clearSharedStorage === false) {
+        return;
       }
       await masterKeyStore.clear().catch(() => {});
       if (authEpochRef.current !== epoch) {
@@ -651,8 +659,19 @@ export function useCloudAndModelRuntime({
   );
 
   const scheduleCachedCloudSecretsCleanup = useCallback(
-    (epoch: number): Promise<void> => {
-      const cleanup = clearCachedCloudSecretsAndVaultKey(epoch);
+    (
+      epoch: number,
+      options?: {
+        readonly clearSharedStorage?: boolean;
+      },
+    ): Promise<void> => {
+      const prevCleanup = pendingCleanupRef.current;
+      const cleanup = (async () => {
+        if (prevCleanup) {
+          await prevCleanup.catch(() => {});
+        }
+        await clearCachedCloudSecretsAndVaultKey(epoch, options);
+      })();
       pendingCleanupRef.current = cleanup;
       void cleanup.finally(() => {
         if (pendingCleanupRef.current === cleanup) {
@@ -817,17 +836,29 @@ export function useCloudAndModelRuntime({
       }
 
       const crossOrigin = isCrossOriginApiBaseUrl(normalizedUrl);
-      const handleAuthRevoked = (): void => {
+      const handleAuthRevoked = (options?: {
+        readonly clearSharedStorage?: boolean;
+        readonly stopEngine?: boolean;
+      }): void => {
         const prev = authStatusRef.current;
+        const shouldClearShared = options?.clearSharedStorage ?? !crossOrigin;
         const alreadyRevoked =
           !prev.authenticated && prev.vaultSalt === null && masterKeyRef.current === null;
-        if (alreadyRevoked) {
+        if (alreadyRevoked && !shouldClearShared) {
+          if (options?.stopEngine) {
+            stopSyncEngine();
+          }
           return;
         }
         authEpochRef.current += 1;
         const nextEpoch = authEpochRef.current;
+        probeControllerRef.current?.abort();
+        probeControllerRef.current = null;
         if (crossOrigin) {
           clearCrossOriginAuthToken(normalizedUrl);
+        }
+        if (options?.stopEngine) {
+          stopSyncEngine();
         }
         commitAuthStatus({
           ...prev,
@@ -835,7 +866,9 @@ export function useCloudAndModelRuntime({
           username: null,
           vaultSalt: null,
         });
-        void scheduleCachedCloudSecretsCleanup(nextEpoch);
+        void scheduleCachedCloudSecretsCleanup(nextEpoch, {
+          clearSharedStorage: shouldClearShared,
+        });
       };
 
       const engine = new SyncEngine({
@@ -864,18 +897,37 @@ export function useCloudAndModelRuntime({
         },
         onCrossTabAuthChanged: async (reason: TabSyncAuthReason) => {
           if (reason === "vault_rotated") {
+            // Advance authEpoch immediately and abort any in-flight probe so stale PBKDF2 or
+            // probe callbacks can never overwrite the newly rotated key.
+            authEpochRef.current += 1;
+            const rotationEpoch = authEpochRef.current;
+            probeControllerRef.current?.abort();
+            probeControllerRef.current = null;
             // Immediately drop the retired in-memory master key so this tab can never encrypt
             // with the old salt while re-probing and loading the rotated key from vault_keys.
             masterKeyRef.current = null;
             if (isMountedRef.current) {
               setMasterKeyReady(false);
             }
+            if (crossOrigin) {
+              // Cross-origin mode stores per-tab Bearer tokens in sessionStorage while sharing
+              // IndexedDB across tabs: clear ONLY this tab's Bearer token and stop its own
+              // SyncEngine so Tab A's freshly saved shared vault_keys & local_secrets stay intact.
+              clearCrossOriginAuthToken(normalizedUrl);
+              stopSyncEngine();
+            }
+            if (pendingCleanupRef.current) {
+              await pendingCleanupRef.current;
+              if (!isCurrentAuthContext(rotationEpoch, normalizedUrl)) {
+                return;
+              }
+            }
             if (reprobeRef.current) {
               await reprobeRef.current(normalizedUrl);
             }
             return;
           }
-          handleAuthRevoked();
+          handleAuthRevoked({ clearSharedStorage: true });
         },
       });
       syncEngineRef.current = engine;
@@ -888,7 +940,7 @@ export function useCloudAndModelRuntime({
         setSyncSnapshot(event.snapshot);
         setPendingOutboxCount(event.snapshot.pendingOutboxCount);
         if (event.type === "state_changed" && event.nextState === "auth_required") {
-          handleAuthRevoked();
+          handleAuthRevoked({ clearSharedStorage: !crossOrigin, stopEngine: crossOrigin });
         }
         if (
           (event.type === "pull_completed" && event.appliedCount > 0) ||
@@ -934,6 +986,7 @@ export function useCloudAndModelRuntime({
       autoDecryptV2Profiles,
       commitAuthStatus,
       fetchImpl,
+      isCurrentAuthContext,
       reconcileUserSettingsFromStorage,
       refreshProfilesAndOutbox,
       scheduleCachedCloudSecretsCleanup,
@@ -1052,7 +1105,13 @@ export function useCloudAndModelRuntime({
       } else {
         stopSyncEngine();
         if (nextStatus.reachable) {
-          await clearCachedCloudSecretsAndVaultKey(probeEpoch);
+          const crossOrigin = isCrossOriginApiBaseUrl(normalizedUrl);
+          if (crossOrigin) {
+            clearCrossOriginAuthToken(normalizedUrl);
+          }
+          await scheduleCachedCloudSecretsCleanup(probeEpoch, {
+            clearSharedStorage: !crossOrigin,
+          });
         } else {
           masterKeyRef.current = null;
           setMasterKeyReady(false);
@@ -1062,13 +1121,13 @@ export function useCloudAndModelRuntime({
     },
     [
       autoDecryptV2Profiles,
-      clearCachedCloudSecretsAndVaultKey,
       commitAuthStatus,
       fetchImpl,
       isCurrentAuthContext,
       masterKeyStore,
       reconcileUserSettingsFromStorage,
       refreshProfilesAndOutbox,
+      scheduleCachedCloudSecretsCleanup,
       startSyncEngine,
       stopSyncEngine,
     ],
@@ -1503,6 +1562,9 @@ export function useCloudAndModelRuntime({
               encrypted_secret: entry.encryptedSecret,
               sync_scope: "cloud",
             });
+            if (!isCurrentAuthContext(epoch, currentBaseUrl)) {
+              return;
+            }
             await storage.setLocalSecret(entry.profileId, entry.plaintext);
           }
         }
@@ -1644,7 +1706,10 @@ export function useCloudAndModelRuntime({
 
   const handleSetUsername = useCallback(
     async (username: string, currentPassword?: string): Promise<AuthActionResult> => {
+      authEpochRef.current += 1;
       const epoch = authEpochRef.current;
+      probeControllerRef.current?.abort();
+      probeControllerRef.current = null;
       const currentBaseUrl = apiBaseUrlRef.current;
       const res = await setOwnerUsername(username, currentPassword, currentBaseUrl, fetchImpl);
       if (!isCurrentAuthContext(epoch, currentBaseUrl)) {
@@ -1713,9 +1778,30 @@ export function useCloudAndModelRuntime({
         if (!isCurrentAuthContext(epoch, currentBaseUrl)) {
           return { ok: false, error: "操作已被更新的认证状态取消" };
         }
-        if (syncEngineRef.current.getSnapshot().state === "auth_required") {
+        const preRotationSnap = syncEngineRef.current.getSnapshot();
+        if (preRotationSnap.state === "auth_required") {
           return { ok: false, error: "登录会话已失效，请重新登录后再修改密码" };
         }
+        if (
+          preRotationSnap.state === "offline" ||
+          preRotationSnap.state === "backoff" ||
+          preRotationSnap.lastError !== null
+        ) {
+          return {
+            ok: false,
+            error: "云端同步尚未完成或存在同步异常，请先完成同步后再修改密码",
+          };
+        }
+      }
+      const pendingOutboxBeforeRotation = await storage.listOutbox();
+      if (!isCurrentAuthContext(epoch, currentBaseUrl)) {
+        return { ok: false, error: "操作已被更新的认证状态取消" };
+      }
+      if (pendingOutboxBeforeRotation.some((entry) => entry.entity === "provider_profiles")) {
+        return {
+          ok: false,
+          error: "仍有未同步到云端的模型配置变更，请先完成同步后再修改密码",
+        };
       }
 
       const rawProfiles = await storage.listEntities("provider_profiles");
@@ -1923,10 +2009,20 @@ export function useCloudAndModelRuntime({
   const handleReprobe = useCallback(
     async (overrideBaseUrl?: string): Promise<CloudAuthStatus> => {
       const targetUrl = overrideBaseUrl !== undefined ? overrideBaseUrl : apiBaseUrlRef.current;
+      const validatedTarget = validateAndNormalizeApiBaseUrl(targetUrl);
+      const expectedBaseUrl = validatedTarget.ok ? validatedTarget.value : apiBaseUrlRef.current;
+      authEpochRef.current += 1;
+      const epoch = authEpochRef.current;
       probeControllerRef.current?.abort();
       const controller = new AbortController();
       probeControllerRef.current = controller;
       try {
+        if (pendingCleanupRef.current) {
+          await pendingCleanupRef.current;
+          if (controller.signal.aborted || !isCurrentAuthContext(epoch, expectedBaseUrl)) {
+            return authStatusRef.current;
+          }
+        }
         return await probeAndMaybeStartSync(targetUrl, controller.signal);
       } finally {
         if (probeControllerRef.current === controller) {
@@ -1934,7 +2030,7 @@ export function useCloudAndModelRuntime({
         }
       }
     },
-    [probeAndMaybeStartSync],
+    [isCurrentAuthContext, probeAndMaybeStartSync],
   );
   reprobeRef.current = handleReprobe;
 

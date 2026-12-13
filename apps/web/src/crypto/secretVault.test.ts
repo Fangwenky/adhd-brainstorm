@@ -394,4 +394,53 @@ describe("v2 non-extractable CryptoKey E2EE, MasterKeyStore & legacy migration",
       warnSpy.mockRestore();
     }
   });
+
+  it("[PR17 R3 P2-2] MasterKeyStore prioritizes matching memory fallback over stale IDB record and never resurrects a logged-out key from memory", async () => {
+    const oldSalt = generateVaultSaltBase64(32);
+    const newSalt = generateVaultSaltBase64(32);
+    const oldKey = await deriveMasterKey("old-pass-123", oldSalt);
+    const newKey = await deriveMasterKey("new-pass-456", newSalt);
+
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      // 1. Memory fallback priority: IDB still holds oldSalt while saveMasterKey(newKey, newSalt) fails IDB write
+      const fallbackStorage = new MemoryStorage({ clientId: "fallback-priority" });
+      await fallbackStorage.putVaultKey({
+        id: "owner_master_key",
+        vaultSalt: oldSalt,
+        key: oldKey,
+        updatedAt: 1_000,
+      });
+      const store1 = new MasterKeyStore(fallbackStorage);
+      const originalPut = fallbackStorage.putVaultKey.bind(fallbackStorage);
+      fallbackStorage.putVaultKey = async () => {
+        throw new DOMException("QuotaExceededError", "QuotaExceededError");
+      };
+      await store1.saveMasterKey(newKey, newSalt, 2_000);
+
+      // loadMasterKey(newSalt) MUST return newKey from #memoryRecord and clear stale oldSalt in IDB!
+      expect(await store1.loadMasterKey(newSalt)).toBe(newKey);
+      expect(await fallbackStorage.getVaultKey("owner_master_key")).toBeNull();
+      fallbackStorage.putVaultKey = originalPut;
+
+      // 2. Logout non-resurrection: IDB succeeded with null while #usingMemoryFallback === false ->
+      // clears #memoryRecord so a subsequent IDB read failure can NEVER resurrect the logged-out key!
+      const logoutStorage = new MemoryStorage({ clientId: "logout-non-resurrect" });
+      const store2 = new MasterKeyStore(logoutStorage);
+      await store2.saveMasterKey(oldKey, oldSalt, 1_000);
+      expect(await store2.loadMasterKey(oldSalt)).toBe(oldKey);
+
+      // Another tab clears shared IDB vault_keys
+      await logoutStorage.clearVaultKeys();
+      expect(await store2.loadMasterKey(oldSalt)).toBeNull();
+
+      // Now simulate a transient IDB read failure -> logged-out key MUST NOT resurrect!
+      logoutStorage.getVaultKey = async () => {
+        throw new DOMException("UnknownError", "UnknownError");
+      };
+      expect(await store2.loadMasterKey(oldSalt)).toBeNull();
+    } finally {
+      warnSpy.mockRestore();
+    }
+  });
 });

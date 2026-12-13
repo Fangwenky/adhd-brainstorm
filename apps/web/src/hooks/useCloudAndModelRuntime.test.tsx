@@ -19,6 +19,11 @@ import {
   loadLocalPreferences,
   saveLocalPreferences,
 } from "../persistence/localPreferences.js";
+import {
+  clearAllCrossOriginAuthTokens,
+  getCrossOriginAuthToken,
+  setCrossOriginAuthToken,
+} from "../sync/authClient.js";
 import { TabSyncChannel } from "../sync/tabSyncChannel.js";
 import { mergeEntitiesPreservingBusy, useCloudAndModelRuntime } from "./useCloudAndModelRuntime.js";
 
@@ -32,6 +37,7 @@ function jsonResponse(body: unknown, status = 200): Response {
 describe("useCloudAndModelRuntime v0.3 E2EE, user_settings sync & non-interrupting hydration guard", () => {
   afterEach(() => {
     window.localStorage.removeItem(LOCAL_PREFERENCES_STORAGE_KEY);
+    clearAllCrossOriginAuthTokens();
     vi.restoreAllMocks();
   });
 
@@ -1109,6 +1115,570 @@ describe("useCloudAndModelRuntime v0.3 E2EE, user_settings sync & non-interrupti
       await result.current.deleteProfile("prof-cloud-valid");
     });
     expect(result.current.syncedSettings.defaultProfileId).toBeNull();
+
+    unmount();
+  });
+
+  it("[PR17 R3 P1-2] cross-origin Tab B receiving vault_rotated clears only its own Bearer token and memory ref without wiping Tab A's shared IDB vault_keys or local_secrets", async () => {
+    const crossOriginUrl = "https://cross-origin-worker.example";
+    const sharedStorage = new MemoryStorage({ clientId: "shared-cross-origin-idb" });
+
+    const oldSalt = generateVaultSaltBase64(32);
+    const newSalt = generateVaultSaltBase64(32);
+    const oldKey = await deriveMasterKey("old-pass-123", oldSalt);
+    const newKey = await deriveMasterKey("new-pass-456", newSalt);
+    const oldCipher = await encryptSecretWithMasterKey("sk-cross-secret", oldKey, oldSalt);
+    const newCipher = await encryptSecretWithMasterKey("sk-cross-secret", newKey, newSalt);
+
+    // Seed shared IDB with initial oldSalt key + cloud profile + local_secrets
+    await sharedStorage.putVaultKey({
+      id: "owner_master_key",
+      vaultSalt: oldSalt,
+      key: oldKey,
+      updatedAt: 1_000,
+    });
+    await sharedStorage.putEntity(
+      "provider_profiles",
+      {
+        id: "prof-cross-1",
+        name: "Cross Origin Cloud Profile",
+        adapter_kind: "openai_compat",
+        base_url: "https://api.openai.com/v1",
+        default_model: "gpt-4o-mini",
+        config_json: "{}",
+        encrypted_secret: oldCipher,
+        sync_scope: "cloud",
+        created_at: 1_000,
+        updated_at: 1_000,
+        deleted_at: null,
+      },
+      { skipOutbox: true },
+    );
+    await sharedStorage.setLocalSecret("prof-cross-1", "sk-cross-secret");
+
+    // Seed Tab B's per-tab cross-origin Bearer token in sessionStorage
+    setCrossOriginAuthToken(crossOriginUrl, "tab-b-old-token");
+
+    const peers = new Set<{ onmessage: ((ev: MessageEvent<unknown>) => void) | null }>();
+    const sharedChannelFactory = () => {
+      const peer = {
+        onmessage: null as ((ev: MessageEvent<unknown>) => void) | null,
+        postMessage(message: unknown) {
+          for (const target of peers) {
+            if (target.onmessage) {
+              target.onmessage({ data: message } as MessageEvent<unknown>);
+            }
+          }
+        },
+        close() {
+          peers.delete(peer);
+        },
+      };
+      peers.add(peer);
+      return peer;
+    };
+    const channelA = new TabSyncChannel({ tabId: "tab-a", channelFactory: sharedChannelFactory });
+    const channelB = new TabSyncChannel({ tabId: "tab-b", channelFactory: sharedChannelFactory });
+
+    let serverRotated = false;
+    const mockFetch: typeof fetch = async (input, init) => {
+      const url = String(input);
+      const authHeader =
+        init?.headers instanceof Headers
+          ? init.headers.get("Authorization")
+          : (init?.headers as Record<string, string> | undefined)?.Authorization;
+      if (url.endsWith("/api/auth/status")) {
+        // Before rotation, Tab B's old Bearer token is valid; after rotation, only Tab A's new token is valid
+        const isAuthed = !serverRotated && authHeader === "Bearer tab-b-old-token";
+        return jsonResponse({
+          initialized: true,
+          authenticated: isAuthed,
+          hasEnvPassword: false,
+          hasUsername: true,
+          username: isAuthed ? "owner" : null,
+          vaultSalt: isAuthed ? oldSalt : null,
+        });
+      }
+      if (url.includes("/api/sync/pull")) {
+        return jsonResponse({
+          headSeq: 1,
+          nextCursor: 1,
+          hasMore: false,
+          changes: {
+            workspaces: [],
+            workspace_links: [],
+            nodes: [],
+            edges: [],
+            provider_profiles: [],
+            user_settings: [],
+          },
+        } satisfies SyncPullResponse);
+      }
+      return jsonResponse({ error: "Not found" }, 404);
+    };
+
+    const tabB = renderHook(() =>
+      useCloudAndModelRuntime({
+        storage: sharedStorage,
+        fetchImpl: mockFetch,
+        syncConfig: { apiBaseUrl: crossOriginUrl, pollIntervalMs: 0, debounceMs: 60_000 },
+        tabSyncChannel: channelB,
+        onRemoteDataApplied: async () => {},
+        onStreamEvent: () => {},
+      }),
+    );
+
+    await waitFor(() => {
+      expect(tabB.result.current.authStatus.authenticated).toBe(true);
+      expect(tabB.result.current.masterKeyReady).toBe(true);
+      expect(tabB.result.current.syncEngineRef.current).not.toBeNull();
+    });
+
+    // Simulate Tab A completing cross-origin password rotation:
+    // server invalidates old tokens, Tab A saves newSalt vault_keys & updated ciphertext into shared IDB,
+    // keeps decrypted local_secrets intact, and broadcasts "vault_rotated".
+    serverRotated = true;
+    await sharedStorage.putVaultKey({
+      id: "owner_master_key",
+      vaultSalt: newSalt,
+      key: newKey,
+      updatedAt: 2_000,
+    });
+    await sharedStorage.putEntity(
+      "provider_profiles",
+      {
+        id: "prof-cross-1",
+        name: "Cross Origin Cloud Profile",
+        adapter_kind: "openai_compat",
+        base_url: "https://api.openai.com/v1",
+        default_model: "gpt-4o-mini",
+        config_json: "{}",
+        encrypted_secret: newCipher,
+        sync_scope: "cloud",
+        created_at: 1_000,
+        updated_at: 2_000,
+        deleted_at: null,
+      },
+      { skipOutbox: true },
+    );
+
+    act(() => {
+      channelA.broadcast("vault_rotated");
+    });
+
+    // Tab B MUST clear its own Bearer token & memory ref, stop its SyncEngine, and become unauthenticated...
+    await waitFor(() => {
+      expect(tabB.result.current.authStatus.authenticated).toBe(false);
+      expect(tabB.result.current.masterKeyReady).toBe(false);
+      expect(tabB.result.current.syncEngineRef.current).toBeNull();
+    });
+    expect(getCrossOriginAuthToken(crossOriginUrl)).toBeNull();
+
+    // ...while Tab A's newly rotated vault_keys and local_secrets in shared IDB remain 100% intact!
+    const vaultKeyAfter = await sharedStorage.getVaultKey("owner_master_key");
+    expect(vaultKeyAfter?.vaultSalt).toBe(newSalt);
+    expect(vaultKeyAfter?.key).toBe(newKey);
+    expect(await sharedStorage.getLocalSecret("prof-cross-1")).toBe("sk-cross-secret");
+
+    tabB.unmount();
+    channelA.close();
+    channelB.close();
+  });
+
+  it("[PR17 R3 P1-3] advances authEpoch on handleReprobe/vault_rotated and serializes probe cleanup via pendingCleanupRef so stale cleanups or login callbacks never wipe/overwrite rotated keys", async () => {
+    const storage = new MemoryStorage({ clientId: "reprobe-epoch-race" });
+    const oldSalt = generateVaultSaltBase64(32);
+    const rotatedSalt = generateVaultSaltBase64(32);
+    const oldKey = await deriveMasterKey("old-race-pass", oldSalt);
+    const rotatedKey = await deriveMasterKey("rotated-race-pass", rotatedSalt);
+
+    await storage.putVaultKey({
+      id: "owner_master_key",
+      vaultSalt: oldSalt,
+      key: oldKey,
+      updatedAt: 1_000,
+    });
+
+    // Pause the first clearVaultKeys() call (from unauthenticated startup probe cleanup)
+    const cleanupPause: { release: (() => void) | null; entered: boolean } = {
+      release: null,
+      entered: false,
+    };
+    const originalClearVaultKeys = storage.clearVaultKeys.bind(storage);
+    let interceptedOnce = false;
+    storage.clearVaultKeys = async () => {
+      if (!interceptedOnce) {
+        interceptedOnce = true;
+        cleanupPause.entered = true;
+        await new Promise<void>((resolve) => {
+          cleanupPause.release = resolve;
+        });
+      }
+      return originalClearVaultKeys();
+    };
+
+    let serverAuthed = false;
+    let activeSalt: string | null = null;
+    const delayedLogin: { resolve: ((resp: Response) => void) | null } = { resolve: null };
+
+    const mockFetch: typeof fetch = (input) => {
+      const url = String(input);
+      if (url.endsWith("/api/auth/status")) {
+        return Promise.resolve(
+          jsonResponse({
+            initialized: true,
+            authenticated: serverAuthed,
+            hasEnvPassword: false,
+            hasUsername: true,
+            username: serverAuthed ? "owner" : null,
+            vaultSalt: activeSalt,
+          }),
+        );
+      }
+      if (url.endsWith("/api/auth/login")) {
+        return new Promise<Response>((resolve) => {
+          delayedLogin.resolve = resolve;
+        });
+      }
+      if (url.includes("/api/sync/pull")) {
+        return Promise.resolve(
+          jsonResponse({
+            headSeq: 0,
+            nextCursor: 0,
+            hasMore: false,
+            changes: {
+              workspaces: [],
+              workspace_links: [],
+              nodes: [],
+              edges: [],
+              provider_profiles: [],
+              user_settings: [],
+            },
+          } satisfies SyncPullResponse),
+        );
+      }
+      return Promise.resolve(jsonResponse({ error: "Not found" }, 404));
+    };
+
+    const { result, unmount } = renderHook(() =>
+      useCloudAndModelRuntime({
+        storage,
+        fetchImpl: mockFetch,
+        syncConfig: { pollIntervalMs: 0, debounceMs: 60_000 },
+        tabSyncChannel: null,
+        onRemoteDataApplied: async () => {},
+        onStreamEvent: () => {},
+      }),
+    );
+
+    // Wait until the unauthenticated startup probe enters pendingCleanupRef (paused in clearVaultKeys)
+    await waitFor(() => {
+      expect(cleanupPause.entered).toBe(true);
+    });
+
+    // Now simulate rotation completing on server & calling handleReprobe while the stale cleanup is in flight:
+    // handleReprobe MUST advance authEpoch and wait for pendingCleanupRef BEFORE probing/loading rotatedKey!
+    serverAuthed = true;
+    activeSalt = rotatedSalt;
+    let reprobePromise!: Promise<unknown>;
+    act(() => {
+      reprobePromise = result.current.handleReprobe();
+    });
+
+    // Release the old cleanup -> it finishes clearing the old key, then write rotatedKey as if Tab A saved it,
+    // and let handleReprobe load rotatedKey cleanly without being wiped!
+    cleanupPause.release?.();
+    await new Promise((r) => setTimeout(r, 0));
+    await storage.putVaultKey({
+      id: "owner_master_key",
+      vaultSalt: rotatedSalt,
+      key: rotatedKey,
+      updatedAt: 2_000,
+    });
+    await act(async () => {
+      await reprobePromise;
+    });
+
+    // Ensure rotatedKey is still intact in IDB and loaded cleanly (never wiped by stale probe cleanup)
+    const keyAfterReprobe = await storage.getVaultKey("owner_master_key");
+    expect(keyAfterReprobe?.vaultSalt).toBe(rotatedSalt);
+    expect(result.current.authStatus.authenticated).toBe(true);
+    expect(result.current.authStatus.vaultSalt).toBe(rotatedSalt);
+
+    // Part 2: Start an in-flight handleLogin with oldSalt, then invoke handleReprobe BEFORE login resolves ->
+    // handleReprobe advances authEpoch so the stale login callback NEVER overwrites rotatedSalt/rotatedKey!
+    let staleLoginPromise!: Promise<unknown>;
+    act(() => {
+      staleLoginPromise = result.current.handleLogin("old-race-pass");
+    });
+    await waitFor(() => {
+      expect(delayedLogin.resolve).not.toBeNull();
+    });
+
+    await act(async () => {
+      await result.current.handleReprobe();
+    });
+
+    // Now resolve the stale login returning oldSalt
+    delayedLogin.resolve?.(
+      jsonResponse({
+        ok: true,
+        expiresAt: Date.now() + 86_400_000,
+        hasUsername: true,
+        username: "stale-owner",
+        vaultSalt: oldSalt,
+      }),
+    );
+    await act(async () => {
+      await staleLoginPromise;
+    });
+
+    expect(result.current.authStatus.vaultSalt).toBe(rotatedSalt);
+    expect(result.current.masterKeyReady).toBe(true);
+    expect((await storage.getVaultKey("owner_master_key"))?.vaultSalt).toBe(rotatedSalt);
+
+    unmount();
+  });
+
+  it("[PR17 R3 P2-3] handleChangePassword fails closed when pre-rotation sync does not converge or provider_profiles outbox remains pending", async () => {
+    const storage = new MemoryStorage({ clientId: "rotate-fail-closed" });
+    const salt = generateVaultSaltBase64(32);
+    const key = await deriveMasterKey("current-pass-123", salt);
+    const encrypted = await encryptSecretWithMasterKey("sk-pending-profile", key, salt);
+
+    await storage.putVaultKey({
+      id: "owner_master_key",
+      vaultSalt: salt,
+      key,
+      updatedAt: 1_000,
+    });
+    await storage.putEntity("provider_profiles", {
+      id: "prof-pending-outbox",
+      name: "Pending Profile",
+      adapter_kind: "openai_compat",
+      base_url: "https://api.openai.com/v1",
+      default_model: "gpt-4o-mini",
+      config_json: "{}",
+      encrypted_secret: encrypted,
+      sync_scope: "cloud",
+      created_at: 1_000,
+      updated_at: 1_000,
+      deleted_at: null,
+    });
+    await storage.setLocalSecret("prof-pending-outbox", "sk-pending-profile");
+
+    let changePasswordCalled = false;
+    const mockFetch: typeof fetch = async (input) => {
+      const url = String(input);
+      if (url.endsWith("/api/auth/status")) {
+        return jsonResponse({
+          initialized: true,
+          authenticated: true,
+          hasEnvPassword: false,
+          hasUsername: true,
+          username: "owner",
+          vaultSalt: salt,
+        });
+      }
+      if (url.includes("/api/sync/pull")) {
+        return jsonResponse({
+          headSeq: 1,
+          nextCursor: 1,
+          hasMore: false,
+          changes: {
+            workspaces: [],
+            workspace_links: [],
+            nodes: [],
+            edges: [],
+            provider_profiles: [],
+            user_settings: [],
+          },
+        } satisfies SyncPullResponse);
+      }
+      if (url.includes("/api/sync/push")) {
+        // Simulate server outage preventing pre-rotation push convergence
+        return jsonResponse({ error: "D1 temporary unavailable" }, 503);
+      }
+      if (url.endsWith("/api/auth/change-password")) {
+        changePasswordCalled = true;
+        return jsonResponse({ ok: true });
+      }
+      return jsonResponse({ error: "Not found" }, 404);
+    };
+
+    const { result, unmount } = renderHook(() =>
+      useCloudAndModelRuntime({
+        storage,
+        fetchImpl: mockFetch,
+        syncConfig: { pollIntervalMs: 0, debounceMs: 60_000 },
+        tabSyncChannel: null,
+        onRemoteDataApplied: async () => {},
+        onStreamEvent: () => {},
+      }),
+    );
+
+    await waitFor(() => {
+      expect(result.current.authStatus.authenticated).toBe(true);
+      expect(result.current.masterKeyReady).toBe(true);
+    });
+
+    let changeResult!: { readonly ok: boolean; readonly error?: string };
+    await act(async () => {
+      changeResult = await result.current.handleChangePassword("current-pass-123", "new-pass-456");
+    });
+
+    expect(changeResult.ok).toBe(false);
+    expect(changeResult.error).toContain("同步");
+    expect(changePasswordCalled).toBe(false);
+    expect(await storage.countOutbox()).toBe(1);
+
+    unmount();
+  });
+
+  it("[PR17 R3 P2-4] handleSetUsername advances authEpoch and finalizePostAuthVaultAndSync guards setLocalSecret after putEntity on concurrent logout", async () => {
+    const storage = new MemoryStorage({ clientId: "p2-4-epoch-guard" });
+    const salt = generateVaultSaltBase64(32);
+    const loginPassword = "owner-upgrade-pass";
+    const legacyV1Secret = await encryptSecret("sk-legacy-v1-secret", loginPassword);
+
+    await storage.putEntity(
+      "provider_profiles",
+      {
+        id: "prof-legacy-v1",
+        name: "Legacy V1 Profile",
+        adapter_kind: "openai_compat",
+        base_url: "https://api.openai.com/v1",
+        default_model: "gpt-4o-mini",
+        config_json: "{}",
+        encrypted_secret: legacyV1Secret,
+        sync_scope: "cloud",
+        created_at: 1_000,
+        updated_at: 1_000,
+        deleted_at: null,
+      },
+      { skipOutbox: true },
+    );
+
+    const delayedUsername: { resolve: ((resp: Response) => void) | null } = { resolve: null };
+    const mockFetch: typeof fetch = (input) => {
+      const url = String(input);
+      if (url.endsWith("/api/auth/status")) {
+        return Promise.resolve(
+          jsonResponse({
+            initialized: true,
+            authenticated: true,
+            hasEnvPassword: false,
+            hasUsername: false,
+            username: null,
+            vaultSalt: salt,
+          }),
+        );
+      }
+      if (url.endsWith("/api/auth/set-username")) {
+        return new Promise<Response>((resolve) => {
+          delayedUsername.resolve = resolve;
+        });
+      }
+      if (url.endsWith("/api/auth/logout")) {
+        return Promise.resolve(jsonResponse({ ok: true }));
+      }
+      if (url.endsWith("/api/auth/login")) {
+        return Promise.resolve(
+          jsonResponse({
+            ok: true,
+            expiresAt: Date.now() + 86_400_000,
+            hasUsername: true,
+            username: "owner",
+            vaultSalt: salt,
+          }),
+        );
+      }
+      if (url.includes("/api/sync/pull")) {
+        return Promise.resolve(
+          jsonResponse({
+            headSeq: 0,
+            nextCursor: 0,
+            hasMore: false,
+            changes: {
+              workspaces: [],
+              workspace_links: [],
+              nodes: [],
+              edges: [],
+              provider_profiles: [],
+              user_settings: [],
+            },
+          } satisfies SyncPullResponse),
+        );
+      }
+      if (url.includes("/api/sync/push")) {
+        return Promise.resolve(
+          jsonResponse({
+            serverSeq: 1,
+            accepted: [],
+            conflicts: [],
+          } satisfies SyncPushResponse),
+        );
+      }
+      return Promise.resolve(jsonResponse({ error: "Not found" }, 404));
+    };
+
+    const { result, unmount } = renderHook(() =>
+      useCloudAndModelRuntime({
+        storage,
+        fetchImpl: mockFetch,
+        syncConfig: { pollIntervalMs: 0, debounceMs: 60_000 },
+        tabSyncChannel: null,
+        onRemoteDataApplied: async () => {},
+        onStreamEvent: () => {},
+      }),
+    );
+
+    await waitFor(() => {
+      expect(result.current.authStatus.authenticated).toBe(true);
+    });
+
+    // 1. handleSetUsername paused in flight while handleLogout fires -> stale username MUST NOT be committed!
+    let usernamePromise!: Promise<unknown>;
+    act(() => {
+      usernamePromise = result.current.handleSetUsername("stale_name");
+    });
+    await waitFor(() => {
+      expect(delayedUsername.resolve).not.toBeNull();
+    });
+
+    await act(async () => {
+      await result.current.handleLogout();
+    });
+
+    delayedUsername.resolve?.(jsonResponse({ ok: true, username: "stale_name" }));
+    await act(async () => {
+      await usernamePromise;
+    });
+    expect(result.current.authStatus.authenticated).toBe(false);
+    expect(result.current.authStatus.username).toBeNull();
+
+    // 2. finalizePostAuthVaultAndSync: logout occurring between putEntity and setLocalSecret
+    // MUST prevent writing stray plaintext into local_secrets!
+    const setLocalSecretSpy = vi.spyOn(storage, "setLocalSecret");
+    const originalPutEntity = storage.putEntity.bind(storage);
+    let interceptedUpgradePut = false;
+    storage.putEntity = (async (entity, record, options) => {
+      const res = await originalPutEntity(entity, record as never, options);
+      if (entity === "provider_profiles" && !interceptedUpgradePut) {
+        interceptedUpgradePut = true;
+        // Trigger logout right as putEntity finishes, BEFORE setLocalSecret runs!
+        await result.current.handleLogout();
+      }
+      return res;
+    }) as typeof storage.putEntity;
+
+    await act(async () => {
+      await result.current.handleLogin(loginPassword);
+    });
+
+    expect(interceptedUpgradePut).toBe(true);
+    expect(setLocalSecretSpy).not.toHaveBeenCalledWith("prof-legacy-v1", "sk-legacy-v1-secret");
+    expect(await storage.getLocalSecret("prof-legacy-v1")).toBeNull();
 
     unmount();
   });

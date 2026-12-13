@@ -1070,32 +1070,10 @@ export function createSyncRoutes(now: () => number) {
         return c.json({ error: normalized.error, opId: op.opId }, 400);
       }
 
-      // Fail-closed: non-tombstone v2 provider_profiles MUST match current `meta.auth_vault_salt`
-      // so stale old-salt ciphertexts can NEVER overwrite rotated-salt ciphertexts via LWW.
-      let isActiveV2ProfileOp = false;
-      if (op.entity === "provider_profiles") {
-        const profileRow = normalized.row as SyncProviderProfileRecord;
-        if (profileRow.deleted_at === null) {
-          const v2Salt = parseV2EnvelopeSalt(profileRow.encrypted_secret);
-          if (v2Salt !== null) {
-            const activeVaultSalt = await loadCurrentAuthVaultSalt();
-            if (!activeVaultSalt || v2Salt !== activeVaultSalt) {
-              return c.json(
-                {
-                  error:
-                    "Provider profile v2 encrypted_secret salt does not match current auth_vault_salt; sync latest state and re-encrypt",
-                  code: "VAULT_SALT_MISMATCH",
-                  opId: op.opId,
-                },
-                409,
-              );
-            }
-            isActiveV2ProfileOp = true;
-          }
-        }
-      }
-
-      // Enforce tombstone non-resurrection + deterministic LWW arbitration against current row.
+      // Enforce tombstone non-resurrection + deterministic LWW arbitration against current row
+      // BEFORE checking VAULT_SALT_MISMATCH so an outdated stale-salt op that loses LWW (or fails
+      // tombstone non-resurrection) resolves cleanly via normal `conflicts` with `serverRecord`
+      // without blocking sibling ops in the same batch.
       if (existing !== undefined) {
         const isResurrectionAttempt = existing.deleted_at !== null && op.deletedAt === null;
         const incomingWins =
@@ -1119,6 +1097,32 @@ export function createSyncRoutes(now: () => number) {
             ...(winnerOpId !== undefined ? { pendingWinnerOpId: winnerOpId } : {}),
           });
           continue;
+        }
+      }
+
+      // Fail-closed: non-tombstone v2 provider_profiles that would actually win LWW or create
+      // a new row MUST match current `meta.auth_vault_salt` so stale old-salt ciphertexts can
+      // NEVER overwrite rotated-salt ciphertexts.
+      let isActiveV2ProfileOp = false;
+      if (op.entity === "provider_profiles") {
+        const profileRow = normalized.row as SyncProviderProfileRecord;
+        if (profileRow.deleted_at === null) {
+          const v2Salt = parseV2EnvelopeSalt(profileRow.encrypted_secret);
+          if (v2Salt !== null) {
+            const activeVaultSalt = await loadCurrentAuthVaultSalt();
+            if (!activeVaultSalt || v2Salt !== activeVaultSalt) {
+              return c.json(
+                {
+                  error:
+                    "Provider profile v2 encrypted_secret salt does not match current auth_vault_salt; sync latest state and re-encrypt",
+                  code: "VAULT_SALT_MISMATCH",
+                  opId: op.opId,
+                },
+                409,
+              );
+            }
+            isActiveV2ProfileOp = true;
+          }
         }
       }
 

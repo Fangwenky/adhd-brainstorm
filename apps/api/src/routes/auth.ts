@@ -679,7 +679,7 @@ export function createAuthRoutes(now: () => number) {
                  AND encrypted_secret IS NOT NULL
                  AND json_valid(encrypted_secret)
                  AND json_extract(encrypted_secret, '$.v') = 2
-                 AND json_extract(encrypted_secret, '$.salt') != ?
+                 AND json_extract(encrypted_secret, '$.salt') IS NOT ?
              ) THEN NULL
              ELSE value
            END

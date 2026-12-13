@@ -109,6 +109,25 @@ export class MasterKeyStore {
       );
     }
 
+    if (
+      this.#usingMemoryFallback &&
+      this.#memoryRecord !== null &&
+      this.#memoryRecord.vaultSalt === expectedVaultSalt &&
+      this.#memoryRecord.key.extractable === false
+    ) {
+      if (
+        record !== null &&
+        (record.vaultSalt !== expectedVaultSalt || record.key.extractable !== false)
+      ) {
+        try {
+          await this.#storage.clearVaultKeys();
+        } catch (err) {
+          console.warn("[MasterKeyStore] Failed to clear mismatched vault_keys in IndexedDB:", err);
+        }
+      }
+      return this.#memoryRecord.key;
+    }
+
     if (record !== null) {
       if (record.vaultSalt !== expectedVaultSalt || record.key.extractable !== false) {
         this.#memoryRecord = null;
@@ -123,6 +142,11 @@ export class MasterKeyStore {
       this.#memoryRecord = record;
       this.#usingMemoryFallback = false;
       return record.key;
+    }
+
+    if (!idbReadFailed && !this.#usingMemoryFallback) {
+      this.#memoryRecord = null;
+      return null;
     }
 
     if ((idbReadFailed || this.#usingMemoryFallback) && this.#memoryRecord !== null) {

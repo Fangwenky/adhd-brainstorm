@@ -2208,4 +2208,304 @@ describe("SyncEngine state machine", () => {
 
     engine.stop();
   });
+
+  it("[PR17 R3 P1-1] handles 409 VAULT_SALT_MISMATCH via pull convergence first and isolates/quarantines only persistent offending ops without infinite backoff", async () => {
+    // Part 1: 409 resolved via pull convergence (server has newer rotated profile that clears stale local outbox entry)
+    const storage1 = new MemoryStorage({ clientId: "client-409-converge" });
+    await storage1.putEntity(
+      "workspaces",
+      {
+        id: "ws-ok-1",
+        title: "Healthy WS 1",
+        summary: "",
+        x: 0,
+        y: 0,
+        theme_token: "paper",
+        pinned: 0,
+        default_card_kind: "ai_branch",
+        viewport_json: '{"x":0,"y":0,"zoom":1}',
+      },
+      { now: 2_000 },
+    );
+    await storage1.putEntity(
+      "provider_profiles",
+      {
+        id: "prof-stale-1",
+        name: "Stale Local Profile",
+        adapter_kind: "openai_compat",
+        base_url: "https://api.openai.com/v1",
+        default_model: "gpt-4o-mini",
+        config_json: "{}",
+        encrypted_secret: JSON.stringify({
+          v: 2,
+          salt: "b2xkLXNhbHQtMzItYnl0ZXM=",
+          iv: "MTIzNDU2Nzg5MDEy",
+          ct: "Y2lwaGVydGV4dA==",
+        }),
+        sync_scope: "cloud",
+      },
+      { now: 2_000 },
+    );
+
+    let pullCalls1 = 0;
+    let pushCalls1 = 0;
+    const accepted1: string[] = [];
+    const errors1: string[] = [];
+
+    const engine1 = new SyncEngine({
+      storage: storage1,
+      pollIntervalMs: 0,
+      debounceMs: 60_000,
+      windowTarget: null,
+      documentTarget: null,
+      tabSyncChannel: null,
+      fetchImpl: async (input, init) => {
+        const url = String(input);
+        if (url.includes("/api/sync/pull")) {
+          pullCalls1 += 1;
+          return jsonResponse({
+            headSeq: 10,
+            nextCursor: 10,
+            hasMore: false,
+            changes: {
+              ...emptyChanges(),
+              provider_profiles: [
+                {
+                  id: "prof-stale-1",
+                  name: "Rotated Server Profile",
+                  adapter_kind: "openai_compat",
+                  base_url: "https://api.openai.com/v1",
+                  default_model: "gpt-4o-mini",
+                  config_json: "{}",
+                  encrypted_secret: JSON.stringify({
+                    v: 2,
+                    salt: "bmV3LXNhbHQtMzItYnl0ZXM=",
+                    iv: "MTIzNDU2Nzg5MDEy",
+                    ct: "bmV3Y2lwaGVydGV4dA==",
+                  }),
+                  sync_scope: "cloud",
+                  created_at: 1_000,
+                  updated_at: 9_000,
+                  deleted_at: null,
+                  client_rev: 5,
+                  client_id: "tab-a",
+                  seq: 10,
+                },
+              ],
+            },
+          } satisfies SyncPullResponse);
+        }
+        if (url.endsWith("/api/sync/push")) {
+          pushCalls1 += 1;
+          const body = JSON.parse(String(init?.body)) as SyncPushRequest;
+          if (body.ops.some((op) => op.entity === "provider_profiles")) {
+            return jsonResponse({ error: "Vault salt mismatch", code: "VAULT_SALT_MISMATCH" }, 409);
+          }
+          for (const op of body.ops) {
+            accepted1.push(`${op.entity}:${op.id}`);
+          }
+          return jsonResponse({
+            serverSeq: 11,
+            accepted: body.ops.map((op, i) => ({ opId: op.opId, seq: 11 + i })),
+            conflicts: [],
+          } satisfies SyncPushResponse);
+        }
+        return jsonResponse({ error: "Not found" }, 404);
+      },
+    });
+    engine1.subscribe((ev) => {
+      if (ev.type === "error") {
+        errors1.push(ev.message);
+      }
+    });
+
+    await engine1.start();
+    await engine1.flushNow();
+
+    expect(pullCalls1).toBeGreaterThanOrEqual(1);
+    expect(pushCalls1).toBe(2); // Initial 409 + clean push of ws-ok-1 after pull cleared prof-stale-1
+    expect(accepted1).toEqual(["workspaces:ws-ok-1"]);
+    expect(await storage1.countOutbox()).toBe(0);
+    expect(engine1.getState()).toBe("idle");
+    expect(errors1).toEqual([]);
+    engine1.stop();
+
+    // Part 2: Persistent 409 (e.g. newly created profile with stale salt not cleared by pull) ->
+    // pulls once to converge, then isolates & quarantines ONLY the offending provider_profiles op while
+    // sibling workspaces/nodes/user_settings ops push cleanly without infinite backoff!
+    const storage2 = new MemoryStorage({ clientId: "client-409-quarantine" });
+    await storage2.putEntity(
+      "workspaces",
+      {
+        id: "ws-ok-2",
+        title: "Healthy WS 2",
+        summary: "",
+        x: 0,
+        y: 0,
+        theme_token: "paper",
+        pinned: 0,
+        default_card_kind: "ai_branch",
+        viewport_json: '{"x":0,"y":0,"zoom":1}',
+      },
+      { now: 3_000 },
+    );
+    await storage2.putEntity(
+      "provider_profiles",
+      {
+        id: "prof-new-stale",
+        name: "Brand New Stale Salt Profile",
+        adapter_kind: "openai_compat",
+        base_url: "https://api.openai.com/v1",
+        default_model: "gpt-4o-mini",
+        config_json: "{}",
+        encrypted_secret: JSON.stringify({
+          v: 2,
+          salt: "b2xkLXNhbHQtMzItYnl0ZXM=",
+          iv: "MTIzNDU2Nzg5MDEy",
+          ct: "Y2lwaGVydGV4dA==",
+        }),
+        sync_scope: "cloud",
+      },
+      { now: 3_001 },
+    );
+    await storage2.putEntity(
+      "user_settings",
+      {
+        id: "default",
+        settings_json: JSON.stringify({
+          theme: "paper",
+          enablePromptCache: true,
+          defaultNewWorkspaceCardKind: "ai_branch",
+          motionPreference: "system",
+          atlasFloatEnabled: true,
+          defaultProfileId: null,
+        }),
+      },
+      { now: 3_002 },
+    );
+
+    let pullCalls2 = 0;
+    const accepted2: string[] = [];
+    const errors2: string[] = [];
+    let seq2 = 5;
+
+    const engine2 = new SyncEngine({
+      storage: storage2,
+      pollIntervalMs: 0,
+      debounceMs: 60_000,
+      windowTarget: null,
+      documentTarget: null,
+      tabSyncChannel: null,
+      fetchImpl: async (input, init) => {
+        const url = String(input);
+        if (url.includes("/api/sync/pull")) {
+          pullCalls2 += 1;
+          return jsonResponse({
+            headSeq: seq2,
+            nextCursor: seq2,
+            hasMore: false,
+            changes: emptyChanges(),
+          } satisfies SyncPullResponse);
+        }
+        if (url.endsWith("/api/sync/push")) {
+          const body = JSON.parse(String(init?.body)) as SyncPushRequest;
+          if (
+            body.ops.some((op) => op.entity === "provider_profiles" && op.id === "prof-new-stale")
+          ) {
+            return jsonResponse({ error: "Vault salt mismatch", code: "VAULT_SALT_MISMATCH" }, 409);
+          }
+          for (const op of body.ops) {
+            accepted2.push(`${op.entity}:${op.id}`);
+          }
+          const acceptedOps = body.ops.map((op) => {
+            seq2 += 1;
+            return { opId: op.opId, seq: seq2 };
+          });
+          return jsonResponse({
+            serverSeq: seq2,
+            accepted: acceptedOps,
+            conflicts: [],
+          } satisfies SyncPushResponse);
+        }
+        return jsonResponse({ error: "Not found" }, 404);
+      },
+    });
+    engine2.subscribe((ev) => {
+      if (ev.type === "error") {
+        errors2.push(ev.message);
+      }
+    });
+
+    await engine2.start();
+    await engine2.flushNow();
+
+    expect(pullCalls2).toBeGreaterThanOrEqual(1);
+    expect(accepted2).toEqual(["workspaces:ws-ok-2", "user_settings:default"]);
+    expect(await storage2.countOutbox()).toBe(0);
+    expect(engine2.getState()).toBe("idle");
+    expect(
+      errors2.some(
+        (m) => m.includes("Quarantined") && m.includes("prof-new-stale") && m.includes("409"),
+      ),
+    ).toBe(true);
+    engine2.stop();
+  });
+
+  it("[PR17 R3 P2-1] handleOffline preserves auth_required so an offline -> online transition never bypasses auth_required or restarts polling", async () => {
+    const storage = new MemoryStorage({ clientId: "auth-offline-guard" });
+    let online = true;
+    let pollTimerActive = false;
+    let fetchCalls = 0;
+
+    const fakeTimers = {
+      setTimeout: (cb: () => void, ms: number) => globalThis.setTimeout(cb, ms),
+      clearTimeout: (h: ReturnType<typeof setTimeout>) => globalThis.clearTimeout(h),
+      setInterval: (_cb: () => void, _ms: number) => {
+        pollTimerActive = true;
+        return 1 as unknown as ReturnType<typeof setInterval>;
+      },
+      clearInterval: (_h: ReturnType<typeof setInterval>) => {
+        pollTimerActive = false;
+      },
+    };
+
+    const engine = new SyncEngine({
+      storage,
+      pollIntervalMs: 4_000,
+      debounceMs: 60_000,
+      windowTarget: null,
+      documentTarget: null,
+      tabSyncChannel: null,
+      timers: fakeTimers,
+      isOnline: () => online,
+      fetchImpl: async () => {
+        fetchCalls += 1;
+        return jsonResponse({ error: "Unauthorized" }, 401);
+      },
+    });
+
+    await engine.start();
+    expect(pollTimerActive).toBe(true);
+
+    // 401 -> enters auth_required and stops poll timer
+    await engine.syncNow();
+    expect(engine.getState()).toBe("auth_required");
+    expect(pollTimerActive).toBe(false);
+    const callsBeforeOffline = fetchCalls;
+
+    // Going offline MUST preserve auth_required (NOT overwrite to offline)
+    online = false;
+    engine.handleOffline();
+    expect(engine.getState()).toBe("auth_required");
+    expect(pollTimerActive).toBe(false);
+
+    // Coming back online MUST stay auth_required with zero fetches and poll timer still stopped
+    online = true;
+    await engine.handleOnline();
+    expect(engine.getState()).toBe("auth_required");
+    expect(pollTimerActive).toBe(false);
+    expect(fetchCalls).toBe(callsBeforeOffline);
+
+    engine.stop();
+  });
 });

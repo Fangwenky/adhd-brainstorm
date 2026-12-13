@@ -167,6 +167,10 @@ function isQuarantinablePayloadErrorStatus(status: number): boolean {
   return status === 400 || status === 413 || status === 422;
 }
 
+function isConflictPushStatus(status: number): boolean {
+  return status === 409;
+}
+
 function defaultTimers(): SyncTimerScheduler {
   return {
     setTimeout: (cb, ms) => globalThis.setTimeout(cb, ms),
@@ -617,7 +621,7 @@ export class SyncEngine {
       this.#activeFetch.controller.abort();
       this.#activeFetch = null;
     }
-    if (this.#state !== "offline") {
+    if (this.#state !== "offline" && this.#state !== "auth_required") {
       this.#transition("offline");
     }
   }
@@ -1124,6 +1128,7 @@ export class SyncEngine {
     let acceptedCount = 0;
     let conflictCount = 0;
     let latestSeq = this.#cursor;
+    let lastQuarantinedError: string | null = null;
 
     for (const entry of safeBatch) {
       if (this.#isCycleAborted(epoch, cycleEpoch)) {
@@ -1149,8 +1154,12 @@ export class SyncEngine {
         this.#enterAuthRequired();
         return { authRequired: true, acceptedCount, conflictCount, serverSeq: latestSeq };
       }
-      if (isQuarantinablePayloadErrorStatus(response.status)) {
+      if (
+        isQuarantinablePayloadErrorStatus(response.status) ||
+        isConflictPushStatus(response.status)
+      ) {
         await this.#quarantineOutboxEntry(entry, response.status, epoch, cycleEpoch);
+        lastQuarantinedError = this.#lastError;
         continue;
       }
       if (!response.ok) {
@@ -1170,6 +1179,10 @@ export class SyncEngine {
       acceptedCount += applied.acceptedCount;
       conflictCount += applied.conflictCount;
       latestSeq = Math.max(latestSeq, applied.serverSeq);
+    }
+
+    if (lastQuarantinedError !== null && !this.#isCycleAborted(epoch, cycleEpoch)) {
+      this.#lastError = lastQuarantinedError;
     }
 
     return { authRequired: false, acceptedCount, conflictCount, serverSeq: latestSeq };
@@ -1195,6 +1208,7 @@ export class SyncEngine {
       return;
     }
     const attemptedOpIds = new Set<string>();
+    const conflictPullRetriedOpIds = new Set<string>();
     let latestServerSeq = this.#cursor;
     let totalAccepted = 0;
     let totalConflicts = 0;
@@ -1257,6 +1271,58 @@ export class SyncEngine {
         if (response.status === 401) {
           this.#enterAuthRequired();
           return;
+        }
+
+        if (isConflictPushStatus(response.status)) {
+          const alreadyConvergedBatch = safeBatch.every((entry) =>
+            conflictPullRetriedOpIds.has(entry.opId),
+          );
+          if (!alreadyConvergedBatch) {
+            for (const entry of safeBatch) {
+              conflictPullRetriedOpIds.add(entry.opId);
+              attemptedOpIds.delete(entry.opId);
+            }
+            this.#pullFirstPending = true;
+            const pullOutcome = await this.#runPull(epoch, cycleEpoch);
+            if (pullOutcome !== "ok" || this.#isCycleAborted(epoch, cycleEpoch)) {
+              return;
+            }
+            this.#pullFirstPending = false;
+            latestServerSeq = Math.max(latestServerSeq, this.#cursor);
+            const remainingAfterPull = await this.#storage.countOutbox();
+            if (this.#isCycleAborted(epoch, cycleEpoch)) {
+              return;
+            }
+            this.#pendingOutboxCount = remainingAfterPull;
+            if (remainingAfterPull === 0) {
+              break;
+            }
+            this.#transition("pushing");
+            continue;
+          }
+
+          const isolated = await this.#isolateAndQuarantineBatch(
+            meta.clientId,
+            safeBatch,
+            response.status,
+            epoch,
+            cycleEpoch,
+          );
+          if (isolated.authRequired || this.#isCycleAborted(epoch, cycleEpoch)) {
+            return;
+          }
+          totalAccepted += isolated.acceptedCount;
+          totalConflicts += isolated.conflictCount;
+          latestServerSeq = Math.max(latestServerSeq, isolated.serverSeq);
+          const remainingAfterQuarantine = await this.#storage.countOutbox();
+          if (this.#isCycleAborted(epoch, cycleEpoch)) {
+            return;
+          }
+          this.#pendingOutboxCount = remainingAfterQuarantine;
+          if (remainingAfterQuarantine === 0) {
+            break;
+          }
+          continue;
         }
 
         if (isQuarantinablePayloadErrorStatus(response.status)) {
@@ -1582,7 +1648,7 @@ export class SyncEngine {
     }
     this.#lastError = "Authentication required (HTTP 401).";
     this.#transition("auth_required");
-    if (broadcast) {
+    if (broadcast && this.#credentials !== "omit") {
       this.#tabSyncChannel?.broadcast("auth_changed");
     }
   }

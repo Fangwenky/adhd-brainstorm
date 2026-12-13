@@ -910,4 +910,92 @@ describe("single-owner auth, CORS allowlist & security headers", () => {
     expect(successBody.serverSeq).toBe(3);
     expect(successBody.vaultSalt).toBe(nextSalt);
   });
+
+  it("[PR17 R3 P2-5] rejects password rotation when an active v2 provider_profile has malformed salt: null (IS NOT ? guard)", async () => {
+    const { app, env, handle } = setupTestEnv();
+    const setupRes = await app.request(
+      "https://worker.example/api/auth/setup",
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          password: "initial-owner-pass",
+          client: "desktop",
+        }),
+      },
+      env,
+    );
+    expect(setupRes.status).toBe(201);
+    const { token, vaultSalt: initialSalt } = (await setupRes.json()) as {
+      token: string;
+      vaultSalt: string;
+    };
+
+    // Insert a malformed v2 provider_profile where $.salt is JSON null (NULL != ? would bypass in SQLite!)
+    const malformedNullSaltSecret = JSON.stringify({
+      v: 2,
+      alg: "AES-256-GCM",
+      salt: null,
+      iv: "aXZudWxs",
+      ct: "Y3RudWxs",
+    });
+    handle.sqlite
+      .prepare(
+        `INSERT INTO provider_profiles (
+          id, name, adapter_kind, base_url, default_model, config_json,
+          encrypted_secret, sync_scope, created_at, updated_at, deleted_at,
+          client_rev, client_id, seq
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        "prof-null-salt",
+        "Malformed Null Salt",
+        "openai_compat",
+        "https://api.openai.com/v1",
+        "gpt-4o-mini",
+        "{}",
+        malformedNullSaltSecret,
+        "cloud",
+        1_000,
+        1_000,
+        null,
+        1,
+        "client-a",
+        1,
+      );
+    handle.sqlite.exec("UPDATE sync_state SET last_seq = 1 WHERE id = 1");
+
+    const nextSalt = btoa("rotated-salt-null-guard-32bytes!");
+    const rotateRes = await app.request(
+      "https://worker.example/api/auth/change-password",
+      {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          currentPassword: "initial-owner-pass",
+          newPassword: "new-owner-pass-123",
+          newVaultSalt: nextSalt,
+          reencryptedSecrets: [],
+          client: "desktop",
+        }),
+      },
+      env,
+    );
+    expect(rotateRes.status).toBe(409);
+    const rotateBody = (await rotateRes.json()) as { code?: string };
+    expect(rotateBody.code).toBe("PASSWORD_ROTATION_CONFLICT");
+
+    // Atomic rollback preserved initial auth_vault_salt and sync_state.last_seq
+    const saltRow = handle.sqlite
+      .prepare("SELECT value FROM meta WHERE key = 'auth_vault_salt'")
+      .get() as { value: string };
+    expect(saltRow.value).toBe(initialSalt);
+    const seqRow = handle.sqlite.prepare("SELECT last_seq FROM sync_state WHERE id = 1").get() as {
+      last_seq: number;
+    };
+    expect(seqRow.last_seq).toBe(1);
+  });
 });
