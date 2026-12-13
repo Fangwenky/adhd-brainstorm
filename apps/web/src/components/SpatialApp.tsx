@@ -1294,12 +1294,16 @@ export function SpatialApp({
       overPullRef.current.style.opacity = "0";
     }
     lastOverPullOpacityRef.current = 0;
+    diveCtrlRef.current.applyReturnCameraCap(atlasCamRef.current, null);
     const nowPinned = leftSidebarOpenRef.current && leftSidebarPinnedRef.current;
     if (atlasLeftPinnedOffsetActiveRef.current !== nowPinned) {
       atlasCamRef.current.x += nowPinned ? LEFT_SIDEBAR_PIN_SHIFT_PX : -LEFT_SIDEBAR_PIN_SHIFT_PX;
       atlasLeftPinnedOffsetActiveRef.current = nowPinned;
     }
-    diveCtrlRef.current.applyReturnCameraCap(atlasCamRef.current, null);
+    if (atlasWorldRef.current) {
+      const cam = atlasCamRef.current;
+      atlasWorldRef.current.style.transform = `translate(${cam.x}px, ${cam.y}px) scale(${cam.zoom})`;
+    }
     portalRef.current.snapToAtlas();
     setUiMode("atlas");
   }, [
@@ -1591,6 +1595,10 @@ export function SpatialApp({
           void enqueuePersist(async () => {
             const flushedEdgeIds = new Set<string>();
             let enqueuedCount = 0;
+            const targetNodeRecord = await storage.getEntity("nodes", res.nodeId);
+            const isTargetNodeLive = Boolean(
+              targetNodeRecord && targetNodeRecord.deleted_at === null,
+            );
 
             for (const edge of deferredEdges) {
               const latestEdge = await storage.getEntity("edges", edge.id);
@@ -1598,13 +1606,18 @@ export function SpatialApp({
                 await storage.putEntity("edges", latestEdge, { skipOutbox: false });
                 flushedEdgeIds.add(latestEdge.id);
                 enqueuedCount += 1;
+              } else if (latestEdge === null && isTargetNodeLive) {
+                await storage.putEntity("edges", canvasEdgeToSyncInput(edge), {
+                  skipOutbox: false,
+                });
+                flushedEdgeIds.add(edge.id);
+                enqueuedCount += 1;
               }
             }
 
             // Recover any persisted `seq === 0` deferred branch edges targeting this node even
             // across a failed stream -> page reload (which clears in-memory refs) -> retry cycle.
-            const targetNodeRecord = await storage.getEntity("nodes", res.nodeId);
-            if (targetNodeRecord && targetNodeRecord.deleted_at === null) {
+            if (isTargetNodeLive && targetNodeRecord) {
               const workspaceEdges = await storage.listEntities("edges", {
                 workspaceId: targetNodeRecord.workspace_id,
               });
@@ -1897,20 +1910,26 @@ export function SpatialApp({
       const flushedEdgeIds = new Set<string>();
       let enqueuedCount = 0;
 
+      const targetNodeRecord = await storage.getEntity("nodes", nodeId);
+      const isTargetNodeLive = Boolean(targetNodeRecord && targetNodeRecord.deleted_at === null);
+
       for (const edge of deferredEdges) {
         const latestEdge = await storage.getEntity("edges", edge.id);
         if (latestEdge && latestEdge.deleted_at === null) {
           await storage.putEntity("edges", latestEdge, { skipOutbox: false });
           flushedEdgeIds.add(latestEdge.id);
           enqueuedCount += 1;
+        } else if (latestEdge === null && isTargetNodeLive) {
+          await storage.putEntity("edges", canvasEdgeToSyncInput(edge), { skipOutbox: false });
+          flushedEdgeIds.add(edge.id);
+          enqueuedCount += 1;
         }
       }
 
       // Recover any persisted `seq === 0` deferred branch edges targeting this node even
       // across a failed stream -> page reload (which clears in-memory refs) -> retry/convert cycle.
-      const targetNodeRecord = await storage.getEntity("nodes", nodeId);
       const wsId = targetNodeRecord?.workspace_id ?? fallbackWorkspaceId;
-      if (targetNodeRecord && targetNodeRecord.deleted_at === null && wsId) {
+      if (isTargetNodeLive && wsId) {
         const workspaceEdges = await storage.listEntities("edges", { workspaceId: wsId });
         for (const edge of workspaceEdges) {
           if (
@@ -2405,6 +2424,7 @@ export function SpatialApp({
               thinking && thinking.length > 0 ? { thinking } : undefined,
             ),
           );
+          await flushDeferredBranchEdgesInStorage(nodeId, wsId);
           await notifyLocalMutationRef.current();
         });
       }
@@ -2701,6 +2721,7 @@ export function SpatialApp({
     clearUndoAction,
     cloudRuntime.streamCoordinatorRef,
     enqueuePersist,
+    flushDeferredBranchEdgesInStorage,
     isBoardPairConnected,
     markTableNodeStreaming,
     persistEdgeToStorage,
@@ -2969,8 +2990,9 @@ export function SpatialApp({
   // and accumulate delta cleanly onto any in-flight cameraFlyRef without cancelling onArrived callbacks!
   const applyLeftPinCameraShift = useCallback(
     (nextActive: boolean) => {
+      const mode = portalRef.current.getMode();
       const board: "atlas" | "workspace" =
-        portalRef.current.getMode() === "atlas" ? "atlas" : "workspace";
+        mode === "atlas" || mode === "exiting" ? "atlas" : "workspace";
       const offsetRef =
         board === "atlas" ? atlasLeftPinnedOffsetActiveRef : wsLeftPinnedOffsetActiveRef;
       if (offsetRef.current === nextActive) {
@@ -3345,13 +3367,13 @@ export function SpatialApp({
 
     // P1-2: Immediately cap Atlas zoom <= 1.4 BEFORE Home Atlas becomes visible during exit
     // so there is zero sudden visual snap from 2.5x down to 1.4x on the final frame.
+    const returningRect = wsId ? (getAtlasCardRects().find((r) => r.id === wsId) ?? null) : null;
+    diveCtrlRef.current.applyReturnCameraCap(atlasCamRef.current, returningRect);
     const nowPinned = leftSidebarOpenRef.current && leftSidebarPinnedRef.current;
     if (atlasLeftPinnedOffsetActiveRef.current !== nowPinned) {
       atlasCamRef.current.x += nowPinned ? LEFT_SIDEBAR_PIN_SHIFT_PX : -LEFT_SIDEBAR_PIN_SHIFT_PX;
       atlasLeftPinnedOffsetActiveRef.current = nowPinned;
     }
-    const returningRect = wsId ? (getAtlasCardRects().find((r) => r.id === wsId) ?? null) : null;
-    diveCtrlRef.current.applyReturnCameraCap(atlasCamRef.current, returningRect);
     if (atlasWorldRef.current) {
       const cam = atlasCamRef.current;
       atlasWorldRef.current.style.transform = `translate(${cam.x}px, ${cam.y}px) scale(${cam.zoom})`;
@@ -4159,7 +4181,10 @@ export function SpatialApp({
                 };
               });
               for (const moved of movedNodesToPersist) {
-                void persistNodeToStorage(moved);
+                void persistNodeToStorage(
+                  moved,
+                  isNodeActivelyStreaming(moved) ? { skipOutbox: true } : undefined,
+                );
               }
             }
           }
@@ -4480,6 +4505,7 @@ export function SpatialApp({
     clearHoveredEdgeOverlay,
     getAtlasCardRects,
     getWorkspaceCardRects,
+    isNodeActivelyStreaming,
     persistNodeToStorage,
     syncFrozenCards,
     syncVisibleNodeIds,
@@ -5259,20 +5285,20 @@ export function SpatialApp({
       ) {
         return;
       }
-      if (leftSidebarOpenRef.current && !leftSidebarPinnedRef.current) {
-        floatingSidebarDismissedAtRef.current = performance.now();
-        setLeftSidebarVisibility(false);
-        return;
-      }
-      if (performance.now() - floatingSidebarDismissedAtRef.current < 500) {
-        return;
-      }
       const target = e.target as HTMLElement | null;
       if (
         target?.closest(
           ".doc-card, .hud, .search-bar, .popover-menu, .drawer, .edge-disconnect-btn, .edge-undo-pill, [data-ui-overlay]",
         )
       ) {
+        return;
+      }
+      if (leftSidebarOpenRef.current && !leftSidebarPinnedRef.current) {
+        floatingSidebarDismissedAtRef.current = performance.now();
+        setLeftSidebarVisibility(false);
+        return;
+      }
+      if (performance.now() - floatingSidebarDismissedAtRef.current < 500) {
         return;
       }
       const worldPos = screenToWorld(atlasCamRef.current, e.clientX, e.clientY);
@@ -5603,7 +5629,10 @@ export function SpatialApp({
             };
           });
           if (transientNewNodeIdRef.current !== drag.nodeId) {
-            void persistNodeToStorage(movedNode);
+            void persistNodeToStorage(
+              movedNode,
+              isNodeActivelyStreaming(movedNode) ? { skipOutbox: true } : undefined,
+            );
           }
         }
       } else if (!commit) {
@@ -5614,7 +5643,7 @@ export function SpatialApp({
         }
       }
     },
-    [persistNodeToStorage],
+    [isNodeActivelyStreaming, persistNodeToStorage],
   );
   finishCardDragRef.current = finishCardDrag;
 
@@ -6333,6 +6362,17 @@ export function SpatialApp({
       // Single batched avoidance transaction: each non-frozen card moves at most once!
       wsPhysicsRef.current.requestAvoidanceBatch(avoidanceRequests, performance.now());
 
+      const curBundleForSpawn = workspaceContentRef.current[wsId];
+      if (curBundleForSpawn) {
+        workspaceContentRef.current = {
+          ...workspaceContentRef.current,
+          [wsId]: {
+            nodes: [...curBundleForSpawn.nodes, ...newNodes],
+            edges: [...curBundleForSpawn.edges, ...newEdges],
+          },
+        };
+      }
+
       setWorkspaceContent((prev) => {
         const cur = prev[wsId];
         if (!cur) return prev;
@@ -6364,6 +6404,8 @@ export function SpatialApp({
       // during real streams until terminal state prevents orphan edges in D1).
       // P2-7: Re-check streamGenerationByNodeIdRef before mutating/launching in case the node
       // was converted or deleted before the persistence queue drained.
+      // P1-1: Never drop a live target node's structural parent->child branch edge merely because
+      // `streamGenerationByNodeIdRef` changed from a non-delete event (e.g. kind conversion).
       void enqueuePersist(async () => {
         for (const node of newNodes) {
           const expectedGen = nodeGenById.get(node.id);
@@ -6378,11 +6420,15 @@ export function SpatialApp({
           });
         }
         for (const edge of newEdges) {
-          const expectedGen = nodeGenById.get(edge.targetNodeId);
-          if (
-            expectedGen !== undefined &&
-            streamGenerationByNodeIdRef.current.get(edge.targetNodeId) !== expectedGen
-          ) {
+          const currentBundle = workspaceContentRef.current[wsId];
+          const targetStillLive = Boolean(
+            currentBundle?.nodes.some((n) => n.id === edge.targetNodeId && n.deletedAt === null),
+          );
+          if (!targetStillLive) {
+            continue;
+          }
+          const latestEdge = await storage.getEntity("edges", edge.id);
+          if (latestEdge !== null) {
             continue;
           }
           await storage.putEntity("edges", canvasEdgeToSyncInput(edge), {
@@ -6968,7 +7014,10 @@ export function SpatialApp({
               };
             });
             if (transientNewNodeIdRef.current !== nodeId) {
-              void persistNodeToStorage(movedNode);
+              void persistNodeToStorage(
+                movedNode,
+                isNodeActivelyStreaming(movedNode) ? { skipOutbox: true } : undefined,
+              );
             }
             return;
           }
@@ -7077,6 +7126,7 @@ export function SpatialApp({
     handleToggleLeftSidebar,
     handleUndoAction,
     isBoardPairConnected,
+    isNodeActivelyStreaming,
     openSettingsModal,
     persistNodeToStorage,
     setLeftSidebarVisibility,

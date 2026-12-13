@@ -178,9 +178,12 @@ export const SearchBar = memo(function SearchBar({
   // P1-8: Auto-close SearchBar whenever disabled becomes true (e.g., Cmd/Ctrl+, opens SettingsModal)
   // so the document-level outside-click capture listener is torn down and never eats the first click.
   useEffect(() => {
-    if (disabled && open) {
-      clickInterceptorCleanupRef.current?.();
-      clickInterceptorCleanupRef.current = null;
+    if (!disabled) {
+      return;
+    }
+    clickInterceptorCleanupRef.current?.();
+    clickInterceptorCleanupRef.current = null;
+    if (open) {
       closeSearch(false);
     }
   }, [closeSearch, disabled, open]);

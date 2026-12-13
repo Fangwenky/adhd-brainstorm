@@ -1809,4 +1809,74 @@ describe("StreamCoordinator concurrent orchestration", () => {
     expect(afterTl?.content).toBe("转换后时间线原内容");
     expect(afterTl?.content).not.toContain("STALE_AI_DELTA_FOR_TIMELINE");
   });
+
+  it("[PR14 R3 P2-4] #finalizeStartingAbort unconditionally re-reads storage even when queuedWritten is false so concurrent conversion/deletion is never overwritten", async () => {
+    const storage = new MemoryStorage({ clientId: "client-r3-p24" });
+    await storage.putEntity("provider_profiles", makeProfile("p-r3", "openai_compat", "gpt-4o"), {
+      skipOutbox: true,
+    });
+    await storage.putEntity("nodes", makeNode("n-toctou", { prompt: "TOCTOU test" }), {
+      skipOutbox: true,
+    });
+
+    const profileReadEntered = new Deferred<void>();
+    const profileReadGate = new Deferred<void>();
+    const origGetEntity = storage.getEntity.bind(storage);
+    storage.getEntity = (async (entity, id) => {
+      // Pause after node has been read (queuedWritten is still false!), while reading provider_profiles
+      if (entity === "provider_profiles" && id === "p-r3") {
+        profileReadEntered.resolve();
+        await profileReadGate.promise;
+      }
+      return origGetEntity(entity, id);
+    }) as typeof storage.getEntity;
+
+    const adapter: ModelAdapter = {
+      kind: "openai_compat",
+      requiresDesktop: false,
+      async *stream(): AsyncIterable<StreamChunk> {
+        yield { type: "done", finishReason: "stop" };
+      },
+    };
+
+    const coordinator = new StreamCoordinator({
+      storage,
+      adapters: new Map([["openai_compat", adapter]]),
+    });
+
+    // Start stream: reads `n-toctou` (still `ai_branch`), then pauses at profile read BEFORE writing `queued`
+    const startPromise = coordinator.startBranchStream({
+      nodeId: "n-toctou",
+      profileId: "p-r3",
+    });
+    await profileReadEntered.promise;
+
+    // Concurrently convert `n-toctou` into a `note` in storage AND abort the starting stream
+    const current = await origGetEntity("nodes", "n-toctou");
+    expect(current).toBeTruthy();
+    if (current) {
+      await storage.putEntity(
+        "nodes",
+        {
+          ...current,
+          kind: "note",
+          title: "已转换为笔记",
+          content: "用户新编辑的笔记内容",
+        },
+        { skipOutbox: true },
+      );
+    }
+    coordinator.abort("n-toctou");
+
+    // Resume profile read -> #finalizeStartingAbort runs with queuedWritten=false
+    profileReadGate.resolve();
+    const handle = await startPromise;
+    await handle.done;
+
+    // Storage MUST retain the converted `note`, NOT be overwritten with the stale `ai_branch` snapshot!
+    const finalNode = await origGetEntity("nodes", "n-toctou");
+    expect(finalNode?.kind).toBe("note");
+    expect(finalNode?.title).toBe("已转换为笔记");
+    expect(finalNode?.content).toBe("用户新编辑的笔记内容");
+  });
 });

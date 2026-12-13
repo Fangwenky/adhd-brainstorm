@@ -709,7 +709,7 @@ export function convertNodeKind<K extends CanvasNodeKind>(
 
   if (node.kind === targetKind) {
     if (node.kind === "table") {
-      const safeTable = ensureValidTableData(node.table);
+      const safeTable = preservedTable ?? ensureValidTableData(node.table);
       return {
         ...node,
         width: clampCardWidth(node.width),
@@ -723,6 +723,7 @@ export function convertNodeKind<K extends CanvasNodeKind>(
       ...node,
       width: clampCardWidth(node.width),
       isRoot: node.isRoot ?? false,
+      ...(preservedTable !== undefined ? { table: preservedTable } : {}),
       updatedAt,
     } as Extract<CanvasNode, { kind: K }>;
   }
@@ -796,7 +797,7 @@ export function convertNodeKind<K extends CanvasNodeKind>(
       node.title.trim().length > 0
         ? node.title
         : node.kind === "ai_branch"
-          ? node.prompt.trim().slice(0, 48)
+          ? clampUtf16Safe(node.prompt.trim(), 48)
           : "";
     const result: NoteNode = {
       ...sharedBase,
@@ -934,7 +935,7 @@ export function convertNodeKind<K extends CanvasNodeKind>(
     node.title.trim().length > 0
       ? node.title
       : node.kind === "ai_branch"
-        ? node.prompt.trim().slice(0, 48)
+        ? clampUtf16Safe(node.prompt.trim(), 48)
         : timeline.lane || "时间线";
   const result: TimelineTaskNode = {
     ...sharedBase,

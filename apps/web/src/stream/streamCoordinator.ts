@@ -816,9 +816,7 @@ export class StreamCoordinator {
 
     const streamMode: StreamMode = node?.kind === "table" ? "table" : "ai_branch";
     try {
-      const latestNode = queuedWritten
-        ? await this.#storage.getEntity("nodes", input.nodeId)
-        : node;
+      const latestNode = await this.#storage.getEntity("nodes", input.nodeId);
       if (
         latestNode &&
         latestNode.deleted_at === null &&

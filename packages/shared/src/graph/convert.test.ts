@@ -559,21 +559,22 @@ describe("lossless 4-kind card conversion & GFM pipe-table serialization", () =>
     expect(backToTable.table.rows[1]?.cells["col-3"]).toBe("高");
   });
 
+  const hasLoneSurrogate = (s: string): boolean => {
+    for (let i = 0; i < s.length; i += 1) {
+      const code = s.charCodeAt(i);
+      if (code >= 0xd800 && code <= 0xdbff) {
+        const next = s.charCodeAt(i + 1);
+        if (!(next >= 0xdc00 && next <= 0xdfff)) return true;
+        i += 1;
+      } else if (code >= 0xdc00 && code <= 0xdfff) {
+        return true;
+      }
+    }
+    return false;
+  };
+
   it("[PR14 R2 P0-1] clamps oversized >300 KiB ASCII and multibyte CJK/emoji text-to-table conversions to <= 256 KiB UTF-8 without broken UTF-16 surrogate pairs", () => {
     const encoder = new TextEncoder();
-    const hasLoneSurrogate = (s: string): boolean => {
-      for (let i = 0; i < s.length; i += 1) {
-        const code = s.charCodeAt(i);
-        if (code >= 0xd800 && code <= 0xdbff) {
-          const next = s.charCodeAt(i + 1);
-          if (!(next >= 0xdc00 && next <= 0xdfff)) return true;
-          i += 1;
-        } else if (code >= 0xdc00 && code <= 0xdfff) {
-          return true;
-        }
-      }
-      return false;
-    };
 
     // 1. >320 KiB ASCII note lines -> table
     const asciiLines = Array.from({ length: 200 }, (_, i) => `item-${i}: ${"A".repeat(1800)}`).join(
@@ -647,5 +648,52 @@ describe("lossless 4-kind card conversion & GFM pipe-table serialization", () =>
     expect(isTableData(convertedGfm.table)).toBe(true);
     expect(isValidTableJson(JSON.stringify(convertedGfm.table))).toBe(true);
     expect(isValidNodeSyncPayload(toSyncCheckPayload(convertedGfm))).toBe(true);
+  });
+
+  it("[PR14 R3 P2-5] clamps ai_branch prompt->title with UTF-16 surrogate safety and clamps oversized table in same-kind no-op conversion", () => {
+    const encoder = new TextEncoder();
+    // 47 ASCII chars + 🚀 (2 UTF-16 code units spanning indices 47..48) -> naive .slice(0, 48) breaks surrogate!
+    const emojiBoundaryPrompt = `${"a".repeat(47)}🚀后续文字`;
+    const aiNode = createAiBranchNode({
+      id: "ai-surrogate-title",
+      workspaceId: "ws-1",
+      title: "",
+      prompt: emojiBoundaryPrompt,
+      content: "正文内容",
+    });
+
+    const asNote = convertNodeKind(aiNode, "note", { now: 6000 });
+    expect(hasLoneSurrogate(asNote.title)).toBe(false);
+    expect(asNote.title).toBe("a".repeat(47));
+
+    const asTimeline = convertNodeKind(aiNode, "timeline_task", { now: 6100 });
+    expect(hasLoneSurrogate(asTimeline.title)).toBe(false);
+    expect(asTimeline.title).toBe("a".repeat(47));
+
+    // Same-kind no-op conversion (table -> table) on an oversized >256 KiB table MUST reuse clamped preservedTable!
+    const hugeCols = Array.from({ length: 8 }, (_, c) => ({
+      id: `col-${c + 1}`,
+      label: `列${c + 1}`,
+    }));
+    const hugeRows = Array.from({ length: 120 }, (_, r) => ({
+      id: `row-${r + 1}`,
+      cells: Object.fromEntries(hugeCols.map((c) => [c.id, `测${"🚀".repeat(120)}`])),
+    }));
+    const oversizedTableNode = createTableNode({
+      id: "tbl-noop-oversized",
+      workspaceId: "ws-1",
+      title: "超大表同类型无损保护",
+      table: { columns: hugeCols, rows: hugeRows },
+    });
+    expect(encoder.encode(JSON.stringify(oversizedTableNode.table)).byteLength).toBeGreaterThan(
+      TABLE_BOUNDS.maxJsonBytes,
+    );
+
+    const noopTable = convertNodeKind(oversizedTableNode, "table", { now: 6200 });
+    const noopJson = JSON.stringify(noopTable.table);
+    expect(isTableData(noopTable.table)).toBe(true);
+    expect(isValidTableJson(noopJson)).toBe(true);
+    expect(encoder.encode(noopJson).byteLength).toBeLessThanOrEqual(TABLE_BOUNDS.maxJsonBytes);
+    expect(isValidNodeSyncPayload(toSyncCheckPayload(noopTable))).toBe(true);
   });
 });
