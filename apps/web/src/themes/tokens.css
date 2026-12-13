@@ -18,6 +18,9 @@
   --r-pill: 999px;
 
   /* v0.2 layout & geometry tokens */
+  --side-l-w: 264px;
+  --side-r-w: 296px;
+  --panel-gap: 12px;
   --search-w: 208px;
   --search-w-open: 440px;
   --bar-h: 32px;
@@ -113,4 +116,5 @@
   --sel-ring: inset 0 0 0 1.5px var(--line-6);
   --pulse-ring-start: rgba(var(--ink-rgb), 0.55);
   --pulse-ring-end: rgba(var(--ink-rgb), 0);
+  --scrim-backdrop: rgba(var(--ink-rgb), 0.1);
 }

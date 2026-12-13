@@ -392,17 +392,17 @@ describe("PR #13 Round 3 Regressions (5 P1s + 5 P2s)", () => {
       key: "Escape",
     });
 
-    // 2. Single-click Home Atlas workspace card -> immediately click `.hud` system menu button
+    // 2. Single-click Home Atlas workspace card -> immediately click `.hud` Settings button
     fireEvent.pointerDown(docCard, { button: 0, clientX: 200, clientY: 200, pointerId: 2 });
     fireEvent.pointerUp(docCard, { button: 0, clientX: 200, clientY: 200, pointerId: 2 });
-    const sysBtn = screen.getByRole("button", { name: "系统菜单" });
-    fireEvent.pointerDown(sysBtn);
-    fireEvent.click(sysBtn);
+    const settingsBtn = screen.getByRole("button", { name: "设置" });
+    fireEvent.pointerDown(settingsBtn);
+    fireEvent.click(settingsBtn);
 
     await new Promise((r) => setTimeout(r, 280));
-    // Must STILL be on Home Atlas with system menu open!
+    // Must STILL be on Home Atlas with Settings modal open!
     expect(document.querySelector(".hud--crumb")?.textContent).toContain("Atlas");
-    expect(screen.getByRole("menu", { name: "系统设置菜单" })).toBeTruthy();
+    expect(screen.getByRole("dialog", { name: "设置" })).toBeTruthy();
   });
 
   it("[P1-5] two-stage Escape on TableCard cells: 1st Escape blurs cell keeping table editing active; 2nd Escape exits table editing", async () => {
@@ -566,20 +566,20 @@ describe("PR #13 Round 3 Regressions (5 P1s + 5 P2s)", () => {
       '[data-node-id="ai-anchor-r3"]',
     ) as HTMLElement;
 
-    // 1. [P2-2] Select cardA, focus a button (e.g., "+ 笔记"), press Enter -> MUST NOT enter editing on cardA!
+    // 1. [P2-2] Select cardA, focus a button (e.g., "+ AI 问答"), press Enter -> MUST NOT enter editing on cardA!
     fireEvent.pointerDown(cardA, { button: 0, clientX: 150, clientY: 150, pointerId: 1 });
     fireEvent.pointerUp(cardA, { button: 0, clientX: 150, clientY: 150, pointerId: 1 });
     expect(cardA.classList.contains("is-selected")).toBe(true);
     expect(cardA.getAttribute("data-editing")).toBe("false");
 
-    const addNoteBtn = screen.getByRole("button", { name: "+ 笔记" });
-    addNoteBtn.focus();
-    expect(document.activeElement).toBe(addNoteBtn);
-    fireEvent.keyDown(addNoteBtn, { key: "Enter" });
+    const addDefaultBtn = screen.getByRole("button", { name: "+ AI 问答" });
+    addDefaultBtn.focus();
+    expect(document.activeElement).toBe(addDefaultBtn);
+    fireEvent.keyDown(addDefaultBtn, { key: "Enter" });
     expect(cardA.getAttribute("data-editing")).toBe("false");
 
     // 2. [P2-5a] While dragging cardA, Delete/Backspace MUST NOT delete cardA!
-    addNoteBtn.blur();
+    addDefaultBtn.blur();
     fireEvent.pointerDown(cardA, { button: 0, clientX: 150, clientY: 150, pointerId: 2 });
     fireEvent.pointerMove(cardA, { clientX: 180, clientY: 160, pointerId: 2 });
     fireEvent.keyDown(window, { key: "Delete" });

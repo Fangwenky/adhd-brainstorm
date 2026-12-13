@@ -169,6 +169,7 @@ export interface StreamCoordinatorOptions {
   readonly getProxyUrl?: () => string | undefined;
   readonly authToken?: string;
   readonly getAuthToken?: () => string | null;
+  readonly getEnablePromptCache?: () => boolean;
   readonly fetchImpl?: typeof fetch;
   readonly now?: () => number;
   readonly generateRequestId?: () => string;
@@ -258,6 +259,7 @@ export class StreamCoordinator {
   readonly #getProxyUrl?: () => string | undefined;
   readonly #authToken?: string;
   readonly #getAuthToken?: () => string | null;
+  readonly #getEnablePromptCache?: () => boolean;
   readonly #fetchImpl?: typeof fetch;
   readonly #now: () => number;
   readonly #generateRequestId: () => string;
@@ -298,6 +300,7 @@ export class StreamCoordinator {
     this.#getProxyUrl = options.getProxyUrl;
     this.#authToken = options.authToken;
     this.#getAuthToken = options.getAuthToken;
+    this.#getEnablePromptCache = options.getEnablePromptCache;
     this.#fetchImpl = options.fetchImpl;
     this.#now = options.now ?? (() => Date.now());
     this.#generateRequestId = options.generateRequestId ?? (() => generateStorageId("stream_req"));
@@ -1146,8 +1149,12 @@ export class StreamCoordinator {
       }
 
       const profileDomain = syncProviderProfileToDomain(job.profile);
+      const globalPromptCacheEnabled = this.#getEnablePromptCache
+        ? this.#getEnablePromptCache()
+        : true;
       const enablePromptCache =
-        job.input.enablePromptCache ?? profileDomain.config.enablePromptCache !== false;
+        job.input.enablePromptCache ??
+        (globalPromptCacheEnabled && profileDomain.config.enablePromptCache !== false);
       const streamReq: StreamRequest = {
         requestId: job.requestId,
         nodeId: job.input.nodeId,

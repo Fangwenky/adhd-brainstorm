@@ -1,6 +1,6 @@
 # Deploy ADHD-Brainstorm on Cloudflare (Zero-Edit Guide)
 
-> **Zero R2 · Zero Credit Card · Zero Upstream Sync Conflicts**: ADHD-Brainstorm v0.1 stores all canvas graphs and sync metadata strictly in **Cloudflare D1** (Free Tier) and serves both the SPA and `/api/*` from a single **Cloudflare Worker** (Free Tier). The built-in `pnpm deploy:cloudflare` engine automatically resolves or creates your D1 database, applies remote SQL migrations, and deploys using a temporary gitignored config — so you edit **zero** tracked files in your Fork (including `wrangler.toml`).
+> **Zero R2 · Zero Credit Card · Zero Upstream Sync Conflicts**: ADHD-Brainstorm stores all canvas graphs and sync metadata strictly in **Cloudflare D1** (Free Tier) and serves both the SPA and `/api/*` from a single **Cloudflare Worker** (Free Tier). The built-in `pnpm deploy:cloudflare` engine automatically resolves or creates your D1 database, applies remote SQL migrations, and deploys using a temporary gitignored config — so you edit **zero** tracked files in your Fork (including `wrangler.toml`).
 
 ---
 
@@ -32,10 +32,10 @@
 
    - **Permissions note**: Ensure your Cloudflare Workers Builds / API Token permissions include **Workers Scripts (Edit)** and **D1 (Edit)** so `pnpm deploy:cloudflare` can look up or auto-create D1 and apply remote migrations on first deploy.
 3. **Click Save and Deploy**:
-   - On first deploy, `pnpm deploy:cloudflare` automatically creates the `adhd-brainstorm-db` D1 database (or reuses it if it already exists), runs `migrations/0001_init.sql` via `wrangler d1 migrations apply DB --remote`, and deploys the single Worker (`apps/api/src/index.ts`) + Static Assets (`apps/web/dist`) without modifying `wrangler.toml`.
+   - On first deploy, `pnpm deploy:cloudflare` automatically creates the `adhd-brainstorm-db` D1 database (or reuses it if it already exists), applies all SQL migrations in `migrations/` via `wrangler d1 migrations apply DB --remote`, and deploys the single Worker (`apps/api/src/index.ts`) + Static Assets (`apps/web/dist`) without modifying `wrangler.toml`.
 4. **Initialize your personal owner password**:
    - Open your deployed `https://adhd-brainstorm.<your-subdomain>.workers.dev` URL.
-   - Click **同步 (Sync)** in the bottom dock and submit **设置个人主密码 (Set Owner Password)** (`POST /api/auth/setup`, minimum 8 characters).
+   - Click the bottom-right **设置 (Settings)** gear button (or press `⌘,` / `Ctrl+,`), open the **同步与安全 (Sync & Security)** tab, and submit **设置个人主密码 (Set Owner Password)** (`POST /api/auth/setup`, minimum 8 characters).
    - Your password is hashed with PBKDF2-SHA256 in D1 and an `HttpOnly; Secure; SameSite=Lax` session cookie is issued immediately.
 
 ---
@@ -100,8 +100,8 @@ pnpm exec wrangler secret put SESSION_SECRET
    - 构建命令：`pnpm install --frozen-lockfile && pnpm build`
    - 部署命令：`pnpm deploy:cloudflare`
    - 确保 Workers Builds / Cloudflare API Token 具备 **Workers + D1 Edit** 权限。
-3. **点击保存并部署**：`pnpm deploy:cloudflare` 会自动查找或创建 D1 数据库 `adhd-brainstorm-db`、自动执行远程 `0001_init.sql` 迁移，并用临时 gitignored 配置完成部署。
-4. **首次打开网址**：点击左下角 **「同步」** 设置个人主密码，点击 **「模型」** 配置 BYOK API Key 或 OpenRouter PKCE OAuth 即可开始使用。
+3. **点击保存并部署**：`pnpm deploy:cloudflare` 会自动查找或创建 D1 数据库 `adhd-brainstorm-db`、自动执行远程 `migrations/` 数据库迁移，并用临时 gitignored 配置完成部署。
+4. **首次打开网址**：点击右下角 **设置 (`⌘,`)** 齿轮按钮，在 **「同步与安全」** 标签页设置个人主密码，在 **「模型」** 标签页配置 BYOK API Key 或 OpenRouter PKCE OAuth 即可开始使用。
 
 ### 方式 B：本地两行命令一键部署（同样零修改文件）
 

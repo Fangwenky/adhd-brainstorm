@@ -484,6 +484,110 @@ export function sanitizeMarkdownFilename(rawName: string): string {
   return `${cleaned.length > 0 ? cleaned : "adhd-brainstorm"}.md`;
 }
 
+export function sanitizeJsonFilename(rawName: string): string {
+  // biome-ignore lint/suspicious/noControlCharactersInRegex: Explicitly removing ASCII control characters for safe filenames.
+  let base = rawName.replace(/[\u0000-\u001f\u007f]+/g, " ").trim();
+  while (/(\.json|\.+)$/i.test(base)) {
+    base = base
+      .replace(/\.+$/, "")
+      .replace(/\.json$/i, "")
+      .trim();
+  }
+
+  let cleaned = base
+    .replace(/\.{2,}/g, "-")
+    .replace(/[\\/:*?"<>|]+/g, "-")
+    .replace(/\s+/g, "-")
+    .replace(/-+/g, "-")
+    .replace(/^[.-]+|[.-]+$/g, "");
+
+  if (cleaned.length > MAX_MARKDOWN_FILENAME_BASE_LENGTH) {
+    cleaned = cleaned.slice(0, MAX_MARKDOWN_FILENAME_BASE_LENGTH).replace(/[.-]+$/g, "");
+  }
+
+  return `${cleaned.length > 0 ? cleaned : "adhd-brainstorm"}.json`;
+}
+
+export function exportWorkspaceToJson(
+  workspace: Workspace,
+  nodes: readonly CanvasNode[],
+  edges: readonly CanvasEdge[],
+): string {
+  const activeNodes = sortWorkspaceNodesTopologically(nodes, edges);
+  const activeNodeIds = new Set(activeNodes.map((n) => n.id));
+  const activeEdges = edges
+    .filter(
+      (e) =>
+        e.deletedAt === null &&
+        activeNodeIds.has(e.sourceNodeId) &&
+        activeNodeIds.has(e.targetNodeId),
+    )
+    .sort(compareEdgesDeterministic);
+
+  return `${JSON.stringify(
+    {
+      schemaVersion: 2,
+      kind: "workspace",
+      workspace,
+      nodes: activeNodes,
+      edges: activeEdges,
+    },
+    null,
+    2,
+  )}\n`;
+}
+
+export function exportAtlasToJson(
+  workspaces: readonly Workspace[],
+  workspaceLinks: readonly WorkspaceLink[],
+  nodesByWorkspace: Readonly<Record<string, readonly CanvasNode[]>>,
+  edgesByWorkspace: Readonly<Record<string, readonly CanvasEdge[]>>,
+): string {
+  const activeWorkspaces = workspaces
+    .filter((ws) => ws.deletedAt === null)
+    .sort(compareWorkspacesDeterministic);
+  const activeWsIds = new Set(activeWorkspaces.map((ws) => ws.id));
+  const activeLinks = workspaceLinks
+    .filter(
+      (link) =>
+        link.deletedAt === null &&
+        activeWsIds.has(link.sourceWorkspaceId) &&
+        activeWsIds.has(link.targetWorkspaceId),
+    )
+    .sort(compareWorkspaceLinksDeterministic);
+
+  const workspacesPayload = activeWorkspaces.map((ws) => {
+    const rawNodes = nodesByWorkspace[ws.id] ?? [];
+    const rawEdges = edgesByWorkspace[ws.id] ?? [];
+    const activeNodes = sortWorkspaceNodesTopologically(rawNodes, rawEdges);
+    const activeNodeIds = new Set(activeNodes.map((n) => n.id));
+    const activeEdges = rawEdges
+      .filter(
+        (e) =>
+          e.deletedAt === null &&
+          activeNodeIds.has(e.sourceNodeId) &&
+          activeNodeIds.has(e.targetNodeId),
+      )
+      .sort(compareEdgesDeterministic);
+    return {
+      workspace: ws,
+      nodes: activeNodes,
+      edges: activeEdges,
+    };
+  });
+
+  return `${JSON.stringify(
+    {
+      schemaVersion: 2,
+      kind: "atlas",
+      workspaceLinks: activeLinks,
+      workspaces: workspacesPayload,
+    },
+    null,
+    2,
+  )}\n`;
+}
+
 /**
  * Triggers a pure-frontend browser `.md` download and defers object URL revocation
  * for Safari/Firefox download reliability.
@@ -494,6 +598,27 @@ export function downloadMarkdownFile(filename: string, markdown: string): void {
   }
   const safeName = sanitizeMarkdownFilename(filename);
   const blob = new Blob([markdown], { type: "text/markdown;charset=utf-8" });
+  const objectUrl = URL.createObjectURL(blob);
+  const link = document.createElement("a");
+  link.href = objectUrl;
+  link.download = safeName;
+  link.rel = "noopener";
+  link.style.display = "none";
+  document.body.appendChild(link);
+  try {
+    link.click();
+  } finally {
+    document.body.removeChild(link);
+    setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
+  }
+}
+
+export function downloadJsonFile(filename: string, jsonText: string): void {
+  if (typeof document === "undefined" || typeof URL === "undefined") {
+    return;
+  }
+  const safeName = sanitizeJsonFilename(filename);
+  const blob = new Blob([jsonText], { type: "application/json;charset=utf-8" });
   const objectUrl = URL.createObjectURL(blob);
   const link = document.createElement("a");
   link.href = objectUrl;

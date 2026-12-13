@@ -17,12 +17,11 @@ function createOfflineFetch(): typeof fetch {
   ) as unknown as typeof fetch;
 }
 
-function openSystemMenuItem(name: RegExp | string) {
-  const sysBtn = screen.getByRole("button", { name: "系统菜单" });
-  if (sysBtn.getAttribute("aria-expanded") !== "true") {
-    fireEvent.click(sysBtn);
+function openSettingsTab(name: RegExp | string) {
+  if (!screen.queryByRole("dialog", { name: "设置" })) {
+    fireEvent.click(screen.getByRole("button", { name: "设置" }));
   }
-  fireEvent.click(screen.getByRole("menuitem", { name }));
+  fireEvent.click(screen.getByRole("tab", { name }));
 }
 
 function openCardMoreMenu(card: HTMLElement) {
@@ -121,8 +120,8 @@ describe("Phase 1 M3 UI end-to-end integration", () => {
     const reloadedCheckbox = screen.getByRole("checkbox", { name: /设计番茄钟对照实验/ });
     expect(reloadedCheckbox.getAttribute("aria-checked")).toBe("mixed");
 
-    // 3. Export drawer: create blank workspace canvas & reset demo dataset
-    openSystemMenuItem(/^导出$/);
+    // 3. Settings Data tab: create blank workspace canvas & reset demo dataset
+    openSettingsTab(/^数据$/);
     const blankNameInput = screen.getByRole("textbox", { name: "空白画布名称" });
     fireEvent.change(blankNameInput, { target: { value: "全新研究空白画布" } });
     fireEvent.click(screen.getByRole("button", { name: "新建空白画布" }));
@@ -132,9 +131,10 @@ describe("Phase 1 M3 UI end-to-end integration", () => {
       expect(workspaces.some((w) => w.title === "全新研究空白画布")).toBe(true);
     });
 
-    // Reset demo knowledge network
-    openSystemMenuItem(/^导出$/);
+    // Reset demo knowledge network (inline confirmation)
+    openSettingsTab(/^数据$/);
     fireEvent.click(screen.getByRole("button", { name: "重置演示知识网络" }));
+    fireEvent.click(screen.getByRole("button", { name: "确认重置演示数据" }));
 
     await waitFor(async () => {
       const noteRec = await storage.getEntity("nodes", "D");
@@ -192,17 +192,17 @@ describe("Phase 1 M3 UI end-to-end integration", () => {
     // Confirm Demo active model state before configuring real models (no Demo card badge per v0.1.1)
     expect(getActiveModelAttr()).toBe("Demo");
 
-    // Open Model Drawer via ··· system menu
-    openSystemMenuItem(/模型/);
-    expect(screen.getByRole("dialog", { name: "模型配置抽屉" })).toBeTruthy();
+    // Open Unified Settings Modal -> Models tab
+    openSettingsTab(/^模型$/);
+    expect(screen.getByRole("dialog", { name: "设置" })).toBeTruthy();
 
-    // Escape inside open drawer closes drawer WITHOUT exiting child workspace!
+    // Escape inside open Settings modal closes modal WITHOUT exiting child workspace!
     fireEvent.keyDown(window, { key: "Escape" });
-    expect(screen.queryByRole("dialog", { name: "模型配置抽屉" })).toBeNull();
+    expect(screen.queryByRole("dialog", { name: "设置" })).toBeNull();
     expect(document.querySelector('[data-view-mode="workspace"]')).toBeTruthy();
 
-    // Reopen drawer and save Primary & Secondary BYOK profiles
-    openSystemMenuItem(/模型/);
+    // Reopen Settings modal and save Primary & Secondary BYOK profiles
+    openSettingsTab(/^模型$/);
     fireEvent.change(screen.getByRole("textbox", { name: "配置名称" }), {
       target: { value: "Primary OpenAI" },
     });
@@ -240,8 +240,8 @@ describe("Phase 1 M3 UI end-to-end integration", () => {
       expect(profiles).toHaveLength(2);
     });
 
-    // Close Model Drawer
-    fireEvent.click(screen.getByRole("button", { name: "关闭模型抽屉" }));
+    // Close Settings Modal
+    fireEvent.click(screen.getByRole("button", { name: "关闭设置" }));
 
     // Fork 2 concurrent branches from card A via ··· menu
     const cardA = document.querySelector('[data-node-id="A"]') as HTMLElement;
@@ -360,7 +360,7 @@ describe("Phase 1 M3 UI end-to-end integration", () => {
 
     const first = render(<App storage={deviceAStorage} fetchImpl={offlineFetch} />);
 
-    openSystemMenuItem(/模型/);
+    openSettingsTab(/^模型$/);
     fireEvent.change(screen.getByRole("textbox", { name: "配置名称" }), {
       target: { value: "E2EE Anthropic" },
     });
@@ -394,7 +394,7 @@ describe("Phase 1 M3 UI end-to-end integration", () => {
     });
 
     const second = render(<App storage={deviceBStorage} fetchImpl={offlineFetch} />);
-    openSystemMenuItem(/模型/);
+    openSettingsTab(/^模型$/);
 
     await waitFor(() => {
       expect(screen.getByRole("button", { name: "解锁密钥" })).toBeTruthy();
@@ -541,7 +541,7 @@ describe("Phase 1 M3 UI end-to-end integration", () => {
       expect(getSyncStatusAttr()).toBe("需解锁");
     });
 
-    openSystemMenuItem(/同步/);
+    openSettingsTab(/同步与安全/);
     expect(screen.getByText("首次部署：设置个人主密码")).toBeTruthy();
 
     fireEvent.change(screen.getByLabelText("设置个人主密码"), {

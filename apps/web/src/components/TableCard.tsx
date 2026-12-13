@@ -37,6 +37,10 @@ export interface TableCardProps {
   readonly onFocusChange: (nodeId: string, focused: boolean) => void;
   readonly onDragStart: (nodeId: string, event: PointerEvent<HTMLElement>) => void;
   readonly onUpdateTable: (nodeId: string, patch: { title?: string; table?: TableData }) => void;
+  readonly onActiveCellChange?: (
+    nodeId: string,
+    cell: { readonly rowIdx: number; readonly colIdx: number } | null,
+  ) => void;
   readonly onGenerateTableWithAi?: (nodeId: string, prompt: string) => void;
   readonly onAbortTableStream?: (nodeId: string) => void;
   readonly onDeleteNode?: (nodeId: string) => void;
@@ -97,6 +101,7 @@ export const TableCard = memo(function TableCard({
   onFocusChange,
   onDragStart,
   onUpdateTable,
+  onActiveCellChange,
   onGenerateTableWithAi,
   onAbortTableStream,
   onDeleteNode,
@@ -744,7 +749,10 @@ export const TableCard = memo(function TableCard({
                         readOnly={!canEditFields}
                         disabled={streaming}
                         tabIndex={canEditFields ? 0 : -1}
-                        onFocus={() => onFocusChange(node.id, true)}
+                        onFocus={() => {
+                          onFocusChange(node.id, true);
+                          onActiveCellChange?.(node.id, { rowIdx: 0, colIdx });
+                        }}
                         onBlur={() => onFocusChange(node.id, false)}
                         onKeyDown={(e) => {
                           if (!editing || streaming || isImeComposingEvent(e)) return;
@@ -834,7 +842,10 @@ export const TableCard = memo(function TableCard({
                           readOnly={!canEditFields}
                           disabled={streaming}
                           tabIndex={canEditFields ? 0 : -1}
-                          onFocus={() => onFocusChange(node.id, true)}
+                          onFocus={() => {
+                            onFocusChange(node.id, true);
+                            onActiveCellChange?.(node.id, { rowIdx, colIdx });
+                          }}
                           onBlur={() => onFocusChange(node.id, false)}
                           onKeyDown={(e) => handleCellKeyDown(e, rowIdx, colIdx)}
                           onChange={(e) => handleUpdateCell(row.id, col.id, e.target.value)}

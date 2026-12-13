@@ -1146,9 +1146,9 @@ describe("PR #13 Round 2 Regressions (P0-1..P0-4, P1-1..P1-13 & Core P2s)", () =
     ) as HTMLInputElement;
     fireEvent.change(titleInput, { target: { value: "同步期间不可丢失的瞬态笔记" } });
 
-    // Trigger remote sync via SyncDrawer ("立即同步") -> reloadStateFromStorage -> applyHydratedStateSafely
-    fireEvent.click(screen.getByRole("button", { name: "系统菜单" }));
-    fireEvent.click(screen.getByRole("menuitem", { name: /同步/ }));
+    // Trigger remote sync via SettingsModal (⌘, -> 同步与安全 -> "立即同步") -> reloadStateFromStorage -> applyHydratedStateSafely
+    fireEvent.keyDown(window, { key: ",", metaKey: true });
+    fireEvent.click(screen.getByRole("tab", { name: /同步与安全/ }));
     const syncNowBtn = screen.queryByRole("button", { name: /立即同步/ });
     if (syncNowBtn) {
       fireEvent.click(syncNowBtn);

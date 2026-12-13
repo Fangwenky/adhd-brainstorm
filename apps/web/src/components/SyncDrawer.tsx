@@ -7,13 +7,12 @@ import {
 } from "../sync/authClient.js";
 import type { SyncEngineSnapshot } from "../sync/syncEngine.js";
 
-export interface SyncDrawerProps {
-  readonly open: boolean;
+export interface SyncSettingsContentProps {
+  readonly active: boolean;
   readonly authStatus: CloudAuthStatus;
   readonly syncSnapshot: SyncEngineSnapshot | null;
   readonly pendingOutboxCount: number;
   readonly apiBaseUrl: string;
-  readonly onClose: () => void;
   readonly onChangeApiBaseUrl: (nextUrl: string) => {
     readonly ok: boolean;
     readonly error?: string;
@@ -28,6 +27,11 @@ export interface SyncDrawerProps {
     newPassword: string,
   ) => Promise<AuthActionResult>;
   readonly onSyncNow: () => Promise<SyncNowResult>;
+}
+
+export interface SyncDrawerProps extends Omit<SyncSettingsContentProps, "active"> {
+  readonly open: boolean;
+  readonly onClose: () => void;
 }
 
 function isImeComposingEvent(e: {
@@ -106,13 +110,12 @@ export function getSyncMicroBadgeLabel(
   return "已同步";
 }
 
-export function SyncDrawer({
-  open,
+export function SyncSettingsContent({
+  active,
   authStatus,
   syncSnapshot,
   pendingOutboxCount,
   apiBaseUrl,
-  onClose,
   onChangeApiBaseUrl,
   onReprobe,
   onSetupPassword,
@@ -120,7 +123,7 @@ export function SyncDrawer({
   onLogout,
   onChangePassword,
   onSyncNow,
-}: SyncDrawerProps) {
+}: SyncSettingsContentProps) {
   const [password, setPassword] = useState("");
   const [confirmPassword, setConfirmPassword] = useState("");
   const [currentPassword, setCurrentPassword] = useState("");
@@ -137,7 +140,7 @@ export function SyncDrawer({
   }, [apiBaseUrl]);
 
   useEffect(() => {
-    if (!open) {
+    if (!active) {
       setPassword("");
       setConfirmPassword("");
       setCurrentPassword("");
@@ -148,11 +151,7 @@ export function SyncDrawer({
       setNotice(null);
       setUrlDraft(apiBaseUrl);
     }
-  }, [apiBaseUrl, open]);
-
-  if (!open) {
-    return null;
-  }
+  }, [apiBaseUrl, active]);
 
   const statusLabel = formatSyncStateLabel(authStatus, syncSnapshot, pendingOutboxCount);
 
@@ -302,27 +301,17 @@ export function SyncDrawer({
   };
 
   return (
-    <aside
-      className="drawer"
-      role="dialog"
-      aria-label="云端同步抽屉"
-      onKeyDown={(e) => {
-        if (isImeComposingEvent(e)) return;
-        if (e.key === "Escape") {
-          e.stopPropagation();
-          onClose();
-        }
-      }}
-    >
-      <div className="drawer__header">
-        <div className="drawer__title-row">
-          <h2 className="drawer__title">云端同步</h2>
-          <span className="drawer__badge">{statusLabel}</span>
-        </div>
-        <button type="button" className="drawer__close" onClick={onClose} aria-label="关闭同步抽屉">
-          关闭
-        </button>
+    <div className="settings-pane__stack">
+      <div className="settings-status-row">
+        <span>同步状态</span>
+        <span className="drawer__badge">{statusLabel}</span>
       </div>
+
+      {syncSnapshot?.lastError ? (
+        <div className="drawer__error" role="alert">
+          最近同步异常：{syncSnapshot.lastError}
+        </div>
+      ) : null}
 
       {!authStatus.reachable ? (
         <section className="drawer__section">
@@ -502,6 +491,42 @@ export function SyncDrawer({
           </button>
         </div>
       </form>
+    </div>
+  );
+}
+
+export function SyncDrawer({ open, onClose, ...rest }: SyncDrawerProps) {
+  if (!open) {
+    return null;
+  }
+  const statusLabel = formatSyncStateLabel(
+    rest.authStatus,
+    rest.syncSnapshot,
+    rest.pendingOutboxCount,
+  );
+  return (
+    <aside
+      className="drawer"
+      role="dialog"
+      aria-label="云端同步抽屉"
+      onKeyDown={(e) => {
+        if (isImeComposingEvent(e)) return;
+        if (e.key === "Escape") {
+          e.stopPropagation();
+          onClose();
+        }
+      }}
+    >
+      <div className="drawer__header">
+        <div className="drawer__title-row">
+          <h2 className="drawer__title">云端同步</h2>
+          <span className="drawer__badge">{statusLabel}</span>
+        </div>
+        <button type="button" className="drawer__close" onClick={onClose} aria-label="关闭同步抽屉">
+          关闭
+        </button>
+      </div>
+      <SyncSettingsContent active={open} {...rest} />
     </aside>
   );
 }
