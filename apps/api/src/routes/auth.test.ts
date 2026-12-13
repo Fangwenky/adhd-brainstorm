@@ -48,6 +48,9 @@ describe("single-owner auth, CORS allowlist & security headers", () => {
       initialized: false,
       authenticated: false,
       hasEnvPassword: false,
+      hasUsername: false,
+      username: null,
+      vaultSalt: null,
     });
     expect(beforeRes.headers.get("x-content-type-options")).toBe("nosniff");
     expect(beforeRes.headers.get("referrer-policy")).toBe("no-referrer");
@@ -88,11 +91,16 @@ describe("single-owner auth, CORS allowlist & security headers", () => {
       env,
     );
     expect(afterRes.status).toBe(200);
-    expect(await afterRes.json()).toEqual({
+    const afterBody = (await afterRes.json()) as Record<string, unknown>;
+    expect(afterBody).toMatchObject({
       initialized: true,
       authenticated: true,
       hasEnvPassword: false,
+      hasUsername: false,
+      username: null,
     });
+    expect(typeof afterBody.vaultSalt).toBe("string");
+    expect((afterBody.vaultSalt as string).length).toBeGreaterThan(20);
 
     // Second setup attempt must be atomically rejected with 409
     const secondSetup = await app.request(
@@ -116,6 +124,9 @@ describe("single-owner auth, CORS allowlist & security headers", () => {
       initialized: true,
       authenticated: false,
       hasEnvPassword: true,
+      hasUsername: false,
+      username: null,
+      vaultSalt: null,
     });
 
     const setupRes = await app.request(
@@ -157,11 +168,33 @@ describe("single-owner auth, CORS allowlist & security headers", () => {
       { headers: { authorization: `Bearer ${body.token}` } },
       env,
     );
-    expect(await authStatus.json()).toEqual({
+    const authStatusBody = (await authStatus.json()) as Record<string, unknown>;
+    expect(authStatusBody).toMatchObject({
       initialized: true,
       authenticated: true,
       hasEnvPassword: true,
+      hasUsername: false,
+      username: null,
     });
+    expect(typeof authStatusBody.vaultSalt).toBe("string");
+
+    // Env-managed OWNER_PASSWORD rejects /change-password
+    const envChangeRes = await app.request(
+      "https://worker.example/api/auth/change-password",
+      {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: `Bearer ${body.token}`,
+        },
+        body: JSON.stringify({
+          currentPassword: "env-bootstrap-password",
+          newPassword: "cannot-rotate-env-pass",
+        }),
+      },
+      env,
+    );
+    expect(envChangeRes.status).toBe(409);
   });
 
   it("enforces 5-attempt 60s brute-force lockout persisted in D1 and resets on valid login", async () => {

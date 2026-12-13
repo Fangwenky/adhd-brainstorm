@@ -600,8 +600,9 @@ export async function resetDemoDatasetInStorage(
 
   // Explicitly drain pending offline canvas mutations from local_outbox BEFORE replacing entities
   // so `replaceAllSyncedEntities` never resurrects deleted/abandoned offline workspaces or edits.
+  const existingSettings = await storage.listEntities("user_settings", { includeDeleted: true });
   const canvasOutboxAcks = outbox
-    .filter((entry) => entry.entity !== "provider_profiles")
+    .filter((entry) => entry.entity !== "provider_profiles" && entry.entity !== "user_settings")
     .map((entry) => ({
       opId: entry.opId,
       entity: entry.entity,
@@ -620,6 +621,7 @@ export async function resetDemoDatasetInStorage(
       nodes,
       edges,
       provider_profiles: existingProfiles,
+      user_settings: existingSettings,
     },
     { headSeq: meta.cursor },
   );

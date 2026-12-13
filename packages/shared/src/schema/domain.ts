@@ -1,4 +1,34 @@
-import type { ThemeId } from "../theme/tokens.js";
+import { containsPlaintextSecretField } from "../model/adapter.js";
+import { isThemeId, type ThemeId } from "../theme/tokens.js";
+
+export const MOTION_PREFERENCES = ["system", "full", "reduced"] as const;
+
+export type MotionPreference = (typeof MOTION_PREFERENCES)[number];
+
+export const DEFAULT_USER_SETTINGS_ID = "default" as const;
+
+export const USER_SETTINGS_BOUNDS = {
+  maxJsonBytes: 8_192,
+  maxProfileIdChars: 128,
+} as const;
+
+export interface SyncedUserSettings {
+  theme: ThemeId;
+  enablePromptCache: boolean;
+  defaultNewWorkspaceCardKind: CanvasNodeKind;
+  motionPreference: MotionPreference;
+  atlasFloatEnabled: boolean;
+  defaultProfileId: string | null;
+}
+
+export const DEFAULT_SYNCED_USER_SETTINGS: Readonly<SyncedUserSettings> = {
+  theme: "paper",
+  enablePromptCache: true,
+  defaultNewWorkspaceCardKind: "ai_branch",
+  motionPreference: "system",
+  atlasFloatEnabled: true,
+  defaultProfileId: null,
+};
 
 export interface ViewportState {
   x: number;
@@ -923,6 +953,129 @@ export function isCanvasNode(value: unknown): value is CanvasNode {
     return isTimelineTask(value.timeline);
   }
   return false;
+}
+
+const VALID_MOTION_PREFERENCES: ReadonlySet<string> = new Set<MotionPreference>(MOTION_PREFERENCES);
+
+const ALLOWED_USER_SETTINGS_KEYS: ReadonlySet<string> = new Set([
+  "theme",
+  "enablePromptCache",
+  "defaultNewWorkspaceCardKind",
+  "motionPreference",
+  "atlasFloatEnabled",
+  "defaultProfileId",
+]);
+
+const FORBIDDEN_PROTOTYPE_KEYS: ReadonlySet<string> = new Set([
+  "__proto__",
+  "constructor",
+  "prototype",
+]);
+
+const SECRET_LIKE_VALUE_PATTERN =
+  /^(?:sk-|sk_live_|sk_test_|sk-ant-|sk-or-|AIza[0-9A-Za-z_-]{16,}|Bearer\s+\S)/i;
+
+const userSettingsUtf8Encoder = new TextEncoder();
+
+export function isMotionPreference(value: unknown): value is MotionPreference {
+  return typeof value === "string" && VALID_MOTION_PREFERENCES.has(value);
+}
+
+function hasControlCharacters(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code <= 0x1f || code === 0x7f) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isSafeProfileIdOrNull(value: unknown): value is string | null {
+  if (value === null) {
+    return true;
+  }
+  if (typeof value !== "string") {
+    return false;
+  }
+  const trimmed = value.trim();
+  if (trimmed.length === 0 || trimmed.length > USER_SETTINGS_BOUNDS.maxProfileIdChars) {
+    return false;
+  }
+  // Reject control characters or whitespace-only/padded IDs and secret-like strings.
+  if (trimmed !== value || hasControlCharacters(value)) {
+    return false;
+  }
+  if (SECRET_LIKE_VALUE_PATTERN.test(value)) {
+    return false;
+  }
+  return true;
+}
+
+/**
+ * Strictly validates a `SyncedUserSettings` object:
+ * - Plain object with NO prototype-pollution keys (`__proto__`, `constructor`, `prototype`)
+ * - Fail-closed plaintext secret rejection (`containsPlaintextSecretField` + secret-like value check)
+ * - Strict 6-field whitelist and type validation
+ */
+export function isValidSyncedUserSettings(value: unknown): value is SyncedUserSettings {
+  if (!isPlainRecord(value)) {
+    return false;
+  }
+  if (containsPlaintextSecretField(value)) {
+    return false;
+  }
+  const ownKeys = Object.keys(value);
+  for (const key of ownKeys) {
+    if (FORBIDDEN_PROTOTYPE_KEYS.has(key) || !ALLOWED_USER_SETTINGS_KEYS.has(key)) {
+      return false;
+    }
+  }
+  if (ownKeys.length !== ALLOWED_USER_SETTINGS_KEYS.size) {
+    return false;
+  }
+  return (
+    isThemeId(value.theme) &&
+    typeof value.enablePromptCache === "boolean" &&
+    isCanvasNodeKind(value.defaultNewWorkspaceCardKind) &&
+    isMotionPreference(value.motionPreference) &&
+    typeof value.atlasFloatEnabled === "boolean" &&
+    isSafeProfileIdOrNull(value.defaultProfileId)
+  );
+}
+
+/**
+ * Parses and strictly validates a serialized `user_settings.settings_json` payload.
+ * Enforces pre-parse 8192-byte UTF-8 cap, prototype-pollution rejection, plaintext secret rejection,
+ * and strict field whitelist. Returns a fresh clean `SyncedUserSettings` object or `null`.
+ */
+export function parseSyncedUserSettingsJson(rawJson: unknown): SyncedUserSettings | null {
+  if (typeof rawJson !== "string") {
+    return null;
+  }
+  if (
+    rawJson.length > USER_SETTINGS_BOUNDS.maxJsonBytes ||
+    userSettingsUtf8Encoder.encode(rawJson).byteLength > USER_SETTINGS_BOUNDS.maxJsonBytes
+  ) {
+    return null;
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawJson);
+  } catch {
+    return null;
+  }
+  if (!isValidSyncedUserSettings(parsed)) {
+    return null;
+  }
+  return {
+    theme: parsed.theme,
+    enablePromptCache: parsed.enablePromptCache,
+    defaultNewWorkspaceCardKind: parsed.defaultNewWorkspaceCardKind,
+    motionPreference: parsed.motionPreference,
+    atlasFloatEnabled: parsed.atlasFloatEnabled,
+    defaultProfileId: parsed.defaultProfileId,
+  };
 }
 
 export function isCanvasEdge(value: unknown): value is CanvasEdge {

@@ -1,11 +1,13 @@
 import {
   type CanvasNodeKind,
   isCanvasNodeKind,
+  isMotionPreference,
   isThemeId,
+  type MotionPreference,
   type ThemeId,
 } from "@adhd-brainstorm/shared";
 
-export type MotionPreference = "system" | "full" | "reduced";
+export type { MotionPreference };
 
 export interface LocalUserPreferences {
   readonly theme: ThemeId;
@@ -24,10 +26,6 @@ export const DEFAULT_LOCAL_PREFERENCES: LocalUserPreferences = {
   motionPreference: "system",
   atlasFloatEnabled: true,
 };
-
-function isMotionPreference(value: unknown): value is MotionPreference {
-  return value === "system" || value === "full" || value === "reduced";
-}
 
 export function loadLocalPreferences(): LocalUserPreferences {
   if (typeof window === "undefined") {

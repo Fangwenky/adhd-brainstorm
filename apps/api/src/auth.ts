@@ -11,9 +11,17 @@ export const LOGIN_LOCKOUT_MS = 60_000;
 export const MAX_PASSWORD_INPUT_LENGTH = 1024;
 
 export const META_KEY_PASSWORD_HASH = "auth_password_hash";
+export const META_KEY_USERNAME = "auth_username";
+export const META_KEY_VAULT_SALT = "auth_vault_salt";
 export const META_KEY_SESSION_SECRET = "auth_session_secret";
 export const META_KEY_TOKEN_VERSION = "auth_token_version";
 export const META_KEY_LOGIN_ATTEMPTS = "auth_login_attempts";
+
+export const MIN_USERNAME_LENGTH = 2;
+export const MAX_USERNAME_LENGTH = 64;
+export const VAULT_SALT_DEFAULT_BYTES = 32;
+export const MIN_VAULT_SALT_BYTES = 16;
+export const MAX_VAULT_SALT_BYTES = 64;
 
 export interface SessionTokenPayload {
   sub: "owner";
@@ -255,6 +263,99 @@ export async function verifySessionTokenSignature(
     exp: record.exp,
     ver: record.ver,
   };
+}
+
+const STRICT_BASE64_PATTERN = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
+
+export function normalizeUsername(raw: string): string {
+  return raw.trim().toLowerCase();
+}
+
+function hasControlOrWhitespaceChars(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code <= 0x20 || code === 0x7f) {
+      return true;
+    }
+  }
+  return /\s/.test(value);
+}
+
+export function validateUsername(
+  raw: unknown,
+):
+  | { readonly ok: true; readonly username: string }
+  | { readonly ok: false; readonly error: string } {
+  if (typeof raw !== "string") {
+    return { ok: false, error: "Username must be a string" };
+  }
+  const trimmed = raw.trim();
+  if (trimmed.length < MIN_USERNAME_LENGTH || trimmed.length > MAX_USERNAME_LENGTH) {
+    return {
+      ok: false,
+      error: `Username must be between ${MIN_USERNAME_LENGTH} and ${MAX_USERNAME_LENGTH} characters`,
+    };
+  }
+  if (hasControlOrWhitespaceChars(trimmed)) {
+    return { ok: false, error: "Username must not contain whitespace or control characters" };
+  }
+  return { ok: true, username: trimmed };
+}
+
+export function generateVaultSalt(): string {
+  const bytes = new Uint8Array(VAULT_SALT_DEFAULT_BYTES);
+  crypto.getRandomValues(bytes);
+  return bytesToBase64(bytes);
+}
+
+export function isValidVaultSalt(value: unknown): value is string {
+  if (
+    typeof value !== "string" ||
+    value.length === 0 ||
+    value.length % 4 !== 0 ||
+    !STRICT_BASE64_PATTERN.test(value)
+  ) {
+    return false;
+  }
+  const decoded = base64ToBytes(value);
+  return (
+    decoded !== null &&
+    decoded.byteLength >= MIN_VAULT_SALT_BYTES &&
+    decoded.byteLength <= MAX_VAULT_SALT_BYTES
+  );
+}
+
+export async function getEffectiveUsername(
+  db: D1Database,
+  env: Bindings,
+): Promise<{ readonly username: string | null; readonly isEnvManaged: boolean }> {
+  const envRaw = env.OWNER_USERNAME?.trim() ?? "";
+  if (envRaw.length > 0) {
+    return { username: envRaw, isEnvManaged: true };
+  }
+  const stored = await getMetaValue(db, META_KEY_USERNAME);
+  const trimmedStored = stored?.trim() ?? "";
+  return {
+    username: trimmedStored.length > 0 ? trimmedStored : null,
+    isEnvManaged: false,
+  };
+}
+
+export async function getOrCreateVaultSalt(db: D1Database, nowMs: number): Promise<string> {
+  const existing = await getMetaValue(db, META_KEY_VAULT_SALT);
+  if (existing !== null && isValidVaultSalt(existing)) {
+    return existing;
+  }
+  const generated = generateVaultSalt();
+  await db
+    .prepare("INSERT OR IGNORE INTO meta (key, value, updated_at) VALUES (?, ?, ?)")
+    .bind(META_KEY_VAULT_SALT, generated, nowMs)
+    .run();
+  const authoritative = await getMetaValue(db, META_KEY_VAULT_SALT);
+  if (!authoritative || !isValidVaultSalt(authoritative)) {
+    throw new Error("Failed to persist auth vault salt");
+  }
+  return authoritative;
 }
 
 export async function getMetaValue(db: D1Database, key: string): Promise<string | null> {

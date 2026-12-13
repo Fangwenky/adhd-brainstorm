@@ -1,5 +1,12 @@
 import { describe, expect, it, vi } from "vitest";
-import { TABLE_BOUNDS } from "../schema/domain.js";
+import {
+  DEFAULT_SYNCED_USER_SETTINGS,
+  DEFAULT_USER_SETTINGS_ID,
+  isValidSyncedUserSettings,
+  parseSyncedUserSettingsJson,
+  TABLE_BOUNDS,
+  USER_SETTINGS_BOUNDS,
+} from "../schema/domain.js";
 import {
   compareLwwStamp,
   isCloudSafeProviderProfilePayload,
@@ -13,6 +20,7 @@ import {
   isSyncSnapshotResponse,
   isValidNodeSyncPayload,
   isValidTableJson,
+  isValidUserSettingsSyncPayload,
   isValidWorkspaceSyncPayload,
   MAX_SYNC_PUSH_BATCH_SIZE,
   nextMonotonicTimestamp,
@@ -78,6 +86,7 @@ describe("sync protocol deterministic LWW & contracts", () => {
     expect(isSyncEntityName("nodes")).toBe(true);
     expect(isSyncEntityName("edges")).toBe(true);
     expect(isSyncEntityName("provider_profiles")).toBe(true);
+    expect(isSyncEntityName("user_settings")).toBe(true);
     expect(isSyncEntityName("users")).toBe(false);
 
     const validOp = {
@@ -131,6 +140,55 @@ describe("sync protocol deterministic LWW & contracts", () => {
     ).toBe(true);
     expect(isSyncPullResetResponse({ resetRequired: true, headSeq: 10 })).toBe(true);
     expect(isSyncSnapshotResponse({ headSeq: 10, changes: emptyChanges })).toBe(true);
+  });
+
+  it("strictly validates SyncedUserSettings and user_settings sync ops (8 KiB cap, prototype pollution, plaintext secrets)", () => {
+    const validSettings = {
+      ...DEFAULT_SYNCED_USER_SETTINGS,
+      theme: "star" as const,
+      enablePromptCache: false,
+      defaultNewWorkspaceCardKind: "note" as const,
+      motionPreference: "reduced" as const,
+      atlasFloatEnabled: false,
+      defaultProfileId: "prof_primary_1",
+    };
+
+    expect(isValidSyncedUserSettings(validSettings)).toBe(true);
+    expect(parseSyncedUserSettingsJson(JSON.stringify(validSettings))).toEqual(validSettings);
+    expect(
+      isSyncOp({
+        opId: "op-settings-1",
+        entity: "user_settings",
+        id: DEFAULT_USER_SETTINGS_ID,
+        record: { settings_json: JSON.stringify(validSettings) },
+        updatedAt: 5_000,
+        clientRev: 1,
+        deletedAt: null,
+      }),
+    ).toBe(true);
+
+    // Reject unknown fields, prototype pollution keys, plaintext secret keys, and secret-like values
+    expect(isValidSyncedUserSettings({ ...validSettings, extraField: true })).toBe(false);
+    expect(
+      parseSyncedUserSettingsJson(
+        `{"theme":"paper","enablePromptCache":true,"defaultNewWorkspaceCardKind":"note","motionPreference":"system","atlasFloatEnabled":true,"defaultProfileId":null,"__proto__":{"polluted":true}}`,
+      ),
+    ).toBeNull();
+    expect(
+      isValidUserSettingsSyncPayload({
+        settings_json: JSON.stringify({ ...validSettings, apiKey: "sk-leaked-secret" }),
+      }),
+    ).toBe(false);
+    expect(
+      isValidSyncedUserSettings({
+        ...validSettings,
+        defaultProfileId: "sk-proj-leaked-api-key-value-123456",
+      }),
+    ).toBe(false);
+
+    // Reject oversized > 8192 UTF-8 byte payloads before/during parse
+    const oversizedJson = `${" ".repeat(USER_SETTINGS_BOUNDS.maxJsonBytes)}${JSON.stringify(validSettings)}`;
+    expect(parseSyncedUserSettingsJson(oversizedJson)).toBeNull();
   });
 
   it("rejects local_only and plaintext secret provider_profiles sync ops", () => {

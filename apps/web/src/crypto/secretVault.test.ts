@@ -1,8 +1,19 @@
 import { isEncryptedSecretJson } from "@adhd-brainstorm/shared";
 import { describe, expect, it } from "vitest";
+import { MemoryStorage } from "../adapters/memoryStorage.js";
+import {
+  MasterKeyStore,
+  migrateLegacyVaultSecretsWithPassphrase,
+  prepareAtomicPasswordChangeReencryption,
+  upgradeSamePasswordLegacySecrets,
+} from "./masterKeyStore.js";
 import {
   decryptSecret,
+  decryptSecretWithMasterKey,
+  deriveMasterKey,
   encryptSecret,
+  encryptSecretWithMasterKey,
+  generateVaultSaltBase64,
   parseSecretEnvelope,
   SECRET_VAULT_MAX_PASSPHRASE_LENGTH,
   SecretVaultError,
@@ -163,5 +174,161 @@ describe("secretVault (PBKDF2-SHA256 + AES-256-GCM)", () => {
         expect(message).not.toContain("secret-pass-");
       }
     }
+  });
+});
+
+describe("v2 non-extractable CryptoKey E2EE, MasterKeyStore & legacy migration", () => {
+  it("derives an extractable=false AES-256-GCM CryptoKey that rejects exportKey('raw')", async () => {
+    const salt = generateVaultSaltBase64(32);
+    const key = await deriveMasterKey("owner-login-password-v3", salt);
+
+    expect(key.extractable).toBe(false);
+    expect(key.algorithm.name).toBe("AES-GCM");
+    expect(key.usages).toEqual(expect.arrayContaining(["encrypt", "decrypt"]));
+    await expect(globalThis.crypto.subtle.exportKey("raw", key)).rejects.toThrow();
+
+    const secret = "sk-ant-v2-中文-🔐-secret";
+    const enc1 = await encryptSecretWithMasterKey(secret, key, salt);
+    const enc2 = await encryptSecretWithMasterKey(secret, key, salt);
+
+    expect(isEncryptedSecretJson(enc1)).toBe(true);
+    const env1 = parseSecretEnvelope(enc1);
+    const env2 = parseSecretEnvelope(enc2);
+    expect(env1.v).toBe(2);
+    expect(env1.salt).toBe(salt);
+    expect(env1.iv).not.toBe(env2.iv);
+    expect(env1.ct).not.toBe(env2.ct);
+
+    expect(await decryptSecretWithMasterKey(enc1, key)).toBe(secret);
+    expect(await decryptSecretWithMasterKey(enc2, key)).toBe(secret);
+
+    const otherKey = await deriveMasterKey("wrong-password", salt);
+    await expect(decryptSecretWithMasterKey(enc1, otherKey)).rejects.toMatchObject({
+      code: "DECRYPTION_FAILED",
+    });
+  });
+
+  it("persists CryptoKey in vault_keys across simulated reload, evicts on salt mismatch, and wipes on clear", async () => {
+    const storage = new MemoryStorage({ clientId: "tab-reload" });
+    const salt1 = generateVaultSaltBase64(32);
+    const salt2 = generateVaultSaltBase64(32);
+    const key1 = await deriveMasterKey("reload-password-123", salt1);
+    const encrypted = await encryptSecretWithMasterKey("sk-reload-secret-key", key1, salt1);
+
+    const storeBeforeReload = new MasterKeyStore(storage);
+    await storeBeforeReload.saveMasterKey(key1, salt1, 10_000);
+
+    // Simulated reload: fresh MasterKeyStore reading from same storage reuses CryptoKey with 0 prompts
+    const storeAfterReload = new MasterKeyStore(storage);
+    const reloadedKey = await storeAfterReload.loadMasterKey(salt1);
+    expect(reloadedKey).not.toBeNull();
+    expect(reloadedKey?.extractable).toBe(false);
+    expect(await decryptSecretWithMasterKey(encrypted, reloadedKey as CryptoKey)).toBe(
+      "sk-reload-secret-key",
+    );
+
+    // Salt mismatch (another device changed password) auto-evicts stale key and returns null
+    const mismatched = await storeAfterReload.loadMasterKey(salt2);
+    expect(mismatched).toBeNull();
+    expect(await storeAfterReload.loadMasterKey(salt1)).toBeNull();
+
+    // Save again and verify explicit logout clear wipes vault_keys
+    await storeAfterReload.saveMasterKey(key1, salt1, 20_000);
+    await storeAfterReload.clear();
+    expect(await storeAfterReload.loadMasterKey(salt1)).toBeNull();
+  });
+
+  it("silently upgrades same-password v1 secrets, migrates mismatched v1 via legacy passphrase, and prepares atomic password-change re-encryption fail-closed", async () => {
+    const loginPass = "owner-login-pass-v2";
+    const separateLegacyPass = "old-separate-vault-pass";
+    const salt = generateVaultSaltBase64(32);
+    const masterKey = await deriveMasterKey(loginPass, salt);
+
+    const v1SamePass = await encryptSecret("sk-same-pass-key", loginPass);
+    const v1DifferentPass = await encryptSecret("sk-diff-pass-key", separateLegacyPass);
+
+    const profiles = [
+      { id: "p-same", encryptedSecret: v1SamePass, deletedAt: null },
+      { id: "p-diff", encryptedSecret: v1DifferentPass, deletedAt: null },
+      { id: "p-deleted", encryptedSecret: v1SamePass, deletedAt: 9_999 },
+    ];
+
+    // 1. Silent upgrade for same-password v1 -> v2; different-passphrase returned in failedProfileIds
+    const silentRes = await upgradeSamePasswordLegacySecrets({
+      password: loginPass,
+      masterKey,
+      vaultSalt: salt,
+      profiles,
+    });
+    expect(silentRes.upgraded).toHaveLength(1);
+    expect(silentRes.upgraded[0]?.profileId).toBe("p-same");
+    expect(silentRes.upgraded[0]?.plaintext).toBe("sk-same-pass-key");
+    expect(parseSecretEnvelope(silentRes.upgraded[0]?.encryptedSecret ?? "").v).toBe(2);
+    expect(
+      await decryptSecretWithMasterKey(silentRes.upgraded[0]?.encryptedSecret ?? "", masterKey),
+    ).toBe("sk-same-pass-key");
+    expect(silentRes.failedProfileIds).toEqual(["p-diff"]);
+
+    // 2. One-time legacy passphrase migration for remaining v1 profile
+    const migratedRes = await migrateLegacyVaultSecretsWithPassphrase({
+      legacyPassphrase: separateLegacyPass,
+      masterKey,
+      vaultSalt: salt,
+      profiles: [{ id: "p-diff", encryptedSecret: v1DifferentPass, deletedAt: null }],
+    });
+    expect(migratedRes.failedProfileIds).toEqual([]);
+    expect(migratedRes.migrated).toHaveLength(1);
+    expect(
+      await decryptSecretWithMasterKey(migratedRes.migrated[0]?.encryptedSecret ?? "", masterKey),
+    ).toBe("sk-diff-pass-key");
+
+    // 3. Atomic password change re-encryption: succeeds when all v2 decrypt cleanly
+    const v2Profiles = [
+      {
+        id: "p-same",
+        encryptedSecret: silentRes.upgraded[0]?.encryptedSecret ?? null,
+        deletedAt: null,
+      },
+      {
+        id: "p-diff",
+        encryptedSecret: migratedRes.migrated[0]?.encryptedSecret ?? null,
+        deletedAt: null,
+      },
+    ];
+    const rotated = await prepareAtomicPasswordChangeReencryption({
+      currentMasterKey: masterKey,
+      newPassword: "brand-new-owner-password",
+      profiles: v2Profiles,
+    });
+    expect(rotated.newVaultSalt).not.toBe(salt);
+    expect(rotated.nextMasterKey.extractable).toBe(false);
+    expect(rotated.reencryptedSecrets).toHaveLength(2);
+    for (const entry of rotated.reencryptedSecrets) {
+      const env = parseSecretEnvelope(entry.encryptedSecret);
+      expect(env.v).toBe(2);
+      expect(env.salt).toBe(rotated.newVaultSalt);
+    }
+    expect(
+      await decryptSecretWithMasterKey(
+        rotated.reencryptedSecrets.find((e) => e.profileId === "p-same")?.encryptedSecret ?? "",
+        rotated.nextMasterKey,
+      ),
+    ).toBe("sk-same-pass-key");
+    expect(
+      await decryptSecretWithMasterKey(
+        rotated.reencryptedSecrets.find((e) => e.profileId === "p-diff")?.encryptedSecret ?? "",
+        rotated.nextMasterKey,
+      ),
+    ).toBe("sk-diff-pass-key");
+
+    // 4. Fail-closed abort: if ANY active v2 profile cannot be decrypted, throw immediately
+    const wrongKey = await deriveMasterKey("completely-wrong-key", salt);
+    await expect(
+      prepareAtomicPasswordChangeReencryption({
+        currentMasterKey: wrongKey,
+        newPassword: "brand-new-owner-password",
+        profiles: v2Profiles,
+      }),
+    ).rejects.toMatchObject({ code: "DECRYPTION_FAILED" });
   });
 });

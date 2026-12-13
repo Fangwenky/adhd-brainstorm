@@ -1,8 +1,12 @@
 import { type EncryptedSecretEnvelope, isEncryptedSecretEnvelope } from "@adhd-brainstorm/shared";
 
 export const SECRET_VAULT_VERSION = 1 as const;
+export const SECRET_VAULT_V2_VERSION = 2 as const;
 export const SECRET_VAULT_PBKDF2_ITERATIONS = 100_000;
 export const SECRET_VAULT_SALT_BYTES = 16;
+export const SECRET_VAULT_MIN_SALT_BYTES = 16;
+export const SECRET_VAULT_MAX_SALT_BYTES = 64;
+export const SECRET_VAULT_DEFAULT_V2_SALT_BYTES = 32;
 export const SECRET_VAULT_IV_BYTES = 12;
 export const SECRET_VAULT_GCM_TAG_BYTES = 16;
 export const SECRET_VAULT_MAX_PASSPHRASE_LENGTH = 512;
@@ -10,6 +14,8 @@ export const SECRET_VAULT_MAX_PASSPHRASE_LENGTH = 512;
 export type SecretVaultErrorCode =
   | "INVALID_PASSPHRASE"
   | "INVALID_PLAINTEXT"
+  | "INVALID_SALT"
+  | "INVALID_KEY"
   | "INVALID_ENVELOPE"
   | "UNSUPPORTED_VERSION"
   | "DECRYPTION_FAILED"
@@ -58,11 +64,20 @@ function encodeBase64(bytes: Uint8Array): string {
   return btoa(binary);
 }
 
-function decodeBase64(value: string, fieldName: string): Uint8Array<ArrayBuffer> {
-  if (typeof value !== "string" || value.length === 0 || !BASE64_PATTERN.test(value)) {
+function decodeBase64(
+  value: string,
+  fieldName: string,
+  errorCode: SecretVaultErrorCode = "INVALID_ENVELOPE",
+): Uint8Array<ArrayBuffer> {
+  if (
+    typeof value !== "string" ||
+    value.length === 0 ||
+    value.length % 4 !== 0 ||
+    !BASE64_PATTERN.test(value)
+  ) {
     throw new SecretVaultError(
-      "INVALID_ENVELOPE",
-      `Encrypted secret envelope field "${fieldName}" is not valid base64.`,
+      errorCode,
+      `Encrypted secret field "${fieldName}" is not valid base64.`,
     );
   }
   let binary: string;
@@ -70,14 +85,31 @@ function decodeBase64(value: string, fieldName: string): Uint8Array<ArrayBuffer>
     binary = atob(value);
   } catch {
     throw new SecretVaultError(
-      "INVALID_ENVELOPE",
-      `Encrypted secret envelope field "${fieldName}" could not be base64-decoded.`,
+      errorCode,
+      `Encrypted secret field "${fieldName}" could not be base64-decoded.`,
     );
   }
   const buffer = new ArrayBuffer(binary.length);
   const bytes = new Uint8Array(buffer);
   for (let i = 0; i < binary.length; i += 1) {
     bytes[i] = binary.charCodeAt(i);
+  }
+  return bytes;
+}
+
+function decodeVaultSalt(vaultSalt: unknown): Uint8Array<ArrayBuffer> {
+  if (typeof vaultSalt !== "string" || vaultSalt.length === 0) {
+    throw new SecretVaultError("INVALID_SALT", "Vault salt must be a non-empty base64 string.");
+  }
+  const bytes = decodeBase64(vaultSalt, "vaultSalt", "INVALID_SALT");
+  if (
+    bytes.byteLength < SECRET_VAULT_MIN_SALT_BYTES ||
+    bytes.byteLength > SECRET_VAULT_MAX_SALT_BYTES
+  ) {
+    throw new SecretVaultError(
+      "INVALID_SALT",
+      `Vault salt must decode to ${SECRET_VAULT_MIN_SALT_BYTES}..${SECRET_VAULT_MAX_SALT_BYTES} bytes.`,
+    );
   }
   return bytes;
 }
@@ -105,11 +137,36 @@ function validatePlaintext(plaintext: unknown): string {
   return plaintext;
 }
 
+function validateMasterCryptoKey(key: unknown, requiredUsage: "encrypt" | "decrypt"): CryptoKey {
+  if (
+    typeof key !== "object" ||
+    key === null ||
+    !("type" in key) ||
+    !("algorithm" in key) ||
+    !("usages" in key)
+  ) {
+    throw new SecretVaultError("INVALID_KEY", "Master key must be a valid Web Crypto CryptoKey.");
+  }
+  const cryptoKey = key as CryptoKey;
+  if (
+    cryptoKey.type !== "secret" ||
+    cryptoKey.algorithm.name !== "AES-GCM" ||
+    !Array.isArray(cryptoKey.usages) ||
+    !cryptoKey.usages.includes(requiredUsage)
+  ) {
+    throw new SecretVaultError(
+      "INVALID_KEY",
+      `Master key must be an AES-GCM secret CryptoKey permitting "${requiredUsage}".`,
+    );
+  }
+  return cryptoKey;
+}
+
 async function deriveAesGcmKey(
   webCrypto: Crypto,
   passphrase: string,
   salt: Uint8Array<ArrayBuffer>,
-  usage: "encrypt" | "decrypt",
+  usages: KeyUsage[],
 ): Promise<CryptoKey> {
   const baseKey = await webCrypto.subtle.importKey("raw", encodeUtf8(passphrase), "PBKDF2", false, [
     "deriveKey",
@@ -128,7 +185,7 @@ async function deriveAesGcmKey(
       length: 256,
     },
     false,
-    [usage],
+    usages,
   );
 }
 
@@ -139,7 +196,10 @@ interface DecodedSecretEnvelope {
   readonly ciphertext: Uint8Array<ArrayBuffer>;
 }
 
-function parseAndDecodeSecretEnvelope(serializedEnvelope: string): DecodedSecretEnvelope {
+function parseAndDecodeSecretEnvelope(
+  serializedEnvelope: string,
+  expectedVersion?: 1 | 2,
+): DecodedSecretEnvelope {
   if (typeof serializedEnvelope !== "string" || serializedEnvelope.trim().length === 0) {
     throw new SecretVaultError(
       "INVALID_ENVELOPE",
@@ -162,11 +222,20 @@ function parseAndDecodeSecretEnvelope(serializedEnvelope: string): DecodedSecret
   }
 
   const record = parsed as Record<string, unknown>;
-  if ("v" in record && record.v !== SECRET_VAULT_VERSION) {
-    throw new SecretVaultError(
-      "UNSUPPORTED_VERSION",
-      `Unsupported secret envelope version: expected ${SECRET_VAULT_VERSION}.`,
-    );
+  if ("v" in record) {
+    if (expectedVersion !== undefined) {
+      if (record.v !== expectedVersion) {
+        throw new SecretVaultError(
+          "UNSUPPORTED_VERSION",
+          `Unsupported secret envelope version: expected ${expectedVersion}.`,
+        );
+      }
+    } else if (record.v !== SECRET_VAULT_VERSION && record.v !== SECRET_VAULT_V2_VERSION) {
+      throw new SecretVaultError(
+        "UNSUPPORTED_VERSION",
+        `Unsupported secret envelope version: expected ${SECRET_VAULT_VERSION} or ${SECRET_VAULT_V2_VERSION}.`,
+      );
+    }
   }
 
   if (!isEncryptedSecretEnvelope(parsed)) {
@@ -177,10 +246,20 @@ function parseAndDecodeSecretEnvelope(serializedEnvelope: string): DecodedSecret
   }
 
   const salt = decodeBase64(parsed.salt, "salt");
-  if (salt.byteLength !== SECRET_VAULT_SALT_BYTES) {
+  if (parsed.v === SECRET_VAULT_VERSION) {
+    if (salt.byteLength !== SECRET_VAULT_SALT_BYTES) {
+      throw new SecretVaultError(
+        "INVALID_ENVELOPE",
+        `Encrypted secret envelope salt must be exactly ${SECRET_VAULT_SALT_BYTES} bytes.`,
+      );
+    }
+  } else if (
+    salt.byteLength < SECRET_VAULT_MIN_SALT_BYTES ||
+    salt.byteLength > SECRET_VAULT_MAX_SALT_BYTES
+  ) {
     throw new SecretVaultError(
       "INVALID_ENVELOPE",
-      `Encrypted secret envelope salt must be exactly ${SECRET_VAULT_SALT_BYTES} bytes.`,
+      `Encrypted secret envelope v2 salt must be ${SECRET_VAULT_MIN_SALT_BYTES}..${SECRET_VAULT_MAX_SALT_BYTES} bytes.`,
     );
   }
 
@@ -207,6 +286,116 @@ export function parseSecretEnvelope(serializedEnvelope: string): EncryptedSecret
   return parseAndDecodeSecretEnvelope(serializedEnvelope).envelope;
 }
 
+export function getEncryptedSecretVersion(
+  serializedEnvelope: string | null | undefined,
+): 1 | 2 | null {
+  if (typeof serializedEnvelope !== "string" || serializedEnvelope.trim().length === 0) {
+    return null;
+  }
+  try {
+    return parseSecretEnvelope(serializedEnvelope).v;
+  } catch {
+    return null;
+  }
+}
+
+export function generateVaultSaltBase64(
+  byteLength: number = SECRET_VAULT_DEFAULT_V2_SALT_BYTES,
+): string {
+  if (
+    !Number.isInteger(byteLength) ||
+    byteLength < SECRET_VAULT_MIN_SALT_BYTES ||
+    byteLength > SECRET_VAULT_MAX_SALT_BYTES
+  ) {
+    throw new SecretVaultError(
+      "INVALID_SALT",
+      `Vault salt byteLength must be an integer between ${SECRET_VAULT_MIN_SALT_BYTES} and ${SECRET_VAULT_MAX_SALT_BYTES}.`,
+    );
+  }
+  const webCrypto = requireWebCrypto();
+  const salt = new Uint8Array(new ArrayBuffer(byteLength));
+  webCrypto.getRandomValues(salt);
+  return encodeBase64(salt);
+}
+
+/**
+ * Derives a non-extractable (`extractable: false`) AES-256-GCM master `CryptoKey` from the
+ * owner's login password and the server-persisted `auth_vault_salt` using PBKDF2-SHA256
+ * (100,000 iterations).
+ */
+export async function deriveMasterKey(password: string, vaultSalt: string): Promise<CryptoKey> {
+  const validPassword = validatePassphrase(password);
+  const saltBytes = decodeVaultSalt(vaultSalt);
+  const webCrypto = requireWebCrypto();
+  return deriveAesGcmKey(webCrypto, validPassword, saltBytes, ["encrypt", "decrypt"]);
+}
+
+/**
+ * Encrypts a plaintext API key using the non-extractable AES-256-GCM master `CryptoKey`
+ * and a fresh random 12-byte IV, returning a serialized `{ v: 2, salt, iv, ct }` JSON envelope.
+ *
+ * Security invariant: neither plaintext secrets nor keys are ever included in thrown errors.
+ */
+export async function encryptSecretWithMasterKey(
+  plaintext: string,
+  masterKey: CryptoKey,
+  vaultSalt: string,
+): Promise<string> {
+  const validPlaintext = validatePlaintext(plaintext);
+  const validKey = validateMasterCryptoKey(masterKey, "encrypt");
+  decodeVaultSalt(vaultSalt);
+  const webCrypto = requireWebCrypto();
+
+  const iv = new Uint8Array(new ArrayBuffer(SECRET_VAULT_IV_BYTES));
+  webCrypto.getRandomValues(iv);
+
+  const encryptedBuffer = await webCrypto.subtle.encrypt(
+    { name: "AES-GCM", iv },
+    validKey,
+    encodeUtf8(validPlaintext),
+  );
+
+  const envelope: EncryptedSecretEnvelope = {
+    v: SECRET_VAULT_V2_VERSION,
+    salt: vaultSalt,
+    iv: encodeBase64(iv),
+    ct: encodeBase64(new Uint8Array(encryptedBuffer)),
+  };
+
+  return JSON.stringify(envelope);
+}
+
+/**
+ * Decrypts a serialized `{ v: 2, salt, iv, ct }` AES-256-GCM envelope using the non-extractable
+ * master `CryptoKey`.
+ *
+ * Security invariant: neither plaintext secrets nor keys are ever included in thrown errors.
+ */
+export async function decryptSecretWithMasterKey(
+  encryptedJson: string,
+  masterKey: CryptoKey,
+): Promise<string> {
+  const validKey = validateMasterCryptoKey(masterKey, "decrypt");
+  const { iv, ciphertext } = parseAndDecodeSecretEnvelope(encryptedJson, SECRET_VAULT_V2_VERSION);
+  const webCrypto = requireWebCrypto();
+
+  let decryptedBuffer: ArrayBuffer;
+  try {
+    decryptedBuffer = await webCrypto.subtle.decrypt({ name: "AES-GCM", iv }, validKey, ciphertext);
+  } catch {
+    throw new SecretVaultError(
+      "DECRYPTION_FAILED",
+      "Failed to decrypt v2 secret: master key mismatch or tampered ciphertext.",
+    );
+  }
+
+  try {
+    return textDecoder.decode(new Uint8Array(decryptedBuffer));
+  } catch {
+    throw new SecretVaultError("DECRYPTION_FAILED", "Decrypted secret payload is not valid UTF-8.");
+  }
+}
+
 /**
  * Encrypts a plaintext API key using PBKDF2-SHA256 (100,000 iterations, 16-byte random salt)
  * and AES-256-GCM (12-byte random IV), returning a serialized JSON envelope `{ v: 1, salt, iv, ct }`.
@@ -223,7 +412,7 @@ export async function encryptSecret(plaintext: string, passphrase: string): Prom
   webCrypto.getRandomValues(salt);
   webCrypto.getRandomValues(iv);
 
-  const key = await deriveAesGcmKey(webCrypto, validPassphrase, salt, "encrypt");
+  const key = await deriveAesGcmKey(webCrypto, validPassphrase, salt, ["encrypt"]);
   const encryptedBuffer = await webCrypto.subtle.encrypt(
     { name: "AES-GCM", iv },
     key,
@@ -250,10 +439,13 @@ export async function decryptSecret(
   passphrase: string,
 ): Promise<string> {
   const validPassphrase = validatePassphrase(passphrase);
-  const { salt, iv, ciphertext } = parseAndDecodeSecretEnvelope(serializedEnvelope);
+  const { salt, iv, ciphertext } = parseAndDecodeSecretEnvelope(
+    serializedEnvelope,
+    SECRET_VAULT_VERSION,
+  );
   const webCrypto = requireWebCrypto();
 
-  const key = await deriveAesGcmKey(webCrypto, validPassphrase, salt, "decrypt");
+  const key = await deriveAesGcmKey(webCrypto, validPassphrase, salt, ["decrypt"]);
 
   let decryptedBuffer: ArrayBuffer;
   try {

@@ -14,6 +14,7 @@ export {
   isValidAiMetaV02Fields,
   isValidNodeSyncPayload,
   isValidTableJson,
+  isValidUserSettingsSyncPayload,
   isValidWorkspaceSyncPayload,
   type LwwStamp,
   MAX_SYNC_PULL_LIMIT,
@@ -36,6 +37,9 @@ export {
   type SyncPushRequest,
   type SyncPushResponse,
   type SyncSnapshotResponse,
+  type SyncUserSettingsRecord,
   type SyncWorkspaceLinkRecord,
   type SyncWorkspaceRecord,
+  type UserSettingsRow,
+  type UserSettingsSyncInput,
 } from "./protocol.js";

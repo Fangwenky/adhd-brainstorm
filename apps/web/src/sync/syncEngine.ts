@@ -23,6 +23,7 @@ import {
   type StorageAdapter,
   type SyncEntityWriteInput,
 } from "../adapters/storage.js";
+import { TabSyncChannel, type TabSyncMessage } from "./tabSyncChannel.js";
 
 export type SyncEngineState =
   | "idle"
@@ -74,6 +75,16 @@ export type SyncEngineEvent =
       readonly type: "error";
       readonly message: string;
       readonly snapshot: SyncEngineSnapshot;
+    }
+  | {
+      readonly type: "cross_tab_data_changed";
+      readonly source: "local_mutation" | "remote_applied";
+      readonly cursor?: number;
+      readonly snapshot: SyncEngineSnapshot;
+    }
+  | {
+      readonly type: "cross_tab_auth_changed";
+      readonly snapshot: SyncEngineSnapshot;
     };
 
 export type SyncEngineListener = (event: SyncEngineEvent) => void;
@@ -85,6 +96,7 @@ export interface SyncEventTargetLike {
 
 export interface SyncVisibilityDocumentLike extends SyncEventTargetLike {
   readonly visibilityState?: string;
+  readonly hidden?: boolean;
 }
 
 export interface SyncTimerScheduler {
@@ -113,10 +125,13 @@ export interface SyncEngineOptions {
   windowTarget?: SyncEventTargetLike | null;
   documentTarget?: SyncVisibilityDocumentLike | null;
   timers?: SyncTimerScheduler;
+  tabSyncChannel?: TabSyncChannel | null;
+  onCrossTabDataChanged?: (source: "local_mutation" | "remote_applied") => void | Promise<void>;
+  onCrossTabAuthChanged?: () => void | Promise<void>;
 }
 
-const DEFAULT_DEBOUNCE_MS = 500;
-const DEFAULT_POLL_INTERVAL_MS = 30_000;
+export const DEFAULT_DEBOUNCE_MS = 280;
+export const DEFAULT_POLL_INTERVAL_MS = 4_000;
 const DEFAULT_BACKOFF_BASE_MS = 1_000;
 const DEFAULT_BACKOFF_MAX_MS = 30_000;
 
@@ -199,8 +214,17 @@ export class SyncEngine {
   readonly #windowTarget: SyncEventTargetLike | null;
   readonly #documentTarget: SyncVisibilityDocumentLike | null;
   readonly #timers: SyncTimerScheduler;
+  readonly #providedTabSyncChannel?: TabSyncChannel | null;
+  readonly #onCrossTabDataChanged?: (
+    source: "local_mutation" | "remote_applied",
+  ) => void | Promise<void>;
+  readonly #onCrossTabAuthChanged?: () => void | Promise<void>;
 
   readonly #listeners = new Set<SyncEngineListener>();
+
+  #tabSyncChannel: TabSyncChannel | null = null;
+  #ownsTabSyncChannel = false;
+  #tabSyncUnsub: (() => void) | null = null;
 
   #state: SyncEngineState = "idle";
   #cursor = 0;
@@ -274,6 +298,9 @@ export class SyncEngine {
           ? globalThis.document
           : null;
     this.#timers = options.timers ?? defaultTimers();
+    this.#providedTabSyncChannel = options.tabSyncChannel;
+    this.#onCrossTabDataChanged = options.onCrossTabDataChanged;
+    this.#onCrossTabAuthChanged = options.onCrossTabAuthChanged;
 
     this.#onOnlineBound = () => {
       void this.handleOnline();
@@ -287,12 +314,15 @@ export class SyncEngine {
       }
     };
     this.#onVisibilityChangeBound = () => {
-      if (
-        this.#started &&
-        this.#state === "idle" &&
-        this.#isDocumentVisible() &&
-        this.#isOnline()
-      ) {
+      if (!this.#started || this.#stopped) {
+        return;
+      }
+      if (!this.#isDocumentVisible()) {
+        this.#clearPollTimer();
+        return;
+      }
+      this.#syncPollTimer(this.#startEpoch);
+      if (this.#state === "idle" && this.#isOnline()) {
         void this.#requestCycle("pull");
       }
     };
@@ -343,27 +373,16 @@ export class SyncEngine {
       this.#documentTarget.addEventListener("visibilitychange", this.#onVisibilityChangeBound);
     }
 
-    if (this.#pollIntervalMs > 0) {
-      this.#pollTimer = this.#timers.setInterval(() => {
-        if (
-          this.#started &&
-          !this.#stopped &&
-          this.#startEpoch === epoch &&
-          this.#state === "idle" &&
-          this.#isDocumentVisible() &&
-          this.#isOnline()
-        ) {
-          void this.#requestCycle("pull");
-        }
-      }, this.#pollIntervalMs);
-    }
+    this.#attachTabSyncChannel(epoch);
 
     if (!this.#isOnline()) {
       this.#transition("offline");
+      this.#clearPollTimer();
       return;
     }
 
     this.#transition("idle");
+    this.#syncPollTimer(epoch);
     if (this.#pendingOutboxCount > 0) {
       this.#scheduleDebouncedPush();
     }
@@ -379,6 +398,7 @@ export class SyncEngine {
     this.#clearDebounceTimer();
     this.#clearBackoffTimer();
     this.#clearPollTimer();
+    this.#detachTabSyncChannel();
 
     if (this.#activeFetch) {
       this.#activeFetch.reason = "stop";
@@ -447,7 +467,7 @@ export class SyncEngine {
 
   /**
    * Notifies the sync engine that local outbox mutations were persisted to `StorageAdapter`.
-   * Schedules a 500ms debounced Push when online and authenticated.
+   * Schedules a 280ms debounced Push when online and authenticated and broadcasts to sibling tabs.
    */
   async notifyLocalMutation(): Promise<void> {
     const epoch = this.#startEpoch;
@@ -456,6 +476,7 @@ export class SyncEngine {
       return;
     }
     this.#pendingOutboxCount = pending;
+    this.#tabSyncChannel?.broadcast("local_mutation", this.#cursor);
     if (this.#state === "offline" || this.#state === "auth_required") {
       return;
     }
@@ -467,6 +488,13 @@ export class SyncEngine {
       return;
     }
     this.#scheduleDebouncedPush();
+  }
+
+  /**
+   * Broadcasts an authentication state change (e.g. explicit logout) to sibling browser tabs.
+   */
+  broadcastAuthChanged(): void {
+    this.#tabSyncChannel?.broadcast("auth_changed");
   }
 
   /**
@@ -524,6 +552,7 @@ export class SyncEngine {
       this.#backoffAttempt = 0;
       this.#lastError = null;
       this.#transition("idle");
+      this.#syncPollTimer(this.#startEpoch);
     }
     await this.#requestCycle("pull_then_push");
   }
@@ -542,11 +571,13 @@ export class SyncEngine {
     this.#lastError = null;
     if (!this.#isOnline()) {
       this.#transition("offline");
+      this.#clearPollTimer();
       return;
     }
     if (this.#state === "auth_required" || this.#state === "offline" || this.#state === "backoff") {
       this.#transition("idle");
     }
+    this.#syncPollTimer(this.#startEpoch);
     await this.#requestCycle("pull_then_push");
   }
 
@@ -559,6 +590,7 @@ export class SyncEngine {
     }
     this.#clearDebounceTimer();
     this.#clearBackoffTimer();
+    this.#clearPollTimer();
     this.#queuedIntent = null;
     this.#nextRetryAt = null;
     if (this.#activeFetch) {
@@ -591,6 +623,7 @@ export class SyncEngine {
     if (this.#state === "offline" || this.#state === "backoff") {
       this.#transition("idle");
     }
+    this.#syncPollTimer(this.#startEpoch);
     await this.#requestCycle("pull_then_push");
   }
 
@@ -598,7 +631,111 @@ export class SyncEngine {
     if (!this.#documentTarget) {
       return true;
     }
+    if (this.#documentTarget.hidden === true) {
+      return false;
+    }
     return this.#documentTarget.visibilityState !== "hidden";
+  }
+
+  #syncPollTimer(epoch: number): void {
+    const shouldPoll =
+      this.#started &&
+      !this.#stopped &&
+      this.#startEpoch === epoch &&
+      this.#pollIntervalMs > 0 &&
+      this.#isDocumentVisible() &&
+      this.#isOnline() &&
+      this.#state !== "auth_required" &&
+      this.#state !== "offline";
+
+    if (!shouldPoll) {
+      this.#clearPollTimer();
+      return;
+    }
+    if (this.#pollTimer !== null) {
+      return;
+    }
+    this.#pollTimer = this.#timers.setInterval(() => {
+      if (
+        this.#started &&
+        !this.#stopped &&
+        this.#startEpoch === epoch &&
+        this.#state === "idle" &&
+        this.#isDocumentVisible() &&
+        this.#isOnline()
+      ) {
+        void this.#requestCycle("pull");
+      }
+    }, this.#pollIntervalMs);
+  }
+
+  #attachTabSyncChannel(epoch: number): void {
+    this.#detachTabSyncChannel();
+    if (this.#providedTabSyncChannel === null) {
+      return;
+    }
+    if (this.#providedTabSyncChannel !== undefined) {
+      this.#tabSyncChannel = this.#providedTabSyncChannel;
+      this.#ownsTabSyncChannel = false;
+    } else if (this.#windowTarget !== null) {
+      this.#tabSyncChannel = new TabSyncChannel({ now: this.#now });
+      this.#ownsTabSyncChannel = true;
+    } else {
+      return;
+    }
+
+    this.#tabSyncUnsub = this.#tabSyncChannel.subscribe((message: TabSyncMessage) => {
+      if (this.#isStaleEpoch(epoch)) {
+        return;
+      }
+      if (message.type === "auth_changed") {
+        // Never re-broadcast when handling a cross-tab auth_changed notification (zero echo loop).
+        this.#enterAuthRequired(false);
+        this.#emit({
+          type: "cross_tab_auth_changed",
+          snapshot: this.getSnapshot(),
+        });
+        if (this.#onCrossTabAuthChanged) {
+          void Promise.resolve(this.#onCrossTabAuthChanged()).catch((err: unknown) => {
+            console.error("[SyncEngine] Cross-tab auth change handler error:", err);
+          });
+        }
+        return;
+      }
+
+      const source = message.type;
+      void (async () => {
+        await this.#refreshMetaFromStorage(epoch);
+        if (this.#isStaleEpoch(epoch)) {
+          return;
+        }
+        this.#emit({
+          type: "cross_tab_data_changed",
+          source,
+          ...(message.cursor !== undefined ? { cursor: message.cursor } : {}),
+          snapshot: this.getSnapshot(),
+        });
+        if (this.#onCrossTabDataChanged) {
+          try {
+            await this.#onCrossTabDataChanged(source);
+          } catch (err) {
+            console.error("[SyncEngine] Cross-tab data handler error:", err);
+          }
+        }
+      })();
+    });
+  }
+
+  #detachTabSyncChannel(): void {
+    if (this.#tabSyncUnsub) {
+      this.#tabSyncUnsub();
+      this.#tabSyncUnsub = null;
+    }
+    if (this.#tabSyncChannel && this.#ownsTabSyncChannel) {
+      this.#tabSyncChannel.close();
+    }
+    this.#tabSyncChannel = null;
+    this.#ownsTabSyncChannel = false;
   }
 
   #emit(event: SyncEngineEvent): void {
@@ -1040,6 +1177,9 @@ export class SyncEngine {
               continue;
             }
           }
+          if (entry.entity === "user_settings" && containsPlaintextSecretField(entry.record)) {
+            continue;
+          }
           attemptedOpIds.add(entry.opId);
           safeBatch.push(entry);
           ops.push(outboxEntryToSyncOp(entry));
@@ -1161,6 +1301,13 @@ export class SyncEngine {
         snapshot: this.getSnapshot(),
       });
 
+      if (totalAccepted > 0 || totalConflicts > 0) {
+        this.#tabSyncChannel?.broadcast(
+          totalConflicts > 0 ? "remote_applied" : "local_mutation",
+          Math.max(this.#cursor, latestServerSeq),
+        );
+      }
+
       // Planner §2.3: Pushing --> Pulling if serverSeq > localCursor.
       if (latestServerSeq > this.#cursor) {
         const pullOutcome = await this.#runPull(epoch);
@@ -1170,7 +1317,9 @@ export class SyncEngine {
             return;
           }
           this.#pendingOutboxCount = remaining;
-          if (remaining > 0) {
+          // Only re-queue another push immediately when this batch made forward progress
+          // (prevents infinite push-pull loops if server rejects/ignores an op without ack/conflict).
+          if (remaining > 0 && (totalAccepted > 0 || totalConflicts > 0)) {
             this.#queuedIntent = this.#mergeIntent(this.#queuedIntent, "push");
           }
           this.#transition("idle");
@@ -1282,6 +1431,10 @@ export class SyncEngine {
         snapshot: this.getSnapshot(),
       });
 
+      if (appliedCount > 0) {
+        this.#tabSyncChannel?.broadcast("remote_applied", this.#cursor);
+      }
+
       return "ok";
     } catch (err) {
       this.#handleSyncFailure(err, "pull", epoch);
@@ -1349,7 +1502,7 @@ export class SyncEngine {
 
       let snapshotRecordCount = 0;
       for (const entity of SYNC_ENTITY_NAMES) {
-        snapshotRecordCount += json.changes[entity].length;
+        snapshotRecordCount += json.changes[entity]?.length ?? 0;
       }
 
       this.#emit({
@@ -1359,6 +1512,8 @@ export class SyncEngine {
         snapshot: this.getSnapshot(),
       });
 
+      this.#tabSyncChannel?.broadcast("remote_applied", json.headSeq);
+
       return true;
     } catch (err) {
       this.#handleSyncFailure(err, "full_resync", epoch);
@@ -1366,12 +1521,16 @@ export class SyncEngine {
     }
   }
 
-  #enterAuthRequired(): void {
+  #enterAuthRequired(broadcast = true): void {
     this.#clearDebounceTimer();
     this.#clearBackoffTimer();
+    this.#clearPollTimer();
     this.#queuedIntent = null;
     this.#lastError = "Authentication required (HTTP 401).";
     this.#transition("auth_required");
+    if (broadcast) {
+      this.#tabSyncChannel?.broadcast("auth_changed");
+    }
   }
 
   #computeBackoffDelayMs(attempt: number): number {

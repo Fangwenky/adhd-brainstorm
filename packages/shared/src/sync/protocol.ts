@@ -13,7 +13,10 @@ import {
   isKeyPointsSource,
   isStreamUsageStats,
   isTableData,
+  isValidSyncedUserSettings,
+  parseSyncedUserSettingsJson,
   TABLE_BOUNDS,
+  USER_SETTINGS_BOUNDS,
 } from "../schema/domain.js";
 
 export const SYNC_ENTITY_NAMES = [
@@ -22,6 +25,7 @@ export const SYNC_ENTITY_NAMES = [
   "nodes",
   "edges",
   "provider_profiles",
+  "user_settings",
 ] as const;
 
 export type SyncEntityName = (typeof SYNC_ENTITY_NAMES)[number];
@@ -106,12 +110,23 @@ export interface SyncProviderProfileRecord extends SyncMetadataColumns {
   sync_scope: ProviderSyncScope;
 }
 
+export interface SyncUserSettingsRecord extends SyncMetadataColumns {
+  id: string;
+  settings_json: string;
+}
+
+export type UserSettingsRow = SyncUserSettingsRecord;
+
+export type UserSettingsSyncInput = Omit<SyncUserSettingsRecord, keyof SyncMetadataColumns> &
+  Partial<SyncMetadataColumns>;
+
 export type SyncEntityRecord =
   | SyncWorkspaceRecord
   | SyncWorkspaceLinkRecord
   | SyncNodeRecord
   | SyncEdgeRecord
-  | SyncProviderProfileRecord;
+  | SyncProviderProfileRecord
+  | SyncUserSettingsRecord;
 
 export interface SyncEntityRecordMap {
   workspaces: SyncWorkspaceRecord;
@@ -119,6 +134,7 @@ export interface SyncEntityRecordMap {
   nodes: SyncNodeRecord;
   edges: SyncEdgeRecord;
   provider_profiles: SyncProviderProfileRecord;
+  user_settings: SyncUserSettingsRecord;
 }
 
 export interface SyncEntityChanges {
@@ -127,6 +143,7 @@ export interface SyncEntityChanges {
   nodes: SyncNodeRecord[];
   edges: SyncEdgeRecord[];
   provider_profiles: SyncProviderProfileRecord[];
+  user_settings?: SyncUserSettingsRecord[];
 }
 
 export interface SyncOp<E extends SyncEntityName = SyncEntityName> {
@@ -468,6 +485,57 @@ export function isValidNodeSyncPayload(record: unknown): boolean {
   return true;
 }
 
+const FORBIDDEN_OBJECT_KEYS: ReadonlySet<string> = new Set([
+  "__proto__",
+  "constructor",
+  "prototype",
+]);
+
+export function isValidUserSettingsSyncPayload(record: unknown, isTombstone = false): boolean {
+  if (!isPlainRecord(record)) {
+    return false;
+  }
+  for (const key of Object.keys(record)) {
+    if (FORBIDDEN_OBJECT_KEYS.has(key)) {
+      return false;
+    }
+  }
+  if (containsPlaintextSecretField(record)) {
+    return false;
+  }
+
+  const hasSettingsJson = "settings_json" in record && record.settings_json !== undefined;
+  const hasSettingsObj = "settings" in record && record.settings !== undefined;
+
+  if (!hasSettingsJson && !hasSettingsObj) {
+    return isTombstone;
+  }
+
+  if (hasSettingsJson) {
+    if (parseSyncedUserSettingsJson(record.settings_json) === null) {
+      return false;
+    }
+  }
+  if (hasSettingsObj) {
+    if (!isValidSyncedUserSettings(record.settings)) {
+      return false;
+    }
+    try {
+      const serialized = JSON.stringify(record.settings);
+      if (
+        typeof serialized !== "string" ||
+        serialized.length > USER_SETTINGS_BOUNDS.maxJsonBytes ||
+        utf8Encoder.encode(serialized).byteLength > USER_SETTINGS_BOUNDS.maxJsonBytes
+      ) {
+        return false;
+      }
+    } catch {
+      return false;
+    }
+  }
+  return true;
+}
+
 export function isSyncOp(value: unknown): value is SyncOp {
   if (!isPlainRecord(value)) {
     return false;
@@ -490,6 +558,12 @@ export function isSyncOp(value: unknown): value is SyncOp {
     return false;
   }
   if (value.entity === "provider_profiles" && !isCloudSafeProviderProfilePayload(value.record)) {
+    return false;
+  }
+  if (
+    value.entity === "user_settings" &&
+    !isValidUserSettingsSyncPayload(value.record, value.deletedAt !== null)
+  ) {
     return false;
   }
   return true;
@@ -520,7 +594,8 @@ function isSyncEntityChanges(value: unknown): value is SyncEntityChanges {
     Array.isArray(value.workspace_links) &&
     Array.isArray(value.nodes) &&
     Array.isArray(value.edges) &&
-    Array.isArray(value.provider_profiles)
+    Array.isArray(value.provider_profiles) &&
+    (value.user_settings === undefined || Array.isArray(value.user_settings))
   );
 }
 

@@ -32,6 +32,7 @@ import {
   shouldApplyRemoteRecord,
   shouldClearOutboxOnRemoteRecord,
   shouldOverlayOutboxOnSnapshot,
+  type VaultKeyRecord,
 } from "./storage.js";
 
 export interface MemoryStorageOptions {
@@ -47,6 +48,7 @@ export interface MemoryStorageOptions {
 export class MemoryStorage implements StorageAdapter {
   readonly #entities: { [E in SyncEntityName]: Map<string, SyncEntityRecordMap[E]> };
   readonly #localSecrets = new Map<string, LocalSecretRecord>();
+  readonly #vaultKeys = new Map<string, VaultKeyRecord>();
   readonly #outbox = new Map<string, OutboxEntry>();
   readonly #now: () => number;
   #syncMeta: SyncMetaState;
@@ -60,6 +62,7 @@ export class MemoryStorage implements StorageAdapter {
       nodes: new Map(),
       edges: new Map(),
       provider_profiles: new Map(),
+      user_settings: new Map(),
     };
   }
 
@@ -220,6 +223,22 @@ export class MemoryStorage implements StorageAdapter {
 
   async listLocalSecretProfileIds(): Promise<string[]> {
     return Array.from(this.#localSecrets.keys()).sort();
+  }
+
+  async getVaultKey(id: string): Promise<VaultKeyRecord | null> {
+    return this.#vaultKeys.get(id) ?? null;
+  }
+
+  async putVaultKey(record: VaultKeyRecord): Promise<void> {
+    this.#vaultKeys.set(record.id, { ...record });
+  }
+
+  async deleteVaultKey(id: string): Promise<void> {
+    this.#vaultKeys.delete(id);
+  }
+
+  async clearVaultKeys(): Promise<void> {
+    this.#vaultKeys.clear();
   }
 
   async getSyncMeta(): Promise<SyncMetaState> {
@@ -388,9 +407,12 @@ export class MemoryStorage implements StorageAdapter {
       .map((profile) => ({ ...profile }));
 
     for (const entity of SYNC_ENTITY_NAMES) {
+      const records = changes[entity] as SyncEntityRecord[] | undefined;
+      if (records === undefined) {
+        continue;
+      }
       const table = this.#entities[entity] as Map<string, SyncEntityRecord>;
       table.clear();
-      const records = changes[entity] as SyncEntityRecord[];
       for (const record of records) {
         table.set(
           record.id,

@@ -1,11 +1,18 @@
-import type {
-  SyncPullResponse,
-  SyncPushResponse,
-  SyncSnapshotResponse,
+import {
+  DEFAULT_USER_SETTINGS_ID,
+  type SyncPullResponse,
+  type SyncPushResponse,
+  type SyncSnapshotResponse,
 } from "@adhd-brainstorm/shared";
 import { afterEach, describe, expect, it } from "vitest";
 import { type Bindings, createApp } from "./app.js";
-import { createTestD1Database, type TestD1Handle, V02_MIGRATION_SQL } from "./test/sqlite-d1.js";
+import { hashPassword } from "./auth.js";
+import {
+  createTestD1Database,
+  type TestD1Handle,
+  V02_MIGRATION_SQL,
+  V03_MIGRATION_SQL,
+} from "./test/sqlite-d1.js";
 
 describe("Cloudflare D1 0002_v02_schema.sql lossless migration & v0.2 sync compatibility", () => {
   const handles: TestD1Handle[] = [];
@@ -775,5 +782,747 @@ describe("Cloudflare D1 0002_v02_schema.sql lossless migration & v0.2 sync compa
     expect(updatedNode?.kind).toBe("table");
     expect(updatedNode?.is_root).toBe(1);
     expect(updatedNode?.table_json).toBe(existingTableJson);
+  });
+});
+
+describe("Cloudflare D1 0003_v03_sync_settings.sql 3-generation lossless migration & v0.3 auth/sync", () => {
+  const handles: TestD1Handle[] = [];
+
+  afterEach(() => {
+    while (handles.length > 0) {
+      handles.pop()?.close();
+    }
+  });
+
+  it("0003 migration has zero BEGIN/COMMIT statements and never touches existing tables, meta, or sync_state", () => {
+    const sqlWithoutComments = V03_MIGRATION_SQL.replace(/--[^\n]*/g, "");
+    expect(sqlWithoutComments).not.toMatch(/\bBEGIN\b/i);
+    expect(sqlWithoutComments).not.toMatch(/\bCOMMIT\b/i);
+    expect(sqlWithoutComments).not.toMatch(/\bROLLBACK\b/i);
+    expect(sqlWithoutComments).not.toMatch(
+      /\b(ALTER|DROP|UPDATE|DELETE|INSERT)\b[^;]*\b(meta|sync_state|workspaces|workspace_links|nodes|edges|provider_profiles|sync_ops_seen)\b/i,
+    );
+  });
+
+  it("migrates 0001 -> 0002 -> 0003 losslessly with legacy password-only login, username binding, user_settings sync, pull headSeq short-circuit, and atomic change-password re-encryption", async () => {
+    // 1. Seed realistic v0.1 production state (real PBKDF2 hash WITHOUT auth_username, last_seq=42)
+    const handle = createTestD1Database({ schemaVersion: "v0.1" });
+    handles.push(handle);
+    const { sqlite, db } = handle;
+
+    const legacyPassword = "prod-legacy-master-password";
+    const legacyPasswordHash = await hashPassword(legacyPassword);
+    sqlite
+      .prepare("INSERT INTO meta (key, value, updated_at) VALUES (?, ?, ?)")
+      .run("auth_password_hash", legacyPasswordHash, 1_700_000_000_000);
+    sqlite
+      .prepare("INSERT INTO meta (key, value, updated_at) VALUES (?, ?, ?)")
+      .run("auth_token_version", "1", 1_700_000_000_000);
+    sqlite.prepare("UPDATE sync_state SET last_seq = 42, min_valid_seq = 5 WHERE id = 1").run();
+
+    sqlite
+      .prepare(
+        `INSERT INTO workspaces (
+          id, title, summary, x, y, theme_token, pinned, viewport_json,
+          created_at, updated_at, deleted_at, client_rev, client_id, seq
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        "ws-v01-legacy",
+        "v0.1 原生画布",
+        "跨三代迁移不丢数据",
+        40,
+        60,
+        "paper",
+        1,
+        '{"x":0,"y":0,"zoom":1}',
+        1_000,
+        2_000,
+        null,
+        2,
+        "client-v01",
+        10,
+      );
+
+    sqlite
+      .prepare(
+        `INSERT INTO nodes (
+          id, workspace_id, kind, parent_id, x, y, width, height,
+          title, prompt, content, summary, source_selection_json,
+          timeline_json, ai_meta_json, collapsed,
+          created_at, updated_at, deleted_at, client_rev, client_id, seq
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        "node-v01-note",
+        "ws-v01-legacy",
+        "note",
+        null,
+        10,
+        20,
+        340,
+        null,
+        "三代保留笔记",
+        "",
+        "v0.1 原始正文",
+        "v0.1 原始正文",
+        null,
+        null,
+        null,
+        0,
+        1_100,
+        2_100,
+        null,
+        1,
+        "client-v01",
+        11,
+      );
+
+    sqlite
+      .prepare(
+        `INSERT INTO edges (
+          id, workspace_id, source_node_id, target_node_id, kind, label,
+          created_at, updated_at, deleted_at, client_rev, client_id, seq
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        "edge-v01-1",
+        "ws-v01-legacy",
+        "node-v01-note",
+        "node-v02-table",
+        "cross_link",
+        "跨代关联",
+        1_200,
+        2_200,
+        null,
+        1,
+        "client-v01",
+        12,
+      );
+
+    sqlite
+      .prepare(
+        `INSERT INTO provider_profiles (
+          id, name, adapter_kind, base_url, default_model, config_json,
+          encrypted_secret, sync_scope, created_at, updated_at, deleted_at,
+          client_rev, client_id, seq
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        "prof-v01-cloud",
+        "OpenAI Legacy",
+        "openai_compat",
+        "https://api.openai.com/v1",
+        "gpt-4o-mini",
+        "{}",
+        null,
+        "cloud",
+        1_300,
+        2_300,
+        null,
+        1,
+        "client-v01",
+        13,
+      );
+
+    // 2. Apply 0002_v02_schema.sql and insert v0.2 table + is_root + default_card_kind data
+    sqlite.exec(V02_MIGRATION_SQL);
+    sqlite
+      .prepare("UPDATE workspaces SET default_card_kind = 'table' WHERE id = 'ws-v01-legacy'")
+      .run();
+    const v02TableJson = JSON.stringify({
+      columns: [
+        { id: "c1", label: "阶段" },
+        { id: "c2", label: "状态" },
+      ],
+      rows: [{ id: "r1", cells: { c1: "v0.2", c2: "已上线" } }],
+    });
+    sqlite
+      .prepare(
+        `INSERT INTO nodes (
+          id, workspace_id, kind, parent_id, x, y, width, height,
+          title, prompt, content, summary, source_selection_json,
+          timeline_json, ai_meta_json, table_json, is_root, collapsed,
+          created_at, updated_at, deleted_at, client_rev, client_id, seq
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        "node-v02-table",
+        "ws-v01-legacy",
+        "table",
+        null,
+        240,
+        80,
+        460,
+        null,
+        "v0.2 表格卡",
+        "",
+        "",
+        "2 列 × 1 行",
+        null,
+        null,
+        null,
+        v02TableJson,
+        1,
+        0,
+        3_000,
+        3_000,
+        null,
+        1,
+        "client-v02",
+        42,
+      );
+
+    // 3. Apply 0003_v03_sync_settings.sql verbatim and assert 0 rows lost + meta/sync_state intact
+    sqlite.exec(V03_MIGRATION_SQL);
+
+    expect(
+      (
+        sqlite.prepare("SELECT value FROM meta WHERE key = 'auth_password_hash'").get() as {
+          value: string;
+        }
+      ).value,
+    ).toBe(legacyPasswordHash);
+    expect(
+      sqlite.prepare("SELECT last_seq, min_valid_seq FROM sync_state WHERE id = 1").get(),
+    ).toEqual({ last_seq: 42, min_valid_seq: 5 });
+    expect((sqlite.prepare("SELECT COUNT(*) AS c FROM workspaces").get() as { c: number }).c).toBe(
+      1,
+    );
+    expect((sqlite.prepare("SELECT COUNT(*) AS c FROM nodes").get() as { c: number }).c).toBe(2);
+    expect((sqlite.prepare("SELECT COUNT(*) AS c FROM edges").get() as { c: number }).c).toBe(1);
+    expect(
+      (sqlite.prepare("SELECT COUNT(*) AS c FROM provider_profiles").get() as { c: number }).c,
+    ).toBe(1);
+
+    let clock = 1_700_000_500_000;
+    const app = createApp({ now: () => clock });
+    const env: Bindings = {
+      DB: db,
+      ALLOWED_ORIGINS: "tauri://localhost",
+    };
+
+    // 4. Unauthenticated /api/auth/status must NOT enumerate username or vaultSalt
+    const unauthedStatus = await app.request("https://worker.example/api/auth/status", {}, env);
+    expect(unauthedStatus.status).toBe(200);
+    expect(await unauthedStatus.json()).toEqual({
+      initialized: true,
+      authenticated: false,
+      hasEnvPassword: false,
+      hasUsername: false,
+      username: null,
+      vaultSalt: null,
+    });
+
+    // 5. Legacy password-only login succeeds 200 OK and lazily creates & returns vaultSalt
+    const legacyLogin = await app.request(
+      "https://worker.example/api/auth/login",
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ password: legacyPassword, client: "desktop" }),
+      },
+      env,
+    );
+    expect(legacyLogin.status).toBe(200);
+    const legacyLoginBody = (await legacyLogin.json()) as {
+      ok: boolean;
+      token: string;
+      hasUsername: boolean;
+      username: string | null;
+      vaultSalt: string;
+    };
+    expect(legacyLoginBody.ok).toBe(true);
+    expect(legacyLoginBody.hasUsername).toBe(false);
+    expect(legacyLoginBody.username).toBeNull();
+    expect(legacyLoginBody.vaultSalt).toBeTruthy();
+
+    const authHeaders = {
+      "content-type": "application/json",
+      authorization: `Bearer ${legacyLoginBody.token}`,
+    };
+
+    // Authenticated status returns the persisted vaultSalt
+    const authedStatus = await app.request(
+      "https://worker.example/api/auth/status",
+      { headers: { authorization: `Bearer ${legacyLoginBody.token}` } },
+      env,
+    );
+    expect(await authedStatus.json()).toEqual({
+      initialized: true,
+      authenticated: true,
+      hasEnvPassword: false,
+      hasUsername: false,
+      username: null,
+      vaultSalt: legacyLoginBody.vaultSalt,
+    });
+
+    // 6. Bind username on legacy DB (authenticated session alone suffices for first-time binding)
+    const badUsernameRes = await app.request(
+      "https://worker.example/api/auth/set-username",
+      {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({ username: "bad user with spaces" }),
+      },
+      env,
+    );
+    expect(badUsernameRes.status).toBe(400);
+
+    const bindUsernameRes = await app.request(
+      "https://worker.example/api/auth/set-username",
+      {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({ username: "  FangOwner  " }),
+      },
+      env,
+    );
+    expect(bindUsernameRes.status).toBe(200);
+    expect(await bindUsernameRes.json()).toEqual({
+      ok: true,
+      hasUsername: true,
+      username: "FangOwner",
+    });
+
+    // Unauthenticated status now reports hasUsername: true, STILL without leaking username or vaultSalt!
+    const unauthedAfterBind = await app.request("https://worker.example/api/auth/status", {}, env);
+    expect(await unauthedAfterBind.json()).toEqual({
+      initialized: true,
+      authenticated: false,
+      hasEnvPassword: false,
+      hasUsername: true,
+      username: null,
+      vaultSalt: null,
+    });
+
+    // Subsequent login requires BOTH username (case-insensitive) and password; uniform 401 & 429 lockout
+    const missingUserLogin = await app.request(
+      "https://worker.example/api/auth/login",
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ password: legacyPassword }),
+      },
+      env,
+    );
+    expect(missingUserLogin.status).toBe(401);
+    const wrongUserBody = (await missingUserLogin.json()) as { error: string };
+    expect(wrongUserBody.error).toBe("Invalid username or password");
+
+    const wrongPassLogin = await app.request(
+      "https://worker.example/api/auth/login",
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ username: "fangowner", password: "wrong-password" }),
+      },
+      env,
+    );
+    expect(wrongPassLogin.status).toBe(401);
+    expect((await wrongPassLogin.json()) as { error: string }).toEqual(wrongUserBody);
+
+    // 3 more failures -> 5th consecutive failure triggers 429 lockout
+    for (let i = 0; i < 2; i += 1) {
+      const r = await app.request(
+        "https://worker.example/api/auth/login",
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ username: "wrong-user", password: legacyPassword }),
+        },
+        env,
+      );
+      expect(r.status).toBe(401);
+    }
+    const fifthFailure = await app.request(
+      "https://worker.example/api/auth/login",
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ username: "wrong-user", password: legacyPassword }),
+      },
+      env,
+    );
+    expect(fifthFailure.status).toBe(429);
+
+    // Advance past 60s lockout and verify case-insensitive trimmed username + password succeeds
+    clock += 61_000;
+    const goodUserLogin = await app.request(
+      "https://worker.example/api/auth/login",
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          username: "  fangowner ",
+          password: legacyPassword,
+          client: "desktop",
+        }),
+      },
+      env,
+    );
+    expect(goodUserLogin.status).toBe(200);
+    const goodLoginBody = (await goodUserLogin.json()) as {
+      ok: boolean;
+      token: string;
+      hasUsername: boolean;
+      username: string;
+      vaultSalt: string;
+    };
+    expect(goodLoginBody.username).toBe("FangOwner");
+    expect(goodLoginBody.vaultSalt).toBe(legacyLoginBody.vaultSalt);
+
+    // Changing an already-set username requires currentPassword
+    const changeUsernameNoPass = await app.request(
+      "https://worker.example/api/auth/set-username",
+      {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({ username: "new_owner" }),
+      },
+      env,
+    );
+    expect(changeUsernameNoPass.status).toBe(400);
+
+    const changeUsernameWrongPass = await app.request(
+      "https://worker.example/api/auth/set-username",
+      {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({ username: "new_owner", currentPassword: "nope" }),
+      },
+      env,
+    );
+    expect(changeUsernameWrongPass.status).toBe(401);
+
+    // Env-managed OWNER_USERNAME rejects set-username with 400
+    const envManagedUserRes = await app.request(
+      "https://worker.example/api/auth/set-username",
+      {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({ username: "new_owner", currentPassword: legacyPassword }),
+      },
+      { ...env, OWNER_USERNAME: "env_admin" },
+    );
+    expect(envManagedUserRes.status).toBe(400);
+
+    // 7. user_settings round-trip through /api/sync/{push,pull,snapshot} + fail-closed rejections
+    const validSettings = {
+      theme: "star",
+      enablePromptCache: false,
+      defaultNewWorkspaceCardKind: "note",
+      motionPreference: "reduced",
+      atlasFloatEnabled: false,
+      defaultProfileId: "prof-v01-cloud",
+    };
+
+    // Reject plaintext secret key and prototype pollution key in user_settings
+    for (const badSettingsJson of [
+      JSON.stringify({ ...validSettings, apiKey: "sk-leaked-in-settings" }),
+      `{"theme":"paper","enablePromptCache":true,"defaultNewWorkspaceCardKind":"note","motionPreference":"system","atlasFloatEnabled":true,"defaultProfileId":null,"__proto__":{"polluted":true}}`,
+    ]) {
+      const badSettingsPush = await app.request(
+        "https://worker.example/api/sync/push",
+        {
+          method: "POST",
+          headers: authHeaders,
+          body: JSON.stringify({
+            clientId: "client-v03",
+            ops: [
+              {
+                opId: `op-bad-settings-${badSettingsJson.length}`,
+                entity: "user_settings",
+                id: DEFAULT_USER_SETTINGS_ID,
+                record: { settings_json: badSettingsJson },
+                updatedAt: 50_000,
+                clientRev: 1,
+                deletedAt: null,
+              },
+            ],
+          }),
+        },
+        env,
+      );
+      expect(badSettingsPush.status).toBe(400);
+    }
+
+    // Push valid user_settings + a v2 encrypted secret on prof-v01-cloud
+    const initialV2Envelope = JSON.stringify({
+      v: 2,
+      salt: legacyLoginBody.vaultSalt,
+      iv: "MTIzNDU2Nzg5MDEy",
+      ct: "Y2lwaGVydGV4dDEyMzQ1Njc4OTAxMjM0NTY=",
+    });
+
+    const pushV03Res = await app.request(
+      "https://worker.example/api/sync/push",
+      {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({
+          clientId: "client-v03",
+          ops: [
+            {
+              opId: "op-v03-settings-1",
+              entity: "user_settings",
+              id: DEFAULT_USER_SETTINGS_ID,
+              record: { settings_json: JSON.stringify(validSettings) },
+              updatedAt: 50_001,
+              clientRev: 1,
+              deletedAt: null,
+            },
+            {
+              opId: "op-v03-prof-v2",
+              entity: "provider_profiles",
+              id: "prof-v01-cloud",
+              record: {
+                name: "OpenAI Legacy",
+                adapter_kind: "openai_compat",
+                base_url: "https://api.openai.com/v1",
+                default_model: "gpt-4o-mini",
+                config_json: "{}",
+                encrypted_secret: initialV2Envelope,
+                sync_scope: "cloud",
+              },
+              updatedAt: 50_002,
+              clientRev: 2,
+              deletedAt: null,
+            },
+          ],
+        }),
+      },
+      env,
+    );
+    expect(pushV03Res.status).toBe(200);
+    const pushV03Body = (await pushV03Res.json()) as SyncPushResponse;
+    expect(pushV03Body.accepted).toHaveLength(2);
+    expect(pushV03Body.serverSeq).toBe(44);
+
+    // Pull & Snapshot return user_settings cleanly
+    const pullSettingsRes = await app.request(
+      "https://worker.example/api/sync/pull?cursor=42&limit=50",
+      { headers: authHeaders },
+      env,
+    );
+    expect(pullSettingsRes.status).toBe(200);
+    const pullSettingsBody = (await pullSettingsRes.json()) as SyncPullResponse;
+    expect(pullSettingsBody.headSeq).toBe(44);
+    expect(pullSettingsBody.changes.user_settings).toHaveLength(1);
+    expect(JSON.parse(pullSettingsBody.changes.user_settings?.[0]?.settings_json ?? "{}")).toEqual(
+      validSettings,
+    );
+
+    const snapV03Res = await app.request(
+      "https://worker.example/api/sync/snapshot",
+      { headers: authHeaders },
+      env,
+    );
+    expect(snapV03Res.status).toBe(200);
+    const snapV03Body = (await snapV03Res.json()) as SyncSnapshotResponse;
+    expect(snapV03Body.changes.user_settings).toHaveLength(1);
+    expect(snapV03Body.changes.workspaces.map((w) => w.id)).toContain("ws-v01-legacy");
+    expect(snapV03Body.changes.nodes.map((n) => n.id)).toEqual(
+      expect.arrayContaining(["node-v01-note", "node-v02-table"]),
+    );
+
+    // 8. Verify GET /api/sync/pull with cursor >= headSeq short-circuits via single-row sync_state query!
+    const originalPrepare = db.prepare.bind(db);
+    const originalBatch = db.batch.bind(db);
+    const recordedSqls: string[] = [];
+    let batchCalls = 0;
+    const instrumentedDb = {
+      ...db,
+      prepare(sql: string) {
+        recordedSqls.push(sql);
+        return originalPrepare(sql);
+      },
+      batch(stmts: D1PreparedStatement[]) {
+        batchCalls += 1;
+        return originalBatch(stmts);
+      },
+    } as unknown as D1Database;
+
+    const shortCircuitPull = await app.request(
+      "https://worker.example/api/sync/pull?cursor=44&limit=50",
+      { headers: authHeaders },
+      { ...env, DB: instrumentedDb },
+    );
+    expect(shortCircuitPull.status).toBe(200);
+    const shortCircuitBody = (await shortCircuitPull.json()) as SyncPullResponse;
+    expect(shortCircuitBody).toEqual({
+      headSeq: 44,
+      nextCursor: 44,
+      hasMore: false,
+      changes: {
+        workspaces: [],
+        workspace_links: [],
+        nodes: [],
+        edges: [],
+        provider_profiles: [],
+        user_settings: [],
+      },
+    });
+    expect(batchCalls).toBe(0);
+    const entityTablePattern =
+      /\bFROM\s+(workspaces|workspace_links|nodes|edges|provider_profiles|user_settings)\b/i;
+    expect(recordedSqls.some((sql) => entityTablePattern.test(sql))).toBe(false);
+    expect(recordedSqls.some((sql) => /FROM\s+sync_state\b/i.test(sql))).toBe(true);
+
+    // 9. POST /api/auth/change-password fail-closed rejections leave hash, salt, token_version, and ciphertexts UNTOUCHED
+    const nextSaltBytes = new Uint8Array(32).fill(7);
+    const nextVaultSalt = btoa(String.fromCharCode(...nextSaltBytes));
+    const wrongSaltBytes = new Uint8Array(32).fill(9);
+    const wrongVaultSalt = btoa(String.fromCharCode(...wrongSaltBytes));
+
+    // 9a. Reject plaintext secret stuffed in reencryptedSecrets
+    const badPlaintextChange = await app.request(
+      "https://worker.example/api/auth/change-password",
+      {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({
+          currentPassword: legacyPassword,
+          newPassword: "brand-new-v03-password",
+          newVaultSalt: nextVaultSalt,
+          reencryptedSecrets: [{ profileId: "prof-v01-cloud", encryptedSecret: "sk-plaintext" }],
+        }),
+      },
+      env,
+    );
+    expect(badPlaintextChange.status).toBe(400);
+
+    // 9b. Reject salt mismatch inside v2 envelope
+    const badSaltChange = await app.request(
+      "https://worker.example/api/auth/change-password",
+      {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({
+          currentPassword: legacyPassword,
+          newPassword: "brand-new-v03-password",
+          newVaultSalt: nextVaultSalt,
+          reencryptedSecrets: [
+            {
+              profileId: "prof-v01-cloud",
+              encryptedSecret: JSON.stringify({
+                v: 2,
+                salt: wrongVaultSalt,
+                iv: "MTIzNDU2Nzg5MDEy",
+                ct: "bmV3Y2lwaGVydGV4dDEyMzQ1Njc4OTAxMjM=",
+              }),
+            },
+          ],
+        }),
+      },
+      env,
+    );
+    expect(badSaltChange.status).toBe(400);
+
+    // 9c. Reject omitting active v2 profile when rotating password
+    const missingProfileChange = await app.request(
+      "https://worker.example/api/auth/change-password",
+      {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({
+          currentPassword: legacyPassword,
+          newPassword: "brand-new-v03-password",
+          newVaultSalt: nextVaultSalt,
+          reencryptedSecrets: [],
+        }),
+      },
+      env,
+    );
+    expect(missingProfileChange.status).toBe(400);
+
+    // Assert old hash, vaultSalt, token_version, and ciphertext are 100% untouched after all 3 rejected attempts
+    expect(
+      (
+        sqlite.prepare("SELECT value FROM meta WHERE key = 'auth_password_hash'").get() as {
+          value: string;
+        }
+      ).value,
+    ).toBe(legacyPasswordHash);
+    expect(
+      (
+        sqlite.prepare("SELECT value FROM meta WHERE key = 'auth_vault_salt'").get() as {
+          value: string;
+        }
+      ).value,
+    ).toBe(legacyLoginBody.vaultSalt);
+    expect(
+      (
+        sqlite.prepare("SELECT value FROM meta WHERE key = 'auth_token_version'").get() as {
+          value: string;
+        }
+      ).value,
+    ).toBe("1");
+    expect(
+      (
+        sqlite
+          .prepare("SELECT encrypted_secret FROM provider_profiles WHERE id = 'prof-v01-cloud'")
+          .get() as { encrypted_secret: string }
+      ).encrypted_secret,
+    ).toBe(initialV2Envelope);
+
+    // 10. Valid atomic POST /api/auth/change-password rotates password + salt + token_version + re-encrypted profiles
+    const rotatedV2Envelope = JSON.stringify({
+      v: 2,
+      salt: nextVaultSalt,
+      iv: "OTg3NjU0MzIxMDk4",
+      ct: "cm90YXRlZGNpcGhlcnRleHQxMjM0NTY3ODkw",
+    });
+
+    const atomicChangeRes = await app.request(
+      "https://worker.example/api/auth/change-password",
+      {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({
+          currentPassword: legacyPassword,
+          newPassword: "brand-new-v03-password",
+          newVaultSalt: nextVaultSalt,
+          reencryptedSecrets: [{ profileId: "prof-v01-cloud", encryptedSecret: rotatedV2Envelope }],
+          client: "desktop",
+        }),
+      },
+      env,
+    );
+    expect(atomicChangeRes.status).toBe(200);
+    const atomicChangeBody = (await atomicChangeRes.json()) as {
+      ok: boolean;
+      token: string;
+      vaultSalt: string;
+      reencryptedCount: number;
+      serverSeq: number;
+    };
+    expect(atomicChangeBody.ok).toBe(true);
+    expect(atomicChangeBody.vaultSalt).toBe(nextVaultSalt);
+    expect(atomicChangeBody.reencryptedCount).toBe(1);
+    expect(atomicChangeBody.serverSeq).toBe(45);
+
+    // Old token immediately returns 401!
+    const oldTokenPull = await app.request(
+      "https://worker.example/api/sync/pull?cursor=44&limit=50",
+      { headers: authHeaders },
+      env,
+    );
+    expect(oldTokenPull.status).toBe(401);
+
+    // Another device with fresh token pulls the re-encrypted provider_profile at bumped seq=45!
+    const rotatedPull = await app.request(
+      "https://worker.example/api/sync/pull?cursor=44&limit=50",
+      { headers: { authorization: `Bearer ${atomicChangeBody.token}` } },
+      env,
+    );
+    expect(rotatedPull.status).toBe(200);
+    const rotatedPullBody = (await rotatedPull.json()) as SyncPullResponse;
+    expect(rotatedPullBody.headSeq).toBe(45);
+    const pulledRotatedProfile = rotatedPullBody.changes.provider_profiles.find(
+      (p) => p.id === "prof-v01-cloud",
+    );
+    expect(pulledRotatedProfile?.encrypted_secret).toBe(rotatedV2Envelope);
+    expect(pulledRotatedProfile?.seq).toBe(45);
   });
 });

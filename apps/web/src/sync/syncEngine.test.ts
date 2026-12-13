@@ -11,7 +11,17 @@ import { IndexedDBStorage } from "../adapters/indexedDbStorage.js";
 import { MemoryStorage } from "../adapters/memoryStorage.js";
 import { StorageSecurityError } from "../adapters/storage.js";
 import { encryptSecret } from "../crypto/secretVault.js";
-import { SyncEngine, type SyncEngineState } from "./syncEngine.js";
+import {
+  DEFAULT_DEBOUNCE_MS,
+  DEFAULT_POLL_INTERVAL_MS,
+  SyncEngine,
+  type SyncEngineState,
+} from "./syncEngine.js";
+import {
+  type BroadcastChannelFactory,
+  type BroadcastChannelLike,
+  TabSyncChannel,
+} from "./tabSyncChannel.js";
 
 function makeNodeInput(
   id: string,
@@ -266,6 +276,8 @@ describe("StorageAdapter outbox & provider security invariants", () => {
       "nodes",
       "provider_profiles",
       "sync_meta",
+      "user_settings",
+      "vault_keys",
       "workspace_links",
       "workspaces",
     ]);
@@ -1560,5 +1572,424 @@ describe("SyncEngine state machine", () => {
     expect(restartEngine.getState()).toBe("offline");
     expect(restartFetchCalls).toBe(0);
     restartEngine.stop();
+  });
+
+  it("upgrades IndexedDBStorage from v1 to v2 losslessly (creates user_settings & vault_keys without touching existing v1 records)", async () => {
+    // Pre-populate a v1 IndexedDB layout with existing records across v1 object stores
+    const storeMaps = new Map<string, Map<string, unknown>>([
+      [
+        "workspaces",
+        new Map([
+          [
+            "ws-v1",
+            {
+              id: "ws-v1",
+              title: "Legacy V1 Canvas",
+              summary: "Must survive v2 upgrade",
+              x: 0,
+              y: 0,
+              theme_token: "paper",
+              pinned: 0,
+              viewport_json: '{"x":0,"y":0,"zoom":1}',
+              created_at: 100,
+              updated_at: 200,
+              deleted_at: null,
+              client_rev: 1,
+              client_id: "c-v1",
+              seq: 3,
+            },
+          ],
+        ]),
+      ],
+      ["workspace_links", new Map()],
+      [
+        "nodes",
+        new Map([
+          [
+            "n-v1",
+            makeNodeInput("n-v1", {
+              workspace_id: "ws-v1",
+              content: "Preserved v1 node content",
+              created_at: 110,
+              updated_at: 210,
+              deleted_at: null,
+              client_rev: 2,
+              client_id: "c-v1",
+              seq: 4,
+            }),
+          ],
+        ]),
+      ],
+      ["edges", new Map()],
+      ["provider_profiles", new Map()],
+      [
+        "local_secrets",
+        new Map([["prof-1", { profileId: "prof-1", secret: "sk-v1-local", updatedAt: 120 }]]),
+      ],
+      [
+        "sync_meta",
+        new Map([
+          [
+            "singleton",
+            {
+              key: "singleton",
+              value: {
+                clientId: "c-v1",
+                cursor: 4,
+                lastSyncAt: 300,
+                lastPushAt: 300,
+                lastPullAt: 300,
+              },
+            },
+          ],
+        ]),
+      ],
+      ["local_outbox", new Map()],
+    ]);
+
+    let openedVersion = 0;
+    const newlyCreatedStores: string[] = [];
+    const clearedStores: string[] = [];
+
+    const v1ToV2Factory = {
+      open: (_name: string, version: number) => {
+        openedVersion = version;
+        const openReq: Record<string, unknown> = {};
+        queueMicrotask(() => {
+          const db = {
+            objectStoreNames: {
+              contains: (storeName: string) => storeMaps.has(storeName),
+            },
+            createObjectStore: (storeName: string) => {
+              newlyCreatedStores.push(storeName);
+              storeMaps.set(storeName, new Map());
+              return { createIndex: () => {} };
+            },
+            transaction: (storeNames: string[]) => {
+              const tx: Record<string, unknown> = {};
+              let pendingOps = 0;
+              const scheduleComplete = () => {
+                if (pendingOps === 0) {
+                  setTimeout(() => (tx.oncomplete as (() => void) | undefined)?.(), 0);
+                }
+              };
+              const wrapReq = <T>(result: T) => {
+                pendingOps += 1;
+                const req: Record<string, unknown> = { result };
+                queueMicrotask(() => {
+                  (req.onsuccess as (() => void) | undefined)?.();
+                  pendingOps -= 1;
+                  scheduleComplete();
+                });
+                return req as unknown as IDBRequest<T>;
+              };
+              tx.abort = () => {};
+              tx.objectStore = (name: string) => {
+                if (!storeNames.includes(name)) {
+                  throw new Error(`Store ${name} not in tx`);
+                }
+                const map = storeMaps.get(name);
+                const keyField =
+                  name === "local_secrets"
+                    ? "profileId"
+                    : name === "local_outbox" || name === "sync_meta"
+                      ? "key"
+                      : "id";
+                return {
+                  indexNames: { contains: () => false },
+                  get: (k: string) => wrapReq(map?.get(k)),
+                  getAll: () => wrapReq(Array.from(map?.values() ?? [])),
+                  count: () => wrapReq(map?.size ?? 0),
+                  clear: () => {
+                    clearedStores.push(name);
+                    map?.clear();
+                    scheduleComplete();
+                  },
+                  put: (val: Record<string, unknown>) => {
+                    map?.set(String(val[keyField]), val);
+                    scheduleComplete();
+                    return wrapReq(val[keyField]);
+                  },
+                  delete: (k: string) => {
+                    map?.delete(k);
+                    scheduleComplete();
+                    return wrapReq(undefined);
+                  },
+                };
+              };
+              return tx;
+            },
+            close: () => {},
+          };
+          openReq.result = db;
+          (openReq.onupgradeneeded as (() => void) | undefined)?.();
+          (openReq.onsuccess as (() => void) | undefined)?.();
+        });
+        return openReq as unknown as IDBOpenDBRequest;
+      },
+    } as unknown as IDBFactory;
+
+    const idb = new IndexedDBStorage({ indexedDB: v1ToV2Factory });
+    const ws = await idb.getEntity("workspaces", "ws-v1");
+    const node = await idb.getEntity("nodes", "n-v1");
+    const secret = await idb.getLocalSecret("prof-1");
+    const meta = await idb.getSyncMeta();
+
+    expect(openedVersion).toBe(2);
+    expect(newlyCreatedStores.sort()).toEqual(["user_settings", "vault_keys"]);
+    expect(clearedStores).toEqual([]);
+    expect(ws?.title).toBe("Legacy V1 Canvas");
+    expect(node?.content).toBe("Preserved v1 node content");
+    expect(secret).toBe("sk-v1-local");
+    expect(meta.cursor).toBe(4);
+    await idb.close();
+  });
+
+  it("enforces 280ms default push debounce, 4s visible polling, pauses polling when hidden, and pulls immediately on visible/focus/online", async () => {
+    vi.useFakeTimers();
+    try {
+      expect(DEFAULT_DEBOUNCE_MS).toBe(280);
+      expect(DEFAULT_POLL_INTERVAL_MS).toBe(4_000);
+
+      const storage = new MemoryStorage({ clientId: "client-rt", now: () => 5_000 });
+      const winTarget = new MockEventTarget();
+      const docTarget = new MockEventTarget() as MockEventTarget & {
+        visibilityState: string;
+        hidden: boolean;
+      };
+      docTarget.visibilityState = "visible";
+      docTarget.hidden = false;
+
+      let pullCalls = 0;
+      let pushCalls = 0;
+      let online = true;
+
+      const engine = new SyncEngine({
+        storage,
+        isOnline: () => online,
+        windowTarget: winTarget,
+        documentTarget: docTarget,
+        tabSyncChannel: null,
+        fetchImpl: async (input, init) => {
+          const url = String(input);
+          if (url.includes("/api/sync/push")) {
+            pushCalls += 1;
+            const payload = JSON.parse(String(init?.body ?? "{}")) as SyncPushRequest;
+            return jsonResponse({
+              serverSeq: pushCalls,
+              accepted: payload.ops.map((op) => ({ opId: op.opId, seq: pushCalls })),
+              conflicts: [],
+            } satisfies SyncPushResponse);
+          }
+          pullCalls += 1;
+          return jsonResponse({
+            headSeq: pushCalls,
+            nextCursor: pushCalls,
+            hasMore: false,
+            changes: emptyChanges(),
+          } satisfies SyncPullResponse);
+        },
+      });
+
+      await engine.start();
+
+      // 1. Default 280ms push debounce: not fired at 250ms, fires at 280ms
+      await engine.putEntity("nodes", makeNodeInput("n-rt-1"));
+      await vi.advanceTimersByTimeAsync(250);
+      expect(pushCalls).toBe(0);
+      await vi.advanceTimersByTimeAsync(40);
+      expect(pushCalls).toBe(1);
+
+      // 2. Default 4s visible polling
+      const pullsBeforePoll = pullCalls;
+      await vi.advanceTimersByTimeAsync(4_000);
+      expect(pullCalls).toBe(pullsBeforePoll + 1);
+
+      // 3. Switching to document.hidden === true pauses poll timer completely (0 polls for 30s!)
+      docTarget.visibilityState = "hidden";
+      docTarget.hidden = true;
+      docTarget.dispatch("visibilitychange");
+      const pullsWhileHiddenStart = pullCalls;
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect(pullCalls).toBe(pullsWhileHiddenStart);
+
+      // 4. Returning to visible immediately triggers a pull and resumes 4s polling
+      docTarget.visibilityState = "visible";
+      docTarget.hidden = false;
+      docTarget.dispatch("visibilitychange");
+      await vi.advanceTimersByTimeAsync(10);
+      expect(pullCalls).toBe(pullsWhileHiddenStart + 1);
+
+      await vi.advanceTimersByTimeAsync(4_000);
+      expect(pullCalls).toBe(pullsWhileHiddenStart + 2);
+
+      // 5. Window focus triggers immediate pull
+      const pullsBeforeFocus = pullCalls;
+      winTarget.dispatch("focus");
+      await vi.advanceTimersByTimeAsync(10);
+      expect(pullCalls).toBe(pullsBeforeFocus + 1);
+
+      // 6. Offline -> Online triggers immediate pull
+      online = false;
+      winTarget.dispatch("offline");
+      expect(engine.getState()).toBe("offline");
+      const pullsBeforeOnline = pullCalls;
+      online = true;
+      winTarget.dispatch("online");
+      await vi.advanceTimersByTimeAsync(10);
+      expect(pullCalls).toBe(pullsBeforeOnline + 1);
+
+      engine.stop();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("delivers 0ms BroadcastChannel cross-tab sync between two tabs with zero extra network calls and zero echo loops", async () => {
+    // In-memory BroadcastChannel bus shared by Tab A and Tab B
+    const peers = new Set<{
+      onmessage: ((event: MessageEvent<unknown>) => void) | null;
+      closed: boolean;
+    }>();
+    let totalBroadcastPosts = 0;
+
+    const sharedChannelFactory: BroadcastChannelFactory = (): BroadcastChannelLike => {
+      const peer = {
+        onmessage: null as ((event: MessageEvent<unknown>) => void) | null,
+        closed: false,
+      };
+      peers.add(peer);
+      return {
+        get onmessage() {
+          return peer.onmessage;
+        },
+        set onmessage(fn) {
+          peer.onmessage = fn;
+        },
+        postMessage(message: unknown) {
+          totalBroadcastPosts += 1;
+          for (const target of peers) {
+            if (!target.closed && target.onmessage) {
+              // Deliver even to self to prove TabSyncChannel filters its own senderTabId!
+              target.onmessage({ data: structuredClone(message) } as MessageEvent<unknown>);
+            }
+          }
+        },
+        close() {
+          peer.closed = true;
+          peers.delete(peer);
+        },
+      };
+    };
+
+    const sharedStorage = new MemoryStorage({ clientId: "shared-browser-idb" });
+    const channelA = new TabSyncChannel({ tabId: "tab-a", channelFactory: sharedChannelFactory });
+    const channelB = new TabSyncChannel({ tabId: "tab-b", channelFactory: sharedChannelFactory });
+
+    let tabAFetchCount = 0;
+    let tabBFetchCount = 0;
+    let tabADataEvents = 0;
+    let tabBDataEvents = 0;
+    let tabAAuthEvents = 0;
+    let tabBAuthEvents = 0;
+
+    const engineA = new SyncEngine({
+      storage: sharedStorage,
+      pollIntervalMs: 0,
+      debounceMs: 60_000,
+      windowTarget: null,
+      documentTarget: null,
+      tabSyncChannel: channelA,
+      onCrossTabDataChanged: () => {
+        tabADataEvents += 1;
+      },
+      onCrossTabAuthChanged: () => {
+        tabAAuthEvents += 1;
+      },
+      fetchImpl: async () => {
+        tabAFetchCount += 1;
+        return jsonResponse({
+          headSeq: 2,
+          nextCursor: 2,
+          hasMore: false,
+          changes: {
+            ...emptyChanges(),
+            nodes: [
+              {
+                ...makeNodeInput("n-remote-tab"),
+                created_at: 100,
+                updated_at: 200,
+                deleted_at: null,
+                client_rev: 1,
+                client_id: "remote-device",
+                seq: 2,
+              },
+            ],
+          },
+        } satisfies SyncPullResponse);
+      },
+    });
+
+    const engineB = new SyncEngine({
+      storage: sharedStorage,
+      pollIntervalMs: 0,
+      debounceMs: 60_000,
+      windowTarget: null,
+      documentTarget: null,
+      tabSyncChannel: channelB,
+      onCrossTabDataChanged: () => {
+        tabBDataEvents += 1;
+      },
+      onCrossTabAuthChanged: () => {
+        tabBAuthEvents += 1;
+      },
+      fetchImpl: async () => {
+        tabBFetchCount += 1;
+        return jsonResponse({
+          headSeq: 0,
+          nextCursor: 0,
+          hasMore: false,
+          changes: emptyChanges(),
+        } satisfies SyncPullResponse);
+      },
+    });
+
+    await engineA.start();
+    await engineB.start();
+
+    // 1. Tab A writes a local mutation -> Tab B receives 0ms cross-tab notification with 0 network calls & 0 echo back to A
+    await engineA.putEntity("nodes", makeNodeInput("n-tab-a", { content: "From Tab A" }));
+    await new Promise((r) => setTimeout(r, 0));
+
+    expect(tabBDataEvents).toBe(1);
+    expect(tabADataEvents).toBe(0); // Self-message filtered, zero echo loop!
+    expect(tabBFetchCount).toBe(0); // Read directly from shared IDB, zero network call!
+    expect((await sharedStorage.getEntity("nodes", "n-tab-a"))?.content).toBe("From Tab A");
+
+    // 2. Tab A pulls remote change -> Tab B notified immediately without extra fetch or echo
+    const postsBeforePull = totalBroadcastPosts;
+    await engineA.syncNow();
+    await new Promise((r) => setTimeout(r, 0));
+
+    expect(tabAFetchCount).toBeGreaterThanOrEqual(1);
+    expect(tabBFetchCount).toBe(0);
+    expect(tabBDataEvents).toBeGreaterThanOrEqual(2);
+    expect(tabADataEvents).toBe(0);
+    expect(totalBroadcastPosts).toBeLessThanOrEqual(postsBeforePull + 2);
+
+    // 3. Tab A broadcasts auth_changed (logout / 401) -> Tab B transitions to auth_required WITHOUT echoing back!
+    const postsBeforeAuth = totalBroadcastPosts;
+    engineA.broadcastAuthChanged();
+    await new Promise((r) => setTimeout(r, 0));
+
+    expect(engineB.getState()).toBe("auth_required");
+    expect(tabBAuthEvents).toBe(1);
+    expect(tabAAuthEvents).toBe(0);
+    expect(totalBroadcastPosts).toBe(postsBeforeAuth + 1); // Exactly 1 broadcast, 0 echo!
+
+    engineA.stop();
+    engineB.stop();
+    channelA.close();
+    channelB.close();
   });
 });

@@ -52,7 +52,7 @@ export type StreamChunk =
   | { type: "error"; code: StreamErrorCode; message: string; retryable: boolean };
 
 export interface EncryptedSecretEnvelope {
-  v: 1;
+  v: 1 | 2;
   salt: string;
   iv: string;
   ct: string;
@@ -204,7 +204,7 @@ export function containsPlaintextSecretField(value: unknown, maxDepth = 8): bool
       if (isForbiddenSecretKey(key)) {
         return true;
       }
-      if (key === "config_json" && typeof fieldValue === "string") {
+      if ((key === "config_json" || key === "settings_json") && typeof fieldValue === "string") {
         try {
           const parsed: unknown = JSON.parse(fieldValue);
           if (inspect(parsed, depth + 1)) {
@@ -289,6 +289,17 @@ export function isStreamChunk(value: unknown): value is StreamChunk {
   }
 }
 
+const STRICT_BASE64_PATTERN = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
+
+function isValidBase64String(value: unknown): value is string {
+  return (
+    typeof value === "string" &&
+    value.length > 0 &&
+    value.length % 4 === 0 &&
+    STRICT_BASE64_PATTERN.test(value)
+  );
+}
+
 export function isEncryptedSecretEnvelope(value: unknown): value is EncryptedSecretEnvelope {
   if (!isPlainRecord(value)) {
     return false;
@@ -303,10 +314,10 @@ export function isEncryptedSecretEnvelope(value: unknown): value is EncryptedSec
     }
   }
   return (
-    value.v === 1 &&
-    isNonEmptyString(value.salt) &&
-    isNonEmptyString(value.iv) &&
-    isNonEmptyString(value.ct)
+    (value.v === 1 || value.v === 2) &&
+    isValidBase64String(value.salt) &&
+    isValidBase64String(value.iv) &&
+    isValidBase64String(value.ct)
   );
 }
 

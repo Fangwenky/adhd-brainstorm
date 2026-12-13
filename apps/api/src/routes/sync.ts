@@ -3,6 +3,7 @@ import {
   type BranchEdgeLike,
   type CanvasEdgeKind,
   type CanvasNodeKind,
+  containsPlaintextSecretField,
   DEFAULT_SYNC_PULL_LIMIT,
   isAdapterKind,
   isCanvasNodeKind,
@@ -10,9 +11,12 @@ import {
   isIncomingLwwWinner,
   isSyncOp,
   isValidAiMetaV02Fields,
+  isValidSyncedUserSettings,
   isValidTableJson,
+  isValidUserSettingsSyncPayload,
   MAX_SYNC_PULL_LIMIT,
   MAX_SYNC_PUSH_BATCH_SIZE,
+  parseSyncedUserSettingsJson,
   SYNC_ENTITY_NAMES,
   type SyncAcceptedOp,
   type SyncConflict,
@@ -23,6 +27,7 @@ import {
   type SyncNodeRecord,
   type SyncOp,
   type SyncProviderProfileRecord,
+  type SyncUserSettingsRecord,
   type SyncWorkspaceLinkRecord,
   type SyncWorkspaceRecord,
   wouldCreateCycle,
@@ -486,6 +491,71 @@ function normalizeProviderProfileRow(
   };
 }
 
+function normalizeUserSettingsRow(
+  op: SyncOp,
+  clientId: string,
+  existing: SyncUserSettingsRecord | undefined,
+): NormalizeResult<SyncUserSettingsRecord> {
+  const rec = op.record;
+  if (
+    containsPlaintextSecretField(rec) ||
+    !isValidUserSettingsSyncPayload(rec, op.deletedAt !== null)
+  ) {
+    return {
+      ok: false,
+      error: "User settings rejected: invalid fields, oversized payload, or forbidden secret key",
+    };
+  }
+
+  let settingsJson: string | null = null;
+  if ("settings_json" in rec && rec.settings_json !== undefined) {
+    const parsed = parseSyncedUserSettingsJson(rec.settings_json);
+    if (!parsed) {
+      return { ok: false, error: "Invalid user_settings settings_json" };
+    }
+    settingsJson = JSON.stringify(parsed);
+  } else if ("settings" in rec && rec.settings !== undefined) {
+    if (!isValidSyncedUserSettings(rec.settings)) {
+      return { ok: false, error: "Invalid user_settings settings object" };
+    }
+    const serialized = JSON.stringify({
+      theme: rec.settings.theme,
+      enablePromptCache: rec.settings.enablePromptCache,
+      defaultNewWorkspaceCardKind: rec.settings.defaultNewWorkspaceCardKind,
+      motionPreference: rec.settings.motionPreference,
+      atlasFloatEnabled: rec.settings.atlasFloatEnabled,
+      defaultProfileId: rec.settings.defaultProfileId,
+    });
+    if (parseSyncedUserSettingsJson(serialized) === null) {
+      return { ok: false, error: "Invalid user_settings settings payload" };
+    }
+    settingsJson = serialized;
+  } else if (op.deletedAt !== null) {
+    settingsJson = existing?.settings_json ?? "{}";
+  }
+
+  if (settingsJson === null) {
+    return { ok: false, error: "User settings payload requires valid settings_json" };
+  }
+
+  return {
+    ok: true,
+    row: {
+      id: op.id,
+      settings_json: settingsJson,
+      created_at: asFiniteNumber(
+        rec.created_at ?? rec.createdAt,
+        existing?.created_at ?? op.updatedAt,
+      ),
+      updated_at: op.updatedAt,
+      deleted_at: op.deletedAt,
+      client_rev: op.clientRev,
+      client_id: clientId,
+      seq: existing?.seq ?? 0,
+    },
+  };
+}
+
 function lwwUpsertWhere(table: SyncEntityName): string {
   return `WHERE (${table}.deleted_at IS NULL OR excluded.deleted_at IS NOT NULL)
             AND (
@@ -732,6 +802,36 @@ function buildUpsertStatement(
           opId,
         );
     }
+    case "user_settings": {
+      const r = row as SyncUserSettingsRecord;
+      return db
+        .prepare(
+          `INSERT INTO user_settings (
+            id, settings_json, created_at, updated_at, deleted_at, client_rev, client_id, seq
+          )
+          SELECT ?, ?, ?, ?, ?, ?, ?, (SELECT last_seq + 1 FROM sync_state WHERE id = 1)
+          WHERE NOT EXISTS (SELECT 1 FROM sync_ops_seen WHERE op_id = ?)
+          ON CONFLICT(id) DO UPDATE SET
+            settings_json = excluded.settings_json,
+            created_at = excluded.created_at,
+            updated_at = excluded.updated_at,
+            deleted_at = excluded.deleted_at,
+            client_rev = excluded.client_rev,
+            client_id = excluded.client_id,
+            seq = excluded.seq
+          ${whereClause}`,
+        )
+        .bind(
+          r.id,
+          r.settings_json,
+          r.created_at,
+          r.updated_at,
+          r.deleted_at,
+          r.client_rev,
+          r.client_id,
+          opId,
+        );
+    }
   }
 }
 
@@ -748,6 +848,15 @@ async function loadExistingRow(
   return row ?? undefined;
 }
 
+const LEGACY_SYNC_ENTITY_NAMES = SYNC_ENTITY_NAMES.filter(
+  (name): name is Exclude<SyncEntityName, "user_settings"> => name !== "user_settings",
+);
+
+function isMissingUserSettingsTableError(err: unknown): boolean {
+  const message = err instanceof Error ? err.message : String(err);
+  return /no such table:\s*user_settings/i.test(message);
+}
+
 function createEmptyChanges(): SyncEntityChanges {
   return {
     workspaces: [],
@@ -755,6 +864,7 @@ function createEmptyChanges(): SyncEntityChanges {
     nodes: [],
     edges: [],
     provider_profiles: [],
+    user_settings: [],
   };
 }
 
@@ -911,6 +1021,13 @@ export function createSyncRoutes(now: () => number) {
             op,
             clientId,
             existing as SyncProviderProfileRecord | undefined,
+          );
+          break;
+        case "user_settings":
+          normalized = normalizeUserSettingsRow(
+            op,
+            clientId,
+            existing as SyncUserSettingsRecord | undefined,
           );
           break;
       }
@@ -1162,17 +1279,45 @@ export function createSyncRoutes(now: () => number) {
       return c.json({ resetRequired: true, headSeq }, 410);
     }
 
+    // Single-row headSeq short-circuit: skip scanning all 6 entity tables when already caught up.
+    if (cursor >= headSeq) {
+      return c.json(
+        {
+          headSeq,
+          nextCursor: Math.max(cursor, headSeq),
+          hasMore: false,
+          changes: createEmptyChanges(),
+        },
+        200,
+      );
+    }
+
     const fetchLimit = limit + 1;
-    const tableQueries = SYNC_ENTITY_NAMES.map((table) =>
-      db
-        .prepare(`SELECT * FROM ${table} WHERE seq > ? AND seq <= ? ORDER BY seq ASC LIMIT ?`)
-        .bind(cursor, headSeq, fetchLimit),
-    );
-    const tableResults = await db.batch(tableQueries);
+    let queriedEntities: readonly SyncEntityName[] = SYNC_ENTITY_NAMES;
+    let tableResults: D1Result<unknown>[];
+    try {
+      const tableQueries = SYNC_ENTITY_NAMES.map((table) =>
+        db
+          .prepare(`SELECT * FROM ${table} WHERE seq > ? AND seq <= ? ORDER BY seq ASC LIMIT ?`)
+          .bind(cursor, headSeq, fetchLimit),
+      );
+      tableResults = await db.batch(tableQueries);
+    } catch (err) {
+      if (!isMissingUserSettingsTableError(err)) {
+        throw err;
+      }
+      queriedEntities = LEGACY_SYNC_ENTITY_NAMES;
+      const legacyQueries = LEGACY_SYNC_ENTITY_NAMES.map((table) =>
+        db
+          .prepare(`SELECT * FROM ${table} WHERE seq > ? AND seq <= ? ORDER BY seq ASC LIMIT ?`)
+          .bind(cursor, headSeq, fetchLimit),
+      );
+      tableResults = await db.batch(legacyQueries);
+    }
 
     const merged: Array<{ entity: SyncEntityName; row: SyncEntityRecord }> = [];
-    for (let i = 0; i < SYNC_ENTITY_NAMES.length; i += 1) {
-      const entity = SYNC_ENTITY_NAMES[i];
+    for (let i = 0; i < queriedEntities.length; i += 1) {
+      const entity = queriedEntities[i];
       if (!entity) {
         continue;
       }
@@ -1207,6 +1352,9 @@ export function createSyncRoutes(now: () => number) {
         case "provider_profiles":
           changes.provider_profiles.push(item.row as SyncProviderProfileRecord);
           break;
+        case "user_settings":
+          changes.user_settings?.push(item.row as SyncUserSettingsRecord);
+          break;
       }
     }
 
@@ -1223,14 +1371,31 @@ export function createSyncRoutes(now: () => number) {
 
   sync.get("/snapshot", async (c) => {
     const db = c.env.DB;
-    const batchResults = await db.batch([
-      db.prepare("SELECT last_seq FROM sync_state WHERE id = 1"),
-      ...SYNC_ENTITY_NAMES.map((table) =>
-        db.prepare(
-          `SELECT * FROM ${table} WHERE deleted_at IS NULL AND seq <= (SELECT last_seq FROM sync_state WHERE id = 1) ORDER BY seq ASC`,
+    let batchResults: D1Result<unknown>[];
+    let hasUserSettingsTable = true;
+    try {
+      batchResults = await db.batch([
+        db.prepare("SELECT last_seq FROM sync_state WHERE id = 1"),
+        ...SYNC_ENTITY_NAMES.map((table) =>
+          db.prepare(
+            `SELECT * FROM ${table} WHERE deleted_at IS NULL AND seq <= (SELECT last_seq FROM sync_state WHERE id = 1) ORDER BY seq ASC`,
+          ),
         ),
-      ),
-    ]);
+      ]);
+    } catch (err) {
+      if (!isMissingUserSettingsTableError(err)) {
+        throw err;
+      }
+      hasUserSettingsTable = false;
+      batchResults = await db.batch([
+        db.prepare("SELECT last_seq FROM sync_state WHERE id = 1"),
+        ...LEGACY_SYNC_ENTITY_NAMES.map((table) =>
+          db.prepare(
+            `SELECT * FROM ${table} WHERE deleted_at IS NULL AND seq <= (SELECT last_seq FROM sync_state WHERE id = 1) ORDER BY seq ASC`,
+          ),
+        ),
+      ]);
+    }
 
     const stateResult = batchResults[0] as D1Result<{ last_seq: number }> | undefined;
     const headSeq = stateResult?.results?.[0]?.last_seq ?? 0;
@@ -1246,6 +1411,10 @@ export function createSyncRoutes(now: () => number) {
         []) as SyncEdgeRecord[],
       provider_profiles: ((batchResults[5] as D1Result<SyncProviderProfileRecord> | undefined)
         ?.results ?? []) as SyncProviderProfileRecord[],
+      user_settings: hasUserSettingsTable
+        ? (((batchResults[6] as D1Result<SyncUserSettingsRecord> | undefined)?.results ??
+            []) as SyncUserSettingsRecord[])
+        : [],
     };
 
     return c.json({ headSeq, changes }, 200);

@@ -33,12 +33,14 @@ import {
   shouldApplyRemoteRecord,
   shouldClearOutboxOnRemoteRecord,
   shouldOverlayOutboxOnSnapshot,
+  type VaultKeyRecord,
 } from "./storage.js";
 
 export const DEFAULT_IDB_NAME = "adhd-brainstorm-local";
-export const DEFAULT_IDB_VERSION = 1;
+export const DEFAULT_IDB_VERSION = 2;
 
 const STORE_LOCAL_SECRETS = "local_secrets";
+const STORE_VAULT_KEYS = "vault_keys";
 const STORE_SYNC_META = "sync_meta";
 const STORE_LOCAL_OUTBOX = "local_outbox";
 const SYNC_META_KEY = "singleton";
@@ -111,6 +113,9 @@ export class IndexedDBStorage implements StorageAdapter {
         }
         if (!db.objectStoreNames.contains(STORE_LOCAL_SECRETS)) {
           db.createObjectStore(STORE_LOCAL_SECRETS, { keyPath: "profileId" });
+        }
+        if (!db.objectStoreNames.contains(STORE_VAULT_KEYS)) {
+          db.createObjectStore(STORE_VAULT_KEYS, { keyPath: "id" });
         }
         if (!db.objectStoreNames.contains(STORE_SYNC_META)) {
           db.createObjectStore(STORE_SYNC_META, { keyPath: "key" });
@@ -439,6 +444,37 @@ export class IndexedDBStorage implements StorageAdapter {
     return rows.map((r) => r.profileId).sort();
   }
 
+  async getVaultKey(id: string): Promise<VaultKeyRecord | null> {
+    const db = await this.#openDb();
+    const tx = db.transaction([STORE_VAULT_KEYS], "readonly");
+    const result = (await idbRequestToPromise(
+      tx.objectStore(STORE_VAULT_KEYS).get(id) as IDBRequest<VaultKeyRecord | undefined>,
+    )) as VaultKeyRecord | undefined;
+    await idbTransactionDone(tx);
+    return result ?? null;
+  }
+
+  async putVaultKey(record: VaultKeyRecord): Promise<void> {
+    const db = await this.#openDb();
+    const tx = db.transaction([STORE_VAULT_KEYS], "readwrite");
+    tx.objectStore(STORE_VAULT_KEYS).put(record);
+    await idbTransactionDone(tx);
+  }
+
+  async deleteVaultKey(id: string): Promise<void> {
+    const db = await this.#openDb();
+    const tx = db.transaction([STORE_VAULT_KEYS], "readwrite");
+    tx.objectStore(STORE_VAULT_KEYS).delete(id);
+    await idbTransactionDone(tx);
+  }
+
+  async clearVaultKeys(): Promise<void> {
+    const db = await this.#openDb();
+    const tx = db.transaction([STORE_VAULT_KEYS], "readwrite");
+    tx.objectStore(STORE_VAULT_KEYS).clear();
+    await idbTransactionDone(tx);
+  }
+
   async getSyncMeta(): Promise<SyncMetaState> {
     const db = await this.#openDb();
     const tx = db.transaction([STORE_SYNC_META], "readwrite");
@@ -674,11 +710,14 @@ export class IndexedDBStorage implements StorageAdapter {
 
     const snapshotByEntity = new Map<SyncEntityName, Map<string, SyncEntityRecord>>();
     for (const entity of SYNC_ENTITY_NAMES) {
+      const records = changes[entity] as SyncEntityRecord[] | undefined;
+      if (records === undefined) {
+        continue;
+      }
       const entityStore = tx.objectStore(entity);
       entityStore.clear();
       const snapshotMap = new Map<string, SyncEntityRecord>();
       snapshotByEntity.set(entity, snapshotMap);
-      const records = changes[entity] as SyncEntityRecord[];
       for (const record of records) {
         const cloned = normalizeSyncEntityRecord(
           entity,
