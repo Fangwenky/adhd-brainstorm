@@ -457,6 +457,16 @@ export class MemoryStorage implements StorageAdapter {
     this.#syncMeta.lastSyncAt = syncedAt;
   }
 
+  async clearAllLocalData(): Promise<void> {
+    for (const entity of SYNC_ENTITY_NAMES) {
+      this.#entities[entity].clear();
+    }
+    this.#localSecrets.clear();
+    this.#vaultKeys.clear();
+    this.#outbox.clear();
+    this.#syncMeta = createInitialSyncMeta(this.#syncMeta.clientId);
+  }
+
   async close(): Promise<void> {
     // No external handles to close in memory mode.
   }

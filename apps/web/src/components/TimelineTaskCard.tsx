@@ -40,7 +40,10 @@ export interface TimelineTaskCardProps {
   readonly onFocusChange?: (nodeId: string, focused: boolean) => void;
   readonly onDragStart: (nodeId: string, event: PointerEvent<HTMLElement>) => void;
   readonly onUpdateTitle?: (nodeId: string, title: string) => void;
-  readonly onUpdateHeader?: (nodeId: string, patch: { title?: string; content?: string }) => void;
+  readonly onUpdateHeader?: (
+    nodeId: string,
+    patch: { title?: string; description?: string },
+  ) => void;
   readonly onToggleTaskStatus: (nodeId: string, taskId: string) => void;
   readonly onAddTask?: (
     nodeId: string,
@@ -51,6 +54,7 @@ export interface TimelineTaskCardProps {
   readonly onDeleteNode?: (nodeId: string) => void;
   readonly menuCloseSeq?: number;
   readonly onMenuOpenChange?: (nodeId: string, open: boolean) => void;
+  readonly onRegisterEditorFlush?: (nodeId: string, flush: (() => void) | null) => void;
   readonly onRegisterElement: (nodeId: string, element: HTMLDivElement | null) => void;
 }
 
@@ -95,6 +99,7 @@ export const TimelineTaskCard = memo(function TimelineTaskCard({
   onDeleteNode,
   menuCloseSeq = 0,
   onMenuOpenChange,
+  onRegisterEditorFlush,
   onRegisterElement,
 }: TimelineTaskCardProps) {
   const [addingTask, setAddingTask] = useState(false);
@@ -118,27 +123,42 @@ export const TimelineTaskCard = memo(function TimelineTaskCard({
 
   useEffect(() => {
     if (editing && canEditHeader) {
-      headerEditorHandleRef.current?.focus();
+      if (pendingClickCoordsRef.current === null) {
+        headerEditorHandleRef.current?.focus();
+      }
+      if (onRegisterEditorFlush) {
+        onRegisterEditorFlush(node.id, () => {
+          headerEditorHandleRef.current?.flush();
+        });
+        return () => {
+          onRegisterEditorFlush(node.id, null);
+        };
+      }
     } else if (!editing) {
       pendingClickCoordsRef.current = null;
     }
-  }, [canEditHeader, editing]);
+    return;
+  }, [canEditHeader, editing, node.id, onRegisterEditorFlush]);
 
+  // P1-4: Read/write timeline's own `timeline.description` (inside `timeline_json`), NEVER `node.content`!
   const composedHeaderDoc = useMemo(
-    () => composeMarkdownDoc(node.title, node.content),
-    [node.content, node.title],
+    () => composeMarkdownDoc(node.title, node.timeline.description ?? ""),
+    [node.timeline.description, node.title],
   );
 
   const handleHeaderDocChange = useCallback(
     (nextDoc: string) => {
+      if (nextDoc === composedHeaderDoc) {
+        return;
+      }
       const parsed = parseMarkdownDoc(nextDoc);
       if (onUpdateHeader) {
-        onUpdateHeader(node.id, { title: parsed.title, content: parsed.body });
+        onUpdateHeader(node.id, { title: parsed.title, description: parsed.body });
       } else if (onUpdateTitle) {
         onUpdateTitle(node.id, parsed.title);
       }
     },
-    [node.id, onUpdateHeader, onUpdateTitle],
+    [composedHeaderDoc, node.id, onUpdateHeader, onUpdateTitle],
   );
 
   const handleHeaderSaveAndExit = useCallback(
@@ -332,8 +352,8 @@ export const TimelineTaskCard = memo(function TimelineTaskCard({
             ) : (
               <div className="card__header-browse">
                 <h4 className="timeline__title">{node.title || "未命名时间线"}</h4>
-                {node.content.trim().length > 0 ? (
-                  <p className="card__header-desc timeline__desc">{node.content}</p>
+                {(node.timeline.description ?? "").trim().length > 0 ? (
+                  <p className="card__header-desc timeline__desc">{node.timeline.description}</p>
                 ) : null}
               </div>
             )}

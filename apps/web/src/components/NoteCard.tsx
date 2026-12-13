@@ -1,5 +1,5 @@
 import {
-  buildRenderableNodeMarkdown,
+  buildRenderableNodeMarkdownWithOffset,
   composeMarkdownDoc,
   type NoteNode,
   parseMarkdownDoc,
@@ -43,6 +43,7 @@ export interface NoteCardProps {
   readonly onDeleteNode?: (nodeId: string) => void;
   readonly menuCloseSeq?: number;
   readonly onMenuOpenChange?: (nodeId: string, open: boolean) => void;
+  readonly onRegisterEditorFlush?: (nodeId: string, flush: (() => void) | null) => void;
   readonly onRegisterElement: (nodeId: string, element: HTMLDivElement | null) => void;
 }
 
@@ -79,6 +80,7 @@ export const NoteCard = memo(function NoteCard({
   onDeleteNode,
   menuCloseSeq = 0,
   onMenuOpenChange,
+  onRegisterEditorFlush,
   onRegisterElement,
 }: NoteCardProps) {
   const [menuOpen, setMenuOpen] = useState(false);
@@ -89,8 +91,18 @@ export const NoteCard = memo(function NoteCard({
   useEffect(() => {
     if (!editing) {
       pendingClickCoordsRef.current = null;
+      return;
     }
-  }, [editing]);
+    if (!onRegisterEditorFlush) {
+      return;
+    }
+    onRegisterEditorFlush(node.id, () => {
+      editorHandleRef.current?.flush();
+    });
+    return () => {
+      onRegisterEditorFlush(node.id, null);
+    };
+  }, [editing, node.id, onRegisterEditorFlush]);
 
   useEffect(() => {
     if (menuCloseSeq > 0) {
@@ -139,26 +151,47 @@ export const NoteCard = memo(function NoteCard({
     [node.title, node.content],
   );
 
-  const renderableMarkdown = useMemo(
-    () => buildRenderableNodeMarkdown(node.title, node.content),
+  const renderableDoc = useMemo(
+    () => buildRenderableNodeMarkdownWithOffset(node.title, node.content),
     [node.title, node.content],
   );
 
+  const shiftedAnchors = useMemo(() => {
+    if (anchors.length === 0 || renderableDoc.bodyOffset === 0) {
+      return anchors;
+    }
+    return anchors.map((anchor) => ({
+      ...anchor,
+      ...(anchor.startOffset !== undefined
+        ? { startOffset: anchor.startOffset + renderableDoc.bodyOffset }
+        : {}),
+      ...(anchor.endOffset !== undefined
+        ? { endOffset: anchor.endOffset + renderableDoc.bodyOffset }
+        : {}),
+    }));
+  }, [anchors, renderableDoc.bodyOffset]);
+
   const handleEditorChange = useCallback(
     (nextDoc: string) => {
+      // P2-3: Never mutate (or promote line 0 of an empty-title note) when document is unchanged.
+      if (nextDoc === composedDoc) {
+        return;
+      }
       const parsed = parseMarkdownDoc(nextDoc);
       onUpdateNote(node.id, { title: parsed.title, content: parsed.body });
     },
-    [node.id, onUpdateNote],
+    [composedDoc, node.id, onUpdateNote],
   );
 
   const handleSaveAndExit = useCallback(
     (finalDoc: string) => {
-      const parsed = parseMarkdownDoc(finalDoc);
-      onUpdateNote(node.id, { title: parsed.title, content: parsed.body });
+      if (finalDoc !== composedDoc) {
+        const parsed = parseMarkdownDoc(finalDoc);
+        onUpdateNote(node.id, { title: parsed.title, content: parsed.body });
+      }
       onExitEdit?.(node.id);
     },
-    [node.id, onExitEdit, onUpdateNote],
+    [composedDoc, node.id, onExitEdit, onUpdateNote],
   );
 
   const handleCopy = () => {
@@ -307,9 +340,10 @@ export const NoteCard = memo(function NoteCard({
               </div>
             ) : (
               <SafeMarkdown
-                content={renderableMarkdown}
-                anchors={anchors}
+                content={renderableDoc.markdown}
+                anchors={shiftedAnchors}
                 firstLineAsTitle={true}
+                contentOffset={renderableDoc.bodyOffset}
                 titlePrefix={rootBadge}
                 onJumpToNode={onJumpToNode}
                 onHighlightEdge={onHighlightEdge}

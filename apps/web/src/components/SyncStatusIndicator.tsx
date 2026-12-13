@@ -8,6 +8,7 @@ export interface SyncStatusIndicatorProps {
   readonly syncSnapshot: SyncEngineSnapshot | null;
   readonly pendingOutboxCount: number;
   readonly localTrialDismissed?: boolean;
+  readonly inspectorOpen?: boolean;
   readonly sessionExpiresAt: number | null;
   readonly labelDelayMs?: number;
   readonly onOpenAuthGate: () => void;
@@ -122,6 +123,7 @@ export const SyncStatusIndicator = memo(function SyncStatusIndicator({
   syncSnapshot,
   pendingOutboxCount,
   localTrialDismissed = false,
+  inspectorOpen = false,
   sessionExpiresAt,
   labelDelayMs = 800,
   onOpenAuthGate,
@@ -131,7 +133,16 @@ export const SyncStatusIndicator = memo(function SyncStatusIndicator({
   const [popoverOpen, setPopoverOpen] = useState(false);
   const [syncingLabelVisible, setSyncingLabelVisible] = useState(false);
   const [retrying, setRetrying] = useState(false);
+  const retryingRef = useRef(false);
   const wrapRef = useRef<HTMLDivElement | null>(null);
+  const clickInterceptorCleanupRef = useRef<(() => void) | null>(null);
+
+  useEffect(() => {
+    return () => {
+      clickInterceptorCleanupRef.current?.();
+      clickInterceptorCleanupRef.current = null;
+    };
+  }, []);
 
   const visualKind = deriveSyncVisualKind(
     authStatus,
@@ -156,27 +167,52 @@ export const SyncStatusIndicator = memo(function SyncStatusIndicator({
     };
   }, [labelDelayMs, visualKind]);
 
-  // Close popover on outside click or Esc
+  // P1-10: Close popover on outside click and consume BOTH pointerdown and the trailing capture-phase
+  // click so outside clicks NEVER leak through to trigger Atlas dive or card selection/drag underneath.
   useEffect(() => {
     if (!popoverOpen) {
       return;
     }
     const handleOutside = (ev: globalThis.PointerEvent) => {
       if (wrapRef.current && !wrapRef.current.contains(ev.target as Node)) {
+        ev.preventDefault();
+        ev.stopPropagation();
+        clickInterceptorCleanupRef.current?.();
+        let cleaned = false;
+        const swallowTrailingClick = (clickEvent: MouseEvent) => {
+          clickEvent.preventDefault();
+          clickEvent.stopPropagation();
+          cleanupInterceptor();
+        };
+        const cleanupInterceptor = () => {
+          if (cleaned) return;
+          cleaned = true;
+          window.removeEventListener("click", swallowTrailingClick, true);
+          window.clearTimeout(timerId);
+          if (clickInterceptorCleanupRef.current === cleanupInterceptor) {
+            clickInterceptorCleanupRef.current = null;
+          }
+        };
+        const timerId = window.setTimeout(cleanupInterceptor, 400);
+        window.addEventListener("click", swallowTrailingClick, { capture: true, once: true });
+        clickInterceptorCleanupRef.current = cleanupInterceptor;
         setPopoverOpen(false);
       }
     };
     const handleKey = (ev: KeyboardEvent) => {
+      if (ev.isComposing || ev.keyCode === 229) {
+        return;
+      }
       if (ev.key === "Escape") {
         ev.preventDefault();
         ev.stopPropagation();
         setPopoverOpen(false);
       }
     };
-    document.addEventListener("pointerdown", handleOutside, true);
+    window.addEventListener("pointerdown", handleOutside, true);
     window.addEventListener("keydown", handleKey, true);
     return () => {
-      document.removeEventListener("pointerdown", handleOutside, true);
+      window.removeEventListener("pointerdown", handleOutside, true);
       window.removeEventListener("keydown", handleKey, true);
     };
   }, [popoverOpen]);
@@ -188,10 +224,22 @@ export const SyncStatusIndicator = memo(function SyncStatusIndicator({
     }
   }, [visualKind]);
 
+  const triggerRetry = () => {
+    if (retryingRef.current) {
+      return;
+    }
+    retryingRef.current = true;
+    setRetrying(true);
+    void onRetrySync().finally(() => {
+      retryingRef.current = false;
+      setRetrying(false);
+    });
+  };
+
   if (visualKind === "local_only") {
     return (
       <div
-        className="hud hud--sync"
+        className={`hud hud--sync ${inspectorOpen ? "is-inspector-open" : ""}`.trim()}
         data-sync-indicator="local_only"
         data-ui-overlay="true"
         title="仅保存在本机"
@@ -210,10 +258,7 @@ export const SyncStatusIndicator = memo(function SyncStatusIndicator({
     }
     if (visualKind === "error") {
       setPopoverOpen(true);
-      setRetrying(true);
-      void onRetrySync().finally(() => {
-        setRetrying(false);
-      });
+      triggerRetry();
       return;
     }
     setPopoverOpen((prev) => !prev);
@@ -280,7 +325,7 @@ export const SyncStatusIndicator = memo(function SyncStatusIndicator({
   return (
     <div
       ref={wrapRef}
-      className="hud hud--sync"
+      className={`hud hud--sync ${inspectorOpen ? "is-inspector-open" : ""}`.trim()}
       data-sync-indicator={visualKind}
       data-ui-overlay="true"
     >
@@ -320,10 +365,7 @@ export const SyncStatusIndicator = memo(function SyncStatusIndicator({
                 className="sync-popover__row sync-popover__row--action"
                 disabled={retrying}
                 onClick={() => {
-                  setRetrying(true);
-                  void onRetrySync().finally(() => {
-                    setRetrying(false);
-                  });
+                  triggerRetry();
                 }}
               >
                 <span>{retrying ? "正在重试…" : "重试"}</span>

@@ -56,6 +56,8 @@ pnpm deploy:cloudflare:dry-run
 ```
 
 > **Supported optional CLI flags**: `--dry-run`, `--no-create` (fail instead of auto-creating a missing D1 database), `--skip-migrations`, `--skip-build`, `--username <value>`, `--password <value>` (optional owner secrets pushed ONLY over `wrangler secret put` stdin — never written to `wrangler.toml` and never echoed to stdout/stderr).
+>
+> **Security recommendation**: Prefer passing `OWNER_PASSWORD` (and `OWNER_USERNAME`) via environment variables (or interactive `wrangler secret put OWNER_PASSWORD`) rather than the `--password` CLI flag so your password is never recorded in shell history or process listings.
 
 ---
 
@@ -81,7 +83,7 @@ pnpm exec wrangler secret put OWNER_PASSWORD
 pnpm exec wrangler secret put SESSION_SECRET
 ```
 
-> **Security note**: Never commit `CLOUDFLARE_API_TOKEN`, `OWNER_USERNAME`, `OWNER_PASSWORD`, `SESSION_SECRET`, or AI API keys into git or `wrangler.toml`.
+> **Security note**: Never commit `CLOUDFLARE_API_TOKEN`, `OWNER_USERNAME`, `OWNER_PASSWORD`, `SESSION_SECRET`, or AI API keys into git or `wrangler.toml`. When automating deploys locally, set `OWNER_PASSWORD` via environment variable instead of `--password` CLI arguments to avoid shell history leakage.
 
 ---
 

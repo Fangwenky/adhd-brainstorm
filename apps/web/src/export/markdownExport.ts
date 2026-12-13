@@ -379,7 +379,7 @@ function renderWorkspaceMarkdownBody(
     if (node.isRoot) {
       tlLines.push("_根节点_");
     }
-    const tlDesc = (node.content ?? "").trim();
+    const tlDesc = (node.timeline.description ?? "").trim();
     if (tlDesc.length > 0) {
       tlLines.push("", tlDesc);
     }

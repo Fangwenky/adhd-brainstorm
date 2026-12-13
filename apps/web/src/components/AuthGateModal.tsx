@@ -3,7 +3,18 @@ import type { AuthActionResult, CloudAuthStatus } from "../sync/authClient.js";
 
 export const LOCAL_TRIAL_STORAGE_KEY = "adhd_brainstorm_local_trial_v03";
 
-const USERNAME_PATTERN = /^[a-zA-Z0-9_.\-@]{2,32}$/;
+const USERNAME_PATTERN = /^[a-zA-Z0-9_.\-@]{2,64}$/;
+
+function isImeComposingKeyEvent(ev: {
+  readonly isComposing?: boolean;
+  readonly keyCode?: number;
+}): boolean {
+  return Boolean(ev.isComposing || ev.keyCode === 229);
+}
+
+function isCredentialFailureResult(res: AuthActionResult): boolean {
+  return res.status === 400 || res.status === 401;
+}
 
 export function readLocalTrialPreference(): boolean {
   if (typeof window === "undefined") {
@@ -119,6 +130,13 @@ export function AuthGateModal({
     };
   }, [revealDelayMs, shouldProbeGate]);
 
+  const usernameRef = useRef(username);
+  usernameRef.current = username;
+  const passwordRef = useRef(password);
+  passwordRef.current = password;
+  const confirmPasswordRef = useRef(confirmPassword);
+  confirmPasswordRef.current = confirmPassword;
+
   // Reset form and auto-focus first empty field when card becomes visible or changes kind
   useEffect(() => {
     if (!isCardVisible) {
@@ -135,20 +153,35 @@ export function AuthGateModal({
     setErrorMessage(null);
     setErrorField(null);
     setRateLimitedMessage(null);
-    const target =
-      cardKind === "legacy_login" ? passwordInputRef.current : usernameInputRef.current;
+    // P2-4: Focus the first empty input field when reopening or switching card kind.
+    let target: HTMLInputElement | null = null;
+    if (cardKind === "legacy_login") {
+      target = passwordInputRef.current;
+    } else if (usernameRef.current.trim().length === 0) {
+      target = usernameInputRef.current;
+    } else if (passwordRef.current.length === 0) {
+      target = passwordInputRef.current;
+    } else if (cardKind === "setup" && confirmPasswordRef.current.length === 0) {
+      target = confirmInputRef.current;
+    } else {
+      target = usernameInputRef.current;
+    }
     target?.focus();
   }, [cardKind, isCardVisible]);
 
-  // Esc closes dialog mode (never dismisses fullscreen blocking gate)
+  // Esc closes dialog mode (never dismisses fullscreen blocking gate; IME-guarded, never leaks to canvas)
   useEffect(() => {
     if (!shouldShowDialogGate || shouldShowFullscreenGate) {
       return;
     }
     const handleKeyDown = (ev: globalThis.KeyboardEvent) => {
+      if (isImeComposingKeyEvent(ev)) {
+        return;
+      }
       if (ev.key === "Escape") {
         ev.preventDefault();
         ev.stopPropagation();
+        ev.stopImmediatePropagation?.();
         onCloseDialog();
       }
     };
@@ -166,6 +199,7 @@ export function AuthGateModal({
       <div
         className="auth-gate auth-gate--connecting"
         data-auth-gate="connecting"
+        data-ui-overlay="true"
         role="status"
         aria-live="polite"
       >
@@ -197,7 +231,7 @@ export function AuthGateModal({
       const trimmedUser = username.trim();
       if (!USERNAME_PATTERN.test(trimmedUser)) {
         setErrorField("username");
-        setErrorMessage("账号需为 2–32 位字母、数字或 _ - . @");
+        setErrorMessage("账号需为 2–64 位字母、数字或 _ - . @");
         usernameInputRef.current?.focus();
         return;
       }
@@ -258,10 +292,17 @@ export function AuthGateModal({
         if (!res.ok) {
           if (isRateLimitedResult(res)) {
             setRateLimitedMessage("尝试次数太多，请 1 分钟后再试");
-          } else {
+          } else if (isCredentialFailureResult(res)) {
             setErrorField("password");
             setErrorMessage("账号或密码不对");
             passwordInputRef.current?.focus();
+          } else {
+            setErrorField("form");
+            setErrorMessage(
+              res.status && res.status >= 500
+                ? "服务暂时不可用，请稍后重试"
+                : res.error?.trim() || "网络连接异常，请检查网络后重试",
+            );
           }
           return;
         }
@@ -289,10 +330,17 @@ export function AuthGateModal({
       if (!res.ok) {
         if (isRateLimitedResult(res)) {
           setRateLimitedMessage("尝试次数太多，请 1 分钟后再试");
-        } else {
+        } else if (isCredentialFailureResult(res)) {
           setErrorField("password");
           setErrorMessage("密码不对");
           passwordInputRef.current?.focus();
+        } else {
+          setErrorField("form");
+          setErrorMessage(
+            res.status && res.status >= 500
+              ? "服务暂时不可用，请稍后重试"
+              : res.error?.trim() || "网络连接异常，请检查网络后重试",
+          );
         }
         return;
       }
@@ -378,7 +426,7 @@ export function AuthGateModal({
                     setErrorMessage(null);
                   }
                 }}
-                placeholder="2–32 位字母、数字或 _ - . @"
+                placeholder="2–64 位字母、数字或 _ - . @"
                 autoComplete="username"
               />
             </div>
@@ -451,6 +499,7 @@ export function AuthGateModal({
                   }}
                   onKeyDown={updateCapsLock}
                   onKeyUp={updateCapsLock}
+                  onBlur={() => setCapsLockOn(false)}
                   placeholder="再次输入密码"
                   autoComplete="new-password"
                 />

@@ -26,6 +26,7 @@ export interface SafeMarkdownProps {
   readonly anchors?: readonly MarkdownAnchorInput[];
   readonly showCaret?: boolean;
   readonly firstLineAsTitle?: boolean;
+  readonly contentOffset?: number;
   readonly titlePrefix?: ReactNode;
   readonly onJumpToNode?: (nodeId: string) => void;
   readonly onHighlightEdge?: (targetNodeId: string | null) => void;
@@ -36,6 +37,7 @@ interface RenderContext {
   readonly spanSupOffset: ReadonlyMap<ResolvedAnchorSpan, number>;
   readonly unresolvedAnchors: readonly MarkdownAnchorInput[];
   readonly matchedUnresolvedIds: Set<string>;
+  readonly minAnchorOffset: number;
   readonly onJumpToNode?: (nodeId: string) => void;
   readonly onHighlightEdge?: (targetNodeId: string | null) => void;
 }
@@ -82,9 +84,13 @@ function collectLeafMatches(
   ctx: RenderContext,
 ): LeafMatch[] {
   const matches: LeafMatch[] = [];
+  if (srcEnd <= ctx.minAnchorOffset) {
+    return matches;
+  }
+  const effectiveSrcStart = Math.max(srcStart, ctx.minAnchorOffset);
   for (const span of ctx.spans) {
-    if (span.start < srcEnd && span.end > srcStart) {
-      const clippedStart = Math.max(srcStart, span.start);
+    if (span.start < srcEnd && span.end > effectiveSrcStart) {
+      const clippedStart = Math.max(effectiveSrcStart, span.start);
       const clippedEnd = Math.min(srcEnd, span.end);
       if (clippedEnd > clippedStart) {
         const supOffset = ctx.spanSupOffset.get(span) ?? span.end;
@@ -99,7 +105,7 @@ function collectLeafMatches(
   }
 
   // Fallback for anchors whose quote could not be found contiguously in raw source
-  if (ctx.unresolvedAnchors.length > 0) {
+  if (ctx.unresolvedAnchors.length > 0 && srcStart >= ctx.minAnchorOffset) {
     for (const anchor of ctx.unresolvedAnchors) {
       if (ctx.matchedUnresolvedIds.has(anchor.targetNodeId) || anchor.quote.length === 0) {
         continue;
@@ -704,13 +710,7 @@ function renderBlocks(
       case "blockquote":
         return (
           <blockquote key={key} className="md__blockquote">
-            {renderBlocks(
-              block.children,
-              ctx,
-              key,
-              caretHere,
-              firstLineAsTitle ? { firstLineAsTitle: true } : undefined,
-            )}
+            {renderBlocks(block.children, ctx, key, caretHere)}
           </blockquote>
         );
 
@@ -783,6 +783,7 @@ export const SafeMarkdown = memo(function SafeMarkdown({
   anchors = [],
   showCaret = false,
   firstLineAsTitle = false,
+  contentOffset = 0,
   titlePrefix,
   onJumpToNode,
   onHighlightEdge,
@@ -799,7 +800,10 @@ export const SafeMarkdown = memo(function SafeMarkdown({
 
   if (doc.blocks.length === 0) {
     return (
-      <div className={firstLineAsTitle ? "md md--first-line-title" : "md"}>
+      <div
+        className={firstLineAsTitle ? "md md--first-line-title" : "md"}
+        data-content-offset={contentOffset > 0 ? contentOffset : undefined}
+      >
         {titlePrefix ? <div className="md__title-prefix-standalone">{titlePrefix}</div> : null}
         <p>{showCaret ? <span className="card__caret" aria-hidden="true" /> : null}</p>
       </div>
@@ -811,6 +815,7 @@ export const SafeMarkdown = memo(function SafeMarkdown({
     spanSupOffset,
     unresolvedAnchors: resolvedAnchors.unresolvedAnchors,
     matchedUnresolvedIds: new Set<string>(),
+    minAnchorOffset: Math.max(0, contentOffset),
     onJumpToNode,
     onHighlightEdge,
   };
@@ -820,7 +825,10 @@ export const SafeMarkdown = memo(function SafeMarkdown({
     firstLineAsTitle && firstBlock?.type === "heading" && firstBlock.level === 1;
 
   return (
-    <div className={firstLineAsTitle ? "md md--first-line-title" : "md"}>
+    <div
+      className={firstLineAsTitle ? "md md--first-line-title" : "md"}
+      data-content-offset={contentOffset > 0 ? contentOffset : undefined}
+    >
       {titlePrefix && !hasLeadingCardTitle ? (
         <div className="md__title-prefix-standalone">{titlePrefix}</div>
       ) : null}

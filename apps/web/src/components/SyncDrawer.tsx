@@ -8,7 +8,7 @@ import {
 import type { SyncEngineSnapshot } from "../sync/syncEngine.js";
 import { formatSyncReadOnlySummary } from "./SyncStatusIndicator.js";
 
-const USERNAME_PATTERN = /^[a-zA-Z0-9_.\-@]{2,32}$/;
+const USERNAME_PATTERN = /^[a-zA-Z0-9_.\-@]{2,64}$/;
 
 export interface SyncSettingsContentProps {
   readonly active: boolean;
@@ -100,7 +100,7 @@ export function SyncSettingsContent({
     setNotice(null);
     const trimmed = usernameDraft.trim();
     if (!USERNAME_PATTERN.test(trimmed)) {
-      setError("账号需为 2–32 位字母、数字或 _ - . @");
+      setError("账号需为 2–64 位字母、数字或 _ - . @");
       return;
     }
     if (authStatus.hasUsername && usernameCurrentPassword.length === 0) {
@@ -252,7 +252,7 @@ export function SyncSettingsContent({
               type="text"
               className="drawer__input"
               aria-label="新账号名"
-              placeholder="2–32 位字母、数字或 _ - . @"
+              placeholder="2–64 位字母、数字或 _ - . @"
               value={usernameDraft}
               onChange={(e) => setUsernameDraft(e.target.value)}
               autoComplete="username"

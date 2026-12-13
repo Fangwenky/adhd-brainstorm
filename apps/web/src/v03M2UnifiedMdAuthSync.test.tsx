@@ -273,7 +273,7 @@ describe("ADHD-Brainstorm v0.3-M2 Behavioral & Integration Suite", () => {
     // Invalid short username focuses username field and shows pure B&W alert
     fireEvent.change(screen.getByLabelText("账号"), { target: { value: "a" } });
     fireEvent.click(screen.getByRole("button", { name: "创建并开始同步" }));
-    expect(screen.getByRole("alert").textContent).toContain("2–32");
+    expect(screen.getByRole("alert").textContent).toContain("2–64");
 
     fireEvent.change(screen.getByLabelText("账号"), { target: { value: "fang_01" } });
     fireEvent.change(screen.getByLabelText("密码"), { target: { value: "pass12345" } });
@@ -359,13 +359,15 @@ describe("ADHD-Brainstorm v0.3-M2 Behavioral & Integration Suite", () => {
     const onOpenSyncSettings = vi.fn();
     const onRetrySync = vi.fn(async () => ({ ok: true }));
 
+    const fixedLocalExpiry = new Date(2027, 0, 12, 12, 0, 0).getTime();
+
     // 5a. Idle: 6px dot ONLY, no visible label text; click opens 260px popover without "立即同步"
     const { rerender } = render(
       <SyncStatusIndicator
         authStatus={makeAuthStatus()}
         syncSnapshot={makeSyncSnapshot({ state: "idle", pendingOutboxCount: 0 })}
         pendingOutboxCount={0}
-        sessionExpiresAt={Date.UTC(2027, 0, 12)}
+        sessionExpiresAt={fixedLocalExpiry}
         onOpenAuthGate={onOpenAuthGate}
         onOpenSyncSettings={onOpenSyncSettings}
         onRetrySync={onRetrySync}
@@ -386,7 +388,7 @@ describe("ADHD-Brainstorm v0.3-M2 Behavioral & Integration Suite", () => {
         authStatus={makeAuthStatus()}
         syncSnapshot={makeSyncSnapshot({ state: "pushing" })}
         pendingOutboxCount={1}
-        sessionExpiresAt={Date.UTC(2027, 0, 12)}
+        sessionExpiresAt={fixedLocalExpiry}
         labelDelayMs={800}
         onOpenAuthGate={onOpenAuthGate}
         onOpenSyncSettings={onOpenSyncSettings}
@@ -409,7 +411,7 @@ describe("ADHD-Brainstorm v0.3-M2 Behavioral & Integration Suite", () => {
         authStatus={makeAuthStatus()}
         syncSnapshot={makeSyncSnapshot({ state: "idle", pendingOutboxCount: 3 })}
         pendingOutboxCount={3}
-        sessionExpiresAt={Date.UTC(2027, 0, 12)}
+        sessionExpiresAt={fixedLocalExpiry}
         onOpenAuthGate={onOpenAuthGate}
         onOpenSyncSettings={onOpenSyncSettings}
         onRetrySync={onRetrySync}
@@ -423,7 +425,7 @@ describe("ADHD-Brainstorm v0.3-M2 Behavioral & Integration Suite", () => {
         authStatus={makeAuthStatus()}
         syncSnapshot={makeSyncSnapshot({ state: "offline", pendingOutboxCount: 2 })}
         pendingOutboxCount={2}
-        sessionExpiresAt={Date.UTC(2027, 0, 12)}
+        sessionExpiresAt={fixedLocalExpiry}
         onOpenAuthGate={onOpenAuthGate}
         onOpenSyncSettings={onOpenSyncSettings}
         onRetrySync={onRetrySync}
@@ -437,7 +439,7 @@ describe("ADHD-Brainstorm v0.3-M2 Behavioral & Integration Suite", () => {
         authStatus={makeAuthStatus()}
         syncSnapshot={makeSyncSnapshot({ state: "backoff" })}
         pendingOutboxCount={0}
-        sessionExpiresAt={Date.UTC(2027, 0, 12)}
+        sessionExpiresAt={fixedLocalExpiry}
         onOpenAuthGate={onOpenAuthGate}
         onOpenSyncSettings={onOpenSyncSettings}
         onRetrySync={onRetrySync}
@@ -467,7 +469,7 @@ describe("ADHD-Brainstorm v0.3-M2 Behavioral & Integration Suite", () => {
         authStatus={makeAuthStatus()}
         syncSnapshot={makeSyncSnapshot({ state: "idle", lastError: "HTTP 503" })}
         pendingOutboxCount={0}
-        sessionExpiresAt={Date.UTC(2027, 0, 12)}
+        sessionExpiresAt={fixedLocalExpiry}
         onOpenAuthGate={onOpenAuthGate}
         onOpenSyncSettings={onOpenSyncSettings}
         onRetrySync={onRetrySync}

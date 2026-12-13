@@ -758,11 +758,23 @@ export function convertNodeKind<K extends CanvasNodeKind>(
       return md.length > 0 ? md : node.content;
     }
     if (node.kind === "timeline_task") {
+      const desc = (node.timeline.description ?? "").trim();
+      const checklist = serializeTimelineToChecklist(node.timeline);
+      const combinedTimelineMarkdown =
+        desc.length > 0 && checklist.length > 0
+          ? `${desc}\n\n${checklist}`
+          : desc.length > 0
+            ? desc
+            : checklist;
+
+      // If the user explicitly authored a timeline description, always preserve BOTH description & checklist.
+      if (desc.length > 0) {
+        return combinedTimelineMarkdown;
+      }
       if (node.content.trim().length > 0 && node.timeline.items.length === 0) {
         return node.content;
       }
       if (node.content.trim().length > 0) {
-        const checklist = serializeTimelineToChecklist(node.timeline);
         const projectedFromContent = buildTimelineFromNode(
           { ...node, kind: "note" } as NoteNode,
           node.timeline.startAt,
@@ -787,7 +799,7 @@ export function convertNodeKind<K extends CanvasNodeKind>(
         }
         return checklist.length > 0 ? checklist : node.content;
       }
-      return serializeTimelineToChecklist(node.timeline);
+      return checklist;
     }
     return node.content;
   };

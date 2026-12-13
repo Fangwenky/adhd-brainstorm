@@ -1,4 +1,5 @@
 import {
+  clampUtf16Safe,
   composeMarkdownDoc,
   isTableData,
   isValidTableJson,
@@ -53,6 +54,7 @@ export interface TableCardProps {
   readonly onDeleteNode?: (nodeId: string) => void;
   readonly menuCloseSeq?: number;
   readonly onMenuOpenChange?: (nodeId: string, open: boolean) => void;
+  readonly onRegisterEditorFlush?: (nodeId: string, flush: (() => void) | null) => void;
   readonly onRegisterElement: (nodeId: string, element: HTMLDivElement | null) => void;
 }
 
@@ -115,6 +117,7 @@ export const TableCard = memo(function TableCard({
   onDeleteNode,
   menuCloseSeq = 0,
   onMenuOpenChange,
+  onRegisterEditorFlush,
   onRegisterElement,
 }: TableCardProps) {
   const [menuOpen, setMenuOpen] = useState(false);
@@ -200,6 +203,24 @@ export const TableCard = memo(function TableCard({
     }
   }, []);
 
+  // P1-1: Register synchronous header editor flush while editing so fast pointerdown exits persist typed text.
+  useEffect(() => {
+    if (!editing) {
+      pendingHeaderClickCoordsRef.current = null;
+      pendingFocusTitleRef.current = false;
+      return;
+    }
+    if (!onRegisterEditorFlush) {
+      return;
+    }
+    onRegisterEditorFlush(node.id, () => {
+      headerEditorHandleRef.current?.flush();
+    });
+    return () => {
+      onRegisterEditorFlush(node.id, null);
+    };
+  }, [editing, node.id, onRegisterEditorFlush]);
+
   // Apply queued focus (cell / header / title) or auto-focus top-left (0, 0) cell on entering edit mode (§3.4)
   useEffect(() => {
     const enteredEditing = editing && !prevEditingRef.current;
@@ -209,7 +230,9 @@ export const TableCard = memo(function TableCard({
     }
     if (pendingFocusTitleRef.current) {
       pendingFocusTitleRef.current = false;
-      headerEditorHandleRef.current?.focus();
+      if (pendingHeaderClickCoordsRef.current === null) {
+        headerEditorHandleRef.current?.focus();
+      }
       return;
     }
     if (pendingFocusHeaderIdxRef.current !== null) {
@@ -244,26 +267,31 @@ export const TableCard = memo(function TableCard({
 
   const handleHeaderDocChange = useCallback(
     (nextDoc: string) => {
-      if (streaming) return;
+      if (streaming || nextDoc === composedHeaderDoc) return;
       const parsed = parseMarkdownDoc(nextDoc);
-      const nextCaption = parsed.body.trim();
+      // P1-5: Clamp caption to TABLE_BOUNDS.maxCaptionChars (500) and enforce 256 KiB table_json budget.
+      const nextCaption = clampUtf16Safe(parsed.body.trim(), TABLE_BOUNDS.maxCaptionChars);
       const prevCaption = (node.table.caption ?? "").trim();
       const patch: { title?: string; table?: TableData } = {};
       if (parsed.title !== node.title) {
         patch.title = parsed.title;
       }
       if (nextCaption !== prevCaption) {
-        const nextTable: TableData = {
-          ...node.table,
-          ...(nextCaption.length > 0 ? { caption: nextCaption } : { caption: undefined }),
-        };
-        patch.table = nextTable;
+        const { caption: _prevCap, ...tableRest } = node.table;
+        const candidateTable: TableData =
+          nextCaption.length > 0 ? { ...tableRest, caption: nextCaption } : tableRest;
+        if (isTableData(candidateTable) && isValidTableJson(JSON.stringify(candidateTable))) {
+          setBoundsNotice(null);
+          patch.table = candidateTable;
+        } else {
+          setBoundsNotice("已达表格容量上限（最多 20 列 × 200 行，256 KiB），说明未保存");
+        }
       }
       if (patch.title !== undefined || patch.table !== undefined) {
         onUpdateTable(node.id, patch);
       }
     },
-    [node.id, node.table, node.title, onUpdateTable, streaming],
+    [composedHeaderDoc, node.id, node.table, node.title, onUpdateTable, streaming],
   );
 
   const handleHeaderSaveAndExit = useCallback(
@@ -700,7 +728,12 @@ export const TableCard = memo(function TableCard({
               ariaLabel="表格标题"
               placeholder="未命名表格"
               variant="header"
-              autoFocus={false}
+              autoFocus={
+                pendingFocusTitleRef.current ||
+                pendingHeaderClickCoordsRef.current !== null ||
+                rows.length === 0 ||
+                columns.length === 0
+              }
               disabled={streaming}
               initialClickCoords={pendingHeaderClickCoordsRef.current}
               editorHandleRef={headerEditorHandleRef}

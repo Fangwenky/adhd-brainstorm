@@ -13,6 +13,7 @@ import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import {
+  CliUsageError,
   extractDatabaseIdFromCreateOutput,
   extractDeployedUrlFromOutput,
   POST_DEPLOY_SYNC_GUIDANCE,
@@ -22,6 +23,7 @@ import {
   renderDeployWranglerConfig,
   resolveDeployOptions,
   runCloudflareDeploy,
+  USAGE_TEXT,
 } from "./deploy-cloudflare-lib.mjs";
 
 const SCRIPTS_DIR = dirname(fileURLToPath(import.meta.url));
@@ -799,7 +801,137 @@ describe("deploy-cloudflare v0.3 owner secret stdin piping & live URL guidance",
           execPath: "/fake/node",
           runCommand: () => ({ status: 0, signal: null, stdout: "", stderr: "" }),
         }),
-      ).toThrow(/at least 8 characters/);
+      ).toThrow(/at least 8/);
+    } finally {
+      fixture.cleanup();
+    }
+  });
+
+  it("[P1-11] hardens CLI flag parsing against flag swallowing (--password --dry-run) and empty strings while supporting --flag=value", () => {
+    // --flag=value syntax works cleanly
+    expect(
+      parseCliArgs(["--username=alice_01", "--password=MyStrongPassword!9", "--dry-run"]),
+    ).toEqual({
+      dryRun: true,
+      noCreate: false,
+      skipMigrations: false,
+      skipBuild: false,
+      help: false,
+      username: "alice_01",
+      password: "MyStrongPassword!9",
+    });
+
+    // Missing, empty, or flag-like next values MUST throw CliUsageError (NEVER swallow --dry-run!)
+    const badInvocations: string[][] = [
+      ["--password", "--dry-run"],
+      ["--password", "--help"],
+      ["--password", "-h"],
+      ["--password", ""],
+      ["--password="],
+      ["--username", "--dry-run"],
+      ["--username", ""],
+      ["--username="],
+    ];
+    for (const args of badInvocations) {
+      expect(
+        () => parseCliArgs(args),
+        `expected CliUsageError for ${JSON.stringify(args)}`,
+      ).toThrow(CliUsageError);
+    }
+  });
+
+  it("[P1-12] rejects leading/trailing whitespace passwords and passwords > 256 chars without echoing them", () => {
+    const fixture = createTempRepoFixture();
+    try {
+      const whitespaceCases = ["  LeadingSpacePass!", "TrailingSpacePass! ", " BothSidesPass! "];
+      for (const pw of whitespaceCases) {
+        let caught: unknown;
+        try {
+          runCloudflareDeploy({
+            repoRoot: fixture.dir,
+            argv: ["--dry-run"],
+            env: { OWNER_PASSWORD: pw },
+            wranglerBin: "/fake/wrangler.js",
+            execPath: "/fake/node",
+            runCommand: () => ({ status: 0, signal: null, stdout: "", stderr: "" }),
+          });
+        } catch (err) {
+          caught = err;
+        }
+        expect(caught).toBeInstanceOf(Error);
+        const msg = (caught as Error).message;
+        expect(msg).toMatch(/leading or trailing whitespace/i);
+        expect(msg).not.toContain(pw.trim());
+      }
+
+      const tooLong = `Secret_${"x".repeat(260)}`;
+      let caughtLong: unknown;
+      try {
+        runCloudflareDeploy({
+          repoRoot: fixture.dir,
+          argv: ["--dry-run"],
+          env: { OWNER_PASSWORD: tooLong },
+          wranglerBin: "/fake/wrangler.js",
+          execPath: "/fake/node",
+          runCommand: () => ({ status: 0, signal: null, stdout: "", stderr: "" }),
+        });
+      } catch (err) {
+        caughtLong = err;
+      }
+      expect(caughtLong).toBeInstanceOf(Error);
+      const longMsg = (caughtLong as Error).message;
+      expect(longMsg).toMatch(/256/);
+      expect(longMsg).not.toContain("Secret_");
+    } finally {
+      fixture.cleanup();
+    }
+  });
+
+  it("[P2-7] redacts secret values when wrangler secret put fails and recommends OWNER_PASSWORD env var in help text", () => {
+    expect(USAGE_TEXT).toContain("OWNER_PASSWORD");
+    expect(USAGE_TEXT).toMatch(/shell history/i);
+
+    const fixture = createTempRepoFixture();
+    try {
+      const secretUser = "secret_owner_name_99";
+      const secretPass = "UltraSensitive!Pass#999";
+
+      for (const failTarget of ["OWNER_USERNAME", "OWNER_PASSWORD"] as const) {
+        let caught: unknown;
+        try {
+          runCloudflareDeploy({
+            repoRoot: fixture.dir,
+            argv: [],
+            env: {
+              ADHD_D1_DATABASE_ID: "11111111-2222-3333-4444-555555555555",
+              OWNER_USERNAME: secretUser,
+              OWNER_PASSWORD: secretPass,
+            },
+            wranglerBin: "/fake/wrangler.js",
+            execPath: "/fake/node",
+            log: () => {},
+            runCommand: (_cmd, args) => {
+              if (args[1] === "secret" && args[3] === failTarget) {
+                return {
+                  status: 1,
+                  signal: null,
+                  stdout: `echoed ${secretUser} ${secretPass}`,
+                  stderr: `wrangler failed with ${secretUser} and ${secretPass}`,
+                };
+              }
+              return { status: 0, signal: null, stdout: "", stderr: "" };
+            },
+          });
+        } catch (err) {
+          caught = err;
+        }
+        expect(caught).toBeInstanceOf(Error);
+        const msg = (caught as Error).message;
+        expect(msg).toContain(`wrangler secret put ${failTarget}`);
+        expect(msg).toMatch(/redacted/i);
+        expect(msg).not.toContain(secretUser);
+        expect(msg).not.toContain(secretPass);
+      }
     } finally {
       fixture.cleanup();
     }

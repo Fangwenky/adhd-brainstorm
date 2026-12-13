@@ -1,4 +1,5 @@
 import {
+  DEFAULT_SYNCED_USER_SETTINGS,
   DEFAULT_USER_SETTINGS_ID,
   type ProviderProfile,
   parseSyncedUserSettingsJson,
@@ -19,6 +20,7 @@ import {
   syncProviderProfileToDomain,
 } from "../adapters/storage.js";
 import type { AvailableModelOption } from "../components/AiBranchCard.js";
+import { LOCAL_TRIAL_STORAGE_KEY } from "../components/AuthGateModal.js";
 import type { SaveProviderProfileInput } from "../components/ModelDrawer.js";
 import {
   MasterKeyStore,
@@ -83,6 +85,8 @@ export interface UseCloudAndModelRuntimeOptions {
   readonly onNavigate?: (url: string) => void;
   readonly onRemoteDataApplied: () => Promise<void>;
   readonly onFlushPendingPersistence?: () => Promise<void>;
+  readonly onBeforeClearLocalData?: () => Promise<void>;
+  readonly onLocalDataCleared?: () => Promise<void> | void;
   readonly onSyncedSettingsApplied?: (settings: SyncedUserSettings) => void;
   readonly getBusyIds?: () => ReadonlySet<string>;
   readonly getEnablePromptCache?: () => boolean;
@@ -395,6 +399,8 @@ export function useCloudAndModelRuntime({
   onNavigate,
   onRemoteDataApplied,
   onFlushPendingPersistence,
+  onBeforeClearLocalData,
+  onLocalDataCleared,
   onSyncedSettingsApplied,
   getBusyIds,
   getEnablePromptCache,
@@ -444,6 +450,10 @@ export function useCloudAndModelRuntime({
   onRemoteDataAppliedRef.current = onRemoteDataApplied;
   const onFlushPendingPersistenceRef = useRef(onFlushPendingPersistence);
   onFlushPendingPersistenceRef.current = onFlushPendingPersistence;
+  const onBeforeClearLocalDataRef = useRef(onBeforeClearLocalData);
+  onBeforeClearLocalDataRef.current = onBeforeClearLocalData;
+  const onLocalDataClearedRef = useRef(onLocalDataCleared);
+  onLocalDataClearedRef.current = onLocalDataCleared;
   const onSyncedSettingsAppliedRef = useRef(onSyncedSettingsApplied);
   onSyncedSettingsAppliedRef.current = onSyncedSettingsApplied;
   const getBusyIdsRef = useRef(getBusyIds);
@@ -1346,6 +1356,16 @@ export function useCloudAndModelRuntime({
               error: err instanceof Error ? err.message : "密钥加密失败",
             };
           }
+        } else if (
+          existing &&
+          input.apiKey.trim().length === 0 &&
+          existing.encrypted_secret !== null &&
+          existing.sync_scope === "cloud"
+        ) {
+          // P2-5: Preserve existing encrypted_secret & cloud sync_scope when editing profile
+          // metadata without providing a new API key (e.g. after skipping legacy v1 migration).
+          encryptedSecret = existing.encrypted_secret;
+          syncScope = existing.sync_scope;
         }
 
         if (effectiveKey.length > 0) {
@@ -1839,6 +1859,18 @@ export function useCloudAndModelRuntime({
       probeControllerRef.current = null;
       syncEngineRef.current?.broadcastAuthChanged("logged_out");
       stopSyncEngine();
+      // Clear any stale busy / deferred hydration markers on logout (P0-4)
+      if (busyIdsRef.current.size > 0) {
+        const emptyBusy = new Set<string>();
+        busyIdsRef.current = emptyBusy;
+        setBusyIds(emptyBusy);
+      }
+      hasPendingDeferredHydrationRef.current = false;
+      if (deferredHydrationIdsRef.current.size > 0) {
+        const emptyDeferred = new Set<string>();
+        deferredHydrationIdsRef.current = emptyDeferred;
+        setDeferredHydrationIds(emptyDeferred);
+      }
       masterKeyRef.current = null;
       setMasterKeyReady(false);
       writeStoredSessionExpiresAt(null);
@@ -1854,42 +1886,41 @@ export function useCloudAndModelRuntime({
       } finally {
         if (authEpochRef.current === epoch && apiBaseUrlRef.current === currentBaseUrl) {
           clearCrossOriginAuthToken(currentBaseUrl);
-          await scheduleCachedCloudSecretsCleanup(epoch);
           if (options?.clearLocalData) {
             try {
-              const outbox = await storage.listOutbox(10_000);
-              if (outbox.length > 0) {
-                await storage.acknowledgeOutboxEntries(
-                  outbox.map((entry) => ({
-                    opId: entry.opId,
-                    entity: entry.entity,
-                    id: entry.id,
-                    updatedAt: entry.updatedAt,
-                    clientRev: entry.clientRev,
-                  })),
-                );
+              // P0-3: Abort ALL active AI streams (branch & table) and drain pending write queues
+              // BEFORE wiping local stores so no late chunk or async write resurrects deleted rows!
+              await streamCoordinatorRef.current?.abortAllAndWait();
+              if (onBeforeClearLocalDataRef.current) {
+                await onBeforeClearLocalDataRef.current();
+              } else if (onFlushPendingPersistenceRef.current) {
+                await onFlushPendingPersistenceRef.current().catch(() => {});
               }
-              const secretIds = await storage.listLocalSecretProfileIds();
-              for (const id of secretIds) {
-                await storage.deleteLocalSecret(id);
+              await storage.clearAllLocalData();
+              if (typeof window !== "undefined") {
+                try {
+                  window.localStorage.removeItem(LOCAL_PREFERENCES_STORAGE_KEY);
+                  window.localStorage.removeItem(LOCAL_TRIAL_STORAGE_KEY);
+                  window.localStorage.removeItem(DISMISSED_LEGACY_VAULT_STORAGE_KEY);
+                  window.localStorage.removeItem(SESSION_EXPIRES_STORAGE_KEY);
+                } catch {
+                  // Ignore storage access errors
+                }
               }
-              await storage.clearVaultKeys();
-              await storage.replaceAllSyncedEntities(
-                {
-                  workspaces: [],
-                  workspace_links: [],
-                  nodes: [],
-                  edges: [],
-                  provider_profiles: [],
-                  user_settings: [],
-                },
-                { headSeq: 0 },
-              );
+              setDismissedLegacyVaultIds(new Set());
+              setLegacyVaultProfileIds([]);
+              const resetSettings: SyncedUserSettings = { ...DEFAULT_SYNCED_USER_SETTINGS };
+              syncedSettingsRef.current = resetSettings;
+              setSyncedSettings(resetSettings);
               await refreshProfilesAndOutbox();
-              await onRemoteDataAppliedRef.current();
+              if (onLocalDataClearedRef.current) {
+                await onLocalDataClearedRef.current();
+              }
             } catch (err) {
               console.error("[useCloudAndModelRuntime] Failed to clear local data on logout:", err);
             }
+          } else {
+            await scheduleCachedCloudSecretsCleanup(epoch);
           }
         }
       }
@@ -2225,6 +2256,7 @@ export function useCloudAndModelRuntime({
     syncedSettings,
     updateSyncedSettings,
     busyIds,
+    getBusyIds: getCombinedBusyIds,
     deferredHydrationIds,
     markEntityBusy,
     releaseEntityBusy,

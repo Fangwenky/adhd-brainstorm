@@ -475,7 +475,11 @@ export function ModelSettingsContent({
               />
             </label>
 
-            <p className="drawer__caption">已用登录密码在本机加密，跨设备自动同步</p>
+            <p className="drawer__caption">
+              {masterKeyReady
+                ? "已用登录密码在本机加密，跨设备自动同步"
+                : "本机未解锁，重新登录后自动加密同步"}
+            </p>
 
             <label className="drawer__check">
               <input

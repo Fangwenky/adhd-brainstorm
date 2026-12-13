@@ -1,9 +1,15 @@
 import { describe, expect, it } from "vitest";
 import { convertNodeKind } from "../graph/convert.js";
-import { createNoteNode, createWorkspace } from "../schema/domain.js";
+import {
+  createNoteNode,
+  createTimelineTaskNode,
+  createWorkspace,
+  isCanvasNode,
+} from "../schema/domain.js";
 import { createSearchIndex } from "../search/searchIndex.js";
 import {
   buildRenderableNodeMarkdown,
+  buildRenderableNodeMarkdownWithOffset,
   composeMarkdownDoc,
   ensureMarkdownH1Prefix,
   parseMarkdownDoc,
@@ -170,5 +176,76 @@ describe("nodeDocument bidirectional first-line H1 Markdown contract", () => {
     expect(hits.some((h) => h.id === "n-md-1" && h.matchedField === "title")).toBe(true);
     const bodyHits = index.search("梳理架构");
     expect(bodyHits.some((h) => h.id === "n-md-1" && h.matchedField === "content")).toBe(true);
+  });
+
+  it("[P2-3] avoids double-prefixing legacy '# Old' titles, prefixes '#hashtag', and reports exact bodyOffset", () => {
+    // Legacy stored title already starting with `# ` must NOT produce `# # Old`
+    expect(buildRenderableNodeMarkdown("# Old", "正文段落")).toBe("# Old\n\n正文段落");
+    expect(buildRenderableNodeMarkdown("# Old", "")).toBe("# Old");
+    expect(buildRenderableNodeMarkdown("# Old", "# Old\n\n正文段落")).toBe("# Old\n\n正文段落");
+
+    // Exact bodyOffset alignment for NoteCard anchor offset shifting (P1-6)
+    const plain = buildRenderableNodeMarkdownWithOffset("核心结论", "正文内容");
+    expect(plain).toEqual({
+      markdown: "# 核心结论\n\n正文内容",
+      bodyOffset: "# 核心结论\n\n".length,
+    });
+    expect(plain.markdown.slice(plain.bodyOffset)).toBe("正文内容");
+
+    const legacy = buildRenderableNodeMarkdownWithOffset("# Old", "正文内容");
+    expect(legacy).toEqual({
+      markdown: "# Old\n\n正文内容",
+      bodyOffset: "# Old\n\n".length,
+    });
+    expect(legacy.markdown.slice(legacy.bodyOffset)).toBe("正文内容");
+
+    const emptyTitle = buildRenderableNodeMarkdownWithOffset("", "无标题正文");
+    expect(emptyTitle).toEqual({ markdown: "无标题正文", bodyOffset: 0 });
+
+    // `#hashtag` (no space after `#`) is NOT an ATX heading -> MUST get `# ` prefixed
+    expect(ensureMarkdownH1Prefix("#hashtag\n\n正文")).toBe("# #hashtag\n\n正文");
+    expect(ensureMarkdownH1Prefix("#tag 标题\n正文")).toBe("# #tag 标题\n正文");
+    expect(ensureMarkdownH1Prefix("# 真正标题\n\n正文")).toBe("# 真正标题\n\n正文");
+  });
+
+  it("[P1-4] isolates TimelineTask.description from lossless sidecar node.content and preserves both description and checklist on timeline_task -> note", () => {
+    const note = createNoteNode({
+      id: "n-tl-sidecar",
+      workspaceId: "ws-1",
+      title: "季度计划",
+      content: "- [ ] 调研架构\n- [x] 完成原型",
+    });
+
+    const timeline = convertNodeKind(note, "timeline_task");
+    expect(timeline.kind).toBe("timeline_task");
+    // Sidecar `node.content` is preserved for lossless undo, while timeline.description starts undefined
+    expect(timeline.content).toBe("- [ ] 调研架构\n- [x] 完成原型");
+    expect(timeline.timeline.description).toBeUndefined();
+
+    // Editing timeline.description stays in timeline_json (ZERO collision with sidecar node.content)
+    const editedTimeline = createTimelineTaskNode({
+      ...timeline,
+      timeline: {
+        ...timeline.timeline,
+        description: "本季度重点目标说明",
+      },
+    });
+    expect(isCanvasNode(editedTimeline)).toBe(true);
+    expect(editedTimeline.timeline.description).toBe("本季度重点目标说明");
+
+    // SearchIndex indexes timeline.description cleanly
+    const ws = createWorkspace({ id: "ws-1", title: "实验画布" });
+    const searchIdx = createSearchIndex({ workspaces: [ws], nodes: [editedTimeline] });
+    const descHits = searchIdx.search("重点目标说明");
+    expect(descHits.some((h) => h.id === "n-tl-sidecar" && h.matchedField === "timeline")).toBe(
+      true,
+    );
+
+    // Converting timeline_task -> note preserves BOTH timeline.description AND checklist items!
+    const backToNote = convertNodeKind(editedTimeline, "note");
+    expect(backToNote.kind).toBe("note");
+    expect(backToNote.content).toContain("本季度重点目标说明");
+    expect(backToNote.content).toContain("- [ ] 调研架构");
+    expect(backToNote.content).toContain("- [x] 完成原型");
   });
 });

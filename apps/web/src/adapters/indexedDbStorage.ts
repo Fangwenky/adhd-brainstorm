@@ -762,6 +762,27 @@ export class IndexedDBStorage implements StorageAdapter {
     await idbTransactionDone(tx);
   }
 
+  async clearAllLocalData(): Promise<void> {
+    const db = await this.#openDb();
+    const stores = [
+      ...SYNC_ENTITY_NAMES,
+      STORE_LOCAL_SECRETS,
+      STORE_VAULT_KEYS,
+      STORE_SYNC_META,
+      STORE_LOCAL_OUTBOX,
+    ];
+    const tx = db.transaction(stores, "readwrite");
+    for (const storeName of stores) {
+      tx.objectStore(storeName).clear();
+    }
+    const freshMeta = createInitialSyncMeta(this.#clientIdHint);
+    tx.objectStore(STORE_SYNC_META).put({
+      key: SYNC_META_KEY,
+      value: freshMeta,
+    } satisfies StoredSyncMetaRow);
+    await idbTransactionDone(tx);
+  }
+
   async close(): Promise<void> {
     const pending = this.#dbPromise;
     this.#dbPromise = null;

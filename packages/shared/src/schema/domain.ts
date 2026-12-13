@@ -96,6 +96,7 @@ export interface TimelineTask {
   nowRatio: number;
   axisLabels: readonly string[];
   items: TimelineTaskItem[];
+  description?: string;
 }
 
 export type TableColumnAlign = "left" | "center" | "right";
@@ -580,6 +581,9 @@ export function createTimelineTaskNode(
     nowRatio: input.timeline?.nowRatio ?? 0.43,
     axisLabels: input.timeline?.axisLabels ?? ["一", "二", "三", "四", "五", "六", "日"],
     items: [...items],
+    ...(input.timeline?.description !== undefined
+      ? { description: input.timeline.description }
+      : {}),
   };
 
   return {
@@ -875,7 +879,8 @@ function isTimelineTask(value: unknown): value is TimelineTask {
     Array.isArray(value.axisLabels) &&
     value.axisLabels.every((label) => typeof label === "string") &&
     Array.isArray(value.items) &&
-    value.items.every((item) => isTimelineTaskItem(item))
+    value.items.every((item) => isTimelineTaskItem(item)) &&
+    (value.description === undefined || typeof value.description === "string")
   );
 }
 

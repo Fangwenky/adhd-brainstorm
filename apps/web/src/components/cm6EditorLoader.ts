@@ -1,5 +1,5 @@
 import { defaultKeymap, history, historyKeymap } from "@codemirror/commands";
-import { EditorState, type Extension } from "@codemirror/state";
+import { EditorState, type Extension, Prec } from "@codemirror/state";
 import {
   Decoration,
   type DecorationSet,
@@ -10,6 +10,11 @@ import {
   type ViewUpdate,
 } from "@codemirror/view";
 
+export interface Cm6SelectionRange {
+  readonly anchor: number;
+  readonly head: number;
+}
+
 export interface Cm6MountOptions {
   readonly parent: HTMLElement;
   readonly initialDoc: string;
@@ -18,7 +23,13 @@ export interface Cm6MountOptions {
   readonly disableTab: boolean;
   readonly saveOnModEnter: boolean;
   readonly initialClickCoords?: { readonly x: number; readonly y: number } | null;
+  readonly initialSelection?: Cm6SelectionRange | null;
   readonly autoFocus: boolean;
+  /**
+   * When true, skips calling `posAtCoords` / `view.focus()` inside `mountCm6Editor` so callers
+   * can make the host container visible in DOM first and then invoke `positionAndFocus()` in `useLayoutEffect`.
+   */
+  readonly deferInitialFocus?: boolean;
   readonly onDocChanged: (nextDoc: string, composing: boolean) => void;
   readonly onCompositionEnd: (doc: string) => void;
   readonly onSaveAndExit: (doc: string) => void;
@@ -30,6 +41,10 @@ export interface Cm6MountedEditor {
   readonly isFocused: () => boolean;
   readonly isComposing: () => boolean;
   readonly setExternalDoc: (nextDoc: string) => void;
+  readonly positionAndFocus: (options?: {
+    readonly initialClickCoords?: { readonly x: number; readonly y: number } | null;
+    readonly selection?: Cm6SelectionRange | null;
+  }) => void;
   readonly focus: () => void;
   readonly destroy: () => void;
 }
@@ -111,13 +126,15 @@ export function buildUnifiedMarkdownExtensions(options: {
     { decorations: (v) => v.decorations },
   );
 
+  let imeKeyDownActive = false;
+
   const customKeyBindings = [
     ...(options.saveOnModEnter
       ? [
           {
             key: "Mod-Enter",
             run: (view: EditorView) => {
-              if (view.composing) {
+              if (view.composing || imeKeyDownActive) {
                 return false;
               }
               options.onSaveAndExit(view.state.doc.toString());
@@ -129,7 +146,7 @@ export function buildUnifiedMarkdownExtensions(options: {
     {
       key: "Escape",
       run: (view: EditorView) => {
-        if (view.composing) {
+        if (view.composing || imeKeyDownActive) {
           return false;
         }
         options.onSaveAndExit(view.state.doc.toString());
@@ -165,11 +182,30 @@ export function buildUnifiedMarkdownExtensions(options: {
       return false;
     },
     compositionend: (_event, view) => {
+      imeKeyDownActive = false;
       options.onCompositionEnd(view.state.doc.toString());
       return false;
     },
+    keyup: () => {
+      imeKeyDownActive = false;
+      return false;
+    },
     keydown: (event, view) => {
-      if (event.isComposing || event.keyCode === 229 || view.composing) {
+      const isIme = Boolean(event.isComposing || event.keyCode === 229 || view.composing);
+      imeKeyDownActive = isIme;
+      if (isIme) {
+        if (
+          event.key === "Escape" ||
+          event.code === "Escape" ||
+          (options.saveOnModEnter &&
+            (event.key === "Enter" || event.code === "Enter") &&
+            (event.metaKey || event.ctrlKey))
+        ) {
+          // Intercept for CM6 keymap so Safari keyCode===229 NEVER triggers save/exit,
+          // without calling preventDefault so native IME can cancel/commit composition.
+          event.stopPropagation();
+          return true;
+        }
         return false;
       }
       if (event.key === "Escape") {
@@ -188,12 +224,12 @@ export function buildUnifiedMarkdownExtensions(options: {
 
   return [
     history(),
+    Prec.highest(domHandlers),
     keymap.of([...customKeyBindings, ...defaultKeymap, ...historyKeymap]),
     EditorView.lineWrapping,
     firstLineTitle,
     syntaxDim,
     updateListener,
-    domHandlers,
     contentAttrs,
   ];
 }
@@ -222,10 +258,21 @@ export function mountCm6Editor(options: Cm6MountOptions): Cm6MountedEditor {
 
   view.dom.classList.add("md-editor");
 
-  if (options.autoFocus) {
+  const positionAndFocus = (focusOpts?: {
+    readonly initialClickCoords?: { readonly x: number; readonly y: number } | null;
+    readonly selection?: Cm6SelectionRange | null;
+  }) => {
+    const docLen = view.state.doc.length;
+    if (focusOpts?.selection) {
+      const anchor = Math.max(0, Math.min(docLen, focusOpts.selection.anchor));
+      const head = Math.max(0, Math.min(docLen, focusOpts.selection.head));
+      view.dispatch({ selection: { anchor, head } });
+      view.focus();
+      return;
+    }
     let targetPos: number | null = null;
-    if (options.initialClickCoords) {
-      targetPos = view.posAtCoords(options.initialClickCoords);
+    if (focusOpts?.initialClickCoords) {
+      targetPos = view.posAtCoords(focusOpts.initialClickCoords);
     }
     if (targetPos !== null) {
       view.dispatch({ selection: { anchor: targetPos } });
@@ -234,6 +281,13 @@ export function mountCm6Editor(options: Cm6MountOptions): Cm6MountedEditor {
       view.dispatch({ selection: { anchor: firstLineEnd } });
     }
     view.focus();
+  };
+
+  if (options.autoFocus && !options.deferInitialFocus) {
+    positionAndFocus({
+      initialClickCoords: options.initialClickCoords,
+      selection: options.initialSelection,
+    });
   }
 
   return {
@@ -252,6 +306,7 @@ export function mountCm6Editor(options: Cm6MountOptions): Cm6MountedEditor {
         changes: { from: 0, to: current.length, insert: nextDoc },
       });
     },
+    positionAndFocus,
     focus: () => {
       view.focus();
     },

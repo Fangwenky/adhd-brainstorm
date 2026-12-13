@@ -1,6 +1,7 @@
 import {
   AI_META_BOUNDS,
   type AiBranchNode,
+  buildRenderableNodeMarkdownWithOffset,
   type CanvasEdge,
   type CanvasNode,
   type CanvasNodeKind,
@@ -154,6 +155,7 @@ import {
   resolveMarkdownSelectionRange,
 } from "../markdown/safeMarkdown.js";
 import {
+  DEFAULT_LOCAL_PREFERENCES,
   type LocalUserPreferences,
   loadLocalPreferences,
   saveLocalPreferences,
@@ -902,7 +904,9 @@ export function SpatialApp({
   } | null>(null);
   const atlasInteractionModeRef = useRef<AtlasInteractionMode>("card");
   const searchOpenRef = useRef<boolean>(false);
+  const authGateVisibleRef = useRef<boolean>(false);
   const transientNewNodeIdRef = useRef<string | null>(null);
+  const activeNodeEditorFlushRef = useRef<{ nodeId: string; flush: () => void } | null>(null);
   const evaluateSelectionRef = useRef<(() => void) | null>(null);
   const finishCardDragRef = useRef<((commit: boolean) => void) | null>(null);
   const cameraFlyRef = useRef<{
@@ -1294,9 +1298,32 @@ export function SpatialApp({
     [enqueuePersist, storage],
   );
 
+  const handleRegisterNodeEditorFlush = useCallback(
+    (nodeId: string, flush: (() => void) | null) => {
+      if (flush) {
+        activeNodeEditorFlushRef.current = { nodeId, flush };
+      } else if (activeNodeEditorFlushRef.current?.nodeId === nodeId) {
+        activeNodeEditorFlushRef.current = null;
+      }
+    },
+    [],
+  );
+
+  const flushActiveNodeEditor = useCallback((expectedNodeId?: string | null) => {
+    const active = activeNodeEditorFlushRef.current;
+    if (!active) {
+      return;
+    }
+    if (expectedNodeId && active.nodeId !== expectedNodeId) {
+      return;
+    }
+    active.flush();
+  }, []);
+
   const returnToAtlasImmediately = useCallback(() => {
     cancelAtlasPendingClick();
     finishCardDragRef.current?.(false);
+    flushActiveNodeEditor();
     cleanupOrPromoteTransientNode(activeWorkspaceIdRef.current);
     cameraFlyRef.current = null;
     pendingSearchJumpRef.current = null;
@@ -1351,6 +1378,7 @@ export function SpatialApp({
     cleanupOrPromoteTransientNode,
     clearHoveredEdgeOverlay,
     clearUndoAction,
+    flushActiveNodeEditor,
   ]);
 
   const applyHydratedStateSafely = useCallback(
@@ -1934,6 +1962,73 @@ export function SpatialApp({
     });
   }, []);
 
+  const handleBeforeClearLocalData = useCallback(async () => {
+    clearUndoAction();
+    cancelAtlasPendingClick();
+    finishCardDragRef.current?.(false);
+    cancelActiveEdgeLink();
+    clearHoveredEdgeOverlay();
+    activeSelectionRef.current = null;
+    setActiveSelection(null);
+    wsPhysicsRef.current.setSelectionActive(false, performance.now());
+    highlightedGroupMemberIdsRef.current = null;
+    for (const el of cardElementsRef.current.values()) {
+      el.classList.remove("is-group-highlighted", "is-group-dimmed");
+    }
+    activeNodeEditorFlushRef.current = null;
+    transientNewNodeIdRef.current = null;
+    editingNodeIdRef.current = null;
+    setEditingNodeId(null);
+    setLossyConversionNodeId(null);
+    selectedNodeIdRef.current = null;
+    setSelectedNodeId(null);
+    editingAtlasSummaryIdRef.current = null;
+    setEditingAtlasSummaryId(null);
+    atlasSummaryDraftRef.current = "";
+    setAtlasSummaryDraft("");
+    draftWorkspaceRef.current = null;
+    setDraftWorkspace(null);
+    streamEngineRef.current.clear();
+    streamingTableNodeIdsRef.current.clear();
+    setStreamingTableNodeIds(new Set());
+    demoPreviewStreamNodeIdsRef.current.clear();
+    pendingDeferredBranchEdgesRef.current.clear();
+    activeRequestIdByNodeIdRef.current.clear();
+    supersededStreamNodeIdsRef.current.clear();
+    reloadSeqRef.current += 1;
+    localMutationSeqRef.current += 1;
+    await persistQueueRef.current;
+  }, [cancelActiveEdgeLink, cancelAtlasPendingClick, clearHoveredEdgeOverlay, clearUndoAction]);
+
+  const handleLocalDataCleared = useCallback(() => {
+    // P0-3: Explicitly reset all React UI & canvas state after logout-with-clear,
+    // bypassing the `hydrated.isEmpty` early-return guard in `reloadStateFromStorage`.
+    settingsTabRef.current = null;
+    setSettingsTab(null);
+    setAuthGateDialogOpen(false);
+    setLocalTrialDismissed(false);
+    setLegacyUsernameBannerVisible(false);
+    setCanvasBanner(null);
+    setDockMenuOpen(false);
+    setTableAiErrorByNodeId({});
+    setActiveTableCellByNodeId({});
+    setLocalPrefs(DEFAULT_LOCAL_PREFERENCES);
+    if (openCardMenuIdsRef.current.size > 0) {
+      openCardMenuIdsRef.current.clear();
+      setCardMenuCloseSeq((s) => s + 1);
+    }
+    seededStreamWorkspacesRef.current.clear();
+    workspacesRef.current = [];
+    workspaceLinksRef.current = [];
+    workspaceContentRef.current = {};
+    thinkingByNodeIdRef.current = {};
+    setWorkspaces([]);
+    setWorkspaceLinks([]);
+    setWorkspaceContent({});
+    setThinkingByNodeId({});
+    returnToAtlasImmediately();
+  }, [returnToAtlasImmediately]);
+
   const cloudRuntime = useCloudAndModelRuntime({
     storage,
     fetchImpl,
@@ -1941,6 +2036,8 @@ export function SpatialApp({
     onNavigate,
     onRemoteDataApplied: reloadStateFromStorage,
     onFlushPendingPersistence: flushPendingPersistence,
+    onBeforeClearLocalData: handleBeforeClearLocalData,
+    onLocalDataCleared: handleLocalDataCleared,
     onSyncedSettingsApplied: handleSyncedSettingsApplied,
     getBusyIds: getActiveBusyEntityIds,
     getEnablePromptCache: () => enablePromptCacheRef.current,
@@ -3086,19 +3183,40 @@ export function SpatialApp({
     portalRef.current.setReducedMotion(reducedMotion);
   }, [reducedMotion]);
 
+  // P0-4: Single controlled effect owning busyIds lifecycle for editing & card dragging.
+  // Cleanup ALWAYS releases previous IDs and flushes deferred remote hydration so busyIds can NEVER leak
+  // across delete/exitWorkspace/enterWorkspace/returnToAtlas/resetDemo/logout/drag-cancel/unmount!
+  useEffect(() => {
+    const activeIds: string[] = [];
+    if (editingNodeId) {
+      activeIds.push(editingNodeId);
+    }
+    if (editingAtlasSummaryId) {
+      activeIds.push(editingAtlasSummaryId);
+    }
+    if (draggingCardId) {
+      activeIds.push(draggingCardId);
+    }
+    for (const id of activeIds) {
+      cloudRuntimeControlsRef.current?.markEntityBusy(id);
+    }
+    return () => {
+      for (const id of activeIds) {
+        cloudRuntimeControlsRef.current?.releaseEntityBusy(id);
+      }
+      if (activeIds.length > 0) {
+        void cloudRuntimeControlsRef.current?.flushDeferredHydration().catch(() => {});
+      }
+    };
+  }, [draggingCardId, editingAtlasSummaryId, editingNodeId]);
+
   const updateLocalPrefs = useCallback((patch: Partial<LocalUserPreferences>) => {
-    let nextPrefs: LocalUserPreferences | null = null;
     setLocalPrefs((prev) => {
       const next: LocalUserPreferences = { ...prev, ...patch };
-      nextPrefs = next;
       saveLocalPreferences(next);
       return next;
     });
-    if (nextPrefs) {
-      void cloudRuntimeControlsRef.current?.updateSyncedSettings(patch);
-    } else {
-      void cloudRuntimeControlsRef.current?.updateSyncedSettings(patch);
-    }
+    void cloudRuntimeControlsRef.current?.updateSyncedSettings(patch);
   }, []);
 
   const handleChangeTheme = useCallback(
@@ -3388,6 +3506,7 @@ export function SpatialApp({
       const now = performance.now();
       cancelAtlasPendingClick();
       finishCardDragRef.current?.(false);
+      flushActiveNodeEditor();
       cleanupOrPromoteTransientNode(activeWorkspaceIdRef.current);
       if (editingAtlasSummaryIdRef.current !== null) {
         editingAtlasSummaryIdRef.current = null;
@@ -3459,6 +3578,7 @@ export function SpatialApp({
       clearHoveredEdgeOverlay,
       clearUndoAction,
       fitWorkspaceCamera,
+      flushActiveNodeEditor,
       handleHoverGroup,
       startDemoStreamsForWorkspace,
       syncFrozenCards,
@@ -3475,6 +3595,7 @@ export function SpatialApp({
     if (wsId) {
       savedCamerasRef.current.set(wsId, { ...wsCamRef.current });
       savedCameraPinnedRef.current.set(wsId, wsLeftPinnedOffsetActiveRef.current);
+      flushActiveNodeEditor();
       cleanupOrPromoteTransientNode(wsId);
     }
     editingNodeIdRef.current = null;
@@ -3521,6 +3642,7 @@ export function SpatialApp({
     clearActiveSelection,
     clearHoveredEdgeOverlay,
     clearUndoAction,
+    flushActiveNodeEditor,
     getAtlasCardRects,
     handleHoverGroup,
   ]);
@@ -4837,8 +4959,8 @@ export function SpatialApp({
         return;
       }
 
-      // P1-3: Outside pointerdown while SearchBar is open is consumed by SearchBar to close it cleanly
-      if (searchOpenRef.current || settingsTabRef.current !== null) {
+      // P1-3 & P1-7: Outside pointerdown while SearchBar, SettingsModal, or AuthGateModal is open
+      if (searchOpenRef.current || settingsTabRef.current !== null || authGateVisibleRef.current) {
         return;
       }
 
@@ -5140,7 +5262,9 @@ export function SpatialApp({
   // ===== Home Atlas Plan B Pointer Handlers (1:1 Doc-Card Drag/Click, Blank Pan — ZERO Rotation!) =====
   const handleAtlasLayerPointerDown = useCallback(
     (e: ReactPointerEvent<HTMLDivElement>) => {
-      if (edgeLinkRef.current || settingsTabRef.current !== null) return;
+      if (edgeLinkRef.current || settingsTabRef.current !== null || authGateVisibleRef.current) {
+        return;
+      }
       const target = e.target as HTMLElement;
       if (
         target.closest(".doc-card") ||
@@ -5178,7 +5302,7 @@ export function SpatialApp({
 
   const handleDocCardPointerDown = useCallback(
     (ws: Workspace, e: ReactPointerEvent<HTMLDivElement>) => {
-      if (edgeLinkRef.current) return;
+      if (edgeLinkRef.current || authGateVisibleRef.current) return;
       if (e.button !== 0) return;
       const targetEl = e.target as HTMLElement | null;
       if (targetEl?.closest(".doc-card__summary-input")) {
@@ -5287,6 +5411,7 @@ export function SpatialApp({
             atlasPanRef.current !== null ||
             searchOpenRef.current ||
             settingsTabRef.current !== null ||
+            authGateVisibleRef.current ||
             dockMenuOpenRef.current ||
             draftWorkspaceRef.current !== null ||
             edgeLinkRef.current !== null
@@ -5360,6 +5485,7 @@ export function SpatialApp({
         );
         void persistWorkspaceToStorage(updatedWs);
       }
+      void cloudRuntimeControlsRef.current?.flushDeferredHydration().catch(() => {});
       return;
     }
 
@@ -5384,7 +5510,6 @@ export function SpatialApp({
       atlasSummaryDraftRef.current = composed;
       setEditingAtlasSummaryId(ws.id);
       setAtlasSummaryDraft(composed);
-      cloudRuntimeControlsRef.current?.markEntityBusy(ws.id);
     },
     [cancelAtlasPendingClick],
   );
@@ -5398,14 +5523,13 @@ export function SpatialApp({
       const rawDoc =
         explicitDoc !== undefined
           ? explicitDoc
-          : (atlasEditorHandleRef.current?.getValue() ?? atlasSummaryDraftRef.current);
+          : (atlasEditorHandleRef.current?.flush() ?? atlasSummaryDraftRef.current);
       editingAtlasSummaryIdRef.current = null;
       atlasEditClickCoordsRef.current = null;
       setEditingAtlasSummaryId(null);
 
       const existing = workspacesRef.current.find((w) => w.id === wsId);
       if (!existing) {
-        cloudRuntimeControlsRef.current?.releaseEntityBusy(wsId);
         return;
       }
       const parsed = parseMarkdownDoc(rawDoc, {
@@ -5414,7 +5538,6 @@ export function SpatialApp({
       const nextTitle = parsed.title;
       const nextSummary = clampWorkspaceSummary(parsed.body);
       if (nextTitle === existing.title && nextSummary === existing.summary) {
-        cloudRuntimeControlsRef.current?.releaseEntityBusy(wsId);
         return;
       }
       const updatedAt = Date.now();
@@ -5437,9 +5560,7 @@ export function SpatialApp({
         y: Math.max(80, Math.min(viewportSizeRef.current.height - 80, screenPt.y - 24)),
         expiresAt: performance.now() + EDGE_CONNECT_METRICS.undoDurationMs,
       });
-      void persistWorkspaceToStorage(updatedWs).finally(() => {
-        cloudRuntimeControlsRef.current?.releaseEntityBusy(wsId);
-      });
+      void persistWorkspaceToStorage(updatedWs);
     },
     [persistWorkspaceToStorage, scheduleUndoAction],
   );
@@ -5451,7 +5572,8 @@ export function SpatialApp({
       if (
         portalRef.current.getMode() !== "atlas" ||
         edgeLinkRef.current ||
-        settingsTabRef.current !== null
+        settingsTabRef.current !== null ||
+        authGateVisibleRef.current
       ) {
         return;
       }
@@ -5494,6 +5616,7 @@ export function SpatialApp({
         el.style.left = `${drag.startWorldX}px`;
         el.style.top = `${drag.startWorldY}px`;
       }
+      void cloudRuntimeControlsRef.current?.flushDeferredHydration().catch(() => {});
     }
     atlasPanRef.current = null;
   }, [cancelAtlasPendingClick]);
@@ -5509,6 +5632,7 @@ export function SpatialApp({
     const onAtlasWheel = (e: WheelEvent) => {
       if (
         settingsTabRef.current !== null ||
+        authGateVisibleRef.current ||
         (e.target instanceof Element &&
           e.target.closest("[data-ui-overlay], .popover-menu, .drawer, .lab-panel, .search-bar"))
       ) {
@@ -5541,7 +5665,7 @@ export function SpatialApp({
     };
 
     const onAtlasGestureStart = (e: Event) => {
-      if (settingsTabRef.current !== null) return;
+      if (settingsTabRef.current !== null || authGateVisibleRef.current) return;
       const ge = e as SafariGestureEvent;
       ge.preventDefault();
       cancelAtlasPendingClick();
@@ -5551,7 +5675,7 @@ export function SpatialApp({
     };
 
     const onAtlasGestureChange = (e: Event) => {
-      if (settingsTabRef.current !== null) return;
+      if (settingsTabRef.current !== null || authGateVisibleRef.current) return;
       const ge = e as SafariGestureEvent;
       ge.preventDefault();
       if (portalRef.current.getMode() !== "atlas") return;
@@ -5585,6 +5709,7 @@ export function SpatialApp({
     const onWsWheel = (e: WheelEvent) => {
       if (
         settingsTabRef.current !== null ||
+        authGateVisibleRef.current ||
         (e.target instanceof Element &&
           e.target.closest("[data-ui-overlay], .popover-menu, .drawer, .lab-panel, .search-bar"))
       ) {
@@ -5641,7 +5766,7 @@ export function SpatialApp({
     };
 
     const onWsGestureStart = (e: Event) => {
-      if (settingsTabRef.current !== null) return;
+      if (settingsTabRef.current !== null || authGateVisibleRef.current) return;
       const ge = e as SafariGestureEvent;
       ge.preventDefault();
       cameraFlyRef.current = null;
@@ -5650,7 +5775,7 @@ export function SpatialApp({
     };
 
     const onWsGestureChange = (e: Event) => {
-      if (settingsTabRef.current !== null) return;
+      if (settingsTabRef.current !== null || authGateVisibleRef.current) return;
       const ge = e as SafariGestureEvent;
       ge.preventDefault();
       const prev = safariGestureRef.current;
@@ -5812,6 +5937,7 @@ export function SpatialApp({
           el.style.top = `${drag.startNodeY}px`;
         }
       }
+      void cloudRuntimeControlsRef.current?.flushDeferredHydration().catch(() => {});
     },
     [isNodeActivelyStreaming, persistNodeToStorage],
   );
@@ -5822,6 +5948,9 @@ export function SpatialApp({
     if (prevEditingId === null) {
       return;
     }
+    // P1-1: Synchronously flush any pending debounced editor text BEFORE cleanupOrPromoteTransientNode
+    // checks whether the card is empty!
+    flushActiveNodeEditor(prevEditingId);
     editingNodeIdRef.current = null;
     setEditingNodeId(null);
     setLossyConversionNodeId(null);
@@ -5832,8 +5961,7 @@ export function SpatialApp({
       cleanupOrPromoteTransientNode(wsId);
     }
     syncFrozenCards(performance.now());
-    cloudRuntimeControlsRef.current?.releaseEntityBusy(prevEditingId);
-  }, [cleanupOrPromoteTransientNode, syncFrozenCards]);
+  }, [cleanupOrPromoteTransientNode, flushActiveNodeEditor, syncFrozenCards]);
 
   const selectWordInAiBodyFromDoubleClick = useCallback((event: ReactMouseEvent<HTMLElement>) => {
     const NON_SELECTABLE_SELECTOR =
@@ -5936,7 +6064,6 @@ export function SpatialApp({
       selectedNodeIdRef.current = nodeId;
       setSelectedNodeId(nodeId);
       syncFrozenCards(performance.now());
-      cloudRuntimeControlsRef.current?.markEntityBusy(nodeId);
 
       // Auto camera avoidance: if the edited card's right edge would be occluded by RightInspectorSidebar
       // (296px + 12px gap + 24px clearance), pan camera left using cached world dimensions (ZERO layout reads).
@@ -5985,7 +6112,8 @@ export function SpatialApp({
       if (
         portalRef.current.getMode() !== "workspace" ||
         edgeLinkRef.current ||
-        settingsTabRef.current !== null
+        settingsTabRef.current !== null ||
+        authGateVisibleRef.current
       ) {
         return;
       }
@@ -6210,7 +6338,13 @@ export function SpatialApp({
 
   const handleWorkspacePointerDown = useCallback(
     (e: ReactPointerEvent<HTMLDivElement>) => {
-      if (portalRef.current.getMode() !== "workspace" || settingsTabRef.current !== null) return;
+      if (
+        portalRef.current.getMode() !== "workspace" ||
+        settingsTabRef.current !== null ||
+        authGateVisibleRef.current
+      ) {
+        return;
+      }
       const target = e.target as HTMLElement;
       if (
         target.closest(".card") ||
@@ -6798,7 +6932,11 @@ export function SpatialApp({
   // Text selection detection inside AI card bodies
   useEffect(() => {
     const evaluateSelection = () => {
-      if (settingsTabRef.current !== null || portalRef.current.getMode() !== "workspace") {
+      if (
+        settingsTabRef.current !== null ||
+        authGateVisibleRef.current ||
+        portalRef.current.getMode() !== "workspace"
+      ) {
         return;
       }
       const sel = window.getSelection();
@@ -6843,9 +6981,23 @@ export function SpatialApp({
       const sourceNode = activeWsId
         ? workspaceContentRef.current[activeWsId]?.nodes.find((n) => n.id === sourceNodeId)
         : undefined;
+      // P1-6: Account for prepended `# Title\n\n` prefix in NoteCard `firstLineAsTitle` mode.
+      const noteContentOffset =
+        sourceNode?.kind === "note"
+          ? buildRenderableNodeMarkdownWithOffset(sourceNode.title, sourceNode.content).bodyOffset
+          : 0;
       const resolvedSelection = sourceNode
-        ? resolveMarkdownSelectionRange(bodyEl, range, sourceNode.content, text)
+        ? resolveMarkdownSelectionRange(
+            bodyEl,
+            range,
+            sourceNode.content,
+            text,
+            noteContentOffset > 0 ? { contentOffset: noteContentOffset } : undefined,
+          )
         : null;
+      if (noteContentOffset > 0 && resolvedSelection === null) {
+        return;
+      }
       const startOffset =
         resolvedSelection?.startOffset ?? computeSelectionStartOffset(bodyEl, range, text);
       const endOffset = resolvedSelection?.endOffset ?? startOffset + text.length;
@@ -6868,7 +7020,7 @@ export function SpatialApp({
     evaluateSelectionRef.current = evaluateSelection;
 
     const handleMouseUp = (e: MouseEvent) => {
-      if (settingsTabRef.current !== null) {
+      if (settingsTabRef.current !== null || authGateVisibleRef.current) {
         return;
       }
       const target = e.target as HTMLElement | null;
@@ -6896,6 +7048,10 @@ export function SpatialApp({
   // Global keyboard shortcuts (Esc, ⌘Z undo, Delete edge/card, L keyboard-connect, 1/2/3 selection, Atlas pan/zoom)
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
+      // P1-7: Completely block all background canvas/app shortcuts while AuthGateModal is open.
+      if (authGateVisibleRef.current) {
+        return;
+      }
       // P1-9: Never intercept keystrokes while Chinese/CJK IME is composing
       if (isImeComposingEvent(e)) {
         return;
@@ -7797,7 +7953,7 @@ export function SpatialApp({
   );
 
   const handleUpdateTimelineHeader = useCallback(
-    (nodeId: string, patch: { title?: string; content?: string }) => {
+    (nodeId: string, patch: { title?: string; description?: string }) => {
       const wsId = activeWorkspaceIdRef.current;
       if (!wsId) return;
       const bundle = workspaceContentRef.current[wsId];
@@ -7805,14 +7961,23 @@ export function SpatialApp({
       if (!bundle || !existing || existing.kind !== "timeline_task") return;
       const isTransient = transientNewNodeIdRef.current === nodeId;
       const nextTitle = patch.title ?? existing.title;
-      const nextContent = patch.content ?? existing.content;
+      const nextDescription =
+        patch.description !== undefined
+          ? patch.description.trim()
+          : (existing.timeline.description ?? "").trim();
       const updatedAt = Date.now();
+      // P1-4: Store timeline's optional header description in `timeline.description` (`timeline_json`),
+      // NEVER mutating `node.content` so lossless sidecar content from note/ai_branch stays isolated!
+      const { description: _prevDesc, ...timelineRest } = existing.timeline;
       const updatedNode: CanvasNode = {
         ...existing,
         title: nextTitle,
-        content: nextContent,
         updatedAt,
-        timeline: { ...existing.timeline, lane: nextTitle || existing.timeline.lane },
+        timeline: {
+          ...timelineRest,
+          lane: nextTitle || existing.timeline.lane,
+          ...(nextDescription.length > 0 ? { description: nextDescription } : {}),
+        },
       };
       localMutationSeqRef.current += 1;
       workspaceContentRef.current = {
@@ -10142,6 +10307,70 @@ export function SpatialApp({
     cloudRuntime.authStatus.reachable &&
     !cloudRuntime.authStatus.authenticated &&
     !localTrialDismissed;
+  const showDialogAuthGate =
+    authGateDialogOpen &&
+    cloudRuntime.authStatus.reachable &&
+    !cloudRuntime.authStatus.authenticated;
+  const authGateVisible = showBlockingAuthGate || showDialogAuthGate;
+  authGateVisibleRef.current = authGateVisible;
+
+  // P1-7 & P0-1: Immediately close SettingsModal (on fullscreen gate) and cancel any pending Atlas
+  // 220ms dive timer, active drag, edge-connect, or text selection whenever AuthGateModal becomes visible.
+  useEffect(() => {
+    if (!authGateVisible) {
+      return;
+    }
+    if (showBlockingAuthGate && settingsTabRef.current !== null) {
+      settingsTabRef.current = null;
+      setSettingsTab(null);
+    }
+    cancelAtlasPendingClick();
+    handleAtlasLayerPointerCancel();
+    finishCardDragRef.current?.(false);
+    wsPanRef.current = null;
+    cancelActiveEdgeLink();
+    clearActiveSelection(performance.now());
+  }, [
+    authGateVisible,
+    cancelActiveEdgeLink,
+    cancelAtlasPendingClick,
+    clearActiveSelection,
+    handleAtlasLayerPointerCancel,
+    showBlockingAuthGate,
+  ]);
+
+  // P1-9: Clear localTrialDismissed whenever authentication succeeds (same tab or via BroadcastChannel)
+  // so future logouts or 401 session expirations properly show the fullscreen AuthGateModal again.
+  useEffect(() => {
+    if (cloudRuntime.authStatus.authenticated && localTrialDismissed) {
+      writeLocalTrialPreference(false);
+      setLocalTrialDismissed(false);
+    }
+  }, [cloudRuntime.authStatus.authenticated, localTrialDismissed]);
+
+  const handleAuthGateSetupPassword = useCallback(
+    async (password: string, username?: string) => {
+      const res = await cloudRuntime.handleSetupPassword(password, username);
+      if (res.ok) {
+        writeLocalTrialPreference(false);
+        setLocalTrialDismissed(false);
+      }
+      return res;
+    },
+    [cloudRuntime],
+  );
+
+  const handleAuthGateLogin = useCallback(
+    async (password: string, username?: string) => {
+      const res = await cloudRuntime.handleLogin(password, username);
+      if (res.ok) {
+        writeLocalTrialPreference(false);
+        setLocalTrialDismissed(false);
+      }
+      return res;
+    },
+    [cloudRuntime],
+  );
 
   const handleContinueLocalTrial = useCallback(() => {
     writeLocalTrialPreference(true);
@@ -10169,30 +10398,9 @@ export function SpatialApp({
     };
   }, []);
 
-  if (showBlockingAuthGate) {
-    return (
-      <div
-        className="spatial-root"
-        data-service={APP_METADATA.service}
-        data-version={APP_METADATA.version}
-        data-view-mode={uiMode}
-      >
-        <AuthGateModal
-          authStatus={cloudRuntime.authStatus}
-          authProbeSettled={cloudRuntime.authProbeSettled}
-          isSameOrigin={isSameOriginCloud}
-          localTrialDismissed={localTrialDismissed}
-          forceOpenDialog={false}
-          onSetupPassword={cloudRuntime.handleSetupPassword}
-          onLogin={cloudRuntime.handleLogin}
-          onContinueLocalTrial={handleContinueLocalTrial}
-          onCloseDialog={() => setAuthGateDialogOpen(false)}
-          onLegacyLoginSuccess={handleLegacyLoginSuccess}
-        />
-      </div>
-    );
-  }
-
+  // P0-1: NEVER unmount `.stage` or `<canvas>` when `showBlockingAuthGate` is true so
+  // ResizeObserver, RAF loop, Canvas2D context, wheel, and dblclick listeners initialize once
+  // and remain intact after login or "暂不同步，仅本地试用".
   return (
     <div
       className="spatial-root"
@@ -10486,7 +10694,10 @@ export function SpatialApp({
                         dragging={draggingCardId === node.id}
                         thinking={thinkingByNodeId[node.id]}
                         shortcutsDisabled={
-                          settingsTab !== null || dockMenuOpen || edgeConnectActive
+                          settingsTab !== null ||
+                          authGateVisible ||
+                          dockMenuOpen ||
+                          edgeConnectActive
                         }
                         availableModels={cloudRuntime.availableModels}
                         onSelect={handleSelectCard}
@@ -10537,6 +10748,7 @@ export function SpatialApp({
                         onDeleteNode={handleDeleteNode}
                         menuCloseSeq={cardMenuCloseSeq}
                         onMenuOpenChange={handleCardMenuOpenChange}
+                        onRegisterEditorFlush={handleRegisterNodeEditorFlush}
                         onRegisterElement={handleRegisterElement}
                       />
                     );
@@ -10567,6 +10779,7 @@ export function SpatialApp({
                         onDeleteNode={handleDeleteNode}
                         menuCloseSeq={cardMenuCloseSeq}
                         onMenuOpenChange={handleCardMenuOpenChange}
+                        onRegisterEditorFlush={handleRegisterNodeEditorFlush}
                         onRegisterElement={handleRegisterElement}
                       />
                     );
@@ -10597,6 +10810,7 @@ export function SpatialApp({
                         onDeleteNode={handleDeleteNode}
                         menuCloseSeq={cardMenuCloseSeq}
                         onMenuOpenChange={handleCardMenuOpenChange}
+                        onRegisterEditorFlush={handleRegisterNodeEditorFlush}
                         onRegisterElement={handleRegisterElement}
                       />
                     );
@@ -10684,7 +10898,7 @@ export function SpatialApp({
           nodes={allWorkspaceNodes}
           mode={uiMode === "atlas" ? "atlas" : "workspace"}
           activeWorkspaceId={activeWorkspaceId}
-          disabled={settingsTab !== null}
+          disabled={settingsTab !== null || authGateVisible}
           onSelectHit={handleSelectSearchHit}
           onOpenChange={handleSearchOpenChange}
         />
@@ -10806,6 +11020,7 @@ export function SpatialApp({
         syncSnapshot={cloudRuntime.syncSnapshot}
         pendingOutboxCount={cloudRuntime.pendingOutboxCount}
         localTrialDismissed={localTrialDismissed}
+        inspectorOpen={rightInspectorVisible}
         sessionExpiresAt={cloudRuntime.sessionExpiresAt}
         onOpenAuthGate={() => setAuthGateDialogOpen(true)}
         onOpenSyncSettings={() => openSettingsModal("sync")}
@@ -10880,15 +11095,15 @@ export function SpatialApp({
         </div>
       ) : null}
 
-      {/* Same-Origin AuthGate (Connecting >300ms state OR on-demand Dialog mode) */}
+      {/* Same-Origin AuthGate (Connecting >300ms state, Fullscreen blocking overlay, OR on-demand Dialog mode) */}
       <AuthGateModal
         authStatus={cloudRuntime.authStatus}
         authProbeSettled={cloudRuntime.authProbeSettled}
         isSameOrigin={isSameOriginCloud}
         localTrialDismissed={localTrialDismissed}
         forceOpenDialog={authGateDialogOpen}
-        onSetupPassword={cloudRuntime.handleSetupPassword}
-        onLogin={cloudRuntime.handleLogin}
+        onSetupPassword={handleAuthGateSetupPassword}
+        onLogin={handleAuthGateLogin}
         onContinueLocalTrial={handleContinueLocalTrial}
         onCloseDialog={() => setAuthGateDialogOpen(false)}
         onLegacyLoginSuccess={handleLegacyLoginSuccess}

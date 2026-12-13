@@ -12,6 +12,7 @@ const DB_ID_KV_REGEX =
 const STANDALONE_UUID_REGEX = /\b([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\b/i;
 const ALREADY_EXISTS_REGEX = /already\s+exists|code:\s*7502|duplicate\s+database/i;
 const OWNER_USERNAME_REGEX = /^[a-zA-Z0-9_.\-@]{2,64}$/;
+const MAX_OWNER_PASSWORD_LENGTH = 256;
 const WORKERS_DEV_URL_REGEX = /https:\/\/[a-z0-9-]+(?:\.[a-z0-9-]+)*\.workers\.dev\b/i;
 const DEPLOYED_HTTPS_URL_REGEX =
   /(?:https:\/\/[a-z0-9-]+(?:\.[a-z0-9-]+)+(?::\d+)?(?:\/[^\s"']*)?)/i;
@@ -28,16 +29,16 @@ export const USAGE_TEXT = [
   "  --skip-migrations   Skip applying remote D1 SQL migrations",
   "  --skip-build        Skip building apps/web even if apps/web/dist/index.html is missing",
   "  --username <value>  Optional owner username pushed ONLY via `wrangler secret put OWNER_USERNAME`",
-  "  --password <value>  Optional owner password pushed ONLY via `wrangler secret put OWNER_PASSWORD`",
+  "  --password <value>  Optional owner password pushed ONLY via `wrangler secret put OWNER_PASSWORD` (prefer OWNER_PASSWORD env var to avoid shell history leakage)",
   "  -h, --help          Show this usage message",
   "",
-  "Optional environment variables:",
+  "Optional environment variables (recommended for secrets to avoid shell history leakage):",
   "  ADHD_WORKER_NAME       Override Worker name from wrangler.toml",
   "  ADHD_D1_DATABASE_NAME  Override D1 database name from wrangler.toml",
   "  ADHD_D1_DATABASE_ID    Use an explicit D1 database UUID (skips d1 list/create)",
   "  ADHD_ALLOWED_ORIGINS   Override [vars] ALLOWED_ORIGINS in the temporary deploy config",
-  "  OWNER_USERNAME         Optional owner username pushed via `wrangler secret put` (stdin)",
-  "  OWNER_PASSWORD         Optional owner password pushed via `wrangler secret put` (stdin)",
+  "  OWNER_USERNAME         Recommended: owner username pushed via `wrangler secret put` (stdin)",
+  "  OWNER_PASSWORD         Recommended: owner password pushed via `wrangler secret put` (stdin; avoids shell history)",
 ].join("\n");
 
 /**
@@ -167,11 +168,19 @@ export function parseCliArgs(argv) {
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i] ?? "";
     if (arg.startsWith("--username=")) {
-      flags.username = arg.slice("--username=".length);
+      const val = arg.slice("--username=".length);
+      if (val.length === 0) {
+        throw new CliUsageError(`Missing value for --username\n\n${USAGE_TEXT}`);
+      }
+      flags.username = val;
       continue;
     }
     if (arg.startsWith("--password=")) {
-      flags.password = arg.slice("--password=".length);
+      const val = arg.slice("--password=".length);
+      if (val.length === 0) {
+        throw new CliUsageError(`Missing value for --password\n\n${USAGE_TEXT}`);
+      }
+      flags.password = val;
       continue;
     }
     switch (arg) {
@@ -189,7 +198,7 @@ export function parseCliArgs(argv) {
         break;
       case "--username": {
         const nextVal = argv[i + 1];
-        if (nextVal === undefined) {
+        if (nextVal === undefined || nextVal.length === 0 || nextVal.startsWith("-")) {
           throw new CliUsageError(`Missing value for --username\n\n${USAGE_TEXT}`);
         }
         flags.username = nextVal;
@@ -198,7 +207,7 @@ export function parseCliArgs(argv) {
       }
       case "--password": {
         const nextVal = argv[i + 1];
-        if (nextVal === undefined) {
+        if (nextVal === undefined || nextVal.length === 0 || nextVal.startsWith("-")) {
           throw new CliUsageError(`Missing value for --password\n\n${USAGE_TEXT}`);
         }
         flags.password = nextVal;
@@ -264,9 +273,18 @@ function resolveOwnerSecrets(flags, env) {
   }
 
   if (rawPassword !== undefined && rawPassword.length > 0) {
-    if (hasControlCharacters(rawPassword) || rawPassword.length < 8) {
+    if (rawPassword !== rawPassword.trim()) {
       throw new Error(
-        "Invalid OWNER_PASSWORD / --password: must be at least 8 characters with no control characters.",
+        "Invalid OWNER_PASSWORD / --password: leading or trailing whitespace is not allowed.",
+      );
+    }
+    if (
+      hasControlCharacters(rawPassword) ||
+      rawPassword.length < 8 ||
+      rawPassword.length > MAX_OWNER_PASSWORD_LENGTH
+    ) {
+      throw new Error(
+        `Invalid OWNER_PASSWORD / --password: must be at least 8 and at most ${MAX_OWNER_PASSWORD_LENGTH} characters with no control characters.`,
       );
     }
     resolved.password = rawPassword;

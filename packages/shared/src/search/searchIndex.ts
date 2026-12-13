@@ -364,6 +364,9 @@ function buildTableSearchText(node: Extract<CanvasNode, { kind: "table" }>): str
 
 function buildTimelineSearchText(node: Extract<CanvasNode, { kind: "timeline_task" }>): string {
   const parts: string[] = [];
+  if (node.timeline.description && node.timeline.description.trim().length > 0) {
+    parts.push(node.timeline.description.trim());
+  }
   if (node.timeline.lane.trim().length > 0 && node.timeline.lane.trim() !== node.title.trim()) {
     parts.push(node.timeline.lane.trim());
   }
