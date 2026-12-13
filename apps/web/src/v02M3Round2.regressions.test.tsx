@@ -238,8 +238,8 @@ describe("PR #13 Round 2 Regressions (P0-1..P0-4, P1-1..P1-13 & Core P2s)", () =
       return el as HTMLElement;
     });
 
-    // Double-click blank canvas to create an unpersisted transient blank Note card
-    fireEvent.doubleClick(wsLayer, { clientX: 600, clientY: 360 });
+    // Double-click blank canvas (left half so enterEditingNode does not start a camera pan mid-hover)
+    fireEvent.doubleClick(wsLayer, { clientX: 160, clientY: 360 });
     const transientCard = await waitFor(() => {
       const el = document.querySelector<HTMLElement>(
         '[data-editing="true"][data-node-kind="note"]',
@@ -252,17 +252,52 @@ describe("PR #13 Round 2 Regressions (P0-1..P0-4, P1-1..P1-13 & Core P2s)", () =
     // Confirm card is NOT yet in storage before linking
     expect(await storage.getEntity("nodes", transientId)).toBeNull();
 
-    // Select an existing card A -> press L (keyboard connect) -> Tab until transientId is highlighted -> Enter!
+    // Wait for RAF to apply workspace camera transform, then magnetically link from card A's border hotspot
+    // directly to the transient blank Note card (keeping transientCard in edit mode!).
     const cardA = document.querySelector<HTMLElement>('[data-node-id="A"]') as HTMLElement;
     expect(cardA).toBeTruthy();
 
-    // First keep transientId alive by clicking card A's edge-connect via keyboard: wait — selecting card A exits editing of transientCard!
-    // Instead, start keyboard connect directly FROM transientId (after blurring input without exiting editing)!
-    (document.activeElement as HTMLElement | null)?.blur?.();
-    fireEvent.keyDown(window, { key: "l" });
+    await waitFor(() => {
+      const worldEl = document.querySelector<HTMLElement>(".workspace-layer .world-container");
+      expect(worldEl?.style.transform).toContain("translate(");
+    });
+    const getCardScreenRect = (el: HTMLElement) => {
+      const worldEl = document.querySelector<HTMLElement>(
+        ".workspace-layer .world-container",
+      ) as HTMLElement;
+      const m = worldEl.style.transform.match(
+        /translate\(([-\d.]+)px,\s*([-\d.]+)px\)\s*scale\(([-\d.]+)\)/,
+      );
+      const camX = Number(m?.[1] ?? 0);
+      const camY = Number(m?.[2] ?? 0);
+      const zoom = Number(m?.[3] ?? 1);
+      const wx = Number.parseFloat(el.style.left || "0");
+      const wy = Number.parseFloat(el.style.top || "0");
+      const ww = Number.parseFloat(el.style.width || "360");
+      const wh = 210;
+      return {
+        left: camX + wx * zoom,
+        top: camY + wy * zoom,
+        right: camX + (wx + ww) * zoom,
+        bottom: camY + (wy + wh) * zoom,
+        width: ww * zoom,
+        height: wh * zoom,
+      };
+    };
+
+    const srcRect = getCardScreenRect(cardA);
+    const dstRect = getCardScreenRect(transientCard);
+    const srcX = srcRect.right + 3;
+    const srcY = srcRect.top + srcRect.height / 2;
+    const dstX = dstRect.left - 3;
+    const dstY = dstRect.top + dstRect.height / 2;
+    fireEvent.pointerMove(document, { clientX: srcX, clientY: srcY, buttons: 0 });
+    await new Promise((r) => setTimeout(r, 75));
+    fireEvent.pointerMove(document, { clientX: srcX, clientY: srcY, buttons: 0 });
+    fireEvent.pointerDown(document, { clientX: srcX, clientY: srcY, button: 0, buttons: 1 });
     expect(document.body.classList.contains("is-edge-linking")).toBe(true);
-    fireEvent.keyDown(window, { key: "Tab" });
-    fireEvent.keyDown(window, { key: "Enter" });
+    fireEvent.pointerMove(document, { clientX: dstX, clientY: dstY, buttons: 1 });
+    fireEvent.pointerUp(document, { clientX: dstX, clientY: dstY, button: 0, buttons: 0 });
     expect(document.body.classList.contains("is-edge-linking")).toBe(false);
 
     // Wait for persistence -> BOTH transient node AND cross_link edge MUST exist in storage & outbox (node written BEFORE edge!)

@@ -2,6 +2,7 @@ import {
   type AiBranchNode,
   type CanvasEdge,
   type CanvasNode,
+  clampUtf16Safe,
   serializeTableToMarkdown,
   type TimelineTaskItem,
   type Workspace,
@@ -174,6 +175,9 @@ function renderAiBranchSection(
   lines.push(`${headingPrefix} ${heading}`);
 
   const metaParts: string[] = [];
+  if (node.isRoot) {
+    metaParts.push("根节点");
+  }
   if (node.aiMeta.model.trim().length > 0) {
     metaParts.push(`模型：\`${flattenSingleLine(node.aiMeta.model)}\``);
   }
@@ -209,6 +213,17 @@ function renderAiBranchSection(
     lines.push(`> 摘自「${sourceLabel}」：${quoteLines[0] ?? ""}`);
     for (let i = 1; i < quoteLines.length; i += 1) {
       lines.push(`> ${quoteLines[i] ?? ""}`);
+    }
+  }
+
+  const keyPoints = (node.aiMeta.keyPoints ?? [])
+    .map((point) => flattenSingleLine(point))
+    .filter((point) => point.length > 0);
+  if (keyPoints.length > 0) {
+    lines.push("");
+    lines.push("**核心要点**");
+    for (const point of keyPoints) {
+      lines.push(`- ${point}`);
     }
   }
 
@@ -307,6 +322,9 @@ function renderWorkspaceMarkdownBody(
     if (node.kind === "note") {
       const noteTitle = flattenSingleLine(node.title) || "自由笔记";
       const noteLines = [`${hSection} 笔记：${noteTitle}`];
+      if (node.isRoot) {
+        noteLines.push("_根节点_");
+      }
       if (node.content.trim().length > 0) {
         noteLines.push("", node.content.trim());
       }
@@ -327,6 +345,9 @@ function renderWorkspaceMarkdownBody(
     if (node.kind === "table") {
       const tableTitle = flattenSingleLine(node.title) || "表格";
       const tableLines = [`${hSection} 表格：${tableTitle}`];
+      if (node.isRoot) {
+        tableLines.push("_根节点_");
+      }
       const renderedTable = serializeTableToMarkdown(node.table).trim();
       if (renderedTable.length > 0) {
         tableLines.push("", renderedTable);
@@ -349,6 +370,9 @@ function renderWorkspaceMarkdownBody(
     const tlTitle =
       flattenSingleLine(node.title) || flattenSingleLine(node.timeline.lane) || "时间线";
     const tlLines = [`${hSection} 时间线：${tlTitle}`];
+    if (node.isRoot) {
+      tlLines.push("_根节点_");
+    }
     if (node.timeline.items.length > 0) {
       tlLines.push("");
       for (const item of node.timeline.items) {
@@ -478,7 +502,7 @@ export function sanitizeMarkdownFilename(rawName: string): string {
     .replace(/^[.-]+|[.-]+$/g, "");
 
   if (cleaned.length > MAX_MARKDOWN_FILENAME_BASE_LENGTH) {
-    cleaned = cleaned.slice(0, MAX_MARKDOWN_FILENAME_BASE_LENGTH).replace(/[.-]+$/g, "");
+    cleaned = clampUtf16Safe(cleaned, MAX_MARKDOWN_FILENAME_BASE_LENGTH).replace(/[.-]+$/g, "");
   }
 
   return `${cleaned.length > 0 ? cleaned : "adhd-brainstorm"}.md`;
@@ -502,7 +526,7 @@ export function sanitizeJsonFilename(rawName: string): string {
     .replace(/^[.-]+|[.-]+$/g, "");
 
   if (cleaned.length > MAX_MARKDOWN_FILENAME_BASE_LENGTH) {
-    cleaned = cleaned.slice(0, MAX_MARKDOWN_FILENAME_BASE_LENGTH).replace(/[.-]+$/g, "");
+    cleaned = clampUtf16Safe(cleaned, MAX_MARKDOWN_FILENAME_BASE_LENGTH).replace(/[.-]+$/g, "");
   }
 
   return `${cleaned.length > 0 ? cleaned : "adhd-brainstorm"}.json`;

@@ -46,24 +46,6 @@ export interface ModelSettingsContentProps {
   }) => Promise<{ ok: boolean; error?: string }>;
 }
 
-export interface ModelDrawerProps extends Omit<ModelSettingsContentProps, "active"> {
-  readonly open: boolean;
-  readonly onClose: () => void;
-}
-
-function isImeComposingEvent(e: {
-  readonly isComposing?: boolean;
-  readonly keyCode?: number;
-  readonly nativeEvent?: { readonly isComposing?: boolean; readonly keyCode?: number };
-}): boolean {
-  return Boolean(
-    e.isComposing ||
-      e.nativeEvent?.isComposing ||
-      e.keyCode === 229 ||
-      e.nativeEvent?.keyCode === 229,
-  );
-}
-
 const ADAPTER_DEFAULTS: Readonly<
   Record<
     ConfigurableAdapterKind,
@@ -561,37 +543,5 @@ export function ModelSettingsContent({
         ) : null}
       </form>
     </div>
-  );
-}
-
-export function ModelDrawer({ open, onClose, ...rest }: ModelDrawerProps) {
-  if (!open) {
-    return null;
-  }
-  const hasActiveRealModel = rest.profiles.some((p) => rest.localSecretProfileIds.has(p.id));
-  return (
-    <aside
-      className="drawer"
-      role="dialog"
-      aria-label="模型配置抽屉"
-      onKeyDown={(e) => {
-        if (isImeComposingEvent(e)) return;
-        if (e.key === "Escape") {
-          e.stopPropagation();
-          onClose();
-        }
-      }}
-    >
-      <div className="drawer__header">
-        <div className="drawer__title-row">
-          <h2 className="drawer__title">模型配置</h2>
-          <span className="drawer__badge">{hasActiveRealModel ? "BYOK 就绪" : "Demo"}</span>
-        </div>
-        <button type="button" className="drawer__close" onClick={onClose} aria-label="关闭模型抽屉">
-          关闭
-        </button>
-      </div>
-      <ModelSettingsContent active={open} {...rest} />
-    </aside>
   );
 }

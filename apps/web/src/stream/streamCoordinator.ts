@@ -822,7 +822,7 @@ export class StreamCoordinator {
       if (
         latestNode &&
         latestNode.deleted_at === null &&
-        (streamMode === "table" ? latestNode.kind === "table" : latestNode.kind !== "table")
+        (streamMode === "table" ? latestNode.kind === "table" : latestNode.kind === "ai_branch")
       ) {
         const meta = parseStoredAiNodeMeta(latestNode.ai_meta_json);
         if (meta.keyPointsSource === "manual" && Array.isArray(meta.keyPoints)) {
@@ -914,7 +914,7 @@ export class StreamCoordinator {
       if (
         latestNode &&
         latestNode.deleted_at === null &&
-        (job.isTableNode ? latestNode.kind === "table" : latestNode.kind !== "table")
+        (job.isTableNode ? latestNode.kind === "table" : latestNode.kind === "ai_branch")
       ) {
         const finalMeta: StoredAiNodeMeta = {
           providerId: job.profile.id,
@@ -1022,7 +1022,7 @@ export class StreamCoordinator {
       !latestNode ||
       latestNode.deleted_at !== null ||
       job.status !== "streaming" ||
-      (job.isTableNode ? latestNode.kind !== "table" : latestNode.kind === "table")
+      !(job.isTableNode ? latestNode.kind === "table" : latestNode.kind === "ai_branch")
     ) {
       return;
     }
@@ -1414,7 +1414,7 @@ export class StreamCoordinator {
       if (
         latestNode &&
         latestNode.deleted_at === null &&
-        (job.isTableNode ? latestNode.kind === "table" : latestNode.kind !== "table")
+        (job.isTableNode ? latestNode.kind === "table" : latestNode.kind === "ai_branch")
       ) {
         terminalNowMs = this.#now();
         terminalTimestampLabel =

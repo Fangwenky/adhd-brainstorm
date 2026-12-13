@@ -9,9 +9,10 @@ import {
   createTimelineTaskItem,
   createTimelineTaskNode,
   isCanvasNode,
+  isTableData,
   TABLE_BOUNDS,
 } from "../schema/domain.js";
-import { isValidNodeSyncPayload } from "../sync/protocol.js";
+import { isValidNodeSyncPayload, isValidTableJson } from "../sync/protocol.js";
 import { convertNodeKind, parseMarkdownTable, serializeTableToMarkdown } from "./convert.js";
 
 function toSyncCheckPayload(node: CanvasNode): Record<string, unknown> {
@@ -556,5 +557,95 @@ describe("lossless 4-kind card conversion & GFM pipe-table serialization", () =>
     expect(backToTable.table.rows[1]?.cells["col-1"]).toBe("新加时间线任务");
     expect(backToTable.table.rows[1]?.cells["col-2"]).toBe("已完成");
     expect(backToTable.table.rows[1]?.cells["col-3"]).toBe("高");
+  });
+
+  it("[PR14 R2 P0-1] clamps oversized >300 KiB ASCII and multibyte CJK/emoji text-to-table conversions to <= 256 KiB UTF-8 without broken UTF-16 surrogate pairs", () => {
+    const encoder = new TextEncoder();
+    const hasLoneSurrogate = (s: string): boolean => {
+      for (let i = 0; i < s.length; i += 1) {
+        const code = s.charCodeAt(i);
+        if (code >= 0xd800 && code <= 0xdbff) {
+          const next = s.charCodeAt(i + 1);
+          if (!(next >= 0xdc00 && next <= 0xdfff)) return true;
+          i += 1;
+        } else if (code >= 0xdc00 && code <= 0xdfff) {
+          return true;
+        }
+      }
+      return false;
+    };
+
+    // 1. >320 KiB ASCII note lines -> table
+    const asciiLines = Array.from({ length: 200 }, (_, i) => `item-${i}: ${"A".repeat(1800)}`).join(
+      "\n",
+    );
+    expect(encoder.encode(asciiLines).byteLength).toBeGreaterThan(300 * 1024);
+    const asciiNote = createNoteNode({
+      id: "note-huge-ascii",
+      workspaceId: "ws-1",
+      title: "Huge ASCII",
+      content: asciiLines,
+    });
+    const asciiTableNode = convertNodeKind(asciiNote, "table", { now: 5000 });
+    const asciiJson = JSON.stringify(asciiTableNode.table);
+    expect(isTableData(asciiTableNode.table)).toBe(true);
+    expect(isValidTableJson(asciiJson)).toBe(true);
+    expect(encoder.encode(asciiJson).byteLength).toBeLessThanOrEqual(TABLE_BOUNDS.maxJsonBytes);
+    expect(asciiTableNode.table.rows.length).toBeGreaterThan(0);
+    expect(isValidNodeSyncPayload(toSyncCheckPayload(asciiTableNode))).toBe(true);
+
+    // 2. >350 KiB multibyte CJK + surrogate-pair emoji (🚀 = 2 UTF-16 units / 4 UTF-8 bytes)
+    //    positioned so a naive 2000-char slice would cut right in the middle of a surrogate pair!
+    const emojiLine = `a${"🚀".repeat(999)}🚀中文测试${"测".repeat(200)}`;
+    const multibyteLines = Array.from({ length: 180 }, (_, i) => `条目${i}：${emojiLine}`).join(
+      "\n",
+    );
+    expect(encoder.encode(multibyteLines).byteLength).toBeGreaterThan(350 * 1024);
+    const multibyteNote = createNoteNode({
+      id: "note-huge-cjk-emoji",
+      workspaceId: "ws-1",
+      title: "超大中文字与表情",
+      content: multibyteLines,
+    });
+    const multibyteTableNode = convertNodeKind(multibyteNote, "table", { now: 5100 });
+    const multibyteJson = JSON.stringify(multibyteTableNode.table);
+    expect(isTableData(multibyteTableNode.table)).toBe(true);
+    expect(isValidTableJson(multibyteJson)).toBe(true);
+    expect(encoder.encode(multibyteJson).byteLength).toBeLessThanOrEqual(TABLE_BOUNDS.maxJsonBytes);
+    expect(multibyteTableNode.table.rows.length).toBeGreaterThan(0);
+    expect(isValidNodeSyncPayload(toSyncCheckPayload(multibyteTableNode))).toBe(true);
+    for (const col of multibyteTableNode.table.columns) {
+      expect(hasLoneSurrogate(col.label)).toBe(false);
+    }
+    for (const row of multibyteTableNode.table.rows) {
+      for (const val of Object.values(row.cells)) {
+        expect(hasLoneSurrogate(val)).toBe(false);
+      }
+    }
+
+    // 3. Oversized GFM pipe-table > 300 KiB UTF-8 via parseMarkdownTable & convertNodeKind
+    const header = `| ${Array.from({ length: 10 }, (_, i) => `列${i}`).join(" | ")} |`;
+    const sep = `| ${Array.from({ length: 10 }, () => "---").join(" | ")} |`;
+    const rowBody = `| ${Array.from({ length: 10 }, () => `测${"🔥".repeat(120)}`).join(" | ")} |`;
+    const hugeGfm = [header, sep, ...Array.from({ length: 120 }, () => rowBody)].join("\n");
+    expect(encoder.encode(hugeGfm).byteLength).toBeGreaterThan(300 * 1024);
+    const parsedGfm = parseMarkdownTable(hugeGfm);
+    expect(parsedGfm).not.toBeNull();
+    expect(isTableData(parsedGfm)).toBe(true);
+    expect(isValidTableJson(JSON.stringify(parsedGfm))).toBe(true);
+    expect(encoder.encode(JSON.stringify(parsedGfm)).byteLength).toBeLessThanOrEqual(
+      TABLE_BOUNDS.maxJsonBytes,
+    );
+
+    const gfmAi = createAiBranchNode({
+      id: "ai-huge-gfm",
+      workspaceId: "ws-1",
+      prompt: "超大表格",
+      content: hugeGfm,
+    });
+    const convertedGfm = convertNodeKind(gfmAi, "table", { now: 5200 });
+    expect(isTableData(convertedGfm.table)).toBe(true);
+    expect(isValidTableJson(JSON.stringify(convertedGfm.table))).toBe(true);
+    expect(isValidNodeSyncPayload(toSyncCheckPayload(convertedGfm))).toBe(true);
   });
 });

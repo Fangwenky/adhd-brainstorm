@@ -62,6 +62,7 @@ export interface AiBranchCardProps {
   readonly onResendPrompt?: (nodeId: string, prompt: string) => void;
   readonly onForkEditedPrompt?: (nodeId: string, prompt: string) => void;
   readonly onDeleteNode?: (nodeId: string) => void;
+  readonly menuCloseSeq?: number;
   readonly onMenuOpenChange?: (nodeId: string, open: boolean) => void;
   readonly onRegisterElement: (nodeId: string, element: HTMLDivElement | null) => void;
 }
@@ -124,6 +125,7 @@ export const AiBranchCard = memo(function AiBranchCard({
   onResendPrompt,
   onForkEditedPrompt,
   onDeleteNode,
+  menuCloseSeq = 0,
   onMenuOpenChange,
   onRegisterElement,
 }: AiBranchCardProps) {
@@ -254,6 +256,12 @@ export const AiBranchCard = memo(function AiBranchCard({
     setMenuOpen(false);
     setModelSubmenuOpen(false);
   }, []);
+
+  useEffect(() => {
+    if (menuCloseSeq > 0) {
+      closeMenu();
+    }
+  }, [closeMenu, menuCloseSeq]);
 
   useEffect(() => {
     onMenuOpenChange?.(node.id, menuOpen);

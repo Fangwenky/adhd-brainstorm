@@ -29,24 +29,6 @@ export interface SyncSettingsContentProps {
   readonly onSyncNow: () => Promise<SyncNowResult>;
 }
 
-export interface SyncDrawerProps extends Omit<SyncSettingsContentProps, "active"> {
-  readonly open: boolean;
-  readonly onClose: () => void;
-}
-
-function isImeComposingEvent(e: {
-  readonly isComposing?: boolean;
-  readonly keyCode?: number;
-  readonly nativeEvent?: { readonly isComposing?: boolean; readonly keyCode?: number };
-}): boolean {
-  return Boolean(
-    e.isComposing ||
-      e.nativeEvent?.isComposing ||
-      e.keyCode === 229 ||
-      e.nativeEvent?.keyCode === 229,
-  );
-}
-
 function formatSyncStateLabel(
   authStatus: CloudAuthStatus,
   syncSnapshot: SyncEngineSnapshot | null,
@@ -492,41 +474,5 @@ export function SyncSettingsContent({
         </div>
       </form>
     </div>
-  );
-}
-
-export function SyncDrawer({ open, onClose, ...rest }: SyncDrawerProps) {
-  if (!open) {
-    return null;
-  }
-  const statusLabel = formatSyncStateLabel(
-    rest.authStatus,
-    rest.syncSnapshot,
-    rest.pendingOutboxCount,
-  );
-  return (
-    <aside
-      className="drawer"
-      role="dialog"
-      aria-label="云端同步抽屉"
-      onKeyDown={(e) => {
-        if (isImeComposingEvent(e)) return;
-        if (e.key === "Escape") {
-          e.stopPropagation();
-          onClose();
-        }
-      }}
-    >
-      <div className="drawer__header">
-        <div className="drawer__title-row">
-          <h2 className="drawer__title">云端同步</h2>
-          <span className="drawer__badge">{statusLabel}</span>
-        </div>
-        <button type="button" className="drawer__close" onClick={onClose} aria-label="关闭同步抽屉">
-          关闭
-        </button>
-      </div>
-      <SyncSettingsContent active={open} {...rest} />
-    </aside>
   );
 }

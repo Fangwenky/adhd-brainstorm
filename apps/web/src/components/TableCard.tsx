@@ -44,6 +44,7 @@ export interface TableCardProps {
   readonly onGenerateTableWithAi?: (nodeId: string, prompt: string) => void;
   readonly onAbortTableStream?: (nodeId: string) => void;
   readonly onDeleteNode?: (nodeId: string) => void;
+  readonly menuCloseSeq?: number;
   readonly onMenuOpenChange?: (nodeId: string, open: boolean) => void;
   readonly onRegisterElement: (nodeId: string, element: HTMLDivElement | null) => void;
 }
@@ -105,6 +106,7 @@ export const TableCard = memo(function TableCard({
   onGenerateTableWithAi,
   onAbortTableStream,
   onDeleteNode,
+  menuCloseSeq = 0,
   onMenuOpenChange,
   onRegisterElement,
 }: TableCardProps) {
@@ -126,6 +128,12 @@ export const TableCard = memo(function TableCard({
   const atMaxColumns = columns.length >= TABLE_BOUNDS.maxColumns;
   const atMaxRows = rows.length >= TABLE_BOUNDS.maxRows;
   const canEditFields = editing && !streaming;
+
+  useEffect(() => {
+    if (menuCloseSeq > 0) {
+      setMenuOpen(false);
+    }
+  }, [menuCloseSeq]);
 
   useEffect(() => {
     onMenuOpenChange?.(node.id, menuOpen);

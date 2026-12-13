@@ -1,8 +1,14 @@
-import { type CanvasNodeKind, isCanvasNodeKind } from "@adhd-brainstorm/shared";
+import {
+  type CanvasNodeKind,
+  isCanvasNodeKind,
+  isThemeId,
+  type ThemeId,
+} from "@adhd-brainstorm/shared";
 
 export type MotionPreference = "system" | "full" | "reduced";
 
 export interface LocalUserPreferences {
+  readonly theme: ThemeId;
   readonly enablePromptCache: boolean;
   readonly defaultNewWorkspaceCardKind: CanvasNodeKind;
   readonly motionPreference: MotionPreference;
@@ -12,6 +18,7 @@ export interface LocalUserPreferences {
 export const LOCAL_PREFERENCES_STORAGE_KEY = "adhd_brainstorm_v02_prefs";
 
 export const DEFAULT_LOCAL_PREFERENCES: LocalUserPreferences = {
+  theme: "paper",
   enablePromptCache: true,
   defaultNewWorkspaceCardKind: "ai_branch",
   motionPreference: "system",
@@ -37,6 +44,7 @@ export function loadLocalPreferences(): LocalUserPreferences {
     }
     const rec = parsed as Record<string, unknown>;
     return {
+      theme: isThemeId(rec.theme) ? rec.theme : DEFAULT_LOCAL_PREFERENCES.theme,
       enablePromptCache:
         typeof rec.enablePromptCache === "boolean"
           ? rec.enablePromptCache

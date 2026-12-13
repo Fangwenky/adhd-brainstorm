@@ -1299,7 +1299,7 @@ describe("v0.2-M4 Deliverable 3: Unified 5-Tab SettingsModal, Prompt Caching, Pe
     anchorClickSpy.mockRestore();
   });
 
-  it("enforces zero dangerouslySetInnerHTML across apps/web/src/ and zero retired ··· system menu", () => {
+  it("enforces zero dangerouslySetInnerHTML across apps/web/src/ and zero retired ··· system menu", async () => {
     const srcDir = dirname(fileURLToPath(import.meta.url));
     const files = walkFiles(srcDir).filter(
       (file) =>
@@ -1314,6 +1314,18 @@ describe("v0.2-M4 Deliverable 3: Unified 5-Tab SettingsModal, Prompt Caching, Pe
       }
     }
     expect(violations).toEqual([]);
+
+    // P2-8: Explicit UI assertion verifying legacy bottom-right `···` system menu trigger is absent
+    // and replaced by the unified Settings gear trigger (`data-settings-trigger="true"`).
+    const storage = new MemoryStorage({ clientId: "m4-p28-no-legacy-sys-menu" });
+    render(<App storage={storage} fetchImpl={createOfflineFetch()} />);
+    await waitFor(() => {
+      expect(document.querySelector("[data-hud-sys]")).toBeTruthy();
+    });
+    const sysHud = document.querySelector<HTMLElement>("[data-hud-sys]") as HTMLElement;
+    expect(sysHud.querySelector("[data-settings-trigger='true']")).toBeTruthy();
+    expect(sysHud.textContent).not.toContain("···");
+    expect(screen.queryByRole("button", { name: /更多设置|系统菜单|···/ })).toBeNull();
   });
 
   it("applies new-workspace defaultCardKind setting when creating a new canvas from Atlas", async () => {

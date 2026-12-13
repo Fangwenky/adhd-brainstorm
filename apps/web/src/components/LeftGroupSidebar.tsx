@@ -7,8 +7,8 @@ import type {
 import { memo, useMemo, useState } from "react";
 import { CARD_KIND_META, CardKindGlyph, ORDERED_CARD_KINDS } from "./CardKindGlyph.js";
 
-export type LeftSidebarView = "groups" | "nodes";
-export type LeftSidebarKindFilter = "all" | CanvasNodeKind;
+type LeftSidebarView = "groups" | "nodes";
+type LeftSidebarKindFilter = "all" | CanvasNodeKind;
 
 export interface LeftGroupSidebarProps {
   readonly open: boolean;
@@ -72,13 +72,13 @@ export const LeftGroupSidebar = memo(function LeftGroupSidebar({
   }, [nodes, open]);
 
   const spatiallySortedNodes = useMemo(() => {
-    if (!open) return [];
+    if (!open || mode !== "workspace" || view !== "nodes") return [];
     const active = nodes.filter(
       (n) => n.deletedAt === null && (kindFilter === "all" || n.kind === kindFilter),
     );
     active.sort((a, b) => a.y - b.y || a.x - b.x || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
     return active;
-  }, [kindFilter, nodes, open]);
+  }, [kindFilter, mode, nodes, open, view]);
 
   const activeWorkspaces = useMemo(() => {
     if (!open) return [];
@@ -88,6 +88,7 @@ export const LeftGroupSidebar = memo(function LeftGroupSidebar({
   }, [open, workspaces]);
 
   const toggleGroupFold = (groupKey: string) => {
+    onHoverGroup(null);
     setFoldedGroupKeys((prev) => {
       const next = new Set(prev);
       if (next.has(groupKey)) {
@@ -124,7 +125,10 @@ export const LeftGroupSidebar = memo(function LeftGroupSidebar({
                   role="tab"
                   aria-selected={view === "groups"}
                   className={`seg-control__btn ${view === "groups" ? "is-active" : ""}`}
-                  onClick={() => setView("groups")}
+                  onClick={() => {
+                    onHoverGroup(null);
+                    setView("groups");
+                  }}
                 >
                   群
                 </button>
@@ -133,7 +137,10 @@ export const LeftGroupSidebar = memo(function LeftGroupSidebar({
                   role="tab"
                   aria-selected={view === "nodes"}
                   className={`seg-control__btn ${view === "nodes" ? "is-active" : ""}`}
-                  onClick={() => setView("nodes")}
+                  onClick={() => {
+                    onHoverGroup(null);
+                    setView("nodes");
+                  }}
                 >
                   节点
                 </button>
@@ -321,7 +328,10 @@ export const LeftGroupSidebar = memo(function LeftGroupSidebar({
                   <button
                     type="button"
                     className={`left-sidebar__filter-pill ${kindFilter === "all" ? "is-active" : ""}`}
-                    onClick={() => setKindFilter("all")}
+                    onClick={() => {
+                      onHoverGroup(null);
+                      setKindFilter("all");
+                    }}
                   >
                     全部
                   </button>
@@ -330,7 +340,10 @@ export const LeftGroupSidebar = memo(function LeftGroupSidebar({
                       key={kind}
                       type="button"
                       className={`left-sidebar__filter-pill ${kindFilter === kind ? "is-active" : ""}`}
-                      onClick={() => setKindFilter(kind)}
+                      onClick={() => {
+                        onHoverGroup(null);
+                        setKindFilter(kind);
+                      }}
                     >
                       {CARD_KIND_META[kind].shortLabel}
                     </button>

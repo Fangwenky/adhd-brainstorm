@@ -281,7 +281,7 @@ export const SettingsModal = memo(function SettingsModal({
         tabIndex={-1}
         onPointerDown={(e) => {
           e.stopPropagation();
-          onClose();
+          e.preventDefault();
         }}
         onClick={(e) => {
           e.stopPropagation();

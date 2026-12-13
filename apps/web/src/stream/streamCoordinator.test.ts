@@ -1697,4 +1697,116 @@ describe("StreamCoordinator concurrent orchestration", () => {
     expect(savedPreservedMeta.keyPoints).toEqual(["Pinned manual takeaway"]);
     expect(savedPreservedMeta.keyPointsSource).toBe("manual");
   });
+
+  it("[PR14 R2 P1-4] refuses non-table AI stream write-back (checkpoint, abort, completion) if node was converted to note or timeline_task", async () => {
+    const storage = new MemoryStorage({ clientId: "sc-p14-kind-guard" });
+    await storage.putEntity(
+      "provider_profiles",
+      makeProfile("p-p14", "openai_compat", "gpt-4o-mini"),
+      { skipOutbox: true },
+    );
+    await storage.putEntity(
+      "nodes",
+      makeNode("n-to-note", { prompt: "原始问答", content: "初始" }),
+      { skipOutbox: true },
+    );
+    await storage.putEntity(
+      "nodes",
+      makeNode("n-to-tl", { prompt: "原始时间线问答", content: "初始2" }),
+      { skipOutbox: true },
+    );
+
+    const noteGate = new Deferred<void>();
+    const tlGate = new Deferred<void>();
+    const noteDeltaSent = new Deferred<void>();
+    const tlDeltaSent = new Deferred<void>();
+
+    const adapter: ModelAdapter = {
+      kind: "openai_compat",
+      requiresDesktop: false,
+      async *stream(req) {
+        yield { type: "start", model: req.model, startedAt: 1000 };
+        if (req.nodeId === "n-to-note") {
+          yield { type: "delta", text: "STALE_AI_DELTA_FOR_NOTE" };
+          noteDeltaSent.resolve();
+          await noteGate.promise;
+          yield { type: "done", finishReason: "stop" };
+          return;
+        }
+        yield { type: "delta", text: "STALE_AI_DELTA_FOR_TIMELINE" };
+        tlDeltaSent.resolve();
+        await tlGate.promise;
+        yield { type: "error", code: "ABORTED", message: "aborted", retryable: false };
+      },
+    };
+
+    const coordinator = new StreamCoordinator({
+      storage,
+      adapters: new Map([["openai_compat", adapter]]),
+      checkpointIntervalMs: 10,
+    });
+
+    const hNote = await coordinator.startBranchStream({
+      nodeId: "n-to-note",
+      profileId: "p-p14",
+    });
+    await noteDeltaSent.promise;
+
+    // Simulate user converting n-to-note into a `note` while stream is still in flight
+    const curNote = await storage.getEntity("nodes", "n-to-note");
+    expect(curNote).toBeTruthy();
+    if (curNote) {
+      await storage.putEntity(
+        "nodes",
+        {
+          ...curNote,
+          kind: "note",
+          title: "用户笔记标题",
+          content: "用户已转换后的干净笔记内容",
+        },
+        { skipOutbox: true },
+      );
+    }
+
+    // Wait past checkpoint interval, then let stream finish cleanly
+    await new Promise((r) => setTimeout(r, 30));
+    noteGate.resolve();
+    await hNote.done;
+
+    const afterNote = await storage.getEntity("nodes", "n-to-note");
+    expect(afterNote?.kind).toBe("note");
+    expect(afterNote?.content).toBe("用户已转换后的干净笔记内容");
+    expect(afterNote?.content).not.toContain("STALE_AI_DELTA_FOR_NOTE");
+
+    // Repeat for conversion to `timeline_task` with stream abort
+    const hTl = await coordinator.startBranchStream({
+      nodeId: "n-to-tl",
+      profileId: "p-p14",
+    });
+    await tlDeltaSent.promise;
+
+    const curTl = await storage.getEntity("nodes", "n-to-tl");
+    expect(curTl).toBeTruthy();
+    if (curTl) {
+      await storage.putEntity(
+        "nodes",
+        {
+          ...curTl,
+          kind: "timeline_task",
+          title: "时间线卡片",
+          content: "转换后时间线原内容",
+        },
+        { skipOutbox: true },
+      );
+    }
+
+    tlGate.resolve();
+    await coordinator.abortAndWait("n-to-tl", { skipOutbox: true });
+    await hTl.done;
+
+    const afterTl = await storage.getEntity("nodes", "n-to-tl");
+    expect(afterTl?.kind).toBe("timeline_task");
+    expect(afterTl?.content).toBe("转换后时间线原内容");
+    expect(afterTl?.content).not.toContain("STALE_AI_DELTA_FOR_TIMELINE");
+  });
 });

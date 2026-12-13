@@ -100,13 +100,26 @@ export const RightInspectorSidebar = memo(function RightInspectorSidebar({
   const nodeTimelineLane = node?.kind === "timeline_task" ? node.timeline.lane : "";
   const nodePrompt = node?.prompt ?? "";
 
+  // Reset transient panel & draft states ONLY when node identity or kind changes (P1-5).
   useEffect(() => {
     void nodeId;
+    void nodeKind;
     setTableAiOpen(false);
-    setTableAiPrompt(nodeKind === "table" ? nodePrompt : "");
     setTimelineTaskDraft("");
+  }, [nodeId, nodeKind]);
+
+  // Synchronize table AI prompt independently so submitting does NOT collapse the AI form.
+  useEffect(() => {
+    void nodeId;
+    setTableAiPrompt(nodeKind === "table" ? nodePrompt : "");
+  }, [nodeId, nodeKind, nodePrompt]);
+
+  // Synchronize timeline lane draft independently so lane edits never wipe timelineTaskDraft.
+  useEffect(() => {
+    void nodeId;
+    void nodeKind;
     setLaneDraft(nodeTimelineLane);
-  }, [nodeId, nodeKind, nodePrompt, nodeTimelineLane]);
+  }, [nodeId, nodeKind, nodeTimelineLane]);
 
   if (!node) {
     return null;
@@ -323,6 +336,7 @@ export const RightInspectorSidebar = memo(function RightInspectorSidebar({
                 <select
                   className="drawer__input right-inspector__select"
                   aria-label="卡片模型"
+                  disabled={aiIsActiveRun}
                   value={`${node.aiMeta.providerId}::${node.aiMeta.model}`}
                   onChange={(e) => {
                     const selected = modelSelectOptions.find((opt) => opt.value === e.target.value);
