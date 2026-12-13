@@ -206,6 +206,16 @@ export function buildUnifiedMarkdownExtensions(options: {
     },
   });
 
+  const editorAttrs = EditorView.editorAttributes.of({
+    class: "md-editor",
+  });
+
+  const editorTheme = EditorView.theme({
+    "&.cm-focused": {
+      outline: "none",
+    },
+  });
+
   const contentAttrs = EditorView.contentAttributes.of({
     "aria-label": options.ariaLabel,
     "aria-multiline": "true",
@@ -226,6 +236,8 @@ export function buildUnifiedMarkdownExtensions(options: {
     firstLineTitle,
     syntaxDim,
     updateListener,
+    editorAttrs,
+    editorTheme,
     contentAttrs,
   ];
 }
@@ -253,8 +265,6 @@ export function mountCm6Editor(options: Cm6MountOptions): Cm6MountedEditor {
     state,
     parent: options.parent,
   });
-
-  view.dom.classList.add("md-editor");
 
   const positionAndFocus = (focusOpts?: {
     readonly initialClickCoords?: { readonly x: number; readonly y: number } | null;

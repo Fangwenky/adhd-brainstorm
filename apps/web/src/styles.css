@@ -3775,7 +3775,7 @@ body.is-edge-linking * {
   background: var(--tint-sel);
 }
 
-.md-editor.cm-focused,
+.unified-md-editor .md-editor.cm-focused,
 .md-editor .cm-content:focus {
   outline: none;
 }

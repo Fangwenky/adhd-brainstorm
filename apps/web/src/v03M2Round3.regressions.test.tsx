@@ -596,4 +596,95 @@ describe("ADHD-Brainstorm PR #18 Round 3 Regressions (5 P1 + 4 P2)", () => {
     expect(mediaBlock).toContain(".sync-pill");
     expect(mediaBlock).toContain("transition: none;");
   });
+
+  it("[Hotfix P1] persists .md-editor on CM6 view.dom via EditorView.editorAttributes across mount, focus, dispatch, blur, and re-focus, and keeps .md-h1 / .md-syn decorations", async () => {
+    const restoreRange = installRangeRectPolyfill();
+    vi.spyOn(document, "hasFocus").mockReturnValue(true);
+    const host = document.createElement("div");
+    document.body.appendChild(host);
+
+    try {
+      const mounted = mountCm6Editor({
+        parent: host,
+        initialDoc: "# Title\n**bold**",
+        placeholder: "标题",
+        ariaLabel: "CM6 editorAttributes 回归测试",
+        disableTab: false,
+        saveOnModEnter: true,
+        autoFocus: false,
+        onDocChanged: vi.fn(),
+        onCompositionEnd: vi.fn(),
+        onSaveAndExit: vi.fn(),
+        onFocusChange: vi.fn(),
+      });
+
+      const cmEditorEl = host.querySelector<HTMLElement>(".cm-editor");
+      expect(cmEditorEl).toBeTruthy();
+      const view = EditorView.findFromDOM(cmEditorEl as HTMLElement);
+      expect(view).toBeTruthy();
+      const editorView = view as EditorView;
+
+      // 1. Initial mount: .md-editor present, line 0 has .md-h1, syntax markers have .md-syn
+      expect(editorView.dom.classList.contains("md-editor")).toBe(true);
+      const initialLines = editorView.contentDOM.querySelectorAll(".cm-line");
+      expect(initialLines[0]?.classList.contains("md-h1")).toBe(true);
+      expect(initialLines[1]?.classList.contains("md-h1")).toBe(false);
+      const initialSynTokens = Array.from(editorView.contentDOM.querySelectorAll(".md-syn")).map(
+        (el) => el.textContent,
+      );
+      expect(initialSynTokens).toContain("# ");
+      expect(initialSynTokens.filter((token) => token === "**")).toHaveLength(2);
+
+      // 2. Focus cycle (triggers CM6 updateAttrs toggling .cm-focused)
+      editorView.focus();
+      editorView.contentDOM.dispatchEvent(new FocusEvent("focus"));
+      await waitFor(() => {
+        expect(editorView.dom.classList.contains("cm-focused")).toBe(true);
+      });
+      expect(editorView.dom.classList.contains("md-editor")).toBe(true);
+
+      // 3. Dispatch transaction (triggers view update + updateAttrs while focused)
+      editorView.dispatch({
+        changes: { from: editorView.state.doc.length, insert: " text" },
+      });
+      expect(editorView.dom.classList.contains("md-editor")).toBe(true);
+      expect(
+        editorView.contentDOM.querySelectorAll(".cm-line")[0]?.classList.contains("md-h1"),
+      ).toBe(true);
+      const updatedSynTokens = Array.from(editorView.contentDOM.querySelectorAll(".md-syn")).map(
+        (el) => el.textContent,
+      );
+      expect(updatedSynTokens).toContain("# ");
+      expect(updatedSynTokens.filter((token) => token === "**")).toHaveLength(2);
+
+      // 4. Blur cycle (triggers CM6 updateAttrs removing .cm-focused)
+      editorView.contentDOM.blur();
+      editorView.contentDOM.dispatchEvent(new FocusEvent("blur"));
+      await waitFor(() => {
+        expect(editorView.dom.classList.contains("cm-focused")).toBe(false);
+      });
+      expect(editorView.dom.classList.contains("md-editor")).toBe(true);
+
+      // 5. Re-focus cycle (triggers CM6 updateAttrs re-adding .cm-focused)
+      editorView.focus();
+      editorView.contentDOM.dispatchEvent(new FocusEvent("focus"));
+      await waitFor(() => {
+        expect(editorView.dom.classList.contains("cm-focused")).toBe(true);
+      });
+      expect(editorView.dom.classList.contains("md-editor")).toBe(true);
+
+      // 6. Focus outline suppression: both CM6 EditorView.theme and higher-specificity CSS rule exist
+      const mountedStyles = Array.from(document.querySelectorAll("style"))
+        .map((styleEl) => styleEl.textContent ?? "")
+        .join("\n");
+      expect(mountedStyles).toMatch(/\.cm-focused\s*\{[^}]*outline:\s*none/);
+      const css = readFileSync(resolve(__dirname, "./styles.css"), "utf8");
+      expect(css).toContain(".unified-md-editor .md-editor.cm-focused");
+
+      mounted.destroy();
+    } finally {
+      host.remove();
+      restoreRange();
+    }
+  });
 });
