@@ -10,6 +10,7 @@ export interface CloudAuthStatus {
 
 export interface AuthActionResult {
   readonly ok: boolean;
+  readonly status?: number;
   readonly error?: string;
   readonly expiresAt?: number;
   readonly hasUsername?: boolean;
@@ -415,7 +416,7 @@ async function postAuthJson(
     } catch {
       // Ignore non-JSON error body
     }
-    return { ok: false, error: detail };
+    return { ok: false, status: response.status, error: detail };
   } catch {
     return { ok: false, error: "无法连接到云端 Worker 服务" };
   }

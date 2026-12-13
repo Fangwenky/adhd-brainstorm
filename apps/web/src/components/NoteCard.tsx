@@ -1,17 +1,31 @@
-import type { NoteNode } from "@adhd-brainstorm/shared";
+import {
+  buildRenderableNodeMarkdown,
+  composeMarkdownDoc,
+  type NoteNode,
+  parseMarkdownDoc,
+} from "@adhd-brainstorm/shared";
 import {
   type CSSProperties,
   memo,
   type PointerEvent,
   useCallback,
   useEffect,
+  useMemo,
   useRef,
   useState,
 } from "react";
 import { isNonDraggableControlTarget } from "../canvas/interactionStateMachine.js";
+import { exportDocumentToMarkdown } from "../export/markdownExport.js";
+import type { AnchorLinkTarget } from "./AiBranchCard.js";
+import { SafeMarkdown } from "./SafeMarkdown.js";
+import {
+  UnifiedMarkdownEditor,
+  type UnifiedMarkdownEditorHandle,
+} from "./UnifiedMarkdownEditor.js";
 
 export interface NoteCardProps {
   readonly node: NoteNode;
+  readonly anchors?: readonly AnchorLinkTarget[];
   readonly selected: boolean;
   readonly editing?: boolean;
   readonly flashing?: boolean;
@@ -23,6 +37,8 @@ export interface NoteCardProps {
   readonly onHoverChange: (nodeId: string, hovered: boolean) => void;
   readonly onFocusChange: (nodeId: string, focused: boolean) => void;
   readonly onDragStart: (nodeId: string, event: PointerEvent<HTMLElement>) => void;
+  readonly onJumpToNode?: (nodeId: string) => void;
+  readonly onHighlightEdge?: (targetNodeId: string | null) => void;
   readonly onUpdateNote: (nodeId: string, patch: { title?: string; content?: string }) => void;
   readonly onDeleteNode?: (nodeId: string) => void;
   readonly menuCloseSeq?: number;
@@ -45,6 +61,7 @@ function isImeComposingEvent(e: {
 
 export const NoteCard = memo(function NoteCard({
   node,
+  anchors = [],
   selected,
   editing = false,
   flashing = false,
@@ -56,6 +73,8 @@ export const NoteCard = memo(function NoteCard({
   onHoverChange,
   onFocusChange,
   onDragStart,
+  onJumpToNode,
+  onHighlightEdge,
   onUpdateNote,
   onDeleteNode,
   menuCloseSeq = 0,
@@ -64,20 +83,12 @@ export const NoteCard = memo(function NoteCard({
 }: NoteCardProps) {
   const [menuOpen, setMenuOpen] = useState(false);
   const menuWrapRef = useRef<HTMLDivElement | null>(null);
-  const titleInputRef = useRef<HTMLInputElement | null>(null);
-  const bodyInputRef = useRef<HTMLTextAreaElement | null>(null);
-  const pendingFocusFieldRef = useRef<"title" | "body" | null>(null);
+  const editorHandleRef = useRef<UnifiedMarkdownEditorHandle | null>(null);
+  const pendingClickCoordsRef = useRef<{ readonly x: number; readonly y: number } | null>(null);
 
   useEffect(() => {
     if (!editing) {
-      return;
-    }
-    const targetField = pendingFocusFieldRef.current ?? "title";
-    pendingFocusFieldRef.current = null;
-    if (targetField === "body") {
-      bodyInputRef.current?.focus();
-    } else {
-      titleInputRef.current?.focus();
+      pendingClickCoordsRef.current = null;
     }
   }, [editing]);
 
@@ -123,9 +134,37 @@ export const NoteCard = memo(function NoteCard({
     [node.id, onRegisterElement],
   );
 
+  const composedDoc = useMemo(
+    () => composeMarkdownDoc(node.title, node.content),
+    [node.title, node.content],
+  );
+
+  const renderableMarkdown = useMemo(
+    () => buildRenderableNodeMarkdown(node.title, node.content),
+    [node.title, node.content],
+  );
+
+  const handleEditorChange = useCallback(
+    (nextDoc: string) => {
+      const parsed = parseMarkdownDoc(nextDoc);
+      onUpdateNote(node.id, { title: parsed.title, content: parsed.body });
+    },
+    [node.id, onUpdateNote],
+  );
+
+  const handleSaveAndExit = useCallback(
+    (finalDoc: string) => {
+      const parsed = parseMarkdownDoc(finalDoc);
+      onUpdateNote(node.id, { title: parsed.title, content: parsed.body });
+      onExitEdit?.(node.id);
+    },
+    [node.id, onExitEdit, onUpdateNote],
+  );
+
   const handleCopy = () => {
     if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
-      void navigator.clipboard.writeText(`${node.title}\n\n${node.content}`);
+      const text = exportDocumentToMarkdown(node.title, node.content);
+      void navigator.clipboard.writeText(text);
     }
     setMenuOpen(false);
   };
@@ -135,6 +174,12 @@ export const NoteCard = memo(function NoteCard({
     top: `${node.y}px`,
     width: `${node.width}px`,
   };
+
+  const rootBadge = node.isRoot ? (
+    <span className="card__root-badge" data-root-badge="true" role="img" aria-label="根节点" />
+  ) : null;
+
+  const isEmptyBrowse = node.title.trim().length === 0 && node.content.trim().length === 0;
 
   return (
     <article
@@ -168,7 +213,7 @@ export const NoteCard = memo(function NoteCard({
           const targetEl = e.target as Element | null;
           if (!targetEl?.closest("button, [data-no-drag], .popover-menu")) {
             e.stopPropagation();
-            pendingFocusFieldRef.current = targetEl?.closest("textarea") ? "body" : "title";
+            pendingClickCoordsRef.current = { x: e.clientX, y: e.clientY };
             onEnterEdit(node.id);
           }
         }
@@ -237,57 +282,41 @@ export const NoteCard = memo(function NoteCard({
           ) : null}
         </div>
 
-        <div className="card__title-row note__title-row">
-          {node.isRoot ? (
-            <span
-              className="card__root-badge"
-              data-root-badge="true"
-              role="img"
-              aria-label="根节点"
+        {editing ? (
+          <div className="note__unified-edit">
+            {rootBadge ? <div className="note__root-badge-slot">{rootBadge}</div> : null}
+            <UnifiedMarkdownEditor
+              value={composedDoc}
+              ariaLabel="笔记内容"
+              placeholder="标题"
+              variant="note"
+              autoFocus={true}
+              initialClickCoords={pendingClickCoordsRef.current}
+              editorHandleRef={editorHandleRef}
+              onChange={handleEditorChange}
+              onSaveAndExit={handleSaveAndExit}
+              onFocusChange={(focused) => onFocusChange(node.id, focused)}
             />
-          ) : null}
-          <input
-            ref={titleInputRef}
-            type="text"
-            className="note__title-input"
-            aria-label="笔记标题"
-            value={node.title}
-            placeholder="标题"
-            readOnly={!editing}
-            onFocus={() => onFocusChange(node.id, true)}
-            onBlur={() => onFocusChange(node.id, false)}
-            onKeyDown={(e) => {
-              if (isImeComposingEvent(e)) return;
-              if (e.key === "Escape") {
-                e.stopPropagation();
-                onFocusChange(node.id, false);
-                e.currentTarget.blur();
-                onExitEdit?.(node.id);
-              }
-            }}
-            onChange={(e) => onUpdateNote(node.id, { title: e.target.value })}
-          />
-        </div>
-        <textarea
-          ref={bodyInputRef}
-          className="note__body-input"
-          aria-label="笔记正文"
-          value={node.content}
-          placeholder="写点什么…"
-          readOnly={!editing}
-          onFocus={() => onFocusChange(node.id, true)}
-          onBlur={() => onFocusChange(node.id, false)}
-          onKeyDown={(e) => {
-            if (isImeComposingEvent(e)) return;
-            if (e.key === "Escape") {
-              e.stopPropagation();
-              onFocusChange(node.id, false);
-              e.currentTarget.blur();
-              onExitEdit?.(node.id);
-            }
-          }}
-          onChange={(e) => onUpdateNote(node.id, { content: e.target.value })}
-        />
+          </div>
+        ) : (
+          <div className="note__browse-body card__body" data-note-browse="true">
+            {isEmptyBrowse ? (
+              <div className="note__empty-placeholder">
+                {rootBadge}
+                <span>标题</span>
+              </div>
+            ) : (
+              <SafeMarkdown
+                content={renderableMarkdown}
+                anchors={anchors}
+                firstLineAsTitle={true}
+                titlePrefix={rootBadge}
+                onJumpToNode={onJumpToNode}
+                onHighlightEdge={onHighlightEdge}
+              />
+            )}
+          </div>
+        )}
       </div>
 
       <div className="card__mid" aria-hidden="true">

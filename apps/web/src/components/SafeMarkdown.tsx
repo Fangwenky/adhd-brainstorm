@@ -25,6 +25,8 @@ export interface SafeMarkdownProps {
   readonly content: string;
   readonly anchors?: readonly MarkdownAnchorInput[];
   readonly showCaret?: boolean;
+  readonly firstLineAsTitle?: boolean;
+  readonly titlePrefix?: ReactNode;
   readonly onJumpToNode?: (nodeId: string) => void;
   readonly onHighlightEdge?: (targetNodeId: string | null) => void;
 }
@@ -621,7 +623,14 @@ function renderBlocks(
   ctx: RenderContext,
   keyPrefix: string,
   showTrailingCaret: boolean,
+  options?: {
+    readonly firstLineAsTitle?: boolean;
+    readonly titlePrefix?: ReactNode;
+  },
 ): ReactNode {
+  const firstLineAsTitle = options?.firstLineAsTitle === true;
+  const titlePrefix = options?.titlePrefix;
+
   return blocks.map((block, idx) => {
     const key = `${keyPrefix}-b-${idx}`;
     const isLast = idx === blocks.length - 1;
@@ -629,32 +638,40 @@ function renderBlocks(
 
     switch (block.type) {
       case "heading": {
+        const isCardTitleHeading = firstLineAsTitle && idx === 0 && block.level === 1;
+        const bodyHeadingClass = firstLineAsTitle && !isCardTitleHeading ? " md__h-body" : "";
         const content = (
           <>
+            {isCardTitleHeading ? titlePrefix : null}
             {renderInlines(block.children, ctx, key)}
             {caretHere ? <span className="card__caret" aria-hidden="true" /> : null}
           </>
         );
         if (block.level === 1)
           return (
-            <h1 key={key} className="md__h1">
+            <h1
+              key={key}
+              className={
+                isCardTitleHeading ? "md__h1 md__h1--card-title" : `md__h1${bodyHeadingClass}`
+              }
+            >
               {content}
             </h1>
           );
         if (block.level === 2)
           return (
-            <h2 key={key} className="md__h2">
+            <h2 key={key} className={`md__h2${bodyHeadingClass}`}>
               {content}
             </h2>
           );
         if (block.level === 3)
           return (
-            <h3 key={key} className="md__h3">
+            <h3 key={key} className={`md__h3${bodyHeadingClass}`}>
               {content}
             </h3>
           );
         return (
-          <h4 key={key} className="md__h4">
+          <h4 key={key} className={`md__h4${bodyHeadingClass}`}>
             {content}
           </h4>
         );
@@ -687,7 +704,13 @@ function renderBlocks(
       case "blockquote":
         return (
           <blockquote key={key} className="md__blockquote">
-            {renderBlocks(block.children, ctx, key, caretHere)}
+            {renderBlocks(
+              block.children,
+              ctx,
+              key,
+              caretHere,
+              firstLineAsTitle ? { firstLineAsTitle: true } : undefined,
+            )}
           </blockquote>
         );
 
@@ -759,6 +782,8 @@ export const SafeMarkdown = memo(function SafeMarkdown({
   content,
   anchors = [],
   showCaret = false,
+  firstLineAsTitle = false,
+  titlePrefix,
   onJumpToNode,
   onHighlightEdge,
 }: SafeMarkdownProps) {
@@ -773,7 +798,12 @@ export const SafeMarkdown = memo(function SafeMarkdown({
   );
 
   if (doc.blocks.length === 0) {
-    return <p>{showCaret ? <span className="card__caret" aria-hidden="true" /> : null}</p>;
+    return (
+      <div className={firstLineAsTitle ? "md md--first-line-title" : "md"}>
+        {titlePrefix ? <div className="md__title-prefix-standalone">{titlePrefix}</div> : null}
+        <p>{showCaret ? <span className="card__caret" aria-hidden="true" /> : null}</p>
+      </div>
+    );
   }
 
   const ctx: RenderContext = {
@@ -785,5 +815,19 @@ export const SafeMarkdown = memo(function SafeMarkdown({
     onHighlightEdge,
   };
 
-  return <div className="md">{renderBlocks(doc.blocks, ctx, "md", showCaret)}</div>;
+  const firstBlock = doc.blocks[0];
+  const hasLeadingCardTitle =
+    firstLineAsTitle && firstBlock?.type === "heading" && firstBlock.level === 1;
+
+  return (
+    <div className={firstLineAsTitle ? "md md--first-line-title" : "md"}>
+      {titlePrefix && !hasLeadingCardTitle ? (
+        <div className="md__title-prefix-standalone">{titlePrefix}</div>
+      ) : null}
+      {renderBlocks(doc.blocks, ctx, "md", showCaret, {
+        firstLineAsTitle,
+        titlePrefix: hasLeadingCardTitle ? titlePrefix : undefined,
+      })}
+    </div>
+  );
 });

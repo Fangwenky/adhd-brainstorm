@@ -34,10 +34,20 @@ _Unified 5-tab Settings Center (`⌘,`) covering Models & Prompt Caching, Sync &
 
 ---
 
-## Core Capabilities (v0.2) / 核心能力
+## Core Capabilities (v0.3) / 核心能力
 
+- **Unified First-Line H1 Markdown Editing (Lazy CodeMirror 6) / 统一首行 H1 单区 Markdown 编辑**
+  - **First-Line H1 Contract**: Across Atlas workspace cards, notes, tables, and timelines, line 0 is always the bold H1 title (whether or not you type `# `), with fenced code block and GFM table guards so raw code/tables on line 0 are never misclassified as titles.
+  - **Lazy-Loaded CodeMirror 6 Core**: `@codemirror/state`, `@codemirror/view`, and `@codemirror/commands` load strictly on demand via dynamic `import()` when entering edit mode (isolated async chunk — zero initial bundle overhead), with CJK IME composition safety, dimmed Markdown syntax markers, plain-text paste, and double-click caret placement (`posAtCoords`).
+  - **Atlas Double-Click Unified Card Editing**: Double-clicking an Atlas workspace card (or blank Atlas space) opens a `280px` single-zone editor for both title and summary (`↵` newline, `⌘↵` / `Esc` / outside click saves & exits with `⌘Z` undo; zooming below `0.60` dot threshold auto-saves & exits).
+  - **Unified Card Headers & Zero-XSS Browse Mode**: NoteCard removes the separate title `<input>` and renders browse mode through zero-dependency `SafeMarkdown` (zero `dangerouslySetInnerHTML`); Table and Timeline cards share unified `16px / 1.45 / 600` headers with optional inline descriptions; Markdown exports automatically prefix `# ` when needed.
+- **Same-Origin AuthGate, Realtime Sync & Single-Passphrase E2EE / 同源极简登录、准实时同步与单口令加密**
+  - **Same-Origin AuthGate**: On self-hosted Cloudflare deployments, a pure B&W `360px` card handles first-time setup (`username + password`), daily login, and legacy password-only upgrades — with a 300ms anti-flash probe, fixed 30-day session, and a secondary **"暂不同步，仅本地试用"** entry. Static/local-only runs never block.
+  - **Top-Right Minimal Sync Indicator**: Normally a quiet `6px` dot (revealing `"同步中…"` only when active sync exceeds `800ms`), escalating cleanly to clickable monochrome capsules on offline, auth-required, or sync-error states, with a `260px` detail popover and no redundant "Sync Now" button.
+  - **Near-Realtime Multi-Device + Multi-Tab Sync**: `280ms` outbox push debounce, `4s` visibility-gated pull (with D1 single-row `cursor >= headSeq` short-circuit), `0ms` same-browser `BroadcastChannel` sync, and non-interrupting `busyIds` / `deferredHydration` guards so remote pulls never overwrite cards while you edit, drag, or stream.
+  - **Full Settings Sync & Single-Passphrase Web Crypto E2EE**: Syncs all preferences (`user_settings`: theme, Prompt Caching, default card kinds, motion & float preferences, default model) alongside canvases. Model API keys are encrypted client-side with a non-extractable AES-256-GCM `CryptoKey` derived from your login password (with atomic password-change re-encryption and a one-time migration card for legacy v0.2 vault keys).
 - **Pure B&W Spatial Canvas & Atlas / 纯黑白物理空间画布与总图谱**
-  - **Atlas Macro Overview & Inline Summaries**: Floating document cards with inline editable summaries (`max 120 chars`), optional subtle 1.5px breathing drift, displacement-coupled links, and **Zoom-to-Dive** (`1.8×..2.4×` over a workspace card smoothly dives into the child workspace; returning caps Atlas zoom `<= 1.4×`).
+  - **Atlas Macro Overview & Zoom-to-Dive**: Floating document cards with inline editable titles & summaries, optional subtle 1.5px breathing drift, displacement-coupled links, and **Zoom-to-Dive** (`1.8×..2.4×` over a workspace card smoothly dives into the child workspace; returning caps Atlas zoom `<= 1.4×`).
   - **3-Stage Semantic Zoom (LOD) with Hysteresis**: Near (reading & editing, zero text jitter) ↔ Mid (title + summary + skeleton) ↔ Far (Canvas 2D shape-coded network: `●` AI, `○` Note, `⊞` Table, `■` Timeline, with 1px ink ring on root nodes).
   - **Unified Interaction Rule**: Single-click selects or drags cards directly, double-click enters edit mode (`Esc` exits edit mode cleanly without leaving the workspace), double-click blank canvas spawns the workspace's default card kind (blank cards auto-clean without polluting storage or sync outbox), magnetic edge hotspot (`-4..+8px`, 60ms dwell) connects cards, and hover midpoint `×` disconnects with Tombstone-safe `⌘Z` Undo.
   - **Paper Light & Starfield Dark Themes**: Strict 3-layer semantic token architecture with zero hardcoded colors and zero `dangerouslySetInnerHTML`.
@@ -57,16 +67,12 @@ _Unified 5-tab Settings Center (`⌘,`) covering Models & Prompt Caching, Sync &
   - **Table Card (`table`)**: Spreadsheet-like keyboard cell navigation (Tab/Enter/Arrows, two-stage `Esc`), boundary `+` row/column add, and AI streaming table generation.
   - **BYOK + OpenRouter PKCE + Demo Fallback**: Native `openai_compat`, `anthropic`, `gemini` adapters, OpenRouter PKCE (S256) OAuth, optional Worker CORS proxy (`/api/proxy/stream`), and zero-config Demo mode.
 - **Unified 5-Tab Settings Center (`⌘,` / `Ctrl+,`) / 统一 5 标签设置中心**
-  - Single bottom-right circular gear button (with `6px` ink dot alert badge for sync errors or vault unlock):
-    1. **模型 (`models`)**: BYOK Providers, OpenRouter PKCE, AES-256-GCM E2EE key sync, and **Prompt Caching** toggle.
-    2. **同步与安全 (`sync`)**: Cloudflare Worker URL, owner password setup/login/change, diagnostics, and manual sync.
+  - Clean bottom-right circular gear button (sync status lives in the dedicated top-right indicator):
+    1. **模型 (`models`)**: BYOK Providers, OpenRouter PKCE, automatic login-password E2EE key sync (with one-time v0.2 legacy key migration card), and **Prompt Caching** toggle.
+    2. **同步与安全 (`sync`)**: Account management (`username` set/update), read-only live sync status, atomic password change, logout (with optional local data wipe), and collapsed `▸ 高级` service URL.
     3. **画布 (`canvas`)**: Per-workspace `defaultCardKind` (immediately updates bottom-left `+ {默认类型}` dock & blank-canvas double-click), new-workspace default card kind, and inline editing of all workspaces' titles, summaries, and default card kinds.
     4. **外观 (`appearance`)**: `纸白` / `星图` theme, `完整` / `减弱` motion preference, and Atlas floating drift toggle (`主页文档卡漂浮`).
     5. **数据 (`data`)**: Pure-frontend Markdown (`.md`) & JSON (`.json`) export for current workspace or full atlas, blank workspace creation, and inline-confirmed demo dataset reset.
-- **Local-First Persistence & Single-Owner Cloud Sync / 本地优先与个人私有云同步**
-  - Instant 0ms persistence in browser IndexedDB (with automatic in-memory fallback) and reload durability.
-  - Optional self-hosted Cloudflare Worker + D1 incremental sync (`/api/auth/*`, `/api/sync/push`, `/api/sync/pull`, `/api/sync/snapshot`) with deterministic LWW conflict resolution and tombstone non-resurrection.
-  - API keys stay local (`local_secrets`) by default; opt-in cross-device key sync uses client-side **PBKDF2-SHA256 + AES-256-GCM** encryption so Cloudflare D1 never sees plaintext secrets.
 
 > Desktop shell (Tauri v2 + native local CLI bridge) is planned for Phase 2 and is not part of this release.
 
@@ -88,10 +94,10 @@ pnpm exec wrangler login && pnpm deploy:cloudflare
 
 ## Workspace Layout / 目录结构
 
-- `packages/shared` — Shared domain schema (v0.2 4-kind nodes, workspaces, groups, lossless conversion), DAG topology & prompt assembly, sync protocol, model contracts, and theme tokens
-- `apps/web` — React 19 + TypeScript + Vite SPA (spatial canvas, SearchBar, LeftGroupSidebar, RightInspectorSidebar, 5-tab SettingsModal, TableCard, Local-First storage, SyncEngine, StreamCoordinator, Markdown/JSON export)
+- `packages/shared` — Shared domain schema (4-kind nodes, workspaces, groups, lossless conversion, bidirectional first-line H1 Markdown contract), DAG topology & prompt assembly, sync protocol (`user_settings` + 5 core entities), model contracts, and theme tokens
+- `apps/web` — React 19 + TypeScript + Vite SPA (spatial canvas, lazy-loaded CodeMirror 6 unified Markdown editor, AuthGateModal, SyncStatusIndicator, SearchBar, LeftGroupSidebar, RightInspectorSidebar, 5-tab SettingsModal, TableCard, Local-First storage, single-passphrase Web Crypto E2EE, SyncEngine, BroadcastChannel tab sync, StreamCoordinator, Markdown/JSON export)
 - `apps/api` — Single Cloudflare Worker (Hono `/api/auth/*`, `/api/sync/*`, `/api/proxy/stream` + Static Assets SPA fallback)
-- `migrations/` — Cloudflare D1 SQLite migrations (`0001_init.sql`, `0002_v02_schema.sql`)
+- `migrations/` — Cloudflare D1 SQLite migrations (`0001_init.sql`, `0002_v02_schema.sql`, `0003_v03_sync_settings.sql`)
 - `scripts/deploy-cloudflare.mjs` — Zero-edit Cloudflare D1 auto-provision, remote migration, and Worker deploy engine
 - `wrangler.toml` — Single-Worker Static Assets + D1 template configuration (zero R2 bindings, never edited by forks)
 - `.github/workflows/sync-upstream.yml` — Weekly & manual upstream sync workflow for personal forks

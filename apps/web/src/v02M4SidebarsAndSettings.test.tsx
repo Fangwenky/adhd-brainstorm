@@ -1347,7 +1347,7 @@ describe("v0.2-M4 Deliverable 3: Unified 5-Tab SettingsModal, Prompt Caching, Pe
     fireEvent.click(screen.getByRole("button", { name: "+ 新画布" }));
     const input = screen.getByRole("textbox", { name: "新画布名称" });
     fireEvent.change(input, { target: { value: "笔记默认新画布" } });
-    fireEvent.keyDown(input, { key: "Enter" });
+    fireEvent.keyDown(input, { key: "Enter", metaKey: true });
 
     await waitFor(async () => {
       const wsList = await storage.listEntities("workspaces");

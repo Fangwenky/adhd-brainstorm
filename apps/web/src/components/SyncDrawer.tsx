@@ -1,11 +1,14 @@
 import { type FormEvent, useEffect, useState } from "react";
-import type { SyncNowResult } from "../hooks/useCloudAndModelRuntime.js";
 import {
   type AuthActionResult,
   type CloudAuthStatus,
+  isCrossOriginApiBaseUrl,
   validateAndNormalizeApiBaseUrl,
 } from "../sync/authClient.js";
 import type { SyncEngineSnapshot } from "../sync/syncEngine.js";
+import { formatSyncReadOnlySummary } from "./SyncStatusIndicator.js";
+
+const USERNAME_PATTERN = /^[a-zA-Z0-9_.\-@]{2,32}$/;
 
 export interface SyncSettingsContentProps {
   readonly active: boolean;
@@ -19,77 +22,13 @@ export interface SyncSettingsContentProps {
     readonly value?: string;
   };
   readonly onReprobe: (overrideBaseUrl?: string) => Promise<CloudAuthStatus>;
-  readonly onSetupPassword: (password: string) => Promise<AuthActionResult>;
-  readonly onLogin: (password: string) => Promise<AuthActionResult>;
-  readonly onLogout: () => Promise<void>;
+  readonly onOpenAuthGate?: () => void;
+  readonly onSetUsername: (username: string, currentPassword?: string) => Promise<AuthActionResult>;
+  readonly onLogout: (options?: { readonly clearLocalData?: boolean }) => Promise<void>;
   readonly onChangePassword: (
     currentPassword: string,
     newPassword: string,
   ) => Promise<AuthActionResult>;
-  readonly onSyncNow: () => Promise<SyncNowResult>;
-}
-
-function formatSyncStateLabel(
-  authStatus: CloudAuthStatus,
-  syncSnapshot: SyncEngineSnapshot | null,
-  pendingOutboxCount: number,
-): string {
-  if (!authStatus.reachable) {
-    return "本地离线";
-  }
-  if (!authStatus.initialized) {
-    return "待初始化";
-  }
-  if (!authStatus.authenticated || syncSnapshot?.state === "auth_required") {
-    return "需解锁";
-  }
-  if (
-    syncSnapshot?.state === "pushing" ||
-    syncSnapshot?.state === "pulling" ||
-    syncSnapshot?.state === "full_resync"
-  ) {
-    return "同步中";
-  }
-  if (syncSnapshot?.state === "offline") {
-    return "离线";
-  }
-  const pending = syncSnapshot ? syncSnapshot.pendingOutboxCount : pendingOutboxCount;
-  if (pending > 0) {
-    return `待同步 ${pending}`;
-  }
-  return "已同步";
-}
-
-export function getSyncMicroBadgeLabel(
-  authStatus: CloudAuthStatus,
-  syncSnapshot: SyncEngineSnapshot | null,
-  pendingOutboxCount: number,
-): string {
-  if (!authStatus.reachable) {
-    return "离线";
-  }
-  if (
-    !authStatus.initialized ||
-    !authStatus.authenticated ||
-    syncSnapshot?.state === "auth_required"
-  ) {
-    return "需解锁";
-  }
-  if (
-    syncSnapshot?.state === "pushing" ||
-    syncSnapshot?.state === "pulling" ||
-    syncSnapshot?.state === "full_resync"
-  ) {
-    return "同步中";
-  }
-  if (syncSnapshot?.state === "offline") {
-    return "离线";
-  }
-  const pending = syncSnapshot ? syncSnapshot.pendingOutboxCount : pendingOutboxCount;
-  if (pending > 0) {
-    return `待同步 ${pending}`;
-  }
-  return "已同步";
 }
 
 export function SyncSettingsContent({
@@ -100,19 +39,26 @@ export function SyncSettingsContent({
   apiBaseUrl,
   onChangeApiBaseUrl,
   onReprobe,
-  onSetupPassword,
-  onLogin,
+  onOpenAuthGate,
+  onSetUsername,
   onLogout,
   onChangePassword,
-  onSyncNow,
 }: SyncSettingsContentProps) {
-  const [password, setPassword] = useState("");
-  const [confirmPassword, setConfirmPassword] = useState("");
+  const [showUsernameForm, setShowUsernameForm] = useState(false);
+  const [usernameDraft, setUsernameDraft] = useState(authStatus.username ?? "");
+  const [usernameCurrentPassword, setUsernameCurrentPassword] = useState("");
+
+  const [showChangePassword, setShowChangePassword] = useState(false);
   const [currentPassword, setCurrentPassword] = useState("");
   const [newPassword, setNewPassword] = useState("");
   const [confirmNewPassword, setConfirmNewPassword] = useState("");
-  const [showChangePassword, setShowChangePassword] = useState(false);
+
+  const [showLogoutConfirm, setShowLogoutConfirm] = useState(false);
+  const [clearLocalOnLogout, setClearLocalOnLogout] = useState(false);
+
+  const [advancedOpen, setAdvancedOpen] = useState(false);
   const [urlDraft, setUrlDraft] = useState(apiBaseUrl);
+
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
@@ -122,69 +68,60 @@ export function SyncSettingsContent({
   }, [apiBaseUrl]);
 
   useEffect(() => {
+    setUsernameDraft(authStatus.username ?? "");
+  }, [authStatus.username]);
+
+  useEffect(() => {
     if (!active) {
-      setPassword("");
-      setConfirmPassword("");
+      setShowUsernameForm(false);
+      setUsernameCurrentPassword("");
+      setShowChangePassword(false);
       setCurrentPassword("");
       setNewPassword("");
       setConfirmNewPassword("");
-      setShowChangePassword(false);
+      setShowLogoutConfirm(false);
+      setClearLocalOnLogout(false);
+      setAdvancedOpen(false);
       setError(null);
       setNotice(null);
       setUrlDraft(apiBaseUrl);
     }
   }, [apiBaseUrl, active]);
 
-  const statusLabel = formatSyncStateLabel(authStatus, syncSnapshot, pendingOutboxCount);
+  const statusText = formatSyncReadOnlySummary(authStatus, syncSnapshot, pendingOutboxCount);
+  const isSameOriginDeployed =
+    authStatus.reachable && !isCrossOriginApiBaseUrl(apiBaseUrl) && apiBaseUrl === "";
+  const sameOriginDisplay =
+    typeof window !== "undefined" && window.location?.origin ? window.location.origin : "同源部署";
 
-  const handleSetup = async (e: FormEvent) => {
+  const handleSaveUsername = async (e: FormEvent) => {
     e.preventDefault();
     setError(null);
     setNotice(null);
-    if (password.length < 8) {
-      setError("主密码至少需要 8 位字符");
+    const trimmed = usernameDraft.trim();
+    if (!USERNAME_PATTERN.test(trimmed)) {
+      setError("账号需为 2–32 位字母、数字或 _ - . @");
       return;
     }
-    if (confirmPassword.length === 0 || password !== confirmPassword) {
-      setError("请再次输入一致的确认主密码");
+    if (authStatus.hasUsername && usernameCurrentPassword.length === 0) {
+      setError("修改已有账号需输入当前密码");
       return;
     }
     setBusy(true);
     try {
-      const res = await onSetupPassword(password);
+      const res = await onSetUsername(
+        trimmed,
+        authStatus.hasUsername ? usernameCurrentPassword : undefined,
+      );
       if (!res.ok) {
-        setError(res.error ?? "初始化主密码失败");
+        setError(res.error ?? "更新账号失败");
       } else {
-        setPassword("");
-        setConfirmPassword("");
-        setNotice("主密码已设置，云端同步已启动");
+        setShowUsernameForm(false);
+        setUsernameCurrentPassword("");
+        setNotice("账号已更新");
       }
     } catch (err) {
-      setError(err instanceof Error ? err.message : "初始化主密码失败");
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const handleLogin = async (e: FormEvent) => {
-    e.preventDefault();
-    setError(null);
-    setNotice(null);
-    if (!password) {
-      setError("请输入个人主密码");
-      return;
-    }
-    setBusy(true);
-    try {
-      const res = await onLogin(password);
-      if (!res.ok) {
-        setError(res.error ?? "密码验证失败");
-      } else {
-        setPassword("");
-        setNotice("已解锁云端知识库");
-      }
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "密码验证失败");
+      setError(err instanceof Error ? err.message : "更新账号失败");
     } finally {
       setBusy(false);
     }
@@ -199,7 +136,7 @@ export function SyncSettingsContent({
       return;
     }
     if (confirmNewPassword.length === 0 || newPassword !== confirmNewPassword) {
-      setError("请再次输入一致的新主密码");
+      setError("请再次输入一致的新密码");
       return;
     }
     setBusy(true);
@@ -212,7 +149,7 @@ export function SyncSettingsContent({
         setNewPassword("");
         setConfirmNewPassword("");
         setShowChangePassword(false);
-        setNotice("主密码已更新，旧设备会话已吊销");
+        setNotice("密码已更新，模型 Key 已原子重加密，旧设备会话已吊销");
       }
     } catch (err) {
       setError(err instanceof Error ? err.message : "修改密码失败");
@@ -221,32 +158,16 @@ export function SyncSettingsContent({
     }
   };
 
-  const handleLogoutClick = async () => {
+  const handleConfirmLogout = async () => {
     setError(null);
     setNotice(null);
     setBusy(true);
     try {
-      await onLogout();
+      await onLogout({ clearLocalData: clearLocalOnLogout });
+      setShowLogoutConfirm(false);
+      setClearLocalOnLogout(false);
     } catch (err) {
       setError(err instanceof Error ? err.message : "退出登录失败");
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const handleSync = async () => {
-    setError(null);
-    setNotice(null);
-    setBusy(true);
-    try {
-      const res = await onSyncNow();
-      if (!res.ok) {
-        setError(res.error ?? "云端同步失败");
-      } else {
-        setNotice("已完成一次云端同步");
-      }
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "云端同步失败");
     } finally {
       setBusy(false);
     }
@@ -264,18 +185,16 @@ export function SyncSettingsContent({
     const normalized = validated.value;
     const saved = onChangeApiBaseUrl(normalized);
     if (!saved.ok) {
-      setError(saved.error ?? "无效的 Worker 地址");
+      setError(saved.error ?? "无效的服务地址");
       return;
     }
     setUrlDraft(normalized);
-    // When the URL actually changed, the `apiBaseUrl` effect in `useCloudAndModelRuntime`
-    // cleanly stops the old SyncEngine and probes the new URL. When unchanged, probe explicitly.
     if (normalized === apiBaseUrl) {
       setBusy(true);
       try {
         await onReprobe(normalized);
       } catch (err) {
-        setError(err instanceof Error ? err.message : "检测 Worker 连接失败");
+        setError(err instanceof Error ? err.message : "检测服务连接失败");
       } finally {
         setBusy(false);
       }
@@ -283,161 +202,214 @@ export function SyncSettingsContent({
   };
 
   return (
-    <div className="settings-pane__stack">
-      <div className="settings-status-row">
-        <span>同步状态</span>
-        <span className="drawer__badge">{statusLabel}</span>
-      </div>
+    <div className="settings-pane__stack" data-sync-settings-pane="true">
+      <p className="drawer__desc">登录后自动实时同步；模型 Key 在本机加密后才上传。</p>
 
-      {syncSnapshot?.lastError ? (
-        <div className="drawer__error" role="alert">
-          最近同步异常：{syncSnapshot.lastError}
+      <div className="settings-sync-rows">
+        {/* Account Row */}
+        <div className="settings-sync-row">
+          <span className="settings-sync-row__label">账号</span>
+          {authStatus.authenticated ? (
+            <div className="settings-sync-row__value">
+              <span>{authStatus.username ? authStatus.username : "未设置"}</span>
+              <span className="settings-sync-row__sep" aria-hidden="true">
+                ·
+              </span>
+              <button
+                type="button"
+                className="settings-inline-link"
+                onClick={() => {
+                  setShowUsernameForm((prev) => !prev);
+                  setError(null);
+                  setNotice(null);
+                }}
+              >
+                {authStatus.username ? "修改" : "设置"}
+              </button>
+            </div>
+          ) : authStatus.reachable ? (
+            <div className="settings-sync-row__value">
+              <span>未登录</span>
+              {onOpenAuthGate ? (
+                <>
+                  <span className="settings-sync-row__sep" aria-hidden="true">
+                    ·
+                  </span>
+                  <button type="button" className="settings-inline-link" onClick={onOpenAuthGate}>
+                    {authStatus.initialized ? "登录" : "创建账号"}
+                  </button>
+                </>
+              ) : null}
+            </div>
+          ) : (
+            <span className="settings-sync-row__muted">仅本地</span>
+          )}
         </div>
-      ) : null}
 
-      {!authStatus.reachable ? (
-        <section className="drawer__section">
-          <p className="drawer__desc">
-            当前运行在本地离线模式：所有画布编辑均实时保存在浏览器本地存储（IndexedDB），刷新不丢失。部署个人
-            Cloudflare Worker + D1 后即可跨设备增量同步。
-          </p>
-        </section>
-      ) : !authStatus.initialized ? (
-        <form className="drawer__section drawer__form" onSubmit={(e) => void handleSetup(e)}>
-          <div className="drawer__section-head">首次部署：设置个人主密码</div>
-          <p className="drawer__desc">
-            单主人私有实例鉴权（PBKDF2-SHA256 + HttpOnly Cookie），设置后自动开启 D1 增量同步。
-          </p>
-          <label className="drawer__field">
-            <span className="drawer__label">个人主密码（至少 8 位）</span>
+        {authStatus.authenticated && showUsernameForm ? (
+          <form className="drawer__subform" onSubmit={(e) => void handleSaveUsername(e)}>
             <input
-              type="password"
+              type="text"
               className="drawer__input"
-              aria-label="设置个人主密码"
-              value={password}
-              onChange={(e) => setPassword(e.target.value)}
-              placeholder="至少 8 位字符"
-              autoComplete="new-password"
+              aria-label="新账号名"
+              placeholder="2–32 位字母、数字或 _ - . @"
+              value={usernameDraft}
+              onChange={(e) => setUsernameDraft(e.target.value)}
+              autoComplete="username"
             />
-          </label>
-          <label className="drawer__field">
-            <span className="drawer__label">确认主密码</span>
-            <input
-              type="password"
-              className="drawer__input"
-              aria-label="确认个人主密码"
-              value={confirmPassword}
-              onChange={(e) => setConfirmPassword(e.target.value)}
-              placeholder="再次输入主密码"
-              autoComplete="new-password"
-            />
-          </label>
-          <button type="submit" className="drawer__btn-primary" disabled={busy}>
-            {busy ? "初始化中…" : "设置主密码并开启同步"}
-          </button>
-        </form>
-      ) : !authStatus.authenticated ? (
-        <form className="drawer__section drawer__form" onSubmit={(e) => void handleLogin(e)}>
-          <div className="drawer__section-head">解锁云端知识库</div>
-          <p className="drawer__desc">输入个人主密码以连接你的 Cloudflare D1 增量同步服务。</p>
-          <label className="drawer__field">
-            <span className="drawer__label">个人主密码</span>
-            <input
-              type="password"
-              className="drawer__input"
-              aria-label="输入个人主密码"
-              value={password}
-              onChange={(e) => setPassword(e.target.value)}
-              placeholder="输入主密码…"
-              autoComplete="current-password"
-            />
-          </label>
-          <button type="submit" className="drawer__btn-primary" disabled={busy}>
-            {busy ? "解锁中…" : "解锁云端知识库"}
-          </button>
-        </form>
-      ) : (
-        <section className="drawer__section">
-          <div className="drawer__stats">
-            <div className="drawer__stat-row">
-              <span>同步状态</span>
-              <strong>{statusLabel}</strong>
+            {authStatus.hasUsername ? (
+              <input
+                type="password"
+                className="drawer__input"
+                aria-label="当前密码（验证修改账号）"
+                placeholder="输入当前密码以确认修改"
+                value={usernameCurrentPassword}
+                onChange={(e) => setUsernameCurrentPassword(e.target.value)}
+                autoComplete="current-password"
+              />
+            ) : null}
+            <div className="drawer__form-actions">
+              <button
+                type="button"
+                className="drawer__btn-ghost"
+                onClick={() => {
+                  setShowUsernameForm(false);
+                  setUsernameCurrentPassword("");
+                }}
+              >
+                取消
+              </button>
+              <button type="submit" className="drawer__btn-primary" disabled={busy}>
+                保存账号
+              </button>
             </div>
-            <div className="drawer__stat-row">
-              <span>待推变更</span>
-              <strong>{syncSnapshot ? syncSnapshot.pendingOutboxCount : pendingOutboxCount}</strong>
+          </form>
+        ) : null}
+
+        {/* Read-only Sync Status Row */}
+        <div className="settings-sync-row">
+          <span className="settings-sync-row__label">同步状态</span>
+          <span className="settings-sync-row__value" data-sync-settings-status="true">
+            {statusText}
+          </span>
+        </div>
+
+        {/* Password Row */}
+        {authStatus.authenticated ? (
+          <>
+            <div className="settings-sync-row">
+              <span className="settings-sync-row__label">密码</span>
+              <button
+                type="button"
+                className="settings-inline-link"
+                onClick={() => {
+                  setShowChangePassword((prev) => !prev);
+                  setError(null);
+                  setNotice(null);
+                }}
+              >
+                修改密码
+              </button>
             </div>
-            <div className="drawer__stat-row">
-              <span>服务端游标</span>
-              <strong>seq #{syncSnapshot?.cursor ?? 0}</strong>
+
+            {showChangePassword ? (
+              <form className="drawer__subform" onSubmit={(e) => void handleChangePassword(e)}>
+                <input
+                  type="password"
+                  className="drawer__input"
+                  aria-label="当前密码"
+                  placeholder="当前密码"
+                  value={currentPassword}
+                  onChange={(e) => setCurrentPassword(e.target.value)}
+                  autoComplete="current-password"
+                />
+                <input
+                  type="password"
+                  className="drawer__input"
+                  aria-label="新密码"
+                  placeholder="新密码（至少 8 位）"
+                  value={newPassword}
+                  onChange={(e) => setNewPassword(e.target.value)}
+                  autoComplete="new-password"
+                />
+                <input
+                  type="password"
+                  className="drawer__input"
+                  aria-label="确认新密码"
+                  placeholder="再次输入新密码"
+                  value={confirmNewPassword}
+                  onChange={(e) => setConfirmNewPassword(e.target.value)}
+                  autoComplete="new-password"
+                />
+                <div className="drawer__form-actions">
+                  <button
+                    type="button"
+                    className="drawer__btn-ghost"
+                    onClick={() => setShowChangePassword(false)}
+                  >
+                    取消
+                  </button>
+                  <button type="submit" className="drawer__btn-primary" disabled={busy}>
+                    确认修改密码
+                  </button>
+                </div>
+              </form>
+            ) : null}
+
+            {/* Logout Row */}
+            <div className="settings-sync-row">
+              <span className="settings-sync-row__label">退出登录</span>
+              <button
+                type="button"
+                className="settings-inline-link"
+                disabled={busy}
+                onClick={() => {
+                  setShowLogoutConfirm((prev) => !prev);
+                  setError(null);
+                  setNotice(null);
+                }}
+              >
+                退出
+              </button>
             </div>
-            {syncSnapshot?.lastSyncAt ? (
-              <div className="drawer__stat-row">
-                <span>上次同步</span>
-                <strong>{new Date(syncSnapshot.lastSyncAt).toLocaleTimeString()}</strong>
+
+            {showLogoutConfirm ? (
+              <div className="drawer__subform settings-logout-confirm" data-logout-confirm="true">
+                <p className="drawer__desc">退出后将停止当前设备的云端同步并清除主密钥句柄。</p>
+                <label className="drawer__check">
+                  <input
+                    type="checkbox"
+                    checked={clearLocalOnLogout}
+                    onChange={(e) => setClearLocalOnLogout(e.target.checked)}
+                  />
+                  <span>同时清除这台设备上的数据</span>
+                </label>
+                <div className="drawer__form-actions">
+                  <button
+                    type="button"
+                    className="drawer__btn-ghost"
+                    disabled={busy}
+                    onClick={() => {
+                      setShowLogoutConfirm(false);
+                      setClearLocalOnLogout(false);
+                    }}
+                  >
+                    取消
+                  </button>
+                  <button
+                    type="button"
+                    className="drawer__btn-primary"
+                    disabled={busy}
+                    onClick={() => void handleConfirmLogout()}
+                  >
+                    确认退出
+                  </button>
+                </div>
               </div>
             ) : null}
-          </div>
-
-          <div className="drawer__form-actions">
-            <button
-              type="button"
-              className="drawer__btn-primary"
-              disabled={busy}
-              onClick={() => void handleSync()}
-            >
-              立即同步
-            </button>
-            <button
-              type="button"
-              className="drawer__btn-ghost"
-              onClick={() => setShowChangePassword((prev) => !prev)}
-            >
-              修改密码
-            </button>
-            <button
-              type="button"
-              className="drawer__btn-ghost"
-              disabled={busy}
-              onClick={() => void handleLogoutClick()}
-            >
-              退出登录
-            </button>
-          </div>
-
-          {showChangePassword ? (
-            <form className="drawer__subform" onSubmit={(e) => void handleChangePassword(e)}>
-              <input
-                type="password"
-                className="drawer__input"
-                aria-label="当前主密码"
-                placeholder="当前主密码"
-                value={currentPassword}
-                onChange={(e) => setCurrentPassword(e.target.value)}
-              />
-              <input
-                type="password"
-                className="drawer__input"
-                aria-label="新主密码"
-                placeholder="新主密码（至少 8 位）"
-                value={newPassword}
-                onChange={(e) => setNewPassword(e.target.value)}
-              />
-              <input
-                type="password"
-                className="drawer__input"
-                aria-label="确认新主密码"
-                placeholder="再次输入新主密码"
-                value={confirmNewPassword}
-                onChange={(e) => setConfirmNewPassword(e.target.value)}
-              />
-              <button type="submit" className="drawer__btn-primary" disabled={busy}>
-                确认修改密码
-              </button>
-            </form>
-          ) : null}
-        </section>
-      )}
+          </>
+        ) : null}
+      </div>
 
       {error ? (
         <div className="drawer__error" role="alert">
@@ -450,29 +422,57 @@ export function SyncSettingsContent({
         </div>
       ) : null}
 
-      <form
-        className="drawer__section drawer__form"
-        noValidate
-        onSubmit={(e) => void handleSaveWorkerUrl(e)}
-      >
-        <div className="drawer__section-head">Worker 服务地址（可选）</div>
-        <label className="drawer__field">
-          <span className="drawer__label">留空默认同源访问（推荐单 Worker 部署）</span>
-          <input
-            type="url"
-            className="drawer__input"
-            aria-label="自定义 Worker API 地址"
-            value={urlDraft}
-            onChange={(e) => setUrlDraft(e.target.value)}
-            placeholder="https://your-worker.workers.dev"
-          />
-        </label>
-        <div className="drawer__form-actions">
-          <button type="submit" className="drawer__btn-ghost" disabled={busy}>
-            保存并检测连接
-          </button>
-        </div>
-      </form>
+      {/* Collapsed-by-default Advanced section */}
+      <section className="settings-advanced">
+        <button
+          type="button"
+          className="settings-advanced__toggle"
+          aria-expanded={advancedOpen}
+          onClick={() => setAdvancedOpen((prev) => !prev)}
+        >
+          <span>{advancedOpen ? "▾ 高级" : "▸ 高级"}</span>
+        </button>
+
+        {advancedOpen ? (
+          isSameOriginDeployed ? (
+            <div className="settings-advanced__body">
+              <div className="drawer__field">
+                <span className="drawer__label">服务地址（同源部署只读）</span>
+                <input
+                  type="text"
+                  className="drawer__input"
+                  aria-label="服务地址"
+                  value={sameOriginDisplay}
+                  readOnly
+                />
+              </div>
+            </div>
+          ) : (
+            <form
+              className="settings-advanced__body drawer__form"
+              noValidate
+              onSubmit={(e) => void handleSaveWorkerUrl(e)}
+            >
+              <label className="drawer__field">
+                <span className="drawer__label">服务地址（桌面端或跨站部署时填写）</span>
+                <input
+                  type="url"
+                  className="drawer__input"
+                  aria-label="自定义 Worker API 地址"
+                  value={urlDraft}
+                  onChange={(e) => setUrlDraft(e.target.value)}
+                  placeholder="https://your-worker.workers.dev"
+                />
+              </label>
+              <div className="drawer__form-actions">
+                <button type="submit" className="drawer__btn-ghost" disabled={busy}>
+                  保存并检测连接
+                </button>
+              </div>
+            </form>
+          )
+        ) : null}
+      </section>
     </div>
   );
 }

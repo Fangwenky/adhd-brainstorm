@@ -406,7 +406,9 @@ describe("TableCard (v0.2-M3)", () => {
       />,
     );
 
-    expect((screen.getByLabelText("表格标题") as HTMLInputElement).tabIndex).toBe(-1);
+    // Browse mode renders static unified H1 title heading (no focusable title input) and tabIndex=-1 on column headers
+    expect(screen.queryByLabelText("表格标题")).toBeNull();
+    expect(document.querySelector('[data-table-title="true"]')?.textContent).toBe("方案对比");
     expect((screen.getByLabelText("列标题 1") as HTMLInputElement).tabIndex).toBe(-1);
 
     // Double-clicking a column header <th> enters editing

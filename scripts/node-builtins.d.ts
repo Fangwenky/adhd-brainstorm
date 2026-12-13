@@ -3,6 +3,7 @@ declare module "node:child_process" {
     cwd?: string;
     env?: Record<string, string | undefined>;
     encoding?: "utf8";
+    input?: string;
     shell?: boolean;
     stdio?: "inherit" | "pipe" | Array<"inherit" | "pipe" | "ignore">;
   }

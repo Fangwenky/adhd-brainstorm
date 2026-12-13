@@ -4,6 +4,7 @@ import {
   type CanvasEdge,
   type CanvasNode,
   type CanvasNodeKind,
+  composeMarkdownDoc,
   convertNodeKind,
   createAiBranchNode,
   createCanvasEdge,
@@ -24,8 +25,10 @@ import {
   isTableData,
   isValidTableJson,
   MOTION_TOKENS,
+  parseMarkdownDoc,
   resolveTheme,
   type SearchDocumentHit,
+  type SyncedUserSettings,
   serializeTableToMarkdown,
   summarizeTableData,
   summarizeTimelineTasks,
@@ -142,6 +145,7 @@ import {
 } from "../export/markdownExport.js";
 import { APP_METADATA } from "../health.js";
 import {
+  mergeEntitiesPreservingBusy,
   type SyncRuntimeConfig,
   useCloudAndModelRuntime,
 } from "../hooks/useCloudAndModelRuntime.js";
@@ -167,7 +171,13 @@ import {
 } from "../persistence/spatialPersistence.js";
 import { MockStreamEngine } from "../stream/mockStreamEngine.js";
 import type { StreamCoordinatorEvent } from "../stream/streamCoordinator.js";
+import { isCrossOriginApiBaseUrl } from "../sync/authClient.js";
 import { AiBranchCard, type AnchorLinkTarget } from "./AiBranchCard.js";
+import {
+  AuthGateModal,
+  readLocalTrialPreference,
+  writeLocalTrialPreference,
+} from "./AuthGateModal.js";
 import { CARD_KIND_META, CardKindGlyph, ORDERED_CARD_KINDS } from "./CardKindGlyph.js";
 import { LabPanel, type LabTuningParams } from "./LabPanel.js";
 import { LeftGroupSidebar } from "./LeftGroupSidebar.js";
@@ -184,9 +194,13 @@ import {
   SelectionFloatingBar,
 } from "./SelectionFloatingBar.js";
 import { SettingsModal, type SettingsTabId, type WorkspaceMetadataPatch } from "./SettingsModal.js";
-import { getSyncMicroBadgeLabel } from "./SyncDrawer.js";
+import { SyncStatusIndicator } from "./SyncStatusIndicator.js";
 import { TableCard } from "./TableCard.js";
 import { TimelineTaskCard, type TimelineTaskEditPatch } from "./TimelineTaskCard.js";
+import {
+  UnifiedMarkdownEditor,
+  type UnifiedMarkdownEditorHandle,
+} from "./UnifiedMarkdownEditor.js";
 
 interface SafariGestureEvent extends UIEvent {
   readonly scale: number;
@@ -619,6 +633,15 @@ type PendingUndoAction =
       readonly x: number;
       readonly y: number;
       readonly expiresAt: number;
+    }
+  | {
+      readonly type: "workspace_edit";
+      readonly workspaceId: string;
+      readonly previousTitle: string;
+      readonly previousSummary: string;
+      readonly x: number;
+      readonly y: number;
+      readonly expiresAt: number;
     };
 
 export function SpatialApp({
@@ -710,6 +733,12 @@ export function SpatialApp({
   const [focusedAtlasId, setFocusedAtlasId] = useState<string | null>(null);
   const [editingAtlasSummaryId, setEditingAtlasSummaryId] = useState<string | null>(null);
   const [atlasSummaryDraft, setAtlasSummaryDraft] = useState<string>("");
+  const [localTrialDismissed, setLocalTrialDismissed] = useState<boolean>(() =>
+    readLocalTrialPreference(),
+  );
+  const [authGateDialogOpen, setAuthGateDialogOpen] = useState<boolean>(false);
+  const [legacyUsernameBannerVisible, setLegacyUsernameBannerVisible] = useState<boolean>(false);
+  const legacyUsernameBannerTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const handleSelectCardRef = useRef<((id: string) => void) | null>(null);
   const [streamingTableNodeIds, setStreamingTableNodeIds] = useState<ReadonlySet<string>>(
     () => new Set(),
@@ -781,7 +810,7 @@ export function SpatialApp({
   const edgeAnchorElRef = useRef<HTMLDivElement | null>(null);
   const edgeDisconnectBtnRef = useRef<HTMLButtonElement | null>(null);
   const dockWrapRef = useRef<HTMLDivElement | null>(null);
-  const draftInputRef = useRef<HTMLInputElement | null>(null);
+  const draftEditorHandleRef = useRef<UnifiedMarkdownEditorHandle | null>(null);
   const draftWorkspaceRef = useRef<{
     readonly x: number;
     readonly y: number;
@@ -860,7 +889,17 @@ export function SpatialApp({
   const undoTimerRef = useRef<number | null>(null);
   const atlasClickTimerRef = useRef<number | null>(null);
   const atlasPressedIdRef = useRef<string | null>(null);
-  const atlasSummaryInputRef = useRef<HTMLTextAreaElement | null>(null);
+  const atlasEditorHandleRef = useRef<UnifiedMarkdownEditorHandle | null>(null);
+  const atlasEditClickCoordsRef = useRef<{ readonly x: number; readonly y: number } | null>(null);
+  const atlasZoomCommitQueuedRef = useRef<boolean>(false);
+  const handleCommitAtlasSummaryEditRef = useRef<((explicitDoc?: string) => void) | null>(null);
+  const handleCommitDraftWorkspaceRef = useRef<((explicitDoc?: string) => void) | null>(null);
+  const cloudRuntimeControlsRef = useRef<{
+    markEntityBusy: (id: string) => void;
+    releaseEntityBusy: (id: string) => void;
+    flushDeferredHydration: () => Promise<boolean>;
+    updateSyncedSettings: (patch: Partial<SyncedUserSettings>) => Promise<void>;
+  } | null>(null);
   const atlasInteractionModeRef = useRef<AtlasInteractionMode>("card");
   const searchOpenRef = useRef<boolean>(false);
   const transientNewNodeIdRef = useRef<string | null>(null);
@@ -1335,11 +1374,20 @@ export function SpatialApp({
           protectedIds.add(activeCardId);
         }
       }
+      if (editingNodeIdRef.current) {
+        protectedIds.add(editingNodeIdRef.current);
+      }
+      if (editingAtlasSummaryIdRef.current) {
+        protectedIds.add(editingAtlasSummaryIdRef.current);
+      }
       if (draggingCardIdRef.current) {
         protectedIds.add(draggingCardIdRef.current);
       }
-      if (cardDragRef.current?.nodeId) {
+      if (cardDragRef.current?.moved && cardDragRef.current.nodeId) {
         protectedIds.add(cardDragRef.current.nodeId);
+      }
+      if (atlasDragRef.current?.moved && atlasDragRef.current.workspaceId) {
+        protectedIds.add(atlasDragRef.current.workspaceId);
       }
       const activeTransientId = transientNewNodeIdRef.current;
       if (activeTransientId) {
@@ -1427,13 +1475,21 @@ export function SpatialApp({
 
       const mergedSnapshot = mergeContent(workspaceContentRef.current);
       const mergedThinkingSnapshot = mergeThinking(thinkingByNodeIdRef.current);
+      const mergedWorkspaces =
+        mode === "initial" && protectedIds.size === 0
+          ? hydrated.workspaces
+          : mergeEntitiesPreservingBusy({
+              current: workspacesRef.current,
+              incoming: hydrated.workspaces,
+              busyIds: protectedIds,
+            }).merged;
 
-      setWorkspaces(hydrated.workspaces);
+      setWorkspaces(mergedWorkspaces);
       setWorkspaceLinks(hydrated.workspaceLinks);
       setWorkspaceContent(mergeContent);
       setThinkingByNodeId(mergeThinking);
 
-      workspacesRef.current = hydrated.workspaces;
+      workspacesRef.current = mergedWorkspaces;
       workspaceLinksRef.current = hydrated.workspaceLinks;
       workspaceContentRef.current = mergedSnapshot;
       thinkingByNodeIdRef.current = mergedThinkingSnapshot;
@@ -1834,6 +1890,50 @@ export function SpatialApp({
     [clearThinkingForNode, enqueuePersist, markTableNodeStreaming, storage],
   );
 
+  const getActiveBusyEntityIds = useCallback((): ReadonlySet<string> => {
+    const busy = new Set<string>();
+    if (editingNodeIdRef.current) {
+      busy.add(editingNodeIdRef.current);
+    }
+    if (editingAtlasSummaryIdRef.current) {
+      busy.add(editingAtlasSummaryIdRef.current);
+    }
+    if (draggingCardIdRef.current) {
+      busy.add(draggingCardIdRef.current);
+    }
+    if (cardDragRef.current?.moved && cardDragRef.current.nodeId) {
+      busy.add(cardDragRef.current.nodeId);
+    }
+    if (atlasDragRef.current?.moved && atlasDragRef.current.workspaceId) {
+      busy.add(atlasDragRef.current.workspaceId);
+    }
+    if (transientNewNodeIdRef.current) {
+      busy.add(transientNewNodeIdRef.current);
+    }
+    return busy;
+  }, []);
+
+  const handleSyncedSettingsApplied = useCallback((settings: SyncedUserSettings) => {
+    setLocalPrefs((prev) => {
+      if (
+        prev.theme === settings.theme &&
+        prev.enablePromptCache === settings.enablePromptCache &&
+        prev.defaultNewWorkspaceCardKind === settings.defaultNewWorkspaceCardKind &&
+        prev.motionPreference === settings.motionPreference &&
+        prev.atlasFloatEnabled === settings.atlasFloatEnabled
+      ) {
+        return prev;
+      }
+      return {
+        theme: settings.theme,
+        enablePromptCache: settings.enablePromptCache,
+        defaultNewWorkspaceCardKind: settings.defaultNewWorkspaceCardKind,
+        motionPreference: settings.motionPreference,
+        atlasFloatEnabled: settings.atlasFloatEnabled,
+      };
+    });
+  }, []);
+
   const cloudRuntime = useCloudAndModelRuntime({
     storage,
     fetchImpl,
@@ -1841,10 +1941,18 @@ export function SpatialApp({
     onNavigate,
     onRemoteDataApplied: reloadStateFromStorage,
     onFlushPendingPersistence: flushPendingPersistence,
+    onSyncedSettingsApplied: handleSyncedSettingsApplied,
+    getBusyIds: getActiveBusyEntityIds,
     getEnablePromptCache: () => enablePromptCacheRef.current,
     onStreamEvent: handleStreamCoordinatorEvent,
   });
   streamCoordinatorLookupRef.current = cloudRuntime.streamCoordinatorRef;
+  cloudRuntimeControlsRef.current = {
+    markEntityBusy: cloudRuntime.markEntityBusy,
+    releaseEntityBusy: cloudRuntime.releaseEntityBusy,
+    flushDeferredHydration: cloudRuntime.flushDeferredHydration,
+    updateSyncedSettings: cloudRuntime.updateSyncedSettings,
+  };
 
   const activeProfileRef = useRef(cloudRuntime.activeProfile);
   activeProfileRef.current = cloudRuntime.activeProfile;
@@ -2334,6 +2442,24 @@ export function SpatialApp({
     const nowMs = Date.now();
     const nowPerf = performance.now();
 
+    if (pending.type === "workspace_edit") {
+      const targetWs = workspacesRef.current.find((w) => w.id === pending.workspaceId);
+      if (!targetWs) return;
+      const restoredWs: Workspace = {
+        ...targetWs,
+        title: pending.previousTitle,
+        summary: pending.previousSummary,
+        updatedAt: nowMs,
+      };
+      localMutationSeqRef.current += 1;
+      workspacesRef.current = workspacesRef.current.map((w) =>
+        w.id === pending.workspaceId ? restoredWs : w,
+      );
+      setWorkspaces((prev) => prev.map((w) => (w.id === pending.workspaceId ? restoredWs : w)));
+      void persistWorkspaceToStorage(restoredWs);
+      return;
+    }
+
     if (pending.type === "convert") {
       const wsId = pending.workspaceId;
       const bundle = workspaceContentRef.current[wsId];
@@ -2726,6 +2852,7 @@ export function SpatialApp({
     markTableNodeStreaming,
     persistEdgeToStorage,
     persistWorkspaceLinkToStorage,
+    persistWorkspaceToStorage,
     storage,
   ]);
 
@@ -2911,10 +3038,10 @@ export function SpatialApp({
     };
   }, []);
 
-  // Auto-focus Atlas inline summary textarea when entering double-click summary edit mode
+  // Auto-focus Atlas inline unified editor when entering double-click edit mode
   useEffect(() => {
     if (editingAtlasSummaryId !== null) {
-      atlasSummaryInputRef.current?.focus();
+      atlasEditorHandleRef.current?.focus();
     }
   }, [editingAtlasSummaryId]);
 
@@ -2960,11 +3087,18 @@ export function SpatialApp({
   }, [reducedMotion]);
 
   const updateLocalPrefs = useCallback((patch: Partial<LocalUserPreferences>) => {
+    let nextPrefs: LocalUserPreferences | null = null;
     setLocalPrefs((prev) => {
       const next: LocalUserPreferences = { ...prev, ...patch };
+      nextPrefs = next;
       saveLocalPreferences(next);
       return next;
     });
+    if (nextPrefs) {
+      void cloudRuntimeControlsRef.current?.updateSyncedSettings(patch);
+    } else {
+      void cloudRuntimeControlsRef.current?.updateSyncedSettings(patch);
+    }
   }, []);
 
   const handleChangeTheme = useCallback(
@@ -3844,6 +3978,23 @@ export function SpatialApp({
           atlasZoomNow,
         );
         atlasInteractionModeRef.current = nextAtlasMode;
+        // Designer §5: Zooming below dot threshold (0.60) while editing an Atlas card auto-saves & exits.
+        if (
+          atlasZoomNow < ATLAS_LOD_METRICS.dotMaxZoom &&
+          (editingAtlasSummaryIdRef.current !== null || draftWorkspaceRef.current !== null) &&
+          !atlasZoomCommitQueuedRef.current
+        ) {
+          atlasZoomCommitQueuedRef.current = true;
+          queueMicrotask(() => {
+            atlasZoomCommitQueuedRef.current = false;
+            if (editingAtlasSummaryIdRef.current !== null) {
+              handleCommitAtlasSummaryEditRef.current?.();
+            }
+            if (draftWorkspaceRef.current !== null) {
+              handleCommitDraftWorkspaceRef.current?.();
+            }
+          });
+        }
         const atlasLodVisual = computeAtlasLodVisual(atlasZoomNow);
         // P1-1: Strictly driven by hysteresis state `nextAtlasMode === "dot"` (NEVER `frameProgress < 0.5`)!
         const isDotModeInteractive = nextAtlasMode === "dot";
@@ -4966,11 +5117,11 @@ export function SpatialApp({
     isBoardPairConnected,
   ]);
 
-  // Focus inline draft canvas input when opened (avoids a11y autoFocus attribute)
+  // Focus inline draft canvas editor when opened (avoids a11y autoFocus attribute)
   const hasDraftWorkspace = draftWorkspace !== null;
   useEffect(() => {
     if (hasDraftWorkspace) {
-      draftInputRef.current?.focus();
+      draftEditorHandleRef.current?.focus();
     }
   }, [hasDraftWorkspace]);
 
@@ -5225,55 +5376,74 @@ export function SpatialApp({
   }, [cancelAtlasPendingClick, enterWorkspace, persistWorkspaceToStorage]);
 
   const handleStartAtlasSummaryEdit = useCallback(
-    (ws: Workspace) => {
+    (ws: Workspace, clickCoords?: { readonly x: number; readonly y: number } | null) => {
       cancelAtlasPendingClick();
+      const composed = composeMarkdownDoc(ws.title, ws.summary);
+      atlasEditClickCoordsRef.current = clickCoords ?? null;
       editingAtlasSummaryIdRef.current = ws.id;
-      atlasSummaryDraftRef.current = ws.summary;
+      atlasSummaryDraftRef.current = composed;
       setEditingAtlasSummaryId(ws.id);
-      setAtlasSummaryDraft(ws.summary);
+      setAtlasSummaryDraft(composed);
+      cloudRuntimeControlsRef.current?.markEntityBusy(ws.id);
     },
     [cancelAtlasPendingClick],
   );
 
-  const handleCommitAtlasSummaryEdit = useCallback(() => {
-    const wsId = editingAtlasSummaryIdRef.current;
-    if (!wsId) {
-      return;
-    }
-    editingAtlasSummaryIdRef.current = null;
-    setEditingAtlasSummaryId(null);
+  const handleCommitAtlasSummaryEdit = useCallback(
+    (explicitDoc?: string) => {
+      const wsId = editingAtlasSummaryIdRef.current;
+      if (!wsId) {
+        return;
+      }
+      const rawDoc =
+        explicitDoc !== undefined
+          ? explicitDoc
+          : (atlasEditorHandleRef.current?.getValue() ?? atlasSummaryDraftRef.current);
+      editingAtlasSummaryIdRef.current = null;
+      atlasEditClickCoordsRef.current = null;
+      setEditingAtlasSummaryId(null);
 
-    const existing = workspacesRef.current.find((w) => w.id === wsId);
-    if (!existing) {
-      return;
-    }
-    const nextSummary = clampWorkspaceSummary(atlasSummaryDraftRef.current);
-    if (nextSummary === existing.summary) {
-      return;
-    }
-    const updatedAt = Date.now();
-    const updatedWs: Workspace = {
-      ...existing,
-      summary: nextSummary,
-      updatedAt,
-    };
-    localMutationSeqRef.current += 1;
-    workspacesRef.current = workspacesRef.current.map((w) => (w.id === wsId ? updatedWs : w));
-    setWorkspaces((prev) => prev.map((w) => (w.id === wsId ? updatedWs : w)));
-    void persistWorkspaceToStorage(updatedWs);
-  }, [persistWorkspaceToStorage]);
-
-  const handleCancelAtlasSummaryEdit = useCallback(() => {
-    const wsId = editingAtlasSummaryIdRef.current;
-    if (!wsId) {
-      return;
-    }
-    const existing = workspacesRef.current.find((w) => w.id === wsId);
-    editingAtlasSummaryIdRef.current = null;
-    atlasSummaryDraftRef.current = existing?.summary ?? "";
-    setEditingAtlasSummaryId(null);
-    setAtlasSummaryDraft(existing?.summary ?? "");
-  }, []);
+      const existing = workspacesRef.current.find((w) => w.id === wsId);
+      if (!existing) {
+        cloudRuntimeControlsRef.current?.releaseEntityBusy(wsId);
+        return;
+      }
+      const parsed = parseMarkdownDoc(rawDoc, {
+        fallbackTitleWhenEmpty: existing.title || "未命名画布",
+      });
+      const nextTitle = parsed.title;
+      const nextSummary = clampWorkspaceSummary(parsed.body);
+      if (nextTitle === existing.title && nextSummary === existing.summary) {
+        cloudRuntimeControlsRef.current?.releaseEntityBusy(wsId);
+        return;
+      }
+      const updatedAt = Date.now();
+      const updatedWs: Workspace = {
+        ...existing,
+        title: nextTitle,
+        summary: nextSummary,
+        updatedAt,
+      };
+      localMutationSeqRef.current += 1;
+      workspacesRef.current = workspacesRef.current.map((w) => (w.id === wsId ? updatedWs : w));
+      setWorkspaces((prev) => prev.map((w) => (w.id === wsId ? updatedWs : w)));
+      const screenPt = worldToScreen(atlasCamRef.current, existing.x, existing.y);
+      scheduleUndoAction({
+        type: "workspace_edit",
+        workspaceId: wsId,
+        previousTitle: existing.title,
+        previousSummary: existing.summary,
+        x: Math.max(80, Math.min(viewportSizeRef.current.width - 80, screenPt.x)),
+        y: Math.max(80, Math.min(viewportSizeRef.current.height - 80, screenPt.y - 24)),
+        expiresAt: performance.now() + EDGE_CONNECT_METRICS.undoDurationMs,
+      });
+      void persistWorkspaceToStorage(updatedWs).finally(() => {
+        cloudRuntimeControlsRef.current?.releaseEntityBusy(wsId);
+      });
+    },
+    [persistWorkspaceToStorage, scheduleUndoAction],
+  );
+  handleCommitAtlasSummaryEditRef.current = handleCommitAtlasSummaryEdit;
 
   const handleAtlasLayerDoubleClick = useCallback(
     (e: MouseEvent) => {
@@ -5662,6 +5832,7 @@ export function SpatialApp({
       cleanupOrPromoteTransientNode(wsId);
     }
     syncFrozenCards(performance.now());
+    cloudRuntimeControlsRef.current?.releaseEntityBusy(prevEditingId);
   }, [cleanupOrPromoteTransientNode, syncFrozenCards]);
 
   const selectWordInAiBodyFromDoubleClick = useCallback((event: ReactMouseEvent<HTMLElement>) => {
@@ -5765,6 +5936,7 @@ export function SpatialApp({
       selectedNodeIdRef.current = nodeId;
       setSelectedNodeId(nodeId);
       syncFrozenCards(performance.now());
+      cloudRuntimeControlsRef.current?.markEntityBusy(nodeId);
 
       // Auto camera avoidance: if the edited card's right edge would be occluded by RightInspectorSidebar
       // (296px + 12px gap + 24px clearance), pan camera left using cached world dimensions (ZERO layout reads).
@@ -6810,7 +6982,7 @@ export function SpatialApp({
           return;
         }
         if (editingAtlasSummaryIdRef.current !== null) {
-          handleCancelAtlasSummaryEdit();
+          handleCommitAtlasSummaryEdit();
           return;
         }
         if (editingNodeIdRef.current !== null) {
@@ -7122,7 +7294,7 @@ export function SpatialApp({
     exitWorkspace,
     getAtlasCardRects,
     getWorkspaceCardRects,
-    handleCancelAtlasSummaryEdit,
+    handleCommitAtlasSummaryEdit,
     handleSelectionBarAction,
     handleToggleLeftSidebar,
     handleUndoAction,
@@ -7323,43 +7495,55 @@ export function SpatialApp({
 
   // P0-2: Read draftWorkspaceRef.current directly in the event handler — ZERO side effects inside
   // React state updaters, so React 19 <StrictMode> never double-creates canvases or storage writes!
-  const handleCommitDraftWorkspace = useCallback(() => {
-    const current = draftWorkspaceRef.current;
-    if (!current) {
-      return;
-    }
-    draftWorkspaceRef.current = null;
-    setDraftWorkspace(null);
+  const handleCommitDraftWorkspace = useCallback(
+    (explicitDoc?: string) => {
+      const current = draftWorkspaceRef.current;
+      if (!current) {
+        return;
+      }
+      const rawDoc =
+        explicitDoc !== undefined
+          ? explicitDoc
+          : (draftEditorHandleRef.current?.getValue() ?? current.title);
+      draftWorkspaceRef.current = null;
+      setDraftWorkspace(null);
 
-    const title = current.title.trim();
-    if (!title) {
-      return;
-    }
+      const parsed = parseMarkdownDoc(rawDoc);
+      const title = parsed.title.trim();
+      const summary = clampWorkspaceSummary(parsed.body);
+      // Designer §5: Empty title on newly created blank Atlas card removes cleanly without writing Outbox
+      if (!title) {
+        return;
+      }
 
-    const newWsId = generateStorageId("ws_topic");
-    const newWs = createWorkspace({
-      id: newWsId,
-      title,
-      hub: true,
-      cardCount: 0,
-      defaultCardKind: defaultNewWorkspaceCardKindRef.current,
-      x: current.x,
-      y: current.y,
-      lastVisitedDaysAgo: 0,
-    });
-    localMutationSeqRef.current += 1;
-    setWorkspaces((prev) => [...prev, newWs]);
-    setWorkspaceContent((prev) => ({
-      ...prev,
-      [newWsId]: { nodes: [] as CanvasNode[], edges: [] as CanvasEdge[] },
-    }));
-    workspacesRef.current = [...workspacesRef.current, newWs];
-    workspaceContentRef.current = {
-      ...workspaceContentRef.current,
-      [newWsId]: { nodes: [] as CanvasNode[], edges: [] as CanvasEdge[] },
-    };
-    void persistWorkspaceToStorage(newWs);
-  }, [persistWorkspaceToStorage]);
+      const newWsId = generateStorageId("ws_topic");
+      const newWs = createWorkspace({
+        id: newWsId,
+        title,
+        summary,
+        hub: true,
+        cardCount: 0,
+        defaultCardKind: defaultNewWorkspaceCardKindRef.current,
+        x: current.x,
+        y: current.y,
+        lastVisitedDaysAgo: 0,
+      });
+      localMutationSeqRef.current += 1;
+      setWorkspaces((prev) => [...prev, newWs]);
+      setWorkspaceContent((prev) => ({
+        ...prev,
+        [newWsId]: { nodes: [] as CanvasNode[], edges: [] as CanvasEdge[] },
+      }));
+      workspacesRef.current = [...workspacesRef.current, newWs];
+      workspaceContentRef.current = {
+        ...workspaceContentRef.current,
+        [newWsId]: { nodes: [] as CanvasNode[], edges: [] as CanvasEdge[] },
+      };
+      void persistWorkspaceToStorage(newWs);
+    },
+    [persistWorkspaceToStorage],
+  );
+  handleCommitDraftWorkspaceRef.current = handleCommitDraftWorkspace;
 
   const handleUpdateNote = useCallback(
     (nodeId: string, patch: { title?: string; content?: string }) => {
@@ -7612,20 +7796,23 @@ export function SpatialApp({
     [persistNodeToStorage],
   );
 
-  const handleUpdateTimelineTitle = useCallback(
-    (nodeId: string, title: string) => {
+  const handleUpdateTimelineHeader = useCallback(
+    (nodeId: string, patch: { title?: string; content?: string }) => {
       const wsId = activeWorkspaceIdRef.current;
       if (!wsId) return;
       const bundle = workspaceContentRef.current[wsId];
       const existing = bundle?.nodes.find((n) => n.id === nodeId && n.kind === "timeline_task");
       if (!bundle || !existing || existing.kind !== "timeline_task") return;
       const isTransient = transientNewNodeIdRef.current === nodeId;
+      const nextTitle = patch.title ?? existing.title;
+      const nextContent = patch.content ?? existing.content;
       const updatedAt = Date.now();
       const updatedNode: CanvasNode = {
         ...existing,
-        title,
+        title: nextTitle,
+        content: nextContent,
         updatedAt,
-        timeline: { ...existing.timeline, lane: title || existing.timeline.lane },
+        timeline: { ...existing.timeline, lane: nextTitle || existing.timeline.lane },
       };
       localMutationSeqRef.current += 1;
       workspaceContentRef.current = {
@@ -7652,6 +7839,13 @@ export function SpatialApp({
       }
     },
     [persistNodeToStorage],
+  );
+
+  const handleUpdateTimelineTitle = useCallback(
+    (nodeId: string, title: string) => {
+      handleUpdateTimelineHeader(nodeId, { title });
+    },
+    [handleUpdateTimelineHeader],
   );
 
   const handleUpdateTable = useCallback(
@@ -9941,18 +10135,63 @@ export function SpatialApp({
   const activeDefaultCardKind: CanvasNodeKind = activeWorkspace?.defaultCardKind ?? "ai_branch";
   const rightInspectorVisible = editingNode !== null;
 
-  const syncBadgeLabel = getSyncMicroBadgeLabel(
-    cloudRuntime.authStatus,
-    cloudRuntime.syncSnapshot,
-    cloudRuntime.pendingOutboxCount,
-  );
-  // P2-3 / Spec §5.5: 6px dot ONLY on actual sync error OR when cloud backend is initialized & needs unlock
-  const showSysAlertDot =
-    Boolean(cloudRuntime.syncSnapshot?.lastError) ||
-    (cloudRuntime.authStatus.reachable &&
-      cloudRuntime.authStatus.initialized &&
-      (!cloudRuntime.authStatus.authenticated ||
-        cloudRuntime.syncSnapshot?.state === "auth_required"));
+  const isSameOriginCloud = !isCrossOriginApiBaseUrl(cloudRuntime.apiBaseUrl);
+  const showBlockingAuthGate =
+    isSameOriginCloud &&
+    cloudRuntime.authProbeSettled &&
+    cloudRuntime.authStatus.reachable &&
+    !cloudRuntime.authStatus.authenticated &&
+    !localTrialDismissed;
+
+  const handleContinueLocalTrial = useCallback(() => {
+    writeLocalTrialPreference(true);
+    setLocalTrialDismissed(true);
+    setAuthGateDialogOpen(false);
+  }, []);
+
+  const handleLegacyLoginSuccess = useCallback(() => {
+    if (legacyUsernameBannerTimerRef.current !== null) {
+      clearTimeout(legacyUsernameBannerTimerRef.current);
+    }
+    setLegacyUsernameBannerVisible(true);
+    legacyUsernameBannerTimerRef.current = setTimeout(() => {
+      legacyUsernameBannerTimerRef.current = null;
+      setLegacyUsernameBannerVisible(false);
+    }, 8000);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (legacyUsernameBannerTimerRef.current !== null) {
+        clearTimeout(legacyUsernameBannerTimerRef.current);
+        legacyUsernameBannerTimerRef.current = null;
+      }
+    };
+  }, []);
+
+  if (showBlockingAuthGate) {
+    return (
+      <div
+        className="spatial-root"
+        data-service={APP_METADATA.service}
+        data-version={APP_METADATA.version}
+        data-view-mode={uiMode}
+      >
+        <AuthGateModal
+          authStatus={cloudRuntime.authStatus}
+          authProbeSettled={cloudRuntime.authProbeSettled}
+          isSameOrigin={isSameOriginCloud}
+          localTrialDismissed={localTrialDismissed}
+          forceOpenDialog={false}
+          onSetupPassword={cloudRuntime.handleSetupPassword}
+          onLogin={cloudRuntime.handleLogin}
+          onContinueLocalTrial={handleContinueLocalTrial}
+          onCloseDialog={() => setAuthGateDialogOpen(false)}
+          onLegacyLoginSuccess={handleLegacyLoginSuccess}
+        />
+      </div>
+    );
+  }
 
   return (
     <div
@@ -10042,7 +10281,7 @@ export function SpatialApp({
                       return;
                     }
                     e.stopPropagation();
-                    handleStartAtlasSummaryEdit(ws);
+                    handleStartAtlasSummaryEdit(ws, { x: e.clientX, y: e.clientY });
                   }}
                   onKeyDown={(e) => {
                     if (isImeComposingEvent(e)) return;
@@ -10071,45 +10310,43 @@ export function SpatialApp({
                     <i className="doc-card__ink" />
                   </div>
                   <div className="doc-card__content">
-                    <div className="doc-card__title" title={ws.title}>
-                      {ws.title}
-                    </div>
                     {isEditingSummary ? (
-                      <textarea
-                        ref={atlasSummaryInputRef}
-                        className="doc-card__summary-input"
-                        aria-label="画布简介"
-                        placeholder="添加简介…"
-                        maxLength={ATLAS_LOD_METRICS.summaryMaxChars}
+                      <UnifiedMarkdownEditor
                         value={atlasSummaryDraft}
-                        onPointerDown={(e) => e.stopPropagation()}
-                        onDoubleClick={(e) => e.stopPropagation()}
-                        onChange={(e) => {
-                          const nextVal = e.target.value;
-                          atlasSummaryDraftRef.current = nextVal;
-                          setAtlasSummaryDraft(nextVal);
+                        ariaLabel="画布标题与简介"
+                        placeholder="画布标题"
+                        variant="atlas"
+                        disableTab={true}
+                        saveOnModEnter={true}
+                        autoFocus={true}
+                        debounceMs={0}
+                        initialClickCoords={atlasEditClickCoordsRef.current}
+                        editorHandleRef={atlasEditorHandleRef}
+                        onChange={(nextDoc) => {
+                          atlasSummaryDraftRef.current = nextDoc;
+                          setAtlasSummaryDraft(nextDoc);
                         }}
-                        onBlur={handleCommitAtlasSummaryEdit}
-                        onKeyDown={(e) => {
-                          if (isImeComposingEvent(e)) {
-                            return;
-                          }
-                          if (e.key === "Enter" && !e.shiftKey) {
-                            e.preventDefault();
-                            e.stopPropagation();
-                            handleCommitAtlasSummaryEdit();
-                          } else if (e.key === "Escape") {
-                            e.preventDefault();
-                            e.stopPropagation();
-                            handleCancelAtlasSummaryEdit();
-                          }
+                        onBlurDoc={(finalDoc) => {
+                          atlasSummaryDraftRef.current = finalDoc;
+                          handleCommitAtlasSummaryEdit(finalDoc);
+                        }}
+                        onSaveAndExit={(finalDoc) => {
+                          atlasSummaryDraftRef.current = finalDoc;
+                          handleCommitAtlasSummaryEdit(finalDoc);
                         }}
                       />
-                    ) : hasSummary ? (
-                      <div className="doc-card__summary" data-doc-summary={ws.id}>
-                        {ws.summary}
-                      </div>
-                    ) : null}
+                    ) : (
+                      <>
+                        <div className="doc-card__title" title={ws.title}>
+                          {ws.title}
+                        </div>
+                        {hasSummary ? (
+                          <div className="doc-card__summary" data-doc-summary={ws.id}>
+                            {ws.summary}
+                          </div>
+                        ) : null}
+                      </>
+                    )}
                     <div className="doc-card__meta">
                       {isStreaming ? (
                         <i className="doc-card__stream-dot" aria-hidden="true" />
@@ -10128,6 +10365,11 @@ export function SpatialApp({
                       ) : null}
                     </div>
                   </div>
+                  {isEditingSummary ? (
+                    <div className="doc-card__edit-hint" aria-hidden="true">
+                      ↵ 换行 · ⌘↵ 保存 · Esc 保存并退出
+                    </div>
+                  ) : null}
                   <i className="doc-card__progress" aria-hidden="true" />
                 </div>
               );
@@ -10135,43 +10377,53 @@ export function SpatialApp({
 
             {draftWorkspace ? (
               <div
-                className="doc-card is-creating"
+                className="doc-card is-creating is-editing"
                 style={{ left: `${draftWorkspace.x}px`, top: `${draftWorkspace.y}px` }}
                 onPointerDown={(e) => e.stopPropagation()}
               >
-                <input
-                  ref={draftInputRef}
-                  type="text"
-                  className="doc-card__title-input"
-                  aria-label="新画布名称"
-                  placeholder="输入画布名称…"
-                  value={draftWorkspace.title}
-                  onChange={(e) => {
-                    const nextTitle = e.target.value;
-                    if (draftWorkspaceRef.current) {
-                      const next = { ...draftWorkspaceRef.current, title: nextTitle };
-                      draftWorkspaceRef.current = next;
-                      setDraftWorkspace(next);
-                    }
-                  }}
-                  onBlur={handleCommitDraftWorkspace}
-                  onKeyDown={(e) => {
-                    if (isImeComposingEvent(e)) {
-                      return;
-                    }
-                    if (e.key === "Enter") {
-                      e.preventDefault();
-                      handleCommitDraftWorkspace();
-                    } else if (e.key === "Escape") {
-                      e.preventDefault();
-                      e.stopPropagation();
-                      draftWorkspaceRef.current = null;
-                      setDraftWorkspace(null);
-                    }
-                  }}
-                />
-                <div className="doc-card__meta">
-                  <span>Enter 创建 · Esc 取消</span>
+                <div className="doc-card__content">
+                  <UnifiedMarkdownEditor
+                    value={draftWorkspace.title}
+                    ariaLabel="新画布名称"
+                    placeholder="画布标题"
+                    variant="atlas"
+                    disableTab={true}
+                    saveOnModEnter={true}
+                    autoFocus={true}
+                    debounceMs={0}
+                    editorHandleRef={draftEditorHandleRef}
+                    onChange={(nextDoc) => {
+                      if (draftWorkspaceRef.current) {
+                        const next = { ...draftWorkspaceRef.current, title: nextDoc };
+                        draftWorkspaceRef.current = next;
+                        setDraftWorkspace(next);
+                      }
+                    }}
+                    onBlurDoc={(finalDoc) => {
+                      if (draftWorkspaceRef.current) {
+                        draftWorkspaceRef.current = {
+                          ...draftWorkspaceRef.current,
+                          title: finalDoc,
+                        };
+                      }
+                      handleCommitDraftWorkspace(finalDoc);
+                    }}
+                    onSaveAndExit={(finalDoc) => {
+                      if (draftWorkspaceRef.current) {
+                        draftWorkspaceRef.current = {
+                          ...draftWorkspaceRef.current,
+                          title: finalDoc,
+                        };
+                      }
+                      handleCommitDraftWorkspace(finalDoc);
+                    }}
+                  />
+                  <div className="doc-card__meta">
+                    <span>空白</span>
+                  </div>
+                </div>
+                <div className="doc-card__edit-hint" aria-hidden="true">
+                  ↵ 换行 · ⌘↵ 保存 · Esc 保存并退出
                 </div>
               </div>
             ) : null}
@@ -10267,6 +10519,7 @@ export function SpatialApp({
                       <NoteCard
                         key={node.id}
                         node={node}
+                        anchors={anchorsByParentId.get(node.id) ?? EMPTY_ANCHORS}
                         selected={selectedNodeId === node.id}
                         editing={editingNodeId === node.id}
                         flashing={flashingNodeId === node.id}
@@ -10278,6 +10531,8 @@ export function SpatialApp({
                         onHoverChange={handleCardHoverChange}
                         onFocusChange={handleCardFocusChange}
                         onDragStart={handleCardDragStart}
+                        onJumpToNode={handleJumpToNode}
+                        onHighlightEdge={handleHighlightEdge}
                         onUpdateNote={handleUpdateNote}
                         onDeleteNode={handleDeleteNode}
                         menuCloseSeq={cardMenuCloseSeq}
@@ -10304,6 +10559,7 @@ export function SpatialApp({
                         onFocusChange={handleCardFocusChange}
                         onDragStart={handleCardDragStart}
                         onUpdateTitle={handleUpdateTimelineTitle}
+                        onUpdateHeader={handleUpdateTimelineHeader}
                         onToggleTaskStatus={handleToggleTaskStatus}
                         onAddTask={handleAddTimelineTask}
                         onUpdateTask={handleUpdateTimelineTask}
@@ -10544,7 +10800,19 @@ export function SpatialApp({
         )}
       </div>
 
-      {/* Bottom-right Unified Settings Gear Button (Hidden while RightInspectorSidebar is open) */}
+      {/* Top-right Minimal Realtime Sync Status Indicator (Designer §2.1) */}
+      <SyncStatusIndicator
+        authStatus={cloudRuntime.authStatus}
+        syncSnapshot={cloudRuntime.syncSnapshot}
+        pendingOutboxCount={cloudRuntime.pendingOutboxCount}
+        localTrialDismissed={localTrialDismissed}
+        sessionExpiresAt={cloudRuntime.sessionExpiresAt}
+        onOpenAuthGate={() => setAuthGateDialogOpen(true)}
+        onOpenSyncSettings={() => openSettingsModal("sync")}
+        onRetrySync={cloudRuntime.handleSyncNow}
+      />
+
+      {/* Bottom-right Unified Settings Gear Button (Hidden while RightInspectorSidebar is open; zero notification dot per v0.3) */}
       {!rightInspectorVisible ? (
         <div className="hud hud--sys" data-hud-sys>
           <button
@@ -10555,7 +10823,6 @@ export function SpatialApp({
             title="设置 (⌘,)"
             aria-haspopup="dialog"
             aria-expanded={settingsTab !== null}
-            data-sync-status={syncBadgeLabel}
             data-active-model={
               cloudRuntime.activeProfile ? cloudRuntime.activeProfile.defaultModel : "Demo"
             }
@@ -10577,10 +10844,55 @@ export function SpatialApp({
                 strokeLinecap="round"
               />
             </svg>
-            {showSysAlertDot ? <i className="hud__sys-dot" aria-hidden="true" /> : null}
           </button>
         </div>
       ) : null}
+
+      {/* One-time Post-Legacy-Login Username Setup Pill (Designer §1.3, 8s auto-dismiss) */}
+      {legacyUsernameBannerVisible ? (
+        <div
+          className="hud hud--legacy-banner"
+          data-legacy-username-banner="true"
+          role="status"
+          aria-live="polite"
+          onPointerDown={(e) => e.stopPropagation()}
+        >
+          <span>可以给这个空间补一个账号名，换设备时更好记</span>
+          <div className="hud__legacy-actions">
+            <button
+              type="button"
+              className="hud__legacy-primary"
+              onClick={() => {
+                setLegacyUsernameBannerVisible(false);
+                openSettingsModal("sync");
+              }}
+            >
+              设置
+            </button>
+            <button
+              type="button"
+              className="hud__legacy-secondary"
+              onClick={() => setLegacyUsernameBannerVisible(false)}
+            >
+              不用了
+            </button>
+          </div>
+        </div>
+      ) : null}
+
+      {/* Same-Origin AuthGate (Connecting >300ms state OR on-demand Dialog mode) */}
+      <AuthGateModal
+        authStatus={cloudRuntime.authStatus}
+        authProbeSettled={cloudRuntime.authProbeSettled}
+        isSameOrigin={isSameOriginCloud}
+        localTrialDismissed={localTrialDismissed}
+        forceOpenDialog={authGateDialogOpen}
+        onSetupPassword={cloudRuntime.handleSetupPassword}
+        onLogin={cloudRuntime.handleLogin}
+        onContinueLocalTrial={handleContinueLocalTrial}
+        onCloseDialog={() => setAuthGateDialogOpen(false)}
+        onLegacyLoginSuccess={handleLegacyLoginSuccess}
+      />
 
       {/* Real Error / Persistence Notice Banner */}
       {canvasBanner ? (
@@ -10608,12 +10920,15 @@ export function SpatialApp({
         defaultProfileId={cloudRuntime.defaultProfileId}
         localSecretProfileIds={cloudRuntime.localSecretProfileIds}
         statusNotice={cloudRuntime.oauthNotice}
+        masterKeyReady={cloudRuntime.masterKeyReady}
+        legacyVaultProfileIds={cloudRuntime.legacyVaultProfileIds}
         enablePromptCache={localPrefs.enablePromptCache}
         onTogglePromptCache={(enabled) => updateLocalPrefs({ enablePromptCache: enabled })}
         onSaveProfile={cloudRuntime.saveProfile}
         onDeleteProfile={cloudRuntime.deleteProfile}
         onSetDefaultProfile={cloudRuntime.setDefaultProfile}
-        onUnlockEncryptedSecret={cloudRuntime.unlockEncryptedSecret}
+        onMigrateLegacyVaultSecrets={cloudRuntime.migrateLegacyVaultSecrets}
+        onDismissLegacyVaultMigration={cloudRuntime.dismissLegacyVaultMigration}
         onConnectOpenRouter={cloudRuntime.connectOpenRouter}
         authStatus={cloudRuntime.authStatus}
         syncSnapshot={cloudRuntime.syncSnapshot}
@@ -10621,11 +10936,13 @@ export function SpatialApp({
         apiBaseUrl={cloudRuntime.apiBaseUrl}
         onChangeApiBaseUrl={cloudRuntime.setApiBaseUrl}
         onReprobe={cloudRuntime.handleReprobe}
-        onSetupPassword={cloudRuntime.handleSetupPassword}
-        onLogin={cloudRuntime.handleLogin}
+        onOpenAuthGate={() => {
+          closeSettingsModal();
+          setAuthGateDialogOpen(true);
+        }}
+        onSetUsername={cloudRuntime.handleSetUsername}
         onLogout={cloudRuntime.handleLogout}
         onChangePassword={cloudRuntime.handleChangePassword}
-        onSyncNow={cloudRuntime.handleSyncNow}
         defaultNewWorkspaceCardKind={localPrefs.defaultNewWorkspaceCardKind}
         onChangeDefaultNewWorkspaceCardKind={(kind) =>
           updateLocalPrefs({ defaultNewWorkspaceCardKind: kind })

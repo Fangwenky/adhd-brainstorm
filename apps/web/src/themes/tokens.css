@@ -33,6 +33,20 @@
   --pulse: 600ms;
   --pulse-count: 2;
 
+  /* v0.3 tokens (Designer spec §6) */
+  --title-size: 16px;
+  --title-lh: 1.45;
+  --title-weight: 600;
+  --doc-title-size: 15px;
+  --doc-summary-size: 13px;
+  --doc-edit-w: 280px;
+  --gate-w: 360px;
+  --gate-r: 14px;
+  --input-h: 40px;
+  --sync-dot: 6px;
+  --sync-label-delay: 800ms;
+  --gate-reveal-delay: 300ms;
+
   /* v0.1.1 geometry tokens (screen pixels, zoom-invariant) */
   --edge-w: 1px;
   --edge-hot-w: 2.5px;
@@ -114,6 +128,8 @@
 
   --edit-ring: inset 0 0 0 1px var(--ink-1), 0 0 0 4px var(--tint-2);
   --sel-ring: inset 0 0 0 1.5px var(--line-6);
+  --input-ring: inset 0 0 0 1px var(--ink-1), 0 0 0 3px var(--tint-2);
+  --input-err: inset 0 0 0 1.5px var(--ink-1);
   --pulse-ring-start: rgba(var(--ink-rgb), 0.55);
   --pulse-ring-end: rgba(var(--ink-rgb), 0);
   --scrim-backdrop: rgba(var(--ink-rgb), 0.1);

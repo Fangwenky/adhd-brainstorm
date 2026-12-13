@@ -42,6 +42,14 @@ export {
 } from "./graph/topology.js";
 export { createHealthResponse, type HealthResponse, isHealthResponse } from "./health.js";
 export {
+  buildRenderableNodeMarkdown,
+  composeMarkdownDoc,
+  ensureMarkdownH1Prefix,
+  type ParsedMarkdownDoc,
+  type ParseMarkdownDocOptions,
+  parseMarkdownDoc,
+} from "./markdown/nodeDocument.js";
+export {
   ADAPTER_KINDS,
   type AdapterKind,
   type AdapterRuntimeContext,

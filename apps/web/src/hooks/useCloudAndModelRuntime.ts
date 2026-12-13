@@ -164,6 +164,72 @@ const OFFLINE_AUTH_STATUS: CloudAuthStatus = {
   vaultSalt: null,
 };
 
+const SESSION_EXPIRES_STORAGE_KEY = "adhd_brainstorm_session_expires_v1";
+const DISMISSED_LEGACY_VAULT_STORAGE_KEY = "adhd_brainstorm_dismissed_legacy_vault_v1";
+const THIRTY_DAYS_MS = 30 * 24 * 60 * 60 * 1000;
+
+function readStoredSessionExpiresAt(): number | null {
+  if (typeof window === "undefined") {
+    return null;
+  }
+  try {
+    const raw = window.localStorage.getItem(SESSION_EXPIRES_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = Number(raw);
+    return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function writeStoredSessionExpiresAt(expiresAt: number | null): void {
+  if (typeof window === "undefined") {
+    return;
+  }
+  try {
+    if (expiresAt === null) {
+      window.localStorage.removeItem(SESSION_EXPIRES_STORAGE_KEY);
+    } else {
+      window.localStorage.setItem(SESSION_EXPIRES_STORAGE_KEY, String(expiresAt));
+    }
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+function readDismissedLegacyVaultIds(): Set<string> {
+  if (typeof window === "undefined") {
+    return new Set();
+  }
+  try {
+    const raw = window.localStorage.getItem(DISMISSED_LEGACY_VAULT_STORAGE_KEY);
+    if (!raw) return new Set();
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return new Set();
+    return new Set(parsed.filter((id): id is string => typeof id === "string" && id.length > 0));
+  } catch {
+    return new Set();
+  }
+}
+
+function writeDismissedLegacyVaultIds(ids: ReadonlySet<string>): void {
+  if (typeof window === "undefined") {
+    return;
+  }
+  try {
+    if (ids.size === 0) {
+      window.localStorage.removeItem(DISMISSED_LEGACY_VAULT_STORAGE_KEY);
+    } else {
+      window.localStorage.setItem(
+        DISMISSED_LEGACY_VAULT_STORAGE_KEY,
+        JSON.stringify(Array.from(ids)),
+      );
+    }
+  } catch {
+    // Ignore storage errors
+  }
+}
+
 function readInitialSyncedSettings(defaultProfileId: string | null = null): SyncedUserSettings {
   const local = loadLocalPreferences();
   return {
@@ -338,6 +404,13 @@ export function useCloudAndModelRuntime({
     resolveInitialApiBaseUrl(syncConfig?.apiBaseUrl),
   );
   const [authStatus, setAuthStatus] = useState<CloudAuthStatus>(OFFLINE_AUTH_STATUS);
+  const [authProbeSettled, setAuthProbeSettled] = useState<boolean>(false);
+  const [sessionExpiresAt, setSessionExpiresAt] = useState<number | null>(() =>
+    readStoredSessionExpiresAt(),
+  );
+  const [dismissedLegacyVaultIds, setDismissedLegacyVaultIds] = useState<ReadonlySet<string>>(() =>
+    readDismissedLegacyVaultIds(),
+  );
   const [syncSnapshot, setSyncSnapshot] = useState<SyncEngineSnapshot | null>(null);
   const [pendingOutboxCount, setPendingOutboxCount] = useState<number>(0);
 
@@ -1049,6 +1122,7 @@ export function useCloudAndModelRuntime({
         masterKeyRef.current = null;
         setMasterKeyReady(false);
         commitAuthStatus(OFFLINE_AUTH_STATUS);
+        setAuthProbeSettled(true);
         return OFFLINE_AUTH_STATUS;
       }
       const probeEpoch = authEpochRef.current;
@@ -1064,7 +1138,16 @@ export function useCloudAndModelRuntime({
         return nextStatus;
       }
       commitAuthStatus(nextStatus);
+      setAuthProbeSettled(true);
       if (nextStatus.reachable && nextStatus.authenticated) {
+        const storedExpiry = readStoredSessionExpiresAt();
+        if (storedExpiry === null) {
+          const fallbackExpiry = Date.now() + THIRTY_DAYS_MS;
+          writeStoredSessionExpiresAt(fallbackExpiry);
+          setSessionExpiresAt(fallbackExpiry);
+        } else {
+          setSessionExpiresAt(storedExpiry);
+        }
         if (nextStatus.vaultSalt) {
           const loadedKey = await masterKeyStore.loadMasterKey(nextStatus.vaultSalt);
           if (signal?.aborted || !isCurrentAuthContext(probeEpoch, normalizedUrl)) {
@@ -1499,7 +1582,7 @@ export function useCloudAndModelRuntime({
   const finalizePostAuthVaultAndSync = useCallback(
     async (
       password: string,
-      vaultSalt: string | null | undefined,
+      nextStatus: CloudAuthStatus,
       currentBaseUrl: string,
       epoch: number,
       broadcastVaultRotation: boolean,
@@ -1507,6 +1590,7 @@ export function useCloudAndModelRuntime({
       if (!isCurrentAuthContext(epoch, currentBaseUrl)) {
         return;
       }
+      const vaultSalt = nextStatus.vaultSalt;
       let derivedKey: CryptoKey | null = null;
       if (vaultSalt) {
         derivedKey = await deriveMasterKey(password, vaultSalt);
@@ -1523,6 +1607,8 @@ export function useCloudAndModelRuntime({
         masterKeyRef.current = null;
         setMasterKeyReady(false);
       }
+      commitAuthStatus(nextStatus);
+      setAuthProbeSettled(true);
 
       await startSyncEngine(currentBaseUrl, {
         triggerImmediateSync: true,
@@ -1595,6 +1681,7 @@ export function useCloudAndModelRuntime({
     },
     [
       autoDecryptV2Profiles,
+      commitAuthStatus,
       isCurrentAuthContext,
       masterKeyStore,
       notifyLocalMutation,
@@ -1631,6 +1718,9 @@ export function useCloudAndModelRuntime({
         return res;
       }
       if (res.ok) {
+        const resolvedExpiry = res.expiresAt ?? Date.now() + THIRTY_DAYS_MS;
+        writeStoredSessionExpiresAt(resolvedExpiry);
+        setSessionExpiresAt(resolvedExpiry);
         const nextStatus: CloudAuthStatus = {
           reachable: true,
           initialized: true,
@@ -1640,10 +1730,9 @@ export function useCloudAndModelRuntime({
           username: res.username ?? (username?.trim() || null),
           vaultSalt: res.vaultSalt ?? null,
         };
-        commitAuthStatus(nextStatus);
         await finalizePostAuthVaultAndSync(
           password,
-          nextStatus.vaultSalt,
+          nextStatus,
           currentBaseUrl,
           epoch,
           Boolean(nextStatus.vaultSalt && nextStatus.vaultSalt !== previousSalt),
@@ -1651,7 +1740,7 @@ export function useCloudAndModelRuntime({
       }
       return res;
     },
-    [commitAuthStatus, fetchImpl, finalizePostAuthVaultAndSync, isCurrentAuthContext],
+    [fetchImpl, finalizePostAuthVaultAndSync, isCurrentAuthContext],
   );
 
   const handleLogin = useCallback(
@@ -1680,6 +1769,9 @@ export function useCloudAndModelRuntime({
         return res;
       }
       if (res.ok) {
+        const resolvedExpiry = res.expiresAt ?? Date.now() + THIRTY_DAYS_MS;
+        writeStoredSessionExpiresAt(resolvedExpiry);
+        setSessionExpiresAt(resolvedExpiry);
         const prev = authStatusRef.current;
         const nextStatus: CloudAuthStatus = {
           ...prev,
@@ -1690,10 +1782,9 @@ export function useCloudAndModelRuntime({
           username: res.username !== undefined ? res.username : prev.username,
           vaultSalt: res.vaultSalt !== undefined ? res.vaultSalt : prev.vaultSalt,
         };
-        commitAuthStatus(nextStatus);
         await finalizePostAuthVaultAndSync(
           password,
-          nextStatus.vaultSalt,
+          nextStatus,
           currentBaseUrl,
           epoch,
           Boolean(nextStatus.vaultSalt && nextStatus.vaultSalt !== previousSalt),
@@ -1701,7 +1792,7 @@ export function useCloudAndModelRuntime({
       }
       return res;
     },
-    [commitAuthStatus, fetchImpl, finalizePostAuthVaultAndSync, isCurrentAuthContext],
+    [fetchImpl, finalizePostAuthVaultAndSync, isCurrentAuthContext],
   );
 
   const handleSetUsername = useCallback(
@@ -1727,32 +1818,91 @@ export function useCloudAndModelRuntime({
     [commitAuthStatus, fetchImpl, isCurrentAuthContext],
   );
 
-  const handleLogout = useCallback(async () => {
-    const currentBaseUrl = apiBaseUrlRef.current;
-    // Immediately invalidate any in-flight startup probe / login / auto-decrypt / settings reconcile.
-    authEpochRef.current += 1;
-    const epoch = authEpochRef.current;
-    probeControllerRef.current?.abort();
-    probeControllerRef.current = null;
-    syncEngineRef.current?.broadcastAuthChanged("logged_out");
-    stopSyncEngine();
-    masterKeyRef.current = null;
-    setMasterKeyReady(false);
-    commitAuthStatus({
-      ...authStatusRef.current,
-      authenticated: false,
-      username: null,
-      vaultSalt: null,
-    });
-    try {
-      await logoutOwnerSession(currentBaseUrl, fetchImpl);
-    } finally {
-      if (authEpochRef.current === epoch && apiBaseUrlRef.current === currentBaseUrl) {
-        clearCrossOriginAuthToken(currentBaseUrl);
-        await scheduleCachedCloudSecretsCleanup(epoch);
+  const dismissLegacyVaultMigration = useCallback(() => {
+    setDismissedLegacyVaultIds((prev) => {
+      const next = new Set(prev);
+      for (const id of legacyVaultProfileIds) {
+        next.add(id);
       }
-    }
-  }, [commitAuthStatus, fetchImpl, scheduleCachedCloudSecretsCleanup, stopSyncEngine]);
+      writeDismissedLegacyVaultIds(next);
+      return next;
+    });
+  }, [legacyVaultProfileIds]);
+
+  const handleLogout = useCallback(
+    async (options?: { readonly clearLocalData?: boolean }) => {
+      const currentBaseUrl = apiBaseUrlRef.current;
+      // Immediately invalidate any in-flight startup probe / login / auto-decrypt / settings reconcile.
+      authEpochRef.current += 1;
+      const epoch = authEpochRef.current;
+      probeControllerRef.current?.abort();
+      probeControllerRef.current = null;
+      syncEngineRef.current?.broadcastAuthChanged("logged_out");
+      stopSyncEngine();
+      masterKeyRef.current = null;
+      setMasterKeyReady(false);
+      writeStoredSessionExpiresAt(null);
+      setSessionExpiresAt(null);
+      commitAuthStatus({
+        ...authStatusRef.current,
+        authenticated: false,
+        username: null,
+        vaultSalt: null,
+      });
+      try {
+        await logoutOwnerSession(currentBaseUrl, fetchImpl);
+      } finally {
+        if (authEpochRef.current === epoch && apiBaseUrlRef.current === currentBaseUrl) {
+          clearCrossOriginAuthToken(currentBaseUrl);
+          await scheduleCachedCloudSecretsCleanup(epoch);
+          if (options?.clearLocalData) {
+            try {
+              const outbox = await storage.listOutbox(10_000);
+              if (outbox.length > 0) {
+                await storage.acknowledgeOutboxEntries(
+                  outbox.map((entry) => ({
+                    opId: entry.opId,
+                    entity: entry.entity,
+                    id: entry.id,
+                    updatedAt: entry.updatedAt,
+                    clientRev: entry.clientRev,
+                  })),
+                );
+              }
+              const secretIds = await storage.listLocalSecretProfileIds();
+              for (const id of secretIds) {
+                await storage.deleteLocalSecret(id);
+              }
+              await storage.clearVaultKeys();
+              await storage.replaceAllSyncedEntities(
+                {
+                  workspaces: [],
+                  workspace_links: [],
+                  nodes: [],
+                  edges: [],
+                  provider_profiles: [],
+                  user_settings: [],
+                },
+                { headSeq: 0 },
+              );
+              await refreshProfilesAndOutbox();
+              await onRemoteDataAppliedRef.current();
+            } catch (err) {
+              console.error("[useCloudAndModelRuntime] Failed to clear local data on logout:", err);
+            }
+          }
+        }
+      }
+    },
+    [
+      commitAuthStatus,
+      fetchImpl,
+      refreshProfilesAndOutbox,
+      scheduleCachedCloudSecretsCleanup,
+      stopSyncEngine,
+      storage,
+    ],
+  );
 
   const handleChangePassword = useCallback(
     async (currentPassword: string, newPassword: string): Promise<AuthActionResult> => {
@@ -2055,15 +2205,23 @@ export function useCloudAndModelRuntime({
       }));
   }, [localSecretProfileIds, providerProfiles]);
 
+  const visibleLegacyVaultProfileIds = useMemo(
+    () => legacyVaultProfileIds.filter((id) => !dismissedLegacyVaultIds.has(id)),
+    [dismissedLegacyVaultIds, legacyVaultProfileIds],
+  );
+
   return {
     apiBaseUrl,
     setApiBaseUrl,
     authStatus,
+    authProbeSettled,
+    sessionExpiresAt,
     username: authStatus.username,
     hasUsername: authStatus.hasUsername,
     vaultSalt: authStatus.vaultSalt,
     masterKeyReady,
-    legacyVaultProfileIds,
+    legacyVaultProfileIds: visibleLegacyVaultProfileIds,
+    dismissLegacyVaultMigration,
     syncedSettings,
     updateSyncedSettings,
     busyIds,

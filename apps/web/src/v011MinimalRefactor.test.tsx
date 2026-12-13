@@ -220,19 +220,22 @@ describe("v0.1.1 Minimalist Interaction Refactor (Spec §7 Acceptance Suite)", (
     expect(cardA.classList.contains("is-edge-hot")).toBe(false);
     expect(document.body.classList.contains("is-edge-linking")).toBe(false);
 
-    // 5. [§7 #4] While NoteCard textarea has active focus, inner 4px hotspot is disabled while outer 8px still works
+    // 5. [§7 #4] While NoteCard unified editor is active/focused, inner 4px hotspot is disabled; exiting edit restores outer hotspot
+    fireEvent.doubleClick(cardD);
     const noteBody = cardD.querySelector("textarea") as HTMLTextAreaElement;
+    expect(noteBody).toBeTruthy();
     noteBody.focus();
     const rectD = getWorkspaceCardScreenRect(cardD);
     const midY = rectD.top + rectD.height / 2;
 
-    // 2px INSIDE left border while focused -> MUST NOT activate
+    // 2px INSIDE left border while editing -> MUST NOT activate
     fireEvent.pointerMove(document, { clientX: rectD.left + 2, clientY: midY, buttons: 0 });
     await new Promise((r) => setTimeout(r, 75));
     fireEvent.pointerMove(document, { clientX: rectD.left + 2, clientY: midY, buttons: 0 });
     expect(cardD.classList.contains("is-edge-hot")).toBe(false);
 
-    // 4px OUTSIDE left border while focused -> still activates cleanly
+    // Exit edit mode via Escape -> 4px OUTSIDE left border activates cleanly again
+    fireEvent.keyDown(noteBody, { key: "Escape" });
     fireEvent.pointerMove(document, { clientX: rectD.left - 4, clientY: midY, buttons: 0 });
     await new Promise((r) => setTimeout(r, 75));
     fireEvent.pointerMove(document, { clientX: rectD.left - 4, clientY: midY, buttons: 0 });
@@ -1029,12 +1032,17 @@ describe("PR #10 Round 2 Root-Cause Regression Suite (2 P0 + 10 P1 + P2s)", () =
     expect(byId.get("ws-hub-4")).toBe("长文写作结构");
     expect(byId.get("ws-hub-5")).toBe("京都慢旅行");
 
-    // Alert dot is NOT lit on an uninitialized backend
+    // Same-origin uninitialized cloud shows AuthGate setup card; clicking local trial enters app with zero gear dot
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: "暂不同步，仅本地试用" })).toBeTruthy();
+    });
+    fireEvent.click(screen.getByRole("button", { name: "暂不同步，仅本地试用" }));
+
     const settingsBtn = screen.getByRole("button", { name: "设置" });
     expect(settingsBtn.querySelector(".hud__sys-dot")).toBeNull();
     expect(document.querySelector(".hud--lab-zoom")).toBeNull();
 
-    // When backend IS initialized and needs unlock -> alert dot DOES appear
+    // When backend IS initialized and needs login -> bottom-right gear still has NO dot; top-right SyncStatusIndicator shows clickable login capsule
     cleanup();
     const lockedFetch = vi.fn(
       async () =>
@@ -1046,13 +1054,14 @@ describe("PR #10 Round 2 Root-Cause Regression Suite (2 P0 + 10 P1 + P2s)", () =
     render(<App storage={storage} fetchImpl={lockedFetch} />);
     await waitFor(() => {
       const lockedSettingsBtn = screen.getByRole("button", { name: "设置" });
-      expect(lockedSettingsBtn.querySelector(".hud__sys-dot")).toBeTruthy();
+      expect(lockedSettingsBtn.querySelector(".hud__sys-dot")).toBeNull();
+      expect(screen.getByRole("button", { name: "未登录 · 点击登录" })).toBeTruthy();
     });
 
     // Re-render in ?lab=1 mode -> zoom readout IS rendered
     cleanup();
     window.history.replaceState({}, "", "/?lab=1");
-    render(<App storage={storage} fetchImpl={uninitializedFetch} />);
+    render(<App storage={storage} fetchImpl={createOfflineFetch()} />);
     expect(document.querySelector(".hud--lab-zoom")).toBeTruthy();
     expect(screen.getByRole("complementary", { name: "手感实验调参面板" })).toBeTruthy();
   });

@@ -3,6 +3,8 @@ import {
   type CanvasEdge,
   type CanvasNode,
   clampUtf16Safe,
+  composeMarkdownDoc,
+  ensureMarkdownH1Prefix,
   serializeTableToMarkdown,
   type TimelineTaskItem,
   type Workspace,
@@ -348,6 +350,10 @@ function renderWorkspaceMarkdownBody(
       if (node.isRoot) {
         tableLines.push("_根节点_");
       }
+      const caption = (node.table.caption ?? "").trim();
+      if (caption.length > 0) {
+        tableLines.push("", caption);
+      }
       const renderedTable = serializeTableToMarkdown(node.table).trim();
       if (renderedTable.length > 0) {
         tableLines.push("", renderedTable);
@@ -372,6 +378,10 @@ function renderWorkspaceMarkdownBody(
     const tlLines = [`${hSection} 时间线：${tlTitle}`];
     if (node.isRoot) {
       tlLines.push("_根节点_");
+    }
+    const tlDesc = (node.content ?? "").trim();
+    if (tlDesc.length > 0) {
+      tlLines.push("", tlDesc);
     }
     if (node.timeline.items.length > 0) {
       tlLines.push("");
@@ -410,6 +420,15 @@ function renderWorkspaceMarkdownBody(
 }
 
 /**
+ * Formats a standalone single-zone Markdown document (e.g. a NoteCard or Atlas card copy/export)
+ * so its first line always carries `# ` when it does not already start with `#`.
+ */
+export function exportDocumentToMarkdown(title: string, body: string): string {
+  const composed = composeMarkdownDoc(title, body);
+  return ensureMarkdownH1Prefix(composed);
+}
+
+/**
  * Exports a single child workspace to clean, Obsidian-compatible Markdown in deterministic DAG order.
  */
 export function exportWorkspaceToMarkdown(
@@ -417,7 +436,7 @@ export function exportWorkspaceToMarkdown(
   nodes: readonly CanvasNode[],
   edges: readonly CanvasEdge[],
 ): string {
-  return renderWorkspaceMarkdownBody(workspace, nodes, edges, 1);
+  return ensureMarkdownH1Prefix(renderWorkspaceMarkdownBody(workspace, nodes, edges, 1));
 }
 
 /**

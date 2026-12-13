@@ -1,4 +1,8 @@
-import type { TimelineTaskNode } from "@adhd-brainstorm/shared";
+import {
+  composeMarkdownDoc,
+  parseMarkdownDoc,
+  type TimelineTaskNode,
+} from "@adhd-brainstorm/shared";
 import {
   type CSSProperties,
   type FormEvent,
@@ -6,10 +10,15 @@ import {
   type PointerEvent,
   useCallback,
   useEffect,
+  useMemo,
   useRef,
   useState,
 } from "react";
 import { isNonDraggableControlTarget } from "../canvas/interactionStateMachine.js";
+import {
+  UnifiedMarkdownEditor,
+  type UnifiedMarkdownEditorHandle,
+} from "./UnifiedMarkdownEditor.js";
 
 export interface TimelineTaskEditPatch {
   readonly title?: string;
@@ -31,6 +40,7 @@ export interface TimelineTaskCardProps {
   readonly onFocusChange?: (nodeId: string, focused: boolean) => void;
   readonly onDragStart: (nodeId: string, event: PointerEvent<HTMLElement>) => void;
   readonly onUpdateTitle?: (nodeId: string, title: string) => void;
+  readonly onUpdateHeader?: (nodeId: string, patch: { title?: string; content?: string }) => void;
   readonly onToggleTaskStatus: (nodeId: string, taskId: string) => void;
   readonly onAddTask?: (
     nodeId: string,
@@ -77,6 +87,7 @@ export const TimelineTaskCard = memo(function TimelineTaskCard({
   onFocusChange,
   onDragStart,
   onUpdateTitle,
+  onUpdateHeader,
   onToggleTaskStatus,
   onAddTask,
   onUpdateTask,
@@ -98,15 +109,45 @@ export const TimelineTaskCard = memo(function TimelineTaskCard({
 
   const [menuOpen, setMenuOpen] = useState(false);
   const menuWrapRef = useRef<HTMLDivElement | null>(null);
-  const titleInputRef = useRef<HTMLInputElement | null>(null);
+  const headerEditorHandleRef = useRef<UnifiedMarkdownEditorHandle | null>(null);
+  const pendingClickCoordsRef = useRef<{ readonly x: number; readonly y: number } | null>(null);
   const editTitleInputRef = useRef<HTMLInputElement | null>(null);
   const addTaskInputRef = useRef<HTMLInputElement | null>(null);
 
+  const canEditHeader = Boolean(onUpdateHeader || onUpdateTitle);
+
   useEffect(() => {
-    if (editing && onUpdateTitle) {
-      titleInputRef.current?.focus();
+    if (editing && canEditHeader) {
+      headerEditorHandleRef.current?.focus();
+    } else if (!editing) {
+      pendingClickCoordsRef.current = null;
     }
-  }, [editing, onUpdateTitle]);
+  }, [canEditHeader, editing]);
+
+  const composedHeaderDoc = useMemo(
+    () => composeMarkdownDoc(node.title, node.content),
+    [node.content, node.title],
+  );
+
+  const handleHeaderDocChange = useCallback(
+    (nextDoc: string) => {
+      const parsed = parseMarkdownDoc(nextDoc);
+      if (onUpdateHeader) {
+        onUpdateHeader(node.id, { title: parsed.title, content: parsed.body });
+      } else if (onUpdateTitle) {
+        onUpdateTitle(node.id, parsed.title);
+      }
+    },
+    [node.id, onUpdateHeader, onUpdateTitle],
+  );
+
+  const handleHeaderSaveAndExit = useCallback(
+    (finalDoc: string) => {
+      handleHeaderDocChange(finalDoc);
+      onExitEdit?.(node.id);
+    },
+    [handleHeaderDocChange, node.id, onExitEdit],
+  );
 
   useEffect(() => {
     if (menuCloseSeq > 0) {
@@ -252,6 +293,7 @@ export const TimelineTaskCard = memo(function TimelineTaskCard({
           const targetEl = e.target as Element | null;
           if (!targetEl?.closest("button, input, [data-no-drag], .popover-menu")) {
             e.stopPropagation();
+            pendingClickCoordsRef.current = { x: e.clientX, y: e.clientY };
             onEnterEdit(node.id);
           }
         }
@@ -274,30 +316,26 @@ export const TimelineTaskCard = memo(function TimelineTaskCard({
                 aria-label="根节点"
               />
             ) : null}
-            {editing && onUpdateTitle ? (
-              <input
-                ref={titleInputRef}
-                type="text"
-                className="timeline__title-input"
-                aria-label="时间线标题"
+            {editing && canEditHeader ? (
+              <UnifiedMarkdownEditor
+                value={composedHeaderDoc}
+                ariaLabel="时间线标题"
                 placeholder="未命名时间线"
-                value={node.title}
-                onPointerDown={(e) => e.stopPropagation()}
-                onFocus={() => onFocusChange?.(node.id, true)}
-                onBlur={() => onFocusChange?.(node.id, false)}
-                onKeyDown={(e) => {
-                  if (isImeComposingEvent(e)) return;
-                  if (e.key === "Escape") {
-                    e.stopPropagation();
-                    onFocusChange?.(node.id, false);
-                    e.currentTarget.blur();
-                    onExitEdit?.(node.id);
-                  }
-                }}
-                onChange={(e) => onUpdateTitle(node.id, e.target.value)}
+                variant="header"
+                autoFocus={true}
+                initialClickCoords={pendingClickCoordsRef.current}
+                editorHandleRef={headerEditorHandleRef}
+                onChange={handleHeaderDocChange}
+                onSaveAndExit={handleHeaderSaveAndExit}
+                onFocusChange={(focused) => onFocusChange?.(node.id, focused)}
               />
             ) : (
-              <h4 className="timeline__title">{node.title || "未命名时间线"}</h4>
+              <div className="card__header-browse">
+                <h4 className="timeline__title">{node.title || "未命名时间线"}</h4>
+                {node.content.trim().length > 0 ? (
+                  <p className="card__header-desc timeline__desc">{node.content}</p>
+                ) : null}
+              </div>
             )}
           </div>
           <div
