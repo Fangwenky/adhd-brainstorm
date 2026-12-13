@@ -1992,4 +1992,220 @@ describe("SyncEngine state machine", () => {
     channelA.close();
     channelB.close();
   });
+
+  it("[PR17 R2 P1-3 & P1-4] distinguishes vault_rotated from logged_out and prevents an in-flight cycle from escaping auth_required on cross-tab logout", async () => {
+    const peers = new Set<{ onmessage: ((ev: MessageEvent<unknown>) => void) | null }>();
+    const sharedChannelFactory = () => {
+      const peer = {
+        onmessage: null as ((ev: MessageEvent<unknown>) => void) | null,
+        postMessage(message: unknown) {
+          for (const target of peers) {
+            if (target.onmessage) {
+              target.onmessage({ data: message } as MessageEvent<unknown>);
+            }
+          }
+        },
+        close() {
+          peers.delete(peer);
+        },
+      };
+      peers.add(peer);
+      return peer;
+    };
+
+    const storage = new MemoryStorage({ clientId: "shared-idb" });
+    const channelA = new TabSyncChannel({ tabId: "tab-a", channelFactory: sharedChannelFactory });
+    const channelB = new TabSyncChannel({ tabId: "tab-b", channelFactory: sharedChannelFactory });
+
+    const tabBReasons: string[] = [];
+    const inFlightBox: { resolve: ((resp: Response) => void) | null } = { resolve: null };
+    let inFlightAborted = false;
+
+    const engineA = new SyncEngine({
+      storage,
+      pollIntervalMs: 0,
+      debounceMs: 60_000,
+      windowTarget: null,
+      documentTarget: null,
+      tabSyncChannel: channelA,
+      fetchImpl: async () =>
+        jsonResponse({
+          headSeq: 0,
+          nextCursor: 0,
+          hasMore: false,
+          changes: emptyChanges(),
+        } satisfies SyncPullResponse),
+    });
+
+    const engineB = new SyncEngine({
+      storage,
+      pollIntervalMs: 0,
+      debounceMs: 60_000,
+      windowTarget: null,
+      documentTarget: null,
+      tabSyncChannel: channelB,
+      onCrossTabAuthChanged: (reason) => {
+        tabBReasons.push(reason);
+      },
+      fetchImpl: (_url, init) =>
+        new Promise<Response>((resolve, reject) => {
+          inFlightBox.resolve = resolve;
+          init?.signal?.addEventListener("abort", () => {
+            inFlightAborted = true;
+            reject(new DOMException("Aborted", "AbortError"));
+          });
+        }),
+    });
+
+    await engineA.start();
+    await engineB.start();
+
+    // 1. vault_rotated notifies Tab B with reason="vault_rotated" WITHOUT forcing auth_required!
+    engineA.broadcastVaultRotated();
+    await new Promise((r) => setTimeout(r, 0));
+    expect(tabBReasons).toEqual(["vault_rotated"]);
+    expect(engineB.getState()).toBe("idle");
+
+    // 2. Start an in-flight pull on Tab B; while fetch is pending, Tab A broadcasts logout ->
+    // Tab B MUST abort the fetch, enter auth_required, and NEVER escape back to idle/backoff!
+    const pullPromise = engineB.syncNow();
+    await new Promise((r) => setTimeout(r, 0));
+    expect(engineB.getState()).toBe("pulling");
+
+    engineA.broadcastAuthChanged("logged_out");
+    expect(inFlightAborted).toBe(true);
+    expect(engineB.getState()).toBe("auth_required");
+
+    // Even if a mock fetch still tried to resolve, state MUST stay auth_required
+    inFlightBox.resolve?.(
+      jsonResponse({
+        headSeq: 1,
+        nextCursor: 1,
+        hasMore: false,
+        changes: emptyChanges(),
+      } satisfies SyncPullResponse),
+    );
+    await pullPromise;
+    await new Promise((r) => setTimeout(r, 0));
+    expect(engineB.getState()).toBe("auth_required");
+    expect(tabBReasons).toEqual(["vault_rotated", "logged_out"]);
+
+    engineA.stop();
+    engineB.stop();
+    channelA.close();
+    channelB.close();
+  });
+
+  it("[PR17 R2 P2-5 & P2-7] deduplicates simultaneous visibilitychange+focus pulls, restarts poll timer on offline flushNow, and preserves user_settings outbox on legacy snapshot", async () => {
+    const storage = new MemoryStorage({ clientId: "fg-dedupe" });
+
+    // P2-7: Legacy snapshot omitting user_settings MUST preserve pending user_settings outbox in MemoryStorage
+    await storage.putEntity("user_settings", {
+      id: "default",
+      settings_json: JSON.stringify({
+        theme: "star",
+        enablePromptCache: true,
+        defaultNewWorkspaceCardKind: "note",
+        motionPreference: "system",
+        atlasFloatEnabled: true,
+        defaultProfileId: null,
+      }),
+    });
+    expect(await storage.countOutbox()).toBe(1);
+    await storage.replaceAllSyncedEntities(
+      {
+        workspaces: [],
+        workspace_links: [],
+        nodes: [],
+        edges: [],
+        provider_profiles: [],
+      },
+      { headSeq: 3, syncedAt: 5_000 },
+    );
+    expect(await storage.countOutbox()).toBe(1);
+    expect(await storage.getEntity("user_settings", "default")).not.toBeNull();
+
+    // P2-5: visibilitychange + focus in the same tick triggers only ONE pull, and flushNow from offline restarts poll timer
+    const windowListeners = new Map<string, Set<() => void>>();
+    const docListeners = new Map<string, Set<() => void>>();
+    const windowTarget = {
+      addEventListener(type: string, cb: () => void) {
+        const set = windowListeners.get(type) ?? new Set();
+        set.add(cb);
+        windowListeners.set(type, set);
+      },
+      removeEventListener(type: string, cb: () => void) {
+        windowListeners.get(type)?.delete(cb);
+      },
+    };
+    const documentTarget = {
+      hidden: false,
+      visibilityState: "visible",
+      addEventListener(type: string, cb: () => void) {
+        const set = docListeners.get(type) ?? new Set();
+        set.add(cb);
+        docListeners.set(type, set);
+      },
+      removeEventListener(type: string, cb: () => void) {
+        docListeners.get(type)?.delete(cb);
+      },
+    };
+
+    let pollTimerActive = false;
+    let pullCount = 0;
+    let online = true;
+    const fakeTimers = {
+      setTimeout: (cb: () => void, ms: number) => globalThis.setTimeout(cb, ms),
+      clearTimeout: (h: ReturnType<typeof setTimeout>) => globalThis.clearTimeout(h),
+      setInterval: (_cb: () => void, _ms: number) => {
+        pollTimerActive = true;
+        return 1 as unknown as ReturnType<typeof setInterval>;
+      },
+      clearInterval: (_h: ReturnType<typeof setInterval>) => {
+        pollTimerActive = false;
+      },
+    };
+
+    const storage2 = new MemoryStorage({ clientId: "fg-client" });
+    const engine = new SyncEngine({
+      storage: storage2,
+      pollIntervalMs: 4_000,
+      debounceMs: 60_000,
+      windowTarget,
+      documentTarget,
+      tabSyncChannel: null,
+      timers: fakeTimers,
+      isOnline: () => online,
+      fetchImpl: async (url) => {
+        if (String(url).includes("/api/sync/pull")) {
+          pullCount += 1;
+        }
+        return jsonResponse({
+          headSeq: 0,
+          nextCursor: 0,
+          hasMore: false,
+          changes: emptyChanges(),
+        } satisfies SyncPullResponse);
+      },
+    });
+
+    await engine.start();
+    expect(pollTimerActive).toBe(true);
+
+    // Fire visibilitychange and focus back-to-back synchronously
+    for (const cb of docListeners.get("visibilitychange") ?? []) cb();
+    for (const cb of windowListeners.get("focus") ?? []) cb();
+    await new Promise((r) => setTimeout(r, 20));
+    expect(pullCount).toBe(1);
+
+    // Go offline (clears poll timer), come back online via flushNow -> poll timer MUST restart!
+    online = false;
+    engine.handleOffline();
+    expect(pollTimerActive).toBe(false);
+    online = true;
+    await engine.flushNow();
+    expect(pollTimerActive).toBe(true);
+
+    engine.stop();
+  });
 });

@@ -3,8 +3,8 @@ import {
   type BranchEdgeLike,
   type CanvasEdgeKind,
   type CanvasNodeKind,
-  containsPlaintextSecretField,
   DEFAULT_SYNC_PULL_LIMIT,
+  type EncryptedSecretEnvelope,
   isAdapterKind,
   isCanvasNodeKind,
   isCloudSafeProviderProfilePayload,
@@ -33,7 +33,7 @@ import {
   wouldCreateCycle,
 } from "@adhd-brainstorm/shared";
 import { Hono } from "hono";
-import { requireOwnerAuth } from "../auth.js";
+import { getMetaValue, META_KEY_VAULT_SALT, requireOwnerAuth } from "../auth.js";
 import { hasJsonContentType } from "../middleware/security.js";
 import type { AppEnv } from "../types.js";
 
@@ -491,16 +491,36 @@ function normalizeProviderProfileRow(
   };
 }
 
+function parseV2EnvelopeSalt(encryptedSecret: string | null): string | null {
+  if (encryptedSecret === null) {
+    return null;
+  }
+  try {
+    const parsed = JSON.parse(encryptedSecret) as Partial<EncryptedSecretEnvelope>;
+    if (parsed.v === 2 && typeof parsed.salt === "string") {
+      return parsed.salt;
+    }
+  } catch {
+    // Malformed envelopes are already rejected by isCloudSafeProviderProfilePayload.
+  }
+  return null;
+}
+
+function isAtomicConstraintConflict(err: unknown): boolean {
+  const message = err instanceof Error ? err.message : String(err);
+  return /NOT NULL constraint failed|UNIQUE constraint failed|PRIMARY KEY constraint failed|SQLITE_CONSTRAINT/i.test(
+    message,
+  );
+}
+
 function normalizeUserSettingsRow(
   op: SyncOp,
   clientId: string,
   existing: SyncUserSettingsRecord | undefined,
 ): NormalizeResult<SyncUserSettingsRecord> {
   const rec = op.record;
-  if (
-    containsPlaintextSecretField(rec) ||
-    !isValidUserSettingsSyncPayload(rec, op.deletedAt !== null)
-  ) {
+  // `isValidUserSettingsSyncPayload` enforces the 8 KiB UTF-8 cap BEFORE `containsPlaintextSecretField` / `JSON.parse`.
+  if (!isValidUserSettingsSyncPayload(rec, op.deletedAt !== null)) {
     return {
       ok: false,
       error: "User settings rejected: invalid fields, oversized payload, or forbidden secret key",
@@ -509,11 +529,15 @@ function normalizeUserSettingsRow(
 
   let settingsJson: string | null = null;
   if ("settings_json" in rec && rec.settings_json !== undefined) {
-    const parsed = parseSyncedUserSettingsJson(rec.settings_json);
-    if (!parsed) {
-      return { ok: false, error: "Invalid user_settings settings_json" };
+    if (op.deletedAt !== null && (rec.settings_json === "{}" || rec.settings_json === "")) {
+      settingsJson = "{}";
+    } else {
+      const parsed = parseSyncedUserSettingsJson(rec.settings_json);
+      if (!parsed) {
+        return { ok: false, error: "Invalid user_settings settings_json" };
+      }
+      settingsJson = JSON.stringify(parsed);
     }
-    settingsJson = JSON.stringify(parsed);
   } else if ("settings" in rec && rec.settings !== undefined) {
     if (!isValidSyncedUserSettings(rec.settings)) {
       return { ok: false, error: "Invalid user_settings settings object" };
@@ -970,6 +994,16 @@ export function createSyncRoutes(now: () => number) {
     const trackedConflicts: Array<{ conflict: SyncConflict; pendingWinnerOpId?: string }> = [];
     const pendingWrites: Array<{ op: SyncOp; row: SyncEntityRecord }> = [];
     const batchSeen = new Set<string>();
+    let currentAuthVaultSaltLoaded = false;
+    let currentAuthVaultSalt: string | null = null;
+    let hasV2ProviderProfileWrite = false;
+    const loadCurrentAuthVaultSalt = async (): Promise<string | null> => {
+      if (!currentAuthVaultSaltLoaded) {
+        currentAuthVaultSalt = await getMetaValue(db, META_KEY_VAULT_SALT);
+        currentAuthVaultSaltLoaded = true;
+      }
+      return currentAuthVaultSalt;
+    };
 
     for (const op of ops) {
       // Deduplicate identical opIds within a single push batch before checking seenOpSeq.
@@ -1036,6 +1070,31 @@ export function createSyncRoutes(now: () => number) {
         return c.json({ error: normalized.error, opId: op.opId }, 400);
       }
 
+      // Fail-closed: non-tombstone v2 provider_profiles MUST match current `meta.auth_vault_salt`
+      // so stale old-salt ciphertexts can NEVER overwrite rotated-salt ciphertexts via LWW.
+      let isActiveV2ProfileOp = false;
+      if (op.entity === "provider_profiles") {
+        const profileRow = normalized.row as SyncProviderProfileRecord;
+        if (profileRow.deleted_at === null) {
+          const v2Salt = parseV2EnvelopeSalt(profileRow.encrypted_secret);
+          if (v2Salt !== null) {
+            const activeVaultSalt = await loadCurrentAuthVaultSalt();
+            if (!activeVaultSalt || v2Salt !== activeVaultSalt) {
+              return c.json(
+                {
+                  error:
+                    "Provider profile v2 encrypted_secret salt does not match current auth_vault_salt; sync latest state and re-encrypt",
+                  code: "VAULT_SALT_MISMATCH",
+                  opId: op.opId,
+                },
+                409,
+              );
+            }
+            isActiveV2ProfileOp = true;
+          }
+        }
+      }
+
       // Enforce tombstone non-resurrection + deterministic LWW arbitration against current row.
       if (existing !== undefined) {
         const isResurrectionAttempt = existing.deleted_at !== null && op.deletedAt === null;
@@ -1094,6 +1153,9 @@ export function createSyncRoutes(now: () => number) {
 
       currentRows.set(entityKey, normalized.row);
       pendingWinnerOpByEntity.set(entityKey, op.opId);
+      if (isActiveV2ProfileOp) {
+        hasV2ProviderProfileWrite = true;
+      }
       pendingWrites.push({ op, row: normalized.row });
     }
 
@@ -1160,10 +1222,39 @@ export function createSyncRoutes(now: () => number) {
       batchWriteMeta.push({ op: write.op, upsertIdx, insertSeenIdx, seqIdx });
     }
 
+    if (hasV2ProviderProfileWrite && currentAuthVaultSalt !== null) {
+      // Atomic TOCTOU guard: if auth_vault_salt rotated concurrently before this batch committed,
+      // setting meta.value = NULL violates TEXT NOT NULL and rolls back the entire push batch.
+      statements.push(
+        db
+          .prepare(
+            `UPDATE meta
+             SET value = CASE WHEN value = ? THEN value ELSE NULL END
+             WHERE key = ?`,
+          )
+          .bind(currentAuthVaultSalt, META_KEY_VAULT_SALT),
+      );
+    }
+
     const headSeqIdx = statements.length;
     statements.push(db.prepare("SELECT last_seq FROM sync_state WHERE id = 1"));
 
-    const batchResults = await db.batch(statements);
+    let batchResults: D1Result<unknown>[];
+    try {
+      batchResults = await db.batch(statements);
+    } catch (err) {
+      if (hasV2ProviderProfileWrite && isAtomicConstraintConflict(err)) {
+        return c.json(
+          {
+            error:
+              "Vault salt rotated concurrently during sync push; pull latest state and re-encrypt",
+            code: "VAULT_SALT_MISMATCH",
+          },
+          409,
+        );
+      }
+      throw err;
+    }
     const assignedSeqByOpId = new Map<string, number>();
 
     for (const entry of batchWriteMeta) {
@@ -1275,16 +1366,16 @@ export function createSyncRoutes(now: () => number) {
     const headSeq = stateRow?.last_seq ?? 0;
     const minValidSeq = stateRow?.min_valid_seq ?? 0;
 
-    if (cursor < minValidSeq) {
+    if (cursor < minValidSeq || cursor > headSeq) {
       return c.json({ resetRequired: true, headSeq }, 410);
     }
 
     // Single-row headSeq short-circuit: skip scanning all 6 entity tables when already caught up.
-    if (cursor >= headSeq) {
+    if (cursor === headSeq) {
       return c.json(
         {
           headSeq,
-          nextCursor: Math.max(cursor, headSeq),
+          nextCursor: headSeq,
           hasMore: false,
           changes: createEmptyChanges(),
         },

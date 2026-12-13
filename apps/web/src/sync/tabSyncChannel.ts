@@ -2,7 +2,13 @@ import { generateStorageId } from "../adapters/storage.js";
 
 export const TAB_SYNC_CHANNEL_NAME = "adhd-brainstorm-sync-v1" as const;
 
-export type TabSyncMessageType = "local_mutation" | "remote_applied" | "auth_changed";
+export type TabSyncAuthReason = "logged_out" | "vault_rotated";
+
+export type TabSyncMessageType =
+  | "local_mutation"
+  | "remote_applied"
+  | "auth_changed"
+  | "vault_rotated";
 
 export interface TabSyncMessage {
   readonly type: TabSyncMessageType;
@@ -32,6 +38,7 @@ const VALID_MESSAGE_TYPES: ReadonlySet<string> = new Set<TabSyncMessageType>([
   "local_mutation",
   "remote_applied",
   "auth_changed",
+  "vault_rotated",
 ]);
 
 function isValidTabSyncMessage(value: unknown): value is TabSyncMessage {

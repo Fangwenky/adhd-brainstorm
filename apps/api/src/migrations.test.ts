@@ -1195,7 +1195,7 @@ describe("Cloudflare D1 0003_v03_sync_settings.sql 3-generation lossless migrati
     );
     expect(changeUsernameWrongPass.status).toBe(401);
 
-    // Env-managed OWNER_USERNAME rejects set-username with 400
+    // Env-managed OWNER_USERNAME rejects set-username with 409 Conflict
     const envManagedUserRes = await app.request(
       "https://worker.example/api/auth/set-username",
       {
@@ -1205,7 +1205,7 @@ describe("Cloudflare D1 0003_v03_sync_settings.sql 3-generation lossless migrati
       },
       { ...env, OWNER_USERNAME: "env_admin" },
     );
-    expect(envManagedUserRes.status).toBe(400);
+    expect(envManagedUserRes.status).toBe(409);
 
     // 7. user_settings round-trip through /api/sync/{push,pull,snapshot} + fail-closed rejections
     const validSettings = {

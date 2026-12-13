@@ -1,5 +1,5 @@
 import { isEncryptedSecretJson } from "@adhd-brainstorm/shared";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { MemoryStorage } from "../adapters/memoryStorage.js";
 import {
   MasterKeyStore,
@@ -330,5 +330,68 @@ describe("v2 non-extractable CryptoKey E2EE, MasterKeyStore & legacy migration",
         profiles: v2Profiles,
       }),
     ).rejects.toMatchObject({ code: "DECRYPTION_FAILED" });
+  });
+
+  it("[PR17 R2 P2-7] authenticates v2 envelope metadata via AES-GCM AAD and enforces expectedVaultSalt", async () => {
+    const saltA = generateVaultSaltBase64(32);
+    const saltB = generateVaultSaltBase64(32);
+    const key = await deriveMasterKey("aad-protected-pass", saltA);
+    const encrypted = await encryptSecretWithMasterKey("sk-aad-verified-key", key, saltA);
+
+    // Succeeds with matching expectedVaultSalt
+    expect(await decryptSecretWithMasterKey(encrypted, key, saltA)).toBe("sk-aad-verified-key");
+
+    // Rejects mismatched expectedVaultSalt before decryption
+    await expect(decryptSecretWithMasterKey(encrypted, key, saltB)).rejects.toMatchObject({
+      code: "DECRYPTION_FAILED",
+    });
+
+    // Tampering with envelope.salt breaks AES-GCM AAD tag verification even WITHOUT expectedVaultSalt!
+    const parsed = parseSecretEnvelope(encrypted);
+    const tampered = JSON.stringify({ ...parsed, salt: saltB });
+    await expect(decryptSecretWithMasterKey(tampered, key)).rejects.toMatchObject({
+      code: "DECRYPTION_FAILED",
+    });
+  });
+
+  it("[PR17 R2 P1-7] MasterKeyStore falls back to in-memory session key when IndexedDB vault_keys throws", async () => {
+    const salt1 = generateVaultSaltBase64(32);
+    const salt2 = generateVaultSaltBase64(32);
+    const key = await deriveMasterKey("private-browsing-pass", salt1);
+
+    const brokenStorage = new MemoryStorage({ clientId: "private-mode" });
+    brokenStorage.putVaultKey = async () => {
+      throw new DOMException("DataCloneError", "DataCloneError");
+    };
+    brokenStorage.getVaultKey = async () => {
+      throw new DOMException("SecurityError", "SecurityError");
+    };
+    brokenStorage.clearVaultKeys = async () => {
+      throw new DOMException("QuotaExceededError", "QuotaExceededError");
+    };
+
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const store = new MasterKeyStore(brokenStorage);
+      // Save must NOT throw when IDB write fails
+      const saved = await store.saveMasterKey(key, salt1, 1234);
+      expect(saved.key).toBe(key);
+      expect(warnSpy).toHaveBeenCalled();
+
+      // Load falls back to in-memory key and enforces salt match
+      const loaded = await store.loadMasterKey(salt1);
+      expect(loaded).toBe(key);
+
+      // Salt mismatch evicts in-memory fallback cleanly
+      expect(await store.loadMasterKey(salt2)).toBeNull();
+      expect(await store.loadMasterKey(salt1)).toBeNull();
+
+      // Clear wipes in-memory fallback even when IDB clear throws
+      await store.saveMasterKey(key, salt1, 5678);
+      await store.clear();
+      expect(await store.loadMasterKey(salt1)).toBeNull();
+    } finally {
+      warnSpy.mockRestore();
+    }
   });
 });

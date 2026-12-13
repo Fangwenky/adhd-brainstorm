@@ -57,6 +57,8 @@ function isProfileDeleted(profile: EncryptedProfileLike): boolean {
 export class MasterKeyStore {
   readonly #storage: StorageAdapter;
   readonly #now: () => number;
+  #memoryRecord: VaultKeyRecord | null = null;
+  #usingMemoryFallback = false;
 
   constructor(storage: StorageAdapter, now: () => number = () => Date.now()) {
     this.#storage = storage;
@@ -80,24 +82,72 @@ export class MasterKeyStore {
       key,
       updatedAt: updatedAt ?? this.#now(),
     };
-    await this.#storage.putVaultKey(record);
+    this.#memoryRecord = record;
+    try {
+      await this.#storage.putVaultKey(record);
+      this.#usingMemoryFallback = false;
+    } catch (err) {
+      this.#usingMemoryFallback = true;
+      console.warn(
+        "[MasterKeyStore] IndexedDB vault_keys write failed; retaining non-extractable key in memory for this session:",
+        err,
+      );
+    }
     return record;
   }
 
   async loadMasterKey(expectedVaultSalt: string): Promise<CryptoKey | null> {
-    const record = await this.#storage.getVaultKey(OWNER_MASTER_KEY_ID);
-    if (!record) {
-      return null;
+    let record: VaultKeyRecord | null = null;
+    let idbReadFailed = false;
+    try {
+      record = await this.#storage.getVaultKey(OWNER_MASTER_KEY_ID);
+    } catch (err) {
+      idbReadFailed = true;
+      console.warn(
+        "[MasterKeyStore] IndexedDB vault_keys read failed; falling back to in-memory session key:",
+        err,
+      );
     }
-    if (record.vaultSalt !== expectedVaultSalt || record.key.extractable !== false) {
-      await this.#storage.clearVaultKeys();
-      return null;
+
+    if (record !== null) {
+      if (record.vaultSalt !== expectedVaultSalt || record.key.extractable !== false) {
+        this.#memoryRecord = null;
+        this.#usingMemoryFallback = false;
+        try {
+          await this.#storage.clearVaultKeys();
+        } catch (err) {
+          console.warn("[MasterKeyStore] Failed to clear mismatched vault_keys in IndexedDB:", err);
+        }
+        return null;
+      }
+      this.#memoryRecord = record;
+      this.#usingMemoryFallback = false;
+      return record.key;
     }
-    return record.key;
+
+    if ((idbReadFailed || this.#usingMemoryFallback) && this.#memoryRecord !== null) {
+      if (
+        this.#memoryRecord.vaultSalt !== expectedVaultSalt ||
+        this.#memoryRecord.key.extractable !== false
+      ) {
+        this.#memoryRecord = null;
+        this.#usingMemoryFallback = false;
+        return null;
+      }
+      return this.#memoryRecord.key;
+    }
+
+    return null;
   }
 
   async clear(): Promise<void> {
-    await this.#storage.clearVaultKeys();
+    this.#memoryRecord = null;
+    this.#usingMemoryFallback = false;
+    try {
+      await this.#storage.clearVaultKeys();
+    } catch (err) {
+      console.warn("[MasterKeyStore] Failed to clear vault_keys in IndexedDB:", err);
+    }
   }
 }
 
@@ -200,6 +250,7 @@ export async function migrateLegacyVaultSecretsWithPassphrase(options: {
  */
 export async function prepareAtomicPasswordChangeReencryption(options: {
   readonly currentMasterKey: CryptoKey | null;
+  readonly currentVaultSalt?: string;
   readonly newPassword: string;
   readonly profiles: readonly EncryptedProfileLike[];
   readonly newVaultSalt?: string;
@@ -232,11 +283,23 @@ export async function prepareAtomicPasswordChangeReencryption(options: {
     const plaintext = await decryptSecretWithMasterKey(
       item.encryptedSecret,
       options.currentMasterKey as CryptoKey,
+      options.currentVaultSalt,
     );
     decryptedPairs.push({ profileId: item.id, plaintext });
   }
 
-  const newVaultSalt = options.newVaultSalt ?? generateVaultSaltBase64();
+  let newVaultSalt = options.newVaultSalt ?? generateVaultSaltBase64();
+  if (options.currentVaultSalt !== undefined) {
+    if (options.newVaultSalt !== undefined && options.newVaultSalt === options.currentVaultSalt) {
+      throw new SecretVaultError(
+        "INVALID_SALT",
+        "New vault salt must differ from the current vault salt.",
+      );
+    }
+    while (newVaultSalt === options.currentVaultSalt) {
+      newVaultSalt = generateVaultSaltBase64();
+    }
+  }
   const nextMasterKey = await deriveMasterKey(options.newPassword, newVaultSalt);
 
   const reencryptedSecrets: ReencryptedSecretEntry[] = [];

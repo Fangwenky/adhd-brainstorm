@@ -186,9 +186,57 @@ describe("sync protocol deterministic LWW & contracts", () => {
       }),
     ).toBe(false);
 
-    // Reject oversized > 8192 UTF-8 byte payloads before/during parse
+    // Reject oversized > 8192 UTF-8 byte payloads BEFORE calling JSON.parse / containsPlaintextSecretField
     const oversizedJson = `${" ".repeat(USER_SETTINGS_BOUNDS.maxJsonBytes)}${JSON.stringify(validSettings)}`;
     expect(parseSyncedUserSettingsJson(oversizedJson)).toBeNull();
+
+    const multiByteOversizedSettingsJson = JSON.stringify({
+      ...validSettings,
+      defaultProfileId: "汉".repeat(3000),
+    });
+    expect(multiByteOversizedSettingsJson.length).toBeLessThan(USER_SETTINGS_BOUNDS.maxJsonBytes);
+    expect(new TextEncoder().encode(multiByteOversizedSettingsJson).byteLength).toBeGreaterThan(
+      USER_SETTINGS_BOUNDS.maxJsonBytes,
+    );
+    const parseSpy = vi.spyOn(JSON, "parse");
+    try {
+      expect(isValidUserSettingsSyncPayload({ settings_json: oversizedJson })).toBe(false);
+      expect(
+        isValidUserSettingsSyncPayload({ settings_json: multiByteOversizedSettingsJson }),
+      ).toBe(false);
+      expect(parseSpy).not.toHaveBeenCalled();
+    } finally {
+      parseSpy.mockRestore();
+    }
+
+    // Tombstone user_settings consistently permits omitted settings_json, "{}", or "" (while non-tombstone rejects them)
+    expect(isValidUserSettingsSyncPayload({}, true)).toBe(true);
+    expect(isValidUserSettingsSyncPayload({ settings_json: "{}" }, true)).toBe(true);
+    expect(isValidUserSettingsSyncPayload({ settings_json: "" }, true)).toBe(true);
+    expect(isValidUserSettingsSyncPayload({ settings_json: "{}" }, false)).toBe(false);
+    expect(isValidUserSettingsSyncPayload({ settings_json: "" }, false)).toBe(false);
+    expect(
+      isSyncOp({
+        opId: "op-settings-tomb-empty",
+        entity: "user_settings",
+        id: DEFAULT_USER_SETTINGS_ID,
+        record: { settings_json: "" },
+        updatedAt: 5_001,
+        clientRev: 2,
+        deletedAt: 5_001,
+      }),
+    ).toBe(true);
+    expect(
+      isSyncOp({
+        opId: "op-settings-tomb-braces",
+        entity: "user_settings",
+        id: DEFAULT_USER_SETTINGS_ID,
+        record: { settings_json: "{}" },
+        updatedAt: 5_002,
+        clientRev: 3,
+        deletedAt: 5_002,
+      }),
+    ).toBe(true);
   });
 
   it("rejects local_only and plaintext secret provider_profiles sync ops", () => {

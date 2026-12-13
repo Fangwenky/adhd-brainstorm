@@ -19,6 +19,7 @@ import {
   loadLocalPreferences,
   saveLocalPreferences,
 } from "../persistence/localPreferences.js";
+import { TabSyncChannel } from "../sync/tabSyncChannel.js";
 import { mergeEntitiesPreservingBusy, useCloudAndModelRuntime } from "./useCloudAndModelRuntime.js";
 
 function jsonResponse(body: unknown, status = 200): Response {
@@ -489,6 +490,626 @@ describe("useCloudAndModelRuntime v0.3 E2EE, user_settings sync & non-interrupti
       atlasFloatEnabled: false,
       defaultProfileId: null,
     });
+    unmount();
+  });
+
+  it("[PR17 R2 P0-1 & P1-3] flushes/aligns before password change, updates local IDB with skipOutbox and clears stale outbox, and rotates sibling tab without logout", async () => {
+    const sharedStorage = new MemoryStorage({ clientId: "shared-tabs-idb" });
+    const oldSalt = generateVaultSaltBase64(32);
+    const oldKey = await deriveMasterKey("old-pass-123", oldSalt);
+    await sharedStorage.putVaultKey({
+      id: "owner_master_key",
+      vaultSalt: oldSalt,
+      key: oldKey,
+      updatedAt: 1000,
+    });
+
+    const v2OldCipher = await encryptSecretWithMasterKey("sk-cloud-api-key-1", oldKey, oldSalt);
+    // Create a pending local cloud provider_profile in outbox BEFORE password rotation
+    await sharedStorage.putEntity("provider_profiles", {
+      id: "prof-cloud-rot",
+      name: "OpenAI Rotatable",
+      adapter_kind: "openai_compat",
+      base_url: "https://api.openai.com/v1",
+      default_model: "gpt-4o-mini",
+      config_json: "{}",
+      encrypted_secret: v2OldCipher,
+      sync_scope: "cloud",
+      created_at: 1000,
+      updated_at: 1000,
+      deleted_at: null,
+    });
+    await sharedStorage.setLocalSecret("prof-cloud-rot", "sk-cloud-api-key-1");
+    expect(await sharedStorage.countOutbox()).toBe(1);
+
+    const peers = new Set<{ onmessage: ((ev: MessageEvent<unknown>) => void) | null }>();
+    const sharedChannelFactory = () => {
+      const peer = {
+        onmessage: null as ((ev: MessageEvent<unknown>) => void) | null,
+        postMessage(message: unknown) {
+          for (const target of peers) {
+            if (target.onmessage) {
+              target.onmessage({ data: message } as MessageEvent<unknown>);
+            }
+          }
+        },
+        close() {
+          peers.delete(peer);
+        },
+      };
+      peers.add(peer);
+      return peer;
+    };
+    const channelA = new TabSyncChannel({ tabId: "tab-a", channelFactory: sharedChannelFactory });
+    const channelB = new TabSyncChannel({ tabId: "tab-b", channelFactory: sharedChannelFactory });
+
+    let serverSalt = oldSalt;
+    let serverSeq = 0;
+    const pushedEvents: string[] = [];
+    let rotatedSecretOnServer: string | null = null;
+
+    const mockFetch: typeof fetch = async (input, init) => {
+      const url = String(input);
+      if (url.endsWith("/api/auth/status")) {
+        return jsonResponse({
+          initialized: true,
+          authenticated: true,
+          hasEnvPassword: false,
+          hasUsername: true,
+          username: "owner",
+          vaultSalt: serverSalt,
+        });
+      }
+      if (url.includes("/api/sync/push")) {
+        const body = JSON.parse(String(init?.body ?? "{}")) as {
+          ops?: Array<{
+            opId: string;
+            entity: string;
+            id: string;
+            record: Record<string, unknown>;
+          }>;
+        };
+        for (const op of body.ops ?? []) {
+          pushedEvents.push(`${op.entity}:${op.id}`);
+        }
+        serverSeq += body.ops?.length ?? 0;
+        return jsonResponse({
+          serverSeq,
+          accepted: (body.ops ?? []).map((op, i) => ({
+            opId: op.opId,
+            seq: serverSeq - (body.ops?.length ?? 1) + i + 1,
+          })),
+          conflicts: [],
+        } satisfies SyncPushResponse);
+      }
+      if (url.includes("/api/sync/pull")) {
+        return jsonResponse({
+          headSeq: serverSeq,
+          nextCursor: serverSeq,
+          hasMore: false,
+          changes: {
+            workspaces: [],
+            workspace_links: [],
+            nodes: [],
+            edges: [],
+            provider_profiles: [],
+            user_settings: [],
+          },
+        } satisfies SyncPullResponse);
+      }
+      if (url.endsWith("/api/auth/change-password")) {
+        const body = JSON.parse(String(init?.body ?? "{}")) as {
+          newVaultSalt: string;
+          reencryptedSecrets: Array<{ profileId: string; encryptedSecret: string }>;
+        };
+        // Pre-rotation flush MUST have pushed the pending profile BEFORE change-password ran!
+        expect(pushedEvents).toContain("provider_profiles:prof-cloud-rot");
+        expect(body.reencryptedSecrets).toHaveLength(1);
+        serverSalt = body.newVaultSalt;
+        rotatedSecretOnServer = body.reencryptedSecrets[0]?.encryptedSecret ?? null;
+        serverSeq += 1;
+        return jsonResponse({
+          ok: true,
+          expiresAt: Date.now() + 86_400_000,
+          vaultSalt: serverSalt,
+          reencryptedCount: 1,
+          serverSeq,
+        });
+      }
+      return jsonResponse({ error: "Not found" }, 404);
+    };
+
+    const tabA = renderHook(() =>
+      useCloudAndModelRuntime({
+        storage: sharedStorage,
+        fetchImpl: mockFetch,
+        syncConfig: { pollIntervalMs: 0, debounceMs: 60_000 },
+        tabSyncChannel: channelA,
+        onRemoteDataApplied: async () => {},
+        onStreamEvent: () => {},
+      }),
+    );
+    const tabB = renderHook(() =>
+      useCloudAndModelRuntime({
+        storage: sharedStorage,
+        fetchImpl: mockFetch,
+        syncConfig: { pollIntervalMs: 0, debounceMs: 60_000 },
+        tabSyncChannel: channelB,
+        onRemoteDataApplied: async () => {},
+        onStreamEvent: () => {},
+      }),
+    );
+
+    await waitFor(() => {
+      expect(tabA.result.current.masterKeyReady).toBe(true);
+      expect(tabB.result.current.masterKeyReady).toBe(true);
+    });
+
+    // Tab A rotates password -> pre-flushes, updates local IDB with skipOutbox, broadcasts vault_rotated
+    await act(async () => {
+      const res = await tabA.result.current.handleChangePassword("old-pass-123", "new-pass-456");
+      expect(res.ok).toBe(true);
+    });
+
+    expect(serverSalt).not.toBe(oldSalt);
+    expect(rotatedSecretOnServer).toBeTruthy();
+
+    // Local IDB MUST have the newly re-encrypted ciphertext and ZERO pending outbox entries!
+    const localAfterRot = await sharedStorage.getEntity("provider_profiles", "prof-cloud-rot");
+    expect(localAfterRot?.encrypted_secret).toBe(rotatedSecretOnServer);
+    expect(await sharedStorage.countOutbox()).toBe(0);
+
+    // Decrypting with the rotated key succeeds cleanly
+    const nextKey = await deriveMasterKey("new-pass-456", serverSalt);
+    expect(
+      await decryptSecretWithMasterKey(localAfterRot?.encrypted_secret ?? "", nextKey, serverSalt),
+    ).toBe("sk-cloud-api-key-1");
+
+    // Sibling Tab B MUST NOT be logged out — it re-probes and reloads the rotated salt/key!
+    await waitFor(() => {
+      expect(tabB.result.current.authStatus.authenticated).toBe(true);
+      expect(tabB.result.current.authStatus.vaultSalt).toBe(serverSalt);
+      expect(tabB.result.current.masterKeyReady).toBe(true);
+    });
+
+    tabA.unmount();
+    tabB.unmount();
+    channelA.close();
+    channelB.close();
+  });
+
+  it("[PR17 R2 P1-5 & P1-6] advances authEpoch across handlers, wipes vault_keys & cloud local_secrets on setApiBaseUrl and unauthenticated startup probe", async () => {
+    const storage = new MemoryStorage({ clientId: "wipe-client" });
+    const salt = generateVaultSaltBase64(32);
+    const key = await deriveMasterKey("session-pass-123", salt);
+    const encrypted = await encryptSecretWithMasterKey("sk-cloud-secret", key, salt);
+
+    await storage.putVaultKey({
+      id: "owner_master_key",
+      vaultSalt: salt,
+      key,
+      updatedAt: 1000,
+    });
+    await storage.putEntity(
+      "provider_profiles",
+      {
+        id: "prof-cloud-cached",
+        name: "Cloud Cached",
+        adapter_kind: "openai_compat",
+        base_url: "https://api.openai.com/v1",
+        default_model: "gpt-4o-mini",
+        config_json: "{}",
+        encrypted_secret: encrypted,
+        sync_scope: "cloud",
+        created_at: 1000,
+        updated_at: 1000,
+        deleted_at: null,
+      },
+      { skipOutbox: true },
+    );
+    await storage.setLocalSecret("prof-cloud-cached", "sk-cloud-secret");
+    // Local-only profile secret MUST NOT be wiped on unauthenticated probe/baseUrl switch
+    await storage.putEntity(
+      "provider_profiles",
+      {
+        id: "prof-local-only",
+        name: "Local Only",
+        adapter_kind: "openrouter_oauth",
+        base_url: "https://openrouter.ai/api/v1",
+        default_model: "openai/gpt-4o-mini",
+        config_json: "{}",
+        encrypted_secret: null,
+        sync_scope: "local_only",
+        created_at: 1000,
+        updated_at: 1000,
+        deleted_at: null,
+      },
+      { skipOutbox: true },
+    );
+    await storage.setLocalSecret("prof-local-only", "sk-local-keep");
+
+    // 1. Startup probe responds reachable: true, authenticated: false -> MUST wipe vault_keys & cached cloud secret!
+    const delayedLoginBox: { resolve: ((resp: Response) => void) | null } = { resolve: null };
+    const mockFetch: typeof fetch = (input) => {
+      const url = String(input);
+      if (url.endsWith("/api/auth/status")) {
+        return Promise.resolve(
+          jsonResponse({
+            initialized: true,
+            authenticated: false,
+            hasEnvPassword: false,
+            hasUsername: false,
+            username: null,
+            vaultSalt: null,
+          }),
+        );
+      }
+      if (url.endsWith("/api/auth/login")) {
+        return new Promise<Response>((resolve) => {
+          delayedLoginBox.resolve = resolve;
+        });
+      }
+      return Promise.resolve(jsonResponse({ error: "Not found" }, 404));
+    };
+
+    const { result, unmount } = renderHook(() =>
+      useCloudAndModelRuntime({
+        storage,
+        fetchImpl: mockFetch,
+        syncConfig: { pollIntervalMs: 0, debounceMs: 50 },
+        tabSyncChannel: null,
+        onRemoteDataApplied: async () => {},
+        onStreamEvent: () => {},
+      }),
+    );
+
+    await waitFor(async () => {
+      expect(result.current.authStatus.reachable).toBe(true);
+      expect(result.current.authStatus.authenticated).toBe(false);
+      expect(await storage.getVaultKey("owner_master_key")).toBeNull();
+      expect(await storage.getLocalSecret("prof-cloud-cached")).toBeNull();
+    });
+    // Local-only secret stays intact!
+    expect(await storage.getLocalSecret("prof-local-only")).toBe("sk-local-keep");
+
+    // 2. Start an in-flight handleLogin, then switch setApiBaseUrl BEFORE login resolves ->
+    // stale login MUST NOT mutate authStatus, vault_keys, or start a zombie SyncEngine!
+    await storage.putVaultKey({
+      id: "owner_master_key",
+      vaultSalt: salt,
+      key,
+      updatedAt: 2000,
+    });
+    await storage.setLocalSecret("prof-cloud-cached", "sk-cloud-secret");
+
+    let loginPromise!: Promise<unknown>;
+    act(() => {
+      loginPromise = result.current.handleLogin("session-pass-123");
+    });
+
+    await waitFor(() => {
+      expect(delayedLoginBox.resolve).not.toBeNull();
+    });
+
+    act(() => {
+      const switched = result.current.setApiBaseUrl("https://other-worker.example");
+      expect(switched.ok).toBe(true);
+    });
+
+    // Resolve the stale login from the old URL
+    delayedLoginBox.resolve?.(
+      jsonResponse({
+        ok: true,
+        expiresAt: Date.now() + 86_400_000,
+        hasUsername: true,
+        username: "stale_user",
+        vaultSalt: salt,
+      }),
+    );
+    await act(async () => {
+      await loginPromise;
+    });
+
+    // Stale login MUST NOT have authenticated the new URL or left stale secrets behind!
+    await waitFor(async () => {
+      expect(result.current.authStatus.authenticated).toBe(false);
+      expect(result.current.authStatus.username).toBeNull();
+      expect(result.current.masterKeyReady).toBe(false);
+      expect(result.current.syncEngineRef.current).toBeNull();
+      expect(await storage.getVaultKey("owner_master_key")).toBeNull();
+      expect(await storage.getLocalSecret("prof-cloud-cached")).toBeNull();
+    });
+    unmount();
+  });
+
+  it("[PR17 R2 P1-8] never drops deferred remote refreshes across overlapping busy entities and supports external flushDeferredHydration", async () => {
+    const storage = new MemoryStorage({ clientId: "busy-overlap" });
+    let pullRound = 0;
+    const externalBusy = new Set<string>();
+    let remoteAppliedCalls = 0;
+
+    const mockFetch: typeof fetch = async (input) => {
+      const url = String(input);
+      if (url.endsWith("/api/auth/status")) {
+        return jsonResponse({
+          initialized: true,
+          authenticated: true,
+          hasEnvPassword: false,
+          hasUsername: false,
+          username: null,
+          vaultSalt: null,
+        });
+      }
+      if (url.includes("/api/sync/pull")) {
+        pullRound += 1;
+        return jsonResponse({
+          headSeq: pullRound,
+          nextCursor: pullRound,
+          hasMore: false,
+          changes: {
+            workspaces: [
+              {
+                id: "ws-remote",
+                title: `Remote Title v${pullRound}`,
+                summary: "",
+                x: 0,
+                y: 0,
+                theme_token: "paper",
+                pinned: 0,
+                default_card_kind: "ai_branch",
+                viewport_json: '{"x":0,"y":0,"zoom":1}',
+                created_at: 1000,
+                updated_at: 1000 + pullRound * 100,
+                deleted_at: null,
+                client_rev: pullRound,
+                client_id: "remote-device",
+                seq: pullRound,
+              },
+            ],
+            workspace_links: [],
+            nodes: [],
+            edges: [],
+            provider_profiles: [],
+            user_settings: [],
+          },
+        } satisfies SyncPullResponse);
+      }
+      return jsonResponse({ error: "Not found" }, 404);
+    };
+
+    const { result, unmount } = renderHook(() =>
+      useCloudAndModelRuntime({
+        storage,
+        fetchImpl: mockFetch,
+        syncConfig: { pollIntervalMs: 0, debounceMs: 50 },
+        tabSyncChannel: null,
+        getBusyIds: () => externalBusy,
+        onRemoteDataApplied: async () => {
+          remoteAppliedCalls += 1;
+        },
+        onStreamEvent: () => {},
+      }),
+    );
+
+    await waitFor(() => {
+      expect(result.current.syncEngineRef.current).not.toBeNull();
+      expect(remoteAppliedCalls).toBe(1);
+    });
+
+    // 1. Overlapping busy locks A -> B -> C: remote refresh deferred while A & B busy,
+    // then C becomes busy before B releases; flushing MUST happen when C releases!
+    act(() => {
+      result.current.markEntityBusy("ent-A");
+      result.current.markEntityBusy("ent-B");
+    });
+
+    await act(async () => {
+      await result.current.handleSyncNow();
+    });
+    expect(remoteAppliedCalls).toBe(1); // Deferred!
+
+    act(() => {
+      result.current.markEntityBusy("ent-C");
+      result.current.releaseEntityBusy("ent-A");
+      result.current.releaseEntityBusy("ent-B");
+    });
+    // Still busy on C -> MUST NOT flush yet!
+    expect(remoteAppliedCalls).toBe(1);
+
+    act(() => {
+      result.current.releaseEntityBusy("ent-C");
+    });
+    await waitFor(() => {
+      expect(remoteAppliedCalls).toBe(2); // Flushed cleanly when last overlapping lock released!
+    });
+
+    // 2. External getBusyIds lock + explicit flushDeferredHydration()
+    externalBusy.add("ext-stream-1");
+    await act(async () => {
+      await result.current.handleSyncNow();
+    });
+    expect(remoteAppliedCalls).toBe(2); // Deferred by external lock
+
+    // While external lock still held, flushDeferredHydration returns false
+    await act(async () => {
+      expect(await result.current.flushDeferredHydration()).toBe(false);
+    });
+    expect(remoteAppliedCalls).toBe(2);
+
+    externalBusy.clear();
+    await act(async () => {
+      expect(await result.current.flushDeferredHydration()).toBe(true);
+    });
+    expect(remoteAppliedCalls).toBe(3);
+
+    unmount();
+  });
+
+  it("[PR17 R2 P1-9 & P1-10] never promotes local preferences when initial pull fails, preserves activeProfile on missing remote defaultProfileId, and syncs defaultProfileId only for cloud profiles", async () => {
+    const storage = new MemoryStorage({ clientId: "settings-guard" });
+    saveLocalPreferences({
+      theme: "star",
+      enablePromptCache: false,
+      defaultNewWorkspaceCardKind: "table",
+      motionPreference: "reduced",
+      atlasFloatEnabled: false,
+    });
+
+    let pullShouldFail = true;
+    const salt = generateVaultSaltBase64(32);
+
+    const mockFetch: typeof fetch = async (input) => {
+      const url = String(input);
+      if (url.endsWith("/api/auth/status")) {
+        return jsonResponse({
+          initialized: true,
+          authenticated: false,
+          hasEnvPassword: false,
+          hasUsername: false,
+          username: null,
+          vaultSalt: null,
+        });
+      }
+      if (url.endsWith("/api/auth/login")) {
+        return jsonResponse({
+          ok: true,
+          expiresAt: Date.now() + 86_400_000,
+          hasUsername: false,
+          username: null,
+          vaultSalt: salt,
+        });
+      }
+      if (url.includes("/api/sync/pull")) {
+        if (pullShouldFail) {
+          return jsonResponse({ error: "Upstream D1 transient 503" }, 503);
+        }
+        return jsonResponse({
+          headSeq: 2,
+          nextCursor: 2,
+          hasMore: false,
+          changes: {
+            workspaces: [],
+            workspace_links: [],
+            nodes: [],
+            edges: [],
+            provider_profiles: [],
+            user_settings: [
+              {
+                id: DEFAULT_USER_SETTINGS_ID,
+                settings_json: JSON.stringify({
+                  theme: "paper",
+                  enablePromptCache: true,
+                  defaultNewWorkspaceCardKind: "ai_branch",
+                  motionPreference: "system",
+                  atlasFloatEnabled: true,
+                  defaultProfileId: "prof-deleted-ghost",
+                } satisfies SyncedUserSettings),
+                created_at: 1000,
+                updated_at: Date.now() + 60_000,
+                deleted_at: null,
+                client_rev: 1,
+                client_id: "remote-device",
+                seq: 2,
+              },
+            ],
+          },
+        } satisfies SyncPullResponse);
+      }
+      if (url.includes("/api/sync/push")) {
+        return jsonResponse({
+          serverSeq: 3,
+          accepted: [],
+          conflicts: [],
+        } satisfies SyncPushResponse);
+      }
+      return jsonResponse({ error: "Not found" }, 404);
+    };
+
+    const { result, unmount } = renderHook(() =>
+      useCloudAndModelRuntime({
+        storage,
+        fetchImpl: mockFetch,
+        syncConfig: { pollIntervalMs: 0, debounceMs: 60_000 },
+        tabSyncChannel: null,
+        onRemoteDataApplied: async () => {},
+        onStreamEvent: () => {},
+      }),
+    );
+
+    await waitFor(() => {
+      expect(result.current.authStatus.reachable).toBe(true);
+    });
+
+    // P1-9: Login when initial pull returns 503 -> MUST NOT promote local preferences into user_settings!
+    await act(async () => {
+      const loginRes = await result.current.handleLogin("owner-pass-p19");
+      expect(loginRes.ok).toBe(true);
+    });
+    expect(await storage.getEntity("user_settings", DEFAULT_USER_SETTINGS_ID)).toBeNull();
+
+    // P1-10: Create a valid cloud profile & a local-only profile
+    await act(async () => {
+      const saveCloud = await result.current.saveProfile({
+        id: "prof-cloud-valid",
+        name: "Valid Cloud",
+        adapterKind: "openai_compat",
+        baseUrl: "https://api.openai.com/v1",
+        defaultModel: "gpt-4o-mini",
+        apiKey: "sk-cloud-valid-key",
+        useProxy: true,
+        setAsDefault: true,
+        enableE2eeSync: true,
+        e2eePassphrase: "",
+      });
+      expect(saveCloud.ok).toBe(true);
+    });
+    expect(result.current.activeProfile?.id).toBe("prof-cloud-valid");
+    expect(result.current.syncedSettings.defaultProfileId).toBe("prof-cloud-valid");
+
+    // Pull remote user_settings pointing to non-existent "prof-deleted-ghost" ->
+    // MUST NOT clobber activeProfile to null!
+    pullShouldFail = false;
+    await act(async () => {
+      await result.current.handleSyncNow();
+    });
+    await waitFor(() => {
+      expect(result.current.syncedSettings.theme).toBe("paper");
+    });
+    expect(result.current.activeProfile?.id).toBe("prof-cloud-valid");
+
+    // Save a local-only profile as default -> syncedSettings.defaultProfileId MUST become null (never leak local ID)
+    await act(async () => {
+      const saveLocal = await result.current.saveProfile({
+        id: "prof-local-only",
+        name: "Local Only",
+        adapterKind: "openai_compat",
+        baseUrl: "https://api.openai.com/v1",
+        defaultModel: "gpt-4o-mini",
+        apiKey: "sk-local-key",
+        useProxy: true,
+        setAsDefault: true,
+        enableE2eeSync: false,
+        e2eePassphrase: "",
+      });
+      expect(saveLocal.ok).toBe(true);
+    });
+    expect(result.current.activeProfile?.id).toBe("prof-local-only");
+    expect(result.current.syncedSettings.defaultProfileId).toBeNull();
+
+    // Switch default back to cloud profile -> syncedSettings.defaultProfileId becomes "prof-cloud-valid"
+    act(() => {
+      result.current.setDefaultProfile("prof-cloud-valid");
+    });
+    await waitFor(() => {
+      expect(result.current.syncedSettings.defaultProfileId).toBe("prof-cloud-valid");
+    });
+
+    // Delete the default cloud profile -> syncedSettings.defaultProfileId clears to null
+    await act(async () => {
+      await result.current.deleteProfile("prof-cloud-valid");
+    });
+    expect(result.current.syncedSettings.defaultProfileId).toBeNull();
+
     unmount();
   });
 });

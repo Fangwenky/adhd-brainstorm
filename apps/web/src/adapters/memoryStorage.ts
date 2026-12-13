@@ -406,6 +406,7 @@ export class MemoryStorage implements StorageAdapter {
       .filter(isLocalOnlyProviderProfile)
       .map((profile) => ({ ...profile }));
 
+    const snapshotByEntity = new Map<SyncEntityName, Map<string, SyncEntityRecord>>();
     for (const entity of SYNC_ENTITY_NAMES) {
       const records = changes[entity] as SyncEntityRecord[] | undefined;
       if (records === undefined) {
@@ -413,23 +414,29 @@ export class MemoryStorage implements StorageAdapter {
       }
       const table = this.#entities[entity] as Map<string, SyncEntityRecord>;
       table.clear();
+      const snapshotMap = new Map<string, SyncEntityRecord>();
+      snapshotByEntity.set(entity, snapshotMap);
       for (const record of records) {
-        table.set(
-          record.id,
-          normalizeSyncEntityRecord(entity, record as SyncEntityRecordMap[typeof entity]),
+        const cloned = normalizeSyncEntityRecord(
+          entity,
+          record as SyncEntityRecordMap[typeof entity],
         );
+        table.set(cloned.id, cloned);
+        snapshotMap.set(cloned.id, cloned);
       }
     }
 
+    const profileSnapshotMap = snapshotByEntity.get("provider_profiles");
     for (const localProfile of preservedLocalProfiles) {
       this.#entities.provider_profiles.set(localProfile.id, localProfile);
+      profileSnapshotMap?.set(localProfile.id, localProfile);
     }
 
     // Overlay pending local_outbox entries that beat (or are absent from) the snapshot,
     // and prune losing outbox entries so stale ops are never uselessly re-pushed.
     for (const [key, entry] of Array.from(this.#outbox.entries())) {
       const table = this.#entities[entry.entity] as Map<string, SyncEntityRecord>;
-      const snapshotRow = table.get(entry.id);
+      const snapshotRow = snapshotByEntity.get(entry.entity)?.get(entry.id);
       if (shouldOverlayOutboxOnSnapshot(entry, snapshotRow, this.#syncMeta.clientId)) {
         table.set(
           entry.id,

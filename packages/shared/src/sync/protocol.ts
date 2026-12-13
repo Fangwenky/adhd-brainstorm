@@ -491,6 +491,14 @@ const FORBIDDEN_OBJECT_KEYS: ReadonlySet<string> = new Set([
   "prototype",
 ]);
 
+function exceedsUserSettingsJsonByteCap(serialized: string): boolean {
+  // Every UTF-16 code unit encodes to at least 1 UTF-8 byte, so `.length` is a safe O(1) lower bound.
+  if (serialized.length > USER_SETTINGS_BOUNDS.maxJsonBytes) {
+    return true;
+  }
+  return utf8Encoder.encode(serialized).byteLength > USER_SETTINGS_BOUNDS.maxJsonBytes;
+}
+
 export function isValidUserSettingsSyncPayload(record: unknown, isTombstone = false): boolean {
   if (!isPlainRecord(record)) {
     return false;
@@ -500,19 +508,34 @@ export function isValidUserSettingsSyncPayload(record: unknown, isTombstone = fa
       return false;
     }
   }
-  if (containsPlaintextSecretField(record)) {
-    return false;
-  }
 
   const hasSettingsJson = "settings_json" in record && record.settings_json !== undefined;
   const hasSettingsObj = "settings" in record && record.settings !== undefined;
 
   if (!hasSettingsJson && !hasSettingsObj) {
-    return isTombstone;
+    return isTombstone && !containsPlaintextSecretField(record);
+  }
+
+  // Enforce the 8 KiB UTF-8 byte cap BEFORE `containsPlaintextSecretField` or `JSON.parse`
+  // to prevent CPU amplification DoS on oversized JSON payloads.
+  if (hasSettingsJson) {
+    if (
+      typeof record.settings_json !== "string" ||
+      exceedsUserSettingsJsonByteCap(record.settings_json)
+    ) {
+      return false;
+    }
+  }
+
+  if (containsPlaintextSecretField(record)) {
+    return false;
   }
 
   if (hasSettingsJson) {
-    if (parseSyncedUserSettingsJson(record.settings_json) === null) {
+    const rawSettingsJson = record.settings_json as string;
+    const isEmptyTombstoneJson =
+      isTombstone && (rawSettingsJson === "{}" || rawSettingsJson === "");
+    if (!isEmptyTombstoneJson && parseSyncedUserSettingsJson(rawSettingsJson) === null) {
       return false;
     }
   }
@@ -522,11 +545,7 @@ export function isValidUserSettingsSyncPayload(record: unknown, isTombstone = fa
     }
     try {
       const serialized = JSON.stringify(record.settings);
-      if (
-        typeof serialized !== "string" ||
-        serialized.length > USER_SETTINGS_BOUNDS.maxJsonBytes ||
-        utf8Encoder.encode(serialized).byteLength > USER_SETTINGS_BOUNDS.maxJsonBytes
-      ) {
+      if (typeof serialized !== "string" || exceedsUserSettingsJsonByteCap(serialized)) {
         return false;
       }
     } catch {

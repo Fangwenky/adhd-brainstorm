@@ -330,9 +330,15 @@ export async function deriveMasterKey(password: string, vaultSalt: string): Prom
   return deriveAesGcmKey(webCrypto, validPassword, saltBytes, ["encrypt", "decrypt"]);
 }
 
+function buildV2AdditionalData(vaultSalt: string): Uint8Array<ArrayBuffer> {
+  return encodeUtf8(`v2:${vaultSalt}`);
+}
+
 /**
  * Encrypts a plaintext API key using the non-extractable AES-256-GCM master `CryptoKey`
  * and a fresh random 12-byte IV, returning a serialized `{ v: 2, salt, iv, ct }` JSON envelope.
+ * Binds `v2:${vaultSalt}` as AES-GCM Additional Authenticated Data (AAD) so envelope version
+ * and salt metadata are cryptographically authenticated against tampering.
  *
  * Security invariant: neither plaintext secrets nor keys are ever included in thrown errors.
  */
@@ -350,7 +356,11 @@ export async function encryptSecretWithMasterKey(
   webCrypto.getRandomValues(iv);
 
   const encryptedBuffer = await webCrypto.subtle.encrypt(
-    { name: "AES-GCM", iv },
+    {
+      name: "AES-GCM",
+      iv,
+      additionalData: buildV2AdditionalData(vaultSalt),
+    },
     validKey,
     encodeUtf8(validPlaintext),
   );
@@ -367,21 +377,43 @@ export async function encryptSecretWithMasterKey(
 
 /**
  * Decrypts a serialized `{ v: 2, salt, iv, ct }` AES-256-GCM envelope using the non-extractable
- * master `CryptoKey`.
+ * master `CryptoKey`. Authenticates `v2:${envelope.salt}` as AES-GCM AAD and, when
+ * `expectedVaultSalt` is provided, rejects mismatched envelope salts before decryption.
  *
  * Security invariant: neither plaintext secrets nor keys are ever included in thrown errors.
  */
 export async function decryptSecretWithMasterKey(
   encryptedJson: string,
   masterKey: CryptoKey,
+  expectedVaultSalt?: string,
 ): Promise<string> {
   const validKey = validateMasterCryptoKey(masterKey, "decrypt");
-  const { iv, ciphertext } = parseAndDecodeSecretEnvelope(encryptedJson, SECRET_VAULT_V2_VERSION);
+  const { envelope, iv, ciphertext } = parseAndDecodeSecretEnvelope(
+    encryptedJson,
+    SECRET_VAULT_V2_VERSION,
+  );
+  if (expectedVaultSalt !== undefined) {
+    decodeVaultSalt(expectedVaultSalt);
+    if (envelope.salt !== expectedVaultSalt) {
+      throw new SecretVaultError(
+        "DECRYPTION_FAILED",
+        "Failed to decrypt v2 secret: envelope vault salt does not match expected vault salt.",
+      );
+    }
+  }
   const webCrypto = requireWebCrypto();
 
   let decryptedBuffer: ArrayBuffer;
   try {
-    decryptedBuffer = await webCrypto.subtle.decrypt({ name: "AES-GCM", iv }, validKey, ciphertext);
+    decryptedBuffer = await webCrypto.subtle.decrypt(
+      {
+        name: "AES-GCM",
+        iv,
+        additionalData: buildV2AdditionalData(envelope.salt),
+      },
+      validKey,
+      ciphertext,
+    );
   } catch {
     throw new SecretVaultError(
       "DECRYPTION_FAILED",
