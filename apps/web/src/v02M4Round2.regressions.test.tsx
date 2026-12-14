@@ -562,9 +562,8 @@ describe("PR #14 Round 2 Regressions: 1 P0 + 11 P1 + Core P2", () => {
     const modelSelect = within(inspector).getByLabelText("卡片模型") as HTMLSelectElement;
     expect(modelSelect.disabled).toBe(true);
 
-    // P1-7b: Toggling isRoot and 要点|完整 during active streaming MUST NOT push transient streaming state into Outbox!
+    // P1-7b: Toggling isRoot during active streaming MUST NOT push transient streaming state into Outbox!
     fireEvent.click(within(inspector).getByRole("switch", { name: "设为根节点" }));
-    fireEvent.click(within(inspector).getByRole("button", { name: "完整" }));
     await new Promise((r) => setTimeout(r, 40));
 
     const outboxDuringStream = await storage.listOutbox();

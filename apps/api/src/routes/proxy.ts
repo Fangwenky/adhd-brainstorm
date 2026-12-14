@@ -198,7 +198,7 @@ export function createProxyRoutes(now: () => number, fetchImpl: typeof fetch) {
       }
     }
 
-    if (!sanitizedHeaders.has("user-agent")) {
+    if (!sanitizedHeaders.get("user-agent")?.trim()) {
       sanitizedHeaders.set("User-Agent", DEFAULT_PROXY_USER_AGENT);
     }
 

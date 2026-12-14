@@ -542,18 +542,11 @@ function normalizeUserSettingsRow(
     if (!isValidSyncedUserSettings(rec.settings)) {
       return { ok: false, error: "Invalid user_settings settings object" };
     }
-    const serialized = JSON.stringify({
-      theme: rec.settings.theme,
-      enablePromptCache: rec.settings.enablePromptCache,
-      defaultNewWorkspaceCardKind: rec.settings.defaultNewWorkspaceCardKind,
-      motionPreference: rec.settings.motionPreference,
-      atlasFloatEnabled: rec.settings.atlasFloatEnabled,
-      defaultProfileId: rec.settings.defaultProfileId,
-    });
-    if (parseSyncedUserSettingsJson(serialized) === null) {
+    const parsed = parseSyncedUserSettingsJson(JSON.stringify(rec.settings));
+    if (parsed === null) {
       return { ok: false, error: "Invalid user_settings settings payload" };
     }
-    settingsJson = serialized;
+    settingsJson = JSON.stringify(parsed);
   } else if (op.deletedAt !== null) {
     settingsJson = existing?.settings_json ?? "{}";
   }

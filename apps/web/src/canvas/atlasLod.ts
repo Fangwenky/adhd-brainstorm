@@ -31,8 +31,8 @@ export const ATLAS_LOD_METRICS = {
   hysteresisUp: 0.72,
   /** Minimum on-screen title height in CSS pixels at every zoom down to 0.28. */
   minTitleScreenPx: 13,
-  /** Base world-unit title font size in card mode. */
-  baseTitleWorldPx: 15,
+  /** Base world-unit title font size in card mode at standard font scale (matches `--doc-title-size`). */
+  baseTitleWorldPx: 16,
   /** Screen-space diameter of the Atlas dot-mode ink dot. */
   dotDiameterScreenPx: 8,
   /** Local dot center inside the document card coordinate box. */
@@ -65,7 +65,9 @@ export interface AtlasLodVisual {
   readonly infoProgress: number;
   /** Solid ink dot fill opacity (`1 - frameProgress`). */
   readonly inkFillOpacity: number;
-  /** Title font size in world units (`max(15, 13 / zoom)`), guaranteeing `>= 13px` on screen. */
+  /** Scaled base title font size in world units (`16 * fontScaleFactor`). */
+  readonly baseTitleWorldPx: number;
+  /** Title font size in world units (`max(16 * fontScaleFactor, 13 / zoom)`), guaranteeing `>= 13px` on screen. */
   readonly titleFontSizeWorldPx: number;
   /** Dot diameter in world units (`8 / zoom`), guaranteeing `8px` on screen. */
   readonly dotDiameterWorldPx: number;
@@ -76,13 +78,24 @@ export interface AtlasLodVisual {
 }
 
 /**
- * Computes world-unit title font size `max(15, 13 / safeZoom)` so on-screen title height
- * is NEVER smaller than `13px` at every zoom level down to `0.28`.
+ * Computes scaled base world-unit title font size (`16 * fontScaleFactor`) matching `--doc-title-size`.
  */
-export function computeAtlasTitleFontSize(zoom: number): number {
+export function computeAtlasBaseTitleWorldPx(fontScale: FontScaleId = "standard"): number {
+  const s = FONT_SCALE_FACTORS[fontScale] ?? FONT_SCALE_FACTORS.standard;
+  return ATLAS_LOD_METRICS.baseTitleWorldPx * s;
+}
+
+/**
+ * Computes world-unit title font size `max(16 * fontScaleFactor, 13 / safeZoom)` so on-screen title
+ * height is NEVER smaller than `13px` at every zoom down to `0.28` and never shrinks abruptly under `large`/`xlarge`.
+ */
+export function computeAtlasTitleFontSize(
+  zoom: number,
+  fontScale: FontScaleId = "standard",
+): number {
   const safeZoom = sanitizeZoom(zoom, 1);
   return Math.max(
-    ATLAS_LOD_METRICS.baseTitleWorldPx,
+    computeAtlasBaseTitleWorldPx(fontScale),
     ATLAS_LOD_METRICS.minTitleScreenPx / safeZoom,
   );
 }
@@ -92,11 +105,15 @@ export function computeAtlasTitleFontSize(zoom: number): number {
  * - Zooming in: frame emerges first (`frameProgress`), then summary & meta fade in (`infoProgress`).
  * - Zooming out: reverses smoothly with zero threshold flicker.
  */
-export function computeAtlasLodVisual(zoom: number): AtlasLodVisual {
+export function computeAtlasLodVisual(
+  zoom: number,
+  fontScale: FontScaleId = "standard",
+): AtlasLodVisual {
   const safeZoom = sanitizeZoom(zoom, 1);
   const t = smoothstep(ATLAS_LOD_METRICS.dotMaxZoom, ATLAS_LOD_METRICS.cardMinZoom, safeZoom);
   const frameProgress = smoothstep(0, 0.5, t);
   const infoProgress = smoothstep(0.5, 1, t);
+  const baseTitleWorldPx = computeAtlasBaseTitleWorldPx(fontScale);
 
   return {
     zoom: safeZoom,
@@ -104,7 +121,8 @@ export function computeAtlasLodVisual(zoom: number): AtlasLodVisual {
     frameProgress,
     infoProgress,
     inkFillOpacity: 1 - frameProgress,
-    titleFontSizeWorldPx: computeAtlasTitleFontSize(safeZoom),
+    baseTitleWorldPx,
+    titleFontSizeWorldPx: Math.max(baseTitleWorldPx, ATLAS_LOD_METRICS.minTitleScreenPx / safeZoom),
     dotDiameterWorldPx: ATLAS_LOD_METRICS.dotDiameterScreenPx / safeZoom,
     isPureDot: safeZoom < ATLAS_LOD_METRICS.dotMaxZoom,
     isFullCard: safeZoom >= ATLAS_LOD_METRICS.cardMinZoom,
@@ -274,6 +292,7 @@ export interface RouteAtlasEdgesOptions {
   readonly draggingCardId?: string | null;
   readonly preserveSidesHysteresis?: boolean;
   readonly cache?: EdgeRoutingCache;
+  readonly fontScale?: FontScaleId;
 }
 
 /**
@@ -286,7 +305,7 @@ export function routeAtlasEdgesWithObstacles(options: RouteAtlasEdgesOptions): {
   readonly layoutsById: Map<string, AtlasCardMorphLayout>;
   readonly labelObstacles: RectBox[];
 } {
-  const visual = computeAtlasLodVisual(options.camera.zoom);
+  const visual = computeAtlasLodVisual(options.camera.zoom, options.fontScale);
   const layoutsById = new Map<string, AtlasCardMorphLayout>();
   const cardsById = new Map<string, RectBox>();
   const labelObstacles: RectBox[] = [];

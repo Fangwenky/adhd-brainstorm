@@ -538,7 +538,31 @@ describe("SSRF validator & stateless streaming proxy (/api/proxy/stream)", () =>
     );
     expect(customUaRes.status).toBe(200);
 
-    expect(seenUserAgents).toEqual(["adhd-brainstorm/0.3.2", "custom-client/9.9"]);
+    // 3. Whitespace-only User-Agent -> falls back to default adhd-brainstorm/0.3.2
+    const blankUaRes = await app.request(
+      "https://worker.example/api/proxy/stream",
+      {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({
+          targetUrl: "https://api.openai.com/v1/chat/completions",
+          method: "POST",
+          headers: {
+            authorization: "Bearer sk-test",
+            "User-Agent": "   \t  ",
+          },
+          body: { ping: true },
+        }),
+      },
+      env,
+    );
+    expect(blankUaRes.status).toBe(200);
+
+    expect(seenUserAgents).toEqual([
+      "adhd-brainstorm/0.3.2",
+      "custom-client/9.9",
+      "adhd-brainstorm/0.3.2",
+    ]);
   });
 
   it("retries upstream HTTP 520 at most once, cancels first body, respects abort, and still blocks 3xx on retry", async () => {

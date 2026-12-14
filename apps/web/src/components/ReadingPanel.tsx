@@ -19,6 +19,7 @@ export interface ReadingPanelProps {
   readonly onJumpToNode: (nodeId: string) => void;
   readonly onHighlightEdge: (targetNodeId: string | null) => void;
   readonly onToggleTaskStatus?: (nodeId: string, taskId: string) => void;
+  readonly onClearSelection?: () => void;
   readonly onSubmitFollowUp: (sourceNodeId: string, prompt: string) => void;
 }
 
@@ -130,6 +131,7 @@ export const ReadingPanel = memo(function ReadingPanel({
   onJumpToNode,
   onHighlightEdge,
   onToggleTaskStatus,
+  onClearSelection,
   onSubmitFollowUp,
 }: ReadingPanelProps) {
   const [menuOpen, setMenuOpen] = useState(false);
@@ -143,13 +145,14 @@ export const ReadingPanel = memo(function ReadingPanel({
   const copyTimerRef = useRef<number | null>(null);
   const mountedRef = useRef(true);
   const pinnedToBottomRef = useRef(false);
+  const followUpTextRef = useRef("");
+  const prevNodeIdRef = useRef<string | null>(null);
+  const prevIsStreamingRef = useRef(false);
 
   const nodeId = node?.id ?? null;
   const isStreaming =
     node?.kind === "ai_branch" &&
     (node.aiMeta.status === "streaming" || node.aiMeta.status === "queued");
-  const isStreamingRef = useRef(isStreaming);
-  isStreamingRef.current = isStreaming;
   const nodeContent = node?.content ?? "";
 
   useEffect(() => {
@@ -168,19 +171,41 @@ export const ReadingPanel = memo(function ReadingPanel({
     void nodeId;
     setMenuOpen(false);
     setThinkingExpanded(false);
+    followUpTextRef.current = "";
     setFollowUpText("");
     setCopied(false);
+  }, [nodeId]);
+
+  // Synchronously position scroll on card switch and re-pin to bottom when same card restarts streaming (retry/resend)
+  useLayoutEffect(() => {
     const bodyEl = bodyRef.current;
-    if (bodyEl) {
-      if (isStreamingRef.current) {
+    const nodeChanged = prevNodeIdRef.current !== nodeId;
+    const enteredStreaming = !prevIsStreamingRef.current && isStreaming;
+    prevNodeIdRef.current = nodeId;
+    prevIsStreamingRef.current = isStreaming;
+
+    if (nodeChanged) {
+      if (isStreaming) {
         pinnedToBottomRef.current = true;
-        bodyEl.scrollTop = bodyEl.scrollHeight;
+        if (bodyEl) {
+          bodyEl.scrollTop = bodyEl.scrollHeight;
+        }
       } else {
         pinnedToBottomRef.current = false;
-        bodyEl.scrollTop = 0;
+        if (bodyEl) {
+          bodyEl.scrollTop = 0;
+        }
+      }
+      return;
+    }
+
+    if (enteredStreaming) {
+      pinnedToBottomRef.current = true;
+      if (bodyEl) {
+        bodyEl.scrollTop = bodyEl.scrollHeight;
       }
     }
-  }, [nodeId]);
+  }, [nodeId, isStreaming]);
 
   // Streaming auto-scroll: follow new chunks ONLY when user is within <= 24px of bottom
   useLayoutEffect(() => {
@@ -253,7 +278,8 @@ export const ReadingPanel = memo(function ReadingPanel({
     }
     const distFromBottom = bodyEl.scrollHeight - bodyEl.scrollTop - bodyEl.clientHeight;
     pinnedToBottomRef.current = distFromBottom <= 24;
-  }, []);
+    onClearSelection?.();
+  }, [onClearSelection]);
 
   const handleCopyMarkdown = useCallback(async () => {
     if (!node) {
@@ -283,16 +309,18 @@ export const ReadingPanel = memo(function ReadingPanel({
   }, [node]);
 
   const handleSubmit = useCallback(() => {
-    if (!node) {
+    if (!node || isStreaming) {
       return;
     }
-    const trimmed = followUpText.trim();
+    const trimmed = followUpTextRef.current.trim();
     if (trimmed.length === 0) {
       return;
     }
-    onSubmitFollowUp(node.id, trimmed);
+    // Synchronously consume draft before dispatching so rapid double-clicks / repeat Enter cannot duplicate branches.
+    followUpTextRef.current = "";
     setFollowUpText("");
-  }, [followUpText, node, onSubmitFollowUp]);
+    onSubmitFollowUp(node.id, trimmed);
+  }, [isStreaming, node, onSubmitFollowUp]);
 
   if (!node) {
     return null;
@@ -300,7 +328,11 @@ export const ReadingPanel = memo(function ReadingPanel({
 
   const title = getReadingPanelTitle(node);
   const metaLine = getReadingPanelMeta(node);
-  const placeholder = node.kind === "ai_branch" ? "追问这条回答…" : "基于这张卡片追问…";
+  const placeholder = isStreaming
+    ? "回答生成中…"
+    : node.kind === "ai_branch"
+      ? "追问这条回答…"
+      : "基于这张卡片追问…";
 
   return (
     <aside
@@ -570,10 +602,14 @@ export const ReadingPanel = memo(function ReadingPanel({
             aria-label="追问输入框"
             data-reading-followup-input="true"
             placeholder={placeholder}
+            disabled={isStreaming}
             value={followUpText}
-            onChange={(e) => setFollowUpText(e.target.value)}
+            onChange={(e) => {
+              followUpTextRef.current = e.target.value;
+              setFollowUpText(e.target.value);
+            }}
             onKeyDown={(e) => {
-              if (isImeComposingEvent(e)) {
+              if (isStreaming || e.repeat || isImeComposingEvent(e)) {
                 return;
               }
               if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
@@ -586,7 +622,7 @@ export const ReadingPanel = memo(function ReadingPanel({
             type="button"
             className="reading-panel__send-btn"
             aria-label="发送追问"
-            disabled={followUpText.trim().length === 0}
+            disabled={isStreaming || followUpText.trim().length === 0}
             onClick={handleSubmit}
           >
             ⌘↵

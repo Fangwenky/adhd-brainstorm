@@ -84,7 +84,11 @@ describe("atlasLod: 3-zone continuous morph, hysteresis, title readability & dot
 
     // At zoom = 0.28: 13 / 0.28 = 46.428...
     expect(computeAtlasTitleFontSize(0.28)).toBeCloseTo(13 / 0.28, 5);
-    expect(computeAtlasTitleFontSize(1.0)).toBe(15);
+    expect(computeAtlasTitleFontSize(1.0)).toBe(16);
+    // Under xlarge font scale (1.22), base world title size is 16 * 1.22 = 19.52 (no shrink jump at 0.85 zoom)
+    expect(computeAtlasTitleFontSize(1.0, "xlarge")).toBeCloseTo(16 * 1.22, 5);
+    expect(computeAtlasTitleFontSize(0.85, "xlarge")).toBeCloseTo(16 * 1.22, 5);
+    expect(computeAtlasLodVisual(0.85, "xlarge").titleFontSizeWorldPx).toBeCloseTo(16 * 1.22, 5);
   });
 
   it("routes dot-mode edges around ALL workspace title label bounding boxes (including source & target own titles)", () => {

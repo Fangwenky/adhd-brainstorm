@@ -67,13 +67,18 @@ export type ModelConnectionTestResult =
 
 function maskSingleSecretValue(secret: string): string {
   const trimmed = secret.trim();
-  if (/^sk-/i.test(trimmed) && trimmed.length >= 7) {
+  if (/^sk-/i.test(trimmed) && trimmed.length >= 11) {
     return `sk-…${trimmed.slice(-4)}`;
   }
   return "[REDACTED]";
 }
 
-const GENERIC_SK_KEY_RE = /\bsk-[A-Za-z0-9_-]{4,}\b/g;
+const GENERIC_SK_KEY_RE = /\bsk-[A-Za-z0-9_-]{4,}\b/gi;
+const SENSITIVE_QUERY_PARAM_RE =
+  /^(?:api[_-]?key|key|token|access[_-]?token|auth|secret|password|passwd|pwd)$/i;
+const RAW_URL_CREDENTIALS_RE = /((?:[a-z][a-z0-9+.-]*:)?\/\/)[^/@\r\n]+@/gi;
+const RAW_URL_SENSITIVE_QUERY_RE =
+  /([?&])(api[_-]?key|key|token|access[_-]?token|auth|secret|password|passwd|pwd)=([^&#\s]*)/gi;
 
 /**
  * Masks all known API keys and any echoed `sk-*` keys in error payloads / clipboard details:
@@ -118,15 +123,68 @@ export function maskApiKeyInText(
     out = out.split(token).join(masked);
   }
 
-  // Catch any echoed `sk-*` key variants that differ slightly from the exact raw input.
+  // Catch any echoed `sk-*` key variants (case-insensitive) that differ from the exact raw input.
   out = out.replace(GENERIC_SK_KEY_RE, (match) => {
-    if (match.length >= 7) {
+    if (match.length >= 11) {
       return `sk-…${match.slice(-4)}`;
     }
-    return "sk-…";
+    return "[REDACTED]";
   });
 
   return out;
+}
+
+function extractUrlEmbeddedSecrets(rawUrl: string): string[] {
+  const extracted: string[] = [];
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.password) {
+      extracted.push(parsed.password);
+    }
+    for (const [k, v] of parsed.searchParams.entries()) {
+      if (SENSITIVE_QUERY_PARAM_RE.test(k) && v.trim().length > 0) {
+        extracted.push(v);
+      }
+    }
+  } catch {
+    // Handled by raw regex fallback in sanitizeDisplayUrl.
+  }
+  return extracted;
+}
+
+/**
+ * Strips `user:pass@` URL credentials, redacts sensitive query parameters (`key`, `api_key`, etc.),
+ * and masks any known or `sk-*` secrets across both valid and malformed URL strings.
+ */
+export function sanitizeDisplayUrl(
+  rawUrl: string,
+  secrets: readonly (string | null | undefined)[] = [],
+): string {
+  let sanitized: string;
+  try {
+    const parsed = new URL(rawUrl);
+    parsed.username = "";
+    parsed.password = "";
+    const entries = Array.from(parsed.searchParams.entries());
+    const hasSensitiveParam = entries.some(([k]) => SENSITIVE_QUERY_PARAM_RE.test(k));
+    if (hasSensitiveParam) {
+      const query = entries
+        .map(([k, v]) =>
+          SENSITIVE_QUERY_PARAM_RE.test(k)
+            ? `${encodeURIComponent(k)}=[REDACTED]`
+            : `${encodeURIComponent(k)}=${encodeURIComponent(v)}`,
+        )
+        .join("&");
+      sanitized = `${parsed.origin}${parsed.pathname}${query ? `?${query}` : ""}${parsed.hash}`;
+    } else {
+      sanitized = parsed.toString();
+    }
+  } catch {
+    sanitized = rawUrl
+      .replace(RAW_URL_CREDENTIALS_RE, "$1")
+      .replace(RAW_URL_SENSITIVE_QUERY_RE, "$1$2=[REDACTED]");
+  }
+  return maskApiKeyInText(sanitized, secrets);
 }
 
 function truncateUtf16Safe(text: string, maxChars: number): string {
@@ -155,9 +213,9 @@ export function extractTargetHostname(
           : DEFAULT_OPENAI_BASE_URL;
   const normalized = normalizeBaseUrl(rawBaseUrl, fallback);
   try {
-    return new URL(normalized).host || normalized;
+    return new URL(normalized).host || sanitizeDisplayUrl(normalized);
   } catch {
-    return normalized;
+    return sanitizeDisplayUrl(normalized);
   }
 }
 
@@ -337,8 +395,8 @@ export async function testModelConnection(
   const timeoutMs = input.timeoutMs ?? MODEL_TEST_TIMEOUT_MS;
   const timeoutSec = Math.max(1, Math.round(timeoutMs / 1000));
   const probe = buildModelProbeRequest(input);
-  const secrets = [input.apiKey, input.authToken];
-  const maskedTargetUrl = maskApiKeyInText(probe.targetUrl, secrets);
+  const secrets = [input.apiKey, input.authToken, ...extractUrlEmbeddedSecrets(probe.targetUrl)];
+  const maskedTargetUrl = sanitizeDisplayUrl(probe.targetUrl, secrets);
 
   if (input.signal?.aborted) {
     return { status: "aborted" };
@@ -353,8 +411,10 @@ export async function testModelConnection(
   input.signal?.addEventListener("abort", onExternalAbort, { once: true });
 
   const timeoutHandle = setTimeout(() => {
-    timedOut = true;
-    controller.abort();
+    if (!input.signal?.aborted) {
+      timedOut = true;
+      controller.abort();
+    }
   }, timeoutMs);
 
   const startedAt = performance.now();
@@ -440,10 +500,13 @@ export async function testModelConnection(
         });
       }
     } catch (err) {
+      if (input.signal?.aborted) {
+        return { status: "aborted" };
+      }
       if (timedOut) {
         return makeTimeoutResult();
       }
-      if (input.signal?.aborted || isAbortLikeError(err, controller.signal)) {
+      if (isAbortLikeError(err, controller.signal)) {
         return { status: "aborted" };
       }
 
@@ -480,10 +543,13 @@ export async function testModelConnection(
           fetchImpl,
         );
       } catch (fallbackErr) {
+        if (input.signal?.aborted) {
+          return { status: "aborted" };
+        }
         if (timedOut) {
           return makeTimeoutResult();
         }
-        if (input.signal?.aborted || isAbortLikeError(fallbackErr, controller.signal)) {
+        if (isAbortLikeError(fallbackErr, controller.signal)) {
           return { status: "aborted" };
         }
         const msg = fallbackErr instanceof Error ? fallbackErr.message : String(fallbackErr);
@@ -491,13 +557,13 @@ export async function testModelConnection(
       }
     }
 
-    if (timedOut) {
-      await response.body?.cancel().catch(() => {});
-      return makeTimeoutResult();
-    }
     if (input.signal?.aborted) {
       await response.body?.cancel().catch(() => {});
       return { status: "aborted" };
+    }
+    if (timedOut) {
+      await response.body?.cancel().catch(() => {});
+      return makeTimeoutResult();
     }
 
     const usedProxy = path !== "direct";
@@ -508,21 +574,24 @@ export async function testModelConnection(
       } catch {
         rawText = "";
       }
-      if (timedOut) {
-        return makeTimeoutResult();
-      }
       if (input.signal?.aborted) {
         return { status: "aborted" };
+      }
+      if (timedOut) {
+        return makeTimeoutResult();
       }
       return makeFailedResult(rawText, response.status);
     }
 
-    if (usedProxy) {
-      const contentType = response.headers.get("content-type")?.toLowerCase() ?? "";
-      if (contentType.includes("text/html")) {
-        await response.body?.cancel().catch(() => {});
-        return makeFailedResult("代理返回了 HTML 页面，请检查代理地址配置", response.status);
-      }
+    const contentType = response.headers.get("content-type")?.toLowerCase() ?? "";
+    if (contentType.includes("text/html") || contentType.includes("application/xhtml+xml")) {
+      await response.body?.cancel().catch(() => {});
+      return makeFailedResult(
+        usedProxy
+          ? "代理返回了 HTML 页面，请检查代理地址配置"
+          : "接口返回了 HTML 页面，请检查 Base URL 配置",
+        response.status,
+      );
     }
 
     await response.body?.cancel().catch(() => {});

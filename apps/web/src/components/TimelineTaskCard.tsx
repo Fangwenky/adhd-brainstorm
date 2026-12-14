@@ -274,6 +274,7 @@ export const TimelineTaskCard = memo(function TimelineTaskCard({
     if (!trimmed || !onAddTask) {
       return;
     }
+    const willExceedCanvasCap = !editing && node.timeline.items.length >= 8;
     const parsedStart = Number.parseFloat(newStartRatio);
     const parsedEnd = Number.parseFloat(newEndRatio);
     onAddTask(node.id, {
@@ -286,6 +287,9 @@ export const TimelineTaskCard = memo(function TimelineTaskCard({
     setNewEndRatio("0.6");
     setAddingTask(false);
     onFocusChange?.(node.id, false);
+    if (willExceedCanvasCap && !readingOpen) {
+      onOpenReading?.(node.id);
+    }
   };
 
   const isItemsTruncated = !editing && node.timeline.items.length > 8;

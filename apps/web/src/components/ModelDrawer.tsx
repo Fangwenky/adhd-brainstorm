@@ -363,20 +363,47 @@ export function ModelSettingsContent({
       ctrl.abort();
     }
     rowTestAbortsRef.current.clear();
-    for (const timer of rowSettleTimersRef.current.values()) {
+    for (const [id, timer] of rowSettleTimersRef.current.entries()) {
+      rowTestGensRef.current.set(id, (rowTestGensRef.current.get(id) ?? 0) + 1);
       window.clearTimeout(timer);
     }
     rowSettleTimersRef.current.clear();
   }, []);
 
+  const clearRowTest = useCallback((profileId: string, removeState: boolean) => {
+    rowTestGensRef.current.set(profileId, (rowTestGensRef.current.get(profileId) ?? 0) + 1);
+    const abortCtrl = rowTestAbortsRef.current.get(profileId);
+    if (abortCtrl) {
+      abortCtrl.abort();
+      rowTestAbortsRef.current.delete(profileId);
+    }
+    const timer = rowSettleTimersRef.current.get(profileId);
+    if (timer !== undefined) {
+      window.clearTimeout(timer);
+      rowSettleTimersRef.current.delete(profileId);
+    }
+    if (removeState) {
+      setRowTestStates((prev) => {
+        if (!(profileId in prev)) return prev;
+        const next = { ...prev };
+        delete next[profileId];
+        return next;
+      });
+    }
+  }, []);
+
   const markFormFieldModified = useCallback(() => {
+    if (formTestAbortRef.current) {
+      formTestGenRef.current += 1;
+      formTestAbortRef.current.abort();
+      formTestAbortRef.current = null;
+    }
+    if (formSettleTimerRef.current !== null) {
+      window.clearTimeout(formSettleTimerRef.current);
+      formSettleTimerRef.current = null;
+    }
     setFormTestState((prev) => {
       if (prev.phase === "testing") {
-        formTestGenRef.current += 1;
-        if (formTestAbortRef.current) {
-          formTestAbortRef.current.abort();
-          formTestAbortRef.current = null;
-        }
         return { phase: "idle" };
       }
       if (prev.phase === "result" && !prev.stale) {
@@ -725,6 +752,9 @@ export function ModelSettingsContent({
       if (!result.ok) {
         setFormError(result.error ?? "保存模型配置失败");
       } else {
+        if (editingId) {
+          clearRowTest(editingId, true);
+        }
         setFormSuccess(editingId ? "模型配置已更新" : "模型配置已保存");
         resetForm(adapterKind);
       }
@@ -755,11 +785,7 @@ export function ModelSettingsContent({
     setOpenRowMenuId(null);
     setFormError(null);
     setFormSuccess(null);
-    const abortCtrl = rowTestAbortsRef.current.get(profileId);
-    if (abortCtrl) {
-      abortCtrl.abort();
-      rowTestAbortsRef.current.delete(profileId);
-    }
+    clearRowTest(profileId, false);
     try {
       await onDeleteProfile(profileId);
       setRowTestStates((prev) => {

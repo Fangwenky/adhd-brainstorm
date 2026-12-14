@@ -65,6 +65,7 @@ export {
   type ModelConnectionTestResult,
   type ModelTestAdapterKind,
   maskApiKeyInText,
+  sanitizeDisplayUrl,
   type TestModelConnectionInput,
   testModelConnection,
 } from "./testConnection.js";

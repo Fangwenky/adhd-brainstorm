@@ -134,6 +134,7 @@ export class PhysicsEngine {
   // Near-view stability guardrails
   private frozenIds = new Set<string>();
   private frozenCooldownUntilMs = new Map<string, number>();
+  private explicitAvoidanceIds = new Set<string>();
   private hasActiveSelection = false;
   private selectionClearedAtMs: number | null = null;
   private pendingAvoidanceQueue: AvoidanceRequest[] = [];
@@ -282,6 +283,11 @@ export class PhysicsEngine {
       }
     }
     this.nodes = nextNodes;
+    for (const id of this.explicitAvoidanceIds) {
+      if (!nextNodes.has(id)) {
+        this.explicitAvoidanceIds.delete(id);
+      }
+    }
     this.edges = edges.map((e) => ({
       sourceId: e.sourceId,
       targetId: e.targetId,
@@ -313,6 +319,7 @@ export class PhysicsEngine {
   beginDrag(nodeId: string): void {
     const node = this.nodes.get(nodeId);
     if (node) {
+      this.explicitAvoidanceIds.delete(nodeId);
       this.draggedNodeId = nodeId;
       this.dragStartState = {
         baseX: node.baseX,
@@ -343,6 +350,7 @@ export class PhysicsEngine {
       node.avoidTargetX = worldX;
       node.avoidTargetY = worldY;
       node.avoiding = false;
+      this.explicitAvoidanceIds.delete(nodeId);
     }
   }
 
@@ -561,6 +569,27 @@ export class PhysicsEngine {
       this.hasActiveSelection = false;
       this.selectionClearedAtMs = safeNow;
     }
+  }
+
+  /**
+   * Arms an explicit critically damped avoidance glide for `nodeId` toward `(targetX, targetY)`.
+   * Unfreezes the node and guards the glide against passive reading-card re-freezes until settled.
+   */
+  startAvoidance(nodeId: string, targetX: number, targetY: number): boolean {
+    const node = this.nodes.get(nodeId);
+    if (!node || !Number.isFinite(targetX) || !Number.isFinite(targetY)) {
+      return false;
+    }
+    if (this.draggedNodeId === nodeId) {
+      return false;
+    }
+    this.frozenIds.delete(nodeId);
+    this.frozenCooldownUntilMs.delete(nodeId);
+    this.explicitAvoidanceIds.add(nodeId);
+    node.avoidTargetX = targetX;
+    node.avoidTargetY = targetY;
+    node.avoiding = true;
+    return true;
   }
 
   /**
@@ -855,7 +884,12 @@ export class PhysicsEngine {
       if (!node.avoiding) {
         continue;
       }
-      if (this.isNodeFrozen(node.id, nowMs)) {
+      if (node.id === this.draggedNodeId) {
+        node.avoiding = false;
+        this.explicitAvoidanceIds.delete(node.id);
+        continue;
+      }
+      if (this.isNodeFrozen(node.id, nowMs) && !this.explicitAvoidanceIds.has(node.id)) {
         // Never continue moving a card if it entered the frozen set!
         node.avoiding = false;
         node.vx = 0;
@@ -879,6 +913,7 @@ export class PhysicsEngine {
         node.vx = 0;
         node.vy = 0;
         node.avoiding = false;
+        this.explicitAvoidanceIds.delete(node.id);
         settled.push({ id: node.id, x: node.hx, y: node.hy });
         continue;
       }
@@ -912,6 +947,7 @@ export class PhysicsEngine {
         node.vx = 0;
         node.vy = 0;
         node.avoiding = false;
+        this.explicitAvoidanceIds.delete(node.id);
         settled.push({ id: node.id, x: node.hx, y: node.hy });
       }
     }

@@ -237,7 +237,6 @@ const DEFAULT_LAB_PARAMS: LabTuningParams = {
 
 const VIEWPORT_BUFFER_PX = 260;
 const EMPTY_ANCHORS: readonly AnchorLinkTarget[] = [];
-const DEFAULT_DOC_CARD_WIDTH = 180;
 const DEFAULT_DOC_CARD_HEIGHT = 64;
 const ATLAS_MIN_CARD_GAP_PX = 48;
 const MAX_UNDO_STACK_DEPTH = 20;
@@ -1189,6 +1188,8 @@ export function SpatialApp({
   const wsLodStateRef = useRef<WorkspaceLodState>("full");
   const lastWorldZoomRef = useRef<number>(1);
   const triggerPulseNodeRef = useRef<((nodeId: string) => void) | null>(null);
+  const closeReadingPanelRef = useRef<(() => void) | null>(null);
+  const clearActiveSelectionRef = useRef<((nowMs?: number) => void) | null>(null);
   const editingAtlasSummaryIdRef = useRef(editingAtlasSummaryId);
   editingAtlasSummaryIdRef.current = editingAtlasSummaryId;
   const atlasSummaryDraftRef = useRef(atlasSummaryDraft);
@@ -1759,6 +1760,20 @@ export function SpatialApp({
         ) {
           selectedNodeIdRef.current = null;
           setSelectedNodeId(null);
+        }
+        if (
+          readingNodeIdRef.current !== null &&
+          !activeNodes.some((n) => n.id === readingNodeIdRef.current)
+        ) {
+          closeReadingPanelRef.current?.();
+          window.getSelection()?.removeAllRanges();
+          clearActiveSelectionRef.current?.(performance.now());
+        } else if (
+          activeSelectionRef.current !== null &&
+          !activeNodes.some((n) => n.id === activeSelectionRef.current?.sourceNodeId)
+        ) {
+          window.getSelection()?.removeAllRanges();
+          clearActiveSelectionRef.current?.(performance.now());
         }
         if (
           edgeLinkRef.current?.board === "workspace" &&
@@ -2492,7 +2507,7 @@ export function SpatialApp({
   // Compute screen-space RectBox arrays without any DOM layout reads (strictly cached sizes + continuous Atlas LOD)
   const getAtlasCardRects = useCallback((includeDrift = true): RectBox[] => {
     const cam = atlasCamRef.current;
-    const visual = computeAtlasLodVisual(cam.zoom);
+    const visual = computeAtlasLodVisual(cam.zoom, fontScaleRef.current);
     const { minWidth } = computeAtlasDocWidthBounds(fontScaleRef.current);
     const rects: RectBox[] = [];
     for (const ws of workspacesRef.current) {
@@ -3473,6 +3488,7 @@ export function SpatialApp({
     },
     [syncFrozenCards],
   );
+  clearActiveSelectionRef.current = clearActiveSelection;
 
   const syncVisibleNodeIds = useCallback(() => {
     const wsId = activeWorkspaceIdRef.current;
@@ -3754,6 +3770,7 @@ export function SpatialApp({
             pNode.hy = nextY;
             pNode.py = nextY;
             pNode.vy = 0;
+            pNode.avoidTargetY = nextY;
             pNode.avoiding = false;
           }
           const el = cardElementsRef.current.get(node.id);
@@ -3788,26 +3805,45 @@ export function SpatialApp({
           );
         }
       } else {
-        let triggeredPhysics = false;
         const fallbackNodes: CanvasNode[] = [];
         const movedStamp = Date.now();
+        const canAnimatePhysics = wsPhysicsRef.current.getMode() === "workspace_near_mid";
         for (const [nodeId, nextY] of movedYById.entries()) {
-          const pNode = wsPhysicsRef.current.getNode(nodeId);
-          if (pNode) {
-            pNode.baseY = nextY;
-            pNode.hy = nextY;
-            pNode.avoiding = true;
-            triggeredPhysics = true;
-          } else {
-            const existing = bundle.nodes.find((n) => n.id === nodeId);
-            if (existing) {
-              fallbackNodes.push({ ...existing, y: nextY, updatedAt: movedStamp });
+          const pNode = canAnimatePhysics ? wsPhysicsRef.current.getNode(nodeId) : undefined;
+          if (pNode && wsPhysicsRef.current.startAvoidance(nodeId, pNode.baseX, nextY)) {
+            continue;
+          }
+          const existing = bundle.nodes.find((n) => n.id === nodeId);
+          if (existing) {
+            fallbackNodes.push({ ...existing, y: nextY, updatedAt: movedStamp });
+            const rawPhysicsNode = wsPhysicsRef.current.getNode(nodeId);
+            if (rawPhysicsNode) {
+              rawPhysicsNode.baseY = nextY;
+              rawPhysicsNode.hy = nextY;
+              rawPhysicsNode.py = nextY;
+              rawPhysicsNode.vy = 0;
+              rawPhysicsNode.avoidTargetY = nextY;
+              rawPhysicsNode.avoiding = false;
+            }
+            const el = cardElementsRef.current.get(nodeId);
+            if (el) {
+              el.style.top = `${nextY}px`;
             }
           }
         }
-        if (!triggeredPhysics && fallbackNodes.length > 0) {
+        if (fallbackNodes.length > 0) {
           const fallbackById = new Map(fallbackNodes.map((n) => [n.id, n.y]));
           localMutationSeqRef.current += 1;
+          workspaceContentRef.current = {
+            ...workspaceContentRef.current,
+            [wsId]: {
+              ...bundle,
+              nodes: bundle.nodes.map((n) => {
+                const y = fallbackById.get(n.id);
+                return y !== undefined ? { ...n, y, updatedAt: movedStamp } : n;
+              }),
+            },
+          };
           setWorkspaceContent((prev) => {
             const cur = prev[wsId];
             if (!cur) return prev;
@@ -4777,7 +4813,8 @@ export function SpatialApp({
             }
           });
         }
-        const atlasLodVisual = computeAtlasLodVisual(atlasZoomNow);
+        const atlasLodVisual = computeAtlasLodVisual(atlasZoomNow, fontScaleRef.current);
+        const { minWidth: fallbackDocWidth } = computeAtlasDocWidthBounds(fontScaleRef.current);
         // P1-1: Strictly driven by hysteresis state `nextAtlasMode === "dot"` (NEVER `frameProgress < 0.5`)!
         const isDotModeInteractive = nextAtlasMode === "dot";
         const atlasLabelObstacles: RectBox[] = [];
@@ -4791,7 +4828,7 @@ export function SpatialApp({
           if (!el) continue;
 
           const size = docCardSizesRef.current.get(ws.id);
-          const baseW = size?.width ?? DEFAULT_DOC_CARD_WIDTH;
+          const baseW = size?.width ?? fallbackDocWidth;
           const baseH = size?.height ?? estimateDocCardHeight(ws.summary);
           const cardW = baseW * atlasZoomNow;
           const cardH = baseH * atlasZoomNow;
@@ -4885,7 +4922,7 @@ export function SpatialApp({
           }
           if (titleEl) {
             titleEl.style.fontSize =
-              morph.titleFontSizeWorldPx > ATLAS_LOD_METRICS.baseTitleWorldPx + 0.01
+              morph.titleFontSizeWorldPx > atlasLodVisual.baseTitleWorldPx + 0.01
                 ? `${morph.titleFontSizeWorldPx.toFixed(2)}px`
                 : "";
             if (isDotModeInteractive) {
@@ -5090,6 +5127,27 @@ export function SpatialApp({
             }
             if (movedNodesToPersist.length > 0) {
               localMutationSeqRef.current += 1;
+              for (const moved of movedNodesToPersist) {
+                const el = cardElementsRef.current.get(moved.id);
+                if (el) {
+                  el.style.left = `${moved.x}px`;
+                  el.style.top = `${moved.y}px`;
+                }
+              }
+              workspaceContentRef.current = {
+                ...workspaceContentRef.current,
+                [wsId]: {
+                  ...curBundle,
+                  nodes: curBundle.nodes.map((node) => {
+                    const s = settledById.get(node.id);
+                    if (!s) return node;
+                    if (Math.abs(node.x - s.x) < 0.01 && Math.abs(node.y - s.y) < 0.01) {
+                      return node;
+                    }
+                    return { ...node, x: s.x, y: s.y, updatedAt: movedStamp };
+                  }),
+                },
+              };
               setWorkspaceContent((prev) => {
                 const targetBundle = prev[wsId];
                 if (!targetBundle) return prev;
@@ -6123,8 +6181,9 @@ export function SpatialApp({
 
       const targetWs = workspacesRef.current.find((ws) => ws.id === drag.workspaceId);
       if (targetWs) {
+        const { minWidth: fallbackDocWidth } = computeAtlasDocWidthBounds(fontScaleRef.current);
         const size = docCardSizesRef.current.get(targetWs.id);
-        const w = size?.width ?? DEFAULT_DOC_CARD_WIDTH;
+        const w = size?.width ?? fallbackDocWidth;
         const h = size?.height ?? estimateDocCardHeight(targetWs.summary);
         const others = workspacesRef.current.map((ws) => {
           const s = docCardSizesRef.current.get(ws.id);
@@ -6132,7 +6191,7 @@ export function SpatialApp({
             id: ws.id,
             x: ws.x,
             y: ws.y,
-            w: s?.width ?? DEFAULT_DOC_CARD_WIDTH,
+            w: s?.width ?? fallbackDocWidth,
             h: s?.height ?? estimateDocCardHeight(ws.summary),
           };
         });
@@ -6780,6 +6839,7 @@ export function SpatialApp({
       clearActiveSelection(performance.now());
     }
   }, [clearActiveSelection]);
+  closeReadingPanelRef.current = closeReadingPanel;
 
   const flyCameraToCardLeftOfReadingPanel = useCallback(
     (nodeId: string, pulse = false) => {
@@ -7764,6 +7824,7 @@ export function SpatialApp({
             });
           }
           void persistNodeToStorage(timelineNodeToPersist);
+          triggerPulseNodeRef.current?.(timelineNodeToPersist.id);
         }
       }
 
@@ -8124,36 +8185,47 @@ export function SpatialApp({
         }
       }
 
-      // ReadingPanel body scrolling via ArrowUp / ArrowDown / PageUp / PageDown when focus is outside inputs
+      // ReadingPanel open: intercept ArrowLeft/ArrowRight so cards behind panel never nudge,
+      // and scroll ReadingPanel body via ArrowUp / ArrowDown / PageUp / PageDown when focus is outside inputs
       if (
         portalRef.current.getMode() === "workspace" &&
         readingNodeIdRef.current !== null &&
         !isEditingInput &&
         !e.metaKey &&
         !e.ctrlKey &&
-        !e.altKey &&
-        (e.key === "ArrowUp" || e.key === "ArrowDown" || e.key === "PageUp" || e.key === "PageDown")
+        !e.altKey
       ) {
-        const scrollBody = document.querySelector<HTMLElement>("[data-reading-scroll-body]");
-        if (scrollBody) {
+        if (e.key === "ArrowLeft" || e.key === "ArrowRight") {
           e.preventDefault();
-          const delta =
-            e.key === "ArrowUp"
-              ? -80
-              : e.key === "ArrowDown"
-                ? 80
-                : e.key === "PageUp"
-                  ? -Math.max(240, scrollBody.clientHeight * 0.85)
-                  : Math.max(240, scrollBody.clientHeight * 0.85);
-          if (typeof scrollBody.scrollBy === "function") {
-            scrollBody.scrollBy({
-              top: delta,
-              behavior: reducedMotionRef.current ? "auto" : "smooth",
-            });
-          } else {
-            scrollBody.scrollTop += delta;
-          }
           return;
+        }
+        if (
+          e.key === "ArrowUp" ||
+          e.key === "ArrowDown" ||
+          e.key === "PageUp" ||
+          e.key === "PageDown"
+        ) {
+          const scrollBody = document.querySelector<HTMLElement>("[data-reading-scroll-body]");
+          if (scrollBody) {
+            e.preventDefault();
+            const delta =
+              e.key === "ArrowUp"
+                ? -80
+                : e.key === "ArrowDown"
+                  ? 80
+                  : e.key === "PageUp"
+                    ? -Math.max(240, scrollBody.clientHeight * 0.85)
+                    : Math.max(240, scrollBody.clientHeight * 0.85);
+            if (typeof scrollBody.scrollBy === "function") {
+              scrollBody.scrollBy({
+                top: delta,
+                behavior: reducedMotionRef.current ? "auto" : "smooth",
+              });
+            } else {
+              scrollBody.scrollTop += delta;
+            }
+            return;
+          }
         }
       }
 
@@ -8572,20 +8644,21 @@ export function SpatialApp({
   const handleStartDraftWorkspace = useCallback(() => {
     const { width, height } = viewportSizeRef.current;
     const center = screenToWorld(atlasCamRef.current, width / 2, height / 2);
+    const { minWidth: fallbackDocWidth } = computeAtlasDocWidthBounds(fontScaleRef.current);
     const others = workspacesRef.current.map((ws) => {
       const s = docCardSizesRef.current.get(ws.id);
       return {
         id: ws.id,
         x: ws.x,
         y: ws.y,
-        w: s?.width ?? DEFAULT_DOC_CARD_WIDTH,
+        w: s?.width ?? fallbackDocWidth,
         h: s?.height ?? estimateDocCardHeight(ws.summary),
       };
     });
     const slot = findOpenAtlasSlot(
-      center.x - DEFAULT_DOC_CARD_WIDTH / 2,
+      center.x - fallbackDocWidth / 2,
       center.y - DEFAULT_DOC_CARD_HEIGHT / 2,
-      DEFAULT_DOC_CARD_WIDTH,
+      fallbackDocWidth,
       DEFAULT_DOC_CARD_HEIGHT,
       others,
       undefined,
@@ -9362,50 +9435,6 @@ export function SpatialApp({
     [cloudRuntime.streamCoordinatorRef, enqueuePersist, persistNodeToStorage, storage],
   );
 
-  const handleToggleAiCollapsed = useCallback(
-    (nodeId: string, collapsed: boolean) => {
-      const wsId = activeWorkspaceIdRef.current;
-      if (!wsId) return;
-      const bundle = workspaceContentRef.current[wsId];
-      const target = bundle?.nodes.find((n) => n.id === nodeId);
-      if (!bundle || target?.kind !== "ai_branch") return;
-      const isTransient = transientNewNodeIdRef.current === nodeId;
-
-      const updatedAt = Date.now();
-      const updatedNode: AiBranchNode = {
-        ...target,
-        collapsed,
-        updatedAt,
-      };
-      localMutationSeqRef.current += 1;
-      workspaceContentRef.current = {
-        ...workspaceContentRef.current,
-        [wsId]: {
-          ...bundle,
-          nodes: bundle.nodes.map((n) => (n.id === nodeId ? updatedNode : n)),
-        },
-      };
-      setWorkspaceContent((prev) => {
-        const cur = prev[wsId];
-        if (!cur) return prev;
-        return {
-          ...prev,
-          [wsId]: {
-            ...cur,
-            nodes: cur.nodes.map((n) => (n.id === nodeId ? updatedNode : n)),
-          },
-        };
-      });
-      if (!isTransient) {
-        void persistNodeToStorage(
-          updatedNode,
-          isNodeActivelyStreaming(updatedNode) ? { skipOutbox: true } : undefined,
-        );
-      }
-    },
-    [isNodeActivelyStreaming, persistNodeToStorage],
-  );
-
   const handleUpdateAiKeyPoints = useCallback(
     (nodeId: string, keyPoints: string[]) => {
       const wsId = activeWorkspaceIdRef.current;
@@ -10146,8 +10175,9 @@ export function SpatialApp({
       );
 
       const { width, height } = viewportSizeRef.current;
+      const { minWidth: fallbackDocWidth } = computeAtlasDocWidthBounds(fontScaleRef.current);
       const size = docCardSizesRef.current.get(wsId);
-      const cardW = size?.width ?? DEFAULT_DOC_CARD_WIDTH;
+      const cardW = size?.width ?? fallbackDocWidth;
       const cardH = size?.height ?? estimateDocCardHeight(targetWs.summary);
       const centerScreen = worldToScreen(
         atlasCamRef.current,
@@ -10234,20 +10264,21 @@ export function SpatialApp({
       const newWsId = generateStorageId("ws_blank");
       const { width, height } = viewportSizeRef.current;
       const center = screenToWorld(atlasCamRef.current, width / 2, height / 2);
+      const { minWidth: fallbackDocWidth } = computeAtlasDocWidthBounds(fontScaleRef.current);
       const others = workspacesRef.current.map((ws) => {
         const s = docCardSizesRef.current.get(ws.id);
         return {
           id: ws.id,
           x: ws.x,
           y: ws.y,
-          w: s?.width ?? DEFAULT_DOC_CARD_WIDTH,
+          w: s?.width ?? fallbackDocWidth,
           h: s?.height ?? estimateDocCardHeight(ws.summary),
         };
       });
       const slot = findOpenAtlasSlot(
-        center.x - DEFAULT_DOC_CARD_WIDTH / 2,
+        center.x - fallbackDocWidth / 2,
         center.y - DEFAULT_DOC_CARD_HEIGHT / 2,
-        DEFAULT_DOC_CARD_WIDTH,
+        fallbackDocWidth,
         DEFAULT_DOC_CARD_HEIGHT,
         others,
         undefined,
@@ -11028,7 +11059,7 @@ export function SpatialApp({
       const leftOffset = leftSidebarOpenRef.current ? LEFT_SIDEBAR_RESERVED_PX : 0;
       const availW = Math.max(240, width - leftOffset);
       const size = docCardSizesRef.current.get(ws.id);
-      const w = size?.width ?? DEFAULT_DOC_CARD_WIDTH;
+      const w = size?.width ?? computeAtlasDocWidthBounds(fontScaleRef.current).minWidth;
       const h = size?.height ?? estimateDocCardHeight(ws.summary);
       const targetZoom = 1.0;
       const targetX = leftOffset + availW / 2 - (ws.x + w / 2) * targetZoom;
@@ -11097,8 +11128,9 @@ export function SpatialApp({
       }
 
       if (currentMode === "workspace" && currentWsId !== hit.workspaceId) {
-        // Cross-workspace switch from another workspace: flush active editor BEFORE transient cleanup & switch
+        // Cross-workspace switch from another workspace: flush active editor & close ReadingPanel BEFORE switch
         exitEditingNode();
+        closeReadingPanel();
         if (currentWsId) {
           savedCamerasRef.current.set(currentWsId, { ...wsCamRef.current });
           savedCameraPinnedRef.current.set(currentWsId, wsLeftPinnedOffsetActiveRef.current);
@@ -11113,6 +11145,7 @@ export function SpatialApp({
         cancelActiveEdgeLink();
         clearHoveredEdgeOverlay();
         hideUndoToast();
+        window.getSelection()?.removeAllRanges();
         clearActiveSelection(performance.now());
         activeWorkspaceIdRef.current = hit.workspaceId;
         setActiveWorkspaceId(hit.workspaceId);
@@ -11138,6 +11171,7 @@ export function SpatialApp({
       cleanupOrPromoteTransientNode,
       clearActiveSelection,
       clearHoveredEdgeOverlay,
+      closeReadingPanel,
       enterWorkspace,
       exitEditingNode,
       exitWorkspace,
@@ -11173,7 +11207,12 @@ export function SpatialApp({
       if (!node) return;
       const { width, height } = viewportSizeRef.current;
       const z = sanitizeZoom(wsCamRef.current.zoom, 1);
-      wsCamRef.current.x = width / 2 - (node.x + node.width / 2) * z;
+      const panelW = readingNodeIdRef.current !== null ? computeReadingPanelWidthPx(width) : 0;
+      const leftEdge = leftSidebarOpenRef.current ? LEFT_SIDEBAR_RESERVED_PX : 0;
+      const rightEdge = Math.max(leftEdge + 120, width - panelW);
+      const centerScreenX =
+        readingNodeIdRef.current !== null && width >= 1100 ? (leftEdge + rightEdge) / 2 : width / 2;
+      wsCamRef.current.x = centerScreenX - (node.x + node.width / 2) * z;
       wsCamRef.current.y = height / 2 - (node.y + 110) * z;
       setFlashingNodeId(targetNodeId);
       syncVisibleNodeIds();
@@ -11940,7 +11979,6 @@ export function SpatialApp({
                         onSpawnFollowUps={handleSpawnFollowUps}
                         onAbortStream={handleAbortStream}
                         onRetryStream={handleRetryStream}
-                        onToggleCollapsed={handleToggleAiCollapsed}
                         onOpenReading={handleOpenReadingPanel}
                         onUpdateKeyPoints={handleUpdateAiKeyPoints}
                         onUpdateDraftPrompt={handleUpdateAiDraftPrompt}
@@ -12200,7 +12238,7 @@ export function SpatialApp({
         onConvertKind={handleConvertNodeKind}
         onToggleRoot={handleToggleNodeRoot}
         onSwitchAiModel={handleSwitchAiModel}
-        onToggleAiCollapsed={handleToggleAiCollapsed}
+        onOpenReading={handleOpenReadingPanel}
         onRetryAi={handleRetryStream}
         onResendAi={handleResendPrompt}
         onForkAi={handleForkEditedPrompt}
@@ -12229,6 +12267,7 @@ export function SpatialApp({
         onJumpToNode={handleJumpToNode}
         onHighlightEdge={handleHighlightEdge}
         onToggleTaskStatus={handleToggleTaskStatus}
+        onClearSelection={clearActiveSelection}
         onSubmitFollowUp={handleReadingPanelFollowUp}
       />
 

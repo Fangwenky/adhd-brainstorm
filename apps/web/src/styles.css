@@ -3924,7 +3924,7 @@ body.is-edge-linking .card > .card-quick-delete,
 
 .md-editor .cm-content {
   padding: 0;
-  font: 400 15px / 1.72 var(--font-ui);
+  font: 400 var(--fs-body) / 1.72 var(--font-ui);
   color: var(--ink-1);
   caret-color: var(--ink-1);
 }
@@ -4009,7 +4009,7 @@ body.is-edge-linking .card > .card-quick-delete,
   background: transparent;
   color: var(--ink-1);
   caret-color: var(--ink-1);
-  font: 400 15px / 1.72 var(--font-ui);
+  font: 400 var(--fs-body) / 1.72 var(--font-ui);
   overflow-y: auto;
 }
 
@@ -4079,14 +4079,14 @@ body.is-edge-linking .card > .card-quick-delete,
 
 .md--first-line-title .md__h1.md__h-body,
 .md--first-line-title .md__h2.md__h-body {
-  font-size: 15px;
+  font-size: var(--fs-title);
   line-height: 1.5;
   font-weight: 600;
 }
 
 .md--first-line-title .md__h3.md__h-body,
 .md--first-line-title .md__h4.md__h-body {
-  font-size: 14px;
+  font-size: var(--fs-body);
   line-height: 1.5;
   font-weight: 600;
 }
@@ -5285,7 +5285,13 @@ body.is-edge-linking .card > .card-quick-delete,
 [data-motion="reduced"] .card__full,
 [data-motion="reduced"] .card__mid,
 [data-reduced-motion="true"] .card__full,
-[data-reduced-motion="true"] .card__mid {
+[data-reduced-motion="true"] .card__mid,
+.reduced-motion [data-lod="full"] .card__full,
+.reduced-motion [data-lod="mid"] .card__mid,
+[data-motion="reduced"] [data-lod="full"] .card__full,
+[data-motion="reduced"] [data-lod="mid"] .card__mid,
+[data-reduced-motion="true"] [data-lod="full"] .card__full,
+[data-reduced-motion="true"] [data-lod="mid"] .card__mid {
   transition: none;
 }
 
@@ -5302,8 +5308,10 @@ body.is-edge-linking .card > .card-quick-delete,
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .card__full,
-  .card__mid {
+  [data-lod="full"] .card__full,
+  [data-lod="mid"] .card__mid,
+  [data-lod="full"] .card__mid,
+  [data-lod="mid"] .card__full {
     transition: none;
   }
 
@@ -5312,4 +5320,17 @@ body.is-edge-linking .card > .card-quick-delete,
   .model-test__dot--breathing {
     animation: none;
   }
+}
+
+/* Exempt actively edited cards from mid-LOD hiding so editors stay visible and focusable */
+[data-lod="mid"] .card.is-editing .card__full {
+  opacity: 1;
+  visibility: visible;
+  transition: none;
+}
+
+[data-lod="mid"] .card.is-editing .card__mid {
+  opacity: 0;
+  visibility: hidden;
+  transition: none;
 }
