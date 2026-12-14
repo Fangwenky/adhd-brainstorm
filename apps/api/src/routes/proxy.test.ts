@@ -487,4 +487,191 @@ describe("SSRF validator & stateless streaming proxy (/api/proxy/stream)", () =>
     expect(noContentRes.headers.get("content-security-policy")).toBe("default-src 'none'; sandbox");
     expect(noContentRes.headers.get("x-request-id")).toBe("req-204");
   });
+
+  it("sets default User-Agent when caller omits it and preserves caller-supplied User-Agent", async () => {
+    const seenUserAgents: Array<string | null> = [];
+    const fetchMock = vi.fn<typeof fetch>(async (_input, init) => {
+      const headers = new Headers(init?.headers);
+      seenUserAgents.push(headers.get("user-agent"));
+      return new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    });
+
+    const { app, env, authHeaders } = await setupProxyApi(fetchMock);
+
+    // 1. Omitted User-Agent -> defaults to adhd-brainstorm/0.3.2
+    const defaultUaRes = await app.request(
+      "https://worker.example/api/proxy/stream",
+      {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({
+          targetUrl: "https://api.openai.com/v1/chat/completions",
+          method: "POST",
+          headers: { authorization: "Bearer sk-test" },
+          body: { ping: true },
+        }),
+      },
+      env,
+    );
+    expect(defaultUaRes.status).toBe(200);
+
+    // 2. Caller-provided User-Agent -> preserved verbatim
+    const customUaRes = await app.request(
+      "https://worker.example/api/proxy/stream",
+      {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({
+          targetUrl: "https://api.openai.com/v1/chat/completions",
+          method: "POST",
+          headers: {
+            authorization: "Bearer sk-test",
+            "User-Agent": "custom-client/9.9",
+          },
+          body: { ping: true },
+        }),
+      },
+      env,
+    );
+    expect(customUaRes.status).toBe(200);
+
+    // 3. Whitespace-only User-Agent -> falls back to default adhd-brainstorm/0.3.2
+    const blankUaRes = await app.request(
+      "https://worker.example/api/proxy/stream",
+      {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({
+          targetUrl: "https://api.openai.com/v1/chat/completions",
+          method: "POST",
+          headers: {
+            authorization: "Bearer sk-test",
+            "User-Agent": "   \t  ",
+          },
+          body: { ping: true },
+        }),
+      },
+      env,
+    );
+    expect(blankUaRes.status).toBe(200);
+
+    expect(seenUserAgents).toEqual([
+      "adhd-brainstorm/0.3.2",
+      "custom-client/9.9",
+      "adhd-brainstorm/0.3.2",
+    ]);
+  });
+
+  it("retries upstream HTTP 520 at most once, cancels first body, respects abort, and still blocks 3xx on retry", async () => {
+    // Case 1: 520 followed by 200 -> cancels first body and returns 200 after 1 retry
+    const firstCancel = vi.fn(async () => {});
+    const fetchRecover = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce({
+        type: "basic",
+        status: 520,
+        headers: new Headers({ "content-type": "text/plain" }),
+        body: { cancel: firstCancel } as unknown as ReadableStream<Uint8Array>,
+      } as unknown as Response)
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ ok: "recovered" }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+      );
+
+    const api1 = await setupProxyApi(fetchRecover);
+    const recoverRes = await api1.app.request(
+      "https://worker.example/api/proxy/stream",
+      {
+        method: "POST",
+        headers: api1.authHeaders,
+        body: JSON.stringify({
+          targetUrl: "https://api.openai.com/v1/chat/completions",
+          method: "POST",
+          headers: { authorization: "Bearer sk-test" },
+          body: { ping: true },
+        }),
+      },
+      api1.env,
+    );
+    expect(recoverRes.status).toBe(200);
+    expect(await recoverRes.json()).toEqual({ ok: "recovered" });
+    expect(fetchRecover).toHaveBeenCalledTimes(2);
+    expect(firstCancel).toHaveBeenCalledTimes(1);
+
+    // Case 2: 520 followed by 520 -> stops after at most 1 retry and returns 520
+    const fetchDouble520 = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(new Response("cf-520-first", { status: 520 }))
+      .mockResolvedValueOnce(new Response("cf-520-second", { status: 520 }));
+    const api2 = await setupProxyApi(fetchDouble520);
+    const double520Res = await api2.app.request(
+      "https://worker.example/api/proxy/stream",
+      {
+        method: "POST",
+        headers: api2.authHeaders,
+        body: JSON.stringify({
+          targetUrl: "https://api.openai.com/v1/chat/completions",
+          method: "POST",
+          body: { ping: true },
+        }),
+      },
+      api2.env,
+    );
+    expect(double520Res.status).toBe(520);
+    expect(await double520Res.text()).toBe("cf-520-second");
+    expect(fetchDouble520).toHaveBeenCalledTimes(2);
+
+    // Case 3: 520 when request signal becomes aborted -> does NOT retry
+    const abortController = new AbortController();
+    const fetchAborted = vi.fn<typeof fetch>(async () => {
+      abortController.abort();
+      return new Response("cf-520-aborted", { status: 520 });
+    });
+    const api3 = await setupProxyApi(fetchAborted);
+    const abortedReq = new Request("https://worker.example/api/proxy/stream", {
+      method: "POST",
+      headers: api3.authHeaders,
+      body: JSON.stringify({
+        targetUrl: "https://api.openai.com/v1/chat/completions",
+        method: "POST",
+        body: { ping: true },
+      }),
+      signal: abortController.signal,
+    });
+    const abortedRes = await api3.app.request(abortedReq, undefined, api3.env);
+    expect(abortedRes.status).toBe(520);
+    expect(fetchAborted).toHaveBeenCalledTimes(1);
+
+    // Case 4: 520 followed by 302 redirect -> still blocked with 403
+    const fetch520Then302 = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(new Response("cf-520", { status: 520 }))
+      .mockResolvedValueOnce(
+        new Response(null, {
+          status: 302,
+          headers: { location: "http://169.254.169.254/latest/meta-data/" },
+        }),
+      );
+    const api4 = await setupProxyApi(fetch520Then302);
+    const redirectAfterRetryRes = await api4.app.request(
+      "https://worker.example/api/proxy/stream",
+      {
+        method: "POST",
+        headers: api4.authHeaders,
+        body: JSON.stringify({
+          targetUrl: "https://api.openai.com/v1/chat/completions",
+          method: "POST",
+          body: { ping: true },
+        }),
+      },
+      api4.env,
+    );
+    expect(redirectAfterRetryRes.status).toBe(403);
+    expect(fetch520Then302).toHaveBeenCalledTimes(2);
+  });
 });

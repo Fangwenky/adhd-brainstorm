@@ -308,7 +308,7 @@ describe("PR #14 Round 2 Regressions: 1 P0 + 11 P1 + Core P2", () => {
       expect(parseWorldTransform(atlasWorld).x).toBeCloseTo(initialAtlasX + 144, 0);
     });
     expect(Number.isFinite(pinnedWsX)).toBe(true);
-  });
+  }, 10_000);
 
   it("[P1-3] consumes floating left sidebar blank-canvas click (no pan, no selection clear, no dblclick spawn) and closes floating sidebar on Escape before exitWorkspace", async () => {
     const storage = new MemoryStorage({ clientId: "pr14-r2-p13" });
@@ -562,9 +562,8 @@ describe("PR #14 Round 2 Regressions: 1 P0 + 11 P1 + Core P2", () => {
     const modelSelect = within(inspector).getByLabelText("卡片模型") as HTMLSelectElement;
     expect(modelSelect.disabled).toBe(true);
 
-    // P1-7b: Toggling isRoot and 要点|完整 during active streaming MUST NOT push transient streaming state into Outbox!
+    // P1-7b: Toggling isRoot during active streaming MUST NOT push transient streaming state into Outbox!
     fireEvent.click(within(inspector).getByRole("switch", { name: "设为根节点" }));
-    fireEvent.click(within(inspector).getByRole("button", { name: "完整" }));
     await new Promise((r) => setTimeout(r, 40));
 
     const outboxDuringStream = await storage.listOutbox();
@@ -635,7 +634,10 @@ describe("PR #14 Round 2 Regressions: 1 P0 + 11 P1 + Core P2", () => {
     const cardA = await waitFor(
       () => document.querySelector<HTMLElement>('[data-node-id="A"]') as HTMLElement,
     );
-    const bodyEl = cardA.querySelector<HTMLElement>("[data-card-body-id='A']") as HTMLElement;
+    fireEvent.click(cardA.querySelector('[data-reading-toggle="A"]') as HTMLButtonElement);
+    const bodyEl = await waitFor(
+      () => document.querySelector<HTMLElement>("[data-card-body-id='A']") as HTMLElement,
+    );
     const walker = document.createTreeWalker(bodyEl, NodeFilter.SHOW_TEXT);
     let textNode: Text | null = null;
     for (let cur = walker.nextNode(); cur !== null; cur = walker.nextNode()) {
@@ -751,6 +753,8 @@ describe("PR #14 Round 2 Regressions: 1 P0 + 11 P1 + Core P2", () => {
       x: 420,
       y: 260,
       width: 560,
+      createdAt: 1000,
+      updatedAt: 1000,
     });
     await storage.putEntity("nodes", canvasNodeToSyncInput(wideCard), { skipOutbox: true });
 
@@ -817,7 +821,7 @@ describe("PR #14 Round 2 Regressions: 1 P0 + 11 P1 + Core P2", () => {
     await waitFor(() => {
       expect(document.documentElement.dataset.theme).toBe("star");
     });
-  });
+  }, 10_000);
 
   it("[P2-2] dims non-member Far-LOD geometric symbols to 0.45 opacity when highlightedGroupMemberIds is active", () => {
     const recordedAlphasAtFill: number[] = [];

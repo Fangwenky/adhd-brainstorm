@@ -1,5 +1,73 @@
-import { type LodThresholds, MOTION_TOKENS } from "@adhd-brainstorm/shared";
+import {
+  FONT_SCALE_FACTORS,
+  type FontScaleId,
+  type LodThresholds,
+  MOTION_TOKENS,
+} from "@adhd-brainstorm/shared";
 import { clamp, smoothstep } from "./math.js";
+
+export { FONT_SCALE_FACTORS, type FontScaleId };
+
+export type WorkspaceLodState = "full" | "mid";
+
+export interface WorkspaceLodThresholds {
+  readonly zDown: number;
+  readonly zUp: number;
+  readonly bodyFontSizePx: number;
+}
+
+const BASE_BODY_FONT_SIZE_PX = 16;
+const LOD_MIN_READABLE_PX = 9.5;
+const LOD_HYSTERESIS_BAND = 0.06;
+
+/**
+ * Computes font-scale-aware workspace LOD hysteresis thresholds (v0.3.2 Spec §1.1):
+ * - `bodyFontSizePx = 16 * FONT_SCALE_FACTORS[fontScale]`
+ * - `zDown = clamp(9.5 / bodyFontSizePx, 0.45, 0.70)`
+ * - `zUp = zDown + 0.06`
+ */
+export function computeWorkspaceLodThresholds(
+  fontScale: FontScaleId = "standard",
+): WorkspaceLodThresholds {
+  const factor = FONT_SCALE_FACTORS[fontScale] ?? FONT_SCALE_FACTORS.standard;
+  const bodyFontSizePx = BASE_BODY_FONT_SIZE_PX * factor;
+  const zDown = clamp(LOD_MIN_READABLE_PX / bodyFontSizePx, 0.45, 0.7);
+  const zUp = zDown + LOD_HYSTERESIS_BAND;
+  return { zDown, zUp, bodyFontSizePx };
+}
+
+/**
+ * Exclusive Schmitt-trigger hysteresis resolver for workspace card LOD (`"full"` vs `"mid"`).
+ * Guarantees that only ONE text layer is active at any zoom level with zero ghosting overlap.
+ */
+export function resolveNextWorkspaceLod(
+  prev: WorkspaceLodState,
+  zoom: number,
+  fontScale: FontScaleId = "standard",
+): WorkspaceLodState {
+  const safeZoom = Number.isFinite(zoom) ? Math.max(0.01, zoom) : 1;
+  const { zDown, zUp } = computeWorkspaceLodThresholds(fontScale);
+  if (safeZoom < zDown) {
+    return "mid";
+  }
+  if (safeZoom > zUp) {
+    return "full";
+  }
+  return prev;
+}
+
+/**
+ * Computes mid-LOD inverse-scaled title size `clamp(15 * s / zoom, 15 * s, 44)`.
+ */
+export function computeMidTitleFontSizePx(
+  zoom: number,
+  fontScale: FontScaleId = "standard",
+): number {
+  const safeZoom = Number.isFinite(zoom) ? Math.max(0.01, zoom) : 1;
+  const factor = FONT_SCALE_FACTORS[fontScale] ?? FONT_SCALE_FACTORS.standard;
+  const minPx = 15 * factor;
+  return clamp(minPx / safeZoom, minPx, 44);
+}
 
 export type LodBand = "near" | "near_mid" | "mid" | "mid_far" | "far";
 

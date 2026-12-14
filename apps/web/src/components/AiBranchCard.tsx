@@ -17,7 +17,6 @@ import {
 } from "react";
 import { isNonDraggableControlTarget } from "../canvas/interactionStateMachine.js";
 import { CardQuickDeleteButton } from "./CardQuickDeleteButton.js";
-import { SafeMarkdown } from "./SafeMarkdown.js";
 
 export interface AnchorLinkTarget {
   readonly targetNodeId: string;
@@ -39,6 +38,7 @@ export interface AiBranchCardProps {
   readonly anchors: readonly AnchorLinkTarget[];
   readonly selected: boolean;
   readonly editing?: boolean;
+  readonly readingOpen?: boolean;
   readonly flashing: boolean;
   readonly pulsing?: boolean;
   readonly dragging: boolean;
@@ -57,6 +57,7 @@ export interface AiBranchCardProps {
   readonly onAbortStream: (nodeId: string) => void;
   readonly onRetryStream?: (nodeId: string, profileId?: string, model?: string) => void;
   readonly onToggleCollapsed?: (nodeId: string, collapsed: boolean) => void;
+  readonly onOpenReading?: (nodeId: string) => void;
   readonly onUpdateKeyPoints?: (nodeId: string, keyPoints: string[]) => void;
   readonly onUpdateDraftPrompt?: (nodeId: string, prompt: string) => void;
   readonly onSubmitDraftPrompt?: (nodeId: string, prompt: string) => void;
@@ -103,6 +104,7 @@ export const AiBranchCard = memo(function AiBranchCard({
   anchors,
   selected,
   editing = false,
+  readingOpen = false,
   flashing,
   pulsing = false,
   dragging,
@@ -121,6 +123,7 @@ export const AiBranchCard = memo(function AiBranchCard({
   onAbortStream,
   onRetryStream,
   onToggleCollapsed,
+  onOpenReading,
   onUpdateKeyPoints,
   onUpdateDraftPrompt,
   onSubmitDraftPrompt,
@@ -139,7 +142,6 @@ export const AiBranchCard = memo(function AiBranchCard({
   const [editedPrompt, setEditedPrompt] = useState(node.prompt);
   const [editingKeyPoints, setEditingKeyPoints] = useState(false);
   const [keyPointsDraft, setKeyPointsDraft] = useState("");
-  const [localCollapsed, setLocalCollapsed] = useState(node.collapsed);
   const [copied, setCopied] = useState(false);
   const [thinkingExpanded, setThinkingExpanded] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
@@ -161,7 +163,8 @@ export const AiBranchCard = memo(function AiBranchCard({
     node.aiMeta.status === "completed" ||
     node.aiMeta.status === "aborted" ||
     node.aiMeta.status === "error";
-  const isCollapsed = onToggleCollapsed ? node.collapsed : localCollapsed;
+  // v0.3.2 Spec §2.3: AI cards ALWAYS stay collapsed to key points on canvas; full reading opens in ReadingPanel.
+  const isCollapsed = true;
   const hasCacheHit = (node.aiMeta.usage?.cacheReadInputTokens ?? 0) > 0;
   const canEditPrompt = editing && !isDraft && Boolean(onResendPrompt || onForkEditedPrompt);
 
@@ -173,14 +176,6 @@ export const AiBranchCard = memo(function AiBranchCard({
     }
     prevEditingRef.current = editing;
   }, [editing]);
-
-  const prevCollapsedRef = useRef(node.collapsed);
-  useEffect(() => {
-    if (node.collapsed !== prevCollapsedRef.current) {
-      prevCollapsedRef.current = node.collapsed;
-      setLocalCollapsed(node.collapsed);
-    }
-  }, [node.collapsed]);
 
   const prevDraftPromptRef = useRef(node.prompt);
   useEffect(() => {
@@ -220,15 +215,11 @@ export const AiBranchCard = memo(function AiBranchCard({
     if (node.aiMeta.keyPoints && node.aiMeta.keyPoints.length > 0) {
       return node.aiMeta.keyPoints;
     }
-    // While expanded in fallback_raw streaming mode, avoid recomputing fallback points every delta tick.
-    if (!isCollapsed && isActiveRun) {
-      return [];
-    }
     if (node.content.trim().length > 0) {
       return extractFallbackKeyPoints(node.content, 4);
     }
     return [];
-  }, [isActiveRun, isCollapsed, node.aiMeta.keyPoints, node.content]);
+  }, [node.aiMeta.keyPoints, node.content]);
 
   const keyedKeyPoints = useMemo(() => {
     const counts = new Map<string, number>();
@@ -240,20 +231,7 @@ export const AiBranchCard = memo(function AiBranchCard({
   }, [effectiveKeyPoints, node.id]);
 
   const answerCharCount = node.content.trim().length;
-
-  const setCollapsedState = useCallback(
-    (next: boolean) => {
-      if (next === false) {
-        setEditingKeyPoints(false);
-      }
-      if (onToggleCollapsed) {
-        onToggleCollapsed(node.id, next);
-      } else {
-        setLocalCollapsed(next);
-      }
-    },
-    [node.id, onToggleCollapsed],
-  );
+  void onToggleCollapsed;
 
   const closeMenu = useCallback(() => {
     setMenuOpen(false);
@@ -512,12 +490,8 @@ export const AiBranchCard = memo(function AiBranchCard({
             : node.aiMeta.timestampLabel;
 
   const hasModels = Boolean(availableModels && availableModels.length > 0);
-  const showStreamingPointsInExpanded =
-    !isDraft &&
-    !isCollapsed &&
-    isActiveRun &&
-    answerCharCount === 0 &&
-    effectiveKeyPoints.length > 0;
+  void anchors;
+  void onHighlightEdge;
 
   return (
     <article
@@ -527,6 +501,7 @@ export const AiBranchCard = memo(function AiBranchCard({
       data-ai-status={node.aiMeta.status}
       data-ai-collapsed={isCollapsed ? "true" : "false"}
       data-editing={editing ? "true" : "false"}
+      data-reading-active={readingOpen ? "true" : "false"}
       className={[
         "card",
         "card--ai",
@@ -535,6 +510,7 @@ export const AiBranchCard = memo(function AiBranchCard({
         isError ? "is-error" : "",
         selected ? "is-selected" : "",
         editing ? "is-editing" : "",
+        readingOpen ? "is-reading" : "",
         flashing ? "is-flashing" : "",
         pulsing ? "is-pulsing" : "",
         dragging ? "is-dragging" : "",
@@ -757,7 +733,7 @@ export const AiBranchCard = memo(function AiBranchCard({
           </div>
         ) : null}
 
-        {!isDraft && isCollapsed ? (
+        {!isDraft ? (
           <div className="card__keypoints" data-card-keypoints={node.id}>
             {editingKeyPoints ? (
               <div className="card__keypoints-edit-wrap" onPointerDown={(e) => e.stopPropagation()}>
@@ -813,9 +789,7 @@ export const AiBranchCard = memo(function AiBranchCard({
                     {keyedKeyPoints.map((item, idx) => (
                       <li key={item.key}>
                         <span>{item.text}</span>
-                        {isActiveRun &&
-                        answerCharCount === 0 &&
-                        idx === keyedKeyPoints.length - 1 ? (
+                        {isActiveRun && idx === keyedKeyPoints.length - 1 ? (
                           <span className="card__caret" aria-hidden="true" />
                         ) : null}
                       </li>
@@ -845,58 +819,21 @@ export const AiBranchCard = memo(function AiBranchCard({
 
             <button
               type="button"
-              className="card__expand-toggle"
-              disabled={isActiveRun}
+              className={`card__expand-toggle ${readingOpen ? "is-reading" : ""}`}
+              data-reading-toggle={node.id}
               onPointerDown={(e) => e.stopPropagation()}
               onClick={(e) => {
                 e.stopPropagation();
-                setCollapsedState(false);
+                onOpenReading?.(node.id);
               }}
             >
-              {isActiveRun
-                ? "完整回答生成中…"
-                : `展开完整回答 · ${answerCharCount.toLocaleString("en-US")} 字`}
+              {readingOpen
+                ? "阅读中 ›"
+                : isActiveRun && answerCharCount === 0
+                  ? "展开完整回答 · 生成中"
+                  : `展开完整回答 · ${answerCharCount.toLocaleString("en-US")} 字`}
             </button>
           </div>
-        ) : !isDraft ? (
-          <>
-            {showStreamingPointsInExpanded ? (
-              <div className="card__keypoints" data-card-keypoints={node.id}>
-                <ul className="card__keypoints-list">
-                  {keyedKeyPoints.map((item, idx) => (
-                    <li key={`live-${item.key}`}>
-                      <span>{item.text}</span>
-                      {idx === keyedKeyPoints.length - 1 ? (
-                        <span className="card__caret" aria-hidden="true" />
-                      ) : null}
-                    </li>
-                  ))}
-                </ul>
-              </div>
-            ) : null}
-            <div className="card__body" data-card-body-id={node.id}>
-              <SafeMarkdown
-                content={node.content}
-                anchors={anchors}
-                showCaret={isActiveRun && !showStreamingPointsInExpanded}
-                onJumpToNode={onJumpToNode}
-                onHighlightEdge={onHighlightEdge}
-              />
-            </div>
-            {!isActiveRun && (effectiveKeyPoints.length > 0 || answerCharCount > 0) ? (
-              <button
-                type="button"
-                className="card__expand-toggle"
-                onPointerDown={(e) => e.stopPropagation()}
-                onClick={(e) => {
-                  e.stopPropagation();
-                  setCollapsedState(true);
-                }}
-              >
-                收起为要点
-              </button>
-            ) : null}
-          </>
         ) : null}
 
         {isError ? (

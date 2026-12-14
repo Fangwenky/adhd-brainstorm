@@ -1330,7 +1330,7 @@ describe("ADHD-Brainstorm PR #18 Round 2 Regressions (4 P0 + 12 P1 + 7 P2)", () 
     fireEvent.change(screen.getByLabelText("配置名称"), {
       target: { value: "Legacy Model Renamed" },
     });
-    fireEvent.click(screen.getByRole("button", { name: "更新配置" }));
+    fireEvent.click(screen.getByRole("button", { name: "保存" }));
 
     await waitFor(async () => {
       const updated = await storage.getEntity("provider_profiles", "prof-v1-keep");

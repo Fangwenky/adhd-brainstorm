@@ -1309,9 +1309,10 @@ describe("Cloudflare D1 0003_v03_sync_settings.sql 3-generation lossless migrati
     const pullSettingsBody = (await pullSettingsRes.json()) as SyncPullResponse;
     expect(pullSettingsBody.headSeq).toBe(44);
     expect(pullSettingsBody.changes.user_settings).toHaveLength(1);
-    expect(JSON.parse(pullSettingsBody.changes.user_settings?.[0]?.settings_json ?? "{}")).toEqual(
-      validSettings,
-    );
+    expect(JSON.parse(pullSettingsBody.changes.user_settings?.[0]?.settings_json ?? "{}")).toEqual({
+      ...validSettings,
+      fontScale: "standard",
+    });
 
     const snapV03Res = await app.request(
       "https://worker.example/api/sync/snapshot",

@@ -1,11 +1,14 @@
 import type { AdapterKind, ProviderProfile } from "@adhd-brainstorm/shared";
-import { type FormEvent, useEffect, useState } from "react";
+import { type FormEvent, useCallback, useEffect, useRef, useState } from "react";
 import {
   DEFAULT_ANTHROPIC_BASE_URL,
   DEFAULT_GEMINI_BASE_URL,
   DEFAULT_OPENAI_BASE_URL,
+  extractTargetHostname,
+  type ModelConnectionTestResult,
   OPENROUTER_API_BASE_URL,
   shouldDefaultUseProxyForUrl,
+  testModelConnection,
 } from "../adapters/model/index.js";
 import type { LegacyVaultMigrationResult } from "../hooks/useCloudAndModelRuntime.js";
 
@@ -24,6 +27,16 @@ export interface SaveProviderProfileInput {
   readonly setAsDefault: boolean;
 }
 
+export interface TestProviderProfileInput {
+  readonly profileId?: string;
+  readonly adapterKind: ConfigurableAdapterKind;
+  readonly baseUrl: string;
+  readonly model: string;
+  readonly apiKey: string;
+  readonly useProxy: boolean;
+  readonly signal?: AbortSignal;
+}
+
 export interface ModelSettingsContentProps {
   readonly active: boolean;
   readonly profiles: readonly ProviderProfile[];
@@ -40,6 +53,9 @@ export interface ModelSettingsContentProps {
   ) => Promise<{ ok: boolean; error?: string }>;
   readonly onDeleteProfile: (profileId: string) => Promise<void>;
   readonly onSetDefaultProfile: (profileId: string) => void;
+  readonly onTestConnection?: (
+    input: TestProviderProfileInput,
+  ) => Promise<ModelConnectionTestResult>;
   readonly onMigrateLegacyVaultSecrets?: (
     legacyPassphrase: string,
   ) => Promise<LegacyVaultMigrationResult>;
@@ -50,6 +66,18 @@ export interface ModelSettingsContentProps {
     readonly defaultModel: string;
   }) => Promise<{ ok: boolean; error?: string }>;
 }
+
+type InlineTestState =
+  | { readonly phase: "idle" }
+  | { readonly phase: "testing"; readonly hostname: string }
+  | {
+      readonly phase: "result";
+      readonly result: Exclude<ModelConnectionTestResult, { readonly status: "aborted" }>;
+      readonly settled: boolean;
+      readonly stale: boolean;
+    };
+
+const CONNECTED_SETTLE_MS = 8_000;
 
 const ADAPTER_DEFAULTS: Readonly<
   Record<
@@ -79,6 +107,191 @@ const ADAPTER_DEFAULTS: Readonly<
   },
 };
 
+function TestResultInline({
+  state,
+  variant,
+  scopeId,
+}: {
+  readonly state: InlineTestState;
+  readonly variant: "form" | "row";
+  readonly scopeId: string;
+}) {
+  const [copied, setCopied] = useState(false);
+  const copyTimerRef = useRef<number | null>(null);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+        copyTimerRef.current = null;
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    void state;
+    setCopied(false);
+  }, [state]);
+
+  if (state.phase === "idle") {
+    return null;
+  }
+
+  const wrapperClass = `model-test-result model-test-result--${variant}`;
+
+  if (state.phase === "testing") {
+    return (
+      <div
+        className={wrapperClass}
+        data-model-test-status="testing"
+        data-model-test-scope={scopeId}
+        role="status"
+      >
+        <span className="model-test__line model-test__line--testing">
+          <i className="model-test__dot model-test__dot--breathing" aria-hidden="true" />
+          <span>正在连接 {state.hostname}…</span>
+        </span>
+      </div>
+    );
+  }
+
+  const { result, settled, stale } = state;
+  const staleSuffix = stale ? "（配置已修改）" : "";
+
+  if (result.status === "connected") {
+    const text = settled
+      ? `已连通${staleSuffix}`
+      : `已连通 · ${result.latencyMs}ms · ${result.model} · ${result.pathLabel}${staleSuffix}`;
+    return (
+      <div
+        className={wrapperClass}
+        data-model-test-status="connected"
+        data-model-test-stale={stale ? "true" : "false"}
+        data-model-test-scope={scopeId}
+        role="status"
+      >
+        <span className={`model-test__line model-test__line--connected ${stale ? "is-stale" : ""}`}>
+          <i className="model-test__dot model-test__dot--solid" aria-hidden="true" />
+          <span>{text}</span>
+        </span>
+      </div>
+    );
+  }
+
+  const handleCopyDetails = async () => {
+    if (typeof navigator === "undefined" || !navigator.clipboard?.writeText) {
+      return;
+    }
+    try {
+      await navigator.clipboard.writeText(result.detailsText);
+      if (!mountedRef.current) {
+        return;
+      }
+      setCopied(true);
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+      copyTimerRef.current = window.setTimeout(() => {
+        copyTimerRef.current = null;
+        if (mountedRef.current) {
+          setCopied(false);
+        }
+      }, 1200);
+    } catch {
+      // Ignore clipboard error
+    }
+  };
+
+  if (result.status === "timeout") {
+    return (
+      <div
+        className={wrapperClass}
+        data-model-test-status="timeout"
+        data-model-test-stale={stale ? "true" : "false"}
+        data-model-test-scope={scopeId}
+        role="status"
+      >
+        <div className={`model-test-box ${stale ? "is-stale" : ""}`}>
+          <div className="model-test-box__head">
+            <i className="model-test__dot model-test__dot--hollow" aria-hidden="true" />
+            <strong>
+              超时 · {result.timeoutSec} 秒没有响应{staleSuffix}
+            </strong>
+          </div>
+          <div className="model-test-box__meta">
+            <div className="model-test-box__row">
+              <span className="model-test-box__key">请求</span>
+              <span>POST {result.targetUrl}</span>
+            </div>
+            <div className="model-test-box__row">
+              <span className="model-test-box__key">路径</span>
+              <span>{result.pathLabel}</span>
+            </div>
+            <div className="model-test-box__row">
+              <span>{result.hint}</span>
+            </div>
+          </div>
+          <div className="model-test-box__foot">
+            <button
+              type="button"
+              className="model-test-box__copy"
+              onClick={() => void handleCopyDetails()}
+            >
+              {copied ? "已复制" : "复制详情"}
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div
+      className={wrapperClass}
+      data-model-test-status="failed"
+      data-model-test-stale={stale ? "true" : "false"}
+      data-model-test-scope={scopeId}
+      role="status"
+    >
+      <div className={`model-test-box ${stale ? "is-stale" : ""}`}>
+        <div className="model-test-box__head">
+          <i className="model-test__dot model-test__dot--dashed" aria-hidden="true" />
+          <strong>
+            {result.httpStatus !== undefined ? `连接失败 · HTTP ${result.httpStatus}` : "连接失败"}
+            {staleSuffix}
+          </strong>
+        </div>
+        <div className="model-test-box__meta">
+          <div className="model-test-box__row">
+            <span className="model-test-box__key">请求</span>
+            <span>POST {result.targetUrl}</span>
+          </div>
+          <div className="model-test-box__row">
+            <span className="model-test-box__key">路径</span>
+            <span>{result.pathLabel}</span>
+          </div>
+          <div className="model-test-box__row">
+            <span className="model-test-box__key">响应</span>
+            <span>{result.responseSummary}</span>
+          </div>
+        </div>
+        <div className="model-test-box__foot">
+          <button
+            type="button"
+            className="model-test-box__copy"
+            onClick={() => void handleCopyDetails()}
+          >
+            {copied ? "已复制" : "复制详情"}
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
 export function ModelSettingsContent({
   active,
   profiles,
@@ -93,6 +306,7 @@ export function ModelSettingsContent({
   onSaveProfile,
   onDeleteProfile,
   onSetDefaultProfile,
+  onTestConnection,
   onMigrateLegacyVaultSecrets,
   onDismissLegacyVaultMigration,
   onConnectOpenRouter,
@@ -111,12 +325,122 @@ export function ModelSettingsContent({
   const [formError, setFormError] = useState<string | null>(null);
   const [formSuccess, setFormSuccess] = useState<string | null>(null);
 
+  const [openRowMenuId, setOpenRowMenuId] = useState<string | null>(null);
+  const [formTestState, setFormTestState] = useState<InlineTestState>({ phase: "idle" });
+  const [rowTestStates, setRowTestStates] = useState<Record<string, InlineTestState>>({});
+
   const [legacyPassphrase, setLegacyPassphrase] = useState("");
   const [migratingLegacy, setMigratingLegacy] = useState(false);
   const [legacyError, setLegacyError] = useState<string | null>(null);
 
+  const mountedRef = useRef(true);
+  const formTestAbortRef = useRef<AbortController | null>(null);
+  const formTestGenRef = useRef(0);
+  const formSettleTimerRef = useRef<number | null>(null);
+  const rowTestAbortsRef = useRef<Map<string, AbortController>>(new Map());
+  const rowTestGensRef = useRef<Map<string, number>>(new Map());
+  const rowSettleTimersRef = useRef<Map<string, number>>(new Map());
+  const openMenuWrapRef = useRef<HTMLDivElement | null>(null);
+
+  const abortFormTest = useCallback((clearResult: boolean) => {
+    formTestGenRef.current += 1;
+    if (formTestAbortRef.current) {
+      formTestAbortRef.current.abort();
+      formTestAbortRef.current = null;
+    }
+    if (formSettleTimerRef.current !== null) {
+      window.clearTimeout(formSettleTimerRef.current);
+      formSettleTimerRef.current = null;
+    }
+    if (clearResult) {
+      setFormTestState({ phase: "idle" });
+    }
+  }, []);
+
+  const abortAllRowTests = useCallback(() => {
+    for (const [id, ctrl] of rowTestAbortsRef.current.entries()) {
+      rowTestGensRef.current.set(id, (rowTestGensRef.current.get(id) ?? 0) + 1);
+      ctrl.abort();
+    }
+    rowTestAbortsRef.current.clear();
+    for (const [id, timer] of rowSettleTimersRef.current.entries()) {
+      rowTestGensRef.current.set(id, (rowTestGensRef.current.get(id) ?? 0) + 1);
+      window.clearTimeout(timer);
+    }
+    rowSettleTimersRef.current.clear();
+  }, []);
+
+  const clearRowTest = useCallback((profileId: string, removeState: boolean) => {
+    rowTestGensRef.current.set(profileId, (rowTestGensRef.current.get(profileId) ?? 0) + 1);
+    const abortCtrl = rowTestAbortsRef.current.get(profileId);
+    if (abortCtrl) {
+      abortCtrl.abort();
+      rowTestAbortsRef.current.delete(profileId);
+    }
+    const timer = rowSettleTimersRef.current.get(profileId);
+    if (timer !== undefined) {
+      window.clearTimeout(timer);
+      rowSettleTimersRef.current.delete(profileId);
+    }
+    if (removeState) {
+      setRowTestStates((prev) => {
+        if (!(profileId in prev)) return prev;
+        const next = { ...prev };
+        delete next[profileId];
+        return next;
+      });
+    }
+  }, []);
+
+  const markFormFieldModified = useCallback(() => {
+    if (formTestAbortRef.current) {
+      formTestGenRef.current += 1;
+      formTestAbortRef.current.abort();
+      formTestAbortRef.current = null;
+    }
+    if (formSettleTimerRef.current !== null) {
+      window.clearTimeout(formSettleTimerRef.current);
+      formSettleTimerRef.current = null;
+    }
+    setFormTestState((prev) => {
+      if (prev.phase === "testing") {
+        return { phase: "idle" };
+      }
+      if (prev.phase === "result" && !prev.stale) {
+        return { ...prev, stale: true };
+      }
+      return prev;
+    });
+  }, []);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      formTestGenRef.current += 1;
+      formTestAbortRef.current?.abort();
+      formTestAbortRef.current = null;
+      if (formSettleTimerRef.current !== null) {
+        window.clearTimeout(formSettleTimerRef.current);
+        formSettleTimerRef.current = null;
+      }
+      for (const ctrl of rowTestAbortsRef.current.values()) {
+        ctrl.abort();
+      }
+      rowTestAbortsRef.current.clear();
+      for (const timer of rowSettleTimersRef.current.values()) {
+        window.clearTimeout(timer);
+      }
+      rowSettleTimersRef.current.clear();
+    };
+  }, []);
+
   useEffect(() => {
     if (!active) {
+      abortFormTest(true);
+      abortAllRowTests();
+      setRowTestStates({});
+      setOpenRowMenuId(null);
       setApiKey("");
       setLegacyPassphrase("");
       setFormError(null);
@@ -126,7 +450,7 @@ export function ModelSettingsContent({
         setUseProxyTouched(false);
       }
     }
-  }, [active, editingId]);
+  }, [abortAllRowTests, abortFormTest, active, editingId]);
 
   useEffect(() => {
     if (editingId === null && !useProxyTouched) {
@@ -134,9 +458,51 @@ export function ModelSettingsContent({
     }
   }, [baseUrl, cloudProxyAvailable, editingId, useProxyTouched]);
 
+  useEffect(() => {
+    if (!openRowMenuId) {
+      return;
+    }
+    const handleOutside = (ev: globalThis.PointerEvent) => {
+      if (openMenuWrapRef.current && !openMenuWrapRef.current.contains(ev.target as Node)) {
+        setOpenRowMenuId(null);
+      }
+    };
+    const handleKey = (ev: KeyboardEvent) => {
+      if (ev.isComposing || ev.keyCode === 229) return;
+      if (ev.key === "Escape") {
+        ev.stopPropagation();
+        setOpenRowMenuId(null);
+      }
+    };
+    document.addEventListener("pointerdown", handleOutside, true);
+    window.addEventListener("keydown", handleKey, true);
+    return () => {
+      document.removeEventListener("pointerdown", handleOutside, true);
+      window.removeEventListener("keydown", handleKey, true);
+    };
+  }, [openRowMenuId]);
+
+  const runProbe = useCallback(
+    (input: TestProviderProfileInput): Promise<ModelConnectionTestResult> => {
+      if (onTestConnection) {
+        return onTestConnection(input);
+      }
+      return testModelConnection({
+        adapterKind: input.adapterKind,
+        baseUrl: input.baseUrl,
+        model: input.model,
+        apiKey: input.apiKey,
+        useProxy: input.useProxy,
+        signal: input.signal,
+      });
+    },
+    [onTestConnection],
+  );
+
   const hasActiveRealModel = profiles.some((p) => localSecretProfileIds.has(p.id));
 
   const resetForm = (nextKind: ConfigurableAdapterKind = "openai_compat") => {
+    abortFormTest(true);
     const preset = ADAPTER_DEFAULTS[nextKind];
     setEditingId(null);
     setAdapterKind(nextKind);
@@ -150,6 +516,7 @@ export function ModelSettingsContent({
   };
 
   const handleSelectKind = (nextKind: ConfigurableAdapterKind) => {
+    markFormFieldModified();
     const preset = ADAPTER_DEFAULTS[nextKind];
     setAdapterKind(nextKind);
     if (!editingId) {
@@ -169,6 +536,8 @@ export function ModelSettingsContent({
     if (profile.adapterKind === "local_cli") {
       return;
     }
+    abortFormTest(true);
+    setOpenRowMenuId(null);
     setEditingId(profile.id);
     setAdapterKind(profile.adapterKind);
     setName(profile.name);
@@ -179,6 +548,171 @@ export function ModelSettingsContent({
     setUseProxy(profile.config.useProxy === true);
     setFormError(null);
     setFormSuccess(null);
+  };
+
+  const handleTestFormConnection = async () => {
+    const trimmedModel = defaultModel.trim();
+    if (!trimmedModel) {
+      setFormError("请先填写默认模型名称");
+      return;
+    }
+    setFormError(null);
+
+    abortFormTest(false);
+    const gen = formTestGenRef.current;
+    const controller = new AbortController();
+    formTestAbortRef.current = controller;
+
+    const hostname = extractTargetHostname(adapterKind, baseUrl);
+    setFormTestState({ phase: "testing", hostname });
+
+    try {
+      const result = await runProbe({
+        ...(editingId ? { profileId: editingId } : {}),
+        adapterKind,
+        baseUrl: baseUrl.trim(),
+        model: trimmedModel,
+        apiKey: apiKey.trim(),
+        useProxy,
+        signal: controller.signal,
+      });
+
+      if (!mountedRef.current || formTestGenRef.current !== gen) {
+        return;
+      }
+      if (formTestAbortRef.current === controller) {
+        formTestAbortRef.current = null;
+      }
+      if (result.status === "aborted") {
+        setFormTestState({ phase: "idle" });
+        return;
+      }
+
+      setFormTestState({
+        phase: "result",
+        result,
+        settled: false,
+        stale: false,
+      });
+
+      if (result.status === "connected") {
+        formSettleTimerRef.current = window.setTimeout(() => {
+          formSettleTimerRef.current = null;
+          if (!mountedRef.current || formTestGenRef.current !== gen) {
+            return;
+          }
+          setFormTestState((prev) =>
+            prev.phase === "result" && prev.result.status === "connected"
+              ? { ...prev, settled: true }
+              : prev,
+          );
+        }, CONNECTED_SETTLE_MS);
+      }
+    } catch {
+      if (!mountedRef.current || formTestGenRef.current !== gen) {
+        return;
+      }
+      if (formTestAbortRef.current === controller) {
+        formTestAbortRef.current = null;
+      }
+      setFormTestState({ phase: "idle" });
+    }
+  };
+
+  const handleTestSavedProfile = async (profile: ProviderProfile) => {
+    if (profile.adapterKind === "local_cli") {
+      return;
+    }
+    const prevAbort = rowTestAbortsRef.current.get(profile.id);
+    if (prevAbort) {
+      prevAbort.abort();
+      rowTestAbortsRef.current.delete(profile.id);
+    }
+    const prevTimer = rowSettleTimersRef.current.get(profile.id);
+    if (prevTimer !== undefined) {
+      window.clearTimeout(prevTimer);
+      rowSettleTimersRef.current.delete(profile.id);
+    }
+
+    const gen = (rowTestGensRef.current.get(profile.id) ?? 0) + 1;
+    rowTestGensRef.current.set(profile.id, gen);
+    const controller = new AbortController();
+    rowTestAbortsRef.current.set(profile.id, controller);
+
+    const effectiveBaseUrl = profile.baseUrl || ADAPTER_DEFAULTS[profile.adapterKind].baseUrl;
+    const effectiveModel = profile.defaultModel || ADAPTER_DEFAULTS[profile.adapterKind].model;
+    const hostname = extractTargetHostname(profile.adapterKind, effectiveBaseUrl);
+
+    setRowTestStates((prev) => ({
+      ...prev,
+      [profile.id]: { phase: "testing", hostname },
+    }));
+
+    try {
+      const result = await runProbe({
+        profileId: profile.id,
+        adapterKind: profile.adapterKind,
+        baseUrl: effectiveBaseUrl,
+        model: effectiveModel,
+        apiKey: "",
+        useProxy: profile.config.useProxy === true,
+        signal: controller.signal,
+      });
+
+      if (!mountedRef.current || rowTestGensRef.current.get(profile.id) !== gen) {
+        return;
+      }
+      if (rowTestAbortsRef.current.get(profile.id) === controller) {
+        rowTestAbortsRef.current.delete(profile.id);
+      }
+      if (result.status === "aborted") {
+        setRowTestStates((prev) => {
+          const next = { ...prev };
+          delete next[profile.id];
+          return next;
+        });
+        return;
+      }
+
+      setRowTestStates((prev) => ({
+        ...prev,
+        [profile.id]: {
+          phase: "result",
+          result,
+          settled: false,
+          stale: false,
+        },
+      }));
+
+      if (result.status === "connected") {
+        const timerId = window.setTimeout(() => {
+          rowSettleTimersRef.current.delete(profile.id);
+          if (!mountedRef.current || rowTestGensRef.current.get(profile.id) !== gen) {
+            return;
+          }
+          setRowTestStates((prev) => {
+            const current = prev[profile.id];
+            if (current && current.phase === "result" && current.result.status === "connected") {
+              return { ...prev, [profile.id]: { ...current, settled: true } };
+            }
+            return prev;
+          });
+        }, CONNECTED_SETTLE_MS);
+        rowSettleTimersRef.current.set(profile.id, timerId);
+      }
+    } catch {
+      if (!mountedRef.current || rowTestGensRef.current.get(profile.id) !== gen) {
+        return;
+      }
+      if (rowTestAbortsRef.current.get(profile.id) === controller) {
+        rowTestAbortsRef.current.delete(profile.id);
+      }
+      setRowTestStates((prev) => {
+        const next = { ...prev };
+        delete next[profile.id];
+        return next;
+      });
+    }
   };
 
   const handleSubmit = async (e: FormEvent) => {
@@ -218,6 +752,9 @@ export function ModelSettingsContent({
       if (!result.ok) {
         setFormError(result.error ?? "保存模型配置失败");
       } else {
+        if (editingId) {
+          clearRowTest(editingId, true);
+        }
         setFormSuccess(editingId ? "模型配置已更新" : "模型配置已保存");
         resetForm(adapterKind);
       }
@@ -245,10 +782,18 @@ export function ModelSettingsContent({
   };
 
   const handleDeleteProfileClick = async (profileId: string) => {
+    setOpenRowMenuId(null);
     setFormError(null);
     setFormSuccess(null);
+    clearRowTest(profileId, true);
     try {
       await onDeleteProfile(profileId);
+      setRowTestStates((prev) => {
+        if (!(profileId in prev)) return prev;
+        const next = { ...prev };
+        delete next[profileId];
+        return next;
+      });
       if (editingId === profileId) {
         resetForm("openai_compat");
       }
@@ -282,6 +827,8 @@ export function ModelSettingsContent({
       setMigratingLegacy(false);
     }
   };
+
+  const isFormTesting = formTestState.phase === "testing";
 
   return (
     <div className="settings-pane__stack">
@@ -371,54 +918,105 @@ export function ModelSettingsContent({
               const hasLocalKey = localSecretProfileIds.has(profile.id);
               const isDefault = profile.id === defaultProfileId;
               const isProxy = profile.config.useProxy === true;
+              const rowTest = rowTestStates[profile.id] ?? { phase: "idle" as const };
+              const rowTesting = rowTest.phase === "testing";
+              const isRowMenuOpen = openRowMenuId === profile.id;
 
               return (
-                <div key={profile.id} className="drawer__item">
-                  <div className="drawer__item-head">
-                    <strong>{profile.name}</strong>
-                    <div className="drawer__tags">
-                      {isDefault ? <span className="drawer__tag is-solid">默认</span> : null}
-                      {hasLocalKey ? (
-                        <span className="drawer__tag">已就绪</span>
-                      ) : (
-                        <span className="drawer__tag">未设 Key</span>
-                      )}
-                      {profile.encryptedSecret !== null && profile.syncScope === "cloud" ? (
-                        <span className="drawer__tag">E2EE</span>
+                <div key={profile.id} className="drawer__item" data-profile-row={profile.id}>
+                  <div className="drawer__item-top">
+                    <div className="drawer__item-info">
+                      <div className="drawer__item-head">
+                        <strong>{profile.name}</strong>
+                        <div className="drawer__tags">
+                          {isDefault ? <span className="drawer__tag is-solid">默认</span> : null}
+                          {hasLocalKey ? (
+                            <span className="drawer__tag">已就绪</span>
+                          ) : (
+                            <span className="drawer__tag">未设 Key</span>
+                          )}
+                          {profile.encryptedSecret !== null && profile.syncScope === "cloud" ? (
+                            <span className="drawer__tag">E2EE</span>
+                          ) : null}
+                          {isProxy ? <span className="drawer__tag">Proxy</span> : null}
+                        </div>
+                      </div>
+                      <div className="drawer__item-meta">
+                        {profile.adapterKind} · {profile.defaultModel || "未指定模型"}
+                      </div>
+                    </div>
+
+                    <div className="drawer__item-actions">
+                      {profile.adapterKind !== "local_cli" ? (
+                        <button
+                          type="button"
+                          className="drawer__text-btn"
+                          data-profile-test-btn={profile.id}
+                          disabled={rowTesting}
+                          onClick={() => void handleTestSavedProfile(profile)}
+                        >
+                          {rowTesting ? "测试中…" : "测试"}
+                        </button>
                       ) : null}
-                      {isProxy ? <span className="drawer__tag">Proxy</span> : null}
+                      {profile.adapterKind !== "local_cli" ? (
+                        <button
+                          type="button"
+                          className="drawer__text-btn"
+                          onClick={() => handleEditProfile(profile)}
+                        >
+                          编辑
+                        </button>
+                      ) : null}
+                      <div
+                        ref={isRowMenuOpen ? openMenuWrapRef : undefined}
+                        className="drawer__item-menu-wrap"
+                      >
+                        <button
+                          type="button"
+                          className="drawer__text-btn drawer__more-btn"
+                          aria-label={`${profile.name} 更多操作`}
+                          aria-haspopup="menu"
+                          aria-expanded={isRowMenuOpen}
+                          onClick={() =>
+                            setOpenRowMenuId((prev) => (prev === profile.id ? null : profile.id))
+                          }
+                        >
+                          ···
+                        </button>
+                        {isRowMenuOpen ? (
+                          <div
+                            className="popover-menu drawer__item-menu"
+                            role="menu"
+                            aria-label={`${profile.name} 操作菜单`}
+                          >
+                            {!isDefault && hasLocalKey ? (
+                              <button
+                                type="button"
+                                role="menuitem"
+                                className="popover-menu__item"
+                                onClick={() => {
+                                  setOpenRowMenuId(null);
+                                  onSetDefaultProfile(profile.id);
+                                }}
+                              >
+                                <span>设为默认</span>
+                              </button>
+                            ) : null}
+                            <button
+                              type="button"
+                              role="menuitem"
+                              className="popover-menu__item"
+                              onClick={() => void handleDeleteProfileClick(profile.id)}
+                            >
+                              <span>删除</span>
+                            </button>
+                          </div>
+                        ) : null}
+                      </div>
                     </div>
                   </div>
-                  <div className="drawer__item-meta">
-                    {profile.adapterKind} · {profile.defaultModel || "未指定模型"}
-                  </div>
-                  <div className="drawer__item-actions">
-                    {!isDefault && hasLocalKey ? (
-                      <button
-                        type="button"
-                        className="drawer__btn-ghost"
-                        onClick={() => onSetDefaultProfile(profile.id)}
-                      >
-                        设为默认
-                      </button>
-                    ) : null}
-                    {profile.adapterKind !== "local_cli" ? (
-                      <button
-                        type="button"
-                        className="drawer__btn-ghost"
-                        onClick={() => handleEditProfile(profile)}
-                      >
-                        编辑
-                      </button>
-                    ) : null}
-                    <button
-                      type="button"
-                      className="drawer__btn-ghost"
-                      onClick={() => void handleDeleteProfileClick(profile.id)}
-                    >
-                      删除
-                    </button>
-                  </div>
+
+                  <TestResultInline state={rowTest} variant="row" scopeId={profile.id} />
                 </div>
               );
             })}
@@ -451,7 +1049,10 @@ export function ModelSettingsContent({
             className="drawer__input"
             aria-label="配置名称"
             value={name}
-            onChange={(e) => setName(e.target.value)}
+            onChange={(e) => {
+              markFormFieldModified();
+              setName(e.target.value);
+            }}
             placeholder="例如 DeepSeek / Claude"
           />
         </label>
@@ -463,7 +1064,10 @@ export function ModelSettingsContent({
             className="drawer__input"
             aria-label="默认模型"
             value={defaultModel}
-            onChange={(e) => setDefaultModel(e.target.value)}
+            onChange={(e) => {
+              markFormFieldModified();
+              setDefaultModel(e.target.value);
+            }}
             placeholder="例如 gpt-4o-mini"
           />
         </label>
@@ -478,6 +1082,7 @@ export function ModelSettingsContent({
                 aria-label="Base URL"
                 value={baseUrl}
                 onChange={(e) => {
+                  markFormFieldModified();
                   const nextUrl = e.target.value;
                   setBaseUrl(nextUrl);
                   if (editingId === null && !useProxyTouched) {
@@ -495,7 +1100,10 @@ export function ModelSettingsContent({
                 className="drawer__input"
                 aria-label="API Key"
                 value={apiKey}
-                onChange={(e) => setApiKey(e.target.value)}
+                onChange={(e) => {
+                  markFormFieldModified();
+                  setApiKey(e.target.value);
+                }}
                 placeholder={editingId ? "留空则保持当前密钥不变" : "sk-..."}
                 autoComplete="off"
               />
@@ -512,6 +1120,7 @@ export function ModelSettingsContent({
                 type="checkbox"
                 checked={useProxy}
                 onChange={(e) => {
+                  markFormFieldModified();
                   setUseProxyTouched(true);
                   setUseProxy(e.target.checked);
                 }}
@@ -523,20 +1132,32 @@ export function ModelSettingsContent({
               127.0.0.1）自动直连。
             </p>
 
-            <div className="drawer__form-actions">
-              {editingId ? (
+            <div className="drawer__form-footer">
+              <button
+                type="button"
+                className="drawer__btn-secondary"
+                data-model-form-test-btn="true"
+                disabled={isFormTesting || submitting || defaultModel.trim().length === 0}
+                onClick={() => void handleTestFormConnection()}
+              >
+                {isFormTesting ? "测试中…" : "测试连接"}
+              </button>
+
+              <div className="drawer__form-footer-right">
                 <button
                   type="button"
                   className="drawer__btn-ghost"
                   onClick={() => resetForm("openai_compat")}
                 >
-                  取消编辑
+                  取消
                 </button>
-              ) : null}
-              <button type="submit" className="drawer__btn-primary" disabled={submitting}>
-                {submitting ? "保存中…" : editingId ? "更新配置" : "保存模型"}
-              </button>
+                <button type="submit" className="drawer__btn-primary" disabled={submitting}>
+                  {submitting ? "保存中…" : "保存"}
+                </button>
+              </div>
             </div>
+
+            <TestResultInline state={formTestState} variant="form" scopeId="form" />
           </>
         ) : (
           <div className="drawer__oauth-box">

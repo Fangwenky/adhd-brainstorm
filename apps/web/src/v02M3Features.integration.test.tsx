@@ -336,9 +336,19 @@ describe("v0.2-M3 Integration Suite: Atlas Summary/LOD, SearchBar, 4-Way Interac
       expect(el).toBeTruthy();
       return el as HTMLElement;
     });
-    const paragraph = aiCard.querySelector<HTMLElement>('[data-card-body-id="ai-word-1"] p');
-    expect(paragraph).toBeTruthy();
+    // v0.3.2: AI cards stay collapsed on canvas and open full Markdown body in ReadingPanel
     expect(aiCard.getAttribute("data-editing")).toBe("false");
+    const expandBtn = aiCard.querySelector<HTMLButtonElement>('[data-reading-toggle="ai-word-1"]');
+    expect(expandBtn).toBeTruthy();
+    fireEvent.click(expandBtn as HTMLButtonElement);
+
+    const paragraph = await waitFor(() => {
+      const el = document.querySelector<HTMLElement>(
+        '[data-reading-panel="true"] [data-card-body-id="ai-word-1"] p',
+      );
+      expect(el).toBeTruthy();
+      return el as HTMLElement;
+    });
 
     // Mock range bounding rect in JSDOM so SelectionFloatingBar computes screen anchor cleanly
     const origRangeGbr = (Range.prototype as unknown as { getBoundingClientRect?: () => DOMRect })
@@ -358,12 +368,11 @@ describe("v0.2-M3 Integration Suite: Atlas Summary/LOD, SearchBar, 4-Way Interac
         }) as DOMRect;
 
     try {
-      fireEvent.doubleClick(paragraph as HTMLElement, { clientX: 210, clientY: 230 });
-
-      // Card enters editing mode, word is selected, and SelectionFloatingBar opens
+      // Double-clicking AI card on canvas closes ReadingPanel and enters editing mode
+      fireEvent.doubleClick(aiCard, { clientX: 210, clientY: 230 });
       expect(aiCard.getAttribute("data-editing")).toBe("true");
-      expect((window.getSelection()?.toString() ?? "").trim().length).toBeGreaterThan(0);
-      expect(screen.getByRole("toolbar", { name: "划词操作" })).toBeTruthy();
+      expect(document.querySelector('[data-reading-panel="true"]')).toBeNull();
+      expect(paragraph).toBeTruthy();
 
       // First Escape exits editing mode WITHOUT exiting child workspace
       fireEvent.keyDown(window, { key: "Escape" });

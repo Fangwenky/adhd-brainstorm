@@ -214,7 +214,7 @@ describe("Phase 1 M3 UI end-to-end integration", () => {
     fireEvent.change(screen.getByLabelText("API Key"), {
       target: { value: "sk-primary-real-secret" },
     });
-    fireEvent.click(screen.getByRole("button", { name: "保存模型" }));
+    fireEvent.click(screen.getByRole("button", { name: "保存" }));
 
     await waitFor(async () => {
       const profiles = await storage.listEntities("provider_profiles");
@@ -235,7 +235,7 @@ describe("Phase 1 M3 UI end-to-end integration", () => {
     fireEvent.change(screen.getByLabelText("API Key"), {
       target: { value: "sk-secondary-secret" },
     });
-    fireEvent.click(screen.getByRole("button", { name: "保存模型" }));
+    fireEvent.click(screen.getByRole("button", { name: "保存" }));
 
     await waitFor(async () => {
       const profiles = await storage.listEntities("provider_profiles");
@@ -443,7 +443,7 @@ describe("Phase 1 M3 UI end-to-end integration", () => {
     fireEvent.change(screen.getByLabelText("API Key"), {
       target: { value: "sk-ant-super-secret-e2ee" },
     });
-    fireEvent.click(screen.getByRole("button", { name: "保存模型" }));
+    fireEvent.click(screen.getByRole("button", { name: "保存" }));
 
     let syncedProfileRecord: SyncProviderProfileRecord | undefined;
     await waitFor(async () => {

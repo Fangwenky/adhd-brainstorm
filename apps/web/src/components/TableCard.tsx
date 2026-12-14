@@ -35,6 +35,7 @@ export interface TableCardProps {
   readonly node: TableNode;
   readonly selected: boolean;
   readonly editing: boolean;
+  readonly readingOpen?: boolean;
   readonly flashing?: boolean;
   readonly pulsing?: boolean;
   readonly dragging: boolean;
@@ -53,6 +54,7 @@ export interface TableCardProps {
   ) => void;
   readonly onGenerateTableWithAi?: (nodeId: string, prompt: string) => void;
   readonly onAbortTableStream?: (nodeId: string) => void;
+  readonly onOpenReading?: (nodeId: string) => void;
   readonly onDeleteNode?: (nodeId: string) => void;
   readonly quickDeleteHidden?: boolean;
   readonly menuCloseSeq?: number;
@@ -102,6 +104,7 @@ export const TableCard = memo(function TableCard({
   node,
   selected,
   editing,
+  readingOpen = false,
   flashing = false,
   pulsing = false,
   dragging,
@@ -117,6 +120,7 @@ export const TableCard = memo(function TableCard({
   onActiveCellChange,
   onGenerateTableWithAi,
   onAbortTableStream,
+  onOpenReading,
   onDeleteNode,
   quickDeleteHidden = false,
   menuCloseSeq = 0,
@@ -564,6 +568,8 @@ export const TableCard = memo(function TableCard({
   };
 
   const metaSummary = summarizeTableData(node.table);
+  const isRowsTruncated = !editing && rows.length > 8;
+  const displayedRows = isRowsTruncated ? rows.slice(0, 8) : rows;
 
   return (
     <article
@@ -571,11 +577,13 @@ export const TableCard = memo(function TableCard({
       data-node-id={node.id}
       data-node-kind="table"
       data-editing={editing ? "true" : "false"}
+      data-reading-active={readingOpen ? "true" : "false"}
       className={[
         "card",
         "card--table",
         selected ? "is-selected" : "",
         editing ? "is-editing" : "",
+        readingOpen ? "is-reading" : "",
         flashing ? "is-flashing" : "",
         pulsing ? "is-pulsing" : "",
         dragging ? "is-dragging" : "",
@@ -820,7 +828,7 @@ export const TableCard = memo(function TableCard({
           </div>
         ) : null}
 
-        <div className="table-card__scroll-wrap">
+        <div className={`table-card__scroll-wrap ${isRowsTruncated ? "is-capped" : ""}`}>
           <table className="table-card__table">
             <thead>
               <tr>
@@ -919,7 +927,7 @@ export const TableCard = memo(function TableCard({
               </tr>
             </thead>
             <tbody>
-              {rows.map((row, rowIdx) => (
+              {displayedRows.map((row, rowIdx) => (
                 <tr key={row.id} className="table-card__tr">
                   {columns.map((col, colIdx) => {
                     const cellValue = readOwnCell(row, col.id);
@@ -1009,7 +1017,23 @@ export const TableCard = memo(function TableCard({
               ) : null}
             </tbody>
           </table>
+          {isRowsTruncated ? <div className="card__body-fade" aria-hidden="true" /> : null}
         </div>
+
+        {isRowsTruncated || (!editing && readingOpen) ? (
+          <button
+            type="button"
+            className={`card__expand-toggle ${readingOpen ? "is-reading" : ""}`}
+            data-reading-toggle={node.id}
+            onPointerDown={(e) => e.stopPropagation()}
+            onClick={(e) => {
+              e.stopPropagation();
+              onOpenReading?.(node.id);
+            }}
+          >
+            {readingOpen ? "阅读中 ›" : `继续阅读 · 共 ${rows.length} 行`}
+          </button>
+        ) : null}
 
         {editing ? (
           <div

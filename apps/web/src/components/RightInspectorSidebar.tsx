@@ -29,7 +29,7 @@ export interface RightInspectorSidebarProps {
   readonly onConvertKind: (nodeId: string, targetKind: CanvasNodeKind) => void;
   readonly onToggleRoot: (nodeId: string) => void;
   readonly onSwitchAiModel: (nodeId: string, profileId: string, model: string) => void;
-  readonly onToggleAiCollapsed: (nodeId: string, collapsed: boolean) => void;
+  readonly onOpenReading: (nodeId: string) => void;
   readonly onRetryAi: (nodeId: string) => void;
   readonly onResendAi: (nodeId: string, prompt: string) => void;
   readonly onForkAi: (nodeId: string, prompt: string) => void;
@@ -80,7 +80,7 @@ export const RightInspectorSidebar = memo(function RightInspectorSidebar({
   onConvertKind,
   onToggleRoot,
   onSwitchAiModel,
-  onToggleAiCollapsed,
+  onOpenReading,
   onRetryAi,
   onResendAi,
   onForkAi,
@@ -359,25 +359,15 @@ export const RightInspectorSidebar = memo(function RightInspectorSidebar({
             </div>
 
             <div className="right-inspector__row">
-              <span>默认显示</span>
-              <fieldset className="seg-control unstyled-fieldset" aria-label="AI 卡片默认显示">
-                <button
-                  type="button"
-                  aria-pressed={node.collapsed}
-                  className={`seg-control__btn ${node.collapsed ? "is-active" : ""}`}
-                  onClick={() => onToggleAiCollapsed(node.id, true)}
-                >
-                  要点
-                </button>
-                <button
-                  type="button"
-                  aria-pressed={!node.collapsed}
-                  className={`seg-control__btn ${!node.collapsed ? "is-active" : ""}`}
-                  onClick={() => onToggleAiCollapsed(node.id, false)}
-                >
-                  完整
-                </button>
-              </fieldset>
+              <span>完整回答</span>
+              <button
+                type="button"
+                className="drawer__btn-ghost"
+                disabled={aiIsDraft}
+                onClick={() => onOpenReading(node.id)}
+              >
+                在阅读侧栏中打开
+              </button>
             </div>
 
             <div className="right-inspector__actions">

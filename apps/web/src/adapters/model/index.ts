@@ -57,6 +57,18 @@ export {
   SSE_DONE_SENTINEL,
   type SseEvent,
 } from "./sseParser.js";
+export {
+  buildModelProbeRequest,
+  extractTargetHostname,
+  MODEL_TEST_TIMEOUT_MS,
+  type ModelConnectionPath,
+  type ModelConnectionTestResult,
+  type ModelTestAdapterKind,
+  maskApiKeyInText,
+  sanitizeDisplayUrl,
+  type TestModelConnectionInput,
+  testModelConnection,
+} from "./testConnection.js";
 
 /**
  * Creates the default registry of web-compatible streaming `ModelAdapter` instances.

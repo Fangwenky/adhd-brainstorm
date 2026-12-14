@@ -5,6 +5,17 @@ export const MOTION_PREFERENCES = ["system", "full", "reduced"] as const;
 
 export type MotionPreference = (typeof MOTION_PREFERENCES)[number];
 
+export const FONT_SCALE_IDS = ["compact", "standard", "large", "xlarge"] as const;
+
+export type FontScaleId = (typeof FONT_SCALE_IDS)[number];
+
+export const FONT_SCALE_FACTORS: Readonly<Record<FontScaleId, number>> = {
+  compact: 0.94,
+  standard: 1.0,
+  large: 1.1,
+  xlarge: 1.22,
+};
+
 export const DEFAULT_USER_SETTINGS_ID = "default" as const;
 
 export const USER_SETTINGS_BOUNDS = {
@@ -19,6 +30,7 @@ export interface SyncedUserSettings {
   motionPreference: MotionPreference;
   atlasFloatEnabled: boolean;
   defaultProfileId: string | null;
+  fontScale: FontScaleId;
 }
 
 export const DEFAULT_SYNCED_USER_SETTINGS: Readonly<SyncedUserSettings> = {
@@ -28,6 +40,7 @@ export const DEFAULT_SYNCED_USER_SETTINGS: Readonly<SyncedUserSettings> = {
   motionPreference: "system",
   atlasFloatEnabled: true,
   defaultProfileId: null,
+  fontScale: "standard",
 };
 
 export interface ViewportState {
@@ -961,14 +974,20 @@ export function isCanvasNode(value: unknown): value is CanvasNode {
 }
 
 const VALID_MOTION_PREFERENCES: ReadonlySet<string> = new Set<MotionPreference>(MOTION_PREFERENCES);
+const VALID_FONT_SCALE_IDS: ReadonlySet<string> = new Set<FontScaleId>(FONT_SCALE_IDS);
 
-const ALLOWED_USER_SETTINGS_KEYS: ReadonlySet<string> = new Set([
+const REQUIRED_USER_SETTINGS_KEYS = [
   "theme",
   "enablePromptCache",
   "defaultNewWorkspaceCardKind",
   "motionPreference",
   "atlasFloatEnabled",
   "defaultProfileId",
+] as const;
+
+const ALLOWED_USER_SETTINGS_KEYS: ReadonlySet<string> = new Set([
+  ...REQUIRED_USER_SETTINGS_KEYS,
+  "fontScale",
 ]);
 
 const FORBIDDEN_PROTOTYPE_KEYS: ReadonlySet<string> = new Set([
@@ -984,6 +1003,10 @@ const userSettingsUtf8Encoder = new TextEncoder();
 
 export function isMotionPreference(value: unknown): value is MotionPreference {
   return typeof value === "string" && VALID_MOTION_PREFERENCES.has(value);
+}
+
+export function isFontScaleId(value: unknown): value is FontScaleId {
+  return typeof value === "string" && VALID_FONT_SCALE_IDS.has(value);
 }
 
 function hasControlCharacters(value: string): boolean {
@@ -1021,7 +1044,8 @@ function isSafeProfileIdOrNull(value: unknown): value is string | null {
  * Strictly validates a `SyncedUserSettings` object:
  * - Plain object with NO prototype-pollution keys (`__proto__`, `constructor`, `prototype`)
  * - Fail-closed plaintext secret rejection (`containsPlaintextSecretField` + secret-like value check)
- * - Strict 6-field whitelist and type validation
+ * - Strict 7-field whitelist (`fontScale` optional for backward compatibility with legacy 6-field rows;
+ *   strictly validated when present)
  */
 export function isValidSyncedUserSettings(value: unknown): value is SyncedUserSettings {
   if (!isPlainRecord(value)) {
@@ -1036,7 +1060,12 @@ export function isValidSyncedUserSettings(value: unknown): value is SyncedUserSe
       return false;
     }
   }
-  if (ownKeys.length !== ALLOWED_USER_SETTINGS_KEYS.size) {
+  for (const reqKey of REQUIRED_USER_SETTINGS_KEYS) {
+    if (!Object.hasOwn(value, reqKey)) {
+      return false;
+    }
+  }
+  if (Object.hasOwn(value, "fontScale") && !isFontScaleId(value.fontScale)) {
     return false;
   }
   return (
@@ -1073,6 +1102,7 @@ export function parseSyncedUserSettingsJson(rawJson: unknown): SyncedUserSetting
   if (!isValidSyncedUserSettings(parsed)) {
     return null;
   }
+  const rawFontScale: unknown = parsed.fontScale;
   return {
     theme: parsed.theme,
     enablePromptCache: parsed.enablePromptCache,
@@ -1080,6 +1110,7 @@ export function parseSyncedUserSettingsJson(rawJson: unknown): SyncedUserSetting
     motionPreference: parsed.motionPreference,
     atlasFloatEnabled: parsed.atlasFloatEnabled,
     defaultProfileId: parsed.defaultProfileId,
+    fontScale: isFontScaleId(rawFontScale) ? rawFontScale : DEFAULT_SYNCED_USER_SETTINGS.fontScale,
   };
 }
 

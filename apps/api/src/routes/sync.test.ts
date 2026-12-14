@@ -1840,4 +1840,97 @@ describe("local-first incremental sync API (/api/sync/*)", () => {
     expect(activeProfileRow.encrypted_secret).toBe(currentV2Envelope);
     expect(activeProfileRow.updated_at).toBe(5_000);
   });
+
+  it("[PR22 R2 P1-2] preserves fontScale when pushing user_settings via object form (record.settings) and rejects invalid fontScale", async () => {
+    const { app, env, authHeaders } = await setupAuthedApi();
+
+    // 1. Push object-form user_settings with fontScale: "xlarge"
+    const pushRes = await app.request(
+      "https://worker.example/api/sync/push",
+      {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({
+          clientId: "client-font-scale",
+          ops: [
+            {
+              opId: "op-us-obj-xlarge",
+              entity: "user_settings",
+              id: "default",
+              record: {
+                settings: {
+                  theme: "paper",
+                  enablePromptCache: true,
+                  defaultNewWorkspaceCardKind: "note",
+                  motionPreference: "system",
+                  atlasFloatEnabled: true,
+                  defaultProfileId: null,
+                  fontScale: "xlarge",
+                },
+              },
+              updatedAt: 10_000,
+              clientRev: 1,
+              deletedAt: null,
+            },
+          ],
+        }),
+      },
+      env,
+    );
+    expect(pushRes.status).toBe(200);
+    const pushBody = (await pushRes.json()) as SyncPushResponse;
+    expect(pushBody.accepted).toHaveLength(1);
+    expect(pushBody.conflicts).toEqual([]);
+
+    // 2. Pull back and confirm fontScale: "xlarge" round-trips faithfully
+    const pullRes = await app.request(
+      "https://worker.example/api/sync/pull?cursor=0",
+      { method: "GET", headers: authHeaders },
+      env,
+    );
+    expect(pullRes.status).toBe(200);
+    const pullBody = (await pullRes.json()) as {
+      changes: {
+        user_settings: Array<{ id: string; settings_json: string }>;
+      };
+    };
+    const row = pullBody.changes.user_settings.find((r) => r.id === "default");
+    expect(row).toBeDefined();
+    expect(JSON.parse(row?.settings_json ?? "{}")).toMatchObject({ fontScale: "xlarge" });
+
+    // 3. Reject invalid fontScale in object-form user_settings with HTTP 400
+    const badPushRes = await app.request(
+      "https://worker.example/api/sync/push",
+      {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({
+          clientId: "client-font-scale",
+          ops: [
+            {
+              opId: "op-us-obj-bad-scale",
+              entity: "user_settings",
+              id: "default",
+              record: {
+                settings: {
+                  theme: "paper",
+                  enablePromptCache: true,
+                  defaultNewWorkspaceCardKind: "note",
+                  motionPreference: "system",
+                  atlasFloatEnabled: true,
+                  defaultProfileId: null,
+                  fontScale: "gigantic",
+                },
+              },
+              updatedAt: 11_000,
+              clientRev: 2,
+              deletedAt: null,
+            },
+          ],
+        }),
+      },
+      env,
+    );
+    expect(badPushRes.status).toBe(400);
+  });
 });

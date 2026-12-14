@@ -1,13 +1,15 @@
 import {
   type CanvasNodeKind,
+  type FontScaleId,
   isCanvasNodeKind,
+  isFontScaleId,
   isMotionPreference,
   isThemeId,
   type MotionPreference,
   type ThemeId,
 } from "@adhd-brainstorm/shared";
 
-export type { MotionPreference };
+export type { FontScaleId, MotionPreference };
 
 export interface LocalUserPreferences {
   readonly theme: ThemeId;
@@ -15,6 +17,7 @@ export interface LocalUserPreferences {
   readonly defaultNewWorkspaceCardKind: CanvasNodeKind;
   readonly motionPreference: MotionPreference;
   readonly atlasFloatEnabled: boolean;
+  readonly fontScale: FontScaleId;
 }
 
 export const LOCAL_PREFERENCES_STORAGE_KEY = "adhd_brainstorm_v02_prefs";
@@ -25,6 +28,7 @@ export const DEFAULT_LOCAL_PREFERENCES: LocalUserPreferences = {
   defaultNewWorkspaceCardKind: "ai_branch",
   motionPreference: "system",
   atlasFloatEnabled: true,
+  fontScale: "standard",
 };
 
 export function loadLocalPreferences(): LocalUserPreferences {
@@ -57,6 +61,7 @@ export function loadLocalPreferences(): LocalUserPreferences {
         typeof rec.atlasFloatEnabled === "boolean"
           ? rec.atlasFloatEnabled
           : DEFAULT_LOCAL_PREFERENCES.atlasFloatEnabled,
+      fontScale: isFontScaleId(rec.fontScale) ? rec.fontScale : DEFAULT_LOCAL_PREFERENCES.fontScale,
     };
   } catch {
     return DEFAULT_LOCAL_PREFERENCES;

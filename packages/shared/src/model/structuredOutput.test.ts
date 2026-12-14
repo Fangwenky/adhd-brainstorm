@@ -10,9 +10,16 @@ import {
 } from "./structuredOutput.js";
 
 describe("Plan-A streaming structured output parser (<!--POINTS--> / <!--DETAIL-->)", () => {
-  it("exports the lightweight system prompt format instruction with exact markers", () => {
+  it("exports the v0.3.2 concise ADHD-friendly system prompt with exact markers and length bounds", () => {
     expect(STRUCTURED_OUTPUT_SYSTEM_PROMPT).toContain(STRUCTURED_POINTS_MARKER);
     expect(STRUCTURED_OUTPUT_SYSTEM_PROMPT).toContain(STRUCTURED_DETAIL_MARKER);
+    expect(STRUCTURED_OUTPUT_SYSTEM_PROMPT).toContain("3 bullets (max 4)");
+    expect(STRUCTURED_OUTPUT_SYSTEM_PROMPT).toContain("24 Chinese characters");
+    expect(STRUCTURED_OUTPUT_SYSTEM_PROMPT).toContain("16 English words");
+    expect(STRUCTURED_OUTPUT_SYSTEM_PROMPT).toContain("at most 300 Chinese characters");
+    expect(STRUCTURED_OUTPUT_SYSTEM_PROMPT).toContain("at most 1200");
+    expect(STRUCTURED_OUTPUT_SYSTEM_PROMPT).toContain('At most 3 "###" sections');
+    expect(STRUCTURED_OUTPUT_SYSTEM_PROMPT).toContain("No preamble");
   });
 
   it("parses standard Plan-A responses cleanly without leaking any protocol markers", () => {

@@ -1082,8 +1082,17 @@ describe("PR #10 Round 3 Surgical Regression Suite (P1-2, P1-3, P1-4)", () => {
 
     const cardA = document.querySelector('[data-node-id="A"]') as HTMLElement;
     expect(cardA).toBeTruthy();
-    // Before delete: card A renders the highlight anchor pointing to child card B
-    expect(cardA.querySelector('[data-anchor-to="B"]')).toBeTruthy();
+    // Before delete: opening ReadingPanel for card A renders the highlight anchor pointing to child card B
+    const expandA = Array.from(cardA.querySelectorAll("button")).find((b) =>
+      b.textContent?.includes("展开完整回答"),
+    );
+    expect(expandA).toBeTruthy();
+    fireEvent.click(expandA as HTMLButtonElement);
+    await waitFor(() => {
+      const panel = document.querySelector<HTMLElement>('[data-reading-panel="true"]');
+      expect(panel?.querySelector('[data-anchor-to="B"]')).toBeTruthy();
+    });
+    fireEvent.click(screen.getByRole("button", { name: "关闭阅读侧栏" }));
 
     // Select parent card A and soft-delete via Backspace
     fireEvent.pointerDown(cardA);
@@ -1118,10 +1127,19 @@ describe("PR #10 Round 3 Surgical Regression Suite (P1-2, P1-3, P1-4)", () => {
       expect(parsedSel?.sourceNodeId).toBe(newParentId);
     });
 
-    // Verify React state updated too: restored parent card renders the source highlight underline for child B!
+    // Verify React state updated too: restored parent card renders the source highlight underline for child B in ReadingPanel!
     const restoredCardEl = document.querySelector(`[data-node-id="${newParentId}"]`) as HTMLElement;
     expect(restoredCardEl).toBeTruthy();
-    expect(restoredCardEl.querySelector('[data-anchor-to="B"]')).toBeTruthy();
+    const expandRestored = Array.from(restoredCardEl.querySelectorAll("button")).find((b) =>
+      b.textContent?.includes("展开完整回答"),
+    );
+    expect(expandRestored).toBeTruthy();
+    fireEvent.click(expandRestored as HTMLButtonElement);
+    await waitFor(() => {
+      const panel = document.querySelector<HTMLElement>('[data-reading-panel="true"]');
+      expect(panel?.querySelector('[data-anchor-to="B"]')).toBeTruthy();
+    });
+    fireEvent.click(screen.getByRole("button", { name: "关闭阅读侧栏" }));
 
     // Clicking quote jump-back on surviving child card B flashes the newly restored parent card!
     const cardB = document.querySelector('[data-node-id="B"]') as HTMLElement;

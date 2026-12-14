@@ -900,41 +900,44 @@ describe("v0.2-M4 Deliverable 2: RightInspectorSidebar & 4-Kind Lossless Convers
     fireEvent.click(within(inspector).getByRole("button", { name: "− 列" }));
     expect(inspector.querySelector("[data-inspector-table-dims]")?.textContent).toBe("2 列 × 2 行");
 
-    // 2. AI controls: display mode 要点 <-> 完整 & model selector
+    // 2. AI controls: open in ReadingPanel (obsolete 要点/完整 toggle removed) & model selector
     const cardA = document.querySelector<HTMLElement>('[data-node-id="A"]') as HTMLElement;
     fireEvent.doubleClick(cardA);
     await waitFor(() => {
       expect(inspector.getAttribute("data-inspector-node-id")).toBe("A");
     });
-    fireEvent.click(within(inspector).getByRole("button", { name: "要点" }));
-    await waitFor(async () => {
-      const rec = await storage.getEntity("nodes", "A");
-      expect(rec?.collapsed).toBe(1);
-    });
-    fireEvent.click(within(inspector).getByRole("button", { name: "完整" }));
-    await waitFor(async () => {
-      const rec = await storage.getEntity("nodes", "A");
-      expect(rec?.collapsed).toBe(0);
-    });
+    expect(within(inspector).queryByRole("group", { name: "AI 卡片默认显示" })).toBeNull();
     const modelSelect = within(inspector).getByLabelText("卡片模型") as HTMLSelectElement;
     fireEvent.change(modelSelect, { target: { value: "prof-a::gpt-4o-mini" } });
     await waitFor(async () => {
       const rec = await storage.getEntity("nodes", "A");
       expect(rec?.ai_meta_json ?? "").toContain("gpt-4o-mini");
     });
+    fireEvent.click(within(inspector).getByRole("button", { name: "在阅读侧栏中打开" }));
+    await waitFor(() => {
+      expect(
+        document
+          .querySelector<HTMLElement>("[data-reading-panel='true']")
+          ?.getAttribute("data-reading-node-id"),
+      ).toBe("A");
+    });
 
     // 3. Timeline controls: range preset + lane name + quick add task
     const cardE = document.querySelector<HTMLElement>('[data-node-id="E"]') as HTMLElement;
     fireEvent.doubleClick(cardE);
-    await waitFor(() => {
-      expect(inspector.getAttribute("data-inspector-node-id")).toBe("E");
+    const inspectorE = await waitFor(() => {
+      const el = document.querySelector<HTMLElement>("[data-right-inspector='true']");
+      expect(el?.getAttribute("data-inspector-node-id")).toBe("E");
+      return el as HTMLElement;
     });
-    fireEvent.click(within(inspector).getByRole("button", { name: "本月" }));
-    const laneInput = within(inspector).getByLabelText("泳道名称") as HTMLInputElement;
+    fireEvent.click(within(inspectorE).getByRole("button", { name: "本月" }));
+    const laneInput = within(inspectorE).getByLabelText("泳道名称") as HTMLInputElement;
     fireEvent.change(laneInput, { target: { value: "三月冲刺" } });
-    const addTaskInput = within(inspector).getByLabelText("快速添加时间线任务") as HTMLInputElement;
+    const addTaskInput = within(inspectorE).getByLabelText(
+      "快速添加时间线任务",
+    ) as HTMLInputElement;
     fireEvent.change(addTaskInput, { target: { value: "检查器新增任务" } });
-    fireEvent.click(within(inspector).getByRole("button", { name: "+ 添加任务" }));
+    fireEvent.click(within(inspectorE).getByRole("button", { name: "+ 添加任务" }));
     await waitFor(() => {
       expect(cardE.textContent).toContain("检查器新增任务");
     });
@@ -943,11 +946,11 @@ describe("v0.2-M4 Deliverable 2: RightInspectorSidebar & 4-Kind Lossless Convers
     const cardD = document.querySelector<HTMLElement>('[data-node-id="D"]') as HTMLElement;
     fireEvent.doubleClick(cardD);
     await waitFor(() => {
-      expect(inspector.getAttribute("data-inspector-node-id")).toBe("D");
+      expect(inspectorE.getAttribute("data-inspector-node-id")).toBe("D");
     });
-    expect(within(inspector).getByText("字数统计")).toBeTruthy();
+    expect(within(inspectorE).getByText("字数统计")).toBeTruthy();
 
-    fireEvent.click(within(inspector).getByRole("button", { name: "删除卡片" }));
+    fireEvent.click(within(inspectorE).getByRole("button", { name: "删除卡片" }));
     await waitFor(async () => {
       expect(document.querySelector('[data-node-id="D"]')).toBeNull();
       expect(document.querySelector("[data-right-inspector='true']")).toBeNull();

@@ -132,7 +132,7 @@ describe("ADHD-Brainstorm v0.3.1: Model CORS Proxy, Atlas Auto-Height Doc Cards,
     expect(proxyCheckbox.checked).toBe(true);
 
     // 6. Canceling edit returns to new-profile smart default
-    fireEvent.click(screen.getByRole("button", { name: "取消编辑" }));
+    fireEvent.click(screen.getByRole("button", { name: "取消" }));
     expect(proxyCheckbox.checked).toBe(true);
 
     // 7. When cloud proxy is unavailable (e.g., static hosting), default useProxy is false
