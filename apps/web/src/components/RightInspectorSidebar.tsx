@@ -363,6 +363,7 @@ export const RightInspectorSidebar = memo(function RightInspectorSidebar({
               <button
                 type="button"
                 className="drawer__btn-ghost"
+                disabled={aiIsDraft}
                 onClick={() => onOpenReading(node.id)}
               >
                 在阅读侧栏中打开

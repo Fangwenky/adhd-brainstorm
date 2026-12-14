@@ -76,7 +76,11 @@ function maskSingleSecretValue(secret: string): string {
 const GENERIC_SK_KEY_RE = /\bsk-[A-Za-z0-9_-]{4,}\b/gi;
 const SENSITIVE_QUERY_PARAM_RE =
   /^(?:api[_-]?key|key|token|access[_-]?token|auth|secret|password|passwd|pwd)$/i;
-const RAW_URL_CREDENTIALS_RE = /((?:[a-z][a-z0-9+.-]*:)?\/\/)[^/@\r\n]+@/gi;
+const URL_WITH_AUTHORITY_RE = /^(?:[a-z][a-z0-9+.-]*:)?\/\//i;
+const RAW_URL_AUTHORITY_CREDENTIALS_RE = /((?:[a-z][a-z0-9+.-]*:)?\/\/)[^/\r\n?#]+@/gi;
+const RAW_URL_AUTHORITY_CREDENTIALS_EXTRACT_RE = /^((?:[a-z][a-z0-9+.-]*:)?\/\/)([^/\r\n?#]+)@/i;
+const RAW_URL_SCHEMELESS_CREDENTIALS_RE = /^[^/\s?#]+@/;
+const RAW_URL_SCHEMELESS_CREDENTIALS_EXTRACT_RE = /^([^/\s?#]+)@/;
 const RAW_URL_SENSITIVE_QUERY_RE =
   /([?&])(api[_-]?key|key|token|access[_-]?token|auth|secret|password|passwd|pwd)=([^&#\s]*)/gi;
 
@@ -134,54 +138,128 @@ export function maskApiKeyInText(
   return out;
 }
 
-function extractUrlEmbeddedSecrets(rawUrl: string): string[] {
-  const extracted: string[] = [];
+function safeDecodeUriComponent(value: string): string {
   try {
-    const parsed = new URL(rawUrl);
-    if (parsed.password) {
-      extracted.push(parsed.password);
+    return decodeURIComponent(value);
+  } catch {
+    return value;
+  }
+}
+
+function pushSecretCandidate(out: string[], raw: string): void {
+  const trimmed = raw.trim();
+  if (trimmed.length === 0) {
+    return;
+  }
+  out.push(trimmed);
+  const decoded = safeDecodeUriComponent(trimmed);
+  if (decoded !== trimmed && decoded.trim().length > 0) {
+    out.push(decoded);
+  }
+}
+
+function extractUrlEmbeddedSecrets(rawUrl: string): string[] {
+  const trimmed = rawUrl.trim();
+  if (trimmed.length === 0) {
+    return [];
+  }
+  const extracted: string[] = [];
+  let parsedHandled = false;
+
+  if (URL_WITH_AUTHORITY_RE.test(trimmed)) {
+    try {
+      const parsed = new URL(trimmed);
+      if (parsed.origin !== "null") {
+        parsedHandled = true;
+        if (parsed.username && parsed.password) {
+          pushSecretCandidate(extracted, `${parsed.username}:${parsed.password}`);
+        }
+        if (parsed.username) {
+          pushSecretCandidate(extracted, parsed.username);
+        }
+        if (parsed.password) {
+          pushSecretCandidate(extracted, parsed.password);
+        }
+        for (const [k, v] of parsed.searchParams.entries()) {
+          if (SENSITIVE_QUERY_PARAM_RE.test(k) && v.trim().length > 0) {
+            pushSecretCandidate(extracted, v);
+          }
+        }
+      }
+    } catch {
+      // Fall through to raw regex extraction below.
     }
-    for (const [k, v] of parsed.searchParams.entries()) {
-      if (SENSITIVE_QUERY_PARAM_RE.test(k) && v.trim().length > 0) {
-        extracted.push(v);
+  }
+
+  if (!parsedHandled) {
+    const authorityMatch = RAW_URL_AUTHORITY_CREDENTIALS_EXTRACT_RE.exec(trimmed);
+    const schemelessMatch = authorityMatch
+      ? null
+      : RAW_URL_SCHEMELESS_CREDENTIALS_EXTRACT_RE.exec(trimmed);
+    const userinfo = authorityMatch?.[2] ?? schemelessMatch?.[1] ?? "";
+    if (userinfo.length > 0) {
+      pushSecretCandidate(extracted, userinfo);
+      const colonIdx = userinfo.indexOf(":");
+      if (colonIdx !== -1) {
+        pushSecretCandidate(extracted, userinfo.slice(0, colonIdx));
+        pushSecretCandidate(extracted, userinfo.slice(colonIdx + 1));
       }
     }
-  } catch {
-    // Handled by raw regex fallback in sanitizeDisplayUrl.
+    const queryRe = new RegExp(RAW_URL_SENSITIVE_QUERY_RE.source, "gi");
+    let queryMatch: RegExpExecArray | null = queryRe.exec(trimmed);
+    while (queryMatch !== null) {
+      const val = queryMatch[3] ?? "";
+      if (val.length > 0) {
+        pushSecretCandidate(extracted, val);
+      }
+      queryMatch = queryRe.exec(trimmed);
+    }
   }
+
   return extracted;
 }
 
 /**
  * Strips `user:pass@` URL credentials, redacts sensitive query parameters (`key`, `api_key`, etc.),
- * and masks any known or `sk-*` secrets across both valid and malformed URL strings.
+ * and masks any known or `sk-*` secrets across both valid and malformed/scheme-less URL strings.
  */
 export function sanitizeDisplayUrl(
   rawUrl: string,
   secrets: readonly (string | null | undefined)[] = [],
 ): string {
-  let sanitized: string;
-  try {
-    const parsed = new URL(rawUrl);
-    parsed.username = "";
-    parsed.password = "";
-    const entries = Array.from(parsed.searchParams.entries());
-    const hasSensitiveParam = entries.some(([k]) => SENSITIVE_QUERY_PARAM_RE.test(k));
-    if (hasSensitiveParam) {
-      const query = entries
-        .map(([k, v]) =>
-          SENSITIVE_QUERY_PARAM_RE.test(k)
-            ? `${encodeURIComponent(k)}=[REDACTED]`
-            : `${encodeURIComponent(k)}=${encodeURIComponent(v)}`,
-        )
-        .join("&");
-      sanitized = `${parsed.origin}${parsed.pathname}${query ? `?${query}` : ""}${parsed.hash}`;
-    } else {
-      sanitized = parsed.toString();
+  const trimmed = rawUrl.trim();
+  let sanitized: string | null = null;
+
+  if (URL_WITH_AUTHORITY_RE.test(trimmed)) {
+    try {
+      const parsed = new URL(trimmed);
+      if (parsed.origin !== "null") {
+        parsed.username = "";
+        parsed.password = "";
+        const entries = Array.from(parsed.searchParams.entries());
+        const hasSensitiveParam = entries.some(([k]) => SENSITIVE_QUERY_PARAM_RE.test(k));
+        if (hasSensitiveParam) {
+          const query = entries
+            .map(([k, v]) =>
+              SENSITIVE_QUERY_PARAM_RE.test(k)
+                ? `${encodeURIComponent(k)}=[REDACTED]`
+                : `${encodeURIComponent(k)}=${encodeURIComponent(v)}`,
+            )
+            .join("&");
+          sanitized = `${parsed.origin}${parsed.pathname}${query ? `?${query}` : ""}${parsed.hash}`;
+        } else {
+          sanitized = parsed.toString();
+        }
+      }
+    } catch {
+      // Fall through to raw fallback below.
     }
-  } catch {
-    sanitized = rawUrl
-      .replace(RAW_URL_CREDENTIALS_RE, "$1")
+  }
+
+  if (sanitized === null) {
+    sanitized = trimmed
+      .replace(RAW_URL_AUTHORITY_CREDENTIALS_RE, "$1")
+      .replace(RAW_URL_SCHEMELESS_CREDENTIALS_RE, "")
       .replace(RAW_URL_SENSITIVE_QUERY_RE, "$1$2=[REDACTED]");
   }
   return maskApiKeyInText(sanitized, secrets);
@@ -212,11 +290,17 @@ export function extractTargetHostname(
           ? OPENROUTER_API_BASE_URL
           : DEFAULT_OPENAI_BASE_URL;
   const normalized = normalizeBaseUrl(rawBaseUrl, fallback);
-  try {
-    return new URL(normalized).host || sanitizeDisplayUrl(normalized);
-  } catch {
-    return sanitizeDisplayUrl(normalized);
+  if (URL_WITH_AUTHORITY_RE.test(normalized)) {
+    try {
+      const parsed = new URL(normalized);
+      if (parsed.origin !== "null" && parsed.host) {
+        return parsed.host;
+      }
+    } catch {
+      // Fall through to sanitized URL fallback below.
+    }
   }
+  return sanitizeDisplayUrl(normalized);
 }
 
 export function buildModelProbeRequest(input: {
@@ -395,7 +479,12 @@ export async function testModelConnection(
   const timeoutMs = input.timeoutMs ?? MODEL_TEST_TIMEOUT_MS;
   const timeoutSec = Math.max(1, Math.round(timeoutMs / 1000));
   const probe = buildModelProbeRequest(input);
-  const secrets = [input.apiKey, input.authToken, ...extractUrlEmbeddedSecrets(probe.targetUrl)];
+  const secrets = [
+    input.apiKey,
+    input.authToken,
+    ...extractUrlEmbeddedSecrets(input.baseUrl),
+    ...extractUrlEmbeddedSecrets(probe.targetUrl),
+  ];
   const maskedTargetUrl = sanitizeDisplayUrl(probe.targetUrl, secrets);
 
   if (input.signal?.aborted) {

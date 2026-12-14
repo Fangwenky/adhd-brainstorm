@@ -785,7 +785,7 @@ export function ModelSettingsContent({
     setOpenRowMenuId(null);
     setFormError(null);
     setFormSuccess(null);
-    clearRowTest(profileId, false);
+    clearRowTest(profileId, true);
     try {
       await onDeleteProfile(profileId);
       setRowTestStates((prev) => {

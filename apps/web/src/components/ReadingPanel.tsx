@@ -63,11 +63,13 @@ function getReadingPanelMeta(node: CanvasNode): string {
           ? "生成中"
           : node.aiMeta.status === "queued"
             ? "排队中"
-            : node.aiMeta.status === "error"
-              ? "出错"
-              : node.aiMeta.status === "aborted"
-                ? "已停止"
-                : node.aiMeta.timestampLabel || formatClockLabel(node.updatedAt);
+            : node.aiMeta.status === "draft"
+              ? "草稿"
+              : node.aiMeta.status === "error"
+                ? "出错"
+                : node.aiMeta.status === "aborted"
+                  ? "已停止"
+                  : node.aiMeta.timestampLabel || formatClockLabel(node.updatedAt);
       const chars = node.content.trim().length.toLocaleString("en-US");
       return `${node.aiMeta.model} · ${statusText} · ${chars} 字`;
     }
@@ -153,6 +155,8 @@ export const ReadingPanel = memo(function ReadingPanel({
   const isStreaming =
     node?.kind === "ai_branch" &&
     (node.aiMeta.status === "streaming" || node.aiMeta.status === "queued");
+  const isDraftAi = node?.kind === "ai_branch" && node.aiMeta.status === "draft";
+  const followUpDisabled = isStreaming || isDraftAi;
   const nodeContent = node?.content ?? "";
 
   useEffect(() => {
@@ -309,7 +313,7 @@ export const ReadingPanel = memo(function ReadingPanel({
   }, [node]);
 
   const handleSubmit = useCallback(() => {
-    if (!node || isStreaming) {
+    if (!node || followUpDisabled) {
       return;
     }
     const trimmed = followUpTextRef.current.trim();
@@ -320,7 +324,7 @@ export const ReadingPanel = memo(function ReadingPanel({
     followUpTextRef.current = "";
     setFollowUpText("");
     onSubmitFollowUp(node.id, trimmed);
-  }, [isStreaming, node, onSubmitFollowUp]);
+  }, [followUpDisabled, node, onSubmitFollowUp]);
 
   if (!node) {
     return null;
@@ -330,9 +334,11 @@ export const ReadingPanel = memo(function ReadingPanel({
   const metaLine = getReadingPanelMeta(node);
   const placeholder = isStreaming
     ? "回答生成中…"
-    : node.kind === "ai_branch"
-      ? "追问这条回答…"
-      : "基于这张卡片追问…";
+    : isDraftAi
+      ? "请先发送当前问题…"
+      : node.kind === "ai_branch"
+        ? "追问这条回答…"
+        : "基于这张卡片追问…";
 
   return (
     <aside
@@ -602,14 +608,14 @@ export const ReadingPanel = memo(function ReadingPanel({
             aria-label="追问输入框"
             data-reading-followup-input="true"
             placeholder={placeholder}
-            disabled={isStreaming}
+            disabled={followUpDisabled}
             value={followUpText}
             onChange={(e) => {
               followUpTextRef.current = e.target.value;
               setFollowUpText(e.target.value);
             }}
             onKeyDown={(e) => {
-              if (isStreaming || e.repeat || isImeComposingEvent(e)) {
+              if (followUpDisabled || e.repeat || isImeComposingEvent(e)) {
                 return;
               }
               if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
@@ -622,7 +628,7 @@ export const ReadingPanel = memo(function ReadingPanel({
             type="button"
             className="reading-panel__send-btn"
             aria-label="发送追问"
-            disabled={isStreaming || followUpText.trim().length === 0}
+            disabled={followUpDisabled || followUpText.trim().length === 0}
             onClick={handleSubmit}
           >
             ⌘↵

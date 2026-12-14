@@ -6896,6 +6896,15 @@ export function SpatialApp({
       if (editingNodeIdRef.current !== null) {
         exitEditingNode();
       }
+      const wsId = activeWorkspaceIdRef.current;
+      const targetNode = wsId
+        ? workspaceContentRef.current[wsId]?.nodes.find(
+            (n) => n.id === nodeId && n.deletedAt === null,
+          )
+        : undefined;
+      if (!targetNode) {
+        return;
+      }
       readingNodeIdRef.current = nodeId;
       setReadingNodeId(nodeId);
       selectedNodeIdRef.current = nodeId;
@@ -7872,6 +7881,29 @@ export function SpatialApp({
       }
 
       const rect = range.getBoundingClientRect();
+      const readingScrollEl = bodyEl.closest<HTMLElement>("[data-reading-scroll-body]");
+      if (readingScrollEl) {
+        const scrollRect = readingScrollEl.getBoundingClientRect();
+        const hasScrollViewport = scrollRect.height > 0 && scrollRect.width > 0;
+        if (hasScrollViewport) {
+          const intersectsScrollViewport =
+            rect.bottom > scrollRect.top &&
+            rect.top < scrollRect.bottom &&
+            rect.right > scrollRect.left &&
+            rect.left < scrollRect.right;
+          if (!intersectsScrollViewport) {
+            if (activeSelectionRef.current) {
+              clearActiveSelection();
+            }
+            return;
+          }
+        } else if (rect.bottom <= 0 || rect.top < 0) {
+          if (activeSelectionRef.current) {
+            clearActiveSelection();
+          }
+          return;
+        }
+      }
       const { width } = viewportSizeRef.current;
       const barWidth = 290;
       const rawTop = rect.top > 0 ? rect.top - 42 : 120;
