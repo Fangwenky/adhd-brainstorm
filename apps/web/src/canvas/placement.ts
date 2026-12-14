@@ -349,3 +349,68 @@ export function placeIndependentCard(params: Omit<PlaceIndependentCardsParams, "
   const [pos] = placeIndependentCards({ ...params, count: 1 });
   return pos ?? { x: 0, y: 0 };
 }
+
+/**
+ * Single-pass non-destructive downward overlap avoidance (v0.3.2 Spec §3.3).
+ *
+ * When font scale increases, cards retain their X coordinate and width while growing vertically.
+ * Iterating top-to-bottom ensures each overlapping card is pushed downward at most ONCE to
+ * maintain at least `minVerticalGap` (default 24px) clearance from overlapping cards above it,
+ * while leaving all non-overlapping cards untouched.
+ */
+export function computeDownwardOverlapAvoidance(
+  nodes: readonly CanvasNode[],
+  measuredHeights?: ReadonlyMap<string, number>,
+  minVerticalGap = 24,
+): Map<string, number> {
+  const gap = Math.max(0, finiteOr(minVerticalGap, 24));
+  const active = nodes
+    .filter((n) => n.deletedAt === null)
+    .map((n) => ({
+      id: n.id,
+      x: finiteOr(n.x, 0),
+      y: finiteOr(n.y, 0),
+      width: Math.max(1, finiteOr(n.width, DEFAULT_CARD_WIDTHS[n.kind])),
+      height: resolveNodeHeight(n, measuredHeights),
+    }))
+    .sort((a, b) => a.y - b.y || a.x - b.x || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+
+  const placed: Array<{
+    readonly id: string;
+    readonly x: number;
+    readonly y: number;
+    readonly width: number;
+    readonly height: number;
+  }> = [];
+  const movedYById = new Map<string, number>();
+
+  for (const card of active) {
+    let targetY = card.y;
+    let adjusted = true;
+    while (adjusted) {
+      adjusted = false;
+      for (const prev of placed) {
+        const horizOverlap = card.x < prev.x + prev.width && card.x + card.width > prev.x;
+        if (!horizOverlap) {
+          continue;
+        }
+        // Only push cards that genuinely overlap vertically with a placed card above them.
+        const vertOverlap = targetY < prev.y + prev.height && targetY + card.height > prev.y;
+        if (vertOverlap) {
+          const pushedY = Math.ceil(prev.y + prev.height + gap);
+          if (pushedY > targetY) {
+            targetY = pushedY;
+            adjusted = true;
+          }
+        }
+      }
+    }
+
+    if (targetY !== card.y) {
+      movedYById.set(card.id, targetY);
+    }
+    placed.push({ ...card, y: targetY });
+  }
+
+  return movedYById;
+}

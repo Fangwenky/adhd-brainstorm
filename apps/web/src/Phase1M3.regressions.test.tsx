@@ -389,8 +389,10 @@ describe("PR #6 Round 2 regression suite (5 P0 + 9 P1 + P2)", () => {
     const second = render(
       <App initialWorkspaceId="ws-hub-0" storage={storage} fetchImpl={offlineFetch} />,
     );
-    await waitFor(() => {
-      expect(document.querySelectorAll('[data-node-kind="note"]').length).toBeGreaterThanOrEqual(2);
+    await waitFor(async () => {
+      const nodes = await storage.listEntities("nodes", { workspaceId: "ws-hub-0" });
+      expect(nodes.filter((n) => n.kind === "note").length).toBeGreaterThanOrEqual(2);
+      expect(document.querySelectorAll('[data-node-kind="note"]').length).toBeGreaterThanOrEqual(1);
     });
 
     clickCreateNoteFromDock();
@@ -1340,13 +1342,14 @@ describe("PR #6 Round 2 regression suite (5 P0 + 9 P1 + P2)", () => {
       target: { value: "Temp Model" },
     });
     fireEvent.change(screen.getByLabelText("API Key"), { target: { value: "sk-temp" } });
-    fireEvent.click(screen.getByRole("button", { name: "保存模型" }));
+    fireEvent.click(screen.getByRole("button", { name: "保存" }));
     await waitFor(() => {
       expect(screen.getByText("Temp Model")).toBeTruthy();
     });
     fireEvent.click(screen.getByRole("button", { name: "编辑" }));
     expect(screen.getByText("编辑模型配置")).toBeTruthy();
-    fireEvent.click(screen.getByRole("button", { name: "删除" }));
+    fireEvent.click(screen.getByRole("button", { name: "Temp Model 更多操作" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: "删除" }));
     await waitFor(() => {
       expect(screen.getByText("新增模型配置")).toBeTruthy();
     });

@@ -7,8 +7,8 @@ import { Profiler } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { App } from "./App.js";
 import { createCamera } from "./canvas/camera.js";
-import { AiBranchCard } from "./components/AiBranchCard.js";
 import { LOCAL_TRIAL_STORAGE_KEY } from "./components/AuthGateModal.js";
+import { ReadingPanel } from "./components/ReadingPanel.js";
 import { findReadingCardId } from "./components/SpatialApp.js";
 
 function mockBrowserSelection(targetNode: Node, text: string) {
@@ -107,6 +107,10 @@ describe("Phase 0 Spatial Prototype UI behaviors", () => {
 
   it("reveals floating selection bar on AI card text selection and spawns linked branch, new question, and todo task", () => {
     render(<App initialWorkspaceId="ws-hub-0" />);
+
+    const openReadBtn = document.querySelector<HTMLButtonElement>('[data-reading-toggle="A"]');
+    expect(openReadBtn).toBeTruthy();
+    fireEvent.click(openReadBtn as HTMLButtonElement);
 
     const cardBody = document.querySelector('[data-card-body-id="A"]');
     expect(cardBody).toBeTruthy();
@@ -306,6 +310,9 @@ describe("Phase 0 Spatial Prototype UI behaviors", () => {
 
   it("clears active selection on wheel, Escape, and blank-canvas click without deadlocking", () => {
     render(<App initialWorkspaceId="ws-hub-0" />);
+    const openReadBtn = document.querySelector<HTMLButtonElement>('[data-reading-toggle="A"]');
+    expect(openReadBtn).toBeTruthy();
+    fireEvent.click(openReadBtn as HTMLButtonElement);
     const cardBody = document.querySelector('[data-card-body-id="A"]');
     const paragraph = cardBody?.querySelector("p") as Node;
     const wsLayer = document.querySelector(".workspace-layer") as HTMLDivElement;
@@ -418,9 +425,8 @@ describe("Phase 0 Spatial Prototype UI behaviors", () => {
     });
 
     render(
-      <AiBranchCard
+      <ReadingPanel
         node={node}
-        childCount={1}
         anchors={[
           {
             targetNodeId: "child-second",
@@ -430,18 +436,14 @@ describe("Phase 0 Spatial Prototype UI behaviors", () => {
             anchorIndex: 1,
           },
         ]}
-        selected={false}
-        flashing={false}
-        dragging={false}
-        onSelect={vi.fn()}
-        onHoverChange={vi.fn()}
-        onFocusChange={vi.fn()}
-        onDragStart={vi.fn()}
+        onClose={vi.fn()}
+        onLocateCard={vi.fn()}
+        onEnterEdit={vi.fn()}
+        onToggleRoot={vi.fn()}
+        onDeleteNode={vi.fn()}
         onJumpToNode={vi.fn()}
         onHighlightEdge={vi.fn()}
-        onSpawnFollowUps={vi.fn()}
-        onAbortStream={vi.fn()}
-        onRegisterElement={vi.fn()}
+        onSubmitFollowUp={vi.fn()}
       />,
     );
 
@@ -556,6 +558,9 @@ describe("Phase 0 Spatial Prototype UI behaviors", () => {
       expect(initialIds.has("A")).toBe(true);
       expect(initialIds.has("C")).toBe(true);
 
+      const openReadBtn = document.querySelector<HTMLButtonElement>('[data-reading-toggle="A"]');
+      expect(openReadBtn).toBeTruthy();
+      fireEvent.click(openReadBtn as HTMLButtonElement);
       const cardBody = document.querySelector('[data-card-body-id="A"]');
       const paragraph = cardBody?.querySelector("p") as Node;
       expect(paragraph).toBeTruthy();

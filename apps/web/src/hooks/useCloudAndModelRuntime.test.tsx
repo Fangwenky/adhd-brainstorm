@@ -95,6 +95,7 @@ describe("useCloudAndModelRuntime v0.3 E2EE, user_settings sync & non-interrupti
       motionPreference: "reduced",
       atlasFloatEnabled: false,
       defaultProfileId: "prof-v2-cloud",
+      fontScale: "large",
     };
 
     // Start with local prefs different from remote -> first login remote must win & mirror to localStorage!
@@ -104,6 +105,7 @@ describe("useCloudAndModelRuntime v0.3 E2EE, user_settings sync & non-interrupti
       defaultNewWorkspaceCardKind: "ai_branch",
       motionPreference: "system",
       atlasFloatEnabled: true,
+      fontScale: "standard",
     });
 
     let authenticated = false;
@@ -303,6 +305,7 @@ describe("useCloudAndModelRuntime v0.3 E2EE, user_settings sync & non-interrupti
       defaultNewWorkspaceCardKind: "note",
       motionPreference: "reduced",
       atlasFloatEnabled: false,
+      fontScale: "large",
     });
 
     // Migrate legacy v1 profile using its old vault passphrase -> upgraded to v2!
@@ -403,6 +406,7 @@ describe("useCloudAndModelRuntime v0.3 E2EE, user_settings sync & non-interrupti
       defaultNewWorkspaceCardKind: "table",
       motionPreference: "full",
       atlasFloatEnabled: false,
+      fontScale: "compact",
     });
 
     let authenticated = false;
@@ -495,6 +499,7 @@ describe("useCloudAndModelRuntime v0.3 E2EE, user_settings sync & non-interrupti
       motionPreference: "full",
       atlasFloatEnabled: false,
       defaultProfileId: null,
+      fontScale: "compact",
     });
     unmount();
   });
@@ -959,6 +964,7 @@ describe("useCloudAndModelRuntime v0.3 E2EE, user_settings sync & non-interrupti
       defaultNewWorkspaceCardKind: "table",
       motionPreference: "reduced",
       atlasFloatEnabled: false,
+      fontScale: "standard",
     });
 
     let pullShouldFail = true;
@@ -1009,6 +1015,7 @@ describe("useCloudAndModelRuntime v0.3 E2EE, user_settings sync & non-interrupti
                   motionPreference: "system",
                   atlasFloatEnabled: true,
                   defaultProfileId: "prof-deleted-ghost",
+                  fontScale: "standard",
                 } satisfies SyncedUserSettings),
                 created_at: 1000,
                 updated_at: Date.now() + 60_000,

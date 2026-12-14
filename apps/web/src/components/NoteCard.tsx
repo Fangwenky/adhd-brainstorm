@@ -10,6 +10,7 @@ import {
   type PointerEvent,
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -29,6 +30,7 @@ export interface NoteCardProps {
   readonly anchors?: readonly AnchorLinkTarget[];
   readonly selected: boolean;
   readonly editing?: boolean;
+  readonly readingOpen?: boolean;
   readonly flashing?: boolean;
   readonly pulsing?: boolean;
   readonly dragging: boolean;
@@ -41,6 +43,7 @@ export interface NoteCardProps {
   readonly onJumpToNode?: (nodeId: string) => void;
   readonly onHighlightEdge?: (targetNodeId: string | null) => void;
   readonly onUpdateNote: (nodeId: string, patch: { title?: string; content?: string }) => void;
+  readonly onOpenReading?: (nodeId: string) => void;
   readonly onDeleteNode?: (nodeId: string) => void;
   readonly quickDeleteHidden?: boolean;
   readonly menuCloseSeq?: number;
@@ -67,6 +70,7 @@ export const NoteCard = memo(function NoteCard({
   anchors = [],
   selected,
   editing = false,
+  readingOpen = false,
   flashing = false,
   pulsing = false,
   dragging,
@@ -79,6 +83,7 @@ export const NoteCard = memo(function NoteCard({
   onJumpToNode,
   onHighlightEdge,
   onUpdateNote,
+  onOpenReading,
   onDeleteNode,
   quickDeleteHidden = false,
   menuCloseSeq = 0,
@@ -87,7 +92,9 @@ export const NoteCard = memo(function NoteCard({
   onRegisterElement,
 }: NoteCardProps) {
   const [menuOpen, setMenuOpen] = useState(false);
+  const [isOverflowing, setIsOverflowing] = useState(false);
   const menuWrapRef = useRef<HTMLDivElement | null>(null);
+  const browseBodyRef = useRef<HTMLDivElement | null>(null);
   const editorHandleRef = useRef<UnifiedMarkdownEditorHandle | null>(null);
   const pendingClickCoordsRef = useRef<{ readonly x: number; readonly y: number } | null>(null);
 
@@ -216,6 +223,35 @@ export const NoteCard = memo(function NoteCard({
   ) : null;
 
   const isEmptyBrowse = node.title.trim().length === 0 && node.content.trim().length === 0;
+  const noteCharCount = node.content.trim().length;
+
+  useLayoutEffect(() => {
+    void node.title;
+    if (editing || isEmptyBrowse) {
+      setIsOverflowing(false);
+      return;
+    }
+    const el = browseBodyRef.current;
+    if (!el) {
+      return;
+    }
+    const checkOverflow = () => {
+      if (el.scrollHeight > 0) {
+        setIsOverflowing(el.scrollHeight > 322);
+      } else {
+        // Fallback heuristic for non-layout test environments (jsdom where scrollHeight === 0).
+        const lines = node.content.split("\n").length;
+        setIsOverflowing(lines > 10 || noteCharCount > 260);
+      }
+    };
+    checkOverflow();
+    if (typeof ResizeObserver === "undefined") {
+      return;
+    }
+    const ro = new ResizeObserver(checkOverflow);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [editing, isEmptyBrowse, node.content, node.title, noteCharCount]);
 
   return (
     <article
@@ -223,11 +259,13 @@ export const NoteCard = memo(function NoteCard({
       data-node-id={node.id}
       data-node-kind="note"
       data-editing={editing ? "true" : "false"}
+      data-reading-active={readingOpen ? "true" : "false"}
       className={[
         "card",
         "card--note",
         selected ? "is-selected" : "",
         editing ? "is-editing" : "",
+        readingOpen ? "is-reading" : "",
         flashing ? "is-flashing" : "",
         pulsing ? "is-pulsing" : "",
         dragging ? "is-dragging" : "",
@@ -326,7 +364,7 @@ export const NoteCard = memo(function NoteCard({
         </div>
 
         {editing ? (
-          <div className="note__unified-edit">
+          <div className="note__unified-edit card__scroll">
             {rootBadge ? <div className="note__root-badge-slot">{rootBadge}</div> : null}
             <UnifiedMarkdownEditor
               value={composedDoc}
@@ -342,23 +380,46 @@ export const NoteCard = memo(function NoteCard({
             />
           </div>
         ) : (
-          <div className="note__browse-body card__body" data-note-browse="true">
-            {isEmptyBrowse ? (
-              <div className="note__empty-placeholder">
-                {rootBadge}
-                <span>标题</span>
-              </div>
-            ) : (
-              <SafeMarkdown
-                content={renderableDoc.markdown}
-                anchors={shiftedAnchors}
-                firstLineAsTitle={true}
-                contentOffset={renderableDoc.bodyOffset}
-                titlePrefix={rootBadge}
-                onJumpToNode={onJumpToNode}
-                onHighlightEdge={onHighlightEdge}
-              />
-            )}
+          <div className={`note__browse-wrap ${isOverflowing ? "is-capped" : ""}`}>
+            <div
+              ref={browseBodyRef}
+              className="note__browse-body card__body"
+              data-note-browse="true"
+            >
+              {isEmptyBrowse ? (
+                <div className="note__empty-placeholder">
+                  {rootBadge}
+                  <span>标题</span>
+                </div>
+              ) : (
+                <SafeMarkdown
+                  content={renderableDoc.markdown}
+                  anchors={shiftedAnchors}
+                  firstLineAsTitle={true}
+                  contentOffset={renderableDoc.bodyOffset}
+                  titlePrefix={rootBadge}
+                  onJumpToNode={onJumpToNode}
+                  onHighlightEdge={onHighlightEdge}
+                />
+              )}
+            </div>
+            {isOverflowing ? <div className="card__body-fade" aria-hidden="true" /> : null}
+            {isOverflowing || readingOpen ? (
+              <button
+                type="button"
+                className={`card__expand-toggle ${readingOpen ? "is-reading" : ""}`}
+                data-reading-toggle={node.id}
+                onPointerDown={(e) => e.stopPropagation()}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onOpenReading?.(node.id);
+                }}
+              >
+                {readingOpen
+                  ? "阅读中 ›"
+                  : `继续阅读 · ${noteCharCount.toLocaleString("en-US")} 字`}
+              </button>
+            ) : null}
           </div>
         )}
       </div>

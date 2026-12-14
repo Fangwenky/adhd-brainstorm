@@ -1047,14 +1047,22 @@ describe("PR #13 Round 2 Regressions (P0-1..P0-4, P1-1..P1-13 & Core P2s)", () =
     });
     const cardB = document.querySelector<HTMLElement>('[data-node-id="note-b-p23"]') as HTMLElement;
 
-    // 1. [P2-2] Double-clicking decorative .md__code-lang does NOT create a bogus selection
+    // 1. [P2-2] Open ReadingPanel on ai-code-p22 -> double-clicking decorative .md__code-lang does NOT create a bogus selection
     window.getSelection()?.removeAllRanges();
-    const codeLang = cardAi.querySelector<HTMLElement>(".md__code-lang");
+    fireEvent.click(
+      cardAi.querySelector('[data-reading-toggle="ai-code-p22"]') as HTMLButtonElement,
+    );
+    const codeLang = document.querySelector<HTMLElement>(
+      '[data-reading-panel="true"] .md__code-lang',
+    );
     expect(codeLang).toBeTruthy();
     fireEvent.doubleClick(codeLang as HTMLElement);
     expect(window.getSelection()?.toString() ?? "").toBe("");
 
-    // 2. [P2-3] Editing cardAi, then clicking a control button on cardB cleanly exits cardAi editing!
+    // 2. [P2-3] Double-clicking cardAi enters edit mode (mutually exclusive with ReadingPanel),
+    //    then clicking a control button on cardB cleanly exits cardAi editing!
+    fireEvent.doubleClick(cardAi);
+    expect(document.querySelector('[data-reading-panel="true"]')).toBeNull();
     expect(cardAi.getAttribute("data-editing")).toBe("true");
     const moreBtnB = cardB.querySelector<HTMLButtonElement>(
       '[aria-label="笔记更多操作"]',

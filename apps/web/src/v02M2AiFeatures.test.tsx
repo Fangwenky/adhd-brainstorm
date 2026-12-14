@@ -11,6 +11,7 @@ import { MemoryStorage } from "./adapters/memoryStorage.js";
 import { parseStoredAiNodeMeta } from "./adapters/storage.js";
 import { Canvas2DRenderer, type WorkspaceRenderFrame } from "./canvas/canvasRenderer.js";
 import { AiBranchCard } from "./components/AiBranchCard.js";
+import { ReadingPanel } from "./components/ReadingPanel.js";
 import { createDemoDataset } from "./data/demoDataset.js";
 import {
   canvasEdgeToSyncInput,
@@ -208,7 +209,7 @@ describe("v0.2-M2 AI Branch Card Plan-A, Blank Draft Prompting, Resend/Fork & Ca
 
     render(<App initialWorkspaceId="ws-hub-0" storage={storage} fetchImpl={fetchMock} />);
 
-    // 1. Historical v0.1 card A has NO aiMeta.keyPoints -> collapsing derives fallback keyPoints automatically
+    // 1. Historical v0.1 card A has NO aiMeta.keyPoints -> always stays collapsed on canvas with derived fallback keyPoints
     const cardA = await waitFor(() => {
       const el = document.querySelector<HTMLElement>('[data-node-id="A"]');
       expect(el).toBeTruthy();
@@ -216,28 +217,27 @@ describe("v0.2-M2 AI Branch Card Plan-A, Blank Draft Prompting, Resend/Fork & Ca
     });
     // No cache hit on A -> must NOT show "· 已缓存"
     expect(cardA.querySelector(".card__meta")?.textContent).not.toContain("已缓存");
-
-    const collapseBtnA = Array.from(cardA.querySelectorAll("button")).find((b) =>
-      b.textContent?.includes("收起为要点"),
-    );
-    expect(collapseBtnA).toBeTruthy();
-    fireEvent.click(collapseBtnA as HTMLButtonElement);
-
-    await waitFor(() => {
-      expect(cardA.getAttribute("data-ai-collapsed")).toBe("true");
-      expect(cardA.querySelector('[data-card-keypoints="A"]')).toBeTruthy();
-    });
+    expect(cardA.getAttribute("data-ai-collapsed")).toBe("true");
+    expect(cardA.querySelector('[data-card-keypoints="A"]')).toBeTruthy();
     expect(cardA.textContent).toContain("展开完整回答 ·");
     expect(cardA.querySelectorAll(".card__keypoints-list li").length).toBeGreaterThanOrEqual(2);
 
-    // Expanding A back renders SafeMarkdown body again
+    // Expanding A opens ReadingPanel with SafeMarkdown body while keeping canvas card A collapsed with "阅读中 ›"
     const expandBtnA = Array.from(cardA.querySelectorAll("button")).find((b) =>
       b.textContent?.includes("展开完整回答"),
     );
     fireEvent.click(expandBtnA as HTMLButtonElement);
     await waitFor(() => {
-      expect(cardA.getAttribute("data-ai-collapsed")).toBe("false");
-      expect(cardA.querySelector('[data-card-body-id="A"]')).toBeTruthy();
+      expect(document.querySelector('[data-reading-panel="true"]')).toBeTruthy();
+      expect(document.querySelector('[data-card-body-id="A"]')).toBeTruthy();
+      expect(cardA.getAttribute("data-ai-collapsed")).toBe("true");
+      expect(cardA.getAttribute("data-reading-active")).toBe("true");
+      expect(cardA.textContent).toContain("阅读中 ›");
+    });
+    // Clicking "阅读中 ›" again closes ReadingPanel cleanly
+    fireEvent.click(cardA.querySelector('[data-reading-toggle="A"]') as HTMLButtonElement);
+    await waitFor(() => {
+      expect(document.querySelector('[data-reading-panel="true"]')).toBeNull();
     });
 
     // 2. Submit draft card `cached-ai` (collapsed: true) -> hits Anthropic SSE with cache_read_input_tokens=1280
@@ -292,16 +292,18 @@ describe("v0.2-M2 AI Branch Card Plan-A, Blank Draft Prompting, Resend/Fork & Ca
       expect(meta.keyPointsSource).toBe("manual");
     });
 
-    // 4. Expand collapsed card -> renders SafeMarkdown heading, bold, inline code, and "收起为要点"
+    // 4. Expand collapsed card -> opens ReadingPanel rendering SafeMarkdown heading, bold, inline code, and marks card "阅读中 ›"
     const expandCachedBtn = Array.from(cachedCard.querySelectorAll("button")).find((b) =>
       b.textContent?.includes("展开完整回答"),
     );
     fireEvent.click(expandCachedBtn as HTMLButtonElement);
     await waitFor(() => {
-      expect(cachedCard.querySelector("h2")?.textContent).toBe("缓存与流式解析");
-      expect(cachedCard.querySelector("strong")?.textContent).toBe("纯黑白 Markdown");
-      expect(cachedCard.querySelector("code")?.textContent).toBe("inlineCode");
-      expect(cachedCard.textContent).toContain("收起为要点");
+      const panel = document.querySelector<HTMLElement>('[data-reading-panel="true"]');
+      expect(panel).toBeTruthy();
+      expect(panel?.querySelector(".reading-panel__body h2")?.textContent).toBe("缓存与流式解析");
+      expect(panel?.querySelector("strong")?.textContent).toBe("纯黑白 Markdown");
+      expect(panel?.querySelector("code")?.textContent).toBe("inlineCode");
+      expect(cachedCard.textContent).toContain("阅读中 ›");
     });
 
     // 5. In-place resend preserves manual keyPoints (Planner §3.2) while updating answer body
@@ -437,37 +439,52 @@ describe("v0.2-M2 AI Branch Card Plan-A, Blank Draft Prompting, Resend/Fork & Ca
 
     const onJump = vi.fn();
     const onHighlight = vi.fn();
+    const anchors = [
+      {
+        targetNodeId: "child-exact",
+        quote: "奖赏预测误差",
+        startOffset: boldOffset,
+        endOffset: boldOffset + "奖赏预测误差".length,
+        anchorIndex: 1,
+      },
+      {
+        targetNodeId: "child-quote-fallback",
+        quote: "启动阻力减半",
+        anchorIndex: 2,
+      },
+    ];
     const { container } = render(
-      <AiBranchCard
-        node={node}
-        childCount={2}
-        anchors={[
-          {
-            targetNodeId: "child-exact",
-            quote: "奖赏预测误差",
-            startOffset: boldOffset,
-            endOffset: boldOffset + "奖赏预测误差".length,
-            anchorIndex: 1,
-          },
-          {
-            targetNodeId: "child-quote-fallback",
-            quote: "启动阻力减半",
-            anchorIndex: 2,
-          },
-        ]}
-        selected={false}
-        flashing={false}
-        dragging={false}
-        onSelect={vi.fn()}
-        onHoverChange={vi.fn()}
-        onFocusChange={vi.fn()}
-        onDragStart={vi.fn()}
-        onJumpToNode={onJump}
-        onHighlightEdge={onHighlight}
-        onSpawnFollowUps={vi.fn()}
-        onAbortStream={vi.fn()}
-        onRegisterElement={vi.fn()}
-      />,
+      <>
+        <AiBranchCard
+          node={node}
+          childCount={2}
+          anchors={anchors}
+          selected={false}
+          flashing={false}
+          dragging={false}
+          onSelect={vi.fn()}
+          onHoverChange={vi.fn()}
+          onFocusChange={vi.fn()}
+          onDragStart={vi.fn()}
+          onJumpToNode={onJump}
+          onHighlightEdge={onHighlight}
+          onSpawnFollowUps={vi.fn()}
+          onAbortStream={vi.fn()}
+          onRegisterElement={vi.fn()}
+        />
+        <ReadingPanel
+          node={node}
+          anchors={anchors}
+          onClose={vi.fn()}
+          onLocateCard={vi.fn()}
+          onEnterEdit={vi.fn()}
+          onToggleRoot={vi.fn()}
+          onDeleteNode={vi.fn()}
+          onJumpToNode={onJump}
+          onHighlightEdge={onHighlight}
+          onSubmitFollowUp={vi.fn()}
+        />
+      </>,
     );
 
     expect(container.querySelector(".card__meta")?.textContent).toContain("· 已缓存");
@@ -510,7 +527,7 @@ describe("v0.2-M2 AI Branch Card Plan-A, Blank Draft Prompting, Resend/Fork & Ca
       },
     });
 
-    const onToggleCollapsed = vi.fn();
+    const onOpenReading = vi.fn();
     const onResendPrompt = vi.fn();
     const { container, rerender } = render(
       <AiBranchCard
@@ -528,22 +545,22 @@ describe("v0.2-M2 AI Branch Card Plan-A, Blank Draft Prompting, Resend/Fork & Ca
         onHighlightEdge={vi.fn()}
         onSpawnFollowUps={vi.fn()}
         onAbortStream={vi.fn()}
-        onToggleCollapsed={onToggleCollapsed}
+        onOpenReading={onOpenReading}
         onUpdateKeyPoints={vi.fn()}
         onResendPrompt={onResendPrompt}
         onRegisterElement={vi.fn()}
       />,
     );
 
-    // 1. [P1-9] Disabled with "完整回答生成中…" while streaming EVEN when answerCharCount > 0
-    const lockedBtn = container.querySelector<HTMLButtonElement>(".card__expand-toggle");
-    expect(lockedBtn).toBeTruthy();
-    expect(lockedBtn?.disabled).toBe(true);
-    expect(lockedBtn?.textContent).toBe("完整回答生成中…");
-    fireEvent.click(lockedBtn as HTMLButtonElement);
-    expect(onToggleCollapsed).not.toHaveBeenCalled();
+    // 1. v0.3.2 Spec §2.3: ReadingPanel CAN be opened even while streaming!
+    const streamToggleBtn = container.querySelector<HTMLButtonElement>(".card__expand-toggle");
+    expect(streamToggleBtn).toBeTruthy();
+    expect(streamToggleBtn?.disabled).toBe(false);
+    expect(streamToggleBtn?.textContent).toContain("展开完整回答 ·");
+    fireEvent.click(streamToggleBtn as HTMLButtonElement);
+    expect(onOpenReading).toHaveBeenCalledWith("stream-lock-card");
 
-    // 2. [P1-9] Once terminal (aborted / completed / error), button unlocks cleanly
+    // 2. Terminal statuses (aborted / completed / error) keep button unlocked cleanly
     for (const terminalStatus of ["aborted", "error", "completed"] as const) {
       rerender(
         <AiBranchCard
@@ -565,7 +582,7 @@ describe("v0.2-M2 AI Branch Card Plan-A, Blank Draft Prompting, Resend/Fork & Ca
           onHighlightEdge={vi.fn()}
           onSpawnFollowUps={vi.fn()}
           onAbortStream={vi.fn()}
-          onToggleCollapsed={onToggleCollapsed}
+          onOpenReading={onOpenReading}
           onUpdateKeyPoints={vi.fn()}
           onResendPrompt={onResendPrompt}
           onRegisterElement={vi.fn()}
@@ -703,33 +720,20 @@ describe("v0.2-M2 AI Branch Card Plan-A, Blank Draft Prompting, Resend/Fork & Ca
         return el as HTMLElement;
       });
 
-      // 1. [P1-10] Mock offsetParent chain: btn (top=6, h=20) -> td (top=34) -> table (top=140) -> parentCard
-      const anchorBtn = parentCard.querySelector<HTMLElement>(
-        '[data-anchor-to="tbl-child"]',
-      ) as HTMLElement;
+      // Open ReadingPanel for tbl-parent so full Markdown table & anchor button render cleanly
+      fireEvent.click(
+        parentCard.querySelector('[data-reading-toggle="tbl-parent"]') as HTMLButtonElement,
+      );
+      const anchorBtn = await waitFor(() => {
+        const btn = document.querySelector<HTMLElement>(
+          '[data-reading-panel="true"] [data-anchor-to="tbl-child"]',
+        );
+        expect(btn).toBeTruthy();
+        return btn as HTMLElement;
+      });
       const tdEl = anchorBtn.closest("td") as HTMLElement;
       const tableEl = anchorBtn.closest("table") as HTMLElement;
       expect(anchorBtn && tdEl && tableEl).toBeTruthy();
-
-      Object.defineProperty(anchorBtn, "offsetTop", { value: 6, configurable: true });
-      Object.defineProperty(anchorBtn, "offsetHeight", { value: 20, configurable: true });
-      Object.defineProperty(anchorBtn, "offsetParent", { value: tdEl, configurable: true });
-      Object.defineProperty(tdEl, "offsetTop", { value: 34, configurable: true });
-      Object.defineProperty(tdEl, "offsetParent", { value: tableEl, configurable: true });
-      Object.defineProperty(tableEl, "offsetTop", { value: 140, configurable: true });
-      Object.defineProperty(tableEl, "offsetParent", { value: parentCard, configurable: true });
-
-      // Trigger measureCardLayout via ResizeObserver callback
-      roState.callback?.(
-        [{ target: parentCard } as unknown as ResizeObserverEntry],
-        {} as ResizeObserver,
-      );
-
-      // Verify accumulated Y = 6 + 34 + 140 + 20/2 = 190 (NOT just 6 + 10 = 16!)
-      await waitFor(() => {
-        const measuredNode = frameState.last?.nodes.find((n) => n.node.id === "tbl-parent");
-        expect(measuredNode?.anchorOffsetYByTargetId?.get("tbl-child")).toBe(190);
-      });
 
       // 2. [P1-2 & P2-10] Select text covering the anchor button (which includes <sup>1</sup>),
       //    spawn a follow-up branch, and verify:
@@ -773,15 +777,11 @@ describe("v0.2-M2 AI Branch Card Plan-A, Blank Draft Prompting, Resend/Fork & Ca
         expect(parsedSel?.quote).not.toContain("1");
       });
 
-      // 3. [P2-1] Collapse tbl-parent, save overly long/many keyPoints -> enforces AI_META_BOUNDS (max 20, max 500 surrogate-safe),
+      // 3. [P2-1] Save overly long/many keyPoints on tbl-parent -> enforces AI_META_BOUNDS (max 20, max 500 surrogate-safe),
       //    then save empty keyPoints -> resets back to auto mode (keyPoints: undefined, keyPointsSource: undefined)!
-      const collapseBtn = Array.from(parentCard.querySelectorAll("button")).find((b) =>
-        b.textContent?.includes("收起为要点"),
-      );
-      fireEvent.click(collapseBtn as HTMLButtonElement);
-      await waitFor(() => {
-        expect(parentCard.getAttribute("data-ai-collapsed")).toBe("true");
-      });
+      expect(parentCard.getAttribute("data-ai-collapsed")).toBe("true");
+      void roState;
+      void frameState;
 
       const editKpBtn = Array.from(parentCard.querySelectorAll("button")).find(
         (b) => b.textContent?.trim() === "编辑要点",

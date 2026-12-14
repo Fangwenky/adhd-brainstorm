@@ -7,15 +7,18 @@ export const DEFAULT_MAX_KEY_POINTS = 5;
 export const DEFAULT_FALLBACK_KEY_POINTS = 4;
 
 /**
- * Lightweight Plan-A system prompt instruction guiding models to stream concise key points
- * followed by the complete Markdown answer in a single request.
+ * Concise ADHD-friendly bilingual Plan-A system prompt instruction guiding models to stream
+ * crisp bullet takeaways followed by a brief, scannable Markdown answer in a single request.
  */
 export const STRUCTURED_OUTPUT_SYSTEM_PROMPT = [
-  "Format your response in two parts using these exact marker lines:",
+  "Answer in the user's language. Be brief and scannable.",
+  "Use these exact marker lines:",
   STRUCTURED_POINTS_MARKER,
-  "- 3 to 5 concise bullet takeaways (each under 28 words)",
+  "- 3 bullets (max 4). Each under 24 Chinese characters or 16 English words. Lead with the conclusion. No trailing period.",
   STRUCTURED_DETAIL_MARKER,
-  "Complete detailed Markdown answer.",
+  "Markdown, at most 300 Chinese characters (about 180 English words) unless the user explicitly asks for detail, then at most 1200.",
+  'At most 3 "###" sections. Paragraphs of at most 3 sentences. Lists of at most 5 items, nested at most one level.',
+  "No preamble, no restating the question, no closing summary or pleasantries, do not repeat the bullets verbatim.",
 ].join("\n");
 
 export type StructuredParserPhase =

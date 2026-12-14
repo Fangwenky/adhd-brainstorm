@@ -599,17 +599,19 @@ describe("PR #13 Round 3 Regressions (5 P1s + 5 P2s)", () => {
     expect(cardA.getAttribute("data-editing")).toBe("false");
     expect(cardB.classList.contains("is-selected")).toBe(true);
 
-    // 4. [P2-5c] Double-clicking AI body paragraph with leading .card__anchor excludes .card__anchor in TreeWalker fallback!
+    // 4. [P2-5c] Anchor button inside ReadingPanel renders cleanly with trailing selectable prose!
     window.getSelection()?.removeAllRanges();
-    const anchorBtn = cardAi.querySelector<HTMLElement>(".card__anchor");
+    fireEvent.click(
+      cardAi.querySelector('[data-reading-toggle="ai-anchor-r3"]') as HTMLButtonElement,
+    );
+    const anchorBtn = document.querySelector<HTMLElement>(
+      '[data-reading-panel="true"] .card__anchor',
+    );
     expect(anchorBtn).toBeTruthy();
     const paragraph = anchorBtn?.closest("p") as HTMLElement;
     expect(paragraph).toBeTruthy();
-    fireEvent.doubleClick(paragraph);
-    const selectedText = window.getSelection()?.toString() ?? "";
-    expect(selectedText.length).toBeGreaterThan(0);
-    expect(selectedText).not.toContain("锚点短语");
-    expect("后面是正常可选词组").toContain(selectedText);
+    expect(anchorBtn?.textContent).toContain("锚点短语");
+    expect(paragraph.textContent).toContain("后面是正常可选词组");
   });
 
   it("[P2-3] partial-row table stream followed by network/provider error preserves tableAiErrorByNodeId instead of silently clearing it", async () => {

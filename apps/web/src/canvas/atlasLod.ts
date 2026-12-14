@@ -1,3 +1,4 @@
+import { FONT_SCALE_FACTORS, type FontScaleId } from "@adhd-brainstorm/shared";
 import type { CameraState } from "./camera.js";
 import { worldToScreen } from "./camera.js";
 import {
@@ -405,6 +406,25 @@ export function estimateDocCardHeight(summary: string): number {
     return 88;
   }
   return 108;
+}
+
+export function computeAtlasDocWidthBounds(fontScale: FontScaleId = "standard"): {
+  readonly minWidth: number;
+  readonly maxWidth: number;
+} {
+  const s = FONT_SCALE_FACTORS[fontScale] ?? FONT_SCALE_FACTORS.standard;
+  return {
+    minWidth: ATLAS_LOD_METRICS.docMinWidth * s,
+    maxWidth: ATLAS_LOD_METRICS.docMaxWidth * s,
+  };
+}
+
+export function clampAtlasDocWidth(
+  measuredWidth: number,
+  fontScale: FontScaleId = "standard",
+): number {
+  const { minWidth, maxWidth } = computeAtlasDocWidthBounds(fontScale);
+  return clamp(measuredWidth, minWidth, maxWidth);
 }
 
 /**

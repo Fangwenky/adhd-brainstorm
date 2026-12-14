@@ -1,5 +1,13 @@
-import type { CanvasNodeKind, ProviderProfile, ThemeId, Workspace } from "@adhd-brainstorm/shared";
-import { memo, useEffect, useState } from "react";
+import {
+  type CanvasNodeKind,
+  FONT_SCALE_FACTORS,
+  type FontScaleId,
+  type ProviderProfile,
+  type ThemeId,
+  type Workspace,
+} from "@adhd-brainstorm/shared";
+import { type CSSProperties, memo, useEffect, useState } from "react";
+import type { ModelConnectionTestResult } from "../adapters/model/index.js";
 import { ATLAS_LOD_METRICS, clampWorkspaceSummary } from "../canvas/atlasLod.js";
 import type { LegacyVaultMigrationResult } from "../hooks/useCloudAndModelRuntime.js";
 import type { MotionPreference } from "../persistence/localPreferences.js";
@@ -7,7 +15,11 @@ import type { AuthActionResult, CloudAuthStatus } from "../sync/authClient.js";
 import type { SyncEngineSnapshot } from "../sync/syncEngine.js";
 import { CARD_KIND_META, CardKindGlyph, ORDERED_CARD_KINDS } from "./CardKindGlyph.js";
 import { ExportSettingsContent } from "./ExportDrawer.js";
-import { ModelSettingsContent, type SaveProviderProfileInput } from "./ModelDrawer.js";
+import {
+  ModelSettingsContent,
+  type SaveProviderProfileInput,
+  type TestProviderProfileInput,
+} from "./ModelDrawer.js";
 import { SyncSettingsContent } from "./SyncDrawer.js";
 
 export type SettingsTabId = "models" | "sync" | "canvas" | "appearance" | "data";
@@ -43,6 +55,9 @@ export interface SettingsModalProps {
   ) => Promise<{ ok: boolean; error?: string }>;
   readonly onDeleteProfile: (profileId: string) => Promise<void>;
   readonly onSetDefaultProfile: (profileId: string) => void;
+  readonly onTestProfileConnection?: (
+    input: TestProviderProfileInput,
+  ) => Promise<ModelConnectionTestResult>;
   readonly onMigrateLegacyVaultSecrets?: (
     legacyPassphrase: string,
   ) => Promise<LegacyVaultMigrationResult>;
@@ -80,6 +95,8 @@ export interface SettingsModalProps {
   // Tab 4: Appearance
   readonly theme: ThemeId;
   readonly onChangeTheme: (theme: ThemeId) => void;
+  readonly fontScale?: FontScaleId;
+  readonly onChangeFontScale?: (fontScale: FontScaleId) => void;
   readonly reducedMotion: boolean;
   readonly motionPreference: MotionPreference;
   readonly onChangeMotionPreference: (pref: "full" | "reduced") => void;
@@ -101,6 +118,13 @@ const SETTINGS_TABS: readonly { readonly id: SettingsTabId; readonly label: stri
   { id: "canvas", label: "画布" },
   { id: "appearance", label: "外观" },
   { id: "data", label: "数据" },
+];
+
+const FONT_SCALE_OPTIONS: readonly { readonly id: FontScaleId; readonly label: string }[] = [
+  { id: "compact", label: "紧凑" },
+  { id: "standard", label: "标准" },
+  { id: "large", label: "偏大" },
+  { id: "xlarge", label: "超大" },
 ];
 
 function isImeComposingEvent(e: {
@@ -234,6 +258,7 @@ export const SettingsModal = memo(function SettingsModal({
   onSaveProfile,
   onDeleteProfile,
   onSetDefaultProfile,
+  onTestProfileConnection,
   onMigrateLegacyVaultSecrets,
   onDismissLegacyVaultMigration,
   onConnectOpenRouter,
@@ -252,6 +277,8 @@ export const SettingsModal = memo(function SettingsModal({
   onUpdateWorkspace,
   theme,
   onChangeTheme,
+  fontScale = "standard",
+  onChangeFontScale,
   reducedMotion,
   motionPreference,
   onChangeMotionPreference,
@@ -349,7 +376,7 @@ export const SettingsModal = memo(function SettingsModal({
             </button>
           </div>
 
-          <div className="settings-modal__pane-body">
+          <div className="settings-modal__pane-body settings__body">
             {activeTab === "models" ? (
               <ModelSettingsContent
                 active={open && activeTab === "models"}
@@ -365,6 +392,7 @@ export const SettingsModal = memo(function SettingsModal({
                 onSaveProfile={onSaveProfile}
                 onDeleteProfile={onDeleteProfile}
                 onSetDefaultProfile={onSetDefaultProfile}
+                onTestConnection={onTestProfileConnection}
                 onMigrateLegacyVaultSecrets={onMigrateLegacyVaultSecrets}
                 onDismissLegacyVaultMigration={onDismissLegacyVaultMigration}
                 onConnectOpenRouter={onConnectOpenRouter}
@@ -492,6 +520,50 @@ export const SettingsModal = memo(function SettingsModal({
                       星图
                     </button>
                   </fieldset>
+                </div>
+
+                <div className="settings-font-scale" data-font-scale-setting={fontScale}>
+                  <div className="settings-field">
+                    <div className="settings-field__info">
+                      <span className="settings-field__label">字号</span>
+                      <span className="settings-field__hint">
+                        仅缩放画布与阅读正文，界面外壳保持固定尺寸
+                      </span>
+                    </div>
+                    <fieldset className="seg-control unstyled-fieldset" aria-label="字号">
+                      {FONT_SCALE_OPTIONS.map((opt) => (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          aria-pressed={fontScale === opt.id}
+                          data-font-scale-option={opt.id}
+                          className={`seg-control__btn ${fontScale === opt.id ? "is-active" : ""}`}
+                          onClick={() => onChangeFontScale?.(opt.id)}
+                        >
+                          {opt.label}
+                        </button>
+                      ))}
+                    </fieldset>
+                  </div>
+
+                  <div
+                    className="settings-font-preview"
+                    data-font-scale-preview={fontScale}
+                    style={
+                      {
+                        "--font-scale": String(FONT_SCALE_FACTORS[fontScale]),
+                      } as CSSProperties
+                    }
+                  >
+                    <div className="settings-font-preview__title">为什么新奇刺激更抓人？</div>
+                    <ul className="settings-font-preview__points">
+                      <li>新奇带来更强的奖赏预测误差</li>
+                      <li>可以把熟悉任务包装出新角度</li>
+                    </ul>
+                    <p className="settings-font-preview__body">
+                      结果好于预期时，多巴胺神经元短暂放电…
+                    </p>
+                  </div>
                 </div>
 
                 <div className="settings-field">

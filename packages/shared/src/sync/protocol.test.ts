@@ -239,6 +239,46 @@ describe("sync protocol deterministic LWW & contracts", () => {
     ).toBe(true);
   });
 
+  it("supports v0.3.2 fontScale in SyncedUserSettings with backward-compatible default and strict whitelist", () => {
+    // Legacy payloads omitting fontScale remain valid and default to "standard"
+    const legacyWithoutFontScale = {
+      theme: "paper" as const,
+      enablePromptCache: true,
+      defaultNewWorkspaceCardKind: "note" as const,
+      motionPreference: "system" as const,
+      atlasFloatEnabled: true,
+      defaultProfileId: null,
+    };
+    expect(isValidSyncedUserSettings(legacyWithoutFontScale)).toBe(true);
+    expect(parseSyncedUserSettingsJson(JSON.stringify(legacyWithoutFontScale))).toEqual({
+      ...legacyWithoutFontScale,
+      fontScale: "standard",
+    });
+
+    // All 4 valid FontScaleId tiers pass strict validation and round-trip cleanly
+    for (const fontScale of ["compact", "standard", "large", "xlarge"] as const) {
+      const candidate = { ...DEFAULT_SYNCED_USER_SETTINGS, fontScale };
+      expect(isValidSyncedUserSettings(candidate)).toBe(true);
+      expect(parseSyncedUserSettingsJson(JSON.stringify(candidate))).toEqual(candidate);
+      expect(isValidUserSettingsSyncPayload({ settings_json: JSON.stringify(candidate) })).toBe(
+        true,
+      );
+    }
+
+    // Invalid fontScale values are rejected strictly
+    for (const invalidFontScale of ["huge", "tiny", "", null, 123, true, {}]) {
+      const badCandidate = {
+        ...DEFAULT_SYNCED_USER_SETTINGS,
+        fontScale: invalidFontScale,
+      };
+      expect(isValidSyncedUserSettings(badCandidate)).toBe(false);
+      expect(parseSyncedUserSettingsJson(JSON.stringify(badCandidate))).toBeNull();
+      expect(isValidUserSettingsSyncPayload({ settings_json: JSON.stringify(badCandidate) })).toBe(
+        false,
+      );
+    }
+  });
+
   it("rejects local_only and plaintext secret provider_profiles sync ops", () => {
     const encrypted = JSON.stringify({ v: 1, salt: "c2FsdA==", iv: "aXY=", ct: "Y3Q=" });
     const baseOp = {

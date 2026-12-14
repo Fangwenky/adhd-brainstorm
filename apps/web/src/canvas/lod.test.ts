@@ -1,5 +1,14 @@
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import { describe, expect, it } from "vitest";
-import { computeDomMountHysteresis, computeLodMetrics } from "./lod.js";
+import {
+  computeDomMountHysteresis,
+  computeLodMetrics,
+  computeMidTitleFontSizePx,
+  computeWorkspaceLodThresholds,
+  FONT_SCALE_FACTORS,
+  resolveNextWorkspaceLod,
+} from "./lod.js";
 
 describe("3-layer semantic zoom LOD", () => {
   it("classifies exact Near, Mid, Far and transition bands", () => {
@@ -67,5 +76,70 @@ describe("3-layer semantic zoom LOD", () => {
     expect(computeDomMountHysteresis(true, 0.15, 350)).toBe(false);
     expect(computeDomMountHysteresis(false, 0.17, 0)).toBe(false);
     expect(computeDomMountHysteresis(false, 0.19, 0)).toBe(true);
+  });
+
+  it("computes v0.3.2 font-scale-aware Schmitt-trigger thresholds across all 4 tiers", () => {
+    expect(FONT_SCALE_FACTORS).toEqual({
+      compact: 0.94,
+      standard: 1.0,
+      large: 1.1,
+      xlarge: 1.22,
+    });
+
+    const compact = computeWorkspaceLodThresholds("compact");
+    const standard = computeWorkspaceLodThresholds("standard");
+    const large = computeWorkspaceLodThresholds("large");
+    const xlarge = computeWorkspaceLodThresholds("xlarge");
+
+    expect(compact.zDown).toBeCloseTo(9.5 / (16 * 0.94), 4);
+    expect(compact.zUp).toBeCloseTo(compact.zDown + 0.06, 4);
+
+    expect(standard.zDown).toBeCloseTo(9.5 / 16, 4); // ~0.59375
+    expect(standard.zUp).toBeCloseTo(standard.zDown + 0.06, 4); // ~0.65375
+
+    expect(large.zDown).toBeCloseTo(9.5 / (16 * 1.1), 4); // ~0.53977
+    expect(large.zUp).toBeCloseTo(large.zDown + 0.06, 4); // ~0.59977
+
+    expect(xlarge.zDown).toBeCloseTo(9.5 / (16 * 1.22), 4); // ~0.48668
+    expect(xlarge.zUp).toBeCloseTo(xlarge.zDown + 0.06, 4); // ~0.54668
+
+    // Monotonically lower switching threshold for larger font scales
+    expect(compact.zDown).toBeGreaterThan(standard.zDown);
+    expect(standard.zDown).toBeGreaterThan(large.zDown);
+    expect(large.zDown).toBeGreaterThan(xlarge.zDown);
+  });
+
+  it("applies exclusive hysteresis switching in resolveNextWorkspaceLod without flapping", () => {
+    // Standard tier: zDown ~ 0.59375, zUp ~ 0.65375
+    expect(resolveNextWorkspaceLod("full", 0.62, "standard")).toBe("full"); // inside hysteresis band -> stays full
+    expect(resolveNextWorkspaceLod("mid", 0.62, "standard")).toBe("mid"); // inside hysteresis band -> stays mid
+    expect(resolveNextWorkspaceLod("full", 0.58, "standard")).toBe("mid"); // below zDown -> switches to mid
+    expect(resolveNextWorkspaceLod("mid", 0.66, "standard")).toBe("full"); // above zUp -> switches to full
+
+    // Changing fontScale at fixed zoom 0.56 switches immediately from mid (standard) -> full (xlarge zUp ~ 0.547)
+    expect(resolveNextWorkspaceLod("mid", 0.56, "standard")).toBe("mid");
+    expect(resolveNextWorkspaceLod("mid", 0.56, "xlarge")).toBe("full");
+  });
+
+  it("scales Mid-LOD inverse title size within [15*scale, 44] px", () => {
+    expect(computeMidTitleFontSizePx(1.0, "standard")).toBe(15);
+    expect(computeMidTitleFontSizePx(0.5, "standard")).toBe(30);
+    expect(computeMidTitleFontSizePx(0.2, "standard")).toBe(44); // capped at 44px
+    expect(computeMidTitleFontSizePx(1.0, "xlarge")).toBeCloseTo(18.3, 4);
+    expect(computeMidTitleFontSizePx(0.4, "xlarge")).toBe(44);
+  });
+
+  it("declares exclusive [data-lod] sequential fade rules in styles.css with zero --near opacity cross-fade", () => {
+    const stylesPath = resolve(process.cwd(), "src/styles.css");
+    const css = readFileSync(stylesPath, "utf8");
+    expect(css).not.toContain("opacity: var(--near)");
+    expect(css).not.toContain("opacity: calc(1 - var(--near))");
+    expect(css).toContain('[data-lod="full"] .card__full');
+    expect(css).toContain('[data-lod="mid"] .card__mid');
+    expect(css).toContain('[data-lod="full"] .card__mid');
+    expect(css).toContain('[data-lod="mid"] .card__full');
+    expect(css).toContain("visibility: hidden");
+    expect(css).toContain("var(--lod-fade-out, 90ms)");
+    expect(css).toContain("var(--lod-fade-in, 140ms)");
   });
 });

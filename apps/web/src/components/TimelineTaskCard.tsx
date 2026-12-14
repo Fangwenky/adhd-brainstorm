@@ -31,6 +31,7 @@ export interface TimelineTaskCardProps {
   readonly node: TimelineTaskNode;
   readonly selected: boolean;
   readonly editing?: boolean;
+  readonly readingOpen?: boolean;
   readonly flashing?: boolean;
   readonly pulsing?: boolean;
   readonly dragging: boolean;
@@ -52,6 +53,7 @@ export interface TimelineTaskCardProps {
   ) => void;
   readonly onUpdateTask?: (nodeId: string, taskId: string, patch: TimelineTaskEditPatch) => void;
   readonly onDeleteTask?: (nodeId: string, taskId: string) => void;
+  readonly onOpenReading?: (nodeId: string) => void;
   readonly onDeleteNode?: (nodeId: string) => void;
   readonly quickDeleteHidden?: boolean;
   readonly menuCloseSeq?: number;
@@ -83,6 +85,7 @@ export const TimelineTaskCard = memo(function TimelineTaskCard({
   node,
   selected,
   editing = false,
+  readingOpen = false,
   flashing = false,
   pulsing = false,
   dragging,
@@ -98,6 +101,7 @@ export const TimelineTaskCard = memo(function TimelineTaskCard({
   onAddTask,
   onUpdateTask,
   onDeleteTask,
+  onOpenReading,
   onDeleteNode,
   quickDeleteHidden = false,
   menuCloseSeq = 0,
@@ -284,17 +288,22 @@ export const TimelineTaskCard = memo(function TimelineTaskCard({
     onFocusChange?.(node.id, false);
   };
 
+  const isItemsTruncated = !editing && node.timeline.items.length > 8;
+  const displayedItems = isItemsTruncated ? node.timeline.items.slice(0, 8) : node.timeline.items;
+
   return (
     <article
       ref={setArticleRef}
       data-node-id={node.id}
       data-node-kind="timeline_task"
       data-editing={editing ? "true" : "false"}
+      data-reading-active={readingOpen ? "true" : "false"}
       className={[
         "card",
         "card--timeline",
         selected ? "is-selected" : "",
         editing ? "is-editing" : "",
+        readingOpen ? "is-reading" : "",
         flashing ? "is-flashing" : "",
         pulsing ? "is-pulsing" : "",
         dragging ? "is-dragging" : "",
@@ -421,7 +430,7 @@ export const TimelineTaskCard = memo(function TimelineTaskCard({
           </div>
         </div>
 
-        <div className="timeline__body">
+        <div className={`timeline__body ${isItemsTruncated ? "is-capped" : ""}`}>
           <div className="timeline__axis">
             <span />
             <div className="timeline__ticks">
@@ -431,7 +440,7 @@ export const TimelineTaskCard = memo(function TimelineTaskCard({
             </div>
           </div>
 
-          {node.timeline.items.map((item) => {
+          {displayedItems.map((item) => {
             const isEditing = editingTaskId === item.id;
             return (
               <div key={item.id} className="timeline__row-group" data-task-id={item.id}>
@@ -596,7 +605,23 @@ export const TimelineTaskCard = memo(function TimelineTaskCard({
               left: `calc(144px + (100% - 144px) * ${node.timeline.nowRatio})`,
             }}
           />
+          {isItemsTruncated ? <div className="card__body-fade" aria-hidden="true" /> : null}
         </div>
+
+        {isItemsTruncated || (!editing && readingOpen) ? (
+          <button
+            type="button"
+            className={`card__expand-toggle ${readingOpen ? "is-reading" : ""}`}
+            data-reading-toggle={node.id}
+            onPointerDown={(e) => e.stopPropagation()}
+            onClick={(e) => {
+              e.stopPropagation();
+              onOpenReading?.(node.id);
+            }}
+          >
+            {readingOpen ? "阅读中 ›" : `继续阅读 · 共 ${node.timeline.items.length} 项`}
+          </button>
+        ) : null}
 
         {addingTask && onAddTask ? (
           <form

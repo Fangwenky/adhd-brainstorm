@@ -10,7 +10,10 @@ import {
   beginOpenRouterOAuth,
   DEFAULT_WORKER_PROXY_PATH,
   handleOpenRouterOAuthCallback,
+  type ModelConnectionTestResult,
+  type ModelTestAdapterKind,
   OPENROUTER_API_BASE_URL,
+  testModelConnection,
 } from "../adapters/model/index.js";
 import {
   generateStorageId,
@@ -243,6 +246,7 @@ function readInitialSyncedSettings(defaultProfileId: string | null = null): Sync
     motionPreference: local.motionPreference,
     atlasFloatEnabled: local.atlasFloatEnabled,
     defaultProfileId,
+    fontScale: local.fontScale,
   };
 }
 
@@ -264,6 +268,7 @@ function mirrorSyncedSettingsToLocalPreferences(settings: SyncedUserSettings): v
     defaultNewWorkspaceCardKind: settings.defaultNewWorkspaceCardKind,
     motionPreference: settings.motionPreference,
     atlasFloatEnabled: settings.atlasFloatEnabled,
+    fontScale: settings.fontScale,
   });
 }
 
@@ -274,7 +279,8 @@ function sameSyncedSettings(a: SyncedUserSettings, b: SyncedUserSettings): boole
     a.defaultNewWorkspaceCardKind === b.defaultNewWorkspaceCardKind &&
     a.motionPreference === b.motionPreference &&
     a.atlasFloatEnabled === b.atlasFloatEnabled &&
-    a.defaultProfileId === b.defaultProfileId
+    a.defaultProfileId === b.defaultProfileId &&
+    a.fontScale === b.fontScale
   );
 }
 
@@ -1312,7 +1318,8 @@ export function useCloudAndModelRuntime({
         patch.enablePromptCache !== undefined ||
         patch.defaultNewWorkspaceCardKind !== undefined ||
         patch.motionPreference !== undefined ||
-        patch.atlasFloatEnabled !== undefined;
+        patch.atlasFloatEnabled !== undefined ||
+        patch.fontScale !== undefined;
       if (hasLocalPreferencePatch) {
         mirrorSyncedSettingsToLocalPreferences(next);
       }
@@ -2284,6 +2291,51 @@ export function useCloudAndModelRuntime({
       }));
   }, [localSecretProfileIds, providerProfiles]);
 
+  const testProfileConnection = useCallback(
+    async (input: {
+      readonly profileId?: string;
+      readonly adapterKind: ModelTestAdapterKind;
+      readonly baseUrl: string;
+      readonly model: string;
+      readonly apiKey: string;
+      readonly useProxy: boolean;
+      readonly signal?: AbortSignal;
+    }): Promise<ModelConnectionTestResult> => {
+      let effectiveKey = input.apiKey.trim();
+      if (effectiveKey.length === 0 && input.profileId) {
+        const stored = await storage.getLocalSecret(input.profileId);
+        if (stored && stored.trim().length > 0) {
+          effectiveKey = stored.trim();
+        }
+      }
+
+      const currentBaseUrl = apiBaseUrlRef.current.trim();
+      const resolvedProxyUrl =
+        currentBaseUrl.length > 0
+          ? `${currentBaseUrl}${DEFAULT_WORKER_PROXY_PATH}`
+          : typeof window === "undefined" ||
+              window.location?.protocol === "http:" ||
+              window.location?.protocol === "https:"
+            ? DEFAULT_WORKER_PROXY_PATH
+            : null;
+      const authToken = getCrossOriginAuthToken(apiBaseUrlRef.current);
+
+      return testModelConnection({
+        adapterKind: input.adapterKind,
+        baseUrl: input.baseUrl,
+        model: input.model,
+        apiKey: effectiveKey,
+        useProxy: input.useProxy,
+        proxyUrl: resolvedProxyUrl,
+        fallbackProxyUrl: resolvedProxyUrl,
+        authToken,
+        fetchImpl,
+        signal: input.signal,
+      });
+    },
+    [fetchImpl, storage],
+  );
+
   const visibleLegacyVaultProfileIds = useMemo(
     () => legacyVaultProfileIds.filter((id) => !dismissedLegacyVaultIds.has(id)),
     [dismissedLegacyVaultIds, legacyVaultProfileIds],
@@ -2324,6 +2376,7 @@ export function useCloudAndModelRuntime({
     saveProfile,
     deleteProfile,
     setDefaultProfile,
+    testProfileConnection,
     unlockEncryptedSecret,
     migrateLegacyVaultSecrets,
     connectOpenRouter,

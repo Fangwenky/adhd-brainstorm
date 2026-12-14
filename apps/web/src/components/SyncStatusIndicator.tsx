@@ -9,6 +9,7 @@ export interface SyncStatusIndicatorProps {
   readonly pendingOutboxCount: number;
   readonly localTrialDismissed?: boolean;
   readonly inspectorOpen?: boolean;
+  readonly readingPanelOpen?: boolean;
   readonly inert?: boolean;
   readonly sessionExpiresAt: number | null;
   readonly labelDelayMs?: number;
@@ -125,6 +126,7 @@ export const SyncStatusIndicator = memo(function SyncStatusIndicator({
   pendingOutboxCount,
   localTrialDismissed = false,
   inspectorOpen = false,
+  readingPanelOpen = false,
   inert = false,
   sessionExpiresAt,
   labelDelayMs = 800,
@@ -241,7 +243,7 @@ export const SyncStatusIndicator = memo(function SyncStatusIndicator({
   if (visualKind === "local_only") {
     return (
       <div
-        className={`hud hud--sync ${inspectorOpen ? "is-inspector-open" : ""}`.trim()}
+        className={`hud hud--sync ${inspectorOpen ? "is-inspector-open" : ""} ${readingPanelOpen ? "is-reading-open" : ""}`.trim()}
         data-sync-indicator="local_only"
         data-ui-overlay="true"
         title="仅保存在本机"
@@ -329,7 +331,7 @@ export const SyncStatusIndicator = memo(function SyncStatusIndicator({
   return (
     <div
       ref={wrapRef}
-      className={`hud hud--sync ${inspectorOpen ? "is-inspector-open" : ""}`.trim()}
+      className={`hud hud--sync ${inspectorOpen ? "is-inspector-open" : ""} ${readingPanelOpen ? "is-reading-open" : ""}`.trim()}
       data-sync-indicator={visualKind}
       data-ui-overlay="true"
       inert={inert}

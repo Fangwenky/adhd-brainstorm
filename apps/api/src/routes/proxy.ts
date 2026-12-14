@@ -14,10 +14,13 @@ export const ALLOWED_PROXY_REQUEST_HEADERS: ReadonlySet<string> = new Set([
   "openai-beta",
   "openai-organization",
   "openai-project",
+  "user-agent",
   "x-api-key",
   "x-goog-api-key",
   "x-title",
 ]);
+
+export const DEFAULT_PROXY_USER_AGENT = "adhd-brainstorm/0.3.2";
 
 export const MAX_PROXY_HEADER_COUNT = 32;
 export const MAX_PROXY_HEADER_VALUE_LENGTH = 8192;
@@ -195,15 +198,26 @@ export function createProxyRoutes(now: () => number, fetchImpl: typeof fetch) {
       }
     }
 
-    let upstream: Response;
-    try {
-      upstream = await fetchImpl(validation.url.toString(), {
+    if (!sanitizedHeaders.has("user-agent")) {
+      sanitizedHeaders.set("User-Agent", DEFAULT_PROXY_USER_AGENT);
+    }
+
+    const executeUpstreamFetch = (): Promise<Response> =>
+      fetchImpl(validation.url.toString(), {
         method: "POST",
         headers: sanitizedHeaders,
         ...(serializedBody !== undefined ? { body: serializedBody } : {}),
         redirect: "manual",
         signal: c.req.raw.signal,
       });
+
+    let upstream: Response;
+    try {
+      upstream = await executeUpstreamFetch();
+      if (upstream.status === 520 && !c.req.raw.signal.aborted) {
+        await cancelBodySafely(upstream.body);
+        upstream = await executeUpstreamFetch();
+      }
     } catch {
       return c.json({ error: "Upstream request failed" }, 502);
     }
