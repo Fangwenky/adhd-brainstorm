@@ -1178,6 +1178,7 @@ export function SpatialApp({
   const isFreshDemoSessionRef = useRef<boolean>(false);
   const demoPreviewStreamNodeIdsRef = useRef<Set<string>>(new Set());
   const pendingDeferredBranchEdgesRef = useRef<Map<string, CanvasEdge[]>>(new Map());
+  const pendingInvalidatedAnchorChildrenRef = useRef<Map<string, string[]>>(new Map());
   const streamGenerationByNodeIdRef = useRef<Map<string, number>>(new Map());
   const activeRequestIdByNodeIdRef = useRef<Map<string, string>>(new Map());
   const supersededStreamNodeIdsRef = useRef<Set<string>>(new Set());
@@ -2142,6 +2143,17 @@ export function SpatialApp({
               }
             }
 
+            const invalidatedChildIds =
+              pendingInvalidatedAnchorChildrenRef.current.get(res.nodeId) ?? [];
+            pendingInvalidatedAnchorChildrenRef.current.delete(res.nodeId);
+            for (const childId of invalidatedChildIds) {
+              const latestChild = await storage.getEntity("nodes", childId);
+              if (latestChild && latestChild.deleted_at === null) {
+                await storage.putEntity("nodes", latestChild, { skipOutbox: false });
+                enqueuedCount += 1;
+              }
+            }
+
             if (enqueuedCount > 0) {
               await notifyLocalMutationRef.current();
             }
@@ -2441,6 +2453,7 @@ export function SpatialApp({
     setStreamingTableNodeIds(new Set());
     demoPreviewStreamNodeIdsRef.current.clear();
     pendingDeferredBranchEdgesRef.current.clear();
+    pendingInvalidatedAnchorChildrenRef.current.clear();
     activeRequestIdByNodeIdRef.current.clear();
     supersededStreamNodeIdsRef.current.clear();
     reloadSeqRef.current += 1;
@@ -4843,6 +4856,19 @@ export function SpatialApp({
       for (const completed of completedNodesToPersist) {
         localMutationSeqRef.current += 1;
         void persistNodeToStorage(completed);
+        const invalidatedChildIds =
+          pendingInvalidatedAnchorChildrenRef.current.get(completed.id) ?? [];
+        pendingInvalidatedAnchorChildrenRef.current.delete(completed.id);
+        if (invalidatedChildIds.length > 0) {
+          const idSet = new Set(invalidatedChildIds);
+          for (const bundle of Object.values(workspaceContentRef.current)) {
+            for (const node of bundle.nodes) {
+              if (idSet.has(node.id)) {
+                void persistNodeToStorage(node);
+              }
+            }
+          }
+        }
       }
     }, 45);
 
@@ -7351,6 +7377,8 @@ export function SpatialApp({
     const prev = rightPanelRef.current;
     if (prev.nodeId === null) return;
     unifiedPanelHandleRef.current?.flush();
+    panelInputFocusedRef.current = false;
+    setPanelInputFocused(false);
     const nextState: RightPanelState = {
       ...prev,
       activeTab: tab,
@@ -7422,12 +7450,12 @@ export function SpatialApp({
     (nodeId: string, dblClickEvent?: ReactMouseEvent<HTMLElement>) => {
       // Single Active Editor Invariant: entering canvas inline edit flushes & ends any active panel edit,
       // while keeping UnifiedRightPanel open if it was already open (showing live preview + "正在卡片中编辑")!
+      panelInputFocusedRef.current = false;
+      setPanelInputFocused(false);
       if (rightPanelRef.current.nodeId !== null) {
+        const prevPanelNodeId = rightPanelRef.current.nodeId;
         unifiedPanelHandleRef.current?.flush();
-        if (
-          rightPanelRef.current.nodeId !== nodeId ||
-          rightPanelRef.current.detailEditing !== "none"
-        ) {
+        if (prevPanelNodeId !== nodeId || rightPanelRef.current.detailEditing !== "none") {
           const wsId = activeWorkspaceIdRef.current;
           const targetNode = wsId
             ? workspaceContentRef.current[wsId]?.nodes.find((n) => n.id === nodeId)
@@ -7445,6 +7473,13 @@ export function SpatialApp({
           };
           rightPanelRef.current = nextPanel;
           setRightPanel(nextPanel);
+        }
+        if (
+          prevPanelNodeId !== nodeId &&
+          transientNewNodeIdRef.current === prevPanelNodeId &&
+          canvasEditingNodeIdRef.current !== prevPanelNodeId
+        ) {
+          cleanupOrPromoteTransientNode(activeWorkspaceIdRef.current);
         }
       }
       if (canvasEditingNodeIdRef.current !== null && canvasEditingNodeIdRef.current !== nodeId) {
@@ -7466,6 +7501,7 @@ export function SpatialApp({
       }
     },
     [
+      cleanupOrPromoteTransientNode,
       exitEditingNode,
       flyCameraToCardLeftOfPanel,
       selectWordInAiBodyFromDoubleClick,
@@ -10331,6 +10367,8 @@ export function SpatialApp({
         ) {
           // P0-1: ALWAYS flush panel editor unconditionally BEFORE exiting detailEditing so unmount never writes stale text!
           unifiedPanelHandleRef.current?.flush();
+          panelInputFocusedRef.current = false;
+          setPanelInputFocused(false);
           const nextPanel: RightPanelState = { ...rightPanelRef.current, detailEditing: "none" };
           rightPanelRef.current = nextPanel;
           setRightPanel(nextPanel);
@@ -10455,11 +10493,19 @@ export function SpatialApp({
           },
         };
 
+        const { nextNodes, modifiedChildren } = remapChildSourceSelections(
+          bundle.nodes,
+          nodeId,
+          queuedNode,
+          [],
+          nowMs,
+        );
+
         workspaceContentRef.current = {
           ...workspaceContentRef.current,
           [wsId]: {
             ...bundle,
-            nodes: bundle.nodes.map((n) => (n.id === nodeId ? queuedNode : n)),
+            nodes: nextNodes,
           },
         };
         setWorkspaceContent((prev) => {
@@ -10469,7 +10515,7 @@ export function SpatialApp({
             ...prev,
             [wsId]: {
               ...cur,
-              nodes: cur.nodes.map((n) => (n.id === nodeId ? queuedNode : n)),
+              nodes: remapChildSourceSelections(cur.nodes, nodeId, queuedNode, [], nowMs).nextNodes,
             },
           };
         });
@@ -10509,6 +10555,16 @@ export function SpatialApp({
             },
             { skipOutbox: true, now: Date.now() },
           );
+          for (const child of modifiedChildren) {
+            await storage.putEntity("nodes", canvasNodeToSyncInput(child), { skipOutbox: true });
+          }
+          if (modifiedChildren.length > 0) {
+            const existingIds = pendingInvalidatedAnchorChildrenRef.current.get(nodeId) ?? [];
+            const mergedIds = Array.from(
+              new Set([...existingIds, ...modifiedChildren.map((c) => c.id)]),
+            );
+            pendingInvalidatedAnchorChildrenRef.current.set(nodeId, mergedIds);
+          }
           if (streamGenerationByNodeIdRef.current.get(nodeId) !== gen) {
             return;
           }
@@ -10602,11 +10658,14 @@ export function SpatialApp({
         },
       };
 
+      const { nextNodes: demoNextNodes, modifiedChildren: demoModifiedChildren } =
+        remapChildSourceSelections(bundle.nodes, nodeId, streamingNode, [], nowMs);
+
       workspaceContentRef.current = {
         ...workspaceContentRef.current,
         [wsId]: {
           ...bundle,
-          nodes: bundle.nodes.map((n) => (n.id === nodeId ? streamingNode : n)),
+          nodes: demoNextNodes,
         },
       };
       setWorkspaceContent((prev) => {
@@ -10616,12 +10675,23 @@ export function SpatialApp({
           ...prev,
           [wsId]: {
             ...cur,
-            nodes: cur.nodes.map((n) => (n.id === nodeId ? streamingNode : n)),
+            nodes: remapChildSourceSelections(cur.nodes, nodeId, streamingNode, [], nowMs)
+              .nextNodes,
           },
         };
       });
 
       void persistNodeToStorage(streamingNode, { skipOutbox: true });
+      for (const child of demoModifiedChildren) {
+        void persistNodeToStorage(child, { skipOutbox: true });
+      }
+      if (demoModifiedChildren.length > 0) {
+        const existingIds = pendingInvalidatedAnchorChildrenRef.current.get(nodeId) ?? [];
+        const mergedIds = Array.from(
+          new Set([...existingIds, ...demoModifiedChildren.map((c) => c.id)]),
+        );
+        pendingInvalidatedAnchorChildrenRef.current.set(nodeId, mergedIds);
+      }
       streamEngineRef.current.start(nodeId, answer);
     },
     [
@@ -10851,12 +10921,20 @@ export function SpatialApp({
       delete plainNote.aiMeta;
       delete plainNote.prompt;
 
+      const { nextNodes, modifiedChildren } = remapChildSourceSelections(
+        bundle.nodes,
+        nodeId,
+        plainNote,
+        [],
+        nowMs,
+      );
+
       localMutationSeqRef.current += 1;
       workspaceContentRef.current = {
         ...workspaceContentRef.current,
         [wsId]: {
           ...bundle,
-          nodes: bundle.nodes.map((n) => (n.id === nodeId ? plainNote : n)),
+          nodes: nextNodes,
         },
       };
       setWorkspaceContent((prev) => {
@@ -10866,7 +10944,7 @@ export function SpatialApp({
           ...prev,
           [wsId]: {
             ...cur,
-            nodes: cur.nodes.map((n) => (n.id === nodeId ? plainNote : n)),
+            nodes: remapChildSourceSelections(cur.nodes, nodeId, plainNote, [], nowMs).nextNodes,
           },
         };
       });
@@ -10878,6 +10956,9 @@ export function SpatialApp({
         if (streamGenerationByNodeIdRef.current.get(nodeId) !== gen) return;
         supersededStreamNodeIdsRef.current.delete(nodeId);
         await storage.putEntity("nodes", canvasNodeToSyncInput(plainNote));
+        for (const child of modifiedChildren) {
+          await storage.putEntity("nodes", canvasNodeToSyncInput(child));
+        }
         await notifyLocalMutationRef.current();
       });
     },
@@ -11514,6 +11595,7 @@ export function SpatialApp({
     setStreamingTableNodeIds(new Set());
     demoPreviewStreamNodeIdsRef.current.clear();
     pendingDeferredBranchEdgesRef.current.clear();
+    pendingInvalidatedAnchorChildrenRef.current.clear();
     localMutationSeqRef.current += 1;
 
     const coordinator = cloudRuntime.streamCoordinatorRef.current;
@@ -11521,6 +11603,7 @@ export function SpatialApp({
       await coordinator.abortAllAndWait();
     }
     pendingDeferredBranchEdgesRef.current.clear();
+    pendingInvalidatedAnchorChildrenRef.current.clear();
     reloadSeqRef.current += 1;
     localMutationSeqRef.current += 1;
 
@@ -11864,6 +11947,7 @@ export function SpatialApp({
       demoPreviewStreamNodeIdsRef.current.delete(nodeId);
       streamEngineRef.current.abort(nodeId);
       markTableNodeStreaming(nodeId, false);
+      clearPreviousAiVersion(nodeId);
       setTableAiErrorByNodeId((prev) => {
         if (!(nodeId in prev)) return prev;
         const next = { ...prev };
@@ -12042,6 +12126,7 @@ export function SpatialApp({
       });
     },
     [
+      clearPreviousAiVersion,
       clearThinkingForNode,
       cloudRuntime.streamCoordinatorRef,
       enqueuePersist,

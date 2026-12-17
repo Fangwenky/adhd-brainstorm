@@ -1377,6 +1377,59 @@ function extractRenderedTextAcrossRange(
 /**
  * Resolves exact-offset-first + quote-fallback anchor spans against parsed Markdown AST & `source`.
  */
+function isRemappedSliceSimilarToQuote(candidate: string, quote: string): boolean {
+  const a = candidate.replace(/\s+/g, "").toLowerCase();
+  const b = quote.replace(/\s+/g, "").toLowerCase();
+  if (a.length === 0 || b.length === 0) {
+    return false;
+  }
+  const minLen = Math.min(a.length, b.length);
+  const maxLen = Math.max(a.length, b.length);
+
+  // Substring containment (e.g. "alpha" -> "alphas" or "alpha" -> "alph")
+  if (a.includes(b) || b.includes(a)) {
+    return minLen === 1 ? maxLen <= 2 : minLen / maxLen >= 0.35;
+  }
+
+  // Shared prefix + suffix (handles insertions/deletions/substitutions inside an anchored phrase)
+  let prefix = 0;
+  while (prefix < minLen && a.charCodeAt(prefix) === b.charCodeAt(prefix)) {
+    prefix += 1;
+  }
+  let suffix = 0;
+  while (
+    suffix < minLen - prefix &&
+    a.charCodeAt(a.length - 1 - suffix) === b.charCodeAt(b.length - 1 - suffix)
+  ) {
+    suffix += 1;
+  }
+  const affixMatched = prefix + suffix;
+  if (maxLen <= 2 ? affixMatched >= 1 : affixMatched >= 2 && affixMatched / maxLen >= 0.4) {
+    return true;
+  }
+
+  // Character bigram Dice similarity (handles edits touching both ends while rejecting unrelated prose)
+  if (a.length < 2 || b.length < 2) {
+    return false;
+  }
+  const bigramsA = new Map<string, number>();
+  for (let i = 0; i < a.length - 1; i += 1) {
+    const bg = a.slice(i, i + 2);
+    bigramsA.set(bg, (bigramsA.get(bg) ?? 0) + 1);
+  }
+  let sharedBigrams = 0;
+  for (let i = 0; i < b.length - 1; i += 1) {
+    const bg = b.slice(i, i + 2);
+    const count = bigramsA.get(bg) ?? 0;
+    if (count > 0) {
+      sharedBigrams += 1;
+      bigramsA.set(bg, count - 1);
+    }
+  }
+  const totalBigrams = a.length - 1 + (b.length - 1);
+  return sharedBigrams > 0 && (2 * sharedBigrams) / totalBigrams >= 0.35;
+}
+
 export function resolveMarkdownAnchorSpans(
   source: string,
   anchors: readonly MarkdownAnchorInput[],
@@ -1426,7 +1479,10 @@ export function resolveMarkdownAnchorSpans(
     }
   }
 
-  // Pass 2: quote-fallback for anchors without exact offset matches (skip explicitly invalidated [0, 0] spans)
+  // Pass 2: Guarded remapped-offset match FIRST (so partial edits inside the 2nd occurrence
+  // of a repeated word stay anchored at occurrence #2 instead of being hijacked to #1 by indexOf,
+  // while completely unrelated substrings at stale offsets are cleanly rejected),
+  // followed by unanchored quote fallback (`indexOf`) for legacy/unmapped anchors.
   for (const anchor of anchors) {
     if (resolvedIds.has(anchor.targetNodeId) || anchor.quote.length === 0) {
       continue;
@@ -1439,21 +1495,34 @@ export function resolveMarkdownAnchorSpans(
       unresolvedAnchors.push(anchor);
       continue;
     }
-    const idx = source.indexOf(anchor.quote, minOffset);
-    if (idx >= 0) {
-      spans.push({ start: idx, end: idx + anchor.quote.length, anchor });
-      resolvedIds.add(anchor.targetNodeId);
-    } else if (
+    if (
       anchor.startOffset !== undefined &&
       anchor.endOffset !== undefined &&
       anchor.startOffset >= minOffset &&
       anchor.endOffset <= source.length &&
-      anchor.endOffset > anchor.startOffset &&
-      source.slice(anchor.startOffset, anchor.endOffset).trim().length > 0
+      anchor.endOffset > anchor.startOffset
     ) {
-      // Pass 3 (P1-9): Preserve valid non-empty remapped anchor ranges after partial edits inside
-      // an anchored phrase so browse-mode underlines stay 100% consistent with edit-mode CM6 marks.
-      spans.push({ start: anchor.startOffset, end: anchor.endOffset, anchor });
+      const slice = source.slice(anchor.startOffset, anchor.endOffset);
+      if (slice.trim().length > 0) {
+        const rendered = extractRenderedTextAcrossRange(
+          leaves,
+          anchor.startOffset,
+          anchor.endOffset,
+        );
+        if (
+          isRemappedSliceSimilarToQuote(slice, anchor.quote) ||
+          isRemappedSliceSimilarToQuote(rendered.spaced, anchor.quote) ||
+          isRemappedSliceSimilarToQuote(rendered.direct, anchor.quote)
+        ) {
+          spans.push({ start: anchor.startOffset, end: anchor.endOffset, anchor });
+          resolvedIds.add(anchor.targetNodeId);
+          continue;
+        }
+      }
+    }
+    const idx = source.indexOf(anchor.quote, minOffset);
+    if (idx >= 0) {
+      spans.push({ start: idx, end: idx + anchor.quote.length, anchor });
       resolvedIds.add(anchor.targetNodeId);
     } else {
       unresolvedAnchors.push(anchor);

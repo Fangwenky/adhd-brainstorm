@@ -187,6 +187,7 @@ export function UnifiedMarkdownEditor({
   const debounceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const userInteractedTextareaRef = useRef(false);
   const swappingToCm6Ref = useRef(false);
+  const suppressNextBlurDocRef = useRef(false);
   const wasTextareaFocusedRef = useRef(false);
   const pendingCm6SelectionRef = useRef<Cm6SelectionRange | null>(null);
   const deferredCm6ModuleRef = useRef<Cm6LoaderModule | null>(null);
@@ -340,6 +341,7 @@ export function UnifiedMarkdownEditor({
           : cm6Ref.current
             ? cm6Ref.current.getMappedAnchors()
             : latestAnchorsRef.current;
+      suppressNextBlurDocRef.current = true;
       emitNow(finalDoc, finalAnchors);
       onFocusChangeRef.current?.(false);
       invokeSaveAndExit(finalDoc, finalAnchors);
@@ -488,7 +490,6 @@ export function UnifiedMarkdownEditor({
         },
         onAskAi: onAskAiRef.current
           ? (doc) => {
-              emitNow(doc, cm6Ref.current?.getMappedAnchors() ?? latestAnchorsRef.current);
               onAskAiRef.current?.(doc);
             }
           : undefined,
@@ -496,7 +497,12 @@ export function UnifiedMarkdownEditor({
           isFocusedRef.current = focused;
           onFocusChangeRef.current?.(focused);
           if (focused) {
+            suppressNextBlurDocRef.current = false;
             pendingBlurAfterCompositionRef.current = false;
+            return;
+          }
+          if (suppressNextBlurDocRef.current) {
+            suppressNextBlurDocRef.current = false;
             return;
           }
           if (isComposingRef.current || cm6Ref.current?.isComposing()) {
@@ -640,6 +646,7 @@ export function UnifiedMarkdownEditor({
           }}
           onFocus={() => {
             isFocusedRef.current = true;
+            suppressNextBlurDocRef.current = false;
             pendingBlurAfterCompositionRef.current = false;
             onFocusChangeRef.current?.(true);
           }}
@@ -649,6 +656,10 @@ export function UnifiedMarkdownEditor({
             }
             isFocusedRef.current = false;
             onFocusChangeRef.current?.(false);
+            if (suppressNextBlurDocRef.current) {
+              suppressNextBlurDocRef.current = false;
+              return;
+            }
             if (isComposingRef.current) {
               pendingBlurAfterCompositionRef.current = true;
               return;
@@ -722,7 +733,6 @@ export function UnifiedMarkdownEditor({
               e.preventDefault();
               e.stopPropagation();
               if (!e.repeat) {
-                emitNow(latestValueRef.current, latestAnchorsRef.current);
                 onAskAiRef.current(latestValueRef.current);
               }
               return;
@@ -734,6 +744,7 @@ export function UnifiedMarkdownEditor({
             if (saveOnModEnter && e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
               e.preventDefault();
               e.stopPropagation();
+              suppressNextBlurDocRef.current = true;
               handleSaveAndExitInternal(latestValueRef.current, latestAnchorsRef.current);
               e.currentTarget.blur();
               return;
@@ -741,6 +752,7 @@ export function UnifiedMarkdownEditor({
             if (e.key === "Escape") {
               e.preventDefault();
               e.stopPropagation();
+              suppressNextBlurDocRef.current = true;
               handleSaveAndExitInternal(latestValueRef.current, latestAnchorsRef.current);
               e.currentTarget.blur();
             }

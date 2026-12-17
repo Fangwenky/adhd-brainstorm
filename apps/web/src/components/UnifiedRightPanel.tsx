@@ -229,7 +229,7 @@ function serializeNodeForCopy(node: CanvasNode): string {
 function resolveClickSourceOffset(
   event: ReactMouseEvent<HTMLElement>,
   containerEl: HTMLElement | null,
-): number | null {
+): { readonly offset: number; readonly inBody: boolean } | null {
   if (!containerEl) return null;
   const docWithCaret = document as Document & {
     caretPositionFromPoint?: (x: number, y: number) => { offsetNode: Node; offset: number } | null;
@@ -266,20 +266,34 @@ function resolveClickSourceOffset(
     return null;
   }
   const resolved = srcStart + Math.max(0, localOffset);
-  return Number.isFinite(srcEnd) ? Math.min(srcEnd, resolved) : resolved;
+  return {
+    offset: Number.isFinite(srcEnd) ? Math.min(srcEnd, resolved) : resolved,
+    inBody: Boolean(srcSpan.closest("[data-card-body-id]")),
+  };
 }
 
 function isEditablePanelTarget(target: EventTarget | null): boolean {
   if (!(target instanceof HTMLElement)) {
     return false;
   }
-  return (
-    target.tagName === "INPUT" ||
-    target.tagName === "TEXTAREA" ||
-    target.tagName === "SELECT" ||
-    target.isContentEditable ||
-    Boolean(target.closest("[contenteditable='true']"))
-  );
+  if (
+    target instanceof HTMLInputElement ||
+    target instanceof HTMLTextAreaElement ||
+    target instanceof HTMLSelectElement
+  ) {
+    return !target.disabled;
+  }
+  const cmContent = target.closest(".cm-content");
+  if (cmContent) {
+    if (cmContent.getAttribute("contenteditable") === "false") {
+      return false;
+    }
+    return !target.closest("[aria-disabled='true']");
+  }
+  if (target.isContentEditable || target.closest("[contenteditable='true']")) {
+    return !target.closest("[aria-disabled='true']");
+  }
+  return false;
 }
 
 function hasNonEmptySelection(): boolean {
@@ -493,11 +507,37 @@ export const UnifiedRightPanel = memo(function UnifiedRightPanel({
     }
   }, [sessionResetSeq]);
 
+  // P1-1: Reconcile editable focus whenever panel UI transitions unmount or disable focused controls
+  // (browsers & JSDOM do not fire blur on unmount/disable, which would otherwise leak busyIds).
   useEffect(() => {
+    void effectiveTab;
+    void detailEditing;
+    void canvasEditingThisNode;
+    void tableAiOpen;
+    void tableStreaming;
+    void nodeKind;
     if (!nodeId) {
       onEditableFocusChangeRef.current?.(false);
+      return;
     }
-  }, [nodeId]);
+    const activeEl = typeof document !== "undefined" ? document.activeElement : null;
+    const stillEditableInPanel = Boolean(
+      activeEl instanceof HTMLElement &&
+        panelRef.current?.contains(activeEl) &&
+        isEditablePanelTarget(activeEl),
+    );
+    if (!stillEditableInPanel) {
+      onEditableFocusChangeRef.current?.(false);
+    }
+  }, [
+    nodeId,
+    effectiveTab,
+    detailEditing,
+    canvasEditingThisNode,
+    tableAiOpen,
+    tableStreaming,
+    nodeKind,
+  ]);
 
   // Sync per-card state when switching nodes (flushing outgoing node's points draft first!)
   const nodeTimelineLane = node?.kind === "timeline_task" ? node.timeline.lane : "";
@@ -839,13 +879,9 @@ export const UnifiedRightPanel = memo(function UnifiedRightPanel({
         cancelPendingClickEdit();
         return;
       }
-      let caretOffset = resolveClickSourceOffset(event, event.currentTarget);
-      if (
-        caretOffset !== null &&
-        target === "user" &&
-        !nodeHasAi &&
-        targetEl?.closest("[data-card-body-id]")
-      ) {
+      const clickHit = resolveClickSourceOffset(event, event.currentTarget);
+      let caretOffset = clickHit?.offset ?? null;
+      if (caretOffset !== null && target === "user" && !nodeHasAi && clickHit?.inBody) {
         caretOffset += userBodyOffset;
       }
       // Synthetic fireEvent.click (detail === 0) enters edit immediately; pointer click (detail === 1)
@@ -1536,12 +1572,10 @@ export const UnifiedRightPanel = memo(function UnifiedRightPanel({
                           editorHandleRef={userEditorHandleRef}
                           onChange={handleUserDocChange}
                           onAskAi={(doc) => handlePanelAskAi(doc)}
-                          onSaveAndExit={(finalDoc, mappedAnchors) => {
-                            handleUserDocChange(finalDoc, mappedAnchors);
+                          onSaveAndExit={() => {
                             onChangeDetailEditing("none");
                           }}
-                          onBlurDoc={(finalDoc, mappedAnchors, relatedTarget) => {
-                            handleUserDocChange(finalDoc, mappedAnchors);
+                          onBlurDoc={(_finalDoc, _mappedAnchors, relatedTarget) => {
                             const nextFocusEl =
                               relatedTarget instanceof Node
                                 ? relatedTarget
@@ -1694,12 +1728,10 @@ export const UnifiedRightPanel = memo(function UnifiedRightPanel({
                             initialCaretOffset={initialCaretOffset}
                             editorHandleRef={answerEditorHandleRef}
                             onChange={handleAnswerDocChange}
-                            onSaveAndExit={(finalDoc, mappedAnchors) => {
-                              handleAnswerDocChange(finalDoc, mappedAnchors);
+                            onSaveAndExit={() => {
                               onChangeDetailEditing("none");
                             }}
-                            onBlurDoc={(finalDoc, mappedAnchors) => {
-                              handleAnswerDocChange(finalDoc, mappedAnchors);
+                            onBlurDoc={() => {
                               onChangeDetailEditing("none");
                             }}
                           />
@@ -1827,8 +1859,6 @@ export const UnifiedRightPanel = memo(function UnifiedRightPanel({
                       disabled={tableStreaming}
                       editorHandleRef={headerEditorHandleRef}
                       onChange={handleTableHeaderDocChange}
-                      onSaveAndExit={handleTableHeaderDocChange}
-                      onBlurDoc={handleTableHeaderDocChange}
                     />
 
                     <div className="unified-panel__table-wrap">
@@ -1989,8 +2019,6 @@ export const UnifiedRightPanel = memo(function UnifiedRightPanel({
                       autoFocus={false}
                       editorHandleRef={headerEditorHandleRef}
                       onChange={handleTimelineHeaderDocChange}
-                      onSaveAndExit={handleTimelineHeaderDocChange}
-                      onBlurDoc={handleTimelineHeaderDocChange}
                     />
 
                     <div className="timeline__body unified-panel__timeline-body">

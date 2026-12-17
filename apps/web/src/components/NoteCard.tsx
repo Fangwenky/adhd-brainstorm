@@ -270,8 +270,41 @@ export const NoteCard = memo(function NoteCard({
     }));
   }, [anchors, renderableDoc.bodyOffset]);
 
+  const userBodyOffset = useMemo(() => {
+    if (nodeHasAi) return 0;
+    const normalizedBody = node.content.replace(/\r\n?/g, "\n");
+    if (normalizedBody.length === 0) {
+      return composedUserDoc.length;
+    }
+    if (composedUserDoc === normalizedBody) {
+      return 0;
+    }
+    return Math.max(0, composedUserDoc.length - normalizedBody.length);
+  }, [composedUserDoc, node.content, nodeHasAi]);
+
+  const userAnchorSpans = useMemo<readonly Cm6AnchorSpan[] | undefined>(() => {
+    if (nodeHasAi || anchors.length === 0) {
+      return undefined;
+    }
+    const spans: Cm6AnchorSpan[] = [];
+    for (const anchor of anchors) {
+      if (
+        anchor.startOffset !== undefined &&
+        anchor.endOffset !== undefined &&
+        anchor.endOffset > anchor.startOffset
+      ) {
+        spans.push({
+          targetNodeId: anchor.targetNodeId,
+          from: anchor.startOffset + userBodyOffset,
+          to: anchor.endOffset + userBodyOffset,
+        });
+      }
+    }
+    return spans;
+  }, [anchors, nodeHasAi, userBodyOffset]);
+
   const commitUserDoc = useCallback(
-    (nextDoc: string) => {
+    (nextDoc: string, mappedAnchors?: readonly Cm6AnchorSpan[]) => {
       if (nextDoc === composedUserDoc) {
         return;
       }
@@ -286,15 +319,34 @@ export const NoteCard = memo(function NoteCard({
         return;
       }
       const parsed = parseMarkdownDoc(nextDoc);
-      onUpdateNote(node.id, { title: parsed.title, content: parsed.body }, undefined, persistOpts);
+      let bodyAnchors: Cm6AnchorSpan[] | undefined;
+      if (mappedAnchors !== undefined) {
+        const normalized = nextDoc.replace(/\r\n?/g, "\n");
+        const nextBodyOffset =
+          parsed.body.length === 0 ? normalized.length : normalized.length - parsed.body.length;
+        bodyAnchors = [];
+        for (const span of mappedAnchors) {
+          const from = Math.max(0, span.from - nextBodyOffset);
+          const to = Math.max(0, Math.min(parsed.body.length, span.to - nextBodyOffset));
+          if (to > from) {
+            bodyAnchors.push({ targetNodeId: span.targetNodeId, from, to });
+          }
+        }
+      }
+      onUpdateNote(
+        node.id,
+        { title: parsed.title, content: parsed.body },
+        bodyAnchors,
+        persistOpts,
+      );
     },
     [composedUserDoc, node.id, nodeHasAi, onUpdateNote, onUpdateUserPrompt],
   );
 
   const handleEditorChange = useCallback(
-    (nextDoc: string) => {
+    (nextDoc: string, mappedAnchors?: readonly Cm6AnchorSpan[]) => {
       setLiveEditDoc(nextDoc);
-      commitUserDoc(nextDoc);
+      commitUserDoc(nextDoc, mappedAnchors);
     },
     [commitUserDoc],
   );
@@ -302,10 +354,9 @@ export const NoteCard = memo(function NoteCard({
   const handleSaveAndExit = useCallback(
     (finalDoc: string) => {
       setLiveEditDoc(finalDoc);
-      commitUserDoc(finalDoc);
       onExitEdit?.(node.id);
     },
-    [commitUserDoc, node.id, onExitEdit],
+    [node.id, onExitEdit],
   );
 
   const handleTriggerAskAi = useCallback(
@@ -486,6 +537,7 @@ export const NoteCard = memo(function NoteCard({
                 ariaLabel="笔记内容"
                 placeholder="标题"
                 variant="note"
+                initialAnchorSpans={userAnchorSpans}
                 autoFocus={true}
                 initialClickCoords={pendingClickCoordsRef.current}
                 editorHandleRef={editorHandleRef}
