@@ -42,6 +42,7 @@ export interface TableCardProps {
   readonly streaming?: boolean;
   readonly aiError?: string | null;
   readonly onSelect: (nodeId: string) => void;
+  readonly onClickCard?: (nodeId: string) => void;
   readonly onEnterEdit?: (nodeId: string) => void;
   readonly onExitEdit?: (nodeId: string) => void;
   readonly onHoverChange: (nodeId: string, hovered: boolean) => void;
@@ -111,6 +112,7 @@ export const TableCard = memo(function TableCard({
   streaming = false,
   aiError = null,
   onSelect,
+  onClickCard,
   onEnterEdit,
   onExitEdit,
   onHoverChange,
@@ -120,7 +122,6 @@ export const TableCard = memo(function TableCard({
   onActiveCellChange,
   onGenerateTableWithAi,
   onAbortTableStream,
-  onOpenReading,
   onDeleteNode,
   quickDeleteHidden = false,
   menuCloseSeq = 0,
@@ -601,6 +602,20 @@ export const TableCard = memo(function TableCard({
           onDragStart(node.id, e);
         }
       }}
+      onClick={(e) => {
+        if (editing) return;
+        const targetEl = e.target as Element | null;
+        if (targetEl?.closest("button, input, textarea, [data-no-drag], .popover-menu")) {
+          return;
+        }
+        onClickCard?.(node.id);
+      }}
+      onKeyDown={(e) => {
+        if (!editing && e.target === e.currentTarget && e.key === " ") {
+          e.preventDefault();
+          onClickCard?.(node.id);
+        }
+      }}
       onDoubleClick={(e) => {
         if (!editing && onEnterEdit) {
           const targetEl = e.target as Element | null;
@@ -1019,21 +1034,6 @@ export const TableCard = memo(function TableCard({
           </table>
           {isRowsTruncated ? <div className="card__body-fade" aria-hidden="true" /> : null}
         </div>
-
-        {isRowsTruncated || (!editing && readingOpen) ? (
-          <button
-            type="button"
-            className={`card__expand-toggle ${readingOpen ? "is-reading" : ""}`}
-            data-reading-toggle={node.id}
-            onPointerDown={(e) => e.stopPropagation()}
-            onClick={(e) => {
-              e.stopPropagation();
-              onOpenReading?.(node.id);
-            }}
-          >
-            {readingOpen ? "阅读中 ›" : `继续阅读 · 共 ${rows.length} 行`}
-          </button>
-        ) : null}
 
         {editing ? (
           <div

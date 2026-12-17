@@ -36,6 +36,7 @@ export interface TimelineTaskCardProps {
   readonly pulsing?: boolean;
   readonly dragging: boolean;
   readonly onSelect: (nodeId: string) => void;
+  readonly onClickCard?: (nodeId: string) => void;
   readonly onEnterEdit?: (nodeId: string) => void;
   readonly onExitEdit?: (nodeId: string) => void;
   readonly onHoverChange: (nodeId: string, hovered: boolean) => void;
@@ -90,6 +91,7 @@ export const TimelineTaskCard = memo(function TimelineTaskCard({
   pulsing = false,
   dragging,
   onSelect,
+  onClickCard,
   onEnterEdit,
   onExitEdit,
   onHoverChange,
@@ -322,6 +324,20 @@ export const TimelineTaskCard = memo(function TimelineTaskCard({
         onSelect(node.id);
         if (!editing && !isNonDraggableControlTarget(e.target as Element | null, false)) {
           onDragStart(node.id, e);
+        }
+      }}
+      onClick={(e) => {
+        if (editing) return;
+        const targetEl = e.target as Element | null;
+        if (targetEl?.closest("button, input, textarea, [data-no-drag], .popover-menu")) {
+          return;
+        }
+        onClickCard?.(node.id);
+      }}
+      onKeyDown={(e) => {
+        if (!editing && e.target === e.currentTarget && e.key === " ") {
+          e.preventDefault();
+          onClickCard?.(node.id);
         }
       }}
       onDoubleClick={(e) => {
@@ -611,21 +627,6 @@ export const TimelineTaskCard = memo(function TimelineTaskCard({
           />
           {isItemsTruncated ? <div className="card__body-fade" aria-hidden="true" /> : null}
         </div>
-
-        {isItemsTruncated || (!editing && readingOpen) ? (
-          <button
-            type="button"
-            className={`card__expand-toggle ${readingOpen ? "is-reading" : ""}`}
-            data-reading-toggle={node.id}
-            onPointerDown={(e) => e.stopPropagation()}
-            onClick={(e) => {
-              e.stopPropagation();
-              onOpenReading?.(node.id);
-            }}
-          >
-            {readingOpen ? "阅读中 ›" : `继续阅读 · 共 ${node.timeline.items.length} 项`}
-          </button>
-        ) : null}
 
         {addingTask && onAddTask ? (
           <form

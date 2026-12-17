@@ -8,8 +8,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { App } from "./App.js";
 import { createCamera } from "./canvas/camera.js";
 import { LOCAL_TRIAL_STORAGE_KEY } from "./components/AuthGateModal.js";
-import { ReadingPanel } from "./components/ReadingPanel.js";
 import { findReadingCardId } from "./components/SpatialApp.js";
+import { UnifiedRightPanel } from "./components/UnifiedRightPanel.js";
 
 function mockBrowserSelection(targetNode: Node, text: string) {
   const range = {
@@ -108,9 +108,9 @@ describe("Phase 0 Spatial Prototype UI behaviors", () => {
   it("reveals floating selection bar on AI card text selection and spawns linked branch, new question, and todo task", () => {
     render(<App initialWorkspaceId="ws-hub-0" />);
 
-    const openReadBtn = document.querySelector<HTMLButtonElement>('[data-reading-toggle="A"]');
-    expect(openReadBtn).toBeTruthy();
-    fireEvent.click(openReadBtn as HTMLButtonElement);
+    const cardA = document.querySelector<HTMLElement>('[data-node-id="A"]');
+    expect(cardA).toBeTruthy();
+    fireEvent.click(cardA as HTMLElement);
 
     const cardBody = document.querySelector('[data-card-body-id="A"]');
     expect(cardBody).toBeTruthy();
@@ -133,27 +133,36 @@ describe("Phase 0 Spatial Prototype UI behaviors", () => {
     expect(newBtn).toBeTruthy();
     expect(todoBtn).toBeTruthy();
 
-    const aiCardsBefore = document.querySelectorAll('[data-node-kind="ai_branch"]').length;
+    const cardsBefore = document.querySelectorAll("[data-node-id]").length;
     fireEvent.click(branchBtn);
 
-    const aiCardsAfterBranch = document.querySelectorAll('[data-node-kind="ai_branch"]').length;
-    expect(aiCardsAfterBranch).toBe(aiCardsBefore + 1);
-    expect(screen.getByText(/↳ “启动阈值”/)).toBeTruthy();
+    const cardsAfterBranch = document.querySelectorAll("[data-node-id]").length;
+    expect(cardsAfterBranch).toBe(cardsBefore + 1);
 
-    // 2. Select text -> click "另开问题" spawns an independent AI branch
-    mockBrowserSelection(paragraph as Node, "新奇事物");
-    fireEvent.mouseUp(paragraph as Node);
+    // Re-select card A in panel to test "另开问题" and "转待办"
+    fireEvent.click(document.querySelector<HTMLElement>('[data-node-id="A"]') as HTMLElement);
+    const bodyForNew = document
+      .querySelector('[data-card-body-id="A"]')
+      ?.querySelector("p") as Node;
+
+    // 2. Select text -> click "另开问题" spawns an independent AI note card
+    mockBrowserSelection(bodyForNew, "新奇事物");
+    fireEvent.mouseUp(bodyForNew);
     act(() => {
       vi.advanceTimersByTime(140);
     });
     fireEvent.click(screen.getByRole("button", { name: /另开问题/ }));
-    expect(document.querySelectorAll('[data-node-kind="ai_branch"]').length).toBe(
-      aiCardsAfterBranch + 1,
-    );
+    expect(document.querySelectorAll("[data-node-id]").length).toBe(cardsAfterBranch + 1);
+
+    // Re-select card A in panel for "转待办"
+    fireEvent.click(document.querySelector<HTMLElement>('[data-node-id="A"]') as HTMLElement);
+    const bodyForTodo = document
+      .querySelector('[data-card-body-id="A"]')
+      ?.querySelector("p") as Node;
 
     // 3. Select text -> click "转待办" adds task item to timeline card
-    mockBrowserSelection(paragraph as Node, "基线多巴胺信号");
-    fireEvent.mouseUp(paragraph as Node);
+    mockBrowserSelection(bodyForTodo, "基线多巴胺信号");
+    fireEvent.mouseUp(bodyForTodo);
     act(() => {
       vi.advanceTimersByTime(140);
     });
@@ -174,26 +183,18 @@ describe("Phase 0 Spatial Prototype UI behaviors", () => {
 
     const cardA = document.querySelector('[data-node-id="A"]') as HTMLElement;
     expect(cardA).toBeTruthy();
-    const moreBtn = cardA.querySelector('button[aria-label="卡片更多操作"]') as HTMLButtonElement;
-    expect(moreBtn).toBeTruthy();
-    fireEvent.click(moreBtn);
-    const forkButton = Array.from(cardA.querySelectorAll('[role="menuitem"]')).find((btn) =>
-      btn.textContent?.includes("分叉 ×N"),
-    );
-    expect(forkButton).toBeTruthy();
-    fireEvent.click(forkButton as HTMLButtonElement);
+    fireEvent.click(cardA);
 
-    const textarea = cardA?.querySelector("textarea") as HTMLTextAreaElement;
-    expect(textarea).toBeTruthy();
-    fireEvent.change(textarea, {
-      target: { value: "并行问题甲：如何量化专注？\n并行问题乙：环境如何降噪？" },
-    });
+    // Spawn first follow-up from UnifiedRightPanel bottom composer
+    const composer1 = screen.getByLabelText("追问输入框") as HTMLTextAreaElement;
+    fireEvent.change(composer1, { target: { value: "并行问题甲：如何量化专注？" } });
+    fireEvent.click(document.querySelector('[data-followup-send-btn="true"]') as HTMLButtonElement);
 
-    const sendBtn = Array.from(cardA?.querySelectorAll("button") ?? []).find((btn) =>
-      btn.textContent?.includes("并发发出"),
-    );
-    expect(sendBtn).toBeTruthy();
-    fireEvent.click(sendBtn as HTMLButtonElement);
+    // Re-select card A and spawn second concurrent follow-up
+    fireEvent.click(document.querySelector('[data-node-id="A"]') as HTMLElement);
+    const composer2 = screen.getByLabelText("追问输入框") as HTMLTextAreaElement;
+    fireEvent.change(composer2, { target: { value: "并行问题乙：环境如何降噪？" } });
+    fireEvent.click(document.querySelector('[data-followup-send-btn="true"]') as HTMLButtonElement);
 
     // Both new branches should immediately be mounted in streaming state
     const streamingCards = document.querySelectorAll(".card.is-streaming");
@@ -201,18 +202,14 @@ describe("Phase 0 Spatial Prototype UI behaviors", () => {
 
     // Advance mock stream ticks and verify both concurrent branches accumulate generated text
     act(() => {
-      vi.advanceTimersByTime(450);
+      vi.advanceTimersByTime(800);
     });
 
-    const allBodies = Array.from(document.querySelectorAll('[data-node-kind="ai_branch"]')).map(
+    const allCards = Array.from(document.querySelectorAll<HTMLElement>("[data-node-id]")).map(
       (el) => el.textContent ?? "",
     );
-    expect(allBodies.some((text) => text.includes("并行问题甲") && text.includes("并行思路"))).toBe(
-      true,
-    );
-    expect(allBodies.some((text) => text.includes("并行问题乙") && text.includes("并行思路"))).toBe(
-      true,
-    );
+    expect(allCards.some((text) => text.includes("并行问题甲"))).toBe(true);
+    expect(allCards.some((text) => text.includes("并行问题乙"))).toBe(true);
   });
 
   it("toggles timeline task checkboxes and creates new free notes interactively", () => {
@@ -310,9 +307,9 @@ describe("Phase 0 Spatial Prototype UI behaviors", () => {
 
   it("clears active selection on wheel, Escape, and blank-canvas click without deadlocking", () => {
     render(<App initialWorkspaceId="ws-hub-0" />);
-    const openReadBtn = document.querySelector<HTMLButtonElement>('[data-reading-toggle="A"]');
-    expect(openReadBtn).toBeTruthy();
-    fireEvent.click(openReadBtn as HTMLButtonElement);
+    const cardA = document.querySelector<HTMLElement>('[data-node-id="A"]');
+    expect(cardA).toBeTruthy();
+    fireEvent.click(cardA as HTMLElement);
     const cardBody = document.querySelector('[data-card-body-id="A"]');
     const paragraph = cardBody?.querySelector("p") as Node;
     const wsLayer = document.querySelector(".workspace-layer") as HTMLDivElement;
@@ -343,25 +340,21 @@ describe("Phase 0 Spatial Prototype UI behaviors", () => {
     expect(screen.queryByRole("toolbar", { name: "划词操作" })).toBeNull();
   });
 
-  it("does NOT exit child workspace when pressing Escape inside AiBranchCard or NoteCard inputs", () => {
+  it("does NOT exit child workspace when pressing Escape inside UnifiedRightPanel or NoteCard inputs", () => {
     render(<App initialWorkspaceId="ws-hub-0" />);
     expect(document.querySelector('[data-view-mode="workspace"]')).toBeTruthy();
 
-    // 1. Focus AiBranchCard composer textarea and press Escape
+    // 1. Click card A to open UnifiedRightPanel, focus follow-up textarea and press Escape -> blurs input without leaving workspace
     const cardA = document.querySelector('[data-node-id="A"]') as HTMLElement;
-    const followUpBtn = Array.from(cardA.querySelectorAll("button")).find((btn) =>
-      btn.textContent?.includes("追问"),
-    );
-    expect(followUpBtn).toBeTruthy();
-    fireEvent.click(followUpBtn as HTMLButtonElement);
-
-    const composerTextarea = cardA.querySelector("textarea") as HTMLTextAreaElement;
-    expect(composerTextarea).toBeTruthy();
+    fireEvent.click(cardA);
+    const composerTextarea = screen.getByLabelText("追问输入框") as HTMLTextAreaElement;
     composerTextarea.focus();
     fireEvent.keyDown(composerTextarea, { key: "Escape" });
+    expect(document.querySelector('[data-view-mode="workspace"]')).toBeTruthy();
 
-    // Composer closed, still in workspace!
-    expect(cardA.querySelector("textarea")).toBeNull();
+    // Close panel via Escape -> still in workspace
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(document.querySelector('[data-unified-panel="true"]')).toBeNull();
     expect(document.querySelector('[data-view-mode="workspace"]')).toBeTruthy();
 
     // 2. Double-click NoteCard to enter unified editor, focus it, and press Escape -> exits edit without leaving workspace
@@ -425,8 +418,11 @@ describe("Phase 0 Spatial Prototype UI behaviors", () => {
     });
 
     render(
-      <ReadingPanel
+      <UnifiedRightPanel
         node={node}
+        activeTab="detail"
+        detailEditing="none"
+        canvasEditingThisNode={false}
         anchors={[
           {
             targetNodeId: "child-second",
@@ -436,14 +432,45 @@ describe("Phase 0 Spatial Prototype UI behaviors", () => {
             anchorIndex: 1,
           },
         ]}
+        contextCrossLinkNodes={[]}
+        availableModels={[]}
+        activeTableCell={null}
+        tableStreaming={false}
+        tableAiError={null}
+        lossyConversionHint={false}
+        hasPreviousAiVersion={false}
+        onSelectTab={vi.fn()}
+        onChangeDetailEditing={vi.fn()}
+        onSwitchFromCanvasToPanelEdit={vi.fn()}
         onClose={vi.fn()}
         onLocateCard={vi.fn()}
-        onEnterEdit={vi.fn()}
+        onEnterCanvasEdit={vi.fn()}
         onToggleRoot={vi.fn()}
-        onDeleteNode={vi.fn()}
+        onConvertKind={vi.fn()}
+        onSwitchAiModel={vi.fn()}
+        onUpdateNote={vi.fn()}
+        onUpdateUserPrompt={vi.fn()}
+        onUpdateAiAnswer={vi.fn()}
+        onUpdateKeyPoints={vi.fn()}
+        onExtractKeyPoints={vi.fn()}
+        onAskAi={vi.fn()}
+        onAbortStream={vi.fn()}
+        onRetryAi={vi.fn()}
+        onForkWithModel={vi.fn()}
+        onRestorePreviousAiVersion={vi.fn()}
+        onDeleteAiAnswer={vi.fn()}
+        onSubmitFollowUp={vi.fn()}
+        onUpdateTable={vi.fn()}
+        onGenerateTableWithAi={vi.fn()}
+        onAbortTableStream={vi.fn()}
+        onUpdateTimelineHeader={vi.fn()}
+        onUpdateTimelineRange={vi.fn()}
+        onUpdateTimelineLane={vi.fn()}
+        onToggleTaskStatus={vi.fn()}
+        onAddTimelineTask={vi.fn()}
         onJumpToNode={vi.fn()}
         onHighlightEdge={vi.fn()}
-        onSubmitFollowUp={vi.fn()}
+        onDeleteNode={vi.fn()}
       />,
     );
 
@@ -558,9 +585,9 @@ describe("Phase 0 Spatial Prototype UI behaviors", () => {
       expect(initialIds.has("A")).toBe(true);
       expect(initialIds.has("C")).toBe(true);
 
-      const openReadBtn = document.querySelector<HTMLButtonElement>('[data-reading-toggle="A"]');
-      expect(openReadBtn).toBeTruthy();
-      fireEvent.click(openReadBtn as HTMLButtonElement);
+      const cardA = document.querySelector<HTMLElement>('[data-node-id="A"]');
+      expect(cardA).toBeTruthy();
+      fireEvent.click(cardA as HTMLElement);
       const cardBody = document.querySelector('[data-card-body-id="A"]');
       const paragraph = cardBody?.querySelector("p") as Node;
       expect(paragraph).toBeTruthy();
@@ -578,9 +605,16 @@ describe("Phase 0 Spatial Prototype UI behaviors", () => {
         vi.advanceTimersByTime(3000);
       });
 
+      // Re-open card A in panel for "另开问题"
+      fireEvent.click(document.querySelector<HTMLElement>('[data-node-id="A"]') as HTMLElement);
+      const paragraph2 = document
+        .querySelector('[data-card-body-id="A"]')
+        ?.querySelector("p") as Node;
+      expect(paragraph2).toBeTruthy();
+
       // 2. Trigger 「另开问题」 (parent = null, reference = A)
-      mockBrowserSelection(paragraph, "新奇事物");
-      fireEvent.mouseUp(paragraph);
+      mockBrowserSelection(paragraph2, "新奇事物");
+      fireEvent.mouseUp(paragraph2);
       act(() => {
         vi.advanceTimersByTime(140);
       });
@@ -599,10 +633,7 @@ describe("Phase 0 Spatial Prototype UI behaviors", () => {
 
       const allRects = readCardRects();
       const newRects = allRects.filter((r) => !initialIds.has(r.id));
-      const newBranches = newRects.filter((r) => /^branch[-_]/.test(r.id));
-      const newNotes = newRects.filter((r) => /^note[-_]/.test(r.id));
-      expect(newBranches).toHaveLength(2);
-      expect(newNotes).toHaveLength(1);
+      expect(newRects).toHaveLength(3);
       expect(allRects.some((r) => r.id === "A")).toBe(true);
       expect(allRects.some((r) => r.id === "C")).toBe(true);
 

@@ -564,29 +564,27 @@ describe("v0.2-M4 Deliverable 2: RightInspectorSidebar & 4-Kind Lossless Convers
     const cardD = await waitFor(
       () => document.querySelector<HTMLElement>('[data-node-id="D"]') as HTMLElement,
     );
-    expect(document.querySelector("[data-right-inspector='true']")).toBeNull();
+    expect(document.querySelector('[data-unified-panel="true"]')).toBeNull();
     expect(screen.getByRole("button", { name: "设置" })).toBeTruthy();
 
-    // Single-click select MUST NOT open RightInspectorSidebar
-    fireEvent.pointerDown(cardD, { button: 0, clientX: 200, clientY: 200, pointerId: 1 });
-    fireEvent.pointerUp(cardD, { button: 0, clientX: 200, clientY: 200, pointerId: 1 });
-    expect(cardD.classList.contains("is-selected")).toBe(true);
-    expect(document.querySelector("[data-right-inspector='true']")).toBeNull();
-
-    // Double-click enters edit mode -> auto-opens RightInspectorSidebar and hides gear button
-    fireEvent.doubleClick(cardD);
-    const inspector = await waitFor(
-      () => document.querySelector<HTMLElement>("[data-right-inspector='true']") as HTMLElement,
+    // Single-click opens UnifiedRightPanel at 0ms and hides bottom-right gear button
+    fireEvent.click(cardD);
+    const panel = await waitFor(
+      () => document.querySelector<HTMLElement>('[data-unified-panel="true"]') as HTMLElement,
     );
-    expect(inspector.getAttribute("data-inspector-node-id")).toBe("D");
+    expect(panel.getAttribute("data-panel-node-id")).toBe("D");
     expect(screen.queryByRole("button", { name: "设置" })).toBeNull();
 
-    // Clicking controls inside RightInspectorSidebar MUST NOT exit edit mode!
-    const rootSwitch = within(inspector).getByRole("switch", { name: "设为根节点" });
+    // Double-click enters canvas inline edit while UnifiedRightPanel stays open!
+    fireEvent.doubleClick(cardD);
+    expect(cardD.getAttribute("data-editing")).toBe("true");
+    fireEvent.click(within(panel).getByRole("tab", { name: "样式" }));
+
+    // Clicking controls inside UnifiedRightPanel MUST NOT close panel!
+    const rootSwitch = within(panel).getByRole("switch", { name: "设为根节点" });
     fireEvent.pointerDown(rootSwitch, { button: 0 });
     fireEvent.click(rootSwitch);
-    expect(cardD.getAttribute("data-editing")).toBe("true");
-    expect(document.querySelector("[data-right-inspector='true']")).toBeTruthy();
+    expect(document.querySelector('[data-unified-panel="true"]')).toBeTruthy();
     expect(cardD.querySelector("[data-root-badge='true']")).toBeTruthy();
 
     // Verify persisted root toggle + Outbox sync
@@ -595,77 +593,93 @@ describe("v0.2-M4 Deliverable 2: RightInspectorSidebar & 4-Kind Lossless Convers
       expect(rec?.is_root).toBe(1);
     });
 
-    // Exit edit mode via Escape -> closes inspector & restores gear button (stays in workspace!)
+    // Step-by-step Escape: 1st exits canvas edit, 2nd closes UnifiedRightPanel & restores gear button (stays in workspace!)
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(cardD.getAttribute("data-editing")).toBe("false");
     fireEvent.keyDown(window, { key: "Escape" });
     await waitFor(() => {
-      expect(document.querySelector("[data-right-inspector='true']")).toBeNull();
+      expect(document.querySelector('[data-unified-panel="true"]')).toBeNull();
     });
     expect(screen.getByRole("button", { name: "设置" })).toBeTruthy();
     expect(document.querySelector('[data-view-mode="workspace"]')).toBeTruthy();
   });
 
   it("shifts camera left on edit enter when card's right edge would be occluded by RightInspectorSidebar", async () => {
-    const storage = new MemoryStorage({ clientId: "m4-right-avoidance" });
-    await storage.putEntity(
-      "workspaces",
-      {
-        id: "ws-avoid",
-        title: "镜头避让",
-        summary: "",
+    const origInnerWidth = window.innerWidth;
+    Object.defineProperty(window, "innerWidth", {
+      value: 1280,
+      configurable: true,
+      writable: true,
+    });
+    try {
+      const storage = new MemoryStorage({ clientId: "m4-right-avoidance" });
+      await storage.putEntity(
+        "workspaces",
+        {
+          id: "ws-avoid",
+          title: "镜头避让",
+          summary: "",
+          x: 0,
+          y: 0,
+          theme_token: "paper",
+          pinned: 0,
+          viewport_json: "{}",
+          default_card_kind: "note",
+        },
+        { skipOutbox: true },
+      );
+      // Place two cards so camera fits them across viewport, with rightCard near the right edge
+      const leftCard = createNoteNode({
+        id: "avoid-left",
+        workspaceId: "ws-avoid",
+        title: "左侧卡",
+        content: "L",
         x: 0,
-        y: 0,
-        theme_token: "paper",
-        pinned: 0,
-        viewport_json: "{}",
-        default_card_kind: "note",
-      },
-      { skipOutbox: true },
-    );
-    // Place two cards so camera fits them across viewport, with rightCard near the right edge
-    const leftCard = createNoteNode({
-      id: "avoid-left",
-      workspaceId: "ws-avoid",
-      title: "左侧卡",
-      content: "L",
-      x: 0,
-      y: 100,
-      width: 280,
-    });
-    const rightCard = createNoteNode({
-      id: "avoid-right",
-      workspaceId: "ws-avoid",
-      title: "右侧遮挡卡",
-      content: "R",
-      x: 920,
-      y: 100,
-      width: 300,
-    });
-    await storage.putEntity("nodes", canvasNodeToSyncInput(leftCard), { skipOutbox: true });
-    await storage.putEntity("nodes", canvasNodeToSyncInput(rightCard), { skipOutbox: true });
+        y: 100,
+        width: 280,
+      });
+      const rightCard = createNoteNode({
+        id: "avoid-right",
+        workspaceId: "ws-avoid",
+        title: "右侧遮挡卡",
+        content: "R",
+        x: 920,
+        y: 100,
+        width: 300,
+      });
+      await storage.putEntity("nodes", canvasNodeToSyncInput(leftCard), { skipOutbox: true });
+      await storage.putEntity("nodes", canvasNodeToSyncInput(rightCard), { skipOutbox: true });
 
-    render(
-      <App initialWorkspaceId="ws-avoid" storage={storage} fetchImpl={createOfflineFetch()} />,
-    );
+      render(
+        <App initialWorkspaceId="ws-avoid" storage={storage} fetchImpl={createOfflineFetch()} />,
+      );
 
-    const worldEl = await waitFor(() => {
-      const el = document.querySelector<HTMLElement>(".workspace-layer .world-container");
-      expect(el?.style.transform).toContain("translate(");
-      return el as HTMLElement;
-    });
-    const camBefore = parseWorldTransform(worldEl);
+      const worldEl = await waitFor(() => {
+        const el = document.querySelector<HTMLElement>(".workspace-layer .world-container");
+        expect(el?.style.transform).toContain("translate(");
+        return el as HTMLElement;
+      });
+      const camBefore = parseWorldTransform(worldEl);
 
-    const rightEl = document.querySelector<HTMLElement>(
-      '[data-node-id="avoid-right"]',
-    ) as HTMLElement;
-    fireEvent.doubleClick(rightEl);
+      const rightEl = document.querySelector<HTMLElement>(
+        '[data-node-id="avoid-right"]',
+      ) as HTMLElement;
+      fireEvent.click(rightEl);
 
-    await waitFor(() => {
-      expect(document.querySelector("[data-right-inspector='true']")).toBeTruthy();
-    });
-    await new Promise((r) => setTimeout(r, 80));
-    const camAfter = parseWorldTransform(worldEl);
-    // Camera moved left (smaller x) so right card clears the 296px right inspector!
-    expect(camAfter.x).toBeLessThan(camBefore.x - 10);
+      await waitFor(() => {
+        expect(document.querySelector('[data-unified-panel="true"]')).toBeTruthy();
+      });
+      await new Promise((r) => setTimeout(r, 80));
+      const camAfter = parseWorldTransform(worldEl);
+      // Camera moved left (smaller x) so right card clears UnifiedRightPanel!
+      expect(camAfter.x).toBeLessThan(camBefore.x - 10);
+    } finally {
+      Object.defineProperty(window, "innerWidth", {
+        value: origInnerWidth,
+        configurable: true,
+        writable: true,
+      });
+    }
   });
 
   it("performs 4-kind lossless conversion preserving id/edges/coords/isRoot, shows lossy hint, supports ⌘Z Undo, and keeps transient blank card clean without Outbox pollution", async () => {
@@ -674,37 +688,18 @@ describe("v0.2-M4 Deliverable 2: RightInspectorSidebar & 4-Kind Lossless Convers
       <App initialWorkspaceId="ws-hub-0" storage={storage} fetchImpl={createOfflineFetch()} />,
     );
 
-    // 1. Transient blank card consistency: double-click blank canvas -> switch kinds -> exit while blank -> 0 dirty Outbox writes!
+    // 1. Transient blank card consistency: double-click blank canvas -> exit while blank -> 0 dirty Outbox writes!
     const wsLayer = await waitFor(
       () => document.querySelector<HTMLElement>(".workspace-layer") as HTMLElement,
     );
     const outboxBefore = await storage.countOutbox();
 
     fireEvent.doubleClick(wsLayer, { clientX: 600, clientY: 360 });
-    const inspector = await waitFor(
-      () => document.querySelector<HTMLElement>("[data-right-inspector='true']") as HTMLElement,
+    const transientCard = await waitFor(
+      () => document.querySelector<HTMLElement>('[data-editing="true"]') as HTMLElement,
     );
-    const transientId = inspector.getAttribute("data-inspector-node-id") as string;
+    const transientId = transientCard.getAttribute("data-node-id") as string;
     expect(transientId).toBeTruthy();
-    expect(await storage.countOutbox()).toBe(outboxBefore);
-
-    // Switch transient blank card: ai_branch -> note -> table -> timeline_task
-    fireEvent.click(within(inspector).getByRole("button", { name: /笔记/ }));
-    expect(
-      document.querySelector(`[data-node-id="${transientId}"]`)?.getAttribute("data-node-kind"),
-    ).toBe("note");
-    expect(await storage.countOutbox()).toBe(outboxBefore);
-
-    fireEvent.click(within(inspector).getByRole("button", { name: /表格/ }));
-    expect(
-      document.querySelector(`[data-node-id="${transientId}"]`)?.getAttribute("data-node-kind"),
-    ).toBe("table");
-    expect(await storage.countOutbox()).toBe(outboxBefore);
-
-    fireEvent.click(within(inspector).getByRole("button", { name: /时间线/ }));
-    expect(
-      document.querySelector(`[data-node-id="${transientId}"]`)?.getAttribute("data-node-kind"),
-    ).toBe("timeline_task");
     expect(await storage.countOutbox()).toBe(outboxBefore);
 
     // Exit edit mode while still blank -> cleanly discarded with ZERO Outbox pollution!
@@ -715,18 +710,29 @@ describe("v0.2-M4 Deliverable 2: RightInspectorSidebar & 4-Kind Lossless Convers
     expect(await storage.countOutbox()).toBe(outboxBefore);
     expect(await storage.getEntity("nodes", transientId)).toBeNull();
 
-    // 2. Persisted card conversion: convert Timeline card E -> AI 问答 (lossy hint shown!), preserve ID & edges, then ⌘Z reverts cleanly!
+    // 2. Persisted 3-kind conversion: convert Timeline card E -> Note (lossy hint shown!), preserve ID & edges, then ⌘Z reverts cleanly!
     const cardE = document.querySelector<HTMLElement>('[data-node-id="E"]') as HTMLElement;
     const origLeft = cardE.style.left;
     const origTop = cardE.style.top;
-    fireEvent.doubleClick(cardE);
+    fireEvent.click(cardE);
 
-    const inspectorE = await waitFor(
-      () => document.querySelector<HTMLElement>("[data-right-inspector='true']") as HTMLElement,
+    const panelE = await waitFor(
+      () => document.querySelector<HTMLElement>('[data-unified-panel="true"]') as HTMLElement,
     );
-    expect(inspectorE.getAttribute("data-inspector-node-id")).toBe("E");
+    expect(panelE.getAttribute("data-panel-node-id")).toBe("E");
+    fireEvent.click(within(panelE).getByRole("tab", { name: "样式" }));
 
-    fireEvent.click(within(inspectorE).getByRole("button", { name: /AI 问答/ }));
+    // Strictly 3 kinds in Settings tab: 笔记, 表格, 时间线 (ZERO AI 问答 tile!)
+    const kindButtons = Array.from(
+      panelE.querySelectorAll<HTMLButtonElement>("[data-inspector-kind]"),
+    );
+    expect(kindButtons.map((b) => b.getAttribute("data-inspector-kind"))).toEqual([
+      "note",
+      "table",
+      "timeline_task",
+    ]);
+
+    fireEvent.click(within(panelE).getByRole("button", { name: /笔记/ }));
 
     await waitFor(async () => {
       const converted = document.querySelector<HTMLElement>('[data-node-id="E"]');
@@ -738,9 +744,9 @@ describe("v0.2-M4 Deliverable 2: RightInspectorSidebar & 4-Kind Lossless Convers
     });
 
     // Non-blocking lossy conversion caption shown!
-    expect(within(inspectorE).getByText("已保留原内容，可撤销")).toBeTruthy();
+    expect(within(panelE).getByText("已保留原内容，可撤销")).toBeTruthy();
 
-    // Exit edit mode and press ⌘Z -> reverts E back to timeline_task with its tasks intact!
+    // Close panel and press ⌘Z -> reverts E back to timeline_task with its tasks intact!
     fireEvent.keyDown(window, { key: "Escape" });
     fireEvent.keyDown(window, { key: "z", metaKey: true });
 
@@ -801,9 +807,12 @@ describe("v0.2-M4 Deliverable 2: RightInspectorSidebar & 4-Kind Lossless Convers
       );
     });
 
-    // Spawn a real streaming AI branch
-    fireEvent.click(screen.getByRole("button", { name: "选择新建卡片类型" }));
-    fireEvent.click(screen.getByRole("menuitem", { name: /AI 问答/ }));
+    // Spawn a real streaming AI follow-up card from A via UnifiedRightPanel bottom composer
+    fireEvent.click(document.querySelector<HTMLElement>('[data-node-id="A"]') as HTMLElement);
+    fireEvent.change(screen.getByLabelText("追问输入框"), {
+      target: { value: "流式转换护栏测试" },
+    });
+    fireEvent.click(document.querySelector('[data-followup-send-btn="true"]') as HTMLButtonElement);
     await waitFor(() => {
       expect(activeSse).not.toBeNull();
     });
@@ -813,26 +822,26 @@ describe("v0.2-M4 Deliverable 2: RightInspectorSidebar & 4-Kind Lossless Convers
 
     const streamingCard = await waitFor(() => {
       const el = document.querySelector<HTMLElement>(
-        '[data-node-kind="ai_branch"][data-ai-status="streaming"]',
+        '[data-node-kind="note"][data-ai-status="streaming"]',
       );
       expect(el).toBeTruthy();
       return el as HTMLElement;
     });
     const nodeId = streamingCard.getAttribute("data-node-id") as string;
 
-    // Enter edit mode on streaming card and convert to Note
-    fireEvent.doubleClick(streamingCard);
-    const inspector = await waitFor(
-      () => document.querySelector<HTMLElement>("[data-right-inspector='true']") as HTMLElement,
+    // Convert streaming note card to Table via UnifiedRightPanel Settings tab -> aborts active stream BEFORE converting!
+    const panel = await waitFor(
+      () => document.querySelector<HTMLElement>('[data-unified-panel="true"]') as HTMLElement,
     );
-    fireEvent.click(within(inspector).getByRole("button", { name: /笔记/ }));
+    fireEvent.click(within(panel).getByRole("tab", { name: "样式" }));
+    fireEvent.click(within(panel).getByRole("button", { name: /表格/ }));
 
     await waitFor(async () => {
       expect(streamAborted).toBe(true);
       const converted = document.querySelector<HTMLElement>(`[data-node-id="${nodeId}"]`);
-      expect(converted?.getAttribute("data-node-kind")).toBe("note");
+      expect(converted?.getAttribute("data-node-kind")).toBe("table");
       const rec = await storage.getEntity("nodes", nodeId);
-      expect(rec?.kind).toBe("note");
+      expect(rec?.kind).toBe("table");
     });
   });
 
@@ -881,80 +890,68 @@ describe("v0.2-M4 Deliverable 2: RightInspectorSidebar & 4-Kind Lossless Convers
       <App initialWorkspaceId="ws-hub-0" storage={storage} fetchImpl={createOfflineFetch()} />,
     );
 
-    // 1. Table controls: dimensions, + 行, + 列, − 行, − 列 (respecting focused cell)
+    // 1. Table controls: dimensions, + 行, + 列, − 行, − 列 in UnifiedRightPanel Settings tab
     const tblEl = await waitFor(() => {
       const el = document.querySelector<HTMLElement>('[data-node-id="tbl-insp-1"]');
       expect(el).toBeTruthy();
       return el as HTMLElement;
     });
-    fireEvent.doubleClick(tblEl);
-    const inspector = await waitFor(
-      () => document.querySelector<HTMLElement>("[data-right-inspector='true']") as HTMLElement,
+    fireEvent.click(tblEl);
+    const panel = await waitFor(
+      () => document.querySelector<HTMLElement>('[data-unified-panel="true"]') as HTMLElement,
     );
-    expect(inspector.querySelector("[data-inspector-table-dims]")?.textContent).toBe("2 列 × 2 行");
+    fireEvent.click(within(panel).getByRole("tab", { name: "样式" }));
+    expect(panel.querySelector("[data-inspector-table-dims]")?.textContent).toBe("2 列 × 2 行");
 
-    fireEvent.click(within(inspector).getByRole("button", { name: "+ 行" }));
-    fireEvent.click(within(inspector).getByRole("button", { name: "+ 列" }));
-    expect(inspector.querySelector("[data-inspector-table-dims]")?.textContent).toBe("3 列 × 3 行");
+    fireEvent.click(within(panel).getByRole("button", { name: "+ 行" }));
+    fireEvent.click(within(panel).getByRole("button", { name: "+ 列" }));
+    expect(panel.querySelector("[data-inspector-table-dims]")?.textContent).toBe("3 列 × 3 行");
 
-    fireEvent.click(within(inspector).getByRole("button", { name: "− 行" }));
-    fireEvent.click(within(inspector).getByRole("button", { name: "− 列" }));
-    expect(inspector.querySelector("[data-inspector-table-dims]")?.textContent).toBe("2 列 × 2 行");
+    fireEvent.click(within(panel).getByRole("button", { name: "− 行" }));
+    fireEvent.click(within(panel).getByRole("button", { name: "− 列" }));
+    expect(panel.querySelector("[data-inspector-table-dims]")?.textContent).toBe("2 列 × 2 行");
 
-    // 2. AI controls: open in ReadingPanel (obsolete 要点/完整 toggle removed) & model selector
+    // 2. AI controls: model selector & AI answer actions (tab stays on "样式" across card switches!)
     const cardA = document.querySelector<HTMLElement>('[data-node-id="A"]') as HTMLElement;
-    fireEvent.doubleClick(cardA);
+    fireEvent.click(cardA);
     await waitFor(() => {
-      expect(inspector.getAttribute("data-inspector-node-id")).toBe("A");
+      expect(panel.getAttribute("data-panel-node-id")).toBe("A");
     });
-    expect(within(inspector).queryByRole("group", { name: "AI 卡片默认显示" })).toBeNull();
-    const modelSelect = within(inspector).getByLabelText("卡片模型") as HTMLSelectElement;
+    expect(within(panel).queryByRole("group", { name: "AI 卡片默认显示" })).toBeNull();
+    const modelSelect = within(panel).getByLabelText("卡片模型") as HTMLSelectElement;
     fireEvent.change(modelSelect, { target: { value: "prof-a::gpt-4o-mini" } });
     await waitFor(async () => {
       const rec = await storage.getEntity("nodes", "A");
       expect(rec?.ai_meta_json ?? "").toContain("gpt-4o-mini");
     });
-    fireEvent.click(within(inspector).getByRole("button", { name: "在阅读侧栏中打开" }));
-    await waitFor(() => {
-      expect(
-        document
-          .querySelector<HTMLElement>("[data-reading-panel='true']")
-          ?.getAttribute("data-reading-node-id"),
-      ).toBe("A");
-    });
 
     // 3. Timeline controls: range preset + lane name + quick add task
     const cardE = document.querySelector<HTMLElement>('[data-node-id="E"]') as HTMLElement;
-    fireEvent.doubleClick(cardE);
-    const inspectorE = await waitFor(() => {
-      const el = document.querySelector<HTMLElement>("[data-right-inspector='true']");
-      expect(el?.getAttribute("data-inspector-node-id")).toBe("E");
-      return el as HTMLElement;
+    fireEvent.click(cardE);
+    await waitFor(() => {
+      expect(panel.getAttribute("data-panel-node-id")).toBe("E");
     });
-    fireEvent.click(within(inspectorE).getByRole("button", { name: "本月" }));
-    const laneInput = within(inspectorE).getByLabelText("泳道名称") as HTMLInputElement;
+    fireEvent.click(within(panel).getByRole("button", { name: "本月" }));
+    const laneInput = within(panel).getByLabelText("泳道名称") as HTMLInputElement;
     fireEvent.change(laneInput, { target: { value: "三月冲刺" } });
-    const addTaskInput = within(inspectorE).getByLabelText(
-      "快速添加时间线任务",
-    ) as HTMLInputElement;
+    const addTaskInput = within(panel).getByLabelText("快速添加时间线任务") as HTMLInputElement;
     fireEvent.change(addTaskInput, { target: { value: "检查器新增任务" } });
-    fireEvent.click(within(inspectorE).getByRole("button", { name: "+ 添加任务" }));
+    fireEvent.click(within(panel).getByRole("button", { name: "+ 添加任务" }));
     await waitFor(() => {
       expect(cardE.textContent).toContain("检查器新增任务");
     });
 
-    // 4. Note controls + Delete card footer exits edit mode and tombstones card
+    // 4. Note controls + Delete card footer closes panel and tombstones card
     const cardD = document.querySelector<HTMLElement>('[data-node-id="D"]') as HTMLElement;
-    fireEvent.doubleClick(cardD);
+    fireEvent.click(cardD);
     await waitFor(() => {
-      expect(inspectorE.getAttribute("data-inspector-node-id")).toBe("D");
+      expect(panel.getAttribute("data-panel-node-id")).toBe("D");
     });
-    expect(within(inspectorE).getByText("字数统计")).toBeTruthy();
 
-    fireEvent.click(within(inspectorE).getByRole("button", { name: "删除卡片" }));
+    fireEvent.click(within(panel).getByRole("button", { name: "删除卡片" }));
     await waitFor(async () => {
       expect(document.querySelector('[data-node-id="D"]')).toBeNull();
-      expect(document.querySelector("[data-right-inspector='true']")).toBeNull();
+      expect(document.querySelector('[data-unified-panel="true"]')).toBeNull();
       expect((await storage.getEntity("nodes", "D"))?.deleted_at).not.toBeNull();
     });
   });
@@ -1028,31 +1025,33 @@ describe("v0.2-M4 Deliverable 2: RightInspectorSidebar & 4-Kind Lossless Convers
       return el as HTMLElement;
     });
 
-    // Double-click cell (0, 0) so rowIdx=0, colIdx=0 is active
+    // Open UnifiedRightPanel on tbl-focus-del, switch to Settings tab, and double-click cell (0, 0) so rowIdx=0, colIdx=0 is active
+    fireEvent.click(tblEl);
+    const panel = await waitFor(
+      () => document.querySelector<HTMLElement>('[data-unified-panel="true"]') as HTMLElement,
+    );
+    fireEvent.click(within(panel).getByRole("tab", { name: "样式" }));
     const cell00 = tblEl.querySelector<HTMLInputElement>(
       '[data-table-cell="0:0"]',
     ) as HTMLInputElement;
     fireEvent.doubleClick(cell00);
-    const inspector = await waitFor(
-      () => document.querySelector<HTMLElement>("[data-right-inspector='true']") as HTMLElement,
-    );
 
     // Delete focused row (row 0 -> "行一甲" removed, "行二甲" remains!)
-    fireEvent.click(within(inspector).getByRole("button", { name: "− 行" }));
+    fireEvent.click(within(panel).getByRole("button", { name: "− 行" }));
     expect(tblEl.textContent).not.toContain("行一甲");
     expect(tblEl.querySelector<HTMLInputElement>('[data-table-cell="0:0"]')?.value).toBe("行二甲");
 
-    // Trigger AI table generation from RightInspectorSidebar -> active stream starts -> convert to Note aborts stream first!
-    fireEvent.click(within(inspector).getByRole("button", { name: "描述表格 ›" }));
-    const aiInput = within(inspector).getByLabelText("由 AI 生成表格") as HTMLInputElement;
+    // Trigger AI table generation from UnifiedRightPanel Settings tab -> active stream starts -> convert to Note aborts stream first!
+    fireEvent.click(within(panel).getByRole("button", { name: "描述表格 ›" }));
+    const aiInput = within(panel).getByLabelText("由 AI 生成表格") as HTMLInputElement;
     fireEvent.change(aiInput, { target: { value: "生成对比表" } });
-    fireEvent.click(within(inspector).getByRole("button", { name: "开始生成" }));
+    fireEvent.click(within(panel).getByRole("button", { name: "开始生成" }));
 
     await waitFor(() => {
       expect(tableSse).not.toBeNull();
     });
 
-    fireEvent.click(within(inspector).getByRole("button", { name: /笔记/ }));
+    fireEvent.click(within(panel).getByRole("button", { name: /笔记/ }));
     await waitFor(async () => {
       expect(tableStreamAborted).toBe(true);
       expect(
@@ -1179,14 +1178,16 @@ describe("v0.2-M4 Deliverable 3: Unified 5-Tab SettingsModal, Prompt Caching, Pe
     });
 
     // 1. Default ON -> Anthropic request includes cache_control
-    fireEvent.click(screen.getByRole("button", { name: "选择新建卡片类型" }));
-    fireEvent.click(screen.getByRole("menuitem", { name: /AI 问答/ }));
+    fireEvent.click(document.querySelector<HTMLElement>('[data-node-id="A"]') as HTMLElement);
+    fireEvent.change(screen.getByLabelText("追问输入框"), { target: { value: "缓存开启测试" } });
+    fireEvent.click(document.querySelector('[data-followup-send-btn="true"]') as HTMLButtonElement);
     await waitFor(() => {
       expect(capturedBodies).toHaveLength(1);
     });
     expect(JSON.stringify(capturedBodies[0])).toContain("cache_control");
 
-    // 2. Open Settings -> Models tab -> toggle Prompt Caching OFF
+    // 2. Close panel -> open Settings -> Models tab -> toggle Prompt Caching OFF
+    fireEvent.keyDown(window, { key: "Escape" });
     fireEvent.click(screen.getByRole("button", { name: "设置" }));
     const cacheSwitch = screen.getByRole("switch", { name: "Prompt Caching" });
     expect(cacheSwitch.getAttribute("aria-checked")).toBe("true");
@@ -1198,8 +1199,9 @@ describe("v0.2-M4 Deliverable 3: Unified 5-Tab SettingsModal, Prompt Caching, Pe
     fireEvent.click(screen.getByRole("button", { name: "关闭设置" }));
 
     // 3. Subsequent request MUST pass enablePromptCache: false -> zero cache_control in Anthropic payload!
-    fireEvent.click(screen.getByRole("button", { name: "选择新建卡片类型" }));
-    fireEvent.click(screen.getByRole("menuitem", { name: /AI 问答/ }));
+    fireEvent.click(document.querySelector<HTMLElement>('[data-node-id="A"]') as HTMLElement);
+    fireEvent.change(screen.getByLabelText("追问输入框"), { target: { value: "缓存关闭测试" } });
+    fireEvent.click(document.querySelector('[data-followup-send-btn="true"]') as HTMLButtonElement);
     await waitFor(() => {
       expect(capturedBodies).toHaveLength(2);
     });
@@ -1295,7 +1297,7 @@ describe("v0.2-M4 Deliverable 3: Unified 5-Tab SettingsModal, Prompt Caching, Pe
     fireEvent.click(screen.getByRole("button", { name: "确认重置演示数据" }));
 
     await waitFor(() => {
-      expect(document.querySelector("[data-right-inspector='true']")).toBeNull();
+      expect(document.querySelector('[data-unified-panel="true"]')).toBeNull();
       expect(document.querySelector('[data-editing="true"]')).toBeNull();
       expect(document.querySelector("[data-edge-undo-pill]")).toBeNull();
     });

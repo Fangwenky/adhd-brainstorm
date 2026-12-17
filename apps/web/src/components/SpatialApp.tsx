@@ -1,13 +1,13 @@
 import {
   AI_META_BOUNDS,
-  type AiBranchNode,
+  type AiNodeMeta,
+  buildPromptMessages,
   buildRenderableNodeMarkdownWithOffset,
   type CanvasEdge,
   type CanvasNode,
   type CanvasNodeKind,
   composeMarkdownDoc,
   convertNodeKind,
-  createAiBranchNode,
   createCanvasEdge,
   createNoteNode,
   createSourceSelection,
@@ -21,13 +21,19 @@ import {
   deriveSummary,
   deriveWorkspaceGroups,
   ensureValidTableData,
+  extractFallbackKeyPoints,
   FONT_SCALE_FACTORS,
   type FontScaleId,
   fitTableDataToByteCap,
   getBranchChildCount,
+  hasAiAnswer,
+  type IncludedCrossLinkNode,
+  isNoteLikeKind,
   isTableData,
   isValidTableJson,
   MOTION_TOKENS,
+  type NoteNode,
+  normalizeVisibleNodeKind,
   parseMarkdownDoc,
   resolveTheme,
   type SearchDocumentHit,
@@ -39,6 +45,7 @@ import {
   type TableNode,
   type ThemeId,
   type TimelineTaskNode,
+  type UserVisibleNodeKind,
   type Workspace,
   type WorkspaceLink,
   wouldCreateCycle,
@@ -143,7 +150,6 @@ import {
   buildMockAiAnswer,
   buildMockTableMarkdown,
   createDemoDataset,
-  pickMockModel,
 } from "../data/demoDataset.js";
 import {
   downloadJsonFile,
@@ -185,7 +191,7 @@ import {
 import { MockStreamEngine } from "../stream/mockStreamEngine.js";
 import type { StreamCoordinatorEvent } from "../stream/streamCoordinator.js";
 import { isCrossOriginApiBaseUrl } from "../sync/authClient.js";
-import { AiBranchCard, type AnchorLinkTarget } from "./AiBranchCard.js";
+import type { AnchorLinkTarget } from "./AiBranchCard.js";
 import {
   AuthGateModal,
   readLocalTrialPreference,
@@ -193,15 +199,10 @@ import {
 } from "./AuthGateModal.js";
 import { CARD_KIND_META, CardKindGlyph, ORDERED_CARD_KINDS } from "./CardKindGlyph.js";
 import { CardQuickDeleteButton } from "./CardQuickDeleteButton.js";
+import type { Cm6AnchorSpan } from "./cm6EditorLoader.js";
 import { LabPanel, type LabTuningParams } from "./LabPanel.js";
 import { LeftGroupSidebar } from "./LeftGroupSidebar.js";
 import { NoteCard } from "./NoteCard.js";
-import { ReadingPanel } from "./ReadingPanel.js";
-import {
-  type ActiveTableCell,
-  RightInspectorSidebar,
-  type TimelineRangePreset,
-} from "./RightInspectorSidebar.js";
 import { SearchBar } from "./SearchBar.js";
 import {
   type ActiveTextSelection,
@@ -216,6 +217,16 @@ import {
   UnifiedMarkdownEditor,
   type UnifiedMarkdownEditorHandle,
 } from "./UnifiedMarkdownEditor.js";
+import {
+  type ActiveTableCell,
+  type DetailEditTarget,
+  type PreviousAiVersionSnapshot,
+  type RightPanelState,
+  type RightPanelTab,
+  type TimelineRangePreset,
+  UnifiedRightPanel,
+  type UnifiedRightPanelHandle,
+} from "./UnifiedRightPanel.js";
 
 interface SafariGestureEvent extends UIEvent {
   readonly scale: number;
@@ -668,8 +679,11 @@ export interface SpatialAppProps {
 
 const LEFT_SIDEBAR_RESERVED_PX = 288;
 const LEFT_SIDEBAR_PIN_SHIFT_PX = 144;
-const RIGHT_INSPECTOR_RESERVED_PX = 308;
-const RIGHT_INSPECTOR_CLEARANCE_PX = 296 + 12 + 24;
+const CLOSED_RIGHT_PANEL: RightPanelState = {
+  nodeId: null,
+  activeTab: "detail",
+  detailEditing: "none",
+};
 
 type PendingUndoAction =
   | {
@@ -710,6 +724,19 @@ type PendingUndoAction =
       readonly workspaceId: string;
       readonly nodeId: string;
       readonly previousNode: CanvasNode;
+      readonly x: number;
+      readonly y: number;
+      readonly expiresAt: number;
+    }
+  | {
+      readonly type: "ai_enrich";
+      readonly workspaceId: string;
+      readonly nodeId: string;
+      readonly prevTitle: string;
+      readonly prevContent: string;
+      readonly prevPrompt?: string;
+      readonly prevAiMeta?: AiNodeMeta;
+      readonly prevThinking?: string;
       readonly x: number;
       readonly y: number;
       readonly expiresAt: number;
@@ -794,6 +821,12 @@ function remapUndoStackIds(
                 }
               : {}),
           },
+        };
+      case "ai_enrich":
+        return {
+          ...entry,
+          workspaceId: mapWs(entry.workspaceId),
+          nodeId: mapNode(entry.nodeId),
         };
       case "workspace_edit":
         return {
@@ -889,8 +922,13 @@ export function SpatialApp({
   const [uiMode, setUiMode] = useState<PortalMode>(initialWorkspaceId ? "workspace" : "atlas");
   const [activeWorkspaceId, setActiveWorkspaceId] = useState<string | null>(initialWorkspaceId);
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
-  const [editingNodeId, setEditingNodeId] = useState<string | null>(null);
-  const [readingNodeId, setReadingNodeId] = useState<string | null>(null);
+  const [canvasEditingNodeId, setCanvasEditingNodeId] = useState<string | null>(null);
+  const [rightPanel, setRightPanel] = useState<RightPanelState>(CLOSED_RIGHT_PANEL);
+  const [previousAiVersionByNodeId, setPreviousAiVersionByNodeId] = useState<
+    Record<string, PreviousAiVersionSnapshot>
+  >({});
+  const [emptyHintSeqByNodeId, setEmptyHintSeqByNodeId] = useState<Record<string, number>>({});
+  const [demoHintVisible, setDemoHintVisible] = useState<boolean>(false);
   const [leftSidebarOpen, setLeftSidebarOpen] = useState<boolean>(false);
   const [leftSidebarPinned, setLeftSidebarPinned] = useState<boolean>(false);
   const [settingsTab, setSettingsTab] = useState<SettingsTabId | null>(null);
@@ -1055,7 +1093,6 @@ export function SpatialApp({
   const domMountedRef = useRef<boolean>(true);
   const visibleNodeIdsRef = useRef<ReadonlySet<string>>(visibleNodeIds);
   const sessionCreatedNodeIdsRef = useRef<Set<string>>(new Set());
-  const mockModelIndexRef = useRef<number>(0);
   const reloadSeqRef = useRef<number>(0);
   const localMutationSeqRef = useRef<number>(0);
   const isFreshDemoSessionRef = useRef<boolean>(false);
@@ -1178,17 +1215,38 @@ export function SpatialApp({
   reducedMotionRef.current = reducedMotion;
   const selectedNodeIdRef = useRef(selectedNodeId);
   selectedNodeIdRef.current = selectedNodeId;
-  const editingNodeIdRef = useRef(editingNodeId);
-  editingNodeIdRef.current = editingNodeId;
-  const readingNodeIdRef = useRef(readingNodeId);
-  readingNodeIdRef.current = readingNodeId;
+  const canvasEditingNodeIdRef = useRef(canvasEditingNodeId);
+  canvasEditingNodeIdRef.current = canvasEditingNodeId;
+  const rightPanelRef = useRef<RightPanelState>(rightPanel);
+  rightPanelRef.current = rightPanel;
+  const unifiedPanelHandleRef = useRef<UnifiedRightPanelHandle | null>(null);
+  const previousAiVersionByNodeIdRef = useRef(previousAiVersionByNodeId);
+  previousAiVersionByNodeIdRef.current = previousAiVersionByNodeId;
+  const demoHintShownRef = useRef<boolean>(false);
+  const demoHintTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const suppressNextCardClickRef = useRef<{
+    readonly nodeId: string;
+    readonly timer: ReturnType<typeof setTimeout>;
+  } | null>(null);
+  const armSuppressNextCardClick = useCallback((nodeId: string) => {
+    if (suppressNextCardClickRef.current) {
+      clearTimeout(suppressNextCardClickRef.current.timer);
+    }
+    const timer = setTimeout(() => {
+      if (suppressNextCardClickRef.current?.timer === timer) {
+        suppressNextCardClickRef.current = null;
+      }
+    }, 0);
+    suppressNextCardClickRef.current = { nodeId, timer };
+  }, []);
   const fontScaleRef = useRef<FontScaleId>(fontScale);
   fontScaleRef.current = fontScale;
   const prevFontScaleRef = useRef<FontScaleId>(fontScale);
   const wsLodStateRef = useRef<WorkspaceLodState>("full");
   const lastWorldZoomRef = useRef<number>(1);
   const triggerPulseNodeRef = useRef<((nodeId: string) => void) | null>(null);
-  const closeReadingPanelRef = useRef<(() => void) | null>(null);
+  const closeRightPanelRef = useRef<(() => void) | null>(null);
+  const askAiInPlaceRef = useRef<((nodeId: string, overrideDoc?: string) => void) | null>(null);
   const clearActiveSelectionRef = useRef<((nowMs?: number) => void) | null>(null);
   const editingAtlasSummaryIdRef = useRef(editingAtlasSummaryId);
   editingAtlasSummaryIdRef.current = editingAtlasSummaryId;
@@ -1552,10 +1610,10 @@ export function SpatialApp({
     hoveredCardIdsRef.current.clear();
     focusedCardIdsRef.current.clear();
     openCardMenuIdsRef.current.clear();
-    editingNodeIdRef.current = null;
-    setEditingNodeId(null);
-    readingNodeIdRef.current = null;
-    setReadingNodeId(null);
+    canvasEditingNodeIdRef.current = null;
+    setCanvasEditingNodeId(null);
+    rightPanelRef.current = CLOSED_RIGHT_PANEL;
+    setRightPanel(CLOSED_RIGHT_PANEL);
     setLossyConversionNodeId(null);
     setDockMenuOpen(false);
     selectedNodeIdRef.current = null;
@@ -1626,8 +1684,15 @@ export function SpatialApp({
           protectedIds.add(activeCardId);
         }
       }
-      if (editingNodeIdRef.current) {
-        protectedIds.add(editingNodeIdRef.current);
+      if (canvasEditingNodeIdRef.current) {
+        protectedIds.add(canvasEditingNodeIdRef.current);
+      }
+      const panelState = rightPanelRef.current;
+      if (
+        panelState.nodeId &&
+        (panelState.detailEditing !== "none" || panelState.activeTab === "points")
+      ) {
+        protectedIds.add(panelState.nodeId);
       }
       if (editingAtlasSummaryIdRef.current) {
         protectedIds.add(editingAtlasSummaryIdRef.current);
@@ -1658,8 +1723,9 @@ export function SpatialApp({
           return true;
         }
         if (
-          prevNode?.kind === "ai_branch" &&
-          (prevNode.aiMeta.status === "streaming" || prevNode.aiMeta.status === "queued")
+          prevNode &&
+          isNoteLikeKind(prevNode.kind) &&
+          (prevNode.aiMeta?.status === "streaming" || prevNode.aiMeta?.status === "queued")
         ) {
           return true;
         }
@@ -1762,10 +1828,10 @@ export function SpatialApp({
           setSelectedNodeId(null);
         }
         if (
-          readingNodeIdRef.current !== null &&
-          !activeNodes.some((n) => n.id === readingNodeIdRef.current)
+          rightPanelRef.current.nodeId !== null &&
+          !activeNodes.some((n) => n.id === rightPanelRef.current.nodeId)
         ) {
-          closeReadingPanelRef.current?.();
+          closeRightPanelRef.current?.();
           window.getSelection()?.removeAllRanges();
           clearActiveSelectionRef.current?.(performance.now());
         } else if (
@@ -1883,21 +1949,23 @@ export function SpatialApp({
         }
       }
 
+      const isNoteLikeStreamEvent = eventStreamMode === "ai_branch" || eventStreamMode === "note";
+
       if (event.type === "thinking") {
-        if (eventStreamMode === "ai_branch") {
+        if (isNoteLikeStreamEvent) {
           setThinkingByNodeId((prev) => ({ ...prev, [event.nodeId]: event.thinking }));
         }
         return;
       }
 
       if (event.type === "queued" || event.type === "start") {
-        if (eventStreamMode === "ai_branch") {
+        if (isNoteLikeStreamEvent) {
           clearThinkingForNode(event.nodeId);
         }
       } else if (event.type === "terminal") {
         localMutationSeqRef.current += 1;
         const res = event.result;
-        if (eventStreamMode === "ai_branch") {
+        if (isNoteLikeStreamEvent) {
           if (res.thinking.length > 0) {
             setThinkingByNodeId((prev) => ({ ...prev, [res.nodeId]: res.thinking }));
           } else {
@@ -1909,7 +1977,7 @@ export function SpatialApp({
         // cleanly (`completed` or clean `aborted` without persistence `errorCode`), preventing
         // dangling edges in D1 while streaming, on error, or when node persistence itself failed.
         if (
-          eventStreamMode === "ai_branch" &&
+          isNoteLikeStreamEvent &&
           (res.status === "completed" || (res.status === "aborted" && !res.errorCode))
         ) {
           const deferredEdges = pendingDeferredBranchEdgesRef.current.get(res.nodeId) ?? [];
@@ -2003,8 +2071,8 @@ export function SpatialApp({
           const nextNodes = bundle.nodes.map((node) => {
             const targetId = event.type === "terminal" ? event.result.nodeId : event.nodeId;
             if (node.id !== targetId) return node;
-            if (node.kind !== eventStreamMode) return node;
-            if (node.kind === "table") {
+            if (eventStreamMode === "table") {
+              if (node.kind !== "table") return node;
               if (
                 event.type === "delta" &&
                 event.table &&
@@ -2041,19 +2109,26 @@ export function SpatialApp({
               }
               return node;
             }
-            if (node.kind !== "ai_branch") return node;
+            if (!isNoteLikeKind(node.kind)) return node;
             wsChanged = true;
+            const baseAiMeta: AiNodeMeta = node.aiMeta ?? {
+              providerId: "",
+              model: "",
+              status: "queued",
+              timestampLabel: "排队中",
+            };
 
             if (event.type === "queued") {
-              const preserveManual = node.aiMeta.keyPointsSource === "manual";
+              const preserveManual = baseAiMeta.keyPointsSource === "manual";
               return {
                 ...node,
                 content: "",
                 aiMeta: {
-                  ...node.aiMeta,
+                  ...baseAiMeta,
                   status: "queued" as const,
                   timestampLabel: "排队中",
                   error: undefined,
+                  editedByUser: undefined,
                   ...(preserveManual ? {} : { keyPoints: undefined, keyPointsSource: undefined }),
                   usage: undefined,
                 },
@@ -2063,7 +2138,7 @@ export function SpatialApp({
               return {
                 ...node,
                 aiMeta: {
-                  ...node.aiMeta,
+                  ...baseAiMeta,
                   model: event.model,
                   status: "streaming" as const,
                   timestampLabel: "生成中",
@@ -2072,13 +2147,13 @@ export function SpatialApp({
               };
             }
             if (event.type === "delta") {
-              const preserveManual = node.aiMeta.keyPointsSource === "manual";
+              const preserveManual = baseAiMeta.keyPointsSource === "manual";
               return {
                 ...node,
                 content: event.content,
                 updatedAt: Date.now(),
                 aiMeta: {
-                  ...node.aiMeta,
+                  ...baseAiMeta,
                   status: "streaming" as const,
                   ...(!preserveManual && event.keyPoints !== undefined
                     ? {
@@ -2095,9 +2170,9 @@ export function SpatialApp({
               return {
                 ...node,
                 aiMeta: {
-                  ...node.aiMeta,
+                  ...baseAiMeta,
                   usage: {
-                    ...(node.aiMeta.usage ?? {}),
+                    ...(baseAiMeta.usage ?? {}),
                     ...(event.inputTokens !== undefined ? { inputTokens: event.inputTokens } : {}),
                     ...(event.outputTokens !== undefined
                       ? { outputTokens: event.outputTokens }
@@ -2116,14 +2191,14 @@ export function SpatialApp({
               const res = event.result;
               const terminalClock = res.timestampLabel || clock;
               const terminalTimestamp = res.completedAt ?? Date.now();
-              const preserveManual = node.aiMeta.keyPointsSource === "manual";
+              const preserveManual = baseAiMeta.keyPointsSource === "manual";
               return {
                 ...node,
                 content: res.content,
-                summary: deriveSummary(res.content || node.prompt),
+                summary: deriveSummary(res.content || node.prompt || node.title),
                 updatedAt: terminalTimestamp,
                 aiMeta: {
-                  ...node.aiMeta,
+                  ...baseAiMeta,
                   status: res.status,
                   timestampLabel:
                     res.status === "completed" || res.status === "aborted" ? terminalClock : "出错",
@@ -2158,8 +2233,12 @@ export function SpatialApp({
 
   const getActiveBusyEntityIds = useCallback((): ReadonlySet<string> => {
     const busy = new Set<string>();
-    if (editingNodeIdRef.current) {
-      busy.add(editingNodeIdRef.current);
+    if (canvasEditingNodeIdRef.current) {
+      busy.add(canvasEditingNodeIdRef.current);
+    }
+    const panel = rightPanelRef.current;
+    if (panel.nodeId && (panel.detailEditing !== "none" || panel.activeTab === "points")) {
+      busy.add(panel.nodeId);
     }
     if (editingAtlasSummaryIdRef.current) {
       busy.add(editingAtlasSummaryIdRef.current);
@@ -2209,8 +2288,10 @@ export function SpatialApp({
     workspaceLinksRef.current = [];
     workspaceContentRef.current = {};
     thinkingByNodeIdRef.current = {};
-    readingNodeIdRef.current = null;
-    setReadingNodeId(null);
+    rightPanelRef.current = CLOSED_RIGHT_PANEL;
+    setRightPanel(CLOSED_RIGHT_PANEL);
+    previousAiVersionByNodeIdRef.current = {};
+    setPreviousAiVersionByNodeId({});
     clearUndoStack();
     cancelAtlasPendingClick();
     finishCardDragRef.current?.(false);
@@ -2225,10 +2306,8 @@ export function SpatialApp({
     }
     activeNodeEditorFlushRef.current = null;
     transientNewNodeIdRef.current = null;
-    editingNodeIdRef.current = null;
-    setEditingNodeId(null);
-    readingNodeIdRef.current = null;
-    setReadingNodeId(null);
+    canvasEditingNodeIdRef.current = null;
+    setCanvasEditingNodeId(null);
     setLossyConversionNodeId(null);
     selectedNodeIdRef.current = null;
     setSelectedNodeId(null);
@@ -2410,8 +2489,8 @@ export function SpatialApp({
   const isNodeActivelyStreaming = useCallback(
     (node: CanvasNode): boolean => {
       if (
-        node.kind === "ai_branch" &&
-        (node.aiMeta.status === "queued" || node.aiMeta.status === "streaming")
+        isNoteLikeKind(node.kind) &&
+        (node.aiMeta?.status === "queued" || node.aiMeta?.status === "streaming")
       ) {
         return true;
       }
@@ -3032,6 +3111,119 @@ export function SpatialApp({
         return;
       }
 
+      if (pending.type === "ai_enrich") {
+        const wsId = pending.workspaceId;
+        const bundle = workspaceContentRef.current[wsId];
+        if (!bundle) continue;
+        const existing = bundle.nodes.find((n) => n.id === pending.nodeId);
+        if (!existing || !isNoteLikeKind(existing.kind)) continue;
+
+        const nodeId = pending.nodeId;
+        const coordinator = cloudRuntime.streamCoordinatorRef.current;
+        const hadActiveCoordinatorStream =
+          coordinator !== null && coordinator.getNodeStatus(nodeId) !== null;
+        const hadActiveMockStream = streamEngineRef.current.isStreaming(nodeId);
+        const wasStreamingOrQueued =
+          hadActiveCoordinatorStream ||
+          hadActiveMockStream ||
+          existing.aiMeta?.status === "queued" ||
+          existing.aiMeta?.status === "streaming";
+
+        const gen = (streamGenerationByNodeIdRef.current.get(nodeId) ?? 0) + 1;
+        streamGenerationByNodeIdRef.current.set(nodeId, gen);
+        activeRequestIdByNodeIdRef.current.delete(nodeId);
+        demoPreviewStreamNodeIdsRef.current.delete(nodeId);
+        streamEngineRef.current.abort(nodeId);
+        if (coordinator && (hadActiveCoordinatorStream || wasStreamingOrQueued)) {
+          supersededStreamNodeIdsRef.current.add(nodeId);
+          coordinator.abort(nodeId, { skipOutbox: true });
+        }
+
+        if (pending.prevThinking && pending.prevThinking.length > 0) {
+          thinkingByNodeIdRef.current = {
+            ...thinkingByNodeIdRef.current,
+            [nodeId]: pending.prevThinking,
+          };
+          setThinkingByNodeId((prev) => ({ ...prev, [nodeId]: pending.prevThinking ?? "" }));
+        } else {
+          clearThinkingForNode(nodeId);
+        }
+
+        let restoredNode: CanvasNode;
+        if (pending.prevAiMeta !== undefined) {
+          restoredNode = {
+            ...existing,
+            title: pending.prevTitle,
+            content: pending.prevContent,
+            prompt: pending.prevPrompt ?? existing.prompt,
+            summary: deriveSummary(pending.prevContent || pending.prevTitle),
+            aiMeta: pending.prevAiMeta,
+            updatedAt: nowMs,
+          } as CanvasNode;
+        } else {
+          const base: NoteNode = {
+            ...existing,
+            kind: "note",
+            title: pending.prevTitle,
+            content: pending.prevContent,
+            summary: deriveSummary(pending.prevContent || pending.prevTitle),
+            updatedAt: nowMs,
+          };
+          delete base.aiMeta;
+          if (pending.prevPrompt !== undefined) {
+            base.prompt = pending.prevPrompt;
+          } else {
+            delete base.prompt;
+          }
+          restoredNode = base;
+        }
+
+        localMutationSeqRef.current += 1;
+        workspaceContentRef.current = {
+          ...workspaceContentRef.current,
+          [wsId]: {
+            ...bundle,
+            nodes: bundle.nodes.map((n) => (n.id === nodeId ? restoredNode : n)),
+          },
+        };
+        setWorkspaceContent((prev) => {
+          const cur = prev[wsId];
+          if (!cur) return prev;
+          return {
+            ...prev,
+            [wsId]: {
+              ...cur,
+              nodes: cur.nodes.map((n) => (n.id === nodeId ? restoredNode : n)),
+            },
+          };
+        });
+        const restoredThinking = pending.prevThinking;
+        void enqueuePersist(async () => {
+          if (coordinator) {
+            await coordinator.abortAndWait(nodeId, { skipOutbox: true });
+          }
+          if (streamGenerationByNodeIdRef.current.get(nodeId) !== gen) {
+            return;
+          }
+          supersededStreamNodeIdsRef.current.delete(nodeId);
+          const latest = await storage.getEntity("nodes", nodeId);
+          if (latest && latest.deleted_at !== null) {
+            return;
+          }
+          await storage.putEntity(
+            "nodes",
+            canvasNodeToSyncInput(
+              restoredNode,
+              restoredThinking && restoredThinking.length > 0
+                ? { thinking: restoredThinking }
+                : undefined,
+            ),
+          );
+          await notifyLocalMutationRef.current();
+        });
+        return;
+      }
+
       if (pending.type === "convert") {
         const wsId = pending.workspaceId;
         const bundle = workspaceContentRef.current[wsId];
@@ -3050,8 +3242,8 @@ export function SpatialApp({
           hadActiveCoordinatorStream ||
           hadActiveMockStream ||
           streamingTableNodeIdsRef.current.has(nodeId) ||
-          (existing.kind === "ai_branch" &&
-            (existing.aiMeta.status === "queued" || existing.aiMeta.status === "streaming"));
+          (isNoteLikeKind(existing.kind) &&
+            (existing.aiMeta?.status === "queued" || existing.aiMeta?.status === "streaming"));
 
         const gen = (streamGenerationByNodeIdRef.current.get(nodeId) ?? 0) + 1;
         streamGenerationByNodeIdRef.current.set(nodeId, gen);
@@ -3150,7 +3342,7 @@ export function SpatialApp({
 
         // P1-3: Never resurrect an aborted/deleted streaming or queued AI card in a stuck active state.
         const restoredAiMeta =
-          pending.node.kind === "ai_branch"
+          isNoteLikeKind(pending.node.kind) && pending.node.aiMeta
             ? pending.node.aiMeta.status === "streaming" || pending.node.aiMeta.status === "queued"
               ? {
                   ...pending.node.aiMeta,
@@ -3161,7 +3353,7 @@ export function SpatialApp({
             : null;
 
         const restoredNode: CanvasNode = ensureSafeTableNode(
-          pending.node.kind === "ai_branch" && restoredAiMeta !== null
+          isNoteLikeKind(pending.node.kind) && restoredAiMeta !== null
             ? {
                 ...pending.node,
                 id: newNodeId,
@@ -3509,15 +3701,15 @@ export function SpatialApp({
       width,
       height,
     );
-    // Never cull actively edited, selected, reading, streaming, transient, or session-spawned cards.
+    // Never cull actively edited, selected, panel-open, streaming, transient, or session-spawned cards.
     for (const node of bundle.nodes) {
       if (
-        node.id === editingNodeIdRef.current ||
+        node.id === canvasEditingNodeIdRef.current ||
         node.id === selectedNodeIdRef.current ||
-        node.id === readingNodeIdRef.current ||
+        node.id === rightPanelRef.current.nodeId ||
         node.id === transientNewNodeIdRef.current ||
         sessionCreatedNodeIdsRef.current.has(node.id) ||
-        (node.kind === "ai_branch" &&
+        (isNoteLikeKind(node.kind) &&
           (node.aiMeta?.status === "streaming" || node.aiMeta?.status === "queued"))
       ) {
         next.add(node.id);
@@ -3545,7 +3737,7 @@ export function SpatialApp({
         const node = wsId
           ? workspaceContentRef.current[wsId]?.nodes.find((n) => n.id === nodeId)
           : undefined;
-        if (node && node.kind === "ai_branch" && node.aiMeta.status === "streaming") {
+        if (node && isNoteLikeKind(node.kind) && node.aiMeta?.status === "streaming") {
           wsPhysicsRef.current.requestStreamingGrowthAvoidance(
             {
               candidateId: node.id,
@@ -3560,7 +3752,7 @@ export function SpatialApp({
       }
     }
 
-    if (el.dataset.nodeKind === "ai_branch") {
+    if (el.dataset.nodeKind === "ai_branch" || el.dataset.nodeKind === "note") {
       const anchorButtons = el.querySelectorAll<HTMLElement>("[data-anchor-to]");
       if (anchorButtons.length > 0) {
         const anchorMap = new Map<string, number>();
@@ -3872,32 +4064,42 @@ export function SpatialApp({
     return () => window.cancelAnimationFrame(rafId);
   }, [fontScale, isNodeActivelyStreaming, measureDocCardLayout, persistNodeToStorage]);
 
-  // P0-4: Single controlled effect owning busyIds lifecycle for editing & card dragging.
-  // Cleanup ALWAYS releases previous IDs and flushes deferred remote hydration so busyIds can NEVER leak
-  // across delete/exitWorkspace/enterWorkspace/returnToAtlas/resetDemo/logout/drag-cancel/unmount!
+  // P0-4 & v0.4-M2: Single controlled effect owning busyIds lifecycle for canvas editing,
+  // UnifiedRightPanel editing (Detail edit or Points tab), Atlas summary editing, and card dragging.
+  // Cleanup ALWAYS releases previous IDs and flushes deferred remote hydration so busyIds can NEVER leak!
+  const rightPanelBusyNodeId =
+    rightPanel.nodeId !== null &&
+    (rightPanel.detailEditing !== "none" || rightPanel.activeTab === "points")
+      ? rightPanel.nodeId
+      : null;
+
   useEffect(() => {
-    const activeIds: string[] = [];
-    if (editingNodeId) {
-      activeIds.push(editingNodeId);
+    const activeIds = new Set<string>();
+    if (canvasEditingNodeId) {
+      activeIds.add(canvasEditingNodeId);
+    }
+    if (rightPanelBusyNodeId) {
+      activeIds.add(rightPanelBusyNodeId);
     }
     if (editingAtlasSummaryId) {
-      activeIds.push(editingAtlasSummaryId);
+      activeIds.add(editingAtlasSummaryId);
     }
     if (draggingCardId) {
-      activeIds.push(draggingCardId);
+      activeIds.add(draggingCardId);
     }
-    for (const id of activeIds) {
+    const idList = Array.from(activeIds);
+    for (const id of idList) {
       cloudRuntimeControlsRef.current?.markEntityBusy(id);
     }
     return () => {
-      for (const id of activeIds) {
+      for (const id of idList) {
         cloudRuntimeControlsRef.current?.releaseEntityBusy(id);
       }
-      if (activeIds.length > 0) {
+      if (idList.length > 0) {
         void cloudRuntimeControlsRef.current?.flushDeferredHydration().catch(() => {});
       }
     };
-  }, [draggingCardId, editingAtlasSummaryId, editingNodeId]);
+  }, [canvasEditingNodeId, draggingCardId, editingAtlasSummaryId, rightPanelBusyNodeId]);
 
   const updateLocalPrefs = useCallback((patch: Partial<LocalUserPreferences>) => {
     setLocalPrefs((prev) => {
@@ -4207,10 +4409,10 @@ export function SpatialApp({
       hoveredCardIdsRef.current.clear();
       focusedCardIdsRef.current.clear();
       openCardMenuIdsRef.current.clear();
-      editingNodeIdRef.current = null;
-      setEditingNodeId(null);
-      readingNodeIdRef.current = null;
-      setReadingNodeId(null);
+      canvasEditingNodeIdRef.current = null;
+      setCanvasEditingNodeId(null);
+      rightPanelRef.current = CLOSED_RIGHT_PANEL;
+      setRightPanel(CLOSED_RIGHT_PANEL);
       setLossyConversionNodeId(null);
       selectedNodeIdRef.current = null;
       setSelectedNodeId(null);
@@ -4290,10 +4492,10 @@ export function SpatialApp({
       flushActiveNodeEditor();
       cleanupOrPromoteTransientNode(wsId);
     }
-    editingNodeIdRef.current = null;
-    setEditingNodeId(null);
-    readingNodeIdRef.current = null;
-    setReadingNodeId(null);
+    canvasEditingNodeIdRef.current = null;
+    setCanvasEditingNodeId(null);
+    rightPanelRef.current = CLOSED_RIGHT_PANEL;
+    setRightPanel(CLOSED_RIGHT_PANEL);
     setLossyConversionNodeId(null);
     hoveredCardIdsRef.current.clear();
     focusedCardIdsRef.current.clear();
@@ -4369,8 +4571,8 @@ export function SpatialApp({
         for (const node of bundle.nodes) {
           const upd = updateMap.get(node.id);
           if (!upd?.completed) continue;
-          if (node.kind !== upd.streamMode) continue;
-          if (node.kind === "table") {
+          if (upd.streamMode === "table") {
+            if (node.kind !== "table") continue;
             if (
               upd.table &&
               isTableData(upd.table) &&
@@ -4389,18 +4591,24 @@ export function SpatialApp({
             }
             continue;
           }
-          if (node.kind !== "ai_branch") continue;
+          if (!isNoteLikeKind(node.kind)) continue;
           if (demoPreviewStreamNodeIdsRef.current.delete(node.id)) {
             continue;
           }
-          const preserveManual = node.aiMeta.keyPointsSource === "manual";
+          const baseMeta: AiNodeMeta = node.aiMeta ?? {
+            providerId: "mock-local",
+            model: "Demo",
+            status: "completed",
+            timestampLabel: clock,
+          };
+          const preserveManual = baseMeta.keyPointsSource === "manual";
           completedNodesToPersist.push({
             ...node,
             content: upd.content,
-            summary: deriveSummary(upd.content || node.prompt),
+            summary: deriveSummary(upd.content || node.prompt || node.title),
             updatedAt: nowMs,
             aiMeta: {
-              ...node.aiMeta,
+              ...baseMeta,
               status: "completed" as const,
               timestampLabel: clock,
               ...(!preserveManual && upd.keyPoints !== undefined
@@ -4449,8 +4657,8 @@ export function SpatialApp({
           const nextNodes = bundle.nodes.map((node) => {
             const upd = updateMap.get(node.id);
             if (!upd) return node;
-            if (node.kind !== upd.streamMode) return node;
-            if (node.kind === "table") {
+            if (upd.streamMode === "table") {
+              if (node.kind !== "table") return node;
               if (
                 !upd.table ||
                 !isTableData(upd.table) ||
@@ -4467,18 +4675,26 @@ export function SpatialApp({
                 updatedAt: nowMs,
               };
             }
-            if (node.kind !== "ai_branch") return node;
+            if (!isNoteLikeKind(node.kind)) return node;
             wsChanged = true;
-            const preserveManual = node.aiMeta.keyPointsSource === "manual";
+            const baseMeta: AiNodeMeta = node.aiMeta ?? {
+              providerId: "mock-local",
+              model: "Demo",
+              status: "streaming",
+              timestampLabel: "生成中",
+            };
+            const preserveManual = baseMeta.keyPointsSource === "manual";
             return {
               ...node,
               content: upd.content,
-              summary: upd.completed ? deriveSummary(upd.content || node.prompt) : node.summary,
+              summary: upd.completed
+                ? deriveSummary(upd.content || node.prompt || node.title)
+                : node.summary,
               updatedAt: nowMs,
               aiMeta: {
-                ...node.aiMeta,
+                ...baseMeta,
                 status: upd.completed ? ("completed" as const) : ("streaming" as const),
-                timestampLabel: upd.completed ? clock : node.aiMeta.timestampLabel,
+                timestampLabel: upd.completed ? clock : baseMeta.timestampLabel,
                 ...(!preserveManual && upd.keyPoints !== undefined
                   ? {
                       keyPoints: [...upd.keyPoints],
@@ -5233,7 +5449,9 @@ export function SpatialApp({
               offsetX,
               offsetY,
               textLength: node.content.length + node.title.length,
-              streaming: node.kind === "ai_branch" && node.aiMeta.status === "streaming",
+              streaming:
+                isNoteLikeKind(node.kind) &&
+                (node.aiMeta?.status === "streaming" || node.aiMeta?.status === "queued"),
               anchorOffsetYByTargetId,
             });
 
@@ -5260,7 +5478,8 @@ export function SpatialApp({
               const sourceRect = wsCardsById.get(e.sourceNodeId);
               const anchorOffsetY =
                 e.kind === "branch" &&
-                targetNode?.kind === "ai_branch" &&
+                targetNode !== undefined &&
+                isNoteLikeKind(targetNode.kind) &&
                 targetNode.sourceSelection?.sourceNodeId === e.sourceNodeId
                   ? cardAnchorsRef.current.get(e.sourceNodeId)?.get(e.targetNodeId)
                   : undefined;
@@ -5371,7 +5590,7 @@ export function SpatialApp({
           (activeBoard === "workspace" && wsCamRef.current.zoom < 0.2) ||
           (activeBoard === "atlas" && atlasInteractionModeRef.current === "dot");
         const editingIds = collectEditingCardIds([
-          editingNodeIdRef.current,
+          canvasEditingNodeIdRef.current,
           editingAtlasSummaryIdRef.current,
         ]);
         const hitHot = pointerInVisibleX
@@ -5617,7 +5836,7 @@ export function SpatialApp({
         : findEdgeHotspot(boardRects, e.clientX, e.clientY, {
             buttons: e.buttons,
             editingCardIds: collectEditingCardIds([
-              editingNodeIdRef.current,
+              canvasEditingNodeIdRef.current,
               editingAtlasSummaryIdRef.current,
             ]),
             suppressed,
@@ -5820,10 +6039,10 @@ export function SpatialApp({
       // P2-5: Clicking a button/control on card B while editing card A must exit card A's editing
       // mode on the pointerdown path too (compatible with Safari/Firefox where buttons don't focus
       // and card buttons call stopPropagation() on bubble-phase pointerdown).
-      if (board === "workspace" && editingNodeIdRef.current !== null) {
+      if (board === "workspace" && canvasEditingNodeIdRef.current !== null) {
         const clickedCardEl = targetEl?.closest<HTMLElement>(".card[data-node-id]");
         const clickedNodeId = clickedCardEl?.getAttribute("data-node-id") ?? null;
-        if (clickedNodeId && clickedNodeId !== editingNodeIdRef.current) {
+        if (clickedNodeId && clickedNodeId !== canvasEditingNodeIdRef.current) {
           handleSelectCardRef.current?.(clickedNodeId);
         }
       }
@@ -6654,8 +6873,15 @@ export function SpatialApp({
       }
 
       if (!drag.moved) {
+        if (commit && canvasEditingNodeIdRef.current !== drag.nodeId) {
+          armSuppressNextCardClick(drag.nodeId);
+          openRightPanelForNodeRef.current?.(drag.nodeId);
+        }
         return;
       }
+
+      // Suppress trailing browser `click` after a drag so dragging NEVER opens or switches UnifiedRightPanel!
+      armSuppressNextCardClick(drag.nodeId);
 
       const committed = wsPhysicsRef.current.endDrag(commit);
       const wsId = activeWorkspaceIdRef.current;
@@ -6713,20 +6939,20 @@ export function SpatialApp({
       }
       void cloudRuntimeControlsRef.current?.flushDeferredHydration().catch(() => {});
     },
-    [isNodeActivelyStreaming, persistNodeToStorage],
+    [armSuppressNextCardClick, isNodeActivelyStreaming, persistNodeToStorage],
   );
   finishCardDragRef.current = finishCardDrag;
 
   const exitEditingNode = useCallback(() => {
-    const prevEditingId = editingNodeIdRef.current;
+    const prevEditingId = canvasEditingNodeIdRef.current;
     if (prevEditingId === null) {
       return;
     }
     // P1-1: Synchronously flush any pending debounced editor text BEFORE cleanupOrPromoteTransientNode
     // checks whether the card is empty!
     flushActiveNodeEditor(prevEditingId);
-    editingNodeIdRef.current = null;
-    setEditingNodeId(null);
+    canvasEditingNodeIdRef.current = null;
+    setCanvasEditingNodeId(null);
     setLossyConversionNodeId(null);
     focusedCardIdsRef.current.delete(prevEditingId);
 
@@ -6827,22 +7053,29 @@ export function SpatialApp({
     evaluateSelectionRef.current?.();
   }, []);
 
-  const closeReadingPanel = useCallback(() => {
-    const prevId = readingNodeIdRef.current;
+  const closeRightPanel = useCallback(() => {
+    const prevId = rightPanelRef.current.nodeId;
     if (prevId === null) {
       return;
     }
-    readingNodeIdRef.current = null;
-    setReadingNodeId(null);
+    unifiedPanelHandleRef.current?.flush();
+    rightPanelRef.current = CLOSED_RIGHT_PANEL;
+    setRightPanel(CLOSED_RIGHT_PANEL);
+    setLossyConversionNodeId(null);
     if (activeSelectionRef.current?.sourceNodeId === prevId) {
       window.getSelection()?.removeAllRanges();
       clearActiveSelection(performance.now());
     }
   }, [clearActiveSelection]);
-  closeReadingPanelRef.current = closeReadingPanel;
+  closeRightPanelRef.current = closeRightPanel;
 
-  const flyCameraToCardLeftOfReadingPanel = useCallback(
-    (nodeId: string, pulse = false) => {
+  /**
+   * Single unified camera avoidance formula (v0.4):
+   * - When `forceCenter` is true (e.g. "定位"), smoothly centers the card in the visible area left of UnifiedRightPanel.
+   * - Otherwise, if the card's right edge would be occluded by UnifiedRightPanel (or outside viewport), shifts smoothly left.
+   */
+  const flyCameraToCardLeftOfPanel = useCallback(
+    (nodeId: string, options?: { readonly pulse?: boolean; readonly forceCenter?: boolean }) => {
       const wsId = activeWorkspaceIdRef.current;
       const targetNode = wsId
         ? workspaceContentRef.current[wsId]?.nodes.find(
@@ -6851,108 +7084,47 @@ export function SpatialApp({
         : undefined;
       if (!targetNode) {
         return;
+      }
+      if (suppressNextCardClickRef.current && suppressNextCardClickRef.current.nodeId !== nodeId) {
+        clearTimeout(suppressNextCardClickRef.current.timer);
+        suppressNextCardClickRef.current = null;
       }
       const { width, height } = viewportSizeRef.current;
       const cam = wsCamRef.current;
       const panelW = computeReadingPanelWidthPx(width);
       const leftEdge = leftSidebarOpenRef.current ? LEFT_SIDEBAR_RESERVED_PX : 16;
       const rightEdge = Math.max(leftEdge + 120, width - panelW - 24);
-      const targetScreenCx = width < 1100 ? width / 2 : (leftEdge + rightEdge) / 2;
-      const targetScreenCy = height / 2;
       const nodeH = cardHeightsRef.current.get(nodeId) ?? targetNode.height ?? 240;
-      const cardCx = targetNode.x + targetNode.width / 2;
-      const cardCy = targetNode.y + nodeH / 2;
-      const tx = targetScreenCx - cardCx * cam.zoom;
-      const ty = targetScreenCy - cardCy * cam.zoom;
 
-      if (reducedMotionRef.current) {
-        cam.x = tx;
-        cam.y = ty;
-        cam.vx = 0;
-        cam.vy = 0;
-        syncVisibleNodeIds();
-      } else {
-        cameraFlyRef.current = {
-          board: "workspace",
-          tx,
-          ty,
-          tz: cam.zoom,
-          onArrived: () => syncVisibleNodeIds(),
-        };
-      }
-      if (pulse) {
-        triggerPulseNodeRef.current?.(nodeId);
-      }
-    },
-    [syncVisibleNodeIds],
-  );
+      if (options?.forceCenter) {
+        const targetScreenCx = width < 1100 ? width / 2 : (leftEdge + rightEdge) / 2;
+        const targetScreenCy = height / 2;
+        const cardCx = targetNode.x + targetNode.width / 2;
+        const cardCy = targetNode.y + nodeH / 2;
+        const tx = targetScreenCx - cardCx * cam.zoom;
+        const ty = targetScreenCy - cardCy * cam.zoom;
 
-  const handleOpenReadingPanel = useCallback(
-    (nodeId: string) => {
-      if (readingNodeIdRef.current === nodeId) {
-        closeReadingPanel();
-        return;
-      }
-      if (editingNodeIdRef.current !== null) {
-        exitEditingNode();
-      }
-      const wsId = activeWorkspaceIdRef.current;
-      const targetNode = wsId
-        ? workspaceContentRef.current[wsId]?.nodes.find(
-            (n) => n.id === nodeId && n.deletedAt === null,
-          )
-        : undefined;
-      if (!targetNode) {
-        return;
-      }
-      readingNodeIdRef.current = nodeId;
-      setReadingNodeId(nodeId);
-      selectedNodeIdRef.current = nodeId;
-      setSelectedNodeId(nodeId);
-      flyCameraToCardLeftOfReadingPanel(nodeId, false);
-    },
-    [closeReadingPanel, exitEditingNode, flyCameraToCardLeftOfReadingPanel],
-  );
-
-  const handleLocateReadingCard = useCallback(
-    (nodeId: string) => {
-      selectedNodeIdRef.current = nodeId;
-      setSelectedNodeId(nodeId);
-      flyCameraToCardLeftOfReadingPanel(nodeId, true);
-    },
-    [flyCameraToCardLeftOfReadingPanel],
-  );
-
-  const enterEditingNode = useCallback(
-    (nodeId: string, dblClickEvent?: ReactMouseEvent<HTMLElement>) => {
-      if (readingNodeIdRef.current !== null) {
-        closeReadingPanel();
-      }
-      if (editingNodeIdRef.current !== null && editingNodeIdRef.current !== nodeId) {
-        exitEditingNode();
-      }
-      editingNodeIdRef.current = nodeId;
-      setEditingNodeId(nodeId);
-      setLossyConversionNodeId(null);
-      selectedNodeIdRef.current = nodeId;
-      setSelectedNodeId(nodeId);
-      syncFrozenCards(performance.now());
-
-      // Auto camera avoidance: if the edited card's right edge would be occluded by RightInspectorSidebar
-      // (296px + 12px gap + 24px clearance), pan camera left using cached world dimensions (ZERO layout reads).
-      const wsId = activeWorkspaceIdRef.current;
-      const targetNode = wsId
-        ? workspaceContentRef.current[wsId]?.nodes.find((n) => n.id === nodeId)
-        : undefined;
-      if (targetNode) {
-        const cam = wsCamRef.current;
+        if (reducedMotionRef.current) {
+          cam.x = tx;
+          cam.y = ty;
+          cam.vx = 0;
+          cam.vy = 0;
+          syncVisibleNodeIds();
+        } else {
+          cameraFlyRef.current = {
+            board: "workspace",
+            tx,
+            ty,
+            tz: cam.zoom,
+            onArrived: () => syncVisibleNodeIds(),
+          };
+        }
+      } else if (width >= 1100) {
         const projectedLeftX = worldToScreen(cam, targetNode.x, targetNode.y).x;
         const projectedRightX = worldToScreen(cam, targetNode.x + targetNode.width, targetNode.y).x;
-        const limitX = viewportSizeRef.current.width - RIGHT_INSPECTOR_CLEARANCE_PX;
-        if (projectedRightX > limitX) {
-          const minLeftX = leftSidebarOpenRef.current ? LEFT_SIDEBAR_RESERVED_PX : 16;
-          const rawShiftX = limitX - projectedRightX;
-          const maxAllowedLeftShift = Math.min(0, minLeftX - projectedLeftX);
+        if (projectedRightX > rightEdge) {
+          const rawShiftX = rightEdge - projectedRightX;
+          const maxAllowedLeftShift = Math.min(0, leftEdge - projectedLeftX);
           const shiftX = Math.max(rawShiftX, maxAllowedLeftShift);
           if (shiftX < -0.5) {
             if (reducedMotionRef.current) {
@@ -6972,17 +7144,185 @@ export function SpatialApp({
           }
         }
       }
+      if (options?.pulse) {
+        triggerPulseNodeRef.current?.(nodeId);
+      }
+    },
+    [syncVisibleNodeIds],
+  );
+
+  const openRightPanelForNodeRef = useRef<
+    ((nodeId: string, options?: { readonly forceTab?: RightPanelTab }) => void) | null
+  >(null);
+
+  const openRightPanelForNode = useCallback(
+    (nodeId: string, options?: { readonly forceTab?: RightPanelTab }) => {
+      const wsId = activeWorkspaceIdRef.current;
+      const targetNode = wsId
+        ? workspaceContentRef.current[wsId]?.nodes.find(
+            (n) => n.id === nodeId && n.deletedAt === null,
+          )
+        : undefined;
+      if (!targetNode) {
+        return;
+      }
+      if (suppressNextCardClickRef.current && suppressNextCardClickRef.current.nodeId !== nodeId) {
+        clearTimeout(suppressNextCardClickRef.current.timer);
+        suppressNextCardClickRef.current = null;
+      }
+      const prev = rightPanelRef.current;
+      if (prev.nodeId !== null && prev.nodeId !== nodeId) {
+        unifiedPanelHandleRef.current?.flush();
+      }
+      if (canvasEditingNodeIdRef.current !== null && canvasEditingNodeIdRef.current !== nodeId) {
+        exitEditingNode();
+      }
+      const prevTab: RightPanelTab =
+        options?.forceTab ?? (prev.nodeId !== null ? prev.activeTab : "detail");
+      const nextTab: RightPanelTab =
+        !isNoteLikeKind(targetNode.kind) && prevTab === "points" ? "detail" : prevTab;
+      const nextState: RightPanelState = {
+        nodeId,
+        activeTab: nextTab,
+        detailEditing: prev.nodeId === nodeId ? prev.detailEditing : "none",
+      };
+      rightPanelRef.current = nextState;
+      setRightPanel(nextState);
+      setLossyConversionNodeId(null);
+      selectedNodeIdRef.current = nodeId;
+      setSelectedNodeId(nodeId);
+      flyCameraToCardLeftOfPanel(nodeId, { forceCenter: false, pulse: false });
+    },
+    [exitEditingNode, flyCameraToCardLeftOfPanel],
+  );
+  openRightPanelForNodeRef.current = openRightPanelForNode;
+
+  const handleToggleRightPanelForNode = useCallback(
+    (nodeId: string) => {
+      if (rightPanelRef.current.nodeId === nodeId) {
+        closeRightPanel();
+        return;
+      }
+      openRightPanelForNode(nodeId);
+    },
+    [closeRightPanel, openRightPanelForNode],
+  );
+
+  const handleLocatePanelCard = useCallback(
+    (nodeId: string) => {
+      selectedNodeIdRef.current = nodeId;
+      setSelectedNodeId(nodeId);
+      flyCameraToCardLeftOfPanel(nodeId, { forceCenter: true, pulse: true });
+    },
+    [flyCameraToCardLeftOfPanel],
+  );
+
+  const handleSelectPanelTab = useCallback((tab: RightPanelTab) => {
+    const prev = rightPanelRef.current;
+    if (prev.nodeId === null) return;
+    unifiedPanelHandleRef.current?.flush();
+    const nextState: RightPanelState = {
+      ...prev,
+      activeTab: tab,
+      detailEditing: "none",
+    };
+    rightPanelRef.current = nextState;
+    setRightPanel(nextState);
+  }, []);
+
+  const handleChangeDetailEditing = useCallback(
+    (target: DetailEditTarget) => {
+      const prev = rightPanelRef.current;
+      if (prev.nodeId === null || prev.detailEditing === target) return;
+      if (prev.detailEditing !== "none" && target === "none") {
+        unifiedPanelHandleRef.current?.flush();
+      }
+      if (target !== "none") {
+        window.getSelection()?.removeAllRanges();
+        clearActiveSelection();
+      }
+      const nextState: RightPanelState = {
+        ...prev,
+        detailEditing: target,
+      };
+      rightPanelRef.current = nextState;
+      setRightPanel(nextState);
+    },
+    [clearActiveSelection],
+  );
+
+  const handleSwitchFromCanvasToPanelEdit = useCallback(
+    (nodeId: string, target: "user" | "answer") => {
+      if (canvasEditingNodeIdRef.current !== null) {
+        exitEditingNode();
+      }
+      window.getSelection()?.removeAllRanges();
+      clearActiveSelection();
+      const nextState: RightPanelState = {
+        nodeId,
+        activeTab: "detail",
+        detailEditing: target,
+      };
+      rightPanelRef.current = nextState;
+      setRightPanel(nextState);
+      selectedNodeIdRef.current = nodeId;
+      setSelectedNodeId(nodeId);
+    },
+    [clearActiveSelection, exitEditingNode],
+  );
+
+  const enterEditingNode = useCallback(
+    (nodeId: string, dblClickEvent?: ReactMouseEvent<HTMLElement>) => {
+      // Single Active Editor Invariant: entering canvas inline edit flushes & ends any active panel edit,
+      // while keeping UnifiedRightPanel open if it was already open (showing live preview + "正在卡片中编辑")!
+      if (rightPanelRef.current.nodeId !== null) {
+        unifiedPanelHandleRef.current?.flush();
+        if (
+          rightPanelRef.current.nodeId !== nodeId ||
+          rightPanelRef.current.detailEditing !== "none"
+        ) {
+          const wsId = activeWorkspaceIdRef.current;
+          const targetNode = wsId
+            ? workspaceContentRef.current[wsId]?.nodes.find((n) => n.id === nodeId)
+            : undefined;
+          const nextTab: RightPanelTab =
+            targetNode &&
+            !isNoteLikeKind(targetNode.kind) &&
+            rightPanelRef.current.activeTab === "points"
+              ? "detail"
+              : rightPanelRef.current.activeTab;
+          const nextPanel: RightPanelState = {
+            nodeId,
+            activeTab: nextTab,
+            detailEditing: "none",
+          };
+          rightPanelRef.current = nextPanel;
+          setRightPanel(nextPanel);
+        }
+      }
+      if (canvasEditingNodeIdRef.current !== null && canvasEditingNodeIdRef.current !== nodeId) {
+        exitEditingNode();
+      }
+      canvasEditingNodeIdRef.current = nodeId;
+      setCanvasEditingNodeId(nodeId);
+      setLossyConversionNodeId(null);
+      selectedNodeIdRef.current = nodeId;
+      setSelectedNodeId(nodeId);
+      syncFrozenCards(performance.now());
+
+      if (rightPanelRef.current.nodeId !== null) {
+        flyCameraToCardLeftOfPanel(nodeId, { forceCenter: false, pulse: false });
+      }
 
       if (dblClickEvent) {
         selectWordInAiBodyFromDoubleClick(dblClickEvent);
       }
     },
     [
-      closeReadingPanel,
       exitEditingNode,
+      flyCameraToCardLeftOfPanel,
       selectWordInAiBodyFromDoubleClick,
       syncFrozenCards,
-      syncVisibleNodeIds,
     ],
   );
 
@@ -7022,13 +7362,14 @@ export function SpatialApp({
       const bundle = workspaceContentRef.current[wsId];
       if (!ws || !bundle) return;
 
-      if (editingNodeIdRef.current !== null) {
+      if (canvasEditingNodeIdRef.current !== null) {
         exitEditingNode();
       }
 
       const worldPos = screenToWorld(wsCamRef.current, e.clientX, e.clientY);
-      const defaultKind = ws.defaultCardKind ?? "ai_branch";
-      const activeProfile = activeProfileRef.current;
+      const defaultKind: UserVisibleNodeKind = normalizeVisibleNodeKind(
+        ws.defaultCardKind ?? "note",
+      );
 
       // P2-3: Run blank-canvas spawn through collision-free placement so newly spawned cards never overlap neighbors
       const latestBundleForPlacement = workspaceContentRef.current[wsId] ?? bundle;
@@ -7060,17 +7401,7 @@ export function SpatialApp({
       const spawnY = resolvedSpawn.y;
 
       let newNode: CanvasNode;
-      if (defaultKind === "note") {
-        newNode = createNoteNode({
-          id: generateStorageId("note"),
-          workspaceId: wsId,
-          x: spawnX,
-          y: spawnY,
-          title: "",
-          content: "",
-          summary: "",
-        });
-      } else if (defaultKind === "table") {
+      if (defaultKind === "table") {
         newNode = createTableNode({
           id: generateStorageId("tbl"),
           workspaceId: wsId,
@@ -7098,21 +7429,14 @@ export function SpatialApp({
           timeline: { lane: "", items: [] },
         });
       } else {
-        newNode = createAiBranchNode({
-          id: generateStorageId("branch"),
+        newNode = createNoteNode({
+          id: generateStorageId("note"),
           workspaceId: wsId,
           x: spawnX,
           y: spawnY,
-          prompt: "",
+          title: "",
           content: "",
           summary: "",
-          collapsed: true,
-          aiMeta: {
-            providerId: activeProfile?.id ?? "mock-local",
-            model: activeProfile?.defaultModel ?? "claude-sonnet",
-            status: "draft",
-            timestampLabel: "草稿",
-          },
         });
       }
 
@@ -7251,11 +7575,11 @@ export function SpatialApp({
       cameraFlyRef.current = null;
       pendingSearchJumpRef.current = null;
       const now = performance.now();
-      if (editingNodeIdRef.current !== null) {
+      if (canvasEditingNodeIdRef.current !== null) {
         exitEditingNode();
       }
-      if (readingNodeIdRef.current !== null) {
-        closeReadingPanel();
+      if (rightPanelRef.current.nodeId !== null) {
+        closeRightPanel();
       }
       hoveredCardIdsRef.current.clear();
       focusedCardIdsRef.current.clear();
@@ -7281,7 +7605,7 @@ export function SpatialApp({
         history: [{ x: e.clientX, y: e.clientY, timeMs: now }],
       };
     },
-    [clearActiveSelection, closeReadingPanel, exitEditingNode, setLeftSidebarVisibility],
+    [clearActiveSelection, closeRightPanel, exitEditingNode, setLeftSidebarVisibility],
   );
 
   const handleWorkspacePointerMove = useCallback((e: ReactPointerEvent<HTMLDivElement>) => {
@@ -7359,7 +7683,7 @@ export function SpatialApp({
       if (edgeLinkRef.current) return;
       if (event.button !== 0) return;
       const targetEl = event.target as Element | null;
-      const isEditingThisCard = editingNodeIdRef.current === nodeId;
+      const isEditingThisCard = canvasEditingNodeIdRef.current === nodeId;
       const isDragHandle = Boolean(targetEl?.closest("[data-card-drag-handle='true']"));
       if (isEditingThisCard && !isDragHandle) {
         return;
@@ -7371,7 +7695,7 @@ export function SpatialApp({
       if (!isEditingThisCard) {
         event.preventDefault();
       }
-      if (editingNodeIdRef.current !== null && editingNodeIdRef.current !== nodeId) {
+      if (canvasEditingNodeIdRef.current !== null && canvasEditingNodeIdRef.current !== nodeId) {
         exitEditingNode();
       }
       // P1-9: Synchronously select the dragged card (including when grabbing the top drag handle)
@@ -7417,6 +7741,11 @@ export function SpatialApp({
       prompts: string[],
       sourceSelection?: { quote: string; startOffset: number; endOffset: number },
       referenceNodeId?: string | null,
+      options?: {
+        readonly overrideProfileId?: string;
+        readonly overrideModel?: string;
+        readonly selectAndOpenPanel?: boolean;
+      },
     ) => {
       const wsId = activeWorkspaceIdRef.current;
       if (!wsId || prompts.length === 0) return;
@@ -7447,7 +7776,7 @@ export function SpatialApp({
         : placeIndependentCards({
             existingNodes: bundle.nodes,
             count: prompts.length,
-            cardKind: "ai_branch",
+            cardKind: "note",
             measuredHeights: cardHeightsRef.current,
             positionOverrides,
             referenceNodeId: referenceNodeId ?? null,
@@ -7456,8 +7785,11 @@ export function SpatialApp({
             cardHeight: CONSERVATIVE_CARD_HEIGHTS.ai_branch,
           });
 
-      const activeProfile = activeProfileRef.current;
-      const newNodes: AiBranchNode[] = [];
+      const resolvedProfile = options?.overrideProfileId
+        ? (cloudRuntime.providerProfiles.find((p) => p.id === options.overrideProfileId) ??
+          activeProfileRef.current)
+        : activeProfileRef.current;
+      const newNodes: NoteNode[] = [];
       const newEdges: CanvasEdge[] = [];
       const mockStreamsToStart: Array<{ nodeId: string; text: string }> = [];
       const realStreamsToStart: Array<{
@@ -7472,7 +7804,7 @@ export function SpatialApp({
       const txId = generateStorageId("avoid_tx");
 
       prompts.forEach((prompt, idx) => {
-        const nodeId = generateStorageId("branch");
+        const nodeId = generateStorageId("note");
         const gen = (streamGenerationByNodeIdRef.current.get(nodeId) ?? 0) + 1;
         streamGenerationByNodeIdRef.current.set(nodeId, gen);
         nodeGenById.set(nodeId, gen);
@@ -7489,28 +7821,34 @@ export function SpatialApp({
               })
             : null;
 
-        const branchNode = createAiBranchNode({
+        const firstLineTitle = parseMarkdownDoc(prompt).title.trim() || prompt;
+        const resolvedModel = resolvedProfile
+          ? options?.overrideModel || resolvedProfile.defaultModel || resolvedProfile.name
+          : options?.overrideModel || "Demo";
+
+        const branchNode = createNoteNode({
           id: nodeId,
           workspaceId: wsId,
           parentId: parent?.id ?? null,
           x: pos.x,
           y: pos.y,
           width: SPAWN_AI_BRANCH_WIDTH_PX,
+          title: firstLineTitle,
           prompt,
           content: "",
           summary: deriveSummary(prompt),
           sourceSelection: selectionObj,
           collapsed: true,
-          aiMeta: activeProfile
+          aiMeta: resolvedProfile
             ? {
-                providerId: activeProfile.id,
-                model: activeProfile.defaultModel || activeProfile.name,
+                providerId: resolvedProfile.id,
+                model: resolvedModel,
                 status: "queued",
                 timestampLabel: "排队中",
               }
             : {
                 providerId: "mock-local",
-                model: pickMockModel(++mockModelIndexRef.current),
+                model: resolvedModel,
                 status: "streaming",
                 timestampLabel: "生成中",
               },
@@ -7529,11 +7867,11 @@ export function SpatialApp({
           );
         }
 
-        if (activeProfile) {
+        if (resolvedProfile) {
           realStreamsToStart.push({
             nodeId,
-            profileId: activeProfile.id,
-            model: activeProfile.defaultModel || activeProfile.name,
+            profileId: resolvedProfile.id,
+            model: resolvedModel,
             prompt,
             gen,
           });
@@ -7656,7 +7994,7 @@ export function SpatialApp({
               if (
                 !latestNode ||
                 latestNode.deleted_at !== null ||
-                latestNode.kind !== "ai_branch"
+                !isNoteLikeKind(latestNode.kind)
               ) {
                 return;
               }
@@ -7680,11 +8018,11 @@ export function SpatialApp({
                 const message = err instanceof Error ? err.message : "启动流式生成失败";
                 handleStreamCoordinatorEvent({
                   type: "terminal",
-                  streamMode: "ai_branch",
+                  streamMode: "note",
                   result: {
                     requestId: "init-error",
                     nodeId: job.nodeId,
-                    streamMode: "ai_branch",
+                    streamMode: "note",
                     status: "error",
                     content: "",
                     thinking: "",
@@ -7702,11 +8040,17 @@ export function SpatialApp({
         streamEngineRef.current.start(item.nodeId, item.text);
       }
       const firstSpawned = newNodes[0];
-      if (firstSpawned && readingNodeIdRef.current !== null) {
-        triggerPulseNodeRef.current?.(firstSpawned.id);
+      if (firstSpawned) {
+        if (options?.selectAndOpenPanel) {
+          openRightPanelForNodeRef.current?.(firstSpawned.id, { forceTab: "detail" });
+          triggerPulseNodeRef.current?.(firstSpawned.id);
+        } else if (rightPanelRef.current.nodeId !== null) {
+          triggerPulseNodeRef.current?.(firstSpawned.id);
+        }
       }
     },
     [
+      cloudRuntime.providerProfiles,
       cloudRuntime.streamCoordinatorRef,
       collectActivePhysicsTargets,
       enqueuePersist,
@@ -8025,6 +8369,46 @@ export function SpatialApp({
         return;
       }
 
+      // ⌘J / Ctrl+J: Ask AI / Re-answer on active note-like card (IME-guarded, blocks Chrome/Firefox Downloads & Safari ⌘J)
+      // Explicitly disabled inside the right-panel follow-up composer (`[data-followup-input]`) or when SettingsModal is open!
+      if (
+        (e.metaKey || e.ctrlKey) &&
+        !e.altKey &&
+        e.key.toLowerCase() === "j" &&
+        settingsTabRef.current === null &&
+        portalRef.current.getMode() === "workspace"
+      ) {
+        const inFollowUpInput = Boolean(
+          target?.closest("[data-followup-input]") ||
+            (document.activeElement instanceof Element &&
+              document.activeElement.closest("[data-followup-input]")),
+        );
+        if (inFollowUpInput) {
+          e.preventDefault();
+          return;
+        }
+        const targetNodeId =
+          canvasEditingNodeIdRef.current ??
+          (rightPanelRef.current.detailEditing === "user" ? rightPanelRef.current.nodeId : null) ??
+          (!isEditingInput ? (rightPanelRef.current.nodeId ?? selectedNodeIdRef.current) : null);
+        if (targetNodeId) {
+          const wsId = activeWorkspaceIdRef.current;
+          const candidate = wsId
+            ? workspaceContentRef.current[wsId]?.nodes.find(
+                (n) => n.id === targetNodeId && n.deletedAt === null,
+              )
+            : undefined;
+          if (candidate && isNoteLikeKind(candidate.kind)) {
+            e.preventDefault();
+            askAiInPlaceRef.current?.(targetNodeId);
+            return;
+          }
+        }
+        // Always prevent browser Downloads / Safari jump while in workspace mode
+        e.preventDefault();
+        return;
+      }
+
       if (e.key === "Escape") {
         // Unified SettingsModal ALWAYS closes first and NEVER exits workspace to Atlas
         if (settingsTabRef.current !== null) {
@@ -8035,21 +8419,6 @@ export function SpatialApp({
         // P1-7: Pressing Escape mid-card-drag cancels & rolls back drag instead of exiting to Atlas
         if (cardDragRef.current?.moved) {
           finishCardDragRef.current?.(false);
-          return;
-        }
-        // When focus is inside an input/textarea/select, ONLY blur / exit card editing and NEVER exit child workspace!
-        // Stage-1 Escape on a TableCard cell only blurs the cell (Design Spec §8.1); Stage-2 exits card editing.
-        if (isEditingInput) {
-          const isTableCellInput = target?.hasAttribute("data-table-cell") ?? false;
-          target?.blur();
-          if (
-            !isTableCellInput &&
-            editingNodeIdRef.current !== null &&
-            (target?.closest(`[data-node-id="${editingNodeIdRef.current}"]`) ||
-              target?.closest("[data-right-inspector]"))
-          ) {
-            exitEditingNode();
-          }
           return;
         }
         if (edgeLinkRef.current !== null) {
@@ -8064,42 +8433,71 @@ export function SpatialApp({
           clearHoveredEdgeOverlay();
           return;
         }
+
+        // Step 1 (Designer §3.3): Clear active text selection / SelectionFloatingBar first
         if (activeSelectionRef.current) {
           hoveredCardIdsRef.current.clear();
           focusedCardIdsRef.current.clear();
           clearActiveSelection();
           window.getSelection()?.removeAllRanges();
-          if (editingNodeIdRef.current !== null) {
-            exitEditingNode();
-          }
           return;
         }
-        if (readingNodeIdRef.current !== null) {
+        if (rightPanelRef.current.nodeId !== null && !isEditingInput) {
           const domSel = window.getSelection();
           if (domSel && !domSel.isCollapsed && domSel.toString().trim().length > 0) {
             const anchorEl =
               domSel.anchorNode instanceof Element
                 ? domSel.anchorNode
                 : domSel.anchorNode?.parentElement;
-            if (anchorEl?.closest("[data-reading-panel]")) {
+            if (anchorEl?.closest("[data-unified-panel]")) {
               e.preventDefault();
               domSel.removeAllRanges();
               clearActiveSelection();
               return;
             }
           }
+        }
+
+        // Step 2: Exit active edit (panel detailEditing, canvas inline edit, table cell, or Atlas summary edit)
+        if (isEditingInput) {
+          const isTableCellInput = target?.hasAttribute("data-table-cell") ?? false;
+          target?.blur();
+          if (rightPanelRef.current.detailEditing !== "none") {
+            handleChangeDetailEditing("none");
+            return;
+          }
+          if (
+            !isTableCellInput &&
+            canvasEditingNodeIdRef.current !== null &&
+            target?.closest(`[data-node-id="${canvasEditingNodeIdRef.current}"]`)
+          ) {
+            exitEditingNode();
+          }
+          return;
+        }
+        if (rightPanelRef.current.detailEditing !== "none") {
           e.preventDefault();
-          closeReadingPanel();
+          handleChangeDetailEditing("none");
           return;
         }
         if (editingAtlasSummaryIdRef.current !== null) {
           handleCommitAtlasSummaryEdit();
           return;
         }
-        if (editingNodeIdRef.current !== null) {
+        if (canvasEditingNodeIdRef.current !== null) {
+          e.preventDefault();
           exitEditingNode();
           return;
         }
+
+        // Step 3: Close UnifiedRightPanel
+        if (rightPanelRef.current.nodeId !== null) {
+          e.preventDefault();
+          closeRightPanel();
+          return;
+        }
+
+        // Step 4: Close unpinned LeftGroupSidebar, or exit workspace to Atlas
         if (leftSidebarOpenRef.current && !leftSidebarPinnedRef.current) {
           e.preventDefault();
           setLeftSidebarVisibility(false);
@@ -8207,7 +8605,8 @@ export function SpatialApp({
           cardDragRef.current === null &&
           edgeLinkRef.current === null &&
           openCardMenuIdsRef.current.size === 0 &&
-          editingNodeIdRef.current === null &&
+          canvasEditingNodeIdRef.current === null &&
+          rightPanelRef.current.detailEditing === "none" &&
           !searchOpenRef.current &&
           selectedNodeIdRef.current !== null
         ) {
@@ -8217,11 +8616,11 @@ export function SpatialApp({
         }
       }
 
-      // ReadingPanel open: intercept ArrowLeft/ArrowRight so cards behind panel never nudge,
-      // and scroll ReadingPanel body via ArrowUp / ArrowDown / PageUp / PageDown when focus is outside inputs
+      // UnifiedRightPanel open: intercept ArrowLeft/ArrowRight so cards behind panel never nudge,
+      // and scroll panel body via ArrowUp / ArrowDown / PageUp / PageDown when focus is outside inputs
       if (
         portalRef.current.getMode() === "workspace" &&
-        readingNodeIdRef.current !== null &&
+        rightPanelRef.current.nodeId !== null &&
         !isEditingInput &&
         !e.metaKey &&
         !e.ctrlKey &&
@@ -8237,7 +8636,7 @@ export function SpatialApp({
           e.key === "PageUp" ||
           e.key === "PageDown"
         ) {
-          const scrollBody = document.querySelector<HTMLElement>("[data-reading-scroll-body]");
+          const scrollBody = document.querySelector<HTMLElement>("[data-panel-scroll-body]");
           if (scrollBody) {
             e.preventDefault();
             const delta =
@@ -8261,10 +8660,10 @@ export function SpatialApp({
         }
       }
 
-      // Space opens/toggles ReadingPanel on selected card (non-editing, non-input, IME-safe, no modal)
+      // Space toggles UnifiedRightPanel on selected card (non-editing, non-input, IME-safe, no modal)
       if (
         portalRef.current.getMode() === "workspace" &&
-        editingNodeIdRef.current === null &&
+        canvasEditingNodeIdRef.current === null &&
         edgeLinkRef.current === null &&
         openCardMenuIdsRef.current.size === 0 &&
         activeSelectionRef.current === null &&
@@ -8281,7 +8680,7 @@ export function SpatialApp({
           !targetEl?.closest('button, a, [role="button"]')
         ) {
           e.preventDefault();
-          handleOpenReadingPanel(selectedNodeIdRef.current);
+          handleToggleRightPanelForNode(selectedNodeIdRef.current);
           return;
         }
       }
@@ -8289,7 +8688,7 @@ export function SpatialApp({
       // P1-6 (Design Spec §3.3): Selected card Enter enters editing; Arrow nudges 8px (Shift+Arrow 40px)
       if (
         portalRef.current.getMode() === "workspace" &&
-        editingNodeIdRef.current === null &&
+        canvasEditingNodeIdRef.current === null &&
         edgeLinkRef.current === null &&
         openCardMenuIdsRef.current.size === 0 &&
         activeSelectionRef.current === null &&
@@ -8390,7 +8789,7 @@ export function SpatialApp({
         !e.ctrlKey &&
         !e.altKey &&
         e.key.toLowerCase() === "l" &&
-        editingNodeIdRef.current === null
+        canvasEditingNodeIdRef.current === null
       ) {
         const mode = portalRef.current.getMode();
         const board: "atlas" | "workspace" | null =
@@ -8471,7 +8870,7 @@ export function SpatialApp({
     cancelActiveEdgeLink,
     clearActiveSelection,
     clearHoveredEdgeOverlay,
-    closeReadingPanel,
+    closeRightPanel,
     closeSettingsModal,
     completeMagneticLink,
     disconnectEdge,
@@ -8481,10 +8880,11 @@ export function SpatialApp({
     exitWorkspace,
     getAtlasCardRects,
     getWorkspaceCardRects,
+    handleChangeDetailEditing,
     handleCommitAtlasSummaryEdit,
-    handleOpenReadingPanel,
     handleSelectionBarAction,
     handleToggleLeftSidebar,
+    handleToggleRightPanelForNode,
     handleUndoAction,
     isBoardPairConnected,
     isNodeActivelyStreaming,
@@ -8659,17 +9059,16 @@ export function SpatialApp({
   const handleCreateCardByKind = useCallback(
     (kind: CanvasNodeKind) => {
       setDockMenuOpen(false);
-      if (kind === "note") {
-        handleCreateNote();
-      } else if (kind === "table") {
+      const visibleKind = normalizeVisibleNodeKind(kind);
+      if (visibleKind === "table") {
         handleCreateTable();
-      } else if (kind === "timeline_task") {
+      } else if (visibleKind === "timeline_task") {
         handleCreateTimeline();
       } else {
-        spawnAiBranches(null, ["探索一个新的延伸角度"]);
+        handleCreateNote();
       }
     },
-    [handleCreateNote, handleCreateTable, handleCreateTimeline, spawnAiBranches],
+    [handleCreateNote, handleCreateTable, handleCreateTimeline],
   );
 
   // Inline document-card creation on Home Atlas (Spec §2.2: + 新画布 appears in open viewport center slot)
@@ -8763,8 +9162,8 @@ export function SpatialApp({
       const wsId = activeWorkspaceIdRef.current;
       if (!wsId) return;
       const bundle = workspaceContentRef.current[wsId];
-      const existing = bundle?.nodes.find((n) => n.id === nodeId && n.kind === "note");
-      if (!bundle || !existing || existing.kind !== "note") return;
+      const existing = bundle?.nodes.find((n) => n.id === nodeId && isNoteLikeKind(n.kind));
+      if (!bundle || !existing || !isNoteLikeKind(existing.kind)) return;
       const nextTitle = patch.title ?? existing.title;
       const nextContentText = patch.content ?? existing.content;
       const updatedAt = Date.now();
@@ -8792,7 +9191,7 @@ export function SpatialApp({
           [wsId]: {
             ...cur,
             nodes: cur.nodes.map((node) => {
-              if (node.id !== nodeId || node.kind !== "note") return node;
+              if (node.id !== nodeId || !isNoteLikeKind(node.kind)) return node;
               const mergedTitle = patch.title ?? node.title;
               const mergedContent = patch.content ?? node.content;
               return {
@@ -8809,6 +9208,155 @@ export function SpatialApp({
       // P1-5: Keep newly spawned blank note transient (0 D1 outbox push) until editing exits with real content
       if (!isTransient) {
         void persistNodeToStorage(updatedNote);
+      }
+    },
+    [persistNodeToStorage],
+  );
+
+  const handleUpdateUserPrompt = useCallback(
+    (nodeId: string, promptDoc: string) => {
+      if (clearingLocalDataRef.current) return;
+      const wsId = activeWorkspaceIdRef.current;
+      if (!wsId) return;
+      const bundle = workspaceContentRef.current[wsId];
+      const existing = bundle?.nodes.find((n) => n.id === nodeId && isNoteLikeKind(n.kind));
+      if (!bundle || !existing || !isNoteLikeKind(existing.kind)) return;
+      const parsedTitle = parseMarkdownDoc(promptDoc).title.trim();
+      const updatedAt = Date.now();
+      const updatedNode: CanvasNode = {
+        ...existing,
+        prompt: promptDoc,
+        title: parsedTitle || existing.title,
+        updatedAt,
+      };
+      localMutationSeqRef.current += 1;
+      workspaceContentRef.current = {
+        ...workspaceContentRef.current,
+        [wsId]: {
+          ...bundle,
+          nodes: bundle.nodes.map((n) => (n.id === nodeId ? updatedNode : n)),
+        },
+      };
+      setWorkspaceContent((prev) => {
+        const cur = prev[wsId];
+        if (!cur) return prev;
+        return {
+          ...prev,
+          [wsId]: {
+            ...cur,
+            nodes: cur.nodes.map((n) => (n.id === nodeId ? updatedNode : n)),
+          },
+        };
+      });
+      if (transientNewNodeIdRef.current !== nodeId) {
+        const isStreamingNow =
+          existing.aiMeta?.status === "streaming" || existing.aiMeta?.status === "queued";
+        void enqueuePersist(async () => {
+          const latestStored = await storage.getEntity("nodes", nodeId);
+          if (latestStored && latestStored.deleted_at !== null) {
+            return;
+          }
+          const base = latestStored ?? canvasNodeToSyncInput(updatedNode);
+          await storage.putEntity(
+            "nodes",
+            {
+              ...base,
+              prompt: promptDoc,
+              title: updatedNode.title,
+            },
+            { skipOutbox: isStreamingNow, now: updatedAt },
+          );
+        });
+      }
+    },
+    [enqueuePersist, storage],
+  );
+
+  const handleUpdateAiAnswer = useCallback(
+    (nodeId: string, nextContent: string, mappedAnchors?: readonly Cm6AnchorSpan[]) => {
+      if (clearingLocalDataRef.current) return;
+      const wsId = activeWorkspaceIdRef.current;
+      if (!wsId) return;
+      const bundle = workspaceContentRef.current[wsId];
+      const existing = bundle?.nodes.find((n) => n.id === nodeId && isNoteLikeKind(n.kind));
+      if (!bundle || !existing || !isNoteLikeKind(existing.kind) || !existing.aiMeta) return;
+      const updatedAt = Date.now();
+      const updatedParent: CanvasNode = {
+        ...existing,
+        content: nextContent,
+        summary: deriveSummary(nextContent || existing.prompt || existing.title),
+        updatedAt,
+        aiMeta: {
+          ...existing.aiMeta,
+          editedByUser: true,
+        },
+      };
+
+      const mappedByTargetId = new Map<string, Cm6AnchorSpan>();
+      if (mappedAnchors) {
+        for (const span of mappedAnchors) {
+          mappedByTargetId.set(span.targetNodeId, span);
+        }
+      }
+
+      const modifiedChildren: CanvasNode[] = [];
+      const nextNodes = bundle.nodes.map((n) => {
+        if (n.id === nodeId) {
+          return updatedParent;
+        }
+        if (mappedAnchors !== undefined && n.sourceSelection?.sourceNodeId === nodeId) {
+          const span = mappedByTargetId.get(n.id);
+          if (span && span.to > span.from) {
+            if (
+              n.sourceSelection.startOffset !== span.from ||
+              n.sourceSelection.endOffset !== span.to
+            ) {
+              const updatedChild: CanvasNode = {
+                ...n,
+                sourceSelection: {
+                  ...n.sourceSelection,
+                  startOffset: span.from,
+                  endOffset: span.to,
+                },
+                updatedAt,
+              };
+              modifiedChildren.push(updatedChild);
+              return updatedChild;
+            }
+          } else if (n.sourceSelection.endOffset > n.sourceSelection.startOffset) {
+            // Anchored span was deleted: invalidate underline on parent while preserving child's quote text!
+            const invalidatedChild: CanvasNode = {
+              ...n,
+              sourceSelection: {
+                ...n.sourceSelection,
+                startOffset: 0,
+                endOffset: 0,
+              },
+              updatedAt,
+            };
+            modifiedChildren.push(invalidatedChild);
+            return invalidatedChild;
+          }
+        }
+        return n;
+      });
+
+      localMutationSeqRef.current += 1;
+      workspaceContentRef.current = {
+        ...workspaceContentRef.current,
+        [wsId]: { ...bundle, nodes: nextNodes },
+      };
+      setWorkspaceContent((prev) => {
+        const cur = prev[wsId];
+        if (!cur) return prev;
+        return {
+          ...prev,
+          [wsId]: { ...cur, nodes: nextNodes },
+        };
+      });
+      void persistNodeToStorage(updatedParent);
+      for (const child of modifiedChildren) {
+        void persistNodeToStorage(child);
       }
     },
     [persistNodeToStorage],
@@ -9132,51 +9680,6 @@ export function SpatialApp({
     [cloudRuntime.streamCoordinatorRef, persistNodeToStorage, showCanvasBanner],
   );
 
-  const handleUpdateAiDraftPrompt = useCallback(
-    (nodeId: string, nextPrompt: string) => {
-      if (clearingLocalDataRef.current) return;
-      const wsId = activeWorkspaceIdRef.current;
-      if (!wsId) return;
-      const bundle = workspaceContentRef.current[wsId];
-      const existing = bundle?.nodes.find((n) => n.id === nodeId && n.kind === "ai_branch");
-      if (!bundle || !existing || existing.kind !== "ai_branch") return;
-      if (existing.aiMeta.status !== "draft") return;
-
-      const isTransient = transientNewNodeIdRef.current === nodeId;
-      const updatedAt = Date.now();
-      const updatedNode: AiBranchNode = {
-        ...existing,
-        prompt: nextPrompt,
-        title: nextPrompt,
-        summary: deriveSummary(nextPrompt),
-        updatedAt,
-      };
-      localMutationSeqRef.current += 1;
-      workspaceContentRef.current = {
-        ...workspaceContentRef.current,
-        [wsId]: {
-          ...bundle,
-          nodes: bundle.nodes.map((n) => (n.id === nodeId ? updatedNode : n)),
-        },
-      };
-      setWorkspaceContent((prev) => {
-        const cur = prev[wsId];
-        if (!cur) return prev;
-        return {
-          ...prev,
-          [wsId]: {
-            ...cur,
-            nodes: cur.nodes.map((n) => (n.id === nodeId ? updatedNode : n)),
-          },
-        };
-      });
-      if (!isTransient) {
-        void persistNodeToStorage(updatedNode);
-      }
-    },
-    [persistNodeToStorage],
-  );
-
   const handleAbortTableStream = useCallback(
     (nodeId: string) => {
       // P0-4: Mirror handleAbortStream generation isolation & wasSuperseded handling
@@ -9403,8 +9906,8 @@ export function SpatialApp({
       const wsId = activeWorkspaceIdRef.current;
       if (!wsId) return;
       const bundle = workspaceContentRef.current[wsId];
-      const existing = bundle?.nodes.find((n) => n.id === nodeId && n.kind === "ai_branch");
-      if (!bundle || !existing || existing.kind !== "ai_branch") return;
+      const existing = bundle?.nodes.find((n) => n.id === nodeId && isNoteLikeKind(n.kind));
+      if (!bundle || !existing || !isNoteLikeKind(existing.kind) || !existing.aiMeta) return;
       const updatedAt = Date.now();
       const abortClock = formatCurrentClock();
       const abortedNode: CanvasNode = {
@@ -9425,7 +9928,7 @@ export function SpatialApp({
           [wsId]: {
             ...cur,
             nodes: cur.nodes.map((node) =>
-              node.id === nodeId && node.kind === "ai_branch"
+              node.id === nodeId && isNoteLikeKind(node.kind) && node.aiMeta
                 ? {
                     ...node,
                     updatedAt,
@@ -9473,7 +9976,7 @@ export function SpatialApp({
       if (!wsId) return;
       const bundle = workspaceContentRef.current[wsId];
       const target = bundle?.nodes.find((n) => n.id === nodeId);
-      if (!bundle || target?.kind !== "ai_branch") return;
+      if (!bundle || !target || !isNoteLikeKind(target.kind)) return;
       if (transientNewNodeIdRef.current === nodeId) {
         transientNewNodeIdRef.current = null;
       }
@@ -9481,27 +9984,59 @@ export function SpatialApp({
       const sanitizedPoints = keyPoints
         .map((line) => line.replace(/^[-*+•]\s*/, "").trim())
         .filter((line) => line.length > 0)
-        .slice(0, AI_META_BOUNDS.maxKeyPoints)
+        .slice(0, Math.min(6, AI_META_BOUNDS.maxKeyPoints))
         .map((line) => sliceUtf16Safe(line, AI_META_BOUNDS.maxKeyPointChars));
 
       const updatedAt = Date.now();
-      const updatedNode: AiBranchNode = {
-        ...target,
-        updatedAt,
-        aiMeta: {
-          ...target.aiMeta,
-          ...(sanitizedPoints.length > 0
-            ? {
-                keyPoints: sanitizedPoints,
-                keyPointsSource: "manual" as const,
-              }
-            : {
-                keyPoints: undefined,
-                keyPointsSource: undefined,
-              }),
+      let updatedNode: CanvasNode;
+      if (target.aiMeta) {
+        if (sanitizedPoints.length === 0 && !hasAiAnswer(target) && target.kind === "note") {
+          const { aiMeta: _dropped, ...rest } = target;
+          updatedNode = { ...rest, updatedAt };
+        } else {
+          updatedNode = {
+            ...target,
+            updatedAt,
+            aiMeta: {
+              ...target.aiMeta,
+              ...(sanitizedPoints.length > 0
+                ? {
+                    keyPoints: sanitizedPoints,
+                    keyPointsSource: "manual" as const,
+                  }
+                : {
+                    keyPoints: undefined,
+                    keyPointsSource: undefined,
+                  }),
+            },
+          };
+        }
+      } else if (sanitizedPoints.length > 0) {
+        // Plain handwritten note gaining manual keyPoints: lightweight draft aiMeta keeps hasAiAnswer(node) === false!
+        updatedNode = {
+          ...target,
+          updatedAt,
+          aiMeta: {
+            providerId: "",
+            model: "",
+            status: "draft",
+            timestampLabel: "",
+            keyPoints: sanitizedPoints,
+            keyPointsSource: "manual",
+          },
+        };
+      } else {
+        return;
+      }
+
+      localMutationSeqRef.current += 1;
+      workspaceContentRef.current = {
+        ...workspaceContentRef.current,
+        [wsId]: {
+          ...bundle,
+          nodes: bundle.nodes.map((n) => (n.id === nodeId ? updatedNode : n)),
         },
       };
-      localMutationSeqRef.current += 1;
       setWorkspaceContent((prev) => {
         const cur = prev[wsId];
         if (!cur) return prev;
@@ -9518,24 +10053,195 @@ export function SpatialApp({
     [persistNodeToStorage],
   );
 
-  const handleResendPrompt = useCallback(
-    (nodeId: string, nextPrompt: string) => {
-      const trimmed = nextPrompt.trim();
-      if (trimmed.length === 0) return;
+  const handleExtractKeyPoints = useCallback(
+    (nodeId: string) => {
       const wsId = activeWorkspaceIdRef.current;
       if (!wsId) return;
       const bundle = workspaceContentRef.current[wsId];
       const target = bundle?.nodes.find((n) => n.id === nodeId);
-      if (!bundle || target?.kind !== "ai_branch") return;
+      if (!bundle || !target || !isNoteLikeKind(target.kind)) return;
+
+      const sourceText =
+        hasAiAnswer(target) && target.content.trim().length > 0
+          ? target.content
+          : composeMarkdownDoc(target.title, target.content);
+      const extracted = extractFallbackKeyPoints(sourceText, 3);
+      if (extracted.length === 0) return;
+
+      const { width, height } = viewportSizeRef.current;
+      const nodeH = cardHeightsRef.current.get(nodeId) ?? target.height ?? 160;
+      const centerScreen = worldToScreen(
+        wsCamRef.current,
+        target.x + target.width / 2,
+        target.y + nodeH / 2,
+      );
+      const nowMs = Date.now();
+      scheduleUndoAction({
+        type: "ai_enrich",
+        workspaceId: wsId,
+        nodeId,
+        prevTitle: target.title,
+        prevContent: target.content,
+        ...(target.prompt !== undefined ? { prevPrompt: target.prompt } : {}),
+        ...(target.aiMeta !== undefined ? { prevAiMeta: { ...target.aiMeta } } : {}),
+        ...(thinkingByNodeIdRef.current[nodeId]
+          ? { prevThinking: thinkingByNodeIdRef.current[nodeId] }
+          : {}),
+        x: clamp(centerScreen.x, 48, Math.max(48, width - 48)),
+        y: clamp(centerScreen.y, 48, Math.max(48, height - 48)),
+        expiresAt: nowMs + EDGE_CONNECT_METRICS.undoDurationMs,
+      });
+
+      const updatedNode: CanvasNode = target.aiMeta
+        ? {
+            ...target,
+            updatedAt: nowMs,
+            aiMeta: {
+              ...target.aiMeta,
+              keyPoints: extracted,
+              keyPointsSource: "fallback",
+            },
+          }
+        : {
+            ...target,
+            updatedAt: nowMs,
+            aiMeta: {
+              providerId: "",
+              model: "",
+              status: "draft",
+              timestampLabel: "",
+              keyPoints: extracted,
+              keyPointsSource: "fallback",
+            },
+          };
+
+      localMutationSeqRef.current += 1;
+      workspaceContentRef.current = {
+        ...workspaceContentRef.current,
+        [wsId]: {
+          ...bundle,
+          nodes: bundle.nodes.map((n) => (n.id === nodeId ? updatedNode : n)),
+        },
+      };
+      setWorkspaceContent((prev) => {
+        const cur = prev[wsId];
+        if (!cur) return prev;
+        return {
+          ...prev,
+          [wsId]: {
+            ...cur,
+            nodes: cur.nodes.map((n) => (n.id === nodeId ? updatedNode : n)),
+          },
+        };
+      });
+      void persistNodeToStorage(updatedNode);
+    },
+    [persistNodeToStorage, scheduleUndoAction],
+  );
+
+  /**
+   * Owner Final Decision (v0.4-M2): In-place Ask AI / Re-answer (`问 AI ⌘J` / `重新回答 ⌘J`).
+   * - Synchronously flushes & exits inline/panel edit before streaming.
+   * - Preserves user's handwritten content in `node.prompt` & line 1 in `node.title`.
+   * - Snapshots previous state into session `⌘Z` undo stack (`ai_enrich`) AND previous-version store (`上一版`).
+   * - Uses M1 `coordinator.startBranchStream` (branch DAG + 1-hop `cross_link` `<related>` context),
+   *   falling back to built-in Demo answer (`model: "Demo"`) with a one-time setup hint when unconfigured.
+   */
+  const handleAskAiInPlace = useCallback(
+    (nodeId: string, overrideDoc?: string) => {
+      const wsId = activeWorkspaceIdRef.current;
+      if (!wsId) return;
+
+      // Flush & exit active canvas or panel edit synchronously so latest user text is captured
+      if (canvasEditingNodeIdRef.current === nodeId) {
+        flushActiveNodeEditor(nodeId);
+        canvasEditingNodeIdRef.current = null;
+        setCanvasEditingNodeId(null);
+        focusedCardIdsRef.current.delete(nodeId);
+        syncFrozenCards(performance.now());
+      }
+      if (
+        rightPanelRef.current.nodeId === nodeId &&
+        rightPanelRef.current.detailEditing !== "none"
+      ) {
+        if (overrideDoc === undefined) {
+          unifiedPanelHandleRef.current?.flush();
+        }
+        const nextPanel: RightPanelState = { ...rightPanelRef.current, detailEditing: "none" };
+        rightPanelRef.current = nextPanel;
+        setRightPanel(nextPanel);
+      }
+
+      const bundle = workspaceContentRef.current[wsId];
+      const target = bundle?.nodes.find((n) => n.id === nodeId);
+      if (!bundle || !target || !isNoteLikeKind(target.kind)) return;
+
+      const hadExistingAiAnswer = hasAiAnswer(target);
+      const rawUserText =
+        overrideDoc !== undefined
+          ? overrideDoc.trim()
+          : hadExistingAiAnswer
+            ? target.prompt?.trim() || target.title.trim()
+            : composeMarkdownDoc(target.title, target.content).trim();
+
+      if (rawUserText.length === 0) {
+        setEmptyHintSeqByNodeId((prev) => ({ ...prev, [nodeId]: (prev[nodeId] ?? 0) + 1 }));
+        return;
+      }
+
       if (transientNewNodeIdRef.current === nodeId) {
         transientNewNodeIdRef.current = null;
       }
 
-      // P1-4: Starting a new AI branch stream clears any pending convert undo targeting this node.
       clearConvertUndoForNode(nodeId);
 
-      // Advance per-node generation and synchronously abort any superseded run without pushing
-      // the discarded run's `aborted` snapshot into D1 local_outbox.
+      // Snapshot previous state BEFORE streaming for BOTH ⌘Z undo AND Style tab "上一版"!
+      const nowMs = Date.now();
+      const prevThinking = thinkingByNodeIdRef.current[nodeId];
+      const prevAiMetaClone = target.aiMeta
+        ? {
+            ...target.aiMeta,
+            ...(target.aiMeta.keyPoints ? { keyPoints: [...target.aiMeta.keyPoints] } : {}),
+            ...(target.aiMeta.usage ? { usage: { ...target.aiMeta.usage } } : {}),
+          }
+        : undefined;
+
+      if (hadExistingAiAnswer) {
+        const snapshot: PreviousAiVersionSnapshot = {
+          title: target.title,
+          content: target.content,
+          ...(target.prompt !== undefined ? { prompt: target.prompt } : {}),
+          ...(prevAiMetaClone !== undefined ? { aiMeta: prevAiMetaClone } : {}),
+          ...(prevThinking ? { thinking: prevThinking } : {}),
+        };
+        previousAiVersionByNodeIdRef.current = {
+          ...previousAiVersionByNodeIdRef.current,
+          [nodeId]: snapshot,
+        };
+        setPreviousAiVersionByNodeId((prev) => ({ ...prev, [nodeId]: snapshot }));
+      }
+
+      const { width, height } = viewportSizeRef.current;
+      const nodeH = cardHeightsRef.current.get(nodeId) ?? target.height ?? 160;
+      const centerScreen = worldToScreen(
+        wsCamRef.current,
+        target.x + target.width / 2,
+        target.y + nodeH / 2,
+      );
+      scheduleUndoAction({
+        type: "ai_enrich",
+        workspaceId: wsId,
+        nodeId,
+        prevTitle: target.title,
+        prevContent: target.content,
+        ...(target.prompt !== undefined ? { prevPrompt: target.prompt } : {}),
+        ...(prevAiMetaClone !== undefined ? { prevAiMeta: prevAiMetaClone } : {}),
+        ...(prevThinking ? { prevThinking } : {}),
+        x: clamp(centerScreen.x, 48, Math.max(48, width - 48)),
+        y: clamp(centerScreen.y, 48, Math.max(48, height - 48)),
+        expiresAt: nowMs + EDGE_CONNECT_METRICS.undoDurationMs,
+      });
+
       const gen = (streamGenerationByNodeIdRef.current.get(nodeId) ?? 0) + 1;
       streamGenerationByNodeIdRef.current.set(nodeId, gen);
       demoPreviewStreamNodeIdsRef.current.delete(nodeId);
@@ -9550,19 +10256,50 @@ export function SpatialApp({
         coordinator.abort(nodeId, { skipOutbox: true });
       }
 
-      const preserveManual = target.aiMeta.keyPointsSource === "manual";
+      const firstLineTitle =
+        parseMarkdownDoc(rawUserText).title.trim() || target.title || rawUserText;
+      const preserveManual = target.aiMeta?.keyPointsSource === "manual";
       const existingProfile =
-        target.aiMeta.providerId && target.aiMeta.providerId !== "mock-local"
-          ? cloudRuntime.providerProfiles.find((p) => p.id === target.aiMeta.providerId)
+        target.aiMeta?.providerId && target.aiMeta.providerId !== "mock-local"
+          ? cloudRuntime.providerProfiles.find((p) => p.id === target.aiMeta?.providerId)
           : undefined;
       const resolvedProfile = existingProfile ?? activeProfileRef.current;
-      const updatedAt = Date.now();
+
+      selectedNodeIdRef.current = nodeId;
+      setSelectedNodeId(nodeId);
 
       if (resolvedProfile && coordinator) {
         const resolvedModel = existingProfile
-          ? target.aiMeta.model || existingProfile.defaultModel || existingProfile.name
+          ? target.aiMeta?.model || existingProfile.defaultModel || existingProfile.name
           : resolvedProfile.defaultModel || resolvedProfile.name;
 
+        const queuedNode: CanvasNode = {
+          ...target,
+          prompt: rawUserText,
+          title: firstLineTitle,
+          content: "",
+          summary: deriveSummary(rawUserText),
+          updatedAt: nowMs,
+          aiMeta: {
+            ...(target.aiMeta ?? {}),
+            providerId: resolvedProfile.id,
+            model: resolvedModel,
+            status: "queued" as const,
+            timestampLabel: "排队中",
+            error: undefined,
+            editedByUser: undefined,
+            ...(preserveManual ? {} : { keyPoints: undefined, keyPointsSource: undefined }),
+            usage: undefined,
+          },
+        };
+
+        workspaceContentRef.current = {
+          ...workspaceContentRef.current,
+          [wsId]: {
+            ...bundle,
+            nodes: bundle.nodes.map((n) => (n.id === nodeId ? queuedNode : n)),
+          },
+        };
         setWorkspaceContent((prev) => {
           const cur = prev[wsId];
           if (!cur) return prev;
@@ -9570,28 +10307,7 @@ export function SpatialApp({
             ...prev,
             [wsId]: {
               ...cur,
-              nodes: cur.nodes.map((n) => {
-                if (n.id !== nodeId || n.kind !== "ai_branch") return n;
-                const keepManual = n.aiMeta.keyPointsSource === "manual";
-                return {
-                  ...n,
-                  prompt: trimmed,
-                  title: trimmed,
-                  content: "",
-                  summary: deriveSummary(trimmed),
-                  updatedAt,
-                  aiMeta: {
-                    ...n.aiMeta,
-                    providerId: resolvedProfile.id,
-                    model: resolvedModel,
-                    status: "queued" as const,
-                    timestampLabel: "排队中",
-                    error: undefined,
-                    ...(keepManual ? {} : { keyPoints: undefined, keyPointsSource: undefined }),
-                    usage: undefined,
-                  },
-                };
-              }),
+              nodes: cur.nodes.map((n) => (n.id === nodeId ? queuedNode : n)),
             },
           };
         });
@@ -9601,15 +10317,12 @@ export function SpatialApp({
           if (streamGenerationByNodeIdRef.current.get(nodeId) !== gen) {
             return;
           }
-
-          // Re-read the latest stored node after awaiting abort so concurrent drags, collapse
-          // toggles, or edits made while aborting are NEVER clobbered.
           const latestStored = await storage.getEntity("nodes", nodeId);
           if (latestStored && latestStored.deleted_at !== null) {
             supersededStreamNodeIdsRef.current.delete(nodeId);
             return;
           }
-          const baseRecord = latestStored ?? canvasNodeToSyncInput(target);
+          const baseRecord = latestStored ?? canvasNodeToSyncInput(queuedNode);
           const latestMeta = parseStoredAiNodeMeta(baseRecord.ai_meta_json);
           const keepManual =
             latestMeta.keyPointsSource === "manual" && Array.isArray(latestMeta.keyPoints);
@@ -9622,24 +10335,21 @@ export function SpatialApp({
               ? { keyPoints: [...latestMeta.keyPoints], keyPointsSource: "manual" as const }
               : {}),
           };
-          const writeNow = Date.now();
           await storage.putEntity(
             "nodes",
             {
               ...baseRecord,
-              prompt: trimmed,
-              title: trimmed,
+              prompt: rawUserText,
+              title: firstLineTitle,
               content: "",
-              summary: deriveSummary(trimmed),
+              summary: deriveSummary(rawUserText),
               ai_meta_json: JSON.stringify(queuedMeta),
             },
-            { skipOutbox: true, now: writeNow },
+            { skipOutbox: true, now: Date.now() },
           );
-
           if (streamGenerationByNodeIdRef.current.get(nodeId) !== gen) {
             return;
           }
-
           supersededStreamNodeIdsRef.current.delete(nodeId);
           activeRequestIdByNodeIdRef.current.delete(nodeId);
 
@@ -9648,7 +10358,7 @@ export function SpatialApp({
               nodeId,
               profileId: resolvedProfile.id,
               model: resolvedModel,
-              prompt: trimmed,
+              prompt: rawUserText,
             });
             if (streamGenerationByNodeIdRef.current.get(nodeId) === gen) {
               activeRequestIdByNodeIdRef.current.set(nodeId, handle.requestId);
@@ -9657,8 +10367,7 @@ export function SpatialApp({
             if (streamGenerationByNodeIdRef.current.get(nodeId) !== gen) {
               return;
             }
-            const message = err instanceof Error ? err.message : "重发失败";
-            const rollbackNow = Date.now();
+            const message = err instanceof Error ? err.message : "请求 AI 失败";
             const currentStored = await storage.getEntity("nodes", nodeId);
             if (currentStored && currentStored.deleted_at === null) {
               const currentMeta = parseStoredAiNodeMeta(currentStored.ai_meta_json);
@@ -9674,21 +10383,18 @@ export function SpatialApp({
               };
               await storage.putEntity(
                 "nodes",
-                {
-                  ...currentStored,
-                  ai_meta_json: JSON.stringify(errorMeta),
-                },
-                { skipOutbox: true, now: rollbackNow },
+                { ...currentStored, ai_meta_json: JSON.stringify(errorMeta) },
+                { skipOutbox: true, now: Date.now() },
               );
             }
             activeRequestIdByNodeIdRef.current.delete(nodeId);
             handleStreamCoordinatorEvent({
               type: "terminal",
-              streamMode: "ai_branch",
+              streamMode: target.kind === "note" ? "note" : "ai_branch",
               result: {
-                requestId: "resend-error",
+                requestId: "ask-ai-error",
                 nodeId,
-                streamMode: "ai_branch",
+                streamMode: target.kind === "note" ? "note" : "ai_branch",
                 status: "error",
                 content: "",
                 thinking: "",
@@ -9701,29 +10407,46 @@ export function SpatialApp({
         return;
       }
 
-      // Demo mode fallback: persist transient streaming state locally with skipOutbox: true
-      // (zero D1 push during streaming) and run Plan-A MockStreamEngine.
+      // Demo mode fallback (when no real model profile is configured): model = "Demo", one-time setup hint!
+      if (!demoHintShownRef.current) {
+        demoHintShownRef.current = true;
+        setDemoHintVisible(true);
+        if (demoHintTimerRef.current !== null) clearTimeout(demoHintTimerRef.current);
+        demoHintTimerRef.current = setTimeout(() => {
+          demoHintTimerRef.current = null;
+          setDemoHintVisible(false);
+        }, 5000);
+      }
+
       supersededStreamNodeIdsRef.current.delete(nodeId);
-      const answer = buildMockAiAnswer(trimmed, target.sourceSelection?.quote);
-      const streamingNode: AiBranchNode = {
+      const answer = buildMockAiAnswer(rawUserText, target.sourceSelection?.quote);
+      const streamingNode: CanvasNode = {
         ...target,
-        prompt: trimmed,
-        title: trimmed,
+        prompt: rawUserText,
+        title: firstLineTitle,
         content: "",
-        summary: deriveSummary(trimmed),
-        updatedAt,
+        summary: deriveSummary(rawUserText),
+        updatedAt: nowMs,
         aiMeta: {
-          ...target.aiMeta,
+          ...(target.aiMeta ?? {}),
           providerId: "mock-local",
-          model: target.aiMeta.model || pickMockModel(++mockModelIndexRef.current),
+          model: "Demo",
           status: "streaming",
           timestampLabel: "生成中",
           error: undefined,
+          editedByUser: undefined,
           ...(preserveManual ? {} : { keyPoints: undefined, keyPointsSource: undefined }),
           usage: undefined,
         },
       };
 
+      workspaceContentRef.current = {
+        ...workspaceContentRef.current,
+        [wsId]: {
+          ...bundle,
+          nodes: bundle.nodes.map((n) => (n.id === nodeId ? streamingNode : n)),
+        },
+      };
       setWorkspaceContent((prev) => {
         const cur = prev[wsId];
         if (!cur) return prev;
@@ -9745,26 +10468,261 @@ export function SpatialApp({
       cloudRuntime.providerProfiles,
       cloudRuntime.streamCoordinatorRef,
       enqueuePersist,
+      flushActiveNodeEditor,
       handleStreamCoordinatorEvent,
       persistNodeToStorage,
+      scheduleUndoAction,
       storage,
+      syncFrozenCards,
     ],
   );
+  askAiInPlaceRef.current = handleAskAiInPlace;
 
-  const handleForkEditedPrompt = useCallback(
-    (sourceNodeId: string, nextPrompt: string) => {
-      const trimmed = nextPrompt.trim();
-      if (trimmed.length === 0) return;
+  const handleForkWithModel = useCallback(
+    (sourceNodeId: string, overrideProfileId?: string, overrideModel?: string) => {
       const wsId = activeWorkspaceIdRef.current;
       if (!wsId) return;
       const bundle = workspaceContentRef.current[wsId];
       const sourceNode = bundle?.nodes.find((n) => n.id === sourceNodeId);
-      if (sourceNode?.kind !== "ai_branch") return;
+      if (!sourceNode || !isNoteLikeKind(sourceNode.kind)) return;
+      const promptText =
+        sourceNode.prompt?.trim() ||
+        composeMarkdownDoc(sourceNode.title, sourceNode.content).trim();
+      if (!promptText) return;
 
-      // Preserve the original card untouched and spawn a collision-free sibling under the same parentId.
-      spawnAiBranches(sourceNode.parentId, [trimmed], undefined, sourceNode.id);
+      // Pick alternate configured model if available when none explicitly passed
+      let targetProfileId = overrideProfileId;
+      let targetModel = overrideModel;
+      if (!targetProfileId && cloudRuntime.availableModels.length > 1) {
+        const alternate = cloudRuntime.availableModels.find(
+          (m) =>
+            m.profileId !== sourceNode.aiMeta?.providerId || m.model !== sourceNode.aiMeta?.model,
+        );
+        if (alternate) {
+          targetProfileId = alternate.profileId;
+          targetModel = alternate.model;
+        }
+      }
+
+      spawnAiBranches(sourceNode.parentId, [promptText], undefined, sourceNode.id, {
+        overrideProfileId: targetProfileId,
+        overrideModel: targetModel,
+        selectAndOpenPanel: true,
+      });
     },
-    [spawnAiBranches],
+    [cloudRuntime.availableModels, spawnAiBranches],
+  );
+
+  const handleRestorePreviousAiVersion = useCallback(
+    (nodeId: string) => {
+      const wsId = activeWorkspaceIdRef.current;
+      if (!wsId) return;
+      const prevSnapshot = previousAiVersionByNodeIdRef.current[nodeId];
+      if (!prevSnapshot) return;
+      const bundle = workspaceContentRef.current[wsId];
+      const existing = bundle?.nodes.find((n) => n.id === nodeId);
+      if (!bundle || !existing || !isNoteLikeKind(existing.kind)) return;
+
+      const gen = (streamGenerationByNodeIdRef.current.get(nodeId) ?? 0) + 1;
+      streamGenerationByNodeIdRef.current.set(nodeId, gen);
+      activeRequestIdByNodeIdRef.current.delete(nodeId);
+      demoPreviewStreamNodeIdsRef.current.delete(nodeId);
+      streamEngineRef.current.abort(nodeId);
+      const coordinator = cloudRuntime.streamCoordinatorRef.current;
+      if (coordinator && coordinator.getNodeStatus(nodeId) !== null) {
+        supersededStreamNodeIdsRef.current.add(nodeId);
+        coordinator.abort(nodeId, { skipOutbox: true });
+      }
+
+      const nowMs = Date.now();
+      const { width, height } = viewportSizeRef.current;
+      const nodeH = cardHeightsRef.current.get(nodeId) ?? existing.height ?? 160;
+      const centerScreen = worldToScreen(
+        wsCamRef.current,
+        existing.x + existing.width / 2,
+        existing.y + nodeH / 2,
+      );
+      scheduleUndoAction({
+        type: "ai_enrich",
+        workspaceId: wsId,
+        nodeId,
+        prevTitle: existing.title,
+        prevContent: existing.content,
+        ...(existing.prompt !== undefined ? { prevPrompt: existing.prompt } : {}),
+        ...(existing.aiMeta !== undefined ? { prevAiMeta: { ...existing.aiMeta } } : {}),
+        ...(thinkingByNodeIdRef.current[nodeId]
+          ? { prevThinking: thinkingByNodeIdRef.current[nodeId] }
+          : {}),
+        x: clamp(centerScreen.x, 48, Math.max(48, width - 48)),
+        y: clamp(centerScreen.y, 48, Math.max(48, height - 48)),
+        expiresAt: nowMs + EDGE_CONNECT_METRICS.undoDurationMs,
+      });
+
+      const restoredNode: CanvasNode = {
+        ...existing,
+        title: prevSnapshot.title,
+        content: prevSnapshot.content,
+        ...(prevSnapshot.prompt !== undefined ? { prompt: prevSnapshot.prompt } : {}),
+        ...(prevSnapshot.aiMeta !== undefined ? { aiMeta: { ...prevSnapshot.aiMeta } } : {}),
+        summary: deriveSummary(prevSnapshot.content || prevSnapshot.title),
+        updatedAt: nowMs,
+      } as CanvasNode;
+
+      // Clear consumed previous version snapshot
+      const nextPrevMap = { ...previousAiVersionByNodeIdRef.current };
+      delete nextPrevMap[nodeId];
+      previousAiVersionByNodeIdRef.current = nextPrevMap;
+      setPreviousAiVersionByNodeId(nextPrevMap);
+
+      if (prevSnapshot.thinking) {
+        thinkingByNodeIdRef.current = {
+          ...thinkingByNodeIdRef.current,
+          [nodeId]: prevSnapshot.thinking,
+        };
+        setThinkingByNodeId((prev) => ({ ...prev, [nodeId]: prevSnapshot.thinking ?? "" }));
+      } else {
+        clearThinkingForNode(nodeId);
+      }
+
+      localMutationSeqRef.current += 1;
+      workspaceContentRef.current = {
+        ...workspaceContentRef.current,
+        [wsId]: {
+          ...bundle,
+          nodes: bundle.nodes.map((n) => (n.id === nodeId ? restoredNode : n)),
+        },
+      };
+      setWorkspaceContent((prev) => {
+        const cur = prev[wsId];
+        if (!cur) return prev;
+        return {
+          ...prev,
+          [wsId]: {
+            ...cur,
+            nodes: cur.nodes.map((n) => (n.id === nodeId ? restoredNode : n)),
+          },
+        };
+      });
+
+      void enqueuePersist(async () => {
+        if (coordinator) {
+          await coordinator.abortAndWait(nodeId, { skipOutbox: true });
+        }
+        if (streamGenerationByNodeIdRef.current.get(nodeId) !== gen) return;
+        supersededStreamNodeIdsRef.current.delete(nodeId);
+        await storage.putEntity(
+          "nodes",
+          canvasNodeToSyncInput(
+            restoredNode,
+            prevSnapshot.thinking ? { thinking: prevSnapshot.thinking } : undefined,
+          ),
+        );
+        await notifyLocalMutationRef.current();
+      });
+    },
+    [
+      clearThinkingForNode,
+      cloudRuntime.streamCoordinatorRef,
+      enqueuePersist,
+      scheduleUndoAction,
+      storage,
+    ],
+  );
+
+  const handleDeleteAiAnswer = useCallback(
+    (nodeId: string) => {
+      const wsId = activeWorkspaceIdRef.current;
+      if (!wsId) return;
+      const bundle = workspaceContentRef.current[wsId];
+      const existing = bundle?.nodes.find((n) => n.id === nodeId);
+      if (!bundle || !existing || !isNoteLikeKind(existing.kind) || !hasAiAnswer(existing)) return;
+
+      const gen = (streamGenerationByNodeIdRef.current.get(nodeId) ?? 0) + 1;
+      streamGenerationByNodeIdRef.current.set(nodeId, gen);
+      activeRequestIdByNodeIdRef.current.delete(nodeId);
+      demoPreviewStreamNodeIdsRef.current.delete(nodeId);
+      streamEngineRef.current.abort(nodeId);
+      const coordinator = cloudRuntime.streamCoordinatorRef.current;
+      if (coordinator && coordinator.getNodeStatus(nodeId) !== null) {
+        supersededStreamNodeIdsRef.current.add(nodeId);
+        coordinator.abort(nodeId, { skipOutbox: true });
+      }
+
+      const nowMs = Date.now();
+      const { width, height } = viewportSizeRef.current;
+      const nodeH = cardHeightsRef.current.get(nodeId) ?? existing.height ?? 160;
+      const centerScreen = worldToScreen(
+        wsCamRef.current,
+        existing.x + existing.width / 2,
+        existing.y + nodeH / 2,
+      );
+      scheduleUndoAction({
+        type: "ai_enrich",
+        workspaceId: wsId,
+        nodeId,
+        prevTitle: existing.title,
+        prevContent: existing.content,
+        ...(existing.prompt !== undefined ? { prevPrompt: existing.prompt } : {}),
+        ...(existing.aiMeta !== undefined ? { prevAiMeta: { ...existing.aiMeta } } : {}),
+        ...(thinkingByNodeIdRef.current[nodeId]
+          ? { prevThinking: thinkingByNodeIdRef.current[nodeId] }
+          : {}),
+        x: clamp(centerScreen.x, 48, Math.max(48, width - 48)),
+        y: clamp(centerScreen.y, 48, Math.max(48, height - 48)),
+        expiresAt: nowMs + EDGE_CONNECT_METRICS.undoDurationMs,
+      });
+
+      clearThinkingForNode(nodeId);
+      const userDoc = existing.prompt?.trim() || existing.title.trim();
+      const parsed = parseMarkdownDoc(userDoc);
+      const plainNote: NoteNode = {
+        ...existing,
+        kind: "note",
+        title: parsed.title || existing.title,
+        content: parsed.body,
+        summary: deriveSummary(parsed.body || parsed.title || existing.title),
+        updatedAt: nowMs,
+      };
+      delete plainNote.aiMeta;
+      delete plainNote.prompt;
+
+      localMutationSeqRef.current += 1;
+      workspaceContentRef.current = {
+        ...workspaceContentRef.current,
+        [wsId]: {
+          ...bundle,
+          nodes: bundle.nodes.map((n) => (n.id === nodeId ? plainNote : n)),
+        },
+      };
+      setWorkspaceContent((prev) => {
+        const cur = prev[wsId];
+        if (!cur) return prev;
+        return {
+          ...prev,
+          [wsId]: {
+            ...cur,
+            nodes: cur.nodes.map((n) => (n.id === nodeId ? plainNote : n)),
+          },
+        };
+      });
+
+      void enqueuePersist(async () => {
+        if (coordinator) {
+          await coordinator.abortAndWait(nodeId, { skipOutbox: true });
+        }
+        if (streamGenerationByNodeIdRef.current.get(nodeId) !== gen) return;
+        supersededStreamNodeIdsRef.current.delete(nodeId);
+        await storage.putEntity("nodes", canvasNodeToSyncInput(plainNote));
+        await notifyLocalMutationRef.current();
+      });
+    },
+    [
+      clearThinkingForNode,
+      cloudRuntime.streamCoordinatorRef,
+      enqueuePersist,
+      scheduleUndoAction,
+      storage,
+    ],
   );
 
   const handleRetryStream = useCallback(
@@ -9773,11 +10731,13 @@ export function SpatialApp({
       if (!wsId) return;
       const bundle = workspaceContentRef.current[wsId];
       const target = bundle?.nodes.find((n) => n.id === nodeId);
-      if (!bundle || target?.kind !== "ai_branch") return;
+      if (!bundle || !target || !isNoteLikeKind(target.kind)) return;
       if (transientNewNodeIdRef.current === nodeId) {
         transientNewNodeIdRef.current = null;
       }
-      if (target.aiMeta.status === "draft" || target.prompt.trim().length === 0) return;
+      const promptText =
+        target.prompt?.trim() || composeMarkdownDoc(target.title, target.content).trim();
+      if (promptText.length === 0) return;
 
       // P1-4: Starting a retry stream clears any pending convert undo targeting this node.
       clearConvertUndoForNode(nodeId);
@@ -9789,10 +10749,16 @@ export function SpatialApp({
       localMutationSeqRef.current += 1;
       streamEngineRef.current.abort(nodeId);
 
-      const preserveManual = target.aiMeta.keyPointsSource === "manual";
+      const baseAiMeta: AiNodeMeta = target.aiMeta ?? {
+        providerId: "mock-local",
+        model: "Demo",
+        status: "error",
+        timestampLabel: "出错",
+      };
+      const preserveManual = baseAiMeta.keyPointsSource === "manual";
       const existingProfile =
-        target.aiMeta.providerId && target.aiMeta.providerId !== "mock-local"
-          ? cloudRuntime.providerProfiles.find((p) => p.id === target.aiMeta.providerId)
+        baseAiMeta.providerId && baseAiMeta.providerId !== "mock-local"
+          ? cloudRuntime.providerProfiles.find((p) => p.id === baseAiMeta.providerId)
           : undefined;
       const resolvedProfileId =
         overrideProfileId ?? existingProfile?.id ?? activeProfileRef.current?.id;
@@ -9808,9 +10774,9 @@ export function SpatialApp({
           (overrideProfileId
             ? cloudRuntime.providerProfiles.find((p) => p.id === overrideProfileId)?.defaultModel
             : existingProfile
-              ? target.aiMeta.model || existingProfile.defaultModel
+              ? baseAiMeta.model || existingProfile.defaultModel
               : activeProfileRef.current?.defaultModel) ??
-          target.aiMeta.model;
+          baseAiMeta.model;
 
         setWorkspaceContent((prev) => {
           const cur = prev[wsId];
@@ -9820,12 +10786,12 @@ export function SpatialApp({
             [wsId]: {
               ...cur,
               nodes: cur.nodes.map((n) =>
-                n.id === nodeId && n.kind === "ai_branch"
+                n.id === nodeId && isNoteLikeKind(n.kind)
                   ? {
                       ...n,
                       content: "",
                       aiMeta: {
-                        ...n.aiMeta,
+                        ...(n.aiMeta ?? baseAiMeta),
                         providerId: resolvedProfileId,
                         model: resolvedModel,
                         status: "queued",
@@ -9897,11 +10863,11 @@ export function SpatialApp({
             activeRequestIdByNodeIdRef.current.delete(nodeId);
             handleStreamCoordinatorEvent({
               type: "terminal",
-              streamMode: "ai_branch",
+              streamMode: target.kind === "note" ? "note" : "ai_branch",
               result: {
                 requestId: "retry-error",
                 nodeId,
-                streamMode: "ai_branch",
+                streamMode: target.kind === "note" ? "note" : "ai_branch",
                 status: "error",
                 content: target.content,
                 thinking: "",
@@ -9917,7 +10883,7 @@ export function SpatialApp({
       // Demo fallback retry
       supersededStreamNodeIdsRef.current.delete(nodeId);
       demoPreviewStreamNodeIdsRef.current.delete(nodeId);
-      const answer = buildMockAiAnswer(target.prompt, target.sourceSelection?.quote);
+      const answer = buildMockAiAnswer(promptText, target.sourceSelection?.quote);
       setWorkspaceContent((prev) => {
         const cur = prev[wsId];
         if (!cur) return prev;
@@ -9926,13 +10892,14 @@ export function SpatialApp({
           [wsId]: {
             ...cur,
             nodes: cur.nodes.map((n) =>
-              n.id === nodeId && n.kind === "ai_branch"
+              n.id === nodeId && isNoteLikeKind(n.kind)
                 ? {
                     ...n,
                     content: "",
                     aiMeta: {
-                      ...n.aiMeta,
+                      ...(n.aiMeta ?? baseAiMeta),
                       providerId: "mock-local",
+                      model: baseAiMeta.model || "Demo",
                       status: "streaming",
                       timestampLabel: "生成中",
                       error: undefined,
@@ -9985,10 +10952,10 @@ export function SpatialApp({
       focusedCardIdsRef.current.delete(nodeId);
       handleHoverGroup(null);
 
-      // P0-2: Synchronously clear editingNodeId, transientNewNodeId, streamingTableNodeIds, and table errors
-      if (editingNodeIdRef.current === nodeId) {
-        editingNodeIdRef.current = null;
-        setEditingNodeId(null);
+      // P0-2: Synchronously clear canvasEditingNodeId, transientNewNodeId, streamingTableNodeIds, and table errors
+      if (canvasEditingNodeIdRef.current === nodeId) {
+        canvasEditingNodeIdRef.current = null;
+        setCanvasEditingNodeId(null);
       }
       const isUnpersistedTransient = transientNewNodeIdRef.current === nodeId;
       if (isUnpersistedTransient) {
@@ -10033,9 +11000,9 @@ export function SpatialApp({
         selectedNodeIdRef.current = null;
         setSelectedNodeId(null);
       }
-      if (readingNodeIdRef.current === nodeId) {
-        readingNodeIdRef.current = null;
-        setReadingNodeId(null);
+      if (rightPanelRef.current.nodeId === nodeId) {
+        rightPanelRef.current = CLOSED_RIGHT_PANEL;
+        setRightPanel(CLOSED_RIGHT_PANEL);
       }
       if (activeSelectionRef.current?.sourceNodeId === nodeId) {
         clearActiveSelection();
@@ -10069,7 +11036,8 @@ export function SpatialApp({
       // P1-3: Snapshot active streaming/queued AI cards as `aborted` with a formatted HH:MM clock
       // so ⌘Z undo never resurrects a stuck zombie streaming card.
       const snapshotNode: CanvasNode =
-        targetNode.kind === "ai_branch" &&
+        isNoteLikeKind(targetNode.kind) &&
+        targetNode.aiMeta &&
         (targetNode.aiMeta.status === "streaming" || targetNode.aiMeta.status === "queued")
           ? {
               ...targetNode,
@@ -10355,10 +11323,10 @@ export function SpatialApp({
     clearActiveSelection(performance.now());
     handleHoverGroup(null);
     transientNewNodeIdRef.current = null;
-    editingNodeIdRef.current = null;
-    setEditingNodeId(null);
-    readingNodeIdRef.current = null;
-    setReadingNodeId(null);
+    canvasEditingNodeIdRef.current = null;
+    setCanvasEditingNodeId(null);
+    rightPanelRef.current = CLOSED_RIGHT_PANEL;
+    setRightPanel(CLOSED_RIGHT_PANEL);
     setLossyConversionNodeId(null);
     selectedNodeIdRef.current = null;
     setSelectedNodeId(null);
@@ -10527,15 +11495,20 @@ export function SpatialApp({
       const wsId = activeWorkspaceIdRef.current;
       if (!wsId) return;
       const bundle = workspaceContentRef.current[wsId];
-      const existing = bundle?.nodes.find((n) => n.id === nodeId && n.kind === "ai_branch");
-      if (!bundle || !existing || existing.kind !== "ai_branch") return;
+      const existing = bundle?.nodes.find((n) => n.id === nodeId && isNoteLikeKind(n.kind));
+      if (!bundle || !existing || !isNoteLikeKind(existing.kind)) return;
       if (isNodeActivelyStreaming(existing)) return;
       const isTransient = transientNewNodeIdRef.current === nodeId;
-      const updatedNode: AiBranchNode = {
+      const updatedNode: CanvasNode = {
         ...existing,
         updatedAt: Date.now(),
         aiMeta: {
-          ...existing.aiMeta,
+          ...(existing.aiMeta ?? {
+            providerId: profileId,
+            model,
+            status: "draft" as const,
+            timestampLabel: "",
+          }),
           providerId: profileId,
           model,
         },
@@ -10697,12 +11670,14 @@ export function SpatialApp({
   );
 
   const handleConvertNodeKind = useCallback(
-    (nodeId: string, targetKind: CanvasNodeKind) => {
+    (nodeId: string, rawTargetKind: CanvasNodeKind) => {
       const wsId = activeWorkspaceIdRef.current;
       if (!wsId) return;
       const bundle = workspaceContentRef.current[wsId];
       const existing = bundle?.nodes.find((n) => n.id === nodeId);
-      if (!bundle || !existing || existing.kind === targetKind) return;
+      const targetKind = normalizeVisibleNodeKind(rawTargetKind);
+      // PR #23 P2-4: Clicking "笔记" on an existing "note" or legacy "ai_branch" is a clean no-op!
+      if (!bundle || !existing || normalizeVisibleNodeKind(existing.kind) === targetKind) return;
 
       const nowMs = Date.now();
       const coordinator = cloudRuntime.streamCoordinatorRef.current;
@@ -10713,8 +11688,8 @@ export function SpatialApp({
         hadActiveCoordinatorStream ||
         hadActiveMockStream ||
         streamingTableNodeIdsRef.current.has(nodeId) ||
-        (existing.kind === "ai_branch" &&
-          (existing.aiMeta.status === "queued" || existing.aiMeta.status === "streaming"));
+        (isNoteLikeKind(existing.kind) &&
+          (existing.aiMeta?.status === "queued" || existing.aiMeta?.status === "streaming"));
 
       // Streaming race guard: bump generation, abort mock & coordinator streams synchronously BEFORE converting
       const gen = (streamGenerationByNodeIdRef.current.get(nodeId) ?? 0) + 1;
@@ -10782,7 +11757,7 @@ export function SpatialApp({
               ],
             },
           });
-        } else if (targetKind === "timeline_task") {
+        } else {
           convertedNode = createTimelineTaskNode({
             id: existing.id,
             workspaceId: existing.workspaceId,
@@ -10795,28 +11770,6 @@ export function SpatialApp({
             createdAt: existing.createdAt,
             updatedAt: nowMs,
             timeline: { lane: "", items: [] },
-          });
-        } else {
-          convertedNode = createAiBranchNode({
-            id: existing.id,
-            workspaceId: existing.workspaceId,
-            parentId: existing.parentId,
-            x: existing.x,
-            y: existing.y,
-            width: DEFAULT_CARD_WIDTHS.ai_branch,
-            prompt: "",
-            content: "",
-            summary: "",
-            collapsed: true,
-            isRoot: existing.isRoot,
-            createdAt: existing.createdAt,
-            updatedAt: nowMs,
-            aiMeta: {
-              providerId: activeProfile?.id ?? "mock-local",
-              model: activeProfile?.defaultModel ?? "claude-sonnet",
-              status: "draft",
-              timestampLabel: "草稿",
-            },
           });
         }
       } else {
@@ -10872,7 +11825,8 @@ export function SpatialApp({
         existing.y + nodeH / 2,
       );
       const snapshotPrev: CanvasNode =
-        existing.kind === "ai_branch" &&
+        isNoteLikeKind(existing.kind) &&
+        existing.aiMeta &&
         (existing.aiMeta.status === "streaming" || existing.aiMeta.status === "queued")
           ? {
               ...existing,
@@ -10977,7 +11931,10 @@ export function SpatialApp({
       if (!node) return;
       const { width, height } = viewportSizeRef.current;
       const leftOffset = leftSidebarOpenRef.current ? LEFT_SIDEBAR_RESERVED_PX : 0;
-      const rightOffset = editingNodeIdRef.current !== null ? RIGHT_INSPECTOR_RESERVED_PX : 0;
+      const rightOffset =
+        rightPanelRef.current.nodeId !== null && width >= 1100
+          ? computeReadingPanelWidthPx(width) + 24
+          : 0;
       const availW = Math.max(240, width - leftOffset - rightOffset);
       const nodeW = Math.max(200, node.width);
       const nodeH = Math.max(120, cardHeightsRef.current.get(node.id) ?? node.height ?? 210);
@@ -11043,7 +12000,10 @@ export function SpatialApp({
       }
       const { width, height } = viewportSizeRef.current;
       const leftOffset = leftSidebarOpenRef.current ? LEFT_SIDEBAR_RESERVED_PX : 0;
-      const rightOffset = editingNodeIdRef.current !== null ? RIGHT_INSPECTOR_RESERVED_PX : 0;
+      const rightOffset =
+        rightPanelRef.current.nodeId !== null && width >= 1100
+          ? computeReadingPanelWidthPx(width) + 24
+          : 0;
       const availW = Math.max(240, width - leftOffset - rightOffset);
       const boxW = Math.max(160, maxX - minX);
       const boxH = Math.max(120, maxY - minY);
@@ -11160,9 +12120,9 @@ export function SpatialApp({
       }
 
       if (currentMode === "workspace" && currentWsId !== hit.workspaceId) {
-        // Cross-workspace switch from another workspace: flush active editor & close ReadingPanel BEFORE switch
+        // Cross-workspace switch from another workspace: flush active editor & close UnifiedRightPanel BEFORE switch
         exitEditingNode();
-        closeReadingPanel();
+        closeRightPanel();
         if (currentWsId) {
           savedCamerasRef.current.set(currentWsId, { ...wsCamRef.current });
           savedCameraPinnedRef.current.set(currentWsId, wsLeftPinnedOffsetActiveRef.current);
@@ -11203,7 +12163,7 @@ export function SpatialApp({
       cleanupOrPromoteTransientNode,
       clearActiveSelection,
       clearHoveredEdgeOverlay,
-      closeReadingPanel,
+      closeRightPanel,
       enterWorkspace,
       exitEditingNode,
       exitWorkspace,
@@ -11239,11 +12199,13 @@ export function SpatialApp({
       if (!node) return;
       const { width, height } = viewportSizeRef.current;
       const z = sanitizeZoom(wsCamRef.current.zoom, 1);
-      const panelW = readingNodeIdRef.current !== null ? computeReadingPanelWidthPx(width) : 0;
+      const panelW = rightPanelRef.current.nodeId !== null ? computeReadingPanelWidthPx(width) : 0;
       const leftEdge = leftSidebarOpenRef.current ? LEFT_SIDEBAR_RESERVED_PX : 0;
       const rightEdge = Math.max(leftEdge + 120, width - panelW);
       const centerScreenX =
-        readingNodeIdRef.current !== null && width >= 1100 ? (leftEdge + rightEdge) / 2 : width / 2;
+        rightPanelRef.current.nodeId !== null && width >= 1100
+          ? (leftEdge + rightEdge) / 2
+          : width / 2;
       wsCamRef.current.x = centerScreenX - (node.x + node.width / 2) * z;
       wsCamRef.current.y = height / 2 - (node.y + 110) * z;
       setFlashingNodeId(targetNodeId);
@@ -11263,7 +12225,7 @@ export function SpatialApp({
   const handleSelectCard = useCallback(
     (id: string) => {
       // P2-3: Cleanly exit card A's editing mode when selecting/clicking a control on card B
-      if (editingNodeIdRef.current !== null && editingNodeIdRef.current !== id) {
+      if (canvasEditingNodeIdRef.current !== null && canvasEditingNodeIdRef.current !== id) {
         exitEditingNode();
       }
       selectedNodeIdRef.current = id;
@@ -11274,9 +12236,21 @@ export function SpatialApp({
   );
   handleSelectCardRef.current = handleSelectCard;
 
+  const handleCardClick = useCallback(
+    (id: string) => {
+      if (suppressNextCardClickRef.current?.nodeId === id) {
+        clearTimeout(suppressNextCardClickRef.current.timer);
+        suppressNextCardClickRef.current = null;
+        return;
+      }
+      openRightPanelForNode(id);
+    },
+    [openRightPanelForNode],
+  );
+
   const handleExitEditNode = useCallback(
     (nodeId: string) => {
-      if (editingNodeIdRef.current === nodeId) {
+      if (canvasEditingNodeIdRef.current === nodeId) {
         exitEditingNode();
       }
     },
@@ -11304,13 +12278,6 @@ export function SpatialApp({
   const handleHighlightEdge = useCallback((targetId: string | null) => {
     highlightedEdgeTargetRef.current = targetId;
   }, []);
-
-  const handleSpawnFollowUps = useCallback(
-    (parentId: string, prompts: string[]) => {
-      spawnAiBranches(parentId, prompts);
-    },
-    [spawnAiBranches],
-  );
 
   const handleCardMenuOpenChange = useCallback((nodeId: string, open: boolean) => {
     if (open) {
@@ -11406,22 +12373,13 @@ export function SpatialApp({
     [measureCardLayout],
   );
 
-  // Pre-compute branch child counts once per edge list change
-  const childCountById = useMemo(() => {
-    const map = new Map<string, number>();
-    for (const node of currentBundle.nodes) {
-      map.set(node.id, getBranchChildCount(currentBundle.edges, node.id));
-    }
-    return map;
-  }, [currentBundle.edges, currentBundle.nodes]);
-
   // PR #2 P2 #2: Memoize anchorsByParentId strictly on actual sourceSelection signature so
   // streaming delta ticks (every 45ms / SSE chunk) NEVER rebuild the Map or re-trigger anchor layout reads.
   const currentNodesRef = useRef(currentBundle.nodes);
   currentNodesRef.current = currentBundle.nodes;
   let anchorSignature = "";
   for (const node of currentBundle.nodes) {
-    if (node.kind === "ai_branch" && node.sourceSelection) {
+    if (isNoteLikeKind(node.kind) && node.sourceSelection) {
       const s = node.sourceSelection;
       anchorSignature += `${node.id}\u001f${s.sourceNodeId}\u001f${s.startOffset}\u001f${s.endOffset}\u001f${s.anchorIndex ?? ""}\u001f${s.quote}\u001e`;
     }
@@ -11432,7 +12390,10 @@ export function SpatialApp({
     void anchorSignature;
     const rawMap = new Map<string, AnchorLinkTarget[]>();
     for (const node of currentNodesRef.current) {
-      if (node.kind === "ai_branch" && node.sourceSelection) {
+      if (isNoteLikeKind(node.kind) && node.sourceSelection) {
+        if (node.sourceSelection.startOffset === 0 && node.sourceSelection.endOffset === 0) {
+          continue;
+        }
         const list = rawMap.get(node.sourceSelection.sourceNodeId) ?? [];
         list.push({
           targetNodeId: node.id,
@@ -11499,7 +12460,7 @@ export function SpatialApp({
   currentEdgesRef.current = currentBundle.edges;
   let groupTopologySignature = `${activeWorkspaceId ?? ""}\u001d`;
   for (const node of currentBundle.nodes) {
-    const promptPart = node.kind === "ai_branch" ? node.prompt : "";
+    const promptPart = isNoteLikeKind(node.kind) ? (node.prompt ?? "") : "";
     groupTopologySignature += `${node.id}\u001f${node.kind}\u001f${node.isRoot ? "1" : "0"}\u001f${node.title}\u001f${promptPart}\u001f${node.createdAt}\u001f${node.deletedAt ?? ""}\u001e`;
   }
   groupTopologySignature += "\u001d";
@@ -11522,28 +12483,37 @@ export function SpatialApp({
     return counts;
   }, [workspaceContent]);
 
-  const editingNode = useMemo(() => {
-    if (uiMode !== "workspace" || !editingNodeId) {
+  const activeDefaultCardKind: UserVisibleNodeKind = normalizeVisibleNodeKind(
+    activeWorkspace?.defaultCardKind ?? "note",
+  );
+
+  const panelNode = useMemo(() => {
+    if (uiMode !== "workspace" || !rightPanel.nodeId) {
       return null;
     }
-    return currentBundle.nodes.find((n) => n.id === editingNodeId && n.deletedAt === null) ?? null;
-  }, [currentBundle.nodes, editingNodeId, uiMode]);
+    return (
+      currentBundle.nodes.find((n) => n.id === rightPanel.nodeId && n.deletedAt === null) ?? null
+    );
+  }, [currentBundle.nodes, rightPanel.nodeId, uiMode]);
 
-  const activeDefaultCardKind: CanvasNodeKind = activeWorkspace?.defaultCardKind ?? "ai_branch";
-  const rightInspectorVisible = editingNode !== null;
+  const rightPanelVisible = panelNode !== null;
 
-  const readingNode = useMemo(() => {
-    if (uiMode !== "workspace" || !readingNodeId) {
-      return null;
+  const panelContextCrossLinkNodes = useMemo<readonly IncludedCrossLinkNode[]>(() => {
+    if (!panelNode || !isNoteLikeKind(panelNode.kind)) {
+      return [];
     }
-    return currentBundle.nodes.find((n) => n.id === readingNodeId && n.deletedAt === null) ?? null;
-  }, [currentBundle.nodes, readingNodeId, uiMode]);
+    return buildPromptMessages(
+      { nodes: currentBundle.nodes, edges: currentBundle.edges },
+      panelNode.id,
+      { includeCrossLinks: true },
+    ).includedCrossLinkNodes;
+  }, [currentBundle.edges, currentBundle.nodes, panelNode]);
 
-  const readingPanelVisible = readingNode !== null && !rightInspectorVisible;
-
-  const handleReadingPanelFollowUp = useCallback(
+  const handlePanelFollowUp = useCallback(
     (sourceNodeId: string, prompt: string) => {
-      spawnAiBranches(sourceNodeId, [prompt]);
+      spawnAiBranches(sourceNodeId, [prompt], undefined, sourceNodeId, {
+        selectAndOpenPanel: true,
+      });
     },
     [spawnAiBranches],
   );
@@ -11698,7 +12668,9 @@ export function SpatialApp({
               const liveCardCount = bundle ? bundle.nodes.length : ws.cardCount;
               const isStreaming =
                 bundle?.nodes.some(
-                  (n) => n.kind === "ai_branch" && n.aiMeta.status === "streaming",
+                  (n) =>
+                    isNoteLikeKind(n.kind) &&
+                    (n.aiMeta?.status === "streaming" || n.aiMeta?.status === "queued"),
                 ) ?? false;
               const metaText = isStreaming
                 ? `${liveCardCount} 张卡 · 生成中`
@@ -11957,12 +12929,12 @@ export function SpatialApp({
             {domMounted
               ? currentBundle.nodes.map((node) => {
                   const isPinnedVisible =
-                    node.id === editingNodeId ||
+                    node.id === canvasEditingNodeId ||
                     node.id === selectedNodeId ||
-                    node.id === readingNodeId ||
+                    node.id === rightPanel.nodeId ||
                     node.id === transientNewNodeIdRef.current ||
                     sessionCreatedNodeIdsRef.current.has(node.id) ||
-                    (node.kind === "ai_branch" &&
+                    (isNoteLikeKind(node.kind) &&
                       (node.aiMeta?.status === "streaming" || node.aiMeta?.status === "queued"));
                   if (!visibleNodeIds.has(node.id) && !isPinnedVisible) {
                     return (
@@ -11979,66 +12951,25 @@ export function SpatialApp({
                     );
                   }
 
-                  if (node.kind === "ai_branch") {
-                    return (
-                      <AiBranchCard
-                        key={node.id}
-                        node={node}
-                        childCount={childCountById.get(node.id) ?? 0}
-                        anchors={anchorsByParentId.get(node.id) ?? EMPTY_ANCHORS}
-                        selected={selectedNodeId === node.id}
-                        editing={editingNodeId === node.id}
-                        readingOpen={readingPanelVisible && readingNodeId === node.id}
-                        flashing={flashingNodeId === node.id}
-                        pulsing={pulsingNodeId === node.id}
-                        dragging={draggingCardId === node.id}
-                        thinking={thinkingByNodeId[node.id]}
-                        shortcutsDisabled={
-                          settingsTab !== null ||
-                          authGateVisible ||
-                          dockMenuOpen ||
-                          edgeConnectActive
-                        }
-                        availableModels={cloudRuntime.availableModels}
-                        onSelect={handleSelectCard}
-                        onEnterEdit={enterEditingNode}
-                        onExitEdit={handleExitEditNode}
-                        onHoverChange={handleCardHoverChange}
-                        onFocusChange={handleCardFocusChange}
-                        onDragStart={handleCardDragStart}
-                        onJumpToNode={handleJumpToNode}
-                        onHighlightEdge={handleHighlightEdge}
-                        onSpawnFollowUps={handleSpawnFollowUps}
-                        onAbortStream={handleAbortStream}
-                        onRetryStream={handleRetryStream}
-                        onOpenReading={handleOpenReadingPanel}
-                        onUpdateKeyPoints={handleUpdateAiKeyPoints}
-                        onUpdateDraftPrompt={handleUpdateAiDraftPrompt}
-                        onSubmitDraftPrompt={handleResendPrompt}
-                        onResendPrompt={handleResendPrompt}
-                        onForkEditedPrompt={handleForkEditedPrompt}
-                        onDeleteNode={handleDeleteNode}
-                        quickDeleteHidden={edgeConnectActive}
-                        menuCloseSeq={cardMenuCloseSeq}
-                        onMenuOpenChange={handleCardMenuOpenChange}
-                        onRegisterElement={handleRegisterElement}
-                      />
-                    );
-                  }
-
-                  if (node.kind === "note") {
+                  if (node.kind === "note" || node.kind === "ai_branch") {
                     return (
                       <NoteCard
                         key={node.id}
                         node={node}
                         anchors={anchorsByParentId.get(node.id) ?? EMPTY_ANCHORS}
                         selected={selectedNodeId === node.id}
-                        editing={editingNodeId === node.id}
-                        readingOpen={readingPanelVisible && readingNodeId === node.id}
+                        editing={canvasEditingNodeId === node.id}
+                        panelOpen={rightPanelVisible && rightPanel.nodeId === node.id}
                         flashing={flashingNodeId === node.id}
                         pulsing={pulsingNodeId === node.id}
                         dragging={draggingCardId === node.id}
+                        emptyHintSeq={emptyHintSeqByNodeId[node.id] ?? 0}
+                        demoHintVisible={
+                          demoHintVisible &&
+                          (canvasEditingNodeId === node.id || selectedNodeId === node.id)
+                        }
                         onSelect={handleSelectCard}
+                        onClickCard={handleCardClick}
                         onEnterEdit={enterEditingNode}
                         onExitEdit={handleExitEditNode}
                         onHoverChange={handleCardHoverChange}
@@ -12047,11 +12978,13 @@ export function SpatialApp({
                         onJumpToNode={handleJumpToNode}
                         onHighlightEdge={handleHighlightEdge}
                         onUpdateNote={handleUpdateNote}
-                        onOpenReading={handleOpenReadingPanel}
+                        onUpdateUserPrompt={handleUpdateUserPrompt}
+                        onAskAi={handleAskAiInPlace}
+                        onAbortStream={handleAbortStream}
+                        onRetryStream={handleRetryStream}
+                        onOpenModelSettings={() => openSettingsModal("models")}
                         onDeleteNode={handleDeleteNode}
                         quickDeleteHidden={edgeConnectActive}
-                        menuCloseSeq={cardMenuCloseSeq}
-                        onMenuOpenChange={handleCardMenuOpenChange}
                         onRegisterEditorFlush={handleRegisterNodeEditorFlush}
                         onRegisterElement={handleRegisterElement}
                       />
@@ -12064,12 +12997,13 @@ export function SpatialApp({
                         key={node.id}
                         node={node}
                         selected={selectedNodeId === node.id}
-                        editing={editingNodeId === node.id}
-                        readingOpen={readingPanelVisible && readingNodeId === node.id}
+                        editing={canvasEditingNodeId === node.id}
+                        readingOpen={rightPanelVisible && rightPanel.nodeId === node.id}
                         flashing={flashingNodeId === node.id}
                         pulsing={pulsingNodeId === node.id}
                         dragging={draggingCardId === node.id}
                         onSelect={handleSelectCard}
+                        onClickCard={handleCardClick}
                         onEnterEdit={enterEditingNode}
                         onExitEdit={handleExitEditNode}
                         onHoverChange={handleCardHoverChange}
@@ -12081,7 +13015,7 @@ export function SpatialApp({
                         onAddTask={handleAddTimelineTask}
                         onUpdateTask={handleUpdateTimelineTask}
                         onDeleteTask={handleDeleteTimelineTask}
-                        onOpenReading={handleOpenReadingPanel}
+                        onOpenReading={openRightPanelForNode}
                         onDeleteNode={handleDeleteNode}
                         quickDeleteHidden={edgeConnectActive}
                         menuCloseSeq={cardMenuCloseSeq}
@@ -12098,14 +13032,15 @@ export function SpatialApp({
                         key={node.id}
                         node={node}
                         selected={selectedNodeId === node.id}
-                        editing={editingNodeId === node.id}
-                        readingOpen={readingPanelVisible && readingNodeId === node.id}
+                        editing={canvasEditingNodeId === node.id}
+                        readingOpen={rightPanelVisible && rightPanel.nodeId === node.id}
                         flashing={flashingNodeId === node.id}
                         pulsing={pulsingNodeId === node.id}
                         dragging={draggingCardId === node.id}
                         streaming={streamingTableNodeIds.has(node.id)}
                         aiError={tableAiErrorByNodeId[node.id] ?? null}
                         onSelect={handleSelectCard}
+                        onClickCard={handleCardClick}
                         onEnterEdit={enterEditingNode}
                         onExitEdit={handleExitEditNode}
                         onHoverChange={handleCardHoverChange}
@@ -12115,7 +13050,6 @@ export function SpatialApp({
                         onActiveCellChange={handleTableActiveCellChange}
                         onGenerateTableWithAi={handleGenerateTableWithAi}
                         onAbortTableStream={handleAbortTableStream}
-                        onOpenReading={handleOpenReadingPanel}
                         onDeleteNode={handleDeleteNode}
                         quickDeleteHidden={edgeConnectActive}
                         menuCloseSeq={cardMenuCloseSeq}
@@ -12248,7 +13182,7 @@ export function SpatialApp({
         workspaceCardCounts={workspaceCardCounts}
         groups={derivedWorkspaceGroups}
         nodes={currentBundle.nodes}
-        activeNodeId={editingNodeId ?? selectedNodeId}
+        activeNodeId={canvasEditingNodeId ?? rightPanel.nodeId ?? selectedNodeId}
         inert={authGateVisible}
         onTogglePin={handleToggleLeftSidebarPin}
         onHoverGroup={handleHoverGroup}
@@ -12258,49 +13192,63 @@ export function SpatialApp({
         onFocusWorkspace={flyToAtlasWorkspace}
       />
 
-      {/* Right Editing Inspector Sidebar (Appears ONLY when editingNodeId !== null in Workspace mode) */}
-      <RightInspectorSidebar
-        node={editingNode}
+      {/* Fused 3-Tab UnifiedRightPanel (v0.4: replaces ReadingPanel & RightInspectorSidebar) */}
+      <UnifiedRightPanel
+        node={panelNode}
+        activeTab={rightPanel.activeTab}
+        detailEditing={rightPanel.detailEditing}
+        canvasEditingThisNode={panelNode !== null && canvasEditingNodeId === panelNode.id}
+        anchors={panelNode ? (anchorsByParentId.get(panelNode.id) ?? EMPTY_ANCHORS) : EMPTY_ANCHORS}
+        thinking={panelNode ? thinkingByNodeId[panelNode.id] : undefined}
+        contextCrossLinkNodes={panelContextCrossLinkNodes}
         availableModels={cloudRuntime.availableModels}
-        activeTableCell={editingNode ? (activeTableCellByNodeId[editingNode.id] ?? null) : null}
-        tableStreaming={editingNode ? streamingTableNodeIds.has(editingNode.id) : false}
-        tableAiError={editingNode ? (tableAiErrorByNodeId[editingNode.id] ?? null) : null}
-        lossyConversionHint={editingNode !== null && lossyConversionNodeId === editingNode.id}
+        activeTableCell={panelNode ? (activeTableCellByNodeId[panelNode.id] ?? null) : null}
+        tableStreaming={panelNode ? streamingTableNodeIds.has(panelNode.id) : false}
+        tableAiError={panelNode ? (tableAiErrorByNodeId[panelNode.id] ?? null) : null}
+        lossyConversionHint={panelNode !== null && lossyConversionNodeId === panelNode.id}
+        hasPreviousAiVersion={
+          panelNode !== null && Boolean(previousAiVersionByNodeId[panelNode.id])
+        }
+        demoHintVisible={demoHintVisible}
         inert={authGateVisible}
-        onConvertKind={handleConvertNodeKind}
+        panelHandleRef={unifiedPanelHandleRef}
+        onSelectTab={handleSelectPanelTab}
+        onChangeDetailEditing={handleChangeDetailEditing}
+        onSwitchFromCanvasToPanelEdit={handleSwitchFromCanvasToPanelEdit}
+        onClose={closeRightPanel}
+        onLocateCard={handleLocatePanelCard}
+        onEnterCanvasEdit={enterEditingNode}
         onToggleRoot={handleToggleNodeRoot}
+        onConvertKind={handleConvertNodeKind}
         onSwitchAiModel={handleSwitchAiModel}
-        onOpenReading={handleOpenReadingPanel}
+        onUpdateNote={handleUpdateNote}
+        onUpdateUserPrompt={handleUpdateUserPrompt}
+        onUpdateAiAnswer={handleUpdateAiAnswer}
+        onUpdateKeyPoints={handleUpdateAiKeyPoints}
+        onExtractKeyPoints={handleExtractKeyPoints}
+        onAskAi={handleAskAiInPlace}
+        onAbortStream={handleAbortStream}
         onRetryAi={handleRetryStream}
-        onResendAi={handleResendPrompt}
-        onForkAi={handleForkEditedPrompt}
+        onForkWithModel={handleForkWithModel}
+        onRestorePreviousAiVersion={handleRestorePreviousAiVersion}
+        onDeleteAiAnswer={handleDeleteAiAnswer}
+        onSubmitFollowUp={handlePanelFollowUp}
         onUpdateTable={handleUpdateTable}
         onGenerateTableWithAi={handleGenerateTableWithAi}
         onAbortTableStream={handleAbortTableStream}
+        onUpdateTimelineHeader={handleUpdateTimelineHeader}
         onUpdateTimelineRange={handleUpdateTimelineRange}
         onUpdateTimelineLane={handleUpdateTimelineLane}
+        onToggleTaskStatus={handleToggleTaskStatus}
         onAddTimelineTask={handleAddTimelineTask}
-        onDeleteNode={handleDeleteNode}
-      />
-
-      {/* Right Reading Panel (Mutually exclusive with RightInspectorSidebar, Spec §2) */}
-      <ReadingPanel
-        node={readingPanelVisible ? readingNode : null}
-        anchors={
-          readingNode ? (anchorsByParentId.get(readingNode.id) ?? EMPTY_ANCHORS) : EMPTY_ANCHORS
-        }
-        thinking={readingNode ? thinkingByNodeId[readingNode.id] : undefined}
-        inert={authGateVisible}
-        onClose={closeReadingPanel}
-        onLocateCard={handleLocateReadingCard}
-        onEnterEdit={enterEditingNode}
-        onToggleRoot={handleToggleNodeRoot}
-        onDeleteNode={handleDeleteNode}
+        onUpdateTimelineTask={handleUpdateTimelineTask}
+        onDeleteTimelineTask={handleDeleteTimelineTask}
         onJumpToNode={handleJumpToNode}
         onHighlightEdge={handleHighlightEdge}
-        onToggleTaskStatus={handleToggleTaskStatus}
+        onDoubleClickProseWord={selectWordInAiBodyFromDoubleClick}
         onClearSelection={clearActiveSelection}
-        onSubmitFollowUp={handleReadingPanelFollowUp}
+        onOpenModelSettings={() => openSettingsModal("models")}
+        onDeleteNode={handleDeleteNode}
       />
 
       {/* Bottom-left Minimalist Creation Dock (Shifts right when LeftGroupSidebar is open) */}
@@ -12366,8 +13314,8 @@ export function SpatialApp({
         syncSnapshot={cloudRuntime.syncSnapshot}
         pendingOutboxCount={cloudRuntime.pendingOutboxCount}
         localTrialDismissed={localTrialDismissed}
-        inspectorOpen={rightInspectorVisible}
-        readingPanelOpen={readingPanelVisible}
+        inspectorOpen={false}
+        readingPanelOpen={rightPanelVisible}
         inert={authGateVisible}
         sessionExpiresAt={cloudRuntime.sessionExpiresAt}
         onOpenAuthGate={() => setAuthGateDialogOpen(true)}
@@ -12375,8 +13323,8 @@ export function SpatialApp({
         onRetrySync={cloudRuntime.handleSyncNow}
       />
 
-      {/* Bottom-right Unified Settings Gear Button (Hidden while RightInspectorSidebar or ReadingPanel is open; zero notification dot per v0.3) */}
-      {!rightInspectorVisible && !readingPanelVisible ? (
+      {/* Bottom-right Unified Settings Gear Button (Hidden while UnifiedRightPanel is open; zero notification dot per v0.3) */}
+      {!rightPanelVisible ? (
         <div
           className="hud hud--sys"
           data-hud-sys

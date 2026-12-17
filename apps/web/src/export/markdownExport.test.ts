@@ -169,7 +169,7 @@ describe("markdownExport", () => {
     expect(md).toContain("# 注意力机制研究");
     expect(md).toContain("> 摘自「什么是多巴胺奖赏预测误差？」：多巴胺神经元短暂爆发放电");
     expect(md).toContain("多父汇聚：「分支 A：TD 学习公式」 + 「分支 B：学习策略设计」");
-    expect(md).toContain("## 笔记：下午专注观察");
+    expect(md).toContain("## 下午专注观察");
     expect(md).toContain("- [x] 读完论文 (0%–30%)");
     expect(md).toContain("- [-] 整理公式推导 (进行中 · 25%–65%)");
     expect(md).toContain("- [ ] 运行对照实验 (60%–95%)");
@@ -269,9 +269,9 @@ describe("markdownExport", () => {
     expect(md).not.toContain("已删主题");
     expect(md).toContain("- [[主题一]] ↔ [[主题二]]（弱关联 · 跨领域类比）");
     expect(md).toContain("## 主题一");
-    expect(md).toContain("### 笔记：甲笔记");
+    expect(md).toContain("### 甲笔记");
     expect(md).toContain("## 主题二");
-    expect(md).toContain("### 笔记：乙笔记");
+    expect(md).toContain("### 乙笔记");
   });
 
   it("sanitizes filenames and defers revoking object URLs after triggering browser download", () => {
@@ -439,7 +439,7 @@ describe("markdownExport", () => {
     expect(mdOrderA).toBe(mdOrderB);
     expect(mdOrderA).toContain("# 第一行标题 第二行标题");
     expect(mdOrderA).toContain("## 多行问题 第二行");
-    expect(mdOrderA).toContain("## 笔记：笔记 多行名");
+    expect(mdOrderA).toContain("## 笔记 多行名");
     expect(mdOrderA).toContain("> 摘自「多行问题 第二行」：第一行引文\n> 第二行引文\n> 第三行引文");
     expect(mdOrderA).toContain("- 跨分支关联：[[笔记 多行名]]（早关联 换行）");
     expect(mdOrderA.indexOf("早关联 换行")).toBeLessThan(mdOrderA.indexOf("晚关联"));
@@ -524,10 +524,11 @@ describe("markdownExport", () => {
 
     const md = exportWorkspaceToMarkdown(ws, [rootAi, rootNote, rootTable, rootTimeline], []);
     expect(md).toContain("_根节点 · 模型：`claude-sonnet`_");
-    expect(md).toContain("**核心要点**");
-    expect(md).toContain("- 第一要点");
-    expect(md).toContain("- 第二要点");
-    expect(md).toContain("## 笔记：根笔记\n_根节点_");
+    expect(md).toContain("> 要点");
+    expect(md).toContain("> - 第一要点");
+    expect(md).toContain("> - 第二要点");
+    expect(md).toContain("### AI 回答");
+    expect(md).toContain("## 根笔记\n_根节点_");
     expect(md).toContain("## 表格：根表格\n_根节点_");
     expect(md).toContain("## 时间线：根时间线\n_根节点_");
 

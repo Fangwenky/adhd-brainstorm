@@ -587,25 +587,20 @@ describe("PR #13 Round 3 Regressions (5 P1s + 5 P2s)", () => {
     expect(document.querySelector('[data-node-id="note-a-r3"]')).toBeTruthy();
     fireEvent.pointerUp(cardA, { button: 0, clientX: 180, clientY: 160, pointerId: 2 });
 
-    // 3. [P2-5b] Edit cardA, then fire ONLY pointerDown on a button inside cardB (no focus move, Safari/Firefox behavior) -> cardA exits editing!
+    // 3. [P2-5b] Edit cardA, then fire ONLY pointerDown on cardB (no focus move, Safari/Firefox behavior) -> cardA exits editing!
     fireEvent.doubleClick(cardA);
     await waitFor(() => {
       expect(cardA.getAttribute("data-editing")).toBe("true");
     });
-    const moreBtnB = cardB.querySelector<HTMLButtonElement>(
-      '[aria-label="笔记更多操作"]',
-    ) as HTMLButtonElement;
-    fireEvent.pointerDown(moreBtnB, { button: 0, pointerId: 3 });
+    fireEvent.pointerDown(cardB, { button: 0, pointerId: 3 });
     expect(cardA.getAttribute("data-editing")).toBe("false");
     expect(cardB.classList.contains("is-selected")).toBe(true);
 
-    // 4. [P2-5c] Anchor button inside ReadingPanel renders cleanly with trailing selectable prose!
+    // 4. [P2-5c] Anchor button inside UnifiedRightPanel renders cleanly with trailing selectable prose!
     window.getSelection()?.removeAllRanges();
-    fireEvent.click(
-      cardAi.querySelector('[data-reading-toggle="ai-anchor-r3"]') as HTMLButtonElement,
-    );
+    fireEvent.click(cardAi);
     const anchorBtn = document.querySelector<HTMLElement>(
-      '[data-reading-panel="true"] .card__anchor',
+      '[data-unified-panel="true"] .card__anchor',
     );
     expect(anchorBtn).toBeTruthy();
     const paragraph = anchorBtn?.closest("p") as HTMLElement;

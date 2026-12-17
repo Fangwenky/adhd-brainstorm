@@ -1,12 +1,14 @@
 import {
   type CanvasNode,
   createSearchIndex,
+  hasAiAnswer,
+  isNoteLikeKind,
   type SearchDocumentHit,
-  type SearchTargetKind,
   type TextMatchRange,
   type Workspace,
 } from "@adhd-brainstorm/shared";
 import { memo, type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { CardKindGlyph } from "./CardKindGlyph.js";
 
 export interface SearchBarProps {
   readonly workspaces: readonly Workspace[];
@@ -76,51 +78,6 @@ function renderMatchedText(text: string, ranges: readonly TextMatchRange[]): Rea
   return parts;
 }
 
-function SearchKindGlyph({ kind }: { readonly kind: SearchTargetKind }) {
-  return (
-    <svg
-      className="search-bar__glyph"
-      viewBox="0 0 10 10"
-      width="10"
-      height="10"
-      aria-hidden="true"
-    >
-      {kind === "ai_branch" ? (
-        <circle cx="5" cy="5" r="3.6" fill="currentColor" />
-      ) : kind === "note" ? (
-        <circle cx="5" cy="5" r="3.1" fill="none" stroke="currentColor" strokeWidth="1.4" />
-      ) : kind === "table" ? (
-        <>
-          <rect
-            x="1.5"
-            y="1.5"
-            width="7"
-            height="7"
-            rx="1"
-            fill="none"
-            stroke="currentColor"
-            strokeWidth="1.35"
-          />
-          <path d="M5 1.5V8.5M1.5 5H8.5" stroke="currentColor" strokeWidth="1.25" />
-        </>
-      ) : kind === "timeline_task" ? (
-        <rect x="1.5" y="1.5" width="7" height="7" rx="1.4" fill="currentColor" />
-      ) : (
-        <rect
-          x="1.2"
-          y="2.1"
-          width="7.6"
-          height="5.8"
-          rx="1.3"
-          fill="none"
-          stroke="currentColor"
-          strokeWidth="1.35"
-        />
-      )}
-    </svg>
-  );
-}
-
 interface HitSection {
   readonly label: string;
   readonly items: readonly SearchDocumentHit[];
@@ -152,6 +109,15 @@ export const SearchBar = memo(function SearchBar({
 
   // Memoize search index so keystrokes filter in milliseconds without frame drops.
   const searchIndex = useMemo(() => createSearchIndex({ workspaces, nodes }), [workspaces, nodes]);
+  const nodeById = useMemo(() => {
+    const map = new Map<string, CanvasNode>();
+    for (const node of nodes) {
+      if (node.deletedAt === null) {
+        map.set(node.id, node);
+      }
+    }
+    return map;
+  }, [nodes]);
 
   const openSearch = useCallback(() => {
     if (disabled) return;
@@ -474,6 +440,18 @@ export const SearchBar = memo(function SearchBar({
                     const showWorkspaceBadge =
                       hit.entity === "node" &&
                       (mode === "atlas" || hit.workspaceId !== activeWorkspaceId);
+                    const matchedNode = hit.entity === "node" ? nodeById.get(hit.id) : undefined;
+                    const hitHasAi = matchedNode
+                      ? hasAiAnswer(matchedNode)
+                      : hit.kind === "ai_branch";
+                    const hitStreaming = Boolean(
+                      matchedNode &&
+                        isNoteLikeKind(matchedNode.kind) &&
+                        (matchedNode.aiMeta?.status === "streaming" ||
+                          matchedNode.aiMeta?.status === "queued"),
+                    );
+                    const showAnswerPrefix =
+                      hit.entity === "node" && hitHasAi && hit.matchedField === "content";
                     return (
                       <button
                         key={`${hit.entity}-${hit.id}`}
@@ -488,7 +466,13 @@ export const SearchBar = memo(function SearchBar({
                         onClick={() => commitHit(hit)}
                       >
                         <span className="search-bar__hit-glyph">
-                          <SearchKindGlyph kind={hit.kind} />
+                          <CardKindGlyph
+                            kind={hit.kind}
+                            hasAiAnswer={hitHasAi}
+                            streaming={hitStreaming}
+                            size={10}
+                            className="search-bar__glyph"
+                          />
                         </span>
                         <span className="search-bar__hit-title">
                           {renderMatchedText(hit.title, hit.titleRanges)}
@@ -498,6 +482,14 @@ export const SearchBar = memo(function SearchBar({
                         ) : null}
                         {hit.snippet.length > 0 ? (
                           <span className="search-bar__hit-snippet">
+                            {showAnswerPrefix ? (
+                              <span
+                                className="search-bar__answer-prefix"
+                                data-search-answer-prefix="true"
+                              >
+                                回答：
+                              </span>
+                            ) : null}
                             {renderMatchedText(hit.snippet, hit.snippetRanges)}
                           </span>
                         ) : null}

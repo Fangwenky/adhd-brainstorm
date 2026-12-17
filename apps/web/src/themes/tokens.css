@@ -55,6 +55,22 @@
   --lod-min-px: 9.5;
   --default-ws-zoom-min: 0.92;
 
+  /* v0.4 unified panel, ask AI & glyph tokens (Designer spec §7) */
+  --panel-w: clamp(420px, 36vw, 560px);
+  --panel-z: 40;
+  --panel-head-h: 52px;
+  --panel-tabs-h: 36px;
+  --panel-tab-gap: 20px;
+  --panel-tab-indicator: 2px;
+  --panel-foot-h: 64px;
+  --ask-h: 28px;
+  --ask-inset: 14px;
+  --stop-h: 24px;
+  --card-body-lines: 6;
+  --keypoints-max: 6;
+  --ai-context-max-chars: 2000;
+  --glyph-dot-ratio: 0.38;
+
   /* v0.3 tokens (Designer spec §6) */
   --title-size: var(--fs-title);
   --title-lh: 1.45;

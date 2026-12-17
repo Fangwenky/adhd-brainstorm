@@ -5,6 +5,10 @@ import {
   clampUtf16Safe,
   composeMarkdownDoc,
   ensureMarkdownH1Prefix,
+  hasAiAnswer,
+  isNoteLikeKind,
+  type NoteNode,
+  parseMarkdownDoc,
   serializeTableToMarkdown,
   type TimelineTaskItem,
   type Workspace,
@@ -159,20 +163,28 @@ export function sortWorkspaceNodesTopologically(
 }
 
 function getNodeDisplayLabel(node: CanvasNode): string {
-  if (node.kind === "ai_branch") {
-    return flattenSingleLine(node.prompt) || flattenSingleLine(node.title) || node.id;
+  const cleanTitle = flattenSingleLine(node.title);
+  if (cleanTitle.length > 0) {
+    return cleanTitle;
   }
-  return flattenSingleLine(node.title) || node.id;
+  if (isNoteLikeKind(node.kind)) {
+    const cleanPrompt = flattenSingleLine(node.prompt ?? "");
+    if (cleanPrompt.length > 0) {
+      return cleanPrompt;
+    }
+  }
+  return node.id;
 }
 
-function renderAiBranchSection(
-  node: AiBranchNode,
+function renderUnifiedNoteSection(
+  node: NoteNode | AiBranchNode,
   headingPrefix: string,
   nodeById: ReadonlyMap<string, CanvasNode>,
   branchParentsByTarget: ReadonlyMap<string, string[]>,
   crossLinksForNode: readonly CanvasEdge[],
 ): string {
   const lines: string[] = [];
+  const nodeHasAi = hasAiAnswer(node);
   const heading = getNodeDisplayLabel(node);
   lines.push(`${headingPrefix} ${heading}`);
 
@@ -180,10 +192,10 @@ function renderAiBranchSection(
   if (node.isRoot) {
     metaParts.push("根节点");
   }
-  if (node.aiMeta.model.trim().length > 0) {
+  if (nodeHasAi && node.aiMeta && node.aiMeta.model.trim().length > 0) {
     metaParts.push(`模型：\`${flattenSingleLine(node.aiMeta.model)}\``);
   }
-  if (node.aiMeta.status !== "completed") {
+  if (nodeHasAi && node.aiMeta && node.aiMeta.status !== "completed") {
     metaParts.push(`状态：${node.aiMeta.status}`);
   }
   const parents = branchParentsByTarget.get(node.id) ?? [];
@@ -218,18 +230,34 @@ function renderAiBranchSection(
     }
   }
 
-  const keyPoints = (node.aiMeta.keyPoints ?? [])
+  // 1. User content (Designer §6 order: Content -> > 要点 -> ### AI 回答)
+  if (nodeHasAi) {
+    const promptBody = node.prompt ? parseMarkdownDoc(node.prompt).body.trim() : "";
+    if (promptBody.length > 0) {
+      lines.push("");
+      lines.push(promptBody);
+    }
+  } else if (node.content.trim().length > 0) {
+    lines.push("");
+    lines.push(node.content.trim());
+  }
+
+  // 2. Key points (`> 要点` blockquote list, when present)
+  const keyPoints = (node.aiMeta?.keyPoints ?? [])
     .map((point) => flattenSingleLine(point))
     .filter((point) => point.length > 0);
   if (keyPoints.length > 0) {
     lines.push("");
-    lines.push("**核心要点**");
+    lines.push("> 要点");
     for (const point of keyPoints) {
-      lines.push(`- ${point}`);
+      lines.push(`> - ${point}`);
     }
   }
 
-  if (node.content.trim().length > 0) {
+  // 3. AI answer (`### AI 回答` + body, when hasAiAnswer)
+  if (nodeHasAi && node.content.trim().length > 0) {
+    lines.push("");
+    lines.push("### AI 回答");
     lines.push("");
     lines.push(node.content.trim());
   }
@@ -314,33 +342,10 @@ function renderWorkspaceMarkdownBody(
   for (const node of orderedNodes) {
     const nodeCrossLinks = crossLinksByNode.get(node.id) ?? [];
 
-    if (node.kind === "ai_branch") {
+    if (node.kind === "note" || node.kind === "ai_branch") {
       sections.push(
-        renderAiBranchSection(node, hSection, nodeById, branchParentsByTarget, nodeCrossLinks),
+        renderUnifiedNoteSection(node, hSection, nodeById, branchParentsByTarget, nodeCrossLinks),
       );
-      continue;
-    }
-
-    if (node.kind === "note") {
-      const noteTitle = flattenSingleLine(node.title) || "自由笔记";
-      const noteLines = [`${hSection} 笔记：${noteTitle}`];
-      if (node.isRoot) {
-        noteLines.push("_根节点_");
-      }
-      if (node.content.trim().length > 0) {
-        noteLines.push("", node.content.trim());
-      }
-      if (nodeCrossLinks.length > 0) {
-        noteLines.push("");
-        for (const link of nodeCrossLinks) {
-          const target = nodeById.get(link.targetNodeId);
-          const targetLabel = target ? getNodeDisplayLabel(target) : link.targetNodeId;
-          const cleanLabel = flattenSingleLine(link.label);
-          const suffix = cleanLabel.length > 0 ? `（${cleanLabel}）` : "";
-          noteLines.push(`- 跨分支关联：[[${targetLabel}]]${suffix}`);
-        }
-      }
-      sections.push(noteLines.join("\n"));
       continue;
     }
 

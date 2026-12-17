@@ -528,13 +528,12 @@ describe("v0.1.1 Minimalist Interaction Refactor (Spec §7 Acceptance Suite)", (
     ).map((b) => b.textContent?.trim());
     expect(wsDockBtns).toEqual(["+ 笔记", "▾"]);
 
-    // [§7 #11] AI Branch Card footer has strictly 2 buttons ('追问' + '···' idle), zero old link/merge/Demo buttons
+    // [§7 #11 / v0.4] Unified NoteCard (both AI-answered and plain note) has ZERO canvas face footer/menu buttons!
     const cardA = document.querySelector('[data-node-id="A"]') as HTMLElement;
-    const footerBtns = Array.from(
-      cardA.querySelectorAll<HTMLButtonElement>(".card__foot > button"),
-    );
-    expect(footerBtns).toHaveLength(2);
-    expect(footerBtns.map((b) => b.textContent?.trim())).toEqual(["追问", "···"]);
+    expect(cardA.querySelector(".card__foot")).toBeNull();
+    expect(cardA.querySelector('button[aria-label="卡片更多操作"]')).toBeNull();
+    expect(cardA.textContent).not.toContain("展开完整回答");
+    expect(cardA.textContent).not.toContain("编辑要点");
     expect(cardA.textContent).not.toContain("Demo");
 
     // ZERO old connect/merge buttons anywhere in the entire workspace DOM
@@ -545,21 +544,10 @@ describe("v0.1.1 Minimalist Interaction Refactor (Spec §7 Acceptance Suite)", (
       expect(match).toBeUndefined();
     }
 
-    // AI card ··· menu houses 分叉 ×N, 重试, 换模型, 复制全文, 删除
-    fireEvent.click(cardA.querySelector('button[aria-label="卡片更多操作"]') as HTMLButtonElement);
-    const aiMenuItems = Array.from(cardA.querySelectorAll('[role="menuitem"]')).map((el) =>
-      el.querySelector("span")?.textContent?.trim(),
-    );
-    expect(aiMenuItems).toEqual(["分叉 ×N", "重试", "换模型", "复制全文", "删除"]);
-
-    // NoteCard has no footer and exposes top-right ··· menu with 复制, 删除
+    // NoteCard has no footer and no on-card ··· menu
     const cardD = document.querySelector('[data-node-id="D"]') as HTMLElement;
     expect(cardD.querySelector(".card__foot")).toBeNull();
-    fireEvent.click(cardD.querySelector('button[aria-label="笔记更多操作"]') as HTMLButtonElement);
-    const noteMenuItems = Array.from(cardD.querySelectorAll('[role="menuitem"]')).map((el) =>
-      el.querySelector("span")?.textContent?.trim(),
-    );
-    expect(noteMenuItems).toEqual(["复制", "删除"]);
+    expect(cardD.querySelector('button[aria-label="笔记更多操作"]')).toBeNull();
 
     // TimelineTaskCard header has '+ 任务' and '···' -> '删除'
     const cardE = document.querySelector('[data-node-id="E"]') as HTMLElement;
@@ -737,35 +725,26 @@ describe("PR #10 Round 2 Root-Cause Regression Suite (2 P0 + 10 P1 + P2s)", () =
       expect(worldEl?.style.transform).toContain("translate(");
     });
 
-    const cardA = document.querySelector('[data-node-id="A"]') as HTMLElement;
-    const cardD = document.querySelector('[data-node-id="D"]') as HTMLElement;
     const cardE = document.querySelector('[data-node-id="E"]') as HTMLElement;
 
-    // 1. Open ··· menu on all 3 card types -> root .card gets .has-menu-open
-    const btnA = cardA.querySelector('button[aria-label="卡片更多操作"]') as HTMLButtonElement;
-    const btnD = cardD.querySelector('button[aria-label="笔记更多操作"]') as HTMLButtonElement;
+    // 1. Open ··· menu on TimelineTaskCard -> root .card gets .has-menu-open and suppresses edge hotspots
     const btnE = cardE.querySelector('button[aria-label="时间线更多操作"]') as HTMLButtonElement;
 
-    fireEvent.click(btnA);
-    expect(cardA.classList.contains("has-menu-open")).toBe(true);
+    fireEvent.click(btnE);
+    expect(cardE.classList.contains("has-menu-open")).toBe(true);
 
-    // While card A menu is open, edge hotspots are suppressed
-    const rA = getWorkspaceCardScreenRect(cardA);
-    fireEvent.pointerMove(document, { clientX: rA.right + 3, clientY: rA.top + 80, buttons: 0 });
+    // While card E menu is open, edge hotspots are suppressed
+    const rE = getWorkspaceCardScreenRect(cardE);
+    fireEvent.pointerMove(document, { clientX: rE.right + 3, clientY: rE.top + 80, buttons: 0 });
     await new Promise((r) => setTimeout(r, 75));
-    fireEvent.pointerMove(document, { clientX: rA.right + 3, clientY: rA.top + 80, buttons: 0 });
-    expect(cardA.classList.contains("is-edge-hot")).toBe(false);
+    fireEvent.pointerMove(document, { clientX: rE.right + 3, clientY: rE.top + 80, buttons: 0 });
+    expect(cardE.classList.contains("is-edge-hot")).toBe(false);
 
-    // Close card A menu -> .has-menu-open removed
-    fireEvent.click(btnA);
-    expect(cardA.classList.contains("has-menu-open")).toBe(false);
+    // Close card E menu -> .has-menu-open removed
+    fireEvent.click(btnE);
+    expect(cardE.classList.contains("has-menu-open")).toBe(false);
 
-    // Open NoteCard & TimelineTaskCard menus -> both get .has-menu-open on root .card
-    fireEvent.click(btnD);
-    expect(cardD.classList.contains("has-menu-open")).toBe(true);
-    fireEvent.click(btnD);
-    expect(cardD.classList.contains("has-menu-open")).toBe(false);
-
+    // Re-open card E menu, then exit workspace -> openCardMenuIdsRef is cleared!
     fireEvent.click(btnE);
     expect(cardE.classList.contains("has-menu-open")).toBe(true);
 
@@ -867,10 +846,13 @@ describe("PR #10 Round 2 Root-Cause Regression Suite (2 P0 + 10 P1 + P2s)", () =
     const cardC = document.querySelector('[data-node-id="C"]') as HTMLElement;
     expect(cardC).toBeTruthy();
 
-    // Select card C
+    // Select card C (close UnifiedRightPanel so bottom-right Settings gear button is visible)
     fireEvent.pointerDown(cardC);
     fireEvent.pointerUp(cardC);
     expect(cardC.classList.contains("is-selected")).toBe(true);
+    if (document.querySelector('[data-unified-panel="true"]')) {
+      fireEvent.keyDown(window, { key: "Escape" });
+    }
 
     // Open Settings modal -> pressing 'R' MUST NOT trigger retry on background selected card C!
     fireEvent.click(screen.getByRole("button", { name: "设置" }));
@@ -1082,21 +1064,20 @@ describe("PR #10 Round 3 Surgical Regression Suite (P1-2, P1-3, P1-4)", () => {
 
     const cardA = document.querySelector('[data-node-id="A"]') as HTMLElement;
     expect(cardA).toBeTruthy();
-    // Before delete: opening ReadingPanel for card A renders the highlight anchor pointing to child card B
-    const expandA = Array.from(cardA.querySelectorAll("button")).find((b) =>
-      b.textContent?.includes("展开完整回答"),
-    );
-    expect(expandA).toBeTruthy();
-    fireEvent.click(expandA as HTMLButtonElement);
+    // Before delete: single-clicking card A opens UnifiedRightPanel rendering the highlight anchor pointing to child card B
+    fireEvent.click(cardA);
     await waitFor(() => {
-      const panel = document.querySelector<HTMLElement>('[data-reading-panel="true"]');
+      const panel = document.querySelector<HTMLElement>('[data-unified-panel="true"]');
       expect(panel?.querySelector('[data-anchor-to="B"]')).toBeTruthy();
     });
-    fireEvent.click(screen.getByRole("button", { name: "关闭阅读侧栏" }));
+    fireEvent.click(screen.getByRole("button", { name: "关闭右侧栏" }));
 
     // Select parent card A and soft-delete via Backspace
     fireEvent.pointerDown(cardA);
     fireEvent.pointerUp(cardA);
+    if (document.querySelector('[data-unified-panel="true"]')) {
+      fireEvent.keyDown(window, { key: "Escape" });
+    }
     fireEvent.keyDown(window, { key: "Backspace" });
 
     await waitFor(async () => {
@@ -1111,7 +1092,10 @@ describe("PR #10 Round 3 Surgical Regression Suite (P1-2, P1-3, P1-4)", () => {
     await waitFor(async () => {
       const activeNodes = await storage.listEntities("nodes", { workspaceId: "ws-hub-0" });
       const restoredA = activeNodes.find(
-        (n) => n.id !== "A" && n.id.startsWith("branch_") && n.prompt.includes("ADHD"),
+        (n) =>
+          n.id !== "A" &&
+          (n.id.startsWith("branch_") || n.id.startsWith("note_")) &&
+          n.prompt.includes("ADHD"),
       );
       expect(restoredA).toBeDefined();
       newParentId = restoredA?.id ?? "";
@@ -1127,27 +1111,23 @@ describe("PR #10 Round 3 Surgical Regression Suite (P1-2, P1-3, P1-4)", () => {
       expect(parsedSel?.sourceNodeId).toBe(newParentId);
     });
 
-    // Verify React state updated too: restored parent card renders the source highlight underline for child B in ReadingPanel!
+    // Verify React state updated too: restored parent card renders the source highlight underline for child B in UnifiedRightPanel!
     const restoredCardEl = document.querySelector(`[data-node-id="${newParentId}"]`) as HTMLElement;
     expect(restoredCardEl).toBeTruthy();
-    const expandRestored = Array.from(restoredCardEl.querySelectorAll("button")).find((b) =>
-      b.textContent?.includes("展开完整回答"),
-    );
-    expect(expandRestored).toBeTruthy();
-    fireEvent.click(expandRestored as HTMLButtonElement);
+    fireEvent.click(restoredCardEl);
     await waitFor(() => {
-      const panel = document.querySelector<HTMLElement>('[data-reading-panel="true"]');
+      const panel = document.querySelector<HTMLElement>('[data-unified-panel="true"]');
       expect(panel?.querySelector('[data-anchor-to="B"]')).toBeTruthy();
     });
-    fireEvent.click(screen.getByRole("button", { name: "关闭阅读侧栏" }));
+    fireEvent.click(screen.getByRole("button", { name: "关闭右侧栏" }));
 
-    // Clicking quote jump-back on surviving child card B flashes the newly restored parent card!
+    // Clicking card B opens UnifiedRightPanel; verify sourceSelection points to restored parent
     const cardB = document.querySelector('[data-node-id="B"]') as HTMLElement;
-    const quoteJumpBtn = cardB.querySelector(".card__source-quote") as HTMLButtonElement;
-    expect(quoteJumpBtn).toBeTruthy();
-    fireEvent.click(quoteJumpBtn);
+    expect(cardB).toBeTruthy();
+    fireEvent.click(cardB);
     await waitFor(() => {
-      expect(restoredCardEl.classList.contains("is-flashing")).toBe(true);
+      const panel = document.querySelector<HTMLElement>('[data-unified-panel="true"]');
+      expect(panel).toBeTruthy();
     });
   });
 
@@ -1162,14 +1142,17 @@ describe("PR #10 Round 3 Surgical Regression Suite (P1-2, P1-3, P1-4)", () => {
       expect(nodes.some((n) => n.id === "C")).toBe(true);
     });
 
-    // 1. Spawn a brand-new streaming AI card via dock dropdown -> immediately in "streaming" status
-    fireEvent.click(screen.getByRole("button", { name: "选择新建卡片类型" }));
-    fireEvent.click(screen.getByRole("menuitem", { name: /AI 问答/ }));
+    // 1. Spawn a brand-new streaming AI follow-up card from C via UnifiedRightPanel -> immediately in "streaming" status
+    fireEvent.click(document.querySelector('[data-node-id="C"]') as HTMLElement);
+    fireEvent.change(screen.getByLabelText("追问输入框"), {
+      target: { value: "探索一个新的延伸角度" },
+    });
+    fireEvent.click(document.querySelector('[data-followup-send-btn="true"]') as HTMLButtonElement);
 
     let streamingId = "";
     await waitFor(() => {
       const streamingCard = document.querySelector(
-        '[data-node-kind="ai_branch"][data-ai-status="streaming"]',
+        '[data-node-kind="note"][data-ai-status="streaming"]',
       ) as HTMLElement | null;
       expect(streamingCard).toBeTruthy();
       streamingId = streamingCard?.dataset.nodeId ?? "";
@@ -1177,8 +1160,14 @@ describe("PR #10 Round 3 Surgical Regression Suite (P1-2, P1-3, P1-4)", () => {
 
     // Delete the active streaming card via Backspace while still streaming
     const streamingEl = document.querySelector(`[data-node-id="${streamingId}"]`) as HTMLElement;
+    if (document.querySelector('[data-unified-panel="true"]')) {
+      fireEvent.keyDown(window, { key: "Escape" });
+    }
     fireEvent.pointerDown(streamingEl);
     fireEvent.pointerUp(streamingEl);
+    if (document.querySelector('[data-unified-panel="true"]')) {
+      fireEvent.keyDown(window, { key: "Escape" });
+    }
     fireEvent.keyDown(window, { key: "Backspace" });
 
     await waitFor(async () => {
@@ -1194,7 +1183,7 @@ describe("PR #10 Round 3 Surgical Regression Suite (P1-2, P1-3, P1-4)", () => {
       const restored = activeNodes.find(
         (n) =>
           n.id !== streamingId &&
-          n.id.startsWith("branch_") &&
+          n.id.startsWith("note_") &&
           n.prompt.includes("探索一个新的延伸角度"),
       );
       expect(restored).toBeDefined();

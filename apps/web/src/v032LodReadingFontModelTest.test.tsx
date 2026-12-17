@@ -21,7 +21,60 @@ import {
 import { clampAtlasDocWidth, computeAtlasDocWidthBounds } from "./canvas/atlasLod.js";
 import { computeDownwardOverlapAvoidance } from "./canvas/placement.js";
 import { ModelSettingsContent } from "./components/ModelDrawer.js";
-import { ReadingPanel } from "./components/ReadingPanel.js";
+import { UnifiedRightPanel, type UnifiedRightPanelProps } from "./components/UnifiedRightPanel.js";
+
+function makePanelProps(
+  overrides: Partial<UnifiedRightPanelProps> & Pick<UnifiedRightPanelProps, "node">,
+): UnifiedRightPanelProps {
+  const noop = () => {};
+  return {
+    activeTab: "detail",
+    detailEditing: "none",
+    canvasEditingThisNode: false,
+    anchors: [],
+    contextCrossLinkNodes: [],
+    availableModels: [],
+    activeTableCell: null,
+    tableStreaming: false,
+    tableAiError: null,
+    lossyConversionHint: false,
+    hasPreviousAiVersion: false,
+    onSelectTab: noop,
+    onChangeDetailEditing: noop,
+    onSwitchFromCanvasToPanelEdit: noop,
+    onClose: noop,
+    onLocateCard: noop,
+    onEnterCanvasEdit: noop,
+    onToggleRoot: noop,
+    onConvertKind: noop,
+    onSwitchAiModel: noop,
+    onUpdateNote: noop,
+    onUpdateUserPrompt: noop,
+    onUpdateAiAnswer: noop,
+    onUpdateKeyPoints: noop,
+    onExtractKeyPoints: noop,
+    onAskAi: noop,
+    onAbortStream: noop,
+    onRetryAi: noop,
+    onForkWithModel: noop,
+    onRestorePreviousAiVersion: noop,
+    onDeleteAiAnswer: noop,
+    onSubmitFollowUp: noop,
+    onUpdateTable: noop,
+    onGenerateTableWithAi: noop,
+    onAbortTableStream: noop,
+    onUpdateTimelineHeader: noop,
+    onUpdateTimelineRange: noop,
+    onUpdateTimelineLane: noop,
+    onToggleTaskStatus: noop,
+    onAddTimelineTask: noop,
+    onJumpToNode: noop,
+    onHighlightEdge: noop,
+    onDeleteNode: noop,
+    ...overrides,
+  };
+}
+
 import { computeInitialWorkspaceCamera } from "./components/SpatialApp.js";
 import { canvasNodeToSyncInput } from "./persistence/spatialPersistence.js";
 
@@ -131,9 +184,9 @@ describe("ADHD-Brainstorm v0.3.2 — Ghost-Free LOD, ReadingPanel, 4-Step Font S
   });
 
   // =========================================================================
-  // Module 2: Right Reading Panel + 320px Card Caps
+  // Module 2: Fused UnifiedRightPanel + Card Caps
   // =========================================================================
-  it("opens ReadingPanel via AI expand & Space, keeps AI card collapsed with '阅读中 ›', switches cards smoothly, enforces mutual exclusion with RightInspectorSidebar, and handles 2-step Esc & blank-canvas close", async () => {
+  it("opens UnifiedRightPanel on single click & Space, keeps AI card face button-free, switches cards smoothly, syncs with canvas inline edit, and handles step-by-step Esc & blank-canvas close", async () => {
     const storage = new MemoryStorage({ clientId: "v032-reading-panel-flow" });
     render(
       <App initialWorkspaceId="ws-hub-0" storage={storage} fetchImpl={createOfflineFetch()} />,
@@ -145,91 +198,83 @@ describe("ADHD-Brainstorm v0.3.2 — Ghost-Free LOD, ReadingPanel, 4-Step Font S
     const cardB = document.querySelector<HTMLElement>('[data-node-id="B"]') as HTMLElement;
     expect(cardA && cardB).toBeTruthy();
 
-    // 1. Click "展开完整回答" on AI card A -> opens ReadingPanel, AI card stays collapsed on canvas with "阅读中 ›"
-    const expandA = Array.from(cardA.querySelectorAll("button")).find((b) =>
-      b.textContent?.includes("展开完整回答"),
-    );
-    expect(expandA).toBeTruthy();
-    fireEvent.click(expandA as HTMLButtonElement);
+    // 1. Single-click card A -> 0ms opens UnifiedRightPanel on Detail tab; canvas face has zero obsolete buttons
+    fireEvent.click(cardA);
 
     const panel = await waitFor(
-      () => document.querySelector<HTMLElement>('[data-reading-panel="true"]') as HTMLElement,
+      () => document.querySelector<HTMLElement>('[data-unified-panel="true"]') as HTMLElement,
     );
-    expect(panel.getAttribute("data-reading-node-id")).toBe("A");
-    expect(cardA.classList.contains("is-reading")).toBe(true);
-    expect(cardA.textContent).toContain("阅读中 ›");
-    // Canvas AI card stays collapsed (no inline full markdown prose paragraph on canvas)
+    expect(panel.getAttribute("data-panel-node-id")).toBe("A");
+    expect(cardA.classList.contains("is-selected")).toBe(true);
     expect(cardA.querySelector(".card__body")).toBeNull();
-    // Bottom-right Settings gear button is hidden while ReadingPanel is open; SyncStatusIndicator shifts left
+    // Bottom-right Settings gear button is hidden while UnifiedRightPanel is open; SyncStatusIndicator shifts left
     expect(screen.queryByRole("button", { name: "设置" })).toBeNull();
     expect(document.querySelector(".hud--sync")?.classList.contains("is-reading-open")).toBe(true);
 
-    // 2. Click expand on card B while ReadingPanel is open -> switches content smoothly without closing
-    const expandB = Array.from(cardB.querySelectorAll("button")).find((b) =>
-      b.textContent?.includes("展开完整回答"),
-    );
-    fireEvent.click(expandB as HTMLButtonElement);
+    // 2. Click card B while UnifiedRightPanel is open -> switches content smoothly without closing
+    fireEvent.click(cardB);
     await waitFor(() => {
-      expect(panel.getAttribute("data-reading-node-id")).toBe("B");
+      expect(panel.getAttribute("data-panel-node-id")).toBe("B");
     });
-    expect(cardA.classList.contains("is-reading")).toBe(false);
-    expect(cardB.classList.contains("is-reading")).toBe(true);
 
-    // 3. 2-step Escape: if active text selection is inside ReadingPanel, 1st Esc clears selection ONLY, 2nd Esc closes panel (NEVER exits workspace!)
-    const readingBody = panel.querySelector<HTMLElement>(".reading-panel__body") as HTMLElement;
+    // 3. 2-step Escape: if active text selection is inside UnifiedRightPanel, 1st Esc clears selection ONLY, 2nd Esc closes panel (NEVER exits workspace!)
+    const readingBody = panel.querySelector<HTMLElement>(".unified-panel__body") as HTMLElement;
     const sel = mockBrowserSelection(readingBody, "时序差分");
     fireEvent.keyDown(window, { key: "Escape" });
     expect(sel.removeAllRanges).toHaveBeenCalledTimes(1);
-    expect(document.querySelector('[data-reading-panel="true"]')).toBeTruthy();
+    expect(document.querySelector('[data-unified-panel="true"]')).toBeTruthy();
     expect(document.querySelector('[data-view-mode="workspace"]')).toBeTruthy();
 
     fireEvent.keyDown(window, { key: "Escape" });
     await waitFor(() => {
-      expect(document.querySelector('[data-reading-panel="true"]')).toBeNull();
+      expect(document.querySelector('[data-unified-panel="true"]')).toBeNull();
     });
     expect(document.querySelector('[data-view-mode="workspace"]')).toBeTruthy();
 
-    // 4. Space shortcut opens ReadingPanel for currently selected card
+    // 4. Space shortcut toggles UnifiedRightPanel for currently selected card
     fireEvent.pointerDown(cardA);
     fireEvent.pointerUp(cardA);
+    await waitFor(() => {
+      expect(
+        document
+          .querySelector<HTMLElement>('[data-unified-panel="true"]')
+          ?.getAttribute("data-panel-node-id"),
+      ).toBe("A");
+    });
+    fireEvent.keyDown(window, { key: " " });
+    await waitFor(() => {
+      expect(document.querySelector('[data-unified-panel="true"]')).toBeNull();
+    });
     fireEvent.keyDown(window, { key: " " });
     await waitFor(() => {
       expect(
         document
-          .querySelector<HTMLElement>('[data-reading-panel="true"]')
-          ?.getAttribute("data-reading-node-id"),
+          .querySelector<HTMLElement>('[data-unified-panel="true"]')
+          ?.getAttribute("data-panel-node-id"),
       ).toBe("A");
     });
 
-    // 5. Mutual exclusion: double-clicking card D enters edit mode -> immediately closes ReadingPanel & opens RightInspectorSidebar; exiting edit does NOT auto-reopen ReadingPanel
+    // 5. Double-clicking card D while panel is open enters canvas inline edit and keeps UnifiedRightPanel open with live preview banner
     const cardD = document.querySelector<HTMLElement>('[data-node-id="D"]') as HTMLElement;
     fireEvent.doubleClick(cardD);
     await waitFor(() => {
-      expect(document.querySelector('[data-reading-panel="true"]')).toBeNull();
-      expect(document.querySelector('[data-right-inspector="true"]')).toBeTruthy();
+      expect(cardD.getAttribute("data-editing")).toBe("true");
+      expect(document.querySelector('[data-canvas-editing-banner="true"]')).toBeTruthy();
     });
     fireEvent.keyDown(window, { key: "Escape" });
     await waitFor(() => {
-      expect(document.querySelector('[data-right-inspector="true"]')).toBeNull();
+      expect(cardD.getAttribute("data-editing")).toBe("false");
     });
-    expect(document.querySelector('[data-reading-panel="true"]')).toBeNull();
 
-    // 6. Clicking blank canvas closes ReadingPanel
-    const expandAAgain = Array.from(cardA.querySelectorAll("button")).find((b) =>
-      b.textContent?.includes("展开完整回答"),
-    );
-    fireEvent.click(expandAAgain as HTMLButtonElement);
-    await waitFor(() => {
-      expect(document.querySelector('[data-reading-panel="true"]')).toBeTruthy();
-    });
+    // 6. Clicking blank canvas closes UnifiedRightPanel
     const wsLayer = document.querySelector<HTMLElement>(".workspace-layer") as HTMLElement;
     fireEvent.pointerDown(wsLayer, { clientX: 20, clientY: 20, button: 0 });
     await waitFor(() => {
-      expect(document.querySelector('[data-reading-panel="true"]')).toBeNull();
+      expect(document.querySelector('[data-unified-panel="true"]')).toBeNull();
     });
   });
 
-  it("isolates wheel/pinch scrolling inside ReadingPanel, supports text-selection follow-up keeping panel open + anchor underline, and supports footer Cmd/Ctrl+Enter follow-up", async () => {
+  it("isolates wheel/pinch scrolling inside UnifiedRightPanel, supports text-selection follow-up keeping panel open + anchor underline, and supports footer Cmd/Ctrl+Enter follow-up", async () => {
     const storage = new MemoryStorage({ clientId: "v032-reading-panel-actions" });
     render(
       <App initialWorkspaceId="ws-hub-0" storage={storage} fetchImpl={createOfflineFetch()} />,
@@ -242,17 +287,14 @@ describe("ADHD-Brainstorm v0.3.2 — Ghost-Free LOD, ReadingPanel, 4-Step Font S
       ".workspace-layer .world-container",
     ) as HTMLElement;
 
-    const expandA = Array.from(cardA.querySelectorAll("button")).find((b) =>
-      b.textContent?.includes("展开完整回答"),
-    );
-    fireEvent.click(expandA as HTMLButtonElement);
+    fireEvent.click(cardA);
 
     const panel = await waitFor(
-      () => document.querySelector<HTMLElement>('[data-reading-panel="true"]') as HTMLElement,
+      () => document.querySelector<HTMLElement>('[data-unified-panel="true"]') as HTMLElement,
     );
-    const bodyEl = panel.querySelector<HTMLElement>(".reading-panel__body") as HTMLElement;
+    const bodyEl = panel.querySelector<HTMLElement>(".unified-panel__body") as HTMLElement;
 
-    // 1. Pinch-wheel inside ReadingPanel prevents browser zoom without zooming the canvas world!
+    // 1. Pinch-wheel inside UnifiedRightPanel prevents browser zoom without zooming the canvas world!
     await new Promise((r) => setTimeout(r, 80));
     const transformBefore = worldEl.style.transform;
     const pinchEvent = new WheelEvent("wheel", {
@@ -266,9 +308,9 @@ describe("ADHD-Brainstorm v0.3.2 — Ghost-Free LOD, ReadingPanel, 4-Step Font S
     await new Promise((r) => setTimeout(r, 40));
     expect(worldEl.style.transform).toBe(transformBefore);
 
-    // 2. Text selection inside ReadingPanel triggers SelectionFloatingBar -> "追问分支" spawns child card, keeps ReadingPanel open, and renders dotted anchor underline!
-    const aiCountBefore = document.querySelectorAll('[data-node-kind="ai_branch"]').length;
-    const paragraph = bodyEl.querySelector("p") as HTMLElement;
+    // 2. Text selection inside UnifiedRightPanel triggers SelectionFloatingBar -> "追问分支" spawns child note card, keeps panel open, and renders dotted anchor underline!
+    const noteCountBefore = document.querySelectorAll(".card--note").length;
+    const paragraph = bodyEl.querySelector('[data-reading-body="true"] p') as HTMLElement;
     expect(paragraph).toBeTruthy();
     mockBrowserSelection(paragraph, "启动阈值");
     fireEvent.mouseUp(paragraph);
@@ -277,33 +319,26 @@ describe("ADHD-Brainstorm v0.3.2 — Ghost-Free LOD, ReadingPanel, 4-Step Font S
     fireEvent.click(branchBtn);
 
     await waitFor(() => {
-      expect(document.querySelectorAll('[data-node-kind="ai_branch"]').length).toBe(
-        aiCountBefore + 1,
-      );
-      // ReadingPanel remains open and immediately shows anchor underline on the newly branched quote
-      expect(document.querySelector('[data-reading-panel="true"]')).toBeTruthy();
+      expect(document.querySelectorAll(".card--note").length).toBe(noteCountBefore + 1);
+      expect(document.querySelector('[data-unified-panel="true"]')).toBeTruthy();
       expect(bodyEl.querySelectorAll("[data-anchor-to]").length).toBeGreaterThanOrEqual(2);
     });
 
-    // 3. Footer Cmd/Ctrl+Enter spawns a child follow-up AI card (while IME composing is ignored)
-    const countBeforeFooter = document.querySelectorAll('[data-node-kind="ai_branch"]').length;
+    // 3. Footer Cmd/Ctrl+Enter spawns a child follow-up note card (while IME composing is ignored)
+    const countBeforeFooter = document.querySelectorAll(".card--note").length;
     const footerInput = within(panel).getByRole("textbox", { name: "追问输入框" });
     fireEvent.change(footerInput, { target: { value: "能否举一个工作场景的例子？" } });
     // IME composition Enter MUST NOT submit
     fireEvent.keyDown(footerInput, { key: "Enter", metaKey: true, isComposing: true });
-    expect(document.querySelectorAll('[data-node-kind="ai_branch"]').length).toBe(
-      countBeforeFooter,
-    );
+    expect(document.querySelectorAll(".card--note").length).toBe(countBeforeFooter);
     // Real Cmd+Enter submits cleanly
     fireEvent.keyDown(footerInput, { key: "Enter", metaKey: true });
     await waitFor(() => {
-      expect(document.querySelectorAll('[data-node-kind="ai_branch"]').length).toBe(
-        countBeforeFooter + 1,
-      );
+      expect(document.querySelectorAll(".card--note").length).toBe(countBeforeFooter + 1);
     });
   });
 
-  it("caps long NoteCard, TableCard (>8 rows), and TimelineTaskCard (>8 items) on canvas with '继续阅读' opening ReadingPanel", async () => {
+  it("caps long NoteCard, TableCard (>8 rows), and TimelineTaskCard (>8 items) on canvas with fade only and opens full content on click in UnifiedRightPanel", async () => {
     const storage = new MemoryStorage({ clientId: "v032-card-caps" });
     await storage.putEntity(
       "workspaces",
@@ -386,46 +421,37 @@ describe("ADHD-Brainstorm v0.3.2 — Ghost-Free LOD, ReadingPanel, 4-Step Font S
     ) as HTMLElement;
     const tlEl = document.querySelector<HTMLElement>('[data-node-id="cap-tl"]') as HTMLElement;
 
-    // 1. Long Note shows "继续阅读 · N 字" and opens ReadingPanel
-    const noteMoreBtn = Array.from(noteEl.querySelectorAll("button")).find((b) =>
-      b.textContent?.includes("继续阅读"),
-    );
-    expect(noteMoreBtn).toBeTruthy();
-    fireEvent.click(noteMoreBtn as HTMLButtonElement);
+    // 1. Long Note shows bottom fade with NO "继续阅读" button, and clicking card opens UnifiedRightPanel
+    expect(noteEl.textContent).not.toContain("继续阅读");
+    fireEvent.click(noteEl);
     await waitFor(() => {
-      const panel = document.querySelector<HTMLElement>('[data-reading-panel="true"]');
-      expect(panel?.getAttribute("data-reading-node-id")).toBe("cap-note");
+      const panel = document.querySelector<HTMLElement>('[data-unified-panel="true"]');
+      expect(panel?.getAttribute("data-panel-node-id")).toBe("cap-note");
       expect(panel?.textContent).toContain("第 18 段详细记录内容");
     });
 
-    // 2. Table (>8 rows) renders only 8 rows on canvas + "继续阅读 · 共 10 行" -> ReadingPanel shows all 10 rows
+    // 2. Table (>8 rows) renders only 8 rows on canvas -> clicking opens UnifiedRightPanel with all 10 rows
     expect(tableEl.querySelectorAll("tbody tr")).toHaveLength(8);
-    const tableMoreBtn = Array.from(tableEl.querySelectorAll("button")).find((b) =>
-      b.textContent?.includes("继续阅读 · 共 10 行"),
-    );
-    expect(tableMoreBtn).toBeTruthy();
-    fireEvent.click(tableMoreBtn as HTMLButtonElement);
+    expect(tableEl.textContent).not.toContain("继续阅读");
+    fireEvent.click(tableEl);
     await waitFor(() => {
-      const panel = document.querySelector<HTMLElement>('[data-reading-panel="true"]');
-      expect(panel?.getAttribute("data-reading-node-id")).toBe("cap-table");
+      const panel = document.querySelector<HTMLElement>('[data-unified-panel="true"]');
+      expect(panel?.getAttribute("data-panel-node-id")).toBe("cap-table");
       expect(panel?.querySelectorAll("tbody tr")).toHaveLength(10);
     });
 
-    // 3. Timeline (>8 items) renders only 8 items on canvas + "继续阅读 · 共 10 项" -> ReadingPanel shows all 10 items
+    // 3. Timeline (>8 items) renders only 8 items on canvas -> clicking opens UnifiedRightPanel with all 10 items
     expect(tlEl.querySelectorAll(".timeline__row-group")).toHaveLength(8);
-    const tlMoreBtn = Array.from(tlEl.querySelectorAll("button")).find((b) =>
-      b.textContent?.includes("继续阅读 · 共 10 项"),
-    );
-    expect(tlMoreBtn).toBeTruthy();
-    fireEvent.click(tlMoreBtn as HTMLButtonElement);
+    expect(tlEl.textContent).not.toContain("继续阅读");
+    fireEvent.click(tlEl);
     await waitFor(() => {
-      const panel = document.querySelector<HTMLElement>('[data-reading-panel="true"]');
-      expect(panel?.getAttribute("data-reading-node-id")).toBe("cap-tl");
+      const panel = document.querySelector<HTMLElement>('[data-unified-panel="true"]');
+      expect(panel?.getAttribute("data-panel-node-id")).toBe("cap-tl");
       expect(panel?.querySelectorAll("[data-reading-task-id]")).toHaveLength(10);
     });
   });
 
-  it("auto-scrolls ReadingPanel during streaming only when near bottom (<= 24px) and pauses when user scrolls up", () => {
+  it("auto-scrolls UnifiedRightPanel during streaming only when near bottom (<= 24px) and pauses when user scrolls up", () => {
     const baseNode = createAiBranchNode({
       id: "stream-1",
       workspaceId: "ws-1",
@@ -440,23 +466,9 @@ describe("ADHD-Brainstorm v0.3.2 — Ghost-Free LOD, ReadingPanel, 4-Step Font S
         timestampLabel: "生成中",
       },
     });
-    const noop = () => {};
-    const { rerender } = render(
-      <ReadingPanel
-        node={baseNode}
-        anchors={[]}
-        onClose={noop}
-        onLocateCard={noop}
-        onEnterEdit={noop}
-        onToggleRoot={noop}
-        onDeleteNode={noop}
-        onJumpToNode={noop}
-        onHighlightEdge={noop}
-        onSubmitFollowUp={noop}
-      />,
-    );
+    const { rerender } = render(<UnifiedRightPanel {...makePanelProps({ node: baseNode })} />);
 
-    const body = document.querySelector<HTMLElement>(".reading-panel__body") as HTMLElement;
+    const body = document.querySelector<HTMLElement>(".unified-panel__body") as HTMLElement;
     let currentScrollHeight = 600;
     Object.defineProperty(body, "clientHeight", { configurable: true, get: () => 300 });
     Object.defineProperty(body, "scrollHeight", {
@@ -469,17 +481,10 @@ describe("ADHD-Brainstorm v0.3.2 — Ghost-Free LOD, ReadingPanel, 4-Step Font S
     fireEvent.scroll(body);
     currentScrollHeight = 820;
     rerender(
-      <ReadingPanel
-        node={{ ...baseNode, content: "第一段输出\n\n第二段增量输出" }}
-        anchors={[]}
-        onClose={noop}
-        onLocateCard={noop}
-        onEnterEdit={noop}
-        onToggleRoot={noop}
-        onDeleteNode={noop}
-        onJumpToNode={noop}
-        onHighlightEdge={noop}
-        onSubmitFollowUp={noop}
+      <UnifiedRightPanel
+        {...makePanelProps({
+          node: { ...baseNode, content: "第一段输出\n\n第二段增量输出" },
+        })}
       />,
     );
     expect(body.scrollTop).toBe(820);
@@ -489,17 +494,10 @@ describe("ADHD-Brainstorm v0.3.2 — Ghost-Free LOD, ReadingPanel, 4-Step Font S
     fireEvent.scroll(body);
     currentScrollHeight = 1050;
     rerender(
-      <ReadingPanel
-        node={{ ...baseNode, content: "第一段输出\n\n第二段增量输出\n\n第三段增量输出" }}
-        anchors={[]}
-        onClose={noop}
-        onLocateCard={noop}
-        onEnterEdit={noop}
-        onToggleRoot={noop}
-        onDeleteNode={noop}
-        onJumpToNode={noop}
-        onHighlightEdge={noop}
-        onSubmitFollowUp={noop}
+      <UnifiedRightPanel
+        {...makePanelProps({
+          node: { ...baseNode, content: "第一段输出\n\n第二段增量输出\n\n第三段增量输出" },
+        })}
       />,
     );
     expect(body.scrollTop).toBe(100);

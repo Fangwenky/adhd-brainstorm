@@ -1,4 +1,9 @@
-import type { CanvasNodeKind } from "@adhd-brainstorm/shared";
+import {
+  type CanvasNodeKind,
+  isNoteLikeKind,
+  USER_VISIBLE_NODE_KINDS,
+  type UserVisibleNodeKind,
+} from "@adhd-brainstorm/shared";
 
 export type CardGlyphKind = CanvasNodeKind | "workspace";
 
@@ -11,28 +16,33 @@ export const CARD_KIND_META: Readonly<
     }
   >
 > = {
-  ai_branch: { label: "AI 问答", shortLabel: "AI" },
+  ai_branch: { label: "笔记", shortLabel: "笔记" },
   note: { label: "笔记", shortLabel: "笔记" },
   table: { label: "表格", shortLabel: "表格" },
   timeline_task: { label: "时间线", shortLabel: "时间线" },
 };
 
-export const ORDERED_CARD_KINDS: readonly CanvasNodeKind[] = [
-  "ai_branch",
-  "note",
-  "table",
-  "timeline_task",
-];
+/** v0.4: Strictly 3 user-visible card kinds (AI is a capability on `note`). */
+export const ORDERED_CARD_KINDS: readonly UserVisibleNodeKind[] = USER_VISIBLE_NODE_KINDS;
 
 export function CardKindGlyph({
   kind,
+  hasAiAnswer,
+  streaming = false,
   size = 11,
   className,
 }: {
   readonly kind: CardGlyphKind;
+  readonly hasAiAnswer?: boolean;
+  readonly streaming?: boolean;
   readonly size?: number;
   readonly className?: string;
 }) {
+  const isNoteLike = kind !== "workspace" && isNoteLikeKind(kind);
+  const showAiDot = isNoteLike && (hasAiAnswer ?? kind === "ai_branch");
+  const variant =
+    kind === "workspace" ? "workspace" : isNoteLike ? (showAiDot ? "note-ai" : "note") : kind;
+
   return (
     <svg
       className={className ? `kind-glyph ${className}` : "kind-glyph"}
@@ -40,11 +50,22 @@ export function CardKindGlyph({
       width={size}
       height={size}
       aria-hidden="true"
+      data-glyph-variant={variant}
+      data-glyph-streaming={streaming ? "true" : "false"}
     >
-      {kind === "ai_branch" ? (
-        <circle cx="5" cy="5" r="3.6" fill="currentColor" />
-      ) : kind === "note" ? (
-        <circle cx="5" cy="5" r="3.1" fill="none" stroke="currentColor" strokeWidth="1.4" />
+      {isNoteLike ? (
+        <>
+          <circle cx="5" cy="5" r="3.3" fill="none" stroke="currentColor" strokeWidth="1.5" />
+          {showAiDot ? (
+            <circle
+              cx="5"
+              cy="5"
+              r="1.26"
+              fill="currentColor"
+              className={streaming ? "kind-glyph__ai-dot is-streaming" : "kind-glyph__ai-dot"}
+            />
+          ) : null}
+        </>
       ) : kind === "table" ? (
         <>
           <rect

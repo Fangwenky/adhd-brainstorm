@@ -159,34 +159,34 @@ describe("PR #14 Round 3 Regressions: 3 Surgical P1 + Lightweight P2", () => {
       input,
       options,
     ) => {
-      if (!gatedOnce && entity === "nodes" && input.id.startsWith("branch_")) {
+      if (!gatedOnce && entity === "nodes" && input.id.startsWith("note_")) {
         gatedOnce = true;
         await spawnGate.promise;
       }
       return origPutEntity(entity, input, options);
     }) as typeof storage.putEntity);
 
-    // Spawn a child AI branch from parent A (creates structural branch edge A -> child)
+    // Spawn a child AI follow-up card from parent A via UnifiedRightPanel bottom composer (creates structural branch edge A -> child)
     const cardA = document.querySelector<HTMLElement>('[data-node-id="A"]') as HTMLElement;
-    fireEvent.click(within(cardA).getByRole("button", { name: "追问" }));
-    const followUpInput = within(cardA).getByRole("textbox");
+    fireEvent.click(cardA);
+    const followUpInput = screen.getByLabelText("追问输入框") as HTMLTextAreaElement;
     fireEvent.change(followUpInput, { target: { value: "立即转换分支保留连线测试" } });
-    fireEvent.click(within(cardA).getByRole("button", { name: "发送" }));
+    fireEvent.click(document.querySelector('[data-followup-send-btn="true"]') as HTMLButtonElement);
 
     const childCard = await waitFor(() => {
-      const el = document.querySelector<HTMLElement>('[data-node-id^="branch_"]');
+      const el = document.querySelector<HTMLElement>('[data-node-id^="note_"]');
       expect(el).toBeTruthy();
       return el as HTMLElement;
     });
     const childNodeId = childCard.getAttribute("data-node-id") as string;
 
-    // Immediately convert child branch to Note while spawn persist is still pending
+    // Immediately convert child note to Table while spawn persist is still pending
     // (this bumps `streamGenerationByNodeIdRef` for `childNodeId`!).
-    fireEvent.doubleClick(childCard);
-    const inspector = await waitFor(
-      () => document.querySelector<HTMLElement>("[data-right-inspector='true']") as HTMLElement,
+    const panel = await waitFor(
+      () => document.querySelector<HTMLElement>('[data-unified-panel="true"]') as HTMLElement,
     );
-    fireEvent.click(within(inspector).getByRole("button", { name: /笔记/ }));
+    fireEvent.click(within(panel).getByRole("tab", { name: "样式" }));
+    fireEvent.click(within(panel).getByRole("button", { name: /表格/ }));
 
     // Release the spawn gate and let the persistence queue drain
     spawnGate.resolve();
@@ -194,7 +194,7 @@ describe("PR #14 Round 3 Regressions: 3 Surgical P1 + Lightweight P2", () => {
 
     await waitFor(async () => {
       const storedNode = await storage.getEntity("nodes", childNodeId);
-      expect(storedNode?.kind).toBe("note");
+      expect(storedNode?.kind).toBe("table");
 
       const workspaceEdges = await storage.listEntities("edges", { workspaceId: "ws-hub-0" });
       const branchEdge = workspaceEdges.find(
@@ -261,23 +261,23 @@ describe("PR #14 Round 3 Regressions: 3 Surgical P1 + Lightweight P2", () => {
     }) as typeof storage.putEntity);
 
     const cardA = document.querySelector<HTMLElement>('[data-node-id="A"]') as HTMLElement;
-    fireEvent.click(within(cardA).getByRole("button", { name: "追问" }));
-    fireEvent.change(within(cardA).getByRole("textbox"), { target: { value: "兜底写入测试" } });
-    fireEvent.click(within(cardA).getByRole("button", { name: "发送" }));
+    fireEvent.click(cardA);
+    fireEvent.change(screen.getByLabelText("追问输入框"), { target: { value: "兜底写入测试" } });
+    fireEvent.click(document.querySelector('[data-followup-send-btn="true"]') as HTMLButtonElement);
 
     const childCard = await waitFor(() => {
-      const el = document.querySelector<HTMLElement>('[data-node-id^="branch_"]');
+      const el = document.querySelector<HTMLElement>('[data-node-id^="note_"]');
       expect(el).toBeTruthy();
       return el as HTMLElement;
     });
     const childNodeId = childCard.getAttribute("data-node-id") as string;
 
-    // Convert to Note -> triggers flushDeferredBranchEdgesInStorage when latestEdge === null!
-    fireEvent.doubleClick(childCard);
-    const inspector = await waitFor(
-      () => document.querySelector<HTMLElement>("[data-right-inspector='true']") as HTMLElement,
+    // Convert to Table -> triggers flushDeferredBranchEdgesInStorage when latestEdge === null!
+    const panel = await waitFor(
+      () => document.querySelector<HTMLElement>('[data-unified-panel="true"]') as HTMLElement,
     );
-    fireEvent.click(within(inspector).getByRole("button", { name: /笔记/ }));
+    fireEvent.click(within(panel).getByRole("tab", { name: "样式" }));
+    fireEvent.click(within(panel).getByRole("button", { name: /表格/ }));
 
     await waitFor(async () => {
       const outbox = await storage.listOutbox();
@@ -320,11 +320,13 @@ describe("PR #14 Round 3 Regressions: 3 Surgical P1 + Lightweight P2", () => {
       expect(document.querySelector('[data-node-id="A"]')).toBeTruthy();
     });
 
-    // Spawn a child AI branch and wait for stream to start (node & branch edge exist at seq=0, not in outbox)
+    // Spawn a child AI follow-up card and wait for stream to start (node & branch edge exist at seq=0, not in outbox)
     const cardA = document.querySelector<HTMLElement>('[data-node-id="A"]') as HTMLElement;
-    fireEvent.click(within(cardA).getByRole("button", { name: "追问" }));
-    fireEvent.change(within(cardA).getByRole("textbox"), { target: { value: "撤销转换冲洗连线" } });
-    fireEvent.click(within(cardA).getByRole("button", { name: "发送" }));
+    fireEvent.click(cardA);
+    fireEvent.change(screen.getByLabelText("追问输入框"), {
+      target: { value: "撤销转换冲洗连线" },
+    });
+    fireEvent.click(document.querySelector('[data-followup-send-btn="true"]') as HTMLButtonElement);
 
     await waitFor(() => {
       expect(activeSse).not.toBeNull();
@@ -335,7 +337,7 @@ describe("PR #14 Round 3 Regressions: 3 Surgical P1 + Lightweight P2", () => {
 
     const streamingCard = await waitFor(() => {
       const el = document.querySelector<HTMLElement>(
-        '[data-node-kind="ai_branch"][data-ai-status="streaming"]',
+        '[data-node-kind="note"][data-ai-status="streaming"]',
       );
       expect(el).toBeTruthy();
       return el as HTMLElement;
@@ -352,15 +354,12 @@ describe("PR #14 Round 3 Regressions: 3 Surgical P1 + Lightweight P2", () => {
       ),
     ).toBe(false);
 
-    // Open inspector, convert to Note, and IMMEDIATELY press Cmd+Z before the convert persist completes!
-    // The convert persist bails on generation mismatch, so handleUndoAction(type: "convert") is the ONLY
-    // persistence callback that writes the restored node — and MUST flush deferred branch edges!
-    fireEvent.doubleClick(streamingCard);
-    const inspector = await waitFor(
-      () => document.querySelector<HTMLElement>("[data-right-inspector='true']") as HTMLElement,
+    // Switch UnifiedRightPanel to Settings tab, convert to Table, and IMMEDIATELY trigger convert undo!
+    const panel = await waitFor(
+      () => document.querySelector<HTMLElement>('[data-unified-panel="true"]') as HTMLElement,
     );
-    fireEvent.click(within(inspector).getByRole("button", { name: /笔记/ }));
-    // Exit edit mode (or click undo pill directly) and trigger immediate convert undo!
+    fireEvent.click(within(panel).getByRole("tab", { name: "样式" }));
+    fireEvent.click(within(panel).getByRole("button", { name: /表格/ }));
     const undoBtn = await waitFor(() => {
       const btn = document.querySelector<HTMLButtonElement>('[data-undo-type="convert"]');
       expect(btn).toBeTruthy();
@@ -370,7 +369,7 @@ describe("PR #14 Round 3 Regressions: 3 Surgical P1 + Lightweight P2", () => {
 
     await waitFor(async () => {
       const restored = await storage.getEntity("nodes", childNodeId);
-      expect(restored?.kind).toBe("ai_branch");
+      expect(restored?.kind).toBe("note");
 
       const outbox = await storage.listOutbox();
       const nodeEntry = outbox.find((o) => o.entity === "nodes" && o.id === childNodeId);
@@ -561,11 +560,11 @@ describe("PR #14 Round 3 Regressions: 3 Surgical P1 + Lightweight P2", () => {
       expect(document.querySelector('[data-node-id="A"]')).toBeTruthy();
     });
 
-    // Spawn a real-stream AI branch and push one chunk so it is actively streaming
+    // Spawn a real-stream AI follow-up card and push one chunk so it is actively streaming
     const cardA = document.querySelector<HTMLElement>('[data-node-id="A"]') as HTMLElement;
-    fireEvent.click(within(cardA).getByRole("button", { name: "追问" }));
-    fireEvent.change(within(cardA).getByRole("textbox"), { target: { value: "流式拖拽测试" } });
-    fireEvent.click(within(cardA).getByRole("button", { name: "发送" }));
+    fireEvent.click(cardA);
+    fireEvent.change(screen.getByLabelText("追问输入框"), { target: { value: "流式拖拽测试" } });
+    fireEvent.click(document.querySelector('[data-followup-send-btn="true"]') as HTMLButtonElement);
 
     await waitFor(() => {
       expect(activeSse).not.toBeNull();
@@ -576,7 +575,7 @@ describe("PR #14 Round 3 Regressions: 3 Surgical P1 + Lightweight P2", () => {
 
     const streamingCard = await waitFor(() => {
       const el = document.querySelector<HTMLElement>(
-        '[data-node-kind="ai_branch"][data-ai-status="streaming"]',
+        '[data-node-kind="note"][data-ai-status="streaming"]',
       );
       expect(el).toBeTruthy();
       return el as HTMLElement;
@@ -585,9 +584,16 @@ describe("PR #14 Round 3 Regressions: 3 Surgical P1 + Lightweight P2", () => {
     const beforeRec = await storage.getEntity("nodes", streamingNodeId);
     const initialX = beforeRec?.x ?? 0;
 
+    // Close UnifiedRightPanel so ArrowRight nudges the selected streaming card
+    if (document.querySelector('[data-unified-panel="true"]')) {
+      fireEvent.keyDown(window, { key: "Escape" });
+    }
     // 1. Select the streaming card and nudge it via ArrowRight
     fireEvent.pointerDown(streamingCard, { button: 0, clientX: 200, clientY: 200, pointerId: 1 });
     fireEvent.pointerUp(streamingCard, { button: 0, clientX: 200, clientY: 200, pointerId: 1 });
+    if (document.querySelector('[data-unified-panel="true"]')) {
+      fireEvent.keyDown(window, { key: "Escape" });
+    }
     fireEvent.keyDown(window, { key: "ArrowRight" });
 
     // 2. Drag the streaming card by header

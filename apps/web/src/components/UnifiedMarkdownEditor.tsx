@@ -7,7 +7,9 @@ import {
   useRef,
   useState,
 } from "react";
-import type { Cm6MountedEditor, Cm6SelectionRange } from "./cm6EditorLoader.js";
+import type { Cm6AnchorSpan, Cm6MountedEditor, Cm6SelectionRange } from "./cm6EditorLoader.js";
+
+export type { Cm6AnchorSpan } from "./cm6EditorLoader.js";
 
 type Cm6LoaderModule = typeof import("./cm6EditorLoader.js");
 
@@ -46,26 +48,87 @@ function isImeComposingKeyEvent(e: {
   );
 }
 
+/**
+ * Pure UTF-16 anchor offset remapping used when editing inside the fallback `<textarea>`
+ * (e.g., before async CM6 resolves or in JSDOM tests), mirroring CM6 `ChangeSet.mapPos`.
+ */
+export function remapAnchorSpansOnTextEdit(
+  prevDoc: string,
+  nextDoc: string,
+  spans: readonly Cm6AnchorSpan[],
+): readonly Cm6AnchorSpan[] {
+  if (spans.length === 0 || prevDoc === nextDoc) {
+    return spans;
+  }
+  const minLen = Math.min(prevDoc.length, nextDoc.length);
+  let prefix = 0;
+  while (prefix < minLen && prevDoc.charCodeAt(prefix) === nextDoc.charCodeAt(prefix)) {
+    prefix += 1;
+  }
+  let suffix = 0;
+  while (
+    suffix < minLen - prefix &&
+    prevDoc.charCodeAt(prevDoc.length - 1 - suffix) ===
+      nextDoc.charCodeAt(nextDoc.length - 1 - suffix)
+  ) {
+    suffix += 1;
+  }
+  const changeFrom = prefix;
+  const changeTo = prevDoc.length - suffix;
+  const insertedLen = nextDoc.length - prefix - suffix;
+  const delta = insertedLen - (changeTo - changeFrom);
+
+  const mapPos = (pos: number, assoc: 1 | -1): number => {
+    if (pos < changeFrom) return pos;
+    if (pos > changeTo) return pos + delta;
+    if (pos === changeFrom && changeFrom === changeTo) {
+      return assoc > 0 ? changeFrom + insertedLen : changeFrom;
+    }
+    if (pos === changeFrom) return changeFrom;
+    if (pos === changeTo) return changeFrom + insertedLen;
+    return assoc > 0 ? changeFrom + insertedLen : changeFrom;
+  };
+
+  const remapped: Cm6AnchorSpan[] = [];
+  for (const span of spans) {
+    const nextFrom = Math.max(0, Math.min(nextDoc.length, mapPos(span.from, 1)));
+    const nextTo = Math.max(0, Math.min(nextDoc.length, mapPos(span.to, -1)));
+    if (nextTo > nextFrom) {
+      remapped.push({
+        targetNodeId: span.targetNodeId,
+        from: nextFrom,
+        to: nextTo,
+      });
+    }
+  }
+  return remapped;
+}
+
 export interface UnifiedMarkdownEditorHandle {
   readonly getValue: () => string;
+  readonly getMappedAnchors: () => readonly Cm6AnchorSpan[];
   readonly flush: () => string;
   readonly focus: () => void;
 }
 
 export interface UnifiedMarkdownEditorProps {
   readonly value: string;
-  readonly onChange: (nextDoc: string) => void;
-  readonly onSaveAndExit?: (finalDoc: string) => void;
-  readonly onBlurDoc?: (finalDoc: string) => void;
+  readonly onChange: (nextDoc: string, mappedAnchors?: readonly Cm6AnchorSpan[]) => void;
+  readonly onSaveAndExit?: (finalDoc: string, mappedAnchors?: readonly Cm6AnchorSpan[]) => void;
+  readonly onBlurDoc?: (finalDoc: string, mappedAnchors?: readonly Cm6AnchorSpan[]) => void;
+  readonly onAskAi?: (currentDoc: string) => void;
   readonly onFocusChange?: (focused: boolean) => void;
   readonly ariaLabel: string;
   readonly placeholder?: string;
-  readonly variant?: "note" | "atlas" | "header";
+  readonly variant?: "note" | "atlas" | "header" | "panel";
+  readonly firstLineAsTitle?: boolean;
+  readonly initialAnchorSpans?: readonly Cm6AnchorSpan[];
   readonly debounceMs?: number;
   readonly disableTab?: boolean;
   readonly saveOnModEnter?: boolean;
   readonly autoFocus?: boolean;
   readonly initialClickCoords?: { readonly x: number; readonly y: number } | null;
+  readonly initialCaretOffset?: number | null;
   readonly className?: string;
   readonly disabled?: boolean;
   readonly editorHandleRef?: MutableRefObject<UnifiedMarkdownEditorHandle | null>;
@@ -74,28 +137,32 @@ export interface UnifiedMarkdownEditorProps {
 const DEFAULT_DEBOUNCE_MS = 300;
 
 /**
- * Single-zone first-line H1 Markdown editor (Designer §3.2):
+ * Single-zone first-line H1 Markdown editor (Designer §3.2 & v0.4 §3.3 / §5.2):
  * - Lazily imports CodeMirror 6 (`@codemirror/state`, `@codemirror/view`, `@codemirror/commands`)
  *   ONLY when mounted in edit mode (never in the initial bundle).
  * - Renders a seamlessly matched `<textarea>` while the async CM6 chunk loads or in JSDOM.
- * - Obeys all 7 anti-bug rules: single EditorView per edit session, external sync only when
+ * - Obeys all anti-bug rules: single EditorView per edit session, external sync only when
  *   unfocused, 300ms debounced storage emission with immediate flush on blur/exit, strict CJK IME
- *   composition guard, plain-text paste, and double-click caret placement via `posAtCoords`.
+ *   composition guard, top-priority `⌘J`/`Ctrl+J` binding, and live anchor offset remapping.
  */
 export function UnifiedMarkdownEditor({
   value,
   onChange,
   onSaveAndExit,
   onBlurDoc,
+  onAskAi,
   onFocusChange,
   ariaLabel,
   placeholder = "标题",
   variant = "note",
+  firstLineAsTitle = true,
+  initialAnchorSpans,
   debounceMs = DEFAULT_DEBOUNCE_MS,
   disableTab = false,
   saveOnModEnter = true,
   autoFocus = true,
   initialClickCoords = null,
+  initialCaretOffset = null,
   className = "",
   disabled = false,
   editorHandleRef,
@@ -108,6 +175,7 @@ export function UnifiedMarkdownEditor({
 
   const latestValueRef = useRef(value);
   const lastEmittedRef = useRef(value);
+  const latestAnchorsRef = useRef<readonly Cm6AnchorSpan[] | undefined>(initialAnchorSpans);
   const isFocusedRef = useRef(false);
   const isComposingRef = useRef(false);
   const pendingBlurAfterCompositionRef = useRef(false);
@@ -126,6 +194,8 @@ export function UnifiedMarkdownEditor({
   onSaveAndExitRef.current = onSaveAndExit;
   const onBlurDocRef = useRef(onBlurDoc);
   onBlurDocRef.current = onBlurDoc;
+  const onAskAiRef = useRef(onAskAi);
+  onAskAiRef.current = onAskAi;
   const onFocusChangeRef = useRef(onFocusChange);
   onFocusChangeRef.current = onFocusChange;
   const debounceMsRef = useRef(debounceMs);
@@ -135,7 +205,10 @@ export function UnifiedMarkdownEditor({
     ariaLabel,
     disableTab,
     saveOnModEnter,
+    firstLineAsTitle,
+    initialAnchorSpans,
     initialClickCoords,
+    initialCaretOffset,
     autoFocus,
   });
   mountOptionsRef.current = {
@@ -143,7 +216,10 @@ export function UnifiedMarkdownEditor({
     ariaLabel,
     disableTab,
     saveOnModEnter,
+    firstLineAsTitle,
+    initialAnchorSpans,
     initialClickCoords,
+    initialCaretOffset,
     autoFocus,
   };
 
@@ -154,22 +230,55 @@ export function UnifiedMarkdownEditor({
     }
   }, []);
 
+  const hasAnchorTrackingRef = useRef(initialAnchorSpans !== undefined);
+  hasAnchorTrackingRef.current = initialAnchorSpans !== undefined;
+
+  const invokeChange = useCallback((doc: string, anchors?: readonly Cm6AnchorSpan[]) => {
+    if (hasAnchorTrackingRef.current) {
+      onChangeRef.current(doc, anchors);
+    } else {
+      onChangeRef.current(doc);
+    }
+  }, []);
+
+  const invokeSaveAndExit = useCallback((doc: string, anchors?: readonly Cm6AnchorSpan[]) => {
+    if (hasAnchorTrackingRef.current) {
+      onSaveAndExitRef.current?.(doc, anchors);
+    } else {
+      onSaveAndExitRef.current?.(doc);
+    }
+  }, []);
+
+  const invokeBlurDoc = useCallback((doc: string, anchors?: readonly Cm6AnchorSpan[]) => {
+    if (hasAnchorTrackingRef.current) {
+      onBlurDocRef.current?.(doc, anchors);
+    } else {
+      onBlurDocRef.current?.(doc);
+    }
+  }, []);
+
   const emitNow = useCallback(
-    (doc: string) => {
+    (doc: string, mappedAnchors?: readonly Cm6AnchorSpan[]) => {
       clearDebounceTimer();
       latestValueRef.current = doc;
+      if (mappedAnchors !== undefined) {
+        latestAnchorsRef.current = mappedAnchors;
+      }
       if (dirtyPendingRef.current || doc !== lastEmittedRef.current) {
         dirtyPendingRef.current = false;
         lastEmittedRef.current = doc;
-        onChangeRef.current(doc);
+        invokeChange(doc, latestAnchorsRef.current);
       }
     },
-    [clearDebounceTimer],
+    [clearDebounceTimer, invokeChange],
   );
 
   const scheduleEmit = useCallback(
-    (doc: string, composing: boolean) => {
+    (doc: string, composing: boolean, mappedAnchors?: readonly Cm6AnchorSpan[]) => {
       latestValueRef.current = doc;
+      if (mappedAnchors !== undefined) {
+        latestAnchorsRef.current = mappedAnchors;
+      }
       dirtyPendingRef.current = true;
       if (composing || isComposingRef.current) {
         clearDebounceTimer();
@@ -178,13 +287,13 @@ export function UnifiedMarkdownEditor({
       // P1-1: Immediately emit the first non-empty edit on a freshly created blank card
       // so fast pointerdown exits (<300ms) never see a stale empty card and delete it.
       if (lastEmittedRef.current.trim().length === 0 && doc.trim().length > 0) {
-        emitNow(doc);
+        emitNow(doc, latestAnchorsRef.current);
         return;
       }
       const delay = debounceMsRef.current;
       clearDebounceTimer();
       if (delay <= 0) {
-        emitNow(doc);
+        emitNow(doc, latestAnchorsRef.current);
         return;
       }
       debounceTimerRef.current = setTimeout(() => {
@@ -192,7 +301,10 @@ export function UnifiedMarkdownEditor({
         if (isComposingRef.current || cm6Ref.current?.isComposing()) {
           return;
         }
-        emitNow(latestValueRef.current);
+        const liveAnchors = cm6Ref.current
+          ? cm6Ref.current.getMappedAnchors()
+          : latestAnchorsRef.current;
+        emitNow(latestValueRef.current, liveAnchors);
       }, delay);
     },
     [clearDebounceTimer, emitNow],
@@ -200,23 +312,32 @@ export function UnifiedMarkdownEditor({
 
   const flushAndGetDoc = useCallback((): string => {
     const currentDoc = cm6Ref.current ? cm6Ref.current.getDoc() : latestValueRef.current;
-    emitNow(currentDoc);
+    const currentAnchors = cm6Ref.current
+      ? cm6Ref.current.getMappedAnchors()
+      : latestAnchorsRef.current;
+    emitNow(currentDoc, currentAnchors);
     return currentDoc;
   }, [emitNow]);
 
   const handleSaveAndExitInternal = useCallback(
-    (explicitDoc?: string) => {
+    (explicitDoc?: string, explicitAnchors?: readonly Cm6AnchorSpan[]) => {
       const finalDoc =
         explicitDoc !== undefined
           ? explicitDoc
           : cm6Ref.current
             ? cm6Ref.current.getDoc()
             : latestValueRef.current;
-      emitNow(finalDoc);
+      const finalAnchors =
+        explicitAnchors !== undefined
+          ? explicitAnchors
+          : cm6Ref.current
+            ? cm6Ref.current.getMappedAnchors()
+            : latestAnchorsRef.current;
+      emitNow(finalDoc, finalAnchors);
       onFocusChangeRef.current?.(false);
-      onSaveAndExitRef.current?.(finalDoc);
+      invokeSaveAndExit(finalDoc, finalAnchors);
     },
-    [emitNow],
+    [emitNow, invokeSaveAndExit],
   );
 
   useEffect(() => {
@@ -225,6 +346,8 @@ export function UnifiedMarkdownEditor({
     }
     editorHandleRef.current = {
       getValue: () => (cm6Ref.current ? cm6Ref.current.getDoc() : latestValueRef.current),
+      getMappedAnchors: () =>
+        cm6Ref.current ? cm6Ref.current.getMappedAnchors() : (latestAnchorsRef.current ?? []),
       flush: flushAndGetDoc,
       focus: () => {
         if (cm6Ref.current) {
@@ -277,8 +400,15 @@ export function UnifiedMarkdownEditor({
       const el = textareaRef.current;
       if (el) {
         el.focus();
-        const firstNl = el.value.indexOf("\n");
-        const caretPos = firstNl === -1 ? el.value.length : firstNl;
+        let caretPos: number;
+        if (initialCaretOffset !== null && initialCaretOffset !== undefined) {
+          caretPos = Math.max(0, Math.min(el.value.length, initialCaretOffset));
+        } else if (!firstLineAsTitle) {
+          caretPos = el.value.length;
+        } else {
+          const firstNl = el.value.indexOf("\n");
+          caretPos = firstNl === -1 ? el.value.length : firstNl;
+        }
         try {
           el.setSelectionRange(caretPos, caretPos);
         } catch {
@@ -286,7 +416,7 @@ export function UnifiedMarkdownEditor({
         }
       }
     }
-  }, [autoFocus, cm6Ready, disabled]);
+  }, [autoFocus, cm6Ready, disabled, firstLineAsTitle, initialCaretOffset]);
 
   const mountResolvedCm6 = useCallback(
     (mod: Cm6LoaderModule) => {
@@ -317,13 +447,19 @@ export function UnifiedMarkdownEditor({
         ariaLabel: opts.ariaLabel,
         disableTab: opts.disableTab,
         saveOnModEnter: opts.saveOnModEnter,
+        firstLineAsTitle: opts.firstLineAsTitle,
+        initialAnchorSpans: latestAnchorsRef.current ?? opts.initialAnchorSpans,
         initialClickCoords: opts.initialClickCoords,
+        initialCaretOffset: opts.initialCaretOffset,
         autoFocus: opts.autoFocus,
         // P0-2: Defer posAtCoords & focus() until useLayoutEffect AFTER hostRef is visible (NOT display:none).
         deferInitialFocus: true,
+        onAnchorsChange: (mappedAnchors) => {
+          latestAnchorsRef.current = mappedAnchors;
+        },
         onDocChanged: (nextDoc, composing) => {
           isComposingRef.current = composing;
-          scheduleEmit(nextDoc, composing);
+          scheduleEmit(nextDoc, composing, latestAnchorsRef.current);
         },
         onCompositionEnd: (doc) => {
           isComposingRef.current = false;
@@ -334,15 +470,21 @@ export function UnifiedMarkdownEditor({
             !cm6Ref.current?.isFocused()
           ) {
             pendingBlurAfterCompositionRef.current = false;
-            emitNow(doc);
-            onBlurDocRef.current?.(doc);
+            emitNow(doc, latestAnchorsRef.current);
+            invokeBlurDoc(doc, latestAnchorsRef.current);
             return;
           }
-          scheduleEmit(doc, false);
+          scheduleEmit(doc, false, latestAnchorsRef.current);
         },
         onSaveAndExit: (doc) => {
-          handleSaveAndExitInternal(doc);
+          handleSaveAndExitInternal(doc, latestAnchorsRef.current);
         },
+        onAskAi: onAskAiRef.current
+          ? (doc) => {
+              emitNow(doc, cm6Ref.current?.getMappedAnchors() ?? latestAnchorsRef.current);
+              onAskAiRef.current?.(doc);
+            }
+          : undefined,
         onFocusChange: (focused) => {
           isFocusedRef.current = focused;
           onFocusChangeRef.current?.(focused);
@@ -355,14 +497,17 @@ export function UnifiedMarkdownEditor({
             return;
           }
           const doc = cm6Ref.current ? cm6Ref.current.getDoc() : latestValueRef.current;
-          emitNow(doc);
-          onBlurDocRef.current?.(doc);
+          const anchors = cm6Ref.current
+            ? cm6Ref.current.getMappedAnchors()
+            : latestAnchorsRef.current;
+          emitNow(doc, anchors);
+          invokeBlurDoc(doc, anchors);
         },
       });
       cm6Ref.current = mounted;
       setCm6Ready(true);
     },
-    [emitNow, handleSaveAndExitInternal, scheduleEmit],
+    [emitNow, handleSaveAndExitInternal, invokeBlurDoc, scheduleEmit],
   );
 
   // Rule 1: Mount CodeMirror 6 ONCE per edit session via dynamic import().
@@ -396,10 +541,13 @@ export function UnifiedMarkdownEditor({
       swappingToCm6Ref.current = false;
       clearDebounceTimer();
       const pendingDoc = cm6Ref.current ? cm6Ref.current.getDoc() : latestValueRef.current;
+      const pendingAnchors = cm6Ref.current
+        ? cm6Ref.current.getMappedAnchors()
+        : latestAnchorsRef.current;
       if (dirtyPendingRef.current && pendingDoc !== lastEmittedRef.current) {
         dirtyPendingRef.current = false;
         lastEmittedRef.current = pendingDoc;
-        onChangeRef.current(pendingDoc);
+        invokeChange(pendingDoc, pendingAnchors);
       }
       if (cm6Ref.current) {
         cm6Ref.current.destroy();
@@ -407,7 +555,7 @@ export function UnifiedMarkdownEditor({
       }
       setCm6Ready(false);
     };
-  }, [clearDebounceTimer, disabled, mountResolvedCm6]);
+  }, [clearDebounceTimer, disabled, invokeChange, mountResolvedCm6]);
 
   // P0-2: Run posAtCoords / selection handoff / view.focus() strictly AFTER cm6Ready commits
   // so hostRef is genuinely visible and laid out (NEVER display:none) with zero double-editor flicker.
@@ -424,6 +572,7 @@ export function UnifiedMarkdownEditor({
     if (shouldFocus) {
       cm6Ref.current.positionAndFocus({
         selection: selectionToRestore,
+        initialCaretOffset: selectionToRestore ? null : opts.initialCaretOffset,
         initialClickCoords: selectionToRestore ? null : opts.initialClickCoords,
       });
     }
@@ -436,10 +585,10 @@ export function UnifiedMarkdownEditor({
       if (dirtyPendingRef.current && latestValueRef.current !== lastEmittedRef.current) {
         dirtyPendingRef.current = false;
         lastEmittedRef.current = latestValueRef.current;
-        onChangeRef.current(latestValueRef.current);
+        invokeChange(latestValueRef.current, latestAnchorsRef.current);
       }
     };
-  }, [clearDebounceTimer]);
+  }, [clearDebounceTimer, invokeChange]);
 
   const handleFallbackPaste = (e: ClipboardEvent<HTMLTextAreaElement>) => {
     if (!e.clipboardData) {
@@ -449,7 +598,6 @@ export function UnifiedMarkdownEditor({
     if (plain === undefined) {
       return;
     }
-    // Native textarea already pastes text/plain only; keep default undo stack intact.
   };
 
   return (
@@ -457,6 +605,7 @@ export function UnifiedMarkdownEditor({
       className={`unified-md-editor unified-md-editor--${variant} ${className}`.trim()}
       data-unified-md-editor={variant}
       data-cm6-ready={cm6Ready ? "true" : "false"}
+      data-anchor-count={latestAnchorsRef.current?.length ?? 0}
       onPointerDown={(e) => e.stopPropagation()}
     >
       <div
@@ -493,8 +642,8 @@ export function UnifiedMarkdownEditor({
               pendingBlurAfterCompositionRef.current = true;
               return;
             }
-            emitNow(latestValueRef.current);
-            onBlurDocRef.current?.(latestValueRef.current);
+            emitNow(latestValueRef.current, latestAnchorsRef.current);
+            invokeBlurDoc(latestValueRef.current, latestAnchorsRef.current);
           }}
           onCompositionStart={() => {
             isComposingRef.current = true;
@@ -503,17 +652,25 @@ export function UnifiedMarkdownEditor({
           }}
           onCompositionEnd={(e) => {
             isComposingRef.current = false;
+            const prevDoc = latestValueRef.current;
             const next = e.currentTarget.value;
+            if (latestAnchorsRef.current && latestAnchorsRef.current.length > 0) {
+              latestAnchorsRef.current = remapAnchorSpansOnTextEdit(
+                prevDoc,
+                next,
+                latestAnchorsRef.current,
+              );
+            }
             latestValueRef.current = next;
             setFallbackDraft(next);
             if (pendingBlurAfterCompositionRef.current && !isFocusedRef.current) {
               pendingBlurAfterCompositionRef.current = false;
               deferredCm6ModuleRef.current = null;
-              emitNow(next);
-              onBlurDocRef.current?.(next);
+              emitNow(next, latestAnchorsRef.current);
+              invokeBlurDoc(next, latestAnchorsRef.current);
               return;
             }
-            scheduleEmit(next, false);
+            scheduleEmit(next, false, latestAnchorsRef.current);
             const deferredMod = deferredCm6ModuleRef.current;
             if (deferredMod) {
               deferredCm6ModuleRef.current = null;
@@ -523,17 +680,37 @@ export function UnifiedMarkdownEditor({
           onPaste={handleFallbackPaste}
           onChange={(e) => {
             userInteractedTextareaRef.current = true;
+            const prevDoc = latestValueRef.current;
             const next = e.target.value;
+            if (latestAnchorsRef.current && latestAnchorsRef.current.length > 0) {
+              latestAnchorsRef.current = remapAnchorSpansOnTextEdit(
+                prevDoc,
+                next,
+                latestAnchorsRef.current,
+              );
+            }
             setFallbackDraft(next);
             const composingNow =
               isComposingRef.current ||
               Boolean((e.nativeEvent as InputEvent | undefined)?.isComposing);
-            scheduleEmit(next, composingNow);
+            scheduleEmit(next, composingNow, latestAnchorsRef.current);
             resizeFallbackTextarea(e.currentTarget);
           }}
           onKeyDown={(e) => {
             userInteractedTextareaRef.current = true;
             if (isImeComposingKeyEvent(e) || isComposingRef.current) {
+              return;
+            }
+            if (
+              onAskAiRef.current &&
+              (e.metaKey || e.ctrlKey) &&
+              !e.altKey &&
+              e.key.toLowerCase() === "j"
+            ) {
+              e.preventDefault();
+              e.stopPropagation();
+              emitNow(latestValueRef.current, latestAnchorsRef.current);
+              onAskAiRef.current(latestValueRef.current);
               return;
             }
             if (disableTab && e.key === "Tab") {
@@ -543,14 +720,14 @@ export function UnifiedMarkdownEditor({
             if (saveOnModEnter && e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
               e.preventDefault();
               e.stopPropagation();
-              handleSaveAndExitInternal(latestValueRef.current);
+              handleSaveAndExitInternal(latestValueRef.current, latestAnchorsRef.current);
               return;
             }
             if (e.key === "Escape") {
               e.preventDefault();
               e.stopPropagation();
               e.currentTarget.blur();
-              handleSaveAndExitInternal(latestValueRef.current);
+              handleSaveAndExitInternal(latestValueRef.current, latestAnchorsRef.current);
             }
           }}
         />

@@ -1,5 +1,5 @@
 import type { SyncProviderProfileRecord } from "@adhd-brainstorm/shared";
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { App } from "./App.js";
 import { MemoryStorage } from "./adapters/memoryStorage.js";
@@ -22,12 +22,6 @@ function openSettingsTab(name: RegExp | string) {
     fireEvent.click(screen.getByRole("button", { name: "设置" }));
   }
   fireEvent.click(screen.getByRole("tab", { name }));
-}
-
-function openCardMoreMenu(card: HTMLElement) {
-  const moreBtn = card.querySelector('button[aria-label="卡片更多操作"]') as HTMLButtonElement;
-  expect(moreBtn).toBeTruthy();
-  fireEvent.click(moreBtn);
 }
 
 function getActiveModelAttr(): string | null {
@@ -245,21 +239,17 @@ describe("Phase 1 M3 UI end-to-end integration", () => {
     // Close Settings Modal
     fireEvent.click(screen.getByRole("button", { name: "关闭设置" }));
 
-    // Fork 2 concurrent branches from card A via ··· menu
+    // Spawn 2 concurrent follow-up branches from card A via UnifiedRightPanel bottom composer
     const cardA = document.querySelector('[data-node-id="A"]') as HTMLElement;
-    openCardMoreMenu(cardA);
-    const forkBtn = Array.from(cardA.querySelectorAll('[role="menuitem"]')).find((b) =>
-      b.textContent?.includes("分叉 ×N"),
-    );
-    fireEvent.click(forkBtn as HTMLButtonElement);
-    const textarea = cardA.querySelector("textarea") as HTMLTextAreaElement;
-    fireEvent.change(textarea, {
-      target: { value: "真实分支一：会被手动停止\n真实分支二：带思考过程并完成" },
-    });
-    const sendBtn = Array.from(cardA.querySelectorAll("button")).find((b) =>
-      b.textContent?.includes("并发发出"),
-    );
-    fireEvent.click(sendBtn as HTMLButtonElement);
+    fireEvent.click(cardA);
+    const composer1 = screen.getByLabelText("追问输入框") as HTMLTextAreaElement;
+    fireEvent.change(composer1, { target: { value: "真实分支一：会被手动停止" } });
+    fireEvent.click(document.querySelector('[data-followup-send-btn="true"]') as HTMLButtonElement);
+
+    fireEvent.click(document.querySelector('[data-node-id="A"]') as HTMLElement);
+    const composer2 = screen.getByLabelText("追问输入框") as HTMLTextAreaElement;
+    fireEvent.change(composer2, { target: { value: "真实分支二：带思考过程并完成" } });
+    fireEvent.click(document.querySelector('[data-followup-send-btn="true"]') as HTMLButtonElement);
 
     // Wait for BOTH real concurrent SSE requests to start
     await waitFor(() => {
@@ -281,23 +271,18 @@ describe("Phase 1 M3 UI end-to-end integration", () => {
       });
     });
 
-    await waitFor(() => {
-      expect(screen.getByText(/分支一部分内容…/)).toBeTruthy();
-      expect(screen.getByText(/分支二完整答案。/)).toBeTruthy();
-    });
-
-    // Click 「停止」 on branch 1 ONLY
-    const allCards = Array.from(
-      document.querySelectorAll<HTMLElement>('[data-node-kind="ai_branch"]'),
-    );
+    const allCards = Array.from(document.querySelectorAll<HTMLElement>("[data-node-id]"));
     const branch1Card = allCards.find((el) => el.textContent?.includes("真实分支一"));
     const branch2Card = allCards.find((el) => el.textContent?.includes("真实分支二"));
     expect(branch1Card).toBeTruthy();
     expect(branch2Card).toBeTruthy();
 
-    const stopBtn1 = Array.from(branch1Card?.querySelectorAll("button") ?? []).find(
-      (b) => b.textContent?.trim() === "停止",
-    );
+    await waitFor(() => {
+      expect(branch2Card?.textContent).toContain("分支二完整答案");
+    });
+
+    // Click 「■ 停止」 on branch 1 ONLY
+    const stopBtn1 = branch1Card?.querySelector<HTMLButtonElement>("[data-stop-stream-btn]");
     expect(stopBtn1).toBeTruthy();
     fireEvent.click(stopBtn1 as HTMLButtonElement);
 
@@ -316,28 +301,31 @@ describe("Phase 1 M3 UI end-to-end integration", () => {
       expect(branch2Card?.getAttribute("data-ai-status")).toBe("completed");
     });
 
-    // Verify collapsible thinking toggle on branch 2
-    const toggleThinkingBtn = Array.from(branch2Card?.querySelectorAll("button") ?? []).find((b) =>
-      b.textContent?.includes("展开思考过程"),
+    // Verify collapsible thinking toggle on branch 2 inside UnifiedRightPanel Detail tab
+    fireEvent.click(branch2Card as HTMLElement);
+    const panel = document.querySelector<HTMLElement>('[data-unified-panel="true"]') as HTMLElement;
+    expect(panel).toBeTruthy();
+    const toggleThinkingBtn = Array.from(panel.querySelectorAll("button")).find((b) =>
+      b.textContent?.includes("思考过程"),
     );
     expect(toggleThinkingBtn).toBeTruthy();
     expect(screen.queryByText("先分析核心变量再归纳。")).toBeNull();
     fireEvent.click(toggleThinkingBtn as HTMLButtonElement);
     expect(screen.getByText("先分析核心变量再归纳。")).toBeTruthy();
 
-    // Switch model on aborted branch 1 to DeepSeek Reasoner via ··· -> 换模型 submenu and verify regeneration preserves original prompt!
-    expect(branch1Card).toBeTruthy();
-    openCardMoreMenu(branch1Card as HTMLElement);
-    const switchModelItem = Array.from(
-      branch1Card?.querySelectorAll('[role="menuitem"]') ?? [],
-    ).find((b) => b.textContent?.includes("换模型"));
-    expect(switchModelItem).toBeTruthy();
-    fireEvent.click(switchModelItem as HTMLButtonElement);
-    const deepseekItem = Array.from(branch1Card?.querySelectorAll('[role="menuitem"]') ?? []).find(
-      (b) => b.textContent?.includes("DeepSeek Reasoner"),
+    // Switch model on aborted branch 1 to DeepSeek Reasoner via UnifiedRightPanel Settings tab and verify regeneration preserves original prompt!
+    fireEvent.click(branch1Card as HTMLElement);
+    const panel1 = document.querySelector<HTMLElement>(
+      '[data-unified-panel="true"]',
+    ) as HTMLElement;
+    fireEvent.click(within(panel1).getByRole("tab", { name: "样式" }));
+    const modelSelect = within(panel1).getByLabelText("卡片模型") as HTMLSelectElement;
+    const deepseekOpt = Array.from(modelSelect.options).find((o) =>
+      o.textContent?.includes("DeepSeek Reasoner"),
     );
-    expect(deepseekItem).toBeTruthy();
-    fireEvent.click(deepseekItem as HTMLButtonElement);
+    expect(deepseekOpt).toBeTruthy();
+    fireEvent.change(modelSelect, { target: { value: deepseekOpt?.value ?? "" } });
+    fireEvent.click(within(panel1).getByRole("button", { name: "重新回答" }));
 
     await waitFor(() => {
       expect(streamControls).toHaveLength(3);
@@ -352,7 +340,11 @@ describe("Phase 1 M3 UI end-to-end integration", () => {
     });
 
     await waitFor(() => {
-      expect(screen.getAllByText(/切换模型后的新结论。/).length).toBeGreaterThan(0);
+      expect(branch1Card?.getAttribute("data-ai-status")).toBe("completed");
+    });
+    fireEvent.click(within(panel1).getByRole("tab", { name: "详情" }));
+    await waitFor(() => {
+      expect(panel1.textContent).toContain("切换模型后的新结论。");
     });
   });
 

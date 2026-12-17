@@ -336,15 +336,13 @@ describe("v0.2-M3 Integration Suite: Atlas Summary/LOD, SearchBar, 4-Way Interac
       expect(el).toBeTruthy();
       return el as HTMLElement;
     });
-    // v0.3.2: AI cards stay collapsed on canvas and open full Markdown body in ReadingPanel
+    // v0.4: Single-clicking AI card opens full Markdown body in UnifiedRightPanel
     expect(aiCard.getAttribute("data-editing")).toBe("false");
-    const expandBtn = aiCard.querySelector<HTMLButtonElement>('[data-reading-toggle="ai-word-1"]');
-    expect(expandBtn).toBeTruthy();
-    fireEvent.click(expandBtn as HTMLButtonElement);
+    fireEvent.click(aiCard);
 
     const paragraph = await waitFor(() => {
       const el = document.querySelector<HTMLElement>(
-        '[data-reading-panel="true"] [data-card-body-id="ai-word-1"] p',
+        '[data-unified-panel="true"] [data-card-body-id="ai-word-1"] p',
       );
       expect(el).toBeTruthy();
       return el as HTMLElement;
@@ -368,10 +366,11 @@ describe("v0.2-M3 Integration Suite: Atlas Summary/LOD, SearchBar, 4-Way Interac
         }) as DOMRect;
 
     try {
-      // Double-clicking AI card on canvas closes ReadingPanel and enters editing mode
+      // Double-clicking AI card on canvas enters inline editing while UnifiedRightPanel stays open showing live preview banner
       fireEvent.doubleClick(aiCard, { clientX: 210, clientY: 230 });
       expect(aiCard.getAttribute("data-editing")).toBe("true");
-      expect(document.querySelector('[data-reading-panel="true"]')).toBeNull();
+      expect(document.querySelector('[data-unified-panel="true"]')).toBeTruthy();
+      expect(document.querySelector('[data-canvas-editing-banner="true"]')).toBeTruthy();
       expect(paragraph).toBeTruthy();
 
       // First Escape exits editing mode WITHOUT exiting child workspace
@@ -430,7 +429,7 @@ describe("v0.2-M3 Integration Suite: Atlas Summary/LOD, SearchBar, 4-Way Interac
         expect(el).toBeTruthy();
         return el as HTMLElement;
       });
-      expect(editingCard.getAttribute("data-node-kind")).toBe(kind);
+      expect(editingCard.getAttribute("data-node-kind")).toBe(kind === "ai_branch" ? "note" : kind);
       const spawnedId = editingCard.getAttribute("data-node-id") as string;
 
       // Press Escape without typing anything -> auto-cleans untouched blank card!

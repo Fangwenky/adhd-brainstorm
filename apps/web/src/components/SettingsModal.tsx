@@ -2,6 +2,7 @@ import {
   type CanvasNodeKind,
   FONT_SCALE_FACTORS,
   type FontScaleId,
+  normalizeVisibleNodeKind,
   type ProviderProfile,
   type ThemeId,
   type Workspace,
@@ -203,7 +204,7 @@ const WorkspaceEditRow = memo(function WorkspaceEditRow({
         <select
           className="drawer__input settings-ws-row__kind-select"
           aria-label={`画布默认卡片类型 ${workspace.title}`}
-          value={workspace.defaultCardKind ?? "ai_branch"}
+          value={normalizeVisibleNodeKind(workspace.defaultCardKind ?? "note")}
           onChange={(e) =>
             onUpdateWorkspace(workspace.id, {
               defaultCardKind: e.target.value as CanvasNodeKind,
@@ -426,12 +427,13 @@ export const SettingsModal = memo(function SettingsModal({
                       双击画布空白处或点击左下新建按钮时，将按此默认类型创建卡片。
                     </p>
                     <fieldset
-                      className="kind-tile-grid unstyled-fieldset"
+                      className="kind-tile-grid kind-tile-grid--three unstyled-fieldset"
                       aria-label="当前画布默认卡片类型"
                     >
                       {ORDERED_CARD_KINDS.map((kind) => {
                         const isSelected =
-                          (activeWorkspace.defaultCardKind ?? "ai_branch") === kind;
+                          normalizeVisibleNodeKind(activeWorkspace.defaultCardKind ?? "note") ===
+                          kind;
                         return (
                           <button
                             key={kind}
@@ -439,11 +441,13 @@ export const SettingsModal = memo(function SettingsModal({
                             aria-pressed={isSelected}
                             data-current-ws-default-kind={kind}
                             className={`kind-tile ${isSelected ? "is-active" : ""}`}
-                            onClick={() =>
-                              onUpdateWorkspace(activeWorkspace.id, { defaultCardKind: kind })
-                            }
+                            onClick={() => {
+                              if (!isSelected) {
+                                onUpdateWorkspace(activeWorkspace.id, { defaultCardKind: kind });
+                              }
+                            }}
                           >
-                            <CardKindGlyph kind={kind} size={12} />
+                            <CardKindGlyph kind={kind} hasAiAnswer={false} size={12} />
                             <span>{CARD_KIND_META[kind].label}</span>
                           </button>
                         );
@@ -458,11 +462,12 @@ export const SettingsModal = memo(function SettingsModal({
                     新建画布时自动继承此默认卡片类型，仍可在各画布内单独调整。
                   </p>
                   <fieldset
-                    className="kind-tile-grid unstyled-fieldset"
+                    className="kind-tile-grid kind-tile-grid--three unstyled-fieldset"
                     aria-label="新画布默认卡片类型"
                   >
                     {ORDERED_CARD_KINDS.map((kind) => {
-                      const isSelected = defaultNewWorkspaceCardKind === kind;
+                      const isSelected =
+                        normalizeVisibleNodeKind(defaultNewWorkspaceCardKind) === kind;
                       return (
                         <button
                           key={kind}
@@ -470,9 +475,13 @@ export const SettingsModal = memo(function SettingsModal({
                           aria-pressed={isSelected}
                           data-new-ws-default-kind={kind}
                           className={`kind-tile ${isSelected ? "is-active" : ""}`}
-                          onClick={() => onChangeDefaultNewWorkspaceCardKind(kind)}
+                          onClick={() => {
+                            if (!isSelected) {
+                              onChangeDefaultNewWorkspaceCardKind(kind);
+                            }
+                          }}
                         >
-                          <CardKindGlyph kind={kind} size={12} />
+                          <CardKindGlyph kind={kind} hasAiAnswer={false} size={12} />
                           <span>{CARD_KIND_META[kind].label}</span>
                         </button>
                       );
