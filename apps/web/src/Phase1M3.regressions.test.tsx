@@ -401,7 +401,13 @@ describe("PR #6 Round 2 regression suite (5 P0 + 9 P1 + P2)", () => {
     });
 
     clickCreateNoteFromDock();
-    spawnFollowUpFromCard("A", "UUID 碰撞测试 2");
+    const visibleFollowUpTargetId =
+      document.querySelector('[data-node-id="A"]')?.getAttribute("data-node-id") ??
+      document
+        .querySelector<HTMLElement>('[data-node-kind="note"], [data-node-kind="ai_branch"]')
+        ?.getAttribute("data-node-id") ??
+      "A";
+    spawnFollowUpFromCard(visibleFollowUpTargetId, "UUID 碰撞测试 2");
 
     await waitFor(async () => {
       const nodes = await storage.listEntities("nodes", { workspaceId: "ws-hub-0" });
