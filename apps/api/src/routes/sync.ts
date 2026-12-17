@@ -152,7 +152,7 @@ function normalizeWorkspaceRow(
     defaultCardKind =
       existing?.default_card_kind !== undefined && isCanvasNodeKind(existing.default_card_kind)
         ? existing.default_card_kind
-        : "ai_branch";
+        : "note";
   } else if (isCanvasNodeKind(defaultCardKindRaw)) {
     defaultCardKind = defaultCardKindRaw;
   } else {
@@ -625,7 +625,7 @@ function buildUpsertStatement(
           r.y,
           r.theme_token,
           r.pinned,
-          r.default_card_kind ?? "ai_branch",
+          r.default_card_kind ?? "note",
           r.viewport_json,
           r.created_at,
           r.updated_at,

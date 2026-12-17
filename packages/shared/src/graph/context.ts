@@ -1,15 +1,19 @@
+import { composeMarkdownDoc } from "../markdown/nodeDocument.js";
 import type { ContextMessage } from "../model/adapter.js";
-import type {
-  CanvasEdge,
-  CanvasEdgeKind,
-  CanvasNode,
-  TableNode,
-  TimelineTaskNode,
+import {
+  type CanvasEdge,
+  type CanvasEdgeKind,
+  type CanvasNode,
+  hasAiAnswer,
+  isNoteLikeKind,
+  type TableNode,
+  type TimelineTaskNode,
 } from "../schema/domain.js";
 import { serializeTableToMarkdown } from "./convert.js";
 
 export const DEFAULT_MAX_ANCESTOR_DEPTH = 32;
 export const DEFAULT_MAX_CONTEXT_CHARS = 24_000;
+export const DEFAULT_MAX_CROSS_LINK_NODES = 8;
 
 export interface BranchEdgeLike {
   readonly sourceNodeId: string;
@@ -27,6 +31,19 @@ export interface BuildPromptOptions {
   maxDepth?: number;
   maxContextChars?: number;
   systemPrompt?: string;
+  promptOverride?: string;
+  includeCrossLinks?: boolean;
+  maxCrossLinkNodes?: number;
+}
+
+export interface IncludedCrossLinkNode {
+  readonly id: string;
+  readonly title: string;
+}
+
+export interface BuildPromptMessagesResult {
+  readonly messages: ContextMessage[];
+  readonly includedCrossLinkNodes: readonly IncludedCrossLinkNode[];
 }
 
 type NodeRenderMode =
@@ -40,10 +57,30 @@ type NodeRenderMode =
     };
 
 const DEFAULT_EXCERPT_CHARS = 240;
+const RELATED_NODE_FULL_MAX_CHARS = 1_200;
 const MERGE_BRANCHES_HEADER = "以下是需要你综合对比/汇聚的并行探索分支：\n";
+const RELATED_NODES_HEADER = "以下是与当前卡片直接关联的参考内容：\n";
 const SUMMARY_PREFIX = "[摘要] ";
 const BRANCH_PROMPT_PREFIX = "[提问] ";
 const BRANCH_BODY_PREFIX = "[结论] ";
+
+function isAiTurnNode(node: CanvasNode): boolean {
+  return isNoteLikeKind(node.kind) && hasAiAnswer(node) && Boolean(node.prompt?.trim());
+}
+
+function resolveNodeDisplayTitle(node: CanvasNode): string {
+  const cleanTitle = sanitizeInlineText(node.title);
+  if (cleanTitle.length > 0) {
+    return cleanTitle;
+  }
+  if (isNoteLikeKind(node.kind)) {
+    const cleanPrompt = sanitizeInlineText(node.prompt ?? "");
+    if (cleanPrompt.length > 0) {
+      return cleanPrompt;
+    }
+  }
+  return node.id;
+}
 
 /**
  * Checks whether adding a directed `branch` edge `sourceId -> targetId` would introduce a cycle.
@@ -118,9 +155,18 @@ function compareNodesDeterministic(a: CanvasNode, b: CanvasNode): number {
 
 function escapeAttribute(value: string): string {
   return value
-    .replace(/"/g, "'")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
     .replace(/[\r\n]+/g, " ")
     .trim();
+}
+
+function escapeClosingTags(content: string): string {
+  return content.replace(/<\/(related|branch)(\s*)>/gi, (_match, tag: string, ws: string) => {
+    return `&lt;/${tag}${ws}&gt;`;
+  });
 }
 
 function formatHeadTailExcerpt(text: string, maxChars: number): string {
@@ -243,10 +289,10 @@ function resolveNodeBody(
 }
 
 function resolveNodePrompt(node: CanvasNode, mode: NodeRenderMode): string {
-  if (node.kind !== "ai_branch") {
+  if (!isAiTurnNode(node)) {
     return "";
   }
-  const prompt = node.prompt.trim();
+  const prompt = (node.prompt ?? "").trim();
   if (mode.kind === "dropped") {
     return "";
   }
@@ -257,6 +303,69 @@ function resolveNodePrompt(node: CanvasNode, mode: NodeRenderMode): string {
     return formatHeadTailExcerpt(prompt, mode.promptMaxChars);
   }
   return prompt;
+}
+
+function resolveFullRelatedBody(node: CanvasNode, bodyCache?: Map<string, string>): string {
+  let raw = "";
+  if (isNoteLikeKind(node.kind)) {
+    const keyPoints = (node.aiMeta?.keyPoints ?? [])
+      .map((pt) => pt.trim())
+      .filter((pt) => pt.length > 0);
+    if (keyPoints.length > 0) {
+      raw = keyPoints.map((pt) => `- ${pt}`).join("\n");
+    } else if (isAiTurnNode(node)) {
+      const prompt = (node.prompt ?? "").trim();
+      const body = resolveFullNodeBody(node, bodyCache);
+      const cleanTitle = sanitizeInlineText(node.title);
+      const parts: string[] = [];
+      if (prompt.length > 0 && prompt !== cleanTitle) {
+        parts.push(`${BRANCH_PROMPT_PREFIX}${prompt}`);
+      }
+      if (body.length > 0) {
+        parts.push(parts.length > 0 ? `${BRANCH_BODY_PREFIX}${body}` : body);
+      }
+      raw = parts.join("\n");
+    } else {
+      raw = resolveFullNodeBody(node, bodyCache);
+    }
+  } else {
+    raw = resolveFullNodeBody(node, bodyCache);
+  }
+
+  if (raw.length === 0) {
+    raw = node.summary.trim() || resolveNodeDisplayTitle(node);
+  }
+  return formatHeadTailExcerpt(raw, RELATED_NODE_FULL_MAX_CHARS);
+}
+
+function resolveRelatedNodeBody(
+  node: CanvasNode,
+  mode: NodeRenderMode,
+  bodyCache?: Map<string, string>,
+): string {
+  if (mode.kind === "dropped") {
+    return "";
+  }
+  const fullRelated = resolveFullRelatedBody(node, bodyCache);
+  if (mode.kind === "full") {
+    return fullRelated;
+  }
+  if (mode.kind === "excerpt") {
+    return formatHeadTailExcerpt(fullRelated, mode.bodyMaxChars);
+  }
+  // mode.kind === "summary": cap output so summary wrapper never inflates length above fullRelated.
+  const maxAllowed = Math.min(fullRelated.length, DEFAULT_EXCERPT_CHARS);
+  const summary = node.summary.trim();
+  if (summary.length > 0 && maxAllowed > SUMMARY_PREFIX.length) {
+    const summaryExcerpt = formatHeadTailExcerpt(summary, maxAllowed - SUMMARY_PREFIX.length);
+    if (
+      summaryExcerpt.length > 0 &&
+      SUMMARY_PREFIX.length + summaryExcerpt.length <= fullRelated.length
+    ) {
+      return `${SUMMARY_PREFIX}${summaryExcerpt}`;
+    }
+  }
+  return formatHeadTailExcerpt(fullRelated, maxAllowed);
 }
 
 function allocateParentExcerptMode(
@@ -270,8 +379,8 @@ function allocateParentExcerptMode(
     return { kind: "dropped" };
   }
 
-  if (node.kind === "ai_branch") {
-    const fullPrompt = node.prompt.trim();
+  if (isAiTurnNode(node)) {
+    const fullPrompt = (node.prompt ?? "").trim();
     const fullBody = node.content.trim();
     const promptPrefixLen = insideBranch ? BRANCH_PROMPT_PREFIX.length : 0;
     const bodyPrefixLen = insideBranch ? BRANCH_BODY_PREFIX.length : 0;
@@ -447,7 +556,7 @@ function appendNormalTurn(
   if (mode.kind === "dropped") {
     return;
   }
-  if (node.kind === "ai_branch") {
+  if (isAiTurnNode(node)) {
     const prompt = resolveNodePrompt(node, mode);
     const body = resolveNodeBody(node, mode, bodyCache);
     if (prompt.length > 0) {
@@ -459,7 +568,7 @@ function appendNormalTurn(
     return;
   }
 
-  // note, table, or timeline_task ancestor
+  // Plain handwritten note (with or without manual keyPoints), table, or timeline_task ancestor
   const header = formatReferenceHeader(node);
   const body = resolveNodeBody(node, mode, bodyCache);
   const content = body.length > 0 ? `${header}\n${body}` : header;
@@ -474,7 +583,7 @@ function formatNodeInsideBranch(
   if (mode.kind === "dropped") {
     return null;
   }
-  if (node.kind === "ai_branch") {
+  if (isAiTurnNode(node)) {
     const prompt = resolveNodePrompt(node, mode);
     const body = resolveNodeBody(node, mode, bodyCache);
     const lines: string[] = [];
@@ -492,26 +601,39 @@ function formatNodeInsideBranch(
   return body.length > 0 ? `${header}\n${body}` : header;
 }
 
-function buildTargetUserMessage(targetNode: CanvasNode): ContextMessage {
-  if (targetNode.kind === "ai_branch") {
-    const prompt = targetNode.prompt;
-    if (targetNode.sourceSelection) {
-      return {
-        role: "user",
-        content: `> 针对上一节点中划选的片段：「${targetNode.sourceSelection.quote}」\n\n${prompt}`,
-      };
+function buildTargetUserMessage(targetNode: CanvasNode, promptOverride?: string): ContextMessage {
+  const overrideTrimmed = promptOverride?.trim() ?? "";
+  let promptText: string;
+
+  if (overrideTrimmed.length > 0) {
+    promptText = overrideTrimmed;
+  } else if (targetNode.kind === "timeline_task") {
+    const body = formatTimelineBody(targetNode);
+    promptText = body.trim().length > 0 ? body : targetNode.title;
+  } else if (targetNode.kind === "table") {
+    const body = formatTableBody(targetNode);
+    promptText = body.trim().length > 0 ? body : targetNode.title;
+  } else {
+    const rawPrompt = targetNode.prompt ?? "";
+    if (rawPrompt.trim().length > 0) {
+      promptText = rawPrompt;
+    } else {
+      promptText = composeMarkdownDoc(targetNode.title, targetNode.content).trim();
     }
-    return { role: "user", content: prompt };
   }
 
-  const body =
-    targetNode.kind === "timeline_task"
-      ? formatTimelineBody(targetNode)
-      : targetNode.kind === "table"
-        ? formatTableBody(targetNode)
-        : targetNode.content;
-  const content = body.trim().length > 0 ? body : targetNode.title;
-  return { role: "user", content };
+  if (
+    isNoteLikeKind(targetNode.kind) &&
+    targetNode.sourceSelection !== undefined &&
+    targetNode.sourceSelection !== null
+  ) {
+    return {
+      role: "user",
+      content: `> 针对上一节点中划选的片段：「${targetNode.sourceSelection.quote}」\n\n${promptText}`,
+    };
+  }
+
+  return { role: "user", content: promptText };
 }
 
 function countMessageChars(messages: readonly ContextMessage[]): number {
@@ -523,20 +645,27 @@ function countMessageChars(messages: readonly ContextMessage[]): number {
 }
 
 /**
- * Builds deterministic prompt messages for `targetNodeId` from the active `branch` DAG:
- * - Collects reachable `branch` ancestors up to `maxDepth` (default 32), ignoring `cross_link` edges.
- * - Runs Kahn topological sort (`createdAt ASC, id ASC`) so shared ancestors (LCA) appear strictly once.
- * - Formats single-parent chains (including `note` / `timeline_task` references) and multi-parent
- *   convergence merges (`<branch index="..." title="...">`).
- * - Prepends `sourceSelection` anchor focus instruction on the target prompt when present.
- * - Applies priority-ordered character budget trimming (default `maxContextChars = 24_000`),
- *   downgrading intermediate ancestors first while preserving target prompt, quote, and direct parents.
+ * Builds deterministic dual-layer prompt messages for `targetNodeId`:
+ * - **Layer 1 (`branch` DAG ancestors)**: Collects reachable `branch` ancestors up to `maxDepth`
+ *   (default 32), runs Kahn topological sort (`createdAt ASC, id ASC`) so shared ancestors (LCA)
+ *   appear strictly once, and preserves a byte-identical static prefix for Prompt Caching.
+ * - **Layer 2 (1-hop undirected `cross_link` neighbors)**: When `includeCrossLinks !== false`,
+ *   collects active nodes directly connected to `targetNodeId` via `cross_link` (excluding
+ *   `targetNodeId` and `ancestorIds`, sorted by `createdAt ASC, id ASC`, capped at
+ *   `maxCrossLinkNodes = 8`) and places them in a standalone `<related>` user message AFTER
+ *   Layer 1 and BEFORE `targetMessage`.
+ * - **6-Tier Budget Trimming (`<= maxContextChars = 24_000`)**:
+ *   Tier 4 (intermediate `branch` ancestors) -> Tier 3 (root `branch` ancestors) ->
+ *   Tier 2b (`cross_link` related nodes: shrink to summary, then drop back-to-front) ->
+ *   Tier 2a (direct `branch` parents excerpt fallback) -> NEVER trims Tier 1 (`targetMessage`).
+ * - Returns `{ messages, includedCrossLinkNodes }` where `includedCrossLinkNodes` lists strictly
+ *   the cross-link nodes that survived trimming and appear in `messages`.
  */
 export function buildPromptMessages(
   graph: PromptGraph,
   targetNodeId: string,
   options: BuildPromptOptions = {},
-): ContextMessage[] {
+): BuildPromptMessagesResult {
   const maxDepth =
     options.maxDepth !== undefined && Number.isFinite(options.maxDepth) && options.maxDepth >= 0
       ? Math.floor(options.maxDepth)
@@ -547,6 +676,11 @@ export function buildPromptMessages(
     options.maxContextChars > 0
       ? Math.floor(options.maxContextChars)
       : DEFAULT_MAX_CONTEXT_CHARS;
+  const includeCrossLinks = options.includeCrossLinks !== false;
+  const maxCrossLinkNodes =
+    options.maxCrossLinkNodes !== undefined && Number.isFinite(options.maxCrossLinkNodes)
+      ? Math.max(0, Math.floor(options.maxCrossLinkNodes))
+      : DEFAULT_MAX_CROSS_LINK_NODES;
 
   const nodeById = new Map<string, CanvasNode>();
   for (const node of graph.nodes) {
@@ -562,15 +696,31 @@ export function buildPromptMessages(
 
   const parentsOf = new Map<string, string[]>();
   const childrenOf = new Map<string, string[]>();
+  const crossLinkNeighborIds = new Set<string>();
 
   for (const edge of graph.edges) {
-    if (edge.kind !== "branch" || edge.deletedAt !== null) {
+    if (edge.deletedAt !== null) {
       continue;
     }
     if (!nodeById.has(edge.sourceNodeId) || !nodeById.has(edge.targetNodeId)) {
       continue;
     }
     if (edge.sourceNodeId === edge.targetNodeId) {
+      continue;
+    }
+
+    if (edge.kind === "cross_link") {
+      if (includeCrossLinks) {
+        if (edge.sourceNodeId === targetNodeId) {
+          crossLinkNeighborIds.add(edge.targetNodeId);
+        } else if (edge.targetNodeId === targetNodeId) {
+          crossLinkNeighborIds.add(edge.sourceNodeId);
+        }
+      }
+      continue;
+    }
+
+    if (edge.kind !== "branch") {
       continue;
     }
 
@@ -695,19 +845,35 @@ export function buildPromptMessages(
     .filter((node) => rootAncestorIds.has(node.id))
     .sort(compareNodesDeterministic);
 
+  // Layer 2: 1-hop undirected cross_link neighbors, excluding targetNodeId and ancestorIds.
+  const crossLinkNodes: CanvasNode[] =
+    includeCrossLinks && maxCrossLinkNodes > 0
+      ? Array.from(crossLinkNeighborIds)
+          .filter((id) => id !== targetNodeId && !ancestorIds.has(id))
+          .map((id) => nodeById.get(id))
+          .filter((node): node is CanvasNode => node !== undefined)
+          .sort(compareNodesDeterministic)
+          .slice(0, maxCrossLinkNodes)
+      : [];
+
   const modes = new Map<string, NodeRenderMode>();
   for (const node of topoAncestors) {
     modes.set(node.id, { kind: "full" });
   }
 
+  const crossLinkModes = new Map<string, NodeRenderMode>();
+  for (const node of crossLinkNodes) {
+    crossLinkModes.set(node.id, { kind: "full" });
+  }
+
   const fullBodyCache = new Map<string, string>();
-  const targetMessage = buildTargetUserMessage(targetNode);
+  const targetMessage = buildTargetUserMessage(targetNode, options.promptOverride);
   const systemMessage: ContextMessage | null =
     options.systemPrompt && options.systemPrompt.trim().length > 0
       ? { role: "system", content: options.systemPrompt }
       : null;
 
-  const render = (): ContextMessage[] => {
+  const render = (): BuildPromptMessagesResult => {
     const out: ContextMessage[] = [];
     if (systemMessage) {
       out.push(systemMessage);
@@ -734,8 +900,9 @@ export function buildPromptMessages(
         }
         if (blocks.length > 0) {
           const title = escapeAttribute(branch.parent.title || branch.parent.id);
+          const safeBody = escapeClosingTags(blocks.join("\n\n"));
           renderedBranches.push(
-            `<branch index="${branchIndex}" title="${title}">\n${blocks.join("\n\n")}\n</branch>`,
+            `<branch index="${branchIndex}" title="${title}">\n${safeBody}\n</branch>`,
           );
           branchIndex += 1;
         }
@@ -748,54 +915,110 @@ export function buildPromptMessages(
       }
     }
 
+    const includedCrossLinkNodes: IncludedCrossLinkNode[] = [];
+    if (crossLinkNodes.length > 0) {
+      const renderedRelated: string[] = [];
+      let relatedIndex = 1;
+      for (const node of crossLinkNodes) {
+        const mode = crossLinkModes.get(node.id) ?? { kind: "full" };
+        if (mode.kind === "dropped") {
+          continue;
+        }
+        const body = resolveRelatedNodeBody(node, mode, fullBodyCache);
+        if (body.length === 0) {
+          continue;
+        }
+        const displayTitle = resolveNodeDisplayTitle(node);
+        const escapedTitle = escapeAttribute(displayTitle);
+        const safeBody = escapeClosingTags(body);
+        renderedRelated.push(
+          `<related index="${relatedIndex}" title="${escapedTitle}">\n${safeBody}\n</related>`,
+        );
+        includedCrossLinkNodes.push({ id: node.id, title: displayTitle });
+        relatedIndex += 1;
+      }
+      if (renderedRelated.length > 0) {
+        out.push({
+          role: "user",
+          content: `${RELATED_NODES_HEADER}${renderedRelated.join("\n")}`,
+        });
+      }
+    }
+
     out.push(targetMessage);
-    return out;
+    return { messages: out, includedCrossLinkNodes };
   };
 
-  let messages = render();
-  if (countMessageChars(messages) <= maxContextChars) {
-    return messages;
+  let result = render();
+  if (countMessageChars(result.messages) <= maxContextChars) {
+    return result;
   }
 
   // Stage 1: Downgrade Tier 4 (intermediate ancestors) to summary/excerpt first.
   for (const node of intermediateAncestors) {
     modes.set(node.id, { kind: "summary" });
-    messages = render();
-    if (countMessageChars(messages) <= maxContextChars) {
-      return messages;
+    result = render();
+    if (countMessageChars(result.messages) <= maxContextChars) {
+      return result;
     }
   }
 
   // Stage 2: Drop Tier 4 (intermediate ancestors) farthest/oldest first.
   for (const node of intermediateAncestors) {
     modes.set(node.id, { kind: "dropped" });
-    messages = render();
-    if (countMessageChars(messages) <= maxContextChars) {
-      return messages;
+    result = render();
+    if (countMessageChars(result.messages) <= maxContextChars) {
+      return result;
     }
   }
 
   // Stage 3: Downgrade Tier 3 (root context) to summary/excerpt.
   for (const node of rootAncestors) {
     modes.set(node.id, { kind: "summary" });
-    messages = render();
-    if (countMessageChars(messages) <= maxContextChars) {
-      return messages;
+    result = render();
+    if (countMessageChars(result.messages) <= maxContextChars) {
+      return result;
     }
   }
 
   // Stage 4: Drop Tier 3 (root context) if still over budget.
   for (const node of rootAncestors) {
     modes.set(node.id, { kind: "dropped" });
-    messages = render();
-    if (countMessageChars(messages) <= maxContextChars) {
-      return messages;
+    result = render();
+    if (countMessageChars(result.messages) <= maxContextChars) {
+      return result;
     }
   }
 
-  // Stage 5: Last resort — excerpt Tier 2 (direct parents) without ever trimming Tier 1 target prompt/quote.
+  // Stage 5a: Shrink Tier 2b (1-hop cross_link related nodes) to compact summary/excerpt (back-to-front).
+  for (let i = crossLinkNodes.length - 1; i >= 0; i -= 1) {
+    const node = crossLinkNodes[i];
+    if (!node) {
+      continue;
+    }
+    crossLinkModes.set(node.id, { kind: "summary" });
+    result = render();
+    if (countMessageChars(result.messages) <= maxContextChars) {
+      return result;
+    }
+  }
+
+  // Stage 5b: Drop Tier 2b (1-hop cross_link related nodes) from back to front if still over budget.
+  for (let i = crossLinkNodes.length - 1; i >= 0; i -= 1) {
+    const node = crossLinkNodes[i];
+    if (!node) {
+      continue;
+    }
+    crossLinkModes.set(node.id, { kind: "dropped" });
+    result = render();
+    if (countMessageChars(result.messages) <= maxContextChars) {
+      return result;
+    }
+  }
+
+  // Stage 6: Last resort — excerpt Tier 2a (direct parents) without ever trimming Tier 1 target prompt/quote.
   // Accurately deducts all merge/branch/label wrapper overhead so total chars stay strictly <= maxContextChars.
-  if (directParents.length > 0 && countMessageChars(messages) > maxContextChars) {
+  if (directParents.length > 0 && countMessageChars(result.messages) > maxContextChars) {
     const fixedChars = targetMessage.content.length + (systemMessage?.content.length ?? 0);
     const remainingBudget = maxContextChars - fixedChars;
     const branchParentIds = new Set<string>(parallelBranches.map((branch) => branch.parent.id));
@@ -804,7 +1027,7 @@ export function buildPromptMessages(
       for (const parent of directParents) {
         modes.set(parent.id, { kind: "dropped" });
       }
-      messages = render();
+      result = render();
     } else {
       const activeParents = [...directParents];
 
@@ -844,8 +1067,8 @@ export function buildPromptMessages(
               allocateParentExcerptMode(parent, perParentBudget, insideBranch, fullBodyCache),
             );
           }
-          messages = render();
-          if (countMessageChars(messages) <= maxContextChars) {
+          result = render();
+          if (countMessageChars(result.messages) <= maxContextChars) {
             break;
           }
         }
@@ -858,10 +1081,10 @@ export function buildPromptMessages(
         for (const parent of directParents) {
           modes.set(parent.id, { kind: "dropped" });
         }
-        messages = render();
+        result = render();
       }
     }
   }
 
-  return messages;
+  return result;
 }

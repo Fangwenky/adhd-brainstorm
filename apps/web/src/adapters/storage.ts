@@ -531,9 +531,7 @@ export function normalizeSyncEntityRecord<E extends SyncEntityName>(
     const ws = record as SyncWorkspaceRecord;
     return {
       ...ws,
-      default_card_kind: isCanvasNodeKind(ws.default_card_kind)
-        ? ws.default_card_kind
-        : "ai_branch",
+      default_card_kind: isCanvasNodeKind(ws.default_card_kind) ? ws.default_card_kind : "note",
     } as SyncEntityRecordMap[E];
   }
   if (entity === "nodes") {
@@ -623,8 +621,8 @@ export function prepareLocalEntityWrite<E extends SyncEntityName>(
             "default_card_kind" in input && isCanvasNodeKind(input.default_card_kind)
               ? input.default_card_kind
               : isCanvasNodeKind((existing as SyncWorkspaceRecord | undefined)?.default_card_kind)
-                ? ((existing as SyncWorkspaceRecord).default_card_kind ?? "ai_branch")
-                : "ai_branch",
+                ? ((existing as SyncWorkspaceRecord).default_card_kind ?? "note")
+                : "note",
         }
       : {}),
     ...(entity === "nodes"
@@ -927,6 +925,7 @@ export function parseStoredAiNodeMeta(aiMetaJson: string | null): StoredAiNodeMe
       ...(keyPoints !== undefined ? { keyPoints } : {}),
       ...(keyPointsSource !== undefined ? { keyPointsSource } : {}),
       ...(usage ? { usage } : {}),
+      ...(typeof parsed.editedByUser === "boolean" ? { editedByUser: parsed.editedByUser } : {}),
     };
   } catch {
     return defaults;
@@ -1060,6 +1059,7 @@ export function syncNodeRecordToCanvasNode(record: SyncNodeRecord): CanvasNode {
       ...(meta.keyPoints !== undefined ? { keyPoints: meta.keyPoints } : {}),
       ...(meta.keyPointsSource !== undefined ? { keyPointsSource: meta.keyPointsSource } : {}),
       ...(meta.usage !== undefined ? { usage: meta.usage } : {}),
+      ...(meta.editedByUser !== undefined ? { editedByUser: meta.editedByUser } : {}),
     };
   };
 

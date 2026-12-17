@@ -1,5 +1,4 @@
 import {
-  type AiBranchNode,
   type AiNodeMeta,
   type CanvasNode,
   type CanvasNodeKind,
@@ -7,9 +6,11 @@ import {
   createTimelineTaskItem,
   DEFAULT_CARD_WIDTHS,
   deriveSummary,
+  isNoteLikeKind,
   isSourceSelection,
   isTableData,
   type NoteNode,
+  normalizeVisibleNodeKind,
   type SourceSelection,
   summarizeTableData,
   summarizeTimelineTasks,
@@ -24,6 +25,7 @@ import {
   type TimelineTaskItem,
   type TimelineTaskNode,
   type TimelineTaskStatus,
+  type UserVisibleNodeKind,
 } from "../schema/domain.js";
 
 import { clampUtf16Safe, ensureValidTableData, fitTableDataToByteCap } from "./tableClamp.js";
@@ -33,6 +35,8 @@ export interface ParseMarkdownTableOptions {
   readonly maxRows?: number;
   readonly caption?: string;
 }
+
+export type NormalizedConvertedKind<K extends CanvasNodeKind> = K extends "ai_branch" ? "note" : K;
 
 export interface ConvertNodeKindOptions {
   readonly now?: number;
@@ -302,16 +306,6 @@ function stripListPrefix(line: string): string {
     .trim();
 }
 
-function firstNonEmptyLine(text: string): string {
-  for (const rawLine of text.replace(/\r\n?/g, "\n").split("\n")) {
-    const cleaned = stripListPrefix(rawLine);
-    if (cleaned.length > 0) {
-      return cleaned;
-    }
-  }
-  return "";
-}
-
 function buildTableFromText(content: string): TableData {
   const parsed = parseMarkdownTable(content);
   if (parsed) {
@@ -476,8 +470,8 @@ function buildTimelineFromNode(node: CanvasNode, now: number): TimelineTask {
         .filter((entry) => entry.title.length > 0);
     }
   } else if (
-    node.kind === "ai_branch" &&
-    node.aiMeta.keyPoints !== undefined &&
+    isNoteLikeKind(node.kind) &&
+    node.aiMeta?.keyPoints !== undefined &&
     node.aiMeta.keyPoints.length > 0
   ) {
     entries = node.aiMeta.keyPoints.map((point) => ({ title: point }));
@@ -668,30 +662,27 @@ function resolveValidSourceSelection(node: CanvasNode): SourceSelection | null {
 }
 
 /**
- * Pure in-place conversion across all 4 canvas node kinds (`ai_branch`, `note`, `table`, `timeline_task`).
+ * Pure in-place conversion across the 3 user-visible canvas node kinds (`note`, `table`, `timeline_task`),
+ * accepting legacy `targetKind = "ai_branch"` and normalizing it cleanly to `"note"`.
  *
  * Invariants:
  * - Keeps the same `node.id`, coordinates, `parentId`, `isRoot`, `collapsed`, and `deletedAt`.
- * - Preserves sidecar structures (`prompt`, `sourceSelection`, `aiMeta`, `table`, `timeline`, `content`)
- *   so accidental switches convert back 100% losslessly.
+ * - Preserves ALL sidecar structures (`prompt`, `sourceSelection`, `aiMeta`, `table`, `timeline`, `content`)
+ *   so accidental switches convert back 100% losslessly (including legacy `ai_branch` -> `table`/`timeline_task` -> `note`).
  * - Guarantees every returned node passes strict `isCanvasNode` and `/api/sync` invariants.
  */
 export function convertNodeKind<K extends CanvasNodeKind>(
   node: CanvasNode,
   targetKind: K,
   options: ConvertNodeKindOptions = {},
-): Extract<CanvasNode, { kind: K }> {
+): Extract<CanvasNode, { kind: NormalizedConvertedKind<K> }> {
+  const effectiveTargetKind: UserVisibleNodeKind = normalizeVisibleNodeKind(targetKind);
   const updatedAt = options.now ?? node.updatedAt;
 
   // Collect all valid existing sidecars from the source node.
-  const preservedPrompt = node.kind === "ai_branch" ? node.prompt : node.prompt;
+  const preservedPrompt = node.prompt;
   const preservedSelection = resolveValidSourceSelection(node);
-  const preservedAiMeta =
-    node.kind === "ai_branch"
-      ? cloneAiNodeMeta(node.aiMeta)
-      : node.aiMeta !== undefined
-        ? cloneAiNodeMeta(node.aiMeta)
-        : undefined;
+  const preservedAiMeta = node.aiMeta !== undefined ? cloneAiNodeMeta(node.aiMeta) : undefined;
   const rawPreservedTable =
     node.kind === "table"
       ? cloneTableData(node.table)
@@ -717,7 +708,7 @@ export function convertNodeKind<K extends CanvasNodeKind>(
     ...(preservedTimeline !== undefined ? { timeline: preservedTimeline } : {}),
   };
 
-  if (node.kind === targetKind) {
+  if (node.kind === effectiveTargetKind) {
     if (node.kind === "table") {
       const safeTable = preservedTable ?? ensureValidTableData(node.table);
       return {
@@ -726,16 +717,18 @@ export function convertNodeKind<K extends CanvasNodeKind>(
         isRoot: node.isRoot ?? false,
         table: safeTable,
         summary: summarizeTableData(safeTable),
+        ...(preservedAiMeta !== undefined ? { aiMeta: preservedAiMeta } : {}),
         updatedAt,
-      } as Extract<CanvasNode, { kind: K }>;
+      } as Extract<CanvasNode, { kind: NormalizedConvertedKind<K> }>;
     }
     return {
       ...node,
       width: clampCardWidth(node.width),
       isRoot: node.isRoot ?? false,
+      ...(preservedAiMeta !== undefined ? { aiMeta: preservedAiMeta } : {}),
       ...(preservedTable !== undefined ? { table: preservedTable } : {}),
       updatedAt,
-    } as Extract<CanvasNode, { kind: K }>;
+    } as Extract<CanvasNode, { kind: NormalizedConvertedKind<K> }>;
   }
 
   const sharedBase = {
@@ -780,7 +773,7 @@ export function convertNodeKind<K extends CanvasNodeKind>(
       }
       if (node.content.trim().length > 0) {
         const projectedFromContent = buildTimelineFromNode(
-          { ...node, kind: "note" } as NoteNode,
+          { ...node, kind: "note", aiMeta: undefined } as NoteNode,
           node.timeline.startAt,
         );
         if (timelineItemsMatch(projectedFromContent.items, node.timeline.items)) {
@@ -790,7 +783,7 @@ export function convertNodeKind<K extends CanvasNodeKind>(
           const projectedFromAi = buildTimelineFromNode(
             {
               ...node,
-              kind: "ai_branch",
+              kind: "note",
               prompt: node.prompt ?? "",
               sourceSelection: preservedSelection,
               aiMeta: node.aiMeta,
@@ -808,13 +801,13 @@ export function convertNodeKind<K extends CanvasNodeKind>(
     return node.content;
   };
 
-  if (targetKind === "note") {
+  if (effectiveTargetKind === "note") {
     const content = projectTextContent();
     const title =
       node.title.trim().length > 0
         ? node.title
-        : node.kind === "ai_branch"
-          ? clampUtf16Safe(node.prompt.trim(), 48)
+        : preservedPrompt !== undefined && preservedPrompt.trim().length > 0
+          ? clampUtf16Safe(preservedPrompt.trim(), 48)
           : "";
     const result: NoteNode = {
       ...sharedBase,
@@ -822,41 +815,14 @@ export function convertNodeKind<K extends CanvasNodeKind>(
       kind: "note",
       title,
       content,
-      summary: deriveSummary(content.trim().length > 0 ? content : title),
+      summary: deriveSummary(
+        content.trim().length > 0 ? content : title || (preservedPrompt ?? ""),
+      ),
     };
-    return result as Extract<CanvasNode, { kind: K }>;
+    return result as Extract<CanvasNode, { kind: NormalizedConvertedKind<K> }>;
   }
 
-  if (targetKind === "ai_branch") {
-    const content = projectTextContent();
-    const prompt =
-      preservedPrompt !== undefined
-        ? preservedPrompt
-        : node.title.trim().length > 0
-          ? node.title.trim()
-          : firstNonEmptyLine(content);
-    const aiMeta: AiNodeMeta = preservedAiMeta ?? {
-      providerId: options.defaultProviderId ?? "mock-local",
-      model: options.defaultModel ?? "claude-sonnet",
-      status: content.trim().length > 0 ? "completed" : "draft",
-      timestampLabel: options.defaultTimestampLabel ?? "刚刚",
-    };
-    const title = node.title.trim().length > 0 ? node.title : prompt;
-    const result: AiBranchNode = {
-      ...sharedBase,
-      ...sidecarFields,
-      kind: "ai_branch",
-      title,
-      prompt,
-      content,
-      summary: deriveSummary(content.trim().length > 0 ? content : prompt),
-      sourceSelection: preservedSelection,
-      aiMeta,
-    };
-    return result as Extract<CanvasNode, { kind: K }>;
-  }
-
-  if (targetKind === "table") {
+  if (effectiveTargetKind === "table") {
     let table: TableData;
     if (preservedTable !== undefined) {
       if (node.kind === "timeline_task") {
@@ -898,8 +864,10 @@ export function convertNodeKind<K extends CanvasNodeKind>(
     const title =
       node.title.trim().length > 0
         ? node.title
-        : node.kind === "ai_branch"
-          ? clampUtf16Safe(node.prompt.trim(), 48)
+        : isNoteLikeKind(node.kind) &&
+            preservedPrompt !== undefined &&
+            preservedPrompt.trim().length > 0
+          ? clampUtf16Safe(preservedPrompt.trim(), 48)
           : "表格";
 
     const result: TableNode = {
@@ -912,10 +880,10 @@ export function convertNodeKind<K extends CanvasNodeKind>(
       summary: summarizeTableData(safeTable),
       table: safeTable,
     };
-    return result as Extract<CanvasNode, { kind: K }>;
+    return result as Extract<CanvasNode, { kind: NormalizedConvertedKind<K> }>;
   }
 
-  // targetKind === "timeline_task"
+  // effectiveTargetKind === "timeline_task"
   let timeline: TimelineTask;
   if (preservedTimeline !== undefined) {
     if (node.kind === "table") {
@@ -941,8 +909,8 @@ export function convertNodeKind<K extends CanvasNodeKind>(
         preservedTimeline.items.length === 0;
       const matchesAiKeyPoints =
         preservedDesc.length === 0 &&
-        node.kind === "ai_branch" &&
-        node.aiMeta.keyPoints !== undefined &&
+        isNoteLikeKind(node.kind) &&
+        node.aiMeta?.keyPoints !== undefined &&
         node.aiMeta.keyPoints.length > 0 &&
         timelineItemsMatch(projectedFromCurrent.items, preservedTimeline.items);
       timeline =
@@ -956,8 +924,10 @@ export function convertNodeKind<K extends CanvasNodeKind>(
   const title =
     node.title.trim().length > 0
       ? node.title
-      : node.kind === "ai_branch"
-        ? clampUtf16Safe(node.prompt.trim(), 48)
+      : isNoteLikeKind(node.kind) &&
+          preservedPrompt !== undefined &&
+          preservedPrompt.trim().length > 0
+        ? clampUtf16Safe(preservedPrompt.trim(), 48)
         : timeline.lane || "时间线";
   const result: TimelineTaskNode = {
     ...sharedBase,
@@ -968,5 +938,5 @@ export function convertNodeKind<K extends CanvasNodeKind>(
     summary: summarizeTimelineTasks(timeline.items),
     timeline,
   };
-  return result as Extract<CanvasNode, { kind: K }>;
+  return result as Extract<CanvasNode, { kind: NormalizedConvertedKind<K> }>;
 }

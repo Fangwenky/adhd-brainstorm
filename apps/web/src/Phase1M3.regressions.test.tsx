@@ -371,7 +371,8 @@ describe("PR #6 Round 2 regression suite (5 P0 + 9 P1 + P2)", () => {
     });
 
     clickCreateNoteFromDock();
-    fireEvent.click(screen.getByRole("button", { name: "+ AI 问答" }));
+    fireEvent.click(screen.getByRole("button", { name: "选择新建卡片类型" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: /AI 问答/ }));
 
     let idsAfterFirstRun: string[] = [];
     await waitFor(async () => {
@@ -396,7 +397,8 @@ describe("PR #6 Round 2 regression suite (5 P0 + 9 P1 + P2)", () => {
     });
 
     clickCreateNoteFromDock();
-    fireEvent.click(screen.getByRole("button", { name: "+ AI 问答" }));
+    fireEvent.click(screen.getByRole("button", { name: "选择新建卡片类型" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: /AI 问答/ }));
 
     await waitFor(async () => {
       const nodes = await storage.listEntities("nodes", { workspaceId: "ws-hub-0" });
@@ -687,7 +689,8 @@ describe("PR #6 Round 2 regression suite (5 P0 + 9 P1 + P2)", () => {
     });
 
     // Start a real streaming branch and emit live thinking + delta (not yet checkpointed!)
-    fireEvent.click(screen.getByRole("button", { name: "+ AI 问答" }));
+    fireEvent.click(screen.getByRole("button", { name: "选择新建卡片类型" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: /AI 问答/ }));
     await waitFor(() => {
       expect(activeSse).not.toBeNull();
     });
@@ -1565,7 +1568,8 @@ describe("PR #6 Round 3 regression suite (5 P1 + 4 P2)", () => {
     });
 
     // 1. Start a real AI stream and emit first delta so card is actively streaming
-    fireEvent.click(screen.getByRole("button", { name: "+ AI 问答" }));
+    fireEvent.click(screen.getByRole("button", { name: "选择新建卡片类型" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: /AI 问答/ }));
     await waitFor(() => {
       expect(activeSse).not.toBeNull();
     });
@@ -1948,7 +1952,8 @@ describe("PR #6 Round 3 regression suite (5 P1 + 4 P2)", () => {
     });
 
     // Start a real AI stream
-    fireEvent.click(screen.getByRole("button", { name: "+ AI 问答" }));
+    fireEvent.click(screen.getByRole("button", { name: "选择新建卡片类型" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: /AI 问答/ }));
     await waitFor(() => {
       expect(activeSse).not.toBeNull();
     });
@@ -2155,7 +2160,8 @@ describe("PR #6 Round 3 regression suite (5 P1 + 4 P2)", () => {
     });
 
     // Start Stream #1 via proxy -> uses tok-v1
-    fireEvent.click(screen.getByRole("button", { name: "+ AI 问答" }));
+    fireEvent.click(screen.getByRole("button", { name: "选择新建卡片类型" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: /AI 问答/ }));
     await waitFor(() => {
       expect(proxyStreams).toHaveLength(1);
     });
@@ -2202,7 +2208,8 @@ describe("PR #6 Round 3 regression suite (5 P1 + 4 P2)", () => {
     });
 
     // Start Stream #2 -> lazily picks up latest tok-v2 via getAuthToken()!
-    fireEvent.click(screen.getByRole("button", { name: "+ AI 问答" }));
+    fireEvent.click(screen.getByRole("button", { name: "选择新建卡片类型" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: /AI 问答/ }));
     await waitFor(() => {
       expect(proxyStreams).toHaveLength(2);
     });
@@ -2263,7 +2270,8 @@ describe("PR #6 Round 3 regression suite (5 P1 + 4 P2)", () => {
       expect(getActiveModelAttr()).toBe("gpt-4o-mini");
     });
 
-    fireEvent.click(screen.getByRole("button", { name: "+ AI 问答" }));
+    fireEvent.click(screen.getByRole("button", { name: "选择新建卡片类型" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: /AI 问答/ }));
     await waitFor(() => {
       expect(activeSse).not.toBeNull();
     });
@@ -2400,7 +2408,8 @@ describe("PR #6 Round 3 regression suite (5 P1 + 4 P2)", () => {
       expect(getActiveModelAttr()).toBe("mock-gpt-4o-stream");
     });
 
-    fireEvent.click(screen.getByRole("button", { name: "+ AI 问答" }));
+    fireEvent.click(screen.getByRole("button", { name: "选择新建卡片类型" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: /AI 问答/ }));
     await waitFor(() => {
       expect(activeSse).not.toBeNull();
     });

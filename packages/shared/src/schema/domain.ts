@@ -36,7 +36,7 @@ export interface SyncedUserSettings {
 export const DEFAULT_SYNCED_USER_SETTINGS: Readonly<SyncedUserSettings> = {
   theme: "paper",
   enablePromptCache: true,
-  defaultNewWorkspaceCardKind: "ai_branch",
+  defaultNewWorkspaceCardKind: "note",
   motionPreference: "system",
   atlasFloatEnabled: true,
   defaultProfileId: null,
@@ -174,11 +174,67 @@ export interface AiNodeMeta {
   keyPoints?: string[];
   keyPointsSource?: KeyPointsSource;
   usage?: StreamUsageStats;
+  editedByUser?: boolean;
 }
 
+/** Persistent 4-value node kind enum retained for 100% D1/sync backward compatibility. */
 export const CANVAS_NODE_KINDS = ["ai_branch", "note", "table", "timeline_task"] as const;
 
 export type CanvasNodeKind = (typeof CANVAS_NODE_KINDS)[number];
+
+/** v0.4 user-visible 3-kind enum (AI is a capability on `note`, not a separate card kind). */
+export const USER_VISIBLE_NODE_KINDS = ["note", "table", "timeline_task"] as const;
+
+export type UserVisibleNodeKind = (typeof USER_VISIBLE_NODE_KINDS)[number];
+
+export function isNoteLikeKind(kind: CanvasNodeKind): kind is "note" | "ai_branch" {
+  return kind === "note" || kind === "ai_branch";
+}
+
+export function normalizeVisibleNodeKind(kind: CanvasNodeKind): UserVisibleNodeKind {
+  return kind === "ai_branch" ? "note" : kind;
+}
+
+export function hasAiMetadata(node: CanvasNode): boolean {
+  return isNoteLikeKind(node.kind) && node.aiMeta !== undefined;
+}
+
+/**
+ * Returns true strictly when a note-like node (`"note"` or legacy `"ai_branch"`) carries an actual
+ * AI answer or active/attempted AI run — distinguishing it from plain handwritten notes that only
+ * store manual `keyPoints` in a draft placeholder `aiMeta` (`status: "draft"`, empty `providerId`/`model`).
+ *
+ * Semantics:
+ * - Non-note-like nodes (`table`, `timeline_task`) or missing `aiMeta` -> `false`.
+ * - `status === "completed" | "streaming" | "queued"` -> `true`.
+ * - `status === "aborted" | "error"` -> `true` when any AI session metadata or answer/prompt
+ *   (`providerId`, `model`, `prompt`, `content`, `error`, `thinking`) is non-empty.
+ * - `status === "draft"` -> `false` (including pure manual-keyPoints handwritten notes), EXCEPT
+ *   legacy `kind === "ai_branch"` rows that already carry both non-empty `prompt` and `content`
+ *   (e.g. v0.1 rows hydrated with `ai_meta_json: null`).
+ */
+export function hasAiAnswer(node: CanvasNode): boolean {
+  if (!isNoteLikeKind(node.kind) || node.aiMeta === undefined) {
+    return false;
+  }
+  const { status, providerId, model, error, thinking } = node.aiMeta;
+  if (status === "completed" || status === "streaming" || status === "queued") {
+    return true;
+  }
+  const hasPrompt = (node.prompt?.trim().length ?? 0) > 0;
+  const hasContent = node.content.trim().length > 0;
+  if (status === "aborted" || status === "error") {
+    return (
+      providerId.trim().length > 0 ||
+      model.trim().length > 0 ||
+      hasPrompt ||
+      hasContent ||
+      (error?.trim().length ?? 0) > 0 ||
+      (thinking?.trim().length ?? 0) > 0
+    );
+  }
+  return node.kind === "ai_branch" && hasPrompt && hasContent;
+}
 
 export interface CanvasNodeBase {
   id: string;
@@ -214,6 +270,9 @@ export interface AiBranchNode extends CanvasNodeBase {
 
 export interface NoteNode extends CanvasNodeBase {
   kind: "note";
+  prompt?: string;
+  sourceSelection?: SourceSelection | null;
+  aiMeta?: AiNodeMeta;
 }
 
 export interface TableNode extends CanvasNodeBase {
@@ -295,7 +354,7 @@ export function createWorkspace(
   const defaultCardKind: CanvasNodeKind =
     input.defaultCardKind !== undefined && isCanvasNodeKind(input.defaultCardKind)
       ? input.defaultCardKind
-      : "ai_branch";
+      : "note";
   return {
     id: input.id,
     title: input.title,
@@ -408,6 +467,9 @@ export function createAiBranchNode(
         ? { keyPointsSource: input.aiMeta.keyPointsSource }
         : {}),
       ...(input.aiMeta?.usage !== undefined ? { usage: { ...input.aiMeta.usage } } : {}),
+      ...(input.aiMeta?.editedByUser !== undefined
+        ? { editedByUser: input.aiMeta.editedByUser }
+        : {}),
     },
     isRoot: input.isRoot ?? false,
     collapsed: input.collapsed ?? false,
@@ -426,11 +488,40 @@ export function createNoteNode(
   const now = input.createdAt ?? Date.now();
   const title = input.title ?? "自由笔记";
   const content = input.content ?? "";
+  const sourceSelection =
+    input.sourceSelection !== undefined && input.sourceSelection !== null
+      ? createSourceSelection(input.sourceSelection)
+      : input.sourceSelection;
+  const parentId =
+    input.parentId ??
+    (sourceSelection !== undefined && sourceSelection !== null
+      ? sourceSelection.sourceNodeId
+      : null);
+
+  if (
+    sourceSelection !== undefined &&
+    sourceSelection !== null &&
+    parentId !== sourceSelection.sourceNodeId
+  ) {
+    throw new RangeError("NoteNode parentId must match sourceSelection.sourceNodeId.");
+  }
+
+  const aiMeta: AiNodeMeta | undefined =
+    input.aiMeta !== undefined
+      ? {
+          ...input.aiMeta,
+          ...(input.aiMeta.keyPoints !== undefined
+            ? { keyPoints: [...input.aiMeta.keyPoints] }
+            : {}),
+          ...(input.aiMeta.usage !== undefined ? { usage: { ...input.aiMeta.usage } } : {}),
+        }
+      : undefined;
+
   return {
     id: input.id,
     workspaceId: input.workspaceId,
     kind: "note",
-    parentId: input.parentId ?? null,
+    parentId,
     x: input.x ?? 0,
     y: input.y ?? 0,
     width: clampCardWidth(input.width ?? DEFAULT_CARD_WIDTHS.note),
@@ -444,8 +535,8 @@ export function createNoteNode(
     updatedAt: input.updatedAt ?? now,
     deletedAt: input.deletedAt ?? null,
     ...(input.prompt !== undefined ? { prompt: input.prompt } : {}),
-    ...(input.sourceSelection !== undefined ? { sourceSelection: input.sourceSelection } : {}),
-    ...(input.aiMeta !== undefined ? { aiMeta: input.aiMeta } : {}),
+    ...(sourceSelection !== undefined ? { sourceSelection } : {}),
+    ...(aiMeta !== undefined ? { aiMeta } : {}),
     ...(input.table !== undefined ? { table: input.table } : {}),
     ...(input.timeline !== undefined ? { timeline: input.timeline } : {}),
   };
@@ -753,7 +844,8 @@ export function isAiNodeMeta(value: unknown): value is AiNodeMeta {
     (value.completedAt === undefined || isFiniteNumber(value.completedAt)) &&
     keyPointsValid &&
     (value.keyPointsSource === undefined || isKeyPointsSource(value.keyPointsSource)) &&
-    (value.usage === undefined || isStreamUsageStats(value.usage))
+    (value.usage === undefined || isStreamUsageStats(value.usage)) &&
+    (value.editedByUser === undefined || typeof value.editedByUser === "boolean")
   );
 }
 

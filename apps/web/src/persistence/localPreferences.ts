@@ -6,6 +6,7 @@ import {
   isMotionPreference,
   isThemeId,
   type MotionPreference,
+  normalizeVisibleNodeKind,
   type ThemeId,
 } from "@adhd-brainstorm/shared";
 
@@ -25,7 +26,7 @@ export const LOCAL_PREFERENCES_STORAGE_KEY = "adhd_brainstorm_v02_prefs";
 export const DEFAULT_LOCAL_PREFERENCES: LocalUserPreferences = {
   theme: "paper",
   enablePromptCache: true,
-  defaultNewWorkspaceCardKind: "ai_branch",
+  defaultNewWorkspaceCardKind: "note",
   motionPreference: "system",
   atlasFloatEnabled: true,
   fontScale: "standard",
@@ -52,7 +53,7 @@ export function loadLocalPreferences(): LocalUserPreferences {
           ? rec.enablePromptCache
           : DEFAULT_LOCAL_PREFERENCES.enablePromptCache,
       defaultNewWorkspaceCardKind: isCanvasNodeKind(rec.defaultNewWorkspaceCardKind)
-        ? rec.defaultNewWorkspaceCardKind
+        ? normalizeVisibleNodeKind(rec.defaultNewWorkspaceCardKind)
         : DEFAULT_LOCAL_PREFERENCES.defaultNewWorkspaceCardKind,
       motionPreference: isMotionPreference(rec.motionPreference)
         ? rec.motionPreference

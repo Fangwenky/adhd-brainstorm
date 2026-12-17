@@ -1,6 +1,7 @@
 import {
   convertNodeKind,
   createAiBranchNode,
+  createNoteNode,
   createSourceSelection,
   createTableNode,
   createTimelineTaskItem,
@@ -19,11 +20,18 @@ import {
 } from "../adapters/storage.js";
 import { createDemoDataset, DEMO_SEED_TIMESTAMP } from "../data/demoDataset.js";
 import {
+  DEFAULT_LOCAL_PREFERENCES,
+  LOCAL_PREFERENCES_STORAGE_KEY,
+  loadLocalPreferences,
+  saveLocalPreferences,
+} from "./localPreferences.js";
+import {
   canvasNodeToSyncInput,
   loadSpatialStateFromStorage,
   migrateLegacyDemoSatellites,
   resetDemoDatasetInStorage,
   seedDemoDatasetIntoStorage,
+  syncWorkspaceToDomain,
   workspaceToSyncInput,
 } from "./spatialPersistence.js";
 
@@ -1087,7 +1095,7 @@ describe("spatialPersistence demo seed LWW, insert-if-absent, tombstone safety, 
     });
 
     const readWs = await storage.getEntity("workspaces", "ws-legacy-v01");
-    expect(readWs?.default_card_kind).toBe("ai_branch");
+    expect(readWs?.default_card_kind).toBe("note");
     const readNode = await storage.getEntity("nodes", "node-legacy-v01");
     expect(readNode?.is_root).toBe(0);
     expect(readNode?.table_json).toBeNull();
@@ -1146,7 +1154,7 @@ describe("spatialPersistence demo seed LWW, insert-if-absent, tombstone safety, 
 
     const hydrated = await loadSpatialStateFromStorage(storage);
     const loadedLegacyWs = hydrated.workspaces.find((w) => w.id === "ws-legacy-v01");
-    expect(loadedLegacyWs?.defaultCardKind).toBe("ai_branch");
+    expect(loadedLegacyWs?.defaultCardKind).toBe("note");
     const loadedV02Ws = hydrated.workspaces.find((w) => w.id === "ws-v02");
     expect(loadedV02Ws?.defaultCardKind).toBe("table");
 
@@ -1320,12 +1328,12 @@ describe("spatialPersistence demo seed LWW, insert-if-absent, tombstone safety, 
     expect(readwriteTxCount).toBe(0);
     expect(entityPutCount).toBe(0);
     expect(await idbStorage.countOutbox()).toBe(0);
-    expect(wsRead?.default_card_kind).toBe("ai_branch");
+    expect(wsRead?.default_card_kind).toBe("note");
     expect(wsRead?.updated_at).toBe(bareV01WsUpdatedAt);
     expect(nodeRead?.is_root).toBe(0);
     expect(nodeRead?.table_json).toBeNull();
     expect(nodeRead?.updated_at).toBe(bareV01NodeUpdatedAt);
-    expect(hydratedV01.workspaces[0]?.defaultCardKind).toBe("ai_branch");
+    expect(hydratedV01.workspaces[0]?.defaultCardKind).toBe("note");
     expect(hydratedV01.workspaceContent["ws-bare-v01"]?.nodes[0]?.isRoot).toBe(false);
     // Underlying raw IDB row updated_at was NEVER modified!
     expect(stores.get("workspaces")?.rows.get("ws-bare-v01")?.updated_at).toBe(bareV01WsUpdatedAt);
@@ -1394,18 +1402,191 @@ describe("spatialPersistence demo seed LWW, insert-if-absent, tombstone safety, 
     expect(reloadedNote?.aiMeta?.keyPoints).toEqual(["缩小到 2 分钟", "即时视觉反馈"]);
     expect(reloadedNote?.sourceSelection).toEqual(originalAi.sourceSelection);
 
-    // Convert back to ai_branch after reload -> 100% lossless!
+    // Convert back (legacy targetKind="ai_branch" normalizes to "note" in v0.4) -> 100% lossless!
     if (!reloadedNote) {
       throw new Error("Expected reloaded note node");
     }
     const restoredAi = convertNodeKind(reloadedNote, "ai_branch", { now: 5000 });
+    expect(restoredAi.kind).toBe("note");
     expect(restoredAi.prompt).toBe(originalAi.prompt);
     expect(restoredAi.content).toBe(originalAi.content);
     expect(restoredAi.sourceSelection).toEqual(originalAi.sourceSelection);
-    expect(restoredAi.aiMeta.keyPoints).toEqual(originalAi.aiMeta.keyPoints);
-    expect(restoredAi.aiMeta.usage).toEqual(originalAi.aiMeta.usage);
-    expect(restoredAi.aiMeta.thinking).toBe("内部推理链摘要");
+    expect(restoredAi.aiMeta?.keyPoints).toEqual(originalAi.aiMeta.keyPoints);
+    expect(restoredAi.aiMeta?.usage).toEqual(originalAi.aiMeta.usage);
+    expect(restoredAi.aiMeta?.thinking).toBe("内部推理链摘要");
 
     await idbStorage.close();
+  });
+
+  it("losslessly persists and hydrates v0.4 unified note nodes (prompt, sourceSelection, aiMeta with editedByUser/keyPoints/usage) and normalizes localPreferences", async () => {
+    const storage = new MemoryStorage({ clientId: "client-v04-persist", now: () => 9_000 });
+    const ws = createWorkspace({ id: "ws-v04-p", title: "v0.4 持久化画布", createdAt: 1000 });
+    expect(ws.defaultCardKind).toBe("note");
+
+    const sel = createSourceSelection({
+      sourceNodeId: "parent-note",
+      quote: "微步骤锚点",
+      startOffset: 3,
+      endOffset: 8,
+      anchorIndex: 1,
+    });
+    const parentNote = createNoteNode({
+      id: "parent-note",
+      workspaceId: ws.id,
+      title: "父笔记",
+      content: "包含微步骤锚点的正文",
+      createdAt: 1100,
+    });
+    const aiNote = createNoteNode({
+      id: "child-ai-note",
+      workspaceId: ws.id,
+      parentId: "parent-note",
+      title: "已充实笔记",
+      prompt: "把微步骤锚点展开成行动方案",
+      content: "经过用户二次编辑的 AI 回答正文。",
+      sourceSelection: sel,
+      aiMeta: {
+        providerId: "anthropic",
+        model: "claude-sonnet",
+        status: "completed",
+        timestampLabel: "10:18",
+        thinking: "简短思考链",
+        keyPoints: ["行动 1", "行动 2"],
+        keyPointsSource: "stream",
+        editedByUser: true,
+        usage: { inputTokens: 210, outputTokens: 80, cacheReadInputTokens: 150 },
+      },
+      createdAt: 1200,
+    });
+
+    await storage.putEntity("workspaces", workspaceToSyncInput(ws));
+    await storage.putEntity("nodes", canvasNodeToSyncInput(parentNote));
+    await storage.putEntity("nodes", canvasNodeToSyncInput(aiNote));
+
+    const hydrated = await loadSpatialStateFromStorage(storage);
+    const loadedWs = hydrated.workspaces.find((w) => w.id === ws.id);
+    expect(loadedWs?.defaultCardKind).toBe("note");
+
+    const loadedChild = hydrated.workspaceContent[ws.id]?.nodes.find(
+      (n) => n.id === "child-ai-note",
+    );
+    expect(loadedChild?.kind).toBe("note");
+    expect(loadedChild?.prompt).toBe(aiNote.prompt);
+    expect(loadedChild?.content).toBe(aiNote.content);
+    expect(loadedChild?.sourceSelection).toEqual(sel);
+    expect(loadedChild?.aiMeta).toEqual(aiNote.aiMeta);
+    expect(loadedChild?.aiMeta?.editedByUser).toBe(true);
+    expect(hydrated.thinkingByNodeId["child-ai-note"]).toBe("简短思考链");
+
+    // syncWorkspaceToDomain defaults missing default_card_kind to "note"
+    const wsFromMissingKind = syncWorkspaceToDomain(
+      {
+        id: "ws-missing-kind",
+        title: "缺省默认类型画布",
+        summary: "",
+        x: 0,
+        y: 0,
+        theme_token: "paper",
+        pinned: 0,
+        viewport_json: '{"x":0,"y":0,"zoom":1}',
+        created_at: 1000,
+        updated_at: 1000,
+        deleted_at: null,
+        client_rev: 1,
+        client_id: "c1",
+        seq: 1,
+      },
+      0,
+    );
+    expect(wsFromMissingKind.defaultCardKind).toBe("note");
+
+    // prepareLocalEntityWrite defaults missing default_card_kind to "note" on new writes,
+    // while preserving explicit legacy "ai_branch" records untouched!
+    const preparedNewWs = prepareLocalEntityWrite(
+      "workspaces",
+      {
+        id: "ws-prep-default",
+        title: "缺省写入画布",
+        summary: "",
+        x: 0,
+        y: 0,
+        theme_token: "paper",
+        pinned: 0,
+        viewport_json: '{"x":0,"y":0,"zoom":1}',
+      },
+      undefined,
+      undefined,
+      "c1",
+      10_000,
+      false,
+    );
+    expect(preparedNewWs.record.default_card_kind).toBe("note");
+
+    const legacyAiWsRecord: SyncWorkspaceRecord = {
+      id: "ws-legacy-explicit-ai",
+      title: "历史 AI 画布",
+      summary: "",
+      x: 0,
+      y: 0,
+      theme_token: "paper",
+      pinned: 0,
+      default_card_kind: "ai_branch",
+      viewport_json: '{"x":0,"y":0,"zoom":1}',
+      created_at: 1000,
+      updated_at: 1000,
+      deleted_at: null,
+      client_rev: 1,
+      client_id: "c1",
+      seq: 1,
+    };
+    await storage.applyRemoteChanges({ workspaces: [legacyAiWsRecord] });
+    const readLegacyAiWs = await storage.getEntity("workspaces", "ws-legacy-explicit-ai");
+    expect(readLegacyAiWs?.default_card_kind).toBe("ai_branch");
+
+    const preparedUpdateLegacyWs = prepareLocalEntityWrite(
+      "workspaces",
+      {
+        id: "ws-legacy-explicit-ai",
+        title: "重命名历史 AI 画布",
+        summary: "",
+        x: 0,
+        y: 0,
+        theme_token: "paper",
+        pinned: 0,
+        viewport_json: '{"x":0,"y":0,"zoom":1}',
+      },
+      legacyAiWsRecord,
+      undefined,
+      "c1",
+      11_000,
+      false,
+    );
+    expect(preparedUpdateLegacyWs.record.default_card_kind).toBe("ai_branch");
+
+    // localPreferences defaults to "note" and normalizes stored legacy "ai_branch" -> "note"
+    expect(DEFAULT_LOCAL_PREFERENCES.defaultNewWorkspaceCardKind).toBe("note");
+    const prevRaw = window.localStorage.getItem(LOCAL_PREFERENCES_STORAGE_KEY);
+    try {
+      window.localStorage.setItem(
+        LOCAL_PREFERENCES_STORAGE_KEY,
+        JSON.stringify({
+          ...DEFAULT_LOCAL_PREFERENCES,
+          defaultNewWorkspaceCardKind: "ai_branch",
+        }),
+      );
+      expect(loadLocalPreferences().defaultNewWorkspaceCardKind).toBe("note");
+
+      saveLocalPreferences({
+        ...DEFAULT_LOCAL_PREFERENCES,
+        defaultNewWorkspaceCardKind: "table",
+      });
+      expect(loadLocalPreferences().defaultNewWorkspaceCardKind).toBe("table");
+    } finally {
+      if (prevRaw === null) {
+        window.localStorage.removeItem(LOCAL_PREFERENCES_STORAGE_KEY);
+      } else {
+        window.localStorage.setItem(LOCAL_PREFERENCES_STORAGE_KEY, prevRaw);
+      }
+    }
   });
 });

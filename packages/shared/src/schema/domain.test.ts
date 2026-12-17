@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  CANVAS_NODE_KINDS,
   CARD_WIDTH_BOUNDS,
   createAiBranchNode,
   createCanvasEdge,
@@ -12,14 +13,22 @@ import {
   createWorkspaceLink,
   cycleTimelineTaskStatus,
   DEFAULT_CARD_WIDTHS,
+  DEFAULT_SYNCED_USER_SETTINGS,
   deriveSummary,
+  hasAiAnswer,
+  hasAiMetadata,
   isAiNodeMeta,
   isCanvasEdge,
   isCanvasNode,
+  isNoteLikeKind,
   isSourceSelection,
   isTableData,
+  isValidSyncedUserSettings,
+  normalizeVisibleNodeKind,
+  parseSyncedUserSettingsJson,
   summarizeTimelineTasks,
   TABLE_BOUNDS,
+  USER_VISIBLE_NODE_KINDS,
 } from "./domain.js";
 
 describe("shared domain schema contracts", () => {
@@ -314,7 +323,15 @@ describe("shared domain schema contracts", () => {
 
   it("supports v0.2 Workspace.defaultCardKind, CanvasNode.isRoot, TableNode bounds, and AiNodeMeta keyPoints/usage", () => {
     const defaultWs = createWorkspace({ id: "ws-default", title: "Default" });
-    expect(defaultWs.defaultCardKind).toBe("ai_branch");
+    expect(defaultWs.defaultCardKind).toBe("note");
+
+    const legacyWs = createWorkspace({
+      id: "ws-legacy-ai",
+      title: "Legacy AI Default",
+      defaultCardKind: "ai_branch",
+    });
+    expect(legacyWs.defaultCardKind).toBe("ai_branch");
+    expect(normalizeVisibleNodeKind(legacyWs.defaultCardKind)).toBe("note");
 
     const tableWs = createWorkspace({
       id: "ws-table",
@@ -451,5 +468,178 @@ describe("shared domain schema contracts", () => {
     expect(isCanvasNode(withoutIsRoot)).toBe(false);
     expect(isCanvasNode({ ...validNote, isRoot: 1 })).toBe(false);
     expect(isCanvasNode({ ...validNote, isRoot: "true" })).toBe(false);
+  });
+
+  it("supports v0.4 unified Note/AI model helpers, hasAiAnswer semantics, editedByUser validation, and backward-compat defaults", () => {
+    // Persistent 4-value enum vs visible 3-value enum
+    expect(CANVAS_NODE_KINDS).toEqual(["ai_branch", "note", "table", "timeline_task"]);
+    expect(USER_VISIBLE_NODE_KINDS).toEqual(["note", "table", "timeline_task"]);
+
+    expect(isNoteLikeKind("note")).toBe(true);
+    expect(isNoteLikeKind("ai_branch")).toBe(true);
+    expect(isNoteLikeKind("table")).toBe(false);
+    expect(isNoteLikeKind("timeline_task")).toBe(false);
+
+    expect(normalizeVisibleNodeKind("ai_branch")).toBe("note");
+    expect(normalizeVisibleNodeKind("note")).toBe("note");
+    expect(normalizeVisibleNodeKind("table")).toBe("table");
+    expect(normalizeVisibleNodeKind("timeline_task")).toBe("timeline_task");
+
+    // NoteNode supports optional prompt, sourceSelection (with parentId match guard), and aiMeta (with editedByUser)
+    const selection = createSourceSelection({
+      sourceNodeId: "parent-note",
+      quote: "核心摘录",
+      startOffset: 2,
+      endOffset: 6,
+    });
+    const aiNote = createNoteNode({
+      id: "note-ai-1",
+      workspaceId: "ws-1",
+      title: "AI 充实笔记",
+      prompt: "解释这个核心摘录",
+      content: "这里是 AI 生成并被用户编辑过的详细回答。",
+      sourceSelection: selection,
+      aiMeta: {
+        providerId: "anthropic",
+        model: "claude-sonnet",
+        status: "completed",
+        timestampLabel: "10:18",
+        keyPoints: ["要点 A", "要点 B"],
+        keyPointsSource: "stream",
+        editedByUser: true,
+      },
+    });
+    expect(aiNote.parentId).toBe("parent-note");
+    expect(isCanvasNode(aiNote)).toBe(true);
+    expect(hasAiMetadata(aiNote)).toBe(true);
+    expect(hasAiAnswer(aiNote)).toBe(true);
+    expect(isAiNodeMeta(aiNote.aiMeta)).toBe(true);
+    expect(isAiNodeMeta({ ...aiNote.aiMeta, editedByUser: false })).toBe(true);
+    expect(isAiNodeMeta({ ...aiNote.aiMeta, editedByUser: undefined })).toBe(true);
+    expect(isAiNodeMeta({ ...aiNote.aiMeta, editedByUser: "yes" })).toBe(false);
+
+    // Reject mismatched sourceSelection.sourceNodeId !== parentId on NoteNode
+    expect(() =>
+      createNoteNode({
+        id: "note-bad-sel",
+        workspaceId: "ws-1",
+        parentId: "other-parent",
+        sourceSelection: selection,
+      }),
+    ).toThrow(RangeError);
+    expect(isCanvasNode({ ...aiNote, parentId: "other-parent" })).toBe(false);
+    expect(isCanvasNode({ ...aiNote, prompt: 123 })).toBe(false);
+    expect(
+      isCanvasNode({
+        ...aiNote,
+        aiMeta: { ...aiNote.aiMeta, editedByUser: 1 },
+      }),
+    ).toBe(false);
+
+    // hasAiAnswer cleanly distinguishes manual-keypoints handwritten notes from AI answers/runs
+    const plainNote = createNoteNode({
+      id: "note-plain",
+      workspaceId: "ws-1",
+      title: "手写笔记",
+      content: "只有正文，没有 AI。",
+    });
+    expect(hasAiMetadata(plainNote)).toBe(false);
+    expect(hasAiAnswer(plainNote)).toBe(false);
+
+    const manualKeyPointsNote = createNoteNode({
+      id: "note-manual-kp",
+      workspaceId: "ws-1",
+      title: "带手写要点的笔记",
+      content: "用户自己写的正文内容。",
+      aiMeta: {
+        providerId: "",
+        model: "",
+        status: "draft",
+        timestampLabel: "",
+        keyPoints: ["手写要点 1", "手写要点 2"],
+        keyPointsSource: "manual",
+      },
+    });
+    expect(hasAiMetadata(manualKeyPointsNote)).toBe(true);
+    expect(hasAiAnswer(manualKeyPointsNote)).toBe(false);
+
+    const streamingNote = createNoteNode({
+      id: "note-streaming",
+      workspaceId: "ws-1",
+      prompt: "正在问",
+      aiMeta: { providerId: "p1", model: "gpt-4o", status: "streaming", timestampLabel: "生成中" },
+    });
+    expect(hasAiAnswer(streamingNote)).toBe(true);
+
+    const queuedNote = createNoteNode({
+      id: "note-queued",
+      workspaceId: "ws-1",
+      prompt: "排队中",
+      aiMeta: { providerId: "p1", model: "gpt-4o", status: "queued", timestampLabel: "排队中" },
+    });
+    expect(hasAiAnswer(queuedNote)).toBe(true);
+
+    const abortedNoteWithMeta = createNoteNode({
+      id: "note-aborted",
+      workspaceId: "ws-1",
+      prompt: "已中止",
+      aiMeta: { providerId: "p1", model: "gpt-4o", status: "aborted", timestampLabel: "10:19" },
+    });
+    expect(hasAiAnswer(abortedNoteWithMeta)).toBe(true);
+
+    const errorNoteWithMeta = createNoteNode({
+      id: "note-error",
+      workspaceId: "ws-1",
+      prompt: "出错了",
+      aiMeta: {
+        providerId: "p1",
+        model: "gpt-4o",
+        status: "error",
+        timestampLabel: "出错",
+        error: "timeout",
+      },
+    });
+    expect(hasAiAnswer(errorNoteWithMeta)).toBe(true);
+
+    const emptyErrorNote = createNoteNode({
+      id: "note-empty-err",
+      workspaceId: "ws-1",
+      content: "",
+      aiMeta: { providerId: "", model: "", status: "error", timestampLabel: "" },
+    });
+    expect(hasAiAnswer(emptyErrorNote)).toBe(false);
+
+    const draftLegacyAi = createAiBranchNode({
+      id: "legacy-draft-ai",
+      workspaceId: "ws-1",
+      prompt: "草稿问题",
+      content: "",
+      aiMeta: { providerId: "p1", model: "gpt-4o", status: "draft", timestampLabel: "草稿" },
+    });
+    expect(hasAiAnswer(draftLegacyAi)).toBe(false);
+
+    // Non-note-like nodes return false even with preserved sidecar aiMeta
+    const tableWithSidecarAi = createTableNode({
+      id: "tbl-with-ai",
+      workspaceId: "ws-1",
+      aiMeta: {
+        providerId: "anthropic",
+        model: "claude-sonnet",
+        status: "completed",
+        timestampLabel: "10:18",
+      },
+    });
+    expect(hasAiMetadata(tableWithSidecarAi)).toBe(false);
+    expect(hasAiAnswer(tableWithSidecarAi)).toBe(false);
+
+    // Default user settings -> "note", while legacy "ai_branch" remains 100% accepted!
+    expect(DEFAULT_SYNCED_USER_SETTINGS.defaultNewWorkspaceCardKind).toBe("note");
+    const legacySettingsPayload = {
+      ...DEFAULT_SYNCED_USER_SETTINGS,
+      defaultNewWorkspaceCardKind: "ai_branch" as const,
+    };
+    expect(isValidSyncedUserSettings(legacySettingsPayload)).toBe(true);
+    const parsedLegacy = parseSyncedUserSettingsJson(JSON.stringify(legacySettingsPayload));
+    expect(parsedLegacy?.defaultNewWorkspaceCardKind).toBe("ai_branch");
   });
 });

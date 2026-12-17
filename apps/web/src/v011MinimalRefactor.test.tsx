@@ -526,7 +526,7 @@ describe("v0.1.1 Minimalist Interaction Refactor (Spec §7 Acceptance Suite)", (
     const wsDockBtns = Array.from(
       document.querySelectorAll<HTMLButtonElement>("[data-hud-dock] .hud__split-create > button"),
     ).map((b) => b.textContent?.trim());
-    expect(wsDockBtns).toEqual(["+ AI 问答", "▾"]);
+    expect(wsDockBtns).toEqual(["+ 笔记", "▾"]);
 
     // [§7 #11] AI Branch Card footer has strictly 2 buttons ('追问' + '···' idle), zero old link/merge/Demo buttons
     const cardA = document.querySelector('[data-node-id="A"]') as HTMLElement;
@@ -1162,8 +1162,9 @@ describe("PR #10 Round 3 Surgical Regression Suite (P1-2, P1-3, P1-4)", () => {
       expect(nodes.some((n) => n.id === "C")).toBe(true);
     });
 
-    // 1. Spawn a brand-new streaming AI card via "+ AI 问答" -> immediately in "streaming" status
-    fireEvent.click(screen.getByRole("button", { name: "+ AI 问答" }));
+    // 1. Spawn a brand-new streaming AI card via dock dropdown -> immediately in "streaming" status
+    fireEvent.click(screen.getByRole("button", { name: "选择新建卡片类型" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: /AI 问答/ }));
 
     let streamingId = "";
     await waitFor(() => {
