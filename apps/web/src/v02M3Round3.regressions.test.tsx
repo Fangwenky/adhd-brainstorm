@@ -566,13 +566,13 @@ describe("PR #13 Round 3 Regressions (5 P1s + 5 P2s)", () => {
       '[data-node-id="ai-anchor-r3"]',
     ) as HTMLElement;
 
-    // 1. [P2-2] Select cardA, focus a button (e.g., "+ AI 问答"), press Enter -> MUST NOT enter editing on cardA!
+    // 1. [P2-2] Select cardA, focus a button (e.g., "+ 笔记"), press Enter -> MUST NOT enter editing on cardA!
     fireEvent.pointerDown(cardA, { button: 0, clientX: 150, clientY: 150, pointerId: 1 });
     fireEvent.pointerUp(cardA, { button: 0, clientX: 150, clientY: 150, pointerId: 1 });
     expect(cardA.classList.contains("is-selected")).toBe(true);
     expect(cardA.getAttribute("data-editing")).toBe("false");
 
-    const addDefaultBtn = screen.getByRole("button", { name: "+ AI 问答" });
+    const addDefaultBtn = screen.getByRole("button", { name: "+ 笔记" });
     addDefaultBtn.focus();
     expect(document.activeElement).toBe(addDefaultBtn);
     fireEvent.keyDown(addDefaultBtn, { key: "Enter" });

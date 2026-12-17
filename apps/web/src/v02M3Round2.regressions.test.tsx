@@ -572,6 +572,14 @@ describe("PR #13 Round 2 Regressions (P0-1..P0-4, P1-1..P1-13 & Core P2s)", () =
   it("[P1-4 & P1-5] preserves non-empty AI draft prompt on click-away, cleans up whitespace-then-cleared transient note/table/timeline with 0 outbox, deletes transient via menu with 0 tombstone/undo, and preserves transient card on sync hydration", async () => {
     const storage = new MemoryStorage({ clientId: "r2-p1-4-5" });
     await seedDemoDatasetIntoStorage(storage, createDemoDataset());
+    const wsInit = await storage.getEntity("workspaces", "ws-hub-0");
+    if (wsInit) {
+      await storage.putEntity(
+        "workspaces",
+        { ...wsInit, default_card_kind: "ai_branch" },
+        { skipOutbox: true },
+      );
+    }
 
     render(
       <App initialWorkspaceId="ws-hub-0" storage={storage} fetchImpl={createOfflineFetch()} />,

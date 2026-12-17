@@ -12,7 +12,9 @@ import {
   DEFAULT_CARD_WIDTHS,
   isCanvasNode,
   isTableData,
+  normalizeVisibleNodeKind,
   TABLE_BOUNDS,
+  USER_VISIBLE_NODE_KINDS,
 } from "../schema/domain.js";
 import { isValidNodeSyncPayload, isValidTableJson } from "../sync/protocol.js";
 import { convertNodeKind, parseMarkdownTable, serializeTableToMarkdown } from "./convert.js";
@@ -171,7 +173,7 @@ describe("lossless 4-kind card conversion & GFM pipe-table serialization", () =>
       for (const targetKind of CANVAS_NODE_KINDS) {
         const converted = convertNodeKind(source, targetKind, { now: 9999 });
         expect(converted.id).toBe(source.id);
-        expect(converted.kind).toBe(targetKind);
+        expect(converted.kind).toBe(normalizeVisibleNodeKind(targetKind));
         expect(converted.parentId).toBe(source.parentId);
         expect(converted.isRoot).toBe(source.isRoot);
         expect(isCanvasNode(converted)).toBe(true);
@@ -208,17 +210,25 @@ describe("lossless 4-kind card conversion & GFM pipe-table serialization", () =>
     });
 
     const asNote = convertNodeKind(originalAi, "note", { now: 2000 });
+    expect(asNote.kind).toBe("note");
     expect(asNote.content).toBe(originalAi.content);
+    expect(asNote.prompt).toBe(originalAi.prompt);
+    expect(asNote.sourceSelection).toEqual(originalAi.sourceSelection);
+    expect(asNote.aiMeta).toEqual(originalAi.aiMeta);
+
     const backFromNote = convertNodeKind(asNote, "ai_branch", { now: 3000 });
+    expect(backFromNote.kind).toBe("note");
     expect(backFromNote.prompt).toBe(originalAi.prompt);
     expect(backFromNote.content).toBe(originalAi.content);
     expect(backFromNote.sourceSelection).toEqual(originalAi.sourceSelection);
     expect(backFromNote.aiMeta).toEqual(originalAi.aiMeta);
 
     const asTable = convertNodeKind(originalAi, "table", { now: 2100 });
-    const backFromTable = convertNodeKind(asTable, "ai_branch", { now: 3100 });
+    const backFromTable = convertNodeKind(asTable, "note", { now: 3100 });
+    expect(backFromTable.kind).toBe("note");
     expect(backFromTable.prompt).toBe(originalAi.prompt);
     expect(backFromTable.content).toBe(originalAi.content);
+    expect(backFromTable.sourceSelection).toEqual(originalAi.sourceSelection);
     expect(backFromTable.aiMeta).toEqual(originalAi.aiMeta);
 
     // 2. table -> note -> table AND table -> timeline_task -> table (preserves custom col/row IDs, width, align, caption)
@@ -320,13 +330,16 @@ describe("lossless 4-kind card conversion & GFM pipe-table serialization", () =>
       "15 分钟可见成果降低阻力",
     ]);
 
-    // Unmodified timeline_task -> ai_branch AND -> note MUST preserve full multi-paragraph AI content!
+    // Unmodified timeline_task -> legacy ai_branch (normalized to note) AND -> note MUST preserve full multi-paragraph AI content!
     const backToAi = convertNodeKind(asTimeline, "ai_branch", { now: 3000 });
+    expect(backToAi.kind).toBe("note");
     expect(backToAi.content).toBe(fullContent);
-    expect(backToAi.aiMeta.keyPoints).toEqual(["编码奖赏预测误差", "15 分钟可见成果降低阻力"]);
+    expect(backToAi.aiMeta?.keyPoints).toEqual(["编码奖赏预测误差", "15 分钟可见成果降低阻力"]);
 
     const toNote = convertNodeKind(asTimeline, "note", { now: 3100 });
+    expect(toNote.kind).toBe("note");
     expect(toNote.content).toBe(fullContent);
+    expect(toNote.aiMeta?.keyPoints).toEqual(["编码奖赏预测误差", "15 分钟可见成果降低阻力"]);
 
     // If user explicitly edits the timeline items, converting to note projects the updated checklist
     const editedTimeline = {
@@ -402,7 +415,8 @@ describe("lossless 4-kind card conversion & GFM pipe-table serialization", () =>
       expect(asNote.aiMeta?.status).toBe("aborted");
 
       const backToAi = convertNodeKind(asNote, "ai_branch", { now: 3000 });
-      expect(backToAi.aiMeta.status).toBe("aborted");
+      expect(backToAi.kind).toBe("note");
+      expect(backToAi.aiMeta?.status).toBe("aborted");
     }
 
     // Defensive Object.hasOwn guard: malformed table referencing "toString" never leaks Function.prototype.toString
@@ -785,5 +799,96 @@ describe("lossless 4-kind card conversion & GFM pipe-table serialization", () =>
     const descBack = convertNodeKind(descAsNote, "timeline_task", { now: 8300 });
     expect(descBack.timeline.description).toBe("仅说明文字，暂无子任务");
     expect(descBack.timeline.items).toEqual([]);
+  });
+
+  it("supports v0.4 3-kind lossless conversion for AI-enriched note nodes and legacy ai_branch normalization", () => {
+    expect(USER_VISIBLE_NODE_KINDS).toEqual(["note", "table", "timeline_task"]);
+
+    const sel = createSourceSelection({
+      sourceNodeId: "p-root",
+      quote: "微步骤反馈",
+      startOffset: 0,
+      endOffset: 5,
+    });
+    const aiNote = createNoteNode({
+      id: "v04-ai-note",
+      workspaceId: "ws-1",
+      parentId: "p-root",
+      title: "AI 充实笔记",
+      prompt: "如何设计微步骤反馈？",
+      content: "把任务拆成 10 分钟内可验收的动作，并记录完成信号。",
+      sourceSelection: sel,
+      aiMeta: {
+        providerId: "anthropic",
+        model: "claude-sonnet",
+        status: "completed",
+        timestampLabel: "10:18",
+        keyPoints: ["10分钟微步骤", "可视化完成信号"],
+        keyPointsSource: "stream",
+        editedByUser: true,
+        usage: { inputTokens: 320, outputTokens: 90, cacheReadInputTokens: 200 },
+      },
+      createdAt: 1000,
+    });
+
+    // note -> table -> timeline_task -> note preserves ALL AI & anchor sidecars losslessly!
+    const asTable = convertNodeKind(aiNote, "table", { now: 2000 });
+    expect(asTable.kind).toBe("table");
+    expect(asTable.prompt).toBe(aiNote.prompt);
+    expect(asTable.aiMeta).toEqual(aiNote.aiMeta);
+    expect(asTable.sourceSelection).toEqual(sel);
+
+    const asTimeline = convertNodeKind(aiNote, "timeline_task", { now: 2100 });
+    expect(asTimeline.kind).toBe("timeline_task");
+    expect(asTimeline.timeline.items.map((i) => i.title)).toEqual([
+      "10分钟微步骤",
+      "可视化完成信号",
+    ]);
+    expect(asTimeline.aiMeta).toEqual(aiNote.aiMeta);
+
+    const backFromTimeline = convertNodeKind(asTimeline, "note", { now: 2200 });
+    expect(backFromTimeline.kind).toBe("note");
+    expect(backFromTimeline.content).toBe(aiNote.content);
+    expect(backFromTimeline.prompt).toBe(aiNote.prompt);
+    expect(backFromTimeline.aiMeta).toEqual(aiNote.aiMeta);
+    expect(backFromTimeline.sourceSelection).toEqual(sel);
+    expect(isCanvasNode(backFromTimeline)).toBe(true);
+
+    // Legacy ai_branch -> table -> note lands as kind: "note" with all AI fields preserved
+    const legacyAi = createAiBranchNode({
+      id: "v04-legacy-ai",
+      workspaceId: "ws-1",
+      parentId: "p-root",
+      prompt: "历史 AI 问答",
+      content: "历史 AI 回答正文",
+      sourceSelection: sel,
+      aiMeta: {
+        providerId: "openai",
+        model: "gpt-4o",
+        status: "completed",
+        timestampLabel: "09:30",
+        keyPoints: ["历史要点 A"],
+        keyPointsSource: "stream",
+        editedByUser: true,
+      },
+      createdAt: 500,
+    });
+    const legacyToTable = convertNodeKind(legacyAi, "table", { now: 2300 });
+    const legacyBackToNote = convertNodeKind(legacyToTable, "note", { now: 2400 });
+    expect(legacyBackToNote.kind).toBe("note");
+    expect(legacyBackToNote.prompt).toBe(legacyAi.prompt);
+    expect(legacyBackToNote.content).toBe(legacyAi.content);
+    expect(legacyBackToNote.aiMeta).toEqual(legacyAi.aiMeta);
+    expect(legacyBackToNote.sourceSelection).toEqual(sel);
+
+    // Direct legacy ai_branch -> note (or targetKind="ai_branch") normalizes kind to "note" cleanly
+    const normalizedDirect = convertNodeKind(legacyAi, "note", { now: 2500 });
+    expect(normalizedDirect.kind).toBe("note");
+    expect(normalizedDirect.prompt).toBe(legacyAi.prompt);
+    expect(normalizedDirect.aiMeta).toEqual(legacyAi.aiMeta);
+    const normalizedLegacyTarget = convertNodeKind(legacyAi, "ai_branch", { now: 2600 });
+    expect(normalizedLegacyTarget.kind).toBe("note");
+    expect(normalizedLegacyTarget.prompt).toBe(legacyAi.prompt);
+    expect(normalizedLegacyTarget.aiMeta).toEqual(legacyAi.aiMeta);
   });
 });

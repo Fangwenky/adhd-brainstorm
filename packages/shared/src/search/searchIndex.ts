@@ -1,4 +1,9 @@
-import type { CanvasNode, CanvasNodeKind, Workspace } from "../schema/domain.js";
+import {
+  type CanvasNode,
+  type CanvasNodeKind,
+  isNoteLikeKind,
+  type Workspace,
+} from "../schema/domain.js";
 
 export type SearchTargetKind = "workspace" | CanvasNodeKind;
 
@@ -457,9 +462,9 @@ export function createSearchIndex(input: SearchIndexInput): SearchIndex {
 
     const titleField = pushField("title", node.title);
     let promptField: IndexedField | null = null;
-    if (node.kind === "ai_branch") {
+    if (isNoteLikeKind(node.kind)) {
       promptField = pushField("prompt", node.prompt);
-      if (node.aiMeta.keyPoints && node.aiMeta.keyPoints.length > 0) {
+      if (node.aiMeta?.keyPoints && node.aiMeta.keyPoints.length > 0) {
         pushField("keyPoints", node.aiMeta.keyPoints.join(" · "));
       }
     }

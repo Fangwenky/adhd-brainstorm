@@ -927,6 +927,7 @@ export function parseStoredAiNodeMeta(aiMetaJson: string | null): StoredAiNodeMe
       ...(keyPoints !== undefined ? { keyPoints } : {}),
       ...(keyPointsSource !== undefined ? { keyPointsSource } : {}),
       ...(usage ? { usage } : {}),
+      ...(typeof parsed.editedByUser === "boolean" ? { editedByUser: parsed.editedByUser } : {}),
     };
   } catch {
     return defaults;
@@ -1060,6 +1061,7 @@ export function syncNodeRecordToCanvasNode(record: SyncNodeRecord): CanvasNode {
       ...(meta.keyPoints !== undefined ? { keyPoints: meta.keyPoints } : {}),
       ...(meta.keyPointsSource !== undefined ? { keyPointsSource: meta.keyPointsSource } : {}),
       ...(meta.usage !== undefined ? { usage: meta.usage } : {}),
+      ...(meta.editedByUser !== undefined ? { editedByUser: meta.editedByUser } : {}),
     };
   };
 

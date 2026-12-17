@@ -1698,7 +1698,7 @@ describe("StreamCoordinator concurrent orchestration", () => {
     expect(savedPreservedMeta.keyPointsSource).toBe("manual");
   });
 
-  it("[PR14 R2 P1-4] refuses non-table AI stream write-back (checkpoint, abort, completion) if node was converted to note or timeline_task", async () => {
+  it("[PR14 R2 P1-4] refuses non-table AI stream write-back (checkpoint, abort, completion) if node was converted to table or timeline_task", async () => {
     const storage = new MemoryStorage({ clientId: "sc-p14-kind-guard" });
     await storage.putEntity(
       "provider_profiles",
@@ -1707,7 +1707,7 @@ describe("StreamCoordinator concurrent orchestration", () => {
     );
     await storage.putEntity(
       "nodes",
-      makeNode("n-to-note", { prompt: "原始问答", content: "初始" }),
+      makeNode("n-to-table", { prompt: "原始问答", content: "初始" }),
       { skipOutbox: true },
     );
     await storage.putEntity(
@@ -1716,9 +1716,9 @@ describe("StreamCoordinator concurrent orchestration", () => {
       { skipOutbox: true },
     );
 
-    const noteGate = new Deferred<void>();
+    const tableGate = new Deferred<void>();
     const tlGate = new Deferred<void>();
-    const noteDeltaSent = new Deferred<void>();
+    const tableDeltaSent = new Deferred<void>();
     const tlDeltaSent = new Deferred<void>();
 
     const adapter: ModelAdapter = {
@@ -1726,10 +1726,10 @@ describe("StreamCoordinator concurrent orchestration", () => {
       requiresDesktop: false,
       async *stream(req) {
         yield { type: "start", model: req.model, startedAt: 1000 };
-        if (req.nodeId === "n-to-note") {
-          yield { type: "delta", text: "STALE_AI_DELTA_FOR_NOTE" };
-          noteDeltaSent.resolve();
-          await noteGate.promise;
+        if (req.nodeId === "n-to-table") {
+          yield { type: "delta", text: "STALE_AI_DELTA_FOR_TABLE" };
+          tableDeltaSent.resolve();
+          await tableGate.promise;
           yield { type: "done", finishReason: "stop" };
           return;
         }
@@ -1746,23 +1746,23 @@ describe("StreamCoordinator concurrent orchestration", () => {
       checkpointIntervalMs: 10,
     });
 
-    const hNote = await coordinator.startBranchStream({
-      nodeId: "n-to-note",
+    const hTable = await coordinator.startBranchStream({
+      nodeId: "n-to-table",
       profileId: "p-p14",
     });
-    await noteDeltaSent.promise;
+    await tableDeltaSent.promise;
 
-    // Simulate user converting n-to-note into a `note` while stream is still in flight
-    const curNote = await storage.getEntity("nodes", "n-to-note");
-    expect(curNote).toBeTruthy();
-    if (curNote) {
+    // Simulate user converting n-to-table into a `table` while stream is still in flight
+    const curTable = await storage.getEntity("nodes", "n-to-table");
+    expect(curTable).toBeTruthy();
+    if (curTable) {
       await storage.putEntity(
         "nodes",
         {
-          ...curNote,
-          kind: "note",
-          title: "用户笔记标题",
-          content: "用户已转换后的干净笔记内容",
+          ...curTable,
+          kind: "table",
+          title: "用户表格标题",
+          content: "| 列 | 值 |\n| --- | --- |\n| A | 1 |",
         },
         { skipOutbox: true },
       );
@@ -1770,13 +1770,13 @@ describe("StreamCoordinator concurrent orchestration", () => {
 
     // Wait past checkpoint interval, then let stream finish cleanly
     await new Promise((r) => setTimeout(r, 30));
-    noteGate.resolve();
-    await hNote.done;
+    tableGate.resolve();
+    await hTable.done;
 
-    const afterNote = await storage.getEntity("nodes", "n-to-note");
-    expect(afterNote?.kind).toBe("note");
-    expect(afterNote?.content).toBe("用户已转换后的干净笔记内容");
-    expect(afterNote?.content).not.toContain("STALE_AI_DELTA_FOR_NOTE");
+    const afterTable = await storage.getEntity("nodes", "n-to-table");
+    expect(afterTable?.kind).toBe("table");
+    expect(afterTable?.content).toBe("| 列 | 值 |\n| --- | --- |\n| A | 1 |");
+    expect(afterTable?.content).not.toContain("STALE_AI_DELTA_FOR_TABLE");
 
     // Repeat for conversion to `timeline_task` with stream abort
     const hTl = await coordinator.startBranchStream({
@@ -1878,5 +1878,199 @@ describe("StreamCoordinator concurrent orchestration", () => {
     expect(finalNode?.kind).toBe("note");
     expect(finalNode?.title).toBe("已转换为笔记");
     expect(finalNode?.content).toBe("用户新编辑的笔记内容");
+  });
+
+  it("supports v0.4 in-place streaming on note nodes with Plan-A keyPoints, 1s skipOutbox checkpoints, preserved handwritten prompt, 1-hop cross_link context, and legacy ai_branch retry compat", async () => {
+    vi.useFakeTimers();
+    const storage = new MemoryStorage({ clientId: "client-v04-note-stream" });
+    await storage.putEntity(
+      "provider_profiles",
+      makeProfile("p-v04", "anthropic", "claude-sonnet"),
+      {
+        skipOutbox: true,
+      },
+    );
+
+    // 1. Seed a handwritten note (prompt="") connected via 1-hop cross_link to a reference note
+    await storage.putEntity(
+      "nodes",
+      makeNode("n-cross-ref", {
+        kind: "note",
+        title: "神经机制卡片",
+        prompt: "",
+        content: "前额叶皮层负责抑制冲动并维持目标。",
+        ai_meta_json: JSON.stringify({
+          providerId: "",
+          model: "",
+          status: "draft",
+          timestampLabel: "",
+          keyPoints: ["前额叶维持目标", "新奇刺激提升多巴胺"],
+          keyPointsSource: "manual",
+        }),
+        created_at: 100,
+      }),
+      { skipOutbox: true },
+    );
+    await storage.putEntity(
+      "nodes",
+      makeNode("n-handwritten", {
+        kind: "note",
+        title: "如何克服任务启动阻力",
+        prompt: "",
+        content: "每次写长文档前都会拖延半小时，怎么破局？",
+        created_at: 200,
+      }),
+      { skipOutbox: true },
+    );
+    await storage.putEntity(
+      "edges",
+      {
+        id: "e-cross-v04",
+        workspace_id: "ws-stream",
+        source_node_id: "n-cross-ref",
+        target_node_id: "n-handwritten",
+        kind: "cross_link",
+        label: "",
+      },
+      { skipOutbox: true },
+    );
+
+    const writes: Array<{ skipOutbox: boolean; kind: string; prompt: string; content: string }> =
+      [];
+    const origPut = storage.putEntity.bind(storage);
+    storage.putEntity = (async (entity, input, options?: PutEntityOptions) => {
+      if (entity === "nodes" && input.id === "n-handwritten") {
+        writes.push({
+          skipOutbox: options?.skipOutbox === true,
+          kind: "kind" in input ? String(input.kind) : "",
+          prompt: "prompt" in input ? String(input.prompt) : "",
+          content: "content" in input ? String(input.content) : "",
+        });
+      }
+      return origPut(entity, input, options);
+    }) as typeof storage.putEntity;
+
+    const capturedRequests: StreamRequest[] = [];
+    const chunkGate = new Deferred<void>();
+    const midStreamReached = new Deferred<void>();
+
+    const adapter: ModelAdapter = {
+      kind: "anthropic",
+      requiresDesktop: false,
+      async *stream(req: StreamRequest): AsyncIterable<StreamChunk> {
+        capturedRequests.push(req);
+        yield { type: "start", model: req.model, startedAt: 1_770_000_000_000 };
+        yield {
+          type: "delta",
+          text: "<!--POINTS-->\n- 先写 2 分钟粗糙提纲\n- 关联前额叶目标提示\n<!--DETAIL-->\n### 破局步骤\n\n先用 2 分钟写下最粗糙的提纲，",
+        };
+        midStreamReached.resolve();
+        await chunkGate.promise;
+        yield { type: "delta", text: "再逐步补充细节。" };
+        yield { type: "done", finishReason: "stop" };
+      },
+    };
+
+    let syncPushCount = 0;
+    const events: StreamCoordinatorEvent[] = [];
+    const coordinator = new StreamCoordinator({
+      storage,
+      adapters: new Map([["anthropic", adapter]]),
+      checkpointIntervalMs: 1_000,
+      onRequestSyncPush: () => {
+        syncPushCount += 1;
+      },
+    });
+    coordinator.subscribe((ev) => events.push(ev));
+
+    const handle = await coordinator.startBranchStream({
+      nodeId: "n-handwritten",
+      profileId: "p-v04",
+    });
+
+    await midStreamReached.promise;
+    // Advance 1000ms to fire mid-stream checkpoint with skipOutbox=true
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(syncPushCount).toBe(0);
+    expect(writes.length).toBeGreaterThanOrEqual(2);
+    expect(writes.every((w) => w.skipOutbox === true)).toBe(true);
+    expect(writes.every((w) => w.kind === "note")).toBe(true);
+    expect(writes[writes.length - 1]?.prompt).toBe(
+      "如何克服任务启动阻力\n\n每次写长文档前都会拖延半小时，怎么破局？",
+    );
+
+    // Finish stream -> single terminal Outbox push
+    chunkGate.resolve();
+    const result = await handle.done;
+
+    expect(result.streamMode).toBe("note");
+    expect(result.status).toBe("completed");
+    expect(result.keyPoints).toEqual(["先写 2 分钟粗糙提纲", "关联前额叶目标提示"]);
+    expect(result.keyPointsSource).toBe("stream");
+    expect(result.content).toBe("### 破局步骤\n\n先用 2 分钟写下最粗糙的提纲，再逐步补充细节。");
+    expect(result.includedCrossLinkNodes).toEqual([{ id: "n-cross-ref", title: "神经机制卡片" }]);
+    expect(syncPushCount).toBe(1);
+    expect(writes[writes.length - 1]?.skipOutbox).toBe(false);
+
+    // Verify 1-hop cross_link context & handwritten prompt were sent to the model
+    const sentMessages = capturedRequests[0]?.messages ?? [];
+    const relatedMsg = sentMessages.find((m) => m.content.includes("<related "));
+    expect(relatedMsg?.content).toContain("神经机制卡片");
+    expect(relatedMsg?.content).toContain("前额叶维持目标");
+    expect(sentMessages[sentMessages.length - 1]?.content).toBe(
+      "如何克服任务启动阻力\n\n每次写长文档前都会拖延半小时，怎么破局？",
+    );
+
+    // Persisted record keeps kind="note", preserves handwritten prompt, and stores Plan-A keyPoints
+    const persistedNote = await storage.getEntity("nodes", "n-handwritten");
+    expect(persistedNote?.kind).toBe("note");
+    expect(persistedNote?.prompt).toBe(
+      "如何克服任务启动阻力\n\n每次写长文档前都会拖延半小时，怎么破局？",
+    );
+    expect(persistedNote?.content).toBe(
+      "### 破局步骤\n\n先用 2 分钟写下最粗糙的提纲，再逐步补充细节。",
+    );
+    const persistedMeta = parseStoredAiNodeMeta(persistedNote?.ai_meta_json ?? null);
+    expect(persistedMeta.status).toBe("completed");
+    expect(persistedMeta.keyPoints).toEqual(["先写 2 分钟粗糙提纲", "关联前额叶目标提示"]);
+    expect(events.some((ev) => ev.type === "delta" && ev.streamMode === "note")).toBe(true);
+
+    // 2. Legacy ai_branch retry continues working identically without rewriting kind!
+    await storage.putEntity(
+      "nodes",
+      makeNode("n-legacy-ai", {
+        kind: "ai_branch",
+        prompt: "历史 AI 卡片问题",
+        content: "旧回答",
+        ai_meta_json: JSON.stringify({
+          providerId: "p-v04",
+          model: "claude-sonnet",
+          status: "completed",
+          timestampLabel: "09:00",
+        }),
+      }),
+      { skipOutbox: true },
+    );
+    const legacyAdapter: ModelAdapter = {
+      kind: "anthropic",
+      requiresDesktop: false,
+      async *stream(req: StreamRequest): AsyncIterable<StreamChunk> {
+        yield { type: "start", model: req.model, startedAt: 1_770_000_010_000 };
+        yield { type: "delta", text: "<!--POINTS-->\n- 兼容要点\n<!--DETAIL-->\n兼容详细回答" };
+        yield { type: "done", finishReason: "stop" };
+      },
+    };
+    const legacyCoordinator = new StreamCoordinator({
+      storage,
+      adapters: new Map([["anthropic", legacyAdapter]]),
+    });
+    const retryHandle = await legacyCoordinator.retry("n-legacy-ai");
+    const retryResult = await retryHandle.done;
+    expect(retryResult.streamMode).toBe("ai_branch");
+    expect(retryResult.status).toBe("completed");
+    const retriedLegacy = await storage.getEntity("nodes", "n-legacy-ai");
+    expect(retriedLegacy?.kind).toBe("ai_branch");
+    expect(retriedLegacy?.prompt).toBe("历史 AI 卡片问题");
+    expect(retriedLegacy?.content).toBe("兼容详细回答");
   });
 });

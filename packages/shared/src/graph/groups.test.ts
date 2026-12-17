@@ -485,4 +485,30 @@ describe("deterministic O(V + E) root-node connected-groups algorithm", () => {
       "e-mid-a-target",
     ]);
   });
+
+  it("falls back from empty title to prompt for unified v0.4 note nodes in group naming", () => {
+    const noteWithPrompt = createNoteNode({
+      id: "note-prompt-root",
+      workspaceId: "ws-1",
+      title: "   ",
+      prompt: "为什么新奇刺激更容易启动注意力？",
+      content: "详细回答内容",
+      isRoot: true,
+      createdAt: 100,
+    });
+    const noteWithoutPrompt = createNoteNode({
+      id: "note-empty-title",
+      workspaceId: "ws-1",
+      title: "",
+      content: "无标题纯笔记",
+      isRoot: true,
+      createdAt: 200,
+    });
+
+    const res = deriveWorkspaceGroups({ nodes: [noteWithPrompt, noteWithoutPrompt], edges: [] });
+    expect(res.groups.find((g) => g.rootNodeId === "note-prompt-root")?.title).toBe(
+      "为什么新奇刺激更容易启动注意力？",
+    );
+    expect(res.groups.find((g) => g.rootNodeId === "note-empty-title")?.title).toBe("未命名群");
+  });
 });

@@ -412,6 +412,13 @@ export function isValidAiMetaV02Fields(parsed: Record<string, unknown>): boolean
   if ("usage" in parsed && parsed.usage !== undefined && !isStreamUsageStats(parsed.usage)) {
     return false;
   }
+  if (
+    "editedByUser" in parsed &&
+    parsed.editedByUser !== undefined &&
+    typeof parsed.editedByUser !== "boolean"
+  ) {
+    return false;
+  }
   return true;
 }
 

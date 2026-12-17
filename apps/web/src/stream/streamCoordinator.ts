@@ -2,8 +2,11 @@ import {
   type AdapterKind,
   type AdapterRuntimeContext,
   buildPromptMessages,
+  composeMarkdownDoc,
   createStructuredOutputParser,
   deriveSummary,
+  type IncludedCrossLinkNode,
+  isNoteLikeKind,
   isValidTableJson,
   type KeyPointsSource,
   type ModelAdapter,
@@ -56,6 +59,8 @@ export interface StartBranchStreamInput {
   readonly maxTokens?: number;
   readonly maxContextChars?: number;
   readonly maxAncestorDepth?: number;
+  readonly includeCrossLinks?: boolean;
+  readonly maxCrossLinkNodes?: number;
   readonly proxyUrl?: string;
   /** Enables Plan-A single-pass structured key points + Markdown output (defaults to `true`). */
   readonly enableStructuredSummary?: boolean;
@@ -70,7 +75,17 @@ export interface StreamUsageSummary extends StreamUsageStats {
   readonly cacheCreationInputTokens?: number;
 }
 
-export type StreamMode = "table" | "ai_branch";
+export type StreamMode = "table" | "note" | "ai_branch";
+
+function resolveStreamMode(kind: SyncNodeRecord["kind"] | undefined): StreamMode {
+  if (kind === "table") {
+    return "table";
+  }
+  if (kind === "note") {
+    return "note";
+  }
+  return "ai_branch";
+}
 
 export interface StreamJobResult {
   readonly requestId: string;
@@ -82,6 +97,7 @@ export interface StreamJobResult {
   readonly keyPoints?: readonly string[];
   readonly keyPointsSource?: KeyPointsSource;
   readonly table?: TableData;
+  readonly includedCrossLinkNodes?: readonly IncludedCrossLinkNode[];
   readonly timestampLabel?: string;
   readonly completedAt?: number;
   readonly errorCode?: StreamErrorCode;
@@ -188,6 +204,7 @@ interface InternalJob {
   readonly structuredParser: StructuredOutputParser | null;
   readonly manualKeyPoints: string[] | null;
   readonly isTableNode: boolean;
+  readonly streamMode: StreamMode;
   status: "queued" | "streaming" | "completed" | "aborted" | "error";
   content: string;
   thinking: string;
@@ -195,6 +212,7 @@ interface InternalJob {
   keyPointsSource: KeyPointsSource | undefined;
   parsedTable: TableData | undefined;
   parsedTableLineCount: number;
+  includedCrossLinkNodes: readonly IncludedCrossLinkNode[];
   usage: StreamUsageSummary | undefined;
   checkpointTimer: ReturnType<typeof setTimeout> | null;
   checkpointDirty: boolean;
@@ -361,7 +379,16 @@ export class StreamCoordinator {
           throw new RangeError(`Node "${input.nodeId}" was not found or is deleted.`);
         }
 
-        const prompt = (input.prompt ?? node.prompt).trim();
+        const explicitPrompt = input.prompt?.trim() ?? "";
+        const storedPrompt = node.prompt.trim();
+        const prompt =
+          explicitPrompt.length > 0
+            ? explicitPrompt
+            : storedPrompt.length > 0
+              ? storedPrompt
+              : isNoteLikeKind(node.kind)
+                ? composeMarkdownDoc(node.title, node.content).trim()
+                : "";
         if (prompt.length === 0) {
           throw new RangeError(`Node "${input.nodeId}" prompt must be non-empty.`);
         }
@@ -414,6 +441,7 @@ export class StreamCoordinator {
             : {}),
         };
         const isTableNode = node.kind === "table";
+        const streamMode = resolveStreamMode(node.kind);
         await this.#storage.putEntity(
           "nodes",
           {
@@ -451,6 +479,7 @@ export class StreamCoordinator {
           structuredParser: enableStructuredSummary ? createStructuredOutputParser() : null,
           manualKeyPoints,
           isTableNode,
+          streamMode,
           status: "queued",
           content: "",
           thinking: "",
@@ -458,6 +487,7 @@ export class StreamCoordinator {
           keyPointsSource: manualKeyPoints !== null ? "manual" : undefined,
           parsedTable: undefined,
           parsedTableLineCount: 0,
+          includedCrossLinkNodes: [],
           usage: undefined,
           checkpointTimer: null,
           checkpointDirty: false,
@@ -475,7 +505,7 @@ export class StreamCoordinator {
           type: "queued",
           nodeId: input.nodeId,
           requestId,
-          streamMode: isTableNode ? "table" : "ai_branch",
+          streamMode,
         });
         this.#pumpQueue();
 
@@ -545,6 +575,12 @@ export class StreamCoordinator {
         : {}),
       ...(overrides.maxAncestorDepth !== undefined
         ? { maxAncestorDepth: overrides.maxAncestorDepth }
+        : {}),
+      ...(overrides.includeCrossLinks !== undefined
+        ? { includeCrossLinks: overrides.includeCrossLinks }
+        : {}),
+      ...(overrides.maxCrossLinkNodes !== undefined
+        ? { maxCrossLinkNodes: overrides.maxCrossLinkNodes }
         : {}),
       ...(overrides.proxyUrl !== undefined ? { proxyUrl: overrides.proxyUrl } : {}),
       ...(overrides.enableStructuredSummary !== undefined
@@ -814,13 +850,13 @@ export class StreamCoordinator {
         ? [...initialMeta.keyPoints]
         : null;
 
-    const streamMode: StreamMode = node?.kind === "table" ? "table" : "ai_branch";
+    const streamMode: StreamMode = resolveStreamMode(node?.kind);
     try {
       const latestNode = await this.#storage.getEntity("nodes", input.nodeId);
       if (
         latestNode &&
         latestNode.deleted_at === null &&
-        (streamMode === "table" ? latestNode.kind === "table" : latestNode.kind === "ai_branch")
+        (streamMode === "table" ? latestNode.kind === "table" : isNoteLikeKind(latestNode.kind))
       ) {
         const meta = parseStoredAiNodeMeta(latestNode.ai_meta_json);
         if (meta.keyPointsSource === "manual" && Array.isArray(meta.keyPoints)) {
@@ -905,14 +941,14 @@ export class StreamCoordinator {
 
     const nowMs = this.#now();
     const terminalTimestampLabel = formatClockLabel(nowMs);
-    const streamMode: StreamMode = job.isTableNode ? "table" : "ai_branch";
+    const streamMode: StreamMode = job.streamMode;
 
     try {
       const latestNode = await this.#storage.getEntity("nodes", job.input.nodeId);
       if (
         latestNode &&
         latestNode.deleted_at === null &&
-        (job.isTableNode ? latestNode.kind === "table" : latestNode.kind === "ai_branch")
+        (job.isTableNode ? latestNode.kind === "table" : isNoteLikeKind(latestNode.kind))
       ) {
         const finalMeta: StoredAiNodeMeta = {
           providerId: job.profile.id,
@@ -1020,7 +1056,7 @@ export class StreamCoordinator {
       !latestNode ||
       latestNode.deleted_at !== null ||
       job.status !== "streaming" ||
-      !(job.isTableNode ? latestNode.kind === "table" : latestNode.kind === "ai_branch")
+      !(job.isTableNode ? latestNode.kind === "table" : isNoteLikeKind(latestNode.kind))
     ) {
       return;
     }
@@ -1085,7 +1121,7 @@ export class StreamCoordinator {
 
   async #runJob(job: InternalJob): Promise<void> {
     job.status = "streaming";
-    const streamMode: StreamMode = job.isTableNode ? "table" : "ai_branch";
+    const streamMode: StreamMode = job.streamMode;
     let finishReason: "stop" | "length" | "aborted" = "stop";
     let errorCode: StreamErrorCode | undefined;
     let errorMessage: string | undefined;
@@ -1118,7 +1154,7 @@ export class StreamCoordinator {
       const effectiveSystemPrompt = job.isTableNode
         ? job.input.systemPrompt?.trim() || TABLE_GENERATION_SYSTEM_PROMPT
         : buildEffectiveSystemPrompt(job.input.systemPrompt, enableStructuredSummary);
-      const messages = buildPromptMessages(
+      const promptResult = buildPromptMessages(
         { nodes: canvasNodes, edges: canvasEdges },
         job.input.nodeId,
         {
@@ -1129,8 +1165,15 @@ export class StreamCoordinator {
             ? { maxContextChars: job.input.maxContextChars }
             : {}),
           ...(effectiveSystemPrompt !== undefined ? { systemPrompt: effectiveSystemPrompt } : {}),
+          ...(!job.isTableNode ? { promptOverride: job.prompt } : {}),
+          includeCrossLinks: job.input.includeCrossLinks ?? true,
+          ...(job.input.maxCrossLinkNodes !== undefined
+            ? { maxCrossLinkNodes: job.input.maxCrossLinkNodes }
+            : {}),
         },
       );
+      const messages = promptResult.messages;
+      job.includedCrossLinkNodes = promptResult.includedCrossLinkNodes;
       if (job.isTableNode && messages.length > 0) {
         const lastIdx = messages.length - 1;
         const lastMsg = messages[lastIdx];
@@ -1413,7 +1456,7 @@ export class StreamCoordinator {
       if (
         latestNode &&
         latestNode.deleted_at === null &&
-        (job.isTableNode ? latestNode.kind === "table" : latestNode.kind === "ai_branch")
+        (job.isTableNode ? latestNode.kind === "table" : isNoteLikeKind(latestNode.kind))
       ) {
         terminalNowMs = this.#now();
         terminalTimestampLabel =
@@ -1535,6 +1578,9 @@ export class StreamCoordinator {
             }
           : {}),
         ...(job.isTableNode && job.parsedTable !== undefined ? { table: job.parsedTable } : {}),
+        ...(job.includedCrossLinkNodes.length > 0
+          ? { includedCrossLinkNodes: job.includedCrossLinkNodes }
+          : {}),
         timestampLabel: resolvedTerminalLabel,
         ...(terminalStatus === "completed" ? { completedAt: terminalNowMs } : {}),
         ...(terminalStatus === "aborted" && job.skipOutboxOnAbort ? { superseded: true } : {}),

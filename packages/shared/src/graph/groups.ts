@@ -1,4 +1,4 @@
-import type { CanvasEdge, CanvasNode } from "../schema/domain.js";
+import { type CanvasEdge, type CanvasNode, isNoteLikeKind } from "../schema/domain.js";
 
 export type WorkspaceGroupKind = "rooted" | "unrooted" | "isolated";
 
@@ -65,8 +65,8 @@ function resolveGroupTitle(anchor: CanvasNode): string {
   if (title.length > 0) {
     return title;
   }
-  if (anchor.kind === "ai_branch") {
-    const prompt = anchor.prompt.trim();
+  if (isNoteLikeKind(anchor.kind)) {
+    const prompt = anchor.prompt?.trim() ?? "";
     if (prompt.length > 0) {
       return prompt;
     }

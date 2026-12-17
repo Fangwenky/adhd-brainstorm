@@ -423,4 +423,56 @@ describe("pure in-memory zero-dependency search index", () => {
       }
     }
   });
+
+  it("indexes prompt and aiMeta.keyPoints on unified v0.4 note nodes", () => {
+    const ws = createWorkspace({ id: "ws-v04-search", title: "v0.4 笔记搜索", updatedAt: 1000 });
+    const aiEnrichedNote = createNoteNode({
+      id: "n-v04-ai-note",
+      workspaceId: "ws-v04-search",
+      title: "注意力启动策略",
+      prompt: "如何利用奖赏预测误差克服拖延",
+      content: "通过微步骤反馈建立正向循环。",
+      aiMeta: {
+        providerId: "anthropic",
+        model: "claude-sonnet",
+        status: "completed",
+        timestampLabel: "10:18",
+        keyPoints: ["2分钟极简起步", "多巴胺预期差闭环"],
+        keyPointsSource: "stream",
+      },
+      updatedAt: 2000,
+    });
+    const manualKpNote = createNoteNode({
+      id: "n-v04-manual-kp",
+      workspaceId: "ws-v04-search",
+      title: "读书笔记",
+      content: "普通正文内容",
+      aiMeta: {
+        providerId: "",
+        model: "",
+        status: "draft",
+        timestampLabel: "",
+        keyPoints: ["手写独家关键洞见"],
+        keyPointsSource: "manual",
+      },
+      updatedAt: 2100,
+    });
+
+    const index = createSearchIndex({ workspaces: [ws], nodes: [aiEnrichedNote, manualKpNote] });
+
+    const promptHits = index.search("克服拖延");
+    expect(promptHits).toHaveLength(1);
+    expect(promptHits[0]?.id).toBe("n-v04-ai-note");
+    expect(promptHits[0]?.matchedField).toBe("prompt");
+
+    const aiKeyPointHits = index.search("预期差闭环");
+    expect(aiKeyPointHits).toHaveLength(1);
+    expect(aiKeyPointHits[0]?.id).toBe("n-v04-ai-note");
+    expect(aiKeyPointHits[0]?.matchedField).toBe("keyPoints");
+
+    const manualKeyPointHits = index.search("独家关键洞见");
+    expect(manualKeyPointHits).toHaveLength(1);
+    expect(manualKeyPointHits[0]?.id).toBe("n-v04-manual-kp");
+    expect(manualKeyPointHits[0]?.matchedField).toBe("keyPoints");
+  });
 });

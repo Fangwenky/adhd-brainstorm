@@ -1933,4 +1933,299 @@ describe("local-first incremental sync API (/api/sync/*)", () => {
     );
     expect(badPushRes.status).toBe(400);
   });
+
+  it("supports v0.4 zero-migration unified note+AI sync, legacy ai_branch lossless round-trip, workspace default_card_kind='note', and legacy user_settings compat", async () => {
+    const { app, env, authHeaders } = await setupAuthedApi();
+    {
+      const noteAiMeta = {
+        providerId: "anthropic",
+        model: "claude-sonnet",
+        status: "completed",
+        timestampLabel: "10:18",
+        keyPoints: ["要点 1：微步骤反馈", "要点 2：空间锚点"],
+        keyPointsSource: "stream",
+        editedByUser: true,
+        usage: { inputTokens: 420, outputTokens: 110, cacheReadInputTokens: 300 },
+      };
+      const noteSelection = {
+        sourceNodeId: "node-legacy-ai",
+        quote: "多巴胺奖赏预测误差",
+        startOffset: 4,
+        endOffset: 13,
+        anchorIndex: 1,
+      };
+
+      // 1. Push:
+      // - new workspace omitting default_card_kind (must default to "note")
+      // - legacy workspace with explicit default_card_kind = "ai_branch" (must preserve "ai_branch")
+      // - legacy kind="ai_branch" parent node
+      // - v0.4 kind="note" child node with prompt + ai_meta_json (keyPoints + editedByUser) + source_selection_json
+      // - legacy user_settings with defaultNewWorkspaceCardKind = "ai_branch" (must NOT 400!)
+      const pushRes = await app.request(
+        "https://worker.example/api/sync/push",
+        {
+          method: "POST",
+          headers: authHeaders,
+          body: JSON.stringify({
+            clientId: "client-v04-m1",
+            ops: [
+              {
+                opId: "op-ws-new-default",
+                entity: "workspaces",
+                id: "ws-v04-new",
+                record: {
+                  title: "v0.4 新画布（缺省默认类型）",
+                  summary: "",
+                  x: 0,
+                  y: 0,
+                  theme_token: "paper",
+                  pinned: 0,
+                  viewport_json: '{"x":0,"y":0,"zoom":1}',
+                },
+                updatedAt: 20_000,
+                clientRev: 1,
+                deletedAt: null,
+              },
+              {
+                opId: "op-ws-legacy-ai",
+                entity: "workspaces",
+                id: "ws-legacy-ai",
+                record: {
+                  title: "历史 AI 画布",
+                  summary: "",
+                  x: 100,
+                  y: 0,
+                  theme_token: "paper",
+                  pinned: 0,
+                  default_card_kind: "ai_branch",
+                  viewport_json: '{"x":0,"y":0,"zoom":1}',
+                },
+                updatedAt: 20_001,
+                clientRev: 1,
+                deletedAt: null,
+              },
+              {
+                opId: "op-node-legacy-ai",
+                entity: "nodes",
+                id: "node-legacy-ai",
+                record: {
+                  workspace_id: "ws-v04-new",
+                  kind: "ai_branch",
+                  parent_id: null,
+                  x: 0,
+                  y: 0,
+                  width: 420,
+                  height: null,
+                  title: "历史 AI 卡",
+                  prompt: "什么是多巴胺奖赏预测误差？",
+                  content: "多巴胺奖赏预测误差反映了预期与实际反馈之间的差值。",
+                  summary: "多巴胺奖赏预测误差",
+                  source_selection_json: null,
+                  timeline_json: null,
+                  ai_meta_json: JSON.stringify({
+                    providerId: "openai",
+                    model: "gpt-4o",
+                    status: "completed",
+                    timestampLabel: "09:15",
+                    keyPoints: ["历史要点 A"],
+                    keyPointsSource: "stream",
+                  }),
+                  is_root: 1,
+                  collapsed: 0,
+                },
+                updatedAt: 20_002,
+                clientRev: 1,
+                deletedAt: null,
+              },
+              {
+                opId: "op-node-v04-note-ai",
+                entity: "nodes",
+                id: "node-v04-note-ai",
+                record: {
+                  workspace_id: "ws-v04-new",
+                  kind: "note",
+                  parent_id: "node-legacy-ai",
+                  x: 480,
+                  y: 0,
+                  width: 380,
+                  height: null,
+                  title: "v0.4 统一 AI 笔记",
+                  prompt: "把奖赏预测误差应用到日常任务启动",
+                  content: "将第一步缩小到 2 分钟并记录可见反馈（已手动润色）。",
+                  summary: "微步骤反馈启动",
+                  source_selection_json: JSON.stringify(noteSelection),
+                  timeline_json: null,
+                  ai_meta_json: JSON.stringify(noteAiMeta),
+                  is_root: 0,
+                  collapsed: 0,
+                },
+                updatedAt: 20_003,
+                clientRev: 1,
+                deletedAt: null,
+              },
+              {
+                opId: "op-us-legacy-ai-branch",
+                entity: "user_settings",
+                id: "default",
+                record: {
+                  settings: {
+                    theme: "paper",
+                    enablePromptCache: true,
+                    defaultNewWorkspaceCardKind: "ai_branch",
+                    motionPreference: "system",
+                    atlasFloatEnabled: true,
+                    defaultProfileId: null,
+                    fontScale: "standard",
+                  },
+                },
+                updatedAt: 20_004,
+                clientRev: 1,
+                deletedAt: null,
+              },
+            ],
+          }),
+        },
+        env,
+      );
+      expect(pushRes.status).toBe(200);
+      const pushBody = (await pushRes.json()) as SyncPushResponse;
+      expect(pushBody.accepted).toHaveLength(5);
+      expect(pushBody.conflicts).toEqual([]);
+
+      // 2. Verify /api/sync/pull round-trip
+      const pullRes = await app.request(
+        "https://worker.example/api/sync/pull?cursor=0",
+        { method: "GET", headers: authHeaders },
+        env,
+      );
+      expect(pullRes.status).toBe(200);
+      const pullBody = (await pullRes.json()) as SyncPullResponse;
+
+      const pulledNewWs = pullBody.changes.workspaces.find((w) => w.id === "ws-v04-new");
+      expect(pulledNewWs?.default_card_kind).toBe("note");
+      const pulledLegacyWs = pullBody.changes.workspaces.find((w) => w.id === "ws-legacy-ai");
+      expect(pulledLegacyWs?.default_card_kind).toBe("ai_branch");
+
+      const pulledLegacyNode = pullBody.changes.nodes.find((n) => n.id === "node-legacy-ai");
+      expect(pulledLegacyNode?.kind).toBe("ai_branch");
+      expect(pulledLegacyNode?.prompt).toBe("什么是多巴胺奖赏预测误差？");
+
+      const pulledNoteAi = pullBody.changes.nodes.find((n) => n.id === "node-v04-note-ai");
+      expect(pulledNoteAi?.kind).toBe("note");
+      expect(pulledNoteAi?.prompt).toBe("把奖赏预测误差应用到日常任务启动");
+      expect(JSON.parse(pulledNoteAi?.source_selection_json ?? "null")).toEqual(noteSelection);
+      expect(JSON.parse(pulledNoteAi?.ai_meta_json ?? "null")).toEqual(noteAiMeta);
+
+      const pulledSettings = pullBody.changes.user_settings?.find((s) => s.id === "default");
+      expect(JSON.parse(pulledSettings?.settings_json ?? "{}")).toMatchObject({
+        defaultNewWorkspaceCardKind: "ai_branch",
+      });
+
+      // 3. Verify /api/sync/snapshot returns identical lossless records
+      const snapRes = await app.request(
+        "https://worker.example/api/sync/snapshot",
+        { method: "GET", headers: authHeaders },
+        env,
+      );
+      expect(snapRes.status).toBe(200);
+      const snapBody = (await snapRes.json()) as SyncSnapshotResponse;
+      const snapNoteAi = snapBody.changes.nodes.find((n) => n.id === "node-v04-note-ai");
+      expect(snapNoteAi?.kind).toBe("note");
+      expect(JSON.parse(snapNoteAi?.ai_meta_json ?? "null")).toEqual(noteAiMeta);
+      expect(JSON.parse(snapNoteAi?.source_selection_json ?? "null")).toEqual(noteSelection);
+
+      // 4. Updating legacy workspace without resending default_card_kind MUST NOT mutate existing "ai_branch"!
+      const updateLegacyWsRes = await app.request(
+        "https://worker.example/api/sync/push",
+        {
+          method: "POST",
+          headers: authHeaders,
+          body: JSON.stringify({
+            clientId: "client-v04-m1",
+            ops: [
+              {
+                opId: "op-ws-legacy-rename",
+                entity: "workspaces",
+                id: "ws-legacy-ai",
+                record: { title: "历史 AI 画布（仅改名）" },
+                updatedAt: 20_010,
+                clientRev: 2,
+                deletedAt: null,
+              },
+            ],
+          }),
+        },
+        env,
+      );
+      expect(updateLegacyWsRes.status).toBe(200);
+      const snapAfterRename = (await (
+        await app.request(
+          "https://worker.example/api/sync/snapshot",
+          { method: "GET", headers: authHeaders },
+          env,
+        )
+      ).json()) as SyncSnapshotResponse;
+      expect(
+        snapAfterRename.changes.workspaces.find((w) => w.id === "ws-legacy-ai")?.default_card_kind,
+      ).toBe("ai_branch");
+
+      // 5. Reject invalid editedByUser type and mismatched source_selection_json on kind="note"
+      const badEditedByUserRes = await app.request(
+        "https://worker.example/api/sync/push",
+        {
+          method: "POST",
+          headers: authHeaders,
+          body: JSON.stringify({
+            clientId: "client-v04-m1",
+            ops: [
+              {
+                opId: "op-bad-edited-by-user",
+                entity: "nodes",
+                id: "node-bad-meta",
+                record: {
+                  workspace_id: "ws-v04-new",
+                  kind: "note",
+                  ai_meta_json: JSON.stringify({ editedByUser: "true" }),
+                },
+                updatedAt: 20_020,
+                clientRev: 1,
+                deletedAt: null,
+              },
+            ],
+          }),
+        },
+        env,
+      );
+      expect(badEditedByUserRes.status).toBe(400);
+
+      const badSourceSelectionRes = await app.request(
+        "https://worker.example/api/sync/push",
+        {
+          method: "POST",
+          headers: authHeaders,
+          body: JSON.stringify({
+            clientId: "client-v04-m1",
+            ops: [
+              {
+                opId: "op-bad-note-selection",
+                entity: "nodes",
+                id: "node-bad-sel",
+                record: {
+                  workspace_id: "ws-v04-new",
+                  kind: "note",
+                  parent_id: "different-parent",
+                  source_selection_json: JSON.stringify(noteSelection),
+                },
+                updatedAt: 20_021,
+                clientRev: 1,
+                deletedAt: null,
+              },
+            ],
+          }),
+        },
+        env,
+      );
+      expect(badSourceSelectionRes.status).toBe(400);
+    }
+  });
 });

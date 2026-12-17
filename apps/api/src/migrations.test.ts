@@ -548,7 +548,7 @@ describe("Cloudflare D1 0002_v02_schema.sql lossless migration & v0.2 sync compa
     const pulledV02Ws = pullBody.changes.workspaces.find((w) => w.id === "ws-v02-table");
     expect(pulledV02Ws?.default_card_kind).toBe("table");
     const pulledLegacyWs = pullBody.changes.workspaces.find((w) => w.id === "ws-v01-compat");
-    expect(pulledLegacyWs?.default_card_kind).toBe("ai_branch");
+    expect(pulledLegacyWs?.default_card_kind).toBe("note");
 
     const pulledClearedTable = pullBody.changes.nodes.find((n) => n.id === "node-v02-table");
     expect(pulledClearedTable?.table_json).toBeNull();

@@ -1,6 +1,7 @@
 import {
   convertNodeKind,
   createAiBranchNode,
+  createNoteNode,
   createSourceSelection,
   createTableNode,
   createTimelineTaskItem,
@@ -19,11 +20,18 @@ import {
 } from "../adapters/storage.js";
 import { createDemoDataset, DEMO_SEED_TIMESTAMP } from "../data/demoDataset.js";
 import {
+  DEFAULT_LOCAL_PREFERENCES,
+  LOCAL_PREFERENCES_STORAGE_KEY,
+  loadLocalPreferences,
+  saveLocalPreferences,
+} from "./localPreferences.js";
+import {
   canvasNodeToSyncInput,
   loadSpatialStateFromStorage,
   migrateLegacyDemoSatellites,
   resetDemoDatasetInStorage,
   seedDemoDatasetIntoStorage,
+  syncWorkspaceToDomain,
   workspaceToSyncInput,
 } from "./spatialPersistence.js";
 
@@ -1394,18 +1402,128 @@ describe("spatialPersistence demo seed LWW, insert-if-absent, tombstone safety, 
     expect(reloadedNote?.aiMeta?.keyPoints).toEqual(["缩小到 2 分钟", "即时视觉反馈"]);
     expect(reloadedNote?.sourceSelection).toEqual(originalAi.sourceSelection);
 
-    // Convert back to ai_branch after reload -> 100% lossless!
+    // Convert back (legacy targetKind="ai_branch" normalizes to "note" in v0.4) -> 100% lossless!
     if (!reloadedNote) {
       throw new Error("Expected reloaded note node");
     }
     const restoredAi = convertNodeKind(reloadedNote, "ai_branch", { now: 5000 });
+    expect(restoredAi.kind).toBe("note");
     expect(restoredAi.prompt).toBe(originalAi.prompt);
     expect(restoredAi.content).toBe(originalAi.content);
     expect(restoredAi.sourceSelection).toEqual(originalAi.sourceSelection);
-    expect(restoredAi.aiMeta.keyPoints).toEqual(originalAi.aiMeta.keyPoints);
-    expect(restoredAi.aiMeta.usage).toEqual(originalAi.aiMeta.usage);
-    expect(restoredAi.aiMeta.thinking).toBe("内部推理链摘要");
+    expect(restoredAi.aiMeta?.keyPoints).toEqual(originalAi.aiMeta.keyPoints);
+    expect(restoredAi.aiMeta?.usage).toEqual(originalAi.aiMeta.usage);
+    expect(restoredAi.aiMeta?.thinking).toBe("内部推理链摘要");
 
     await idbStorage.close();
+  });
+
+  it("losslessly persists and hydrates v0.4 unified note nodes (prompt, sourceSelection, aiMeta with editedByUser/keyPoints/usage) and normalizes localPreferences", async () => {
+    const storage = new MemoryStorage({ clientId: "client-v04-persist", now: () => 9_000 });
+    const ws = createWorkspace({ id: "ws-v04-p", title: "v0.4 持久化画布", createdAt: 1000 });
+    expect(ws.defaultCardKind).toBe("note");
+
+    const sel = createSourceSelection({
+      sourceNodeId: "parent-note",
+      quote: "微步骤锚点",
+      startOffset: 3,
+      endOffset: 8,
+      anchorIndex: 1,
+    });
+    const parentNote = createNoteNode({
+      id: "parent-note",
+      workspaceId: ws.id,
+      title: "父笔记",
+      content: "包含微步骤锚点的正文",
+      createdAt: 1100,
+    });
+    const aiNote = createNoteNode({
+      id: "child-ai-note",
+      workspaceId: ws.id,
+      parentId: "parent-note",
+      title: "已充实笔记",
+      prompt: "把微步骤锚点展开成行动方案",
+      content: "经过用户二次编辑的 AI 回答正文。",
+      sourceSelection: sel,
+      aiMeta: {
+        providerId: "anthropic",
+        model: "claude-sonnet",
+        status: "completed",
+        timestampLabel: "10:18",
+        thinking: "简短思考链",
+        keyPoints: ["行动 1", "行动 2"],
+        keyPointsSource: "stream",
+        editedByUser: true,
+        usage: { inputTokens: 210, outputTokens: 80, cacheReadInputTokens: 150 },
+      },
+      createdAt: 1200,
+    });
+
+    await storage.putEntity("workspaces", workspaceToSyncInput(ws));
+    await storage.putEntity("nodes", canvasNodeToSyncInput(parentNote));
+    await storage.putEntity("nodes", canvasNodeToSyncInput(aiNote));
+
+    const hydrated = await loadSpatialStateFromStorage(storage);
+    const loadedWs = hydrated.workspaces.find((w) => w.id === ws.id);
+    expect(loadedWs?.defaultCardKind).toBe("note");
+
+    const loadedChild = hydrated.workspaceContent[ws.id]?.nodes.find(
+      (n) => n.id === "child-ai-note",
+    );
+    expect(loadedChild?.kind).toBe("note");
+    expect(loadedChild?.prompt).toBe(aiNote.prompt);
+    expect(loadedChild?.content).toBe(aiNote.content);
+    expect(loadedChild?.sourceSelection).toEqual(sel);
+    expect(loadedChild?.aiMeta).toEqual(aiNote.aiMeta);
+    expect(loadedChild?.aiMeta?.editedByUser).toBe(true);
+    expect(hydrated.thinkingByNodeId["child-ai-note"]).toBe("简短思考链");
+
+    // syncWorkspaceToDomain defaults missing default_card_kind to "note"
+    const wsFromMissingKind = syncWorkspaceToDomain(
+      {
+        id: "ws-missing-kind",
+        title: "缺省默认类型画布",
+        summary: "",
+        x: 0,
+        y: 0,
+        theme_token: "paper",
+        pinned: 0,
+        viewport_json: '{"x":0,"y":0,"zoom":1}',
+        created_at: 1000,
+        updated_at: 1000,
+        deleted_at: null,
+        client_rev: 1,
+        client_id: "c1",
+        seq: 1,
+      },
+      0,
+    );
+    expect(wsFromMissingKind.defaultCardKind).toBe("note");
+
+    // localPreferences defaults to "note" and normalizes stored legacy "ai_branch" -> "note"
+    expect(DEFAULT_LOCAL_PREFERENCES.defaultNewWorkspaceCardKind).toBe("note");
+    const prevRaw = window.localStorage.getItem(LOCAL_PREFERENCES_STORAGE_KEY);
+    try {
+      window.localStorage.setItem(
+        LOCAL_PREFERENCES_STORAGE_KEY,
+        JSON.stringify({
+          ...DEFAULT_LOCAL_PREFERENCES,
+          defaultNewWorkspaceCardKind: "ai_branch",
+        }),
+      );
+      expect(loadLocalPreferences().defaultNewWorkspaceCardKind).toBe("note");
+
+      saveLocalPreferences({
+        ...DEFAULT_LOCAL_PREFERENCES,
+        defaultNewWorkspaceCardKind: "table",
+      });
+      expect(loadLocalPreferences().defaultNewWorkspaceCardKind).toBe("table");
+    } finally {
+      if (prevRaw === null) {
+        window.localStorage.removeItem(LOCAL_PREFERENCES_STORAGE_KEY);
+      } else {
+        window.localStorage.setItem(LOCAL_PREFERENCES_STORAGE_KEY, prevRaw);
+      }
+    }
   });
 });

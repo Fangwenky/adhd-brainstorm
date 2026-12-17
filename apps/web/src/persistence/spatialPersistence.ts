@@ -4,6 +4,7 @@ import {
   createWorkspace,
   createWorkspaceLink,
   isCanvasNodeKind,
+  isNoteLikeKind,
   isThemeId,
   MOTION_TOKENS,
   type ProviderProfile,
@@ -113,9 +114,7 @@ export function syncWorkspaceToDomain(
     y: record.y,
     themeToken: isThemeId(record.theme_token) ? record.theme_token : "paper",
     pinned: record.pinned !== 0,
-    defaultCardKind: isCanvasNodeKind(record.default_card_kind)
-      ? record.default_card_kind
-      : "ai_branch",
+    defaultCardKind: isCanvasNodeKind(record.default_card_kind) ? record.default_card_kind : "note",
     viewport,
     hub,
     cardCount: Math.max(0, activeNodeCount),
@@ -196,16 +195,20 @@ export function canvasNodeToSyncInput(
     deleted_at: node.deletedAt,
   };
 
-  if (node.kind === "ai_branch") {
-    const aiMeta: StoredAiNodeMeta = mergedSidecarAiMeta ?? {
-      ...node.aiMeta,
-      ...(extraAiMeta ?? {}),
-    };
+  if (isNoteLikeKind(node.kind)) {
+    const aiMeta: StoredAiNodeMeta | undefined =
+      mergedSidecarAiMeta ??
+      (node.kind === "ai_branch"
+        ? {
+            ...node.aiMeta,
+            ...(extraAiMeta ?? {}),
+          }
+        : undefined);
     return {
       ...baseSync,
-      kind: "ai_branch",
-      prompt: node.prompt,
-      ai_meta_json: JSON.stringify(aiMeta),
+      kind: node.kind,
+      prompt: node.prompt ?? "",
+      ai_meta_json: aiMeta !== undefined ? JSON.stringify(aiMeta) : null,
     };
   }
 
@@ -217,17 +220,10 @@ export function canvasNodeToSyncInput(
     };
   }
 
-  if (node.kind === "timeline_task") {
-    return {
-      ...baseSync,
-      kind: "timeline_task",
-      timeline_json: JSON.stringify(node.timeline),
-    };
-  }
-
   return {
     ...baseSync,
-    kind: "note",
+    kind: "timeline_task",
+    timeline_json: JSON.stringify(node.timeline),
   };
 }
 

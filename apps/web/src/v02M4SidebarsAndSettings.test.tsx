@@ -730,11 +730,11 @@ describe("v0.2-M4 Deliverable 2: RightInspectorSidebar & 4-Kind Lossless Convers
 
     await waitFor(async () => {
       const converted = document.querySelector<HTMLElement>('[data-node-id="E"]');
-      expect(converted?.getAttribute("data-node-kind")).toBe("ai_branch");
+      expect(converted?.getAttribute("data-node-kind")).toBe("note");
       expect(converted?.style.left).toBe(origLeft);
       expect(converted?.style.top).toBe(origTop);
       const rec = await storage.getEntity("nodes", "E");
-      expect(rec?.kind).toBe("ai_branch");
+      expect(rec?.kind).toBe("note");
     });
 
     // Non-blocking lossy conversion caption shown!
@@ -802,7 +802,8 @@ describe("v0.2-M4 Deliverable 2: RightInspectorSidebar & 4-Kind Lossless Convers
     });
 
     // Spawn a real streaming AI branch
-    fireEvent.click(screen.getByRole("button", { name: "+ AI 问答" }));
+    fireEvent.click(screen.getByRole("button", { name: "选择新建卡片类型" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: /AI 问答/ }));
     await waitFor(() => {
       expect(activeSse).not.toBeNull();
     });
@@ -1178,7 +1179,8 @@ describe("v0.2-M4 Deliverable 3: Unified 5-Tab SettingsModal, Prompt Caching, Pe
     });
 
     // 1. Default ON -> Anthropic request includes cache_control
-    fireEvent.click(screen.getByRole("button", { name: "+ AI 问答" }));
+    fireEvent.click(screen.getByRole("button", { name: "选择新建卡片类型" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: /AI 问答/ }));
     await waitFor(() => {
       expect(capturedBodies).toHaveLength(1);
     });
@@ -1196,7 +1198,8 @@ describe("v0.2-M4 Deliverable 3: Unified 5-Tab SettingsModal, Prompt Caching, Pe
     fireEvent.click(screen.getByRole("button", { name: "关闭设置" }));
 
     // 3. Subsequent request MUST pass enablePromptCache: false -> zero cache_control in Anthropic payload!
-    fireEvent.click(screen.getByRole("button", { name: "+ AI 问答" }));
+    fireEvent.click(screen.getByRole("button", { name: "选择新建卡片类型" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: /AI 问答/ }));
     await waitFor(() => {
       expect(capturedBodies).toHaveLength(2);
     });
@@ -1210,7 +1213,7 @@ describe("v0.2-M4 Deliverable 3: Unified 5-Tab SettingsModal, Prompt Caching, Pe
     );
 
     await waitFor(() => {
-      expect(screen.getByRole("button", { name: "+ AI 问答" })).toBeTruthy();
+      expect(screen.getByRole("button", { name: "+ 笔记" })).toBeTruthy();
     });
 
     // 1. Canvas tab: change current workspace defaultCardKind -> table

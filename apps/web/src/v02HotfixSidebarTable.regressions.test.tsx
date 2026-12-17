@@ -160,6 +160,14 @@ describe("v0.2 Acceptance Hotfix: Sidebar Grid Overflow + Blank AI Card Default 
   it("[P2-1] double-clicking blank canvas creates blank ai_branch draft with collapsed=true, renders prompt+send cleanly, and stays in collapsed Plan-A key-points mode after streaming", async () => {
     const storage = new MemoryStorage({ clientId: "hotfix-p2-1-blank-ai" });
     await seedDemoDatasetIntoStorage(storage, createDemoDataset());
+    const ws0 = await storage.getEntity("workspaces", "ws-hub-0");
+    if (ws0) {
+      await storage.putEntity(
+        "workspaces",
+        { ...ws0, default_card_kind: "ai_branch" },
+        { skipOutbox: true },
+      );
+    }
 
     render(
       <App initialWorkspaceId="ws-hub-0" storage={storage} fetchImpl={createOfflineFetch()} />,
