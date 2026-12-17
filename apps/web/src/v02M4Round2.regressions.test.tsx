@@ -128,11 +128,12 @@ describe("PR #14 Round 2 Regressions: 1 P0 + 11 P1 + Core P2", () => {
       return el as HTMLElement;
     });
 
-    fireEvent.doubleClick(cardEl);
-    const inspector = await waitFor(
-      () => document.querySelector<HTMLElement>("[data-right-inspector='true']") as HTMLElement,
+    fireEvent.click(cardEl);
+    const panel = await waitFor(
+      () => document.querySelector<HTMLElement>('[data-unified-panel="true"]') as HTMLElement,
     );
-    fireEvent.click(within(inspector).getByRole("button", { name: /表格/ }));
+    fireEvent.click(within(panel).getByRole("tab", { name: "样式" }));
+    fireEvent.click(within(panel).getByRole("button", { name: /表格/ }));
 
     await waitFor(async () => {
       const rec = await storage.getEntity("nodes", "note-huge-p01");
@@ -204,11 +205,12 @@ describe("PR #14 Round 2 Regressions: 1 P0 + 11 P1 + Core P2", () => {
     // 5. Deleting a node
     triggerHoverDim();
     const cardD = document.querySelector<HTMLElement>('[data-node-id="D"]') as HTMLElement;
-    fireEvent.doubleClick(cardD);
-    const inspector = await waitFor(
-      () => document.querySelector<HTMLElement>("[data-right-inspector='true']") as HTMLElement,
+    fireEvent.click(cardD);
+    const panel = await waitFor(
+      () => document.querySelector<HTMLElement>('[data-unified-panel="true"]') as HTMLElement,
     );
-    fireEvent.click(within(inspector).getByRole("button", { name: "删除卡片" }));
+    fireEvent.click(within(panel).getByRole("tab", { name: "样式" }));
+    fireEvent.click(within(panel).getByRole("button", { name: "删除卡片" }));
     await waitFor(() => {
       expect(document.querySelector('[data-node-id="D"]')).toBeNull();
     });
@@ -323,9 +325,12 @@ describe("PR #14 Round 2 Regressions: 1 P0 + 11 P1 + Core P2", () => {
       () => document.querySelector<HTMLElement>('[data-node-id="A"]') as HTMLElement,
     );
 
-    // Select card A first
+    // Select card A first (and close UnifiedRightPanel so Escape tests Step 4 floating left sidebar directly)
     fireEvent.pointerDown(cardA, { button: 0, clientX: 120, clientY: 120, pointerId: 1 });
     fireEvent.pointerUp(cardA, { button: 0, clientX: 120, clientY: 120, pointerId: 1 });
+    if (document.querySelector('[data-unified-panel="true"]')) {
+      fireEvent.keyDown(window, { key: "Escape" });
+    }
     expect(cardA.classList.contains("is-selected")).toBe(true);
 
     const worldEl = document.querySelector<HTMLElement>(
@@ -393,20 +398,21 @@ describe("PR #14 Round 2 Regressions: 1 P0 + 11 P1 + Core P2", () => {
 
     // Convert Note D -> Table (creates a `convert` undo pill!)
     const cardD = document.querySelector<HTMLElement>('[data-node-id="D"]') as HTMLElement;
-    fireEvent.doubleClick(cardD);
-    const inspector = await waitFor(
-      () => document.querySelector<HTMLElement>("[data-right-inspector='true']") as HTMLElement,
+    fireEvent.click(cardD);
+    const panel = await waitFor(
+      () => document.querySelector<HTMLElement>('[data-unified-panel="true"]') as HTMLElement,
     );
-    fireEvent.click(within(inspector).getByRole("button", { name: /表格/ }));
+    fireEvent.click(within(panel).getByRole("tab", { name: "样式" }));
+    fireEvent.click(within(panel).getByRole("button", { name: /表格/ }));
     await waitFor(() => {
       expect(document.querySelector('[data-undo-type="convert"]')).toBeTruthy();
     });
 
     // Start AI table generation on the converted node -> MUST clear the convert undo pill!
-    fireEvent.click(within(inspector).getByRole("button", { name: "描述表格 ›" }));
-    const aiInput = within(inspector).getByLabelText("由 AI 生成表格") as HTMLInputElement;
+    fireEvent.click(within(panel).getByRole("button", { name: "描述表格 ›" }));
+    const aiInput = within(panel).getByLabelText("由 AI 生成表格") as HTMLInputElement;
     fireEvent.change(aiInput, { target: { value: "对比表格" } });
-    fireEvent.click(within(inspector).getByRole("button", { name: "开始生成" }));
+    fireEvent.click(within(panel).getByRole("button", { name: "开始生成" }));
 
     await waitFor(() => {
       expect(activeSse).not.toBeNull();
@@ -460,20 +466,19 @@ describe("PR #14 Round 2 Regressions: 1 P0 + 11 P1 + Core P2", () => {
     });
 
     // 1. Table AI generation keeps subform open so 停止生成 & error stay visible!
-    fireEvent.doubleClick(
-      document.querySelector<HTMLElement>('[data-node-id="tbl-p15"]') as HTMLElement,
+    fireEvent.click(document.querySelector<HTMLElement>('[data-node-id="tbl-p15"]') as HTMLElement);
+    const panel = await waitFor(
+      () => document.querySelector<HTMLElement>('[data-unified-panel="true"]') as HTMLElement,
     );
-    const inspector = await waitFor(
-      () => document.querySelector<HTMLElement>("[data-right-inspector='true']") as HTMLElement,
-    );
-    fireEvent.click(within(inspector).getByRole("button", { name: "描述表格 ›" }));
-    const aiInput = within(inspector).getByLabelText("由 AI 生成表格") as HTMLInputElement;
+    fireEvent.click(within(panel).getByRole("tab", { name: "样式" }));
+    fireEvent.click(within(panel).getByRole("button", { name: "描述表格 ›" }));
+    const aiInput = within(panel).getByLabelText("由 AI 生成表格") as HTMLInputElement;
     fireEvent.change(aiInput, { target: { value: "生成对比" } });
-    fireEvent.click(within(inspector).getByRole("button", { name: "开始生成" }));
+    fireEvent.click(within(panel).getByRole("button", { name: "开始生成" }));
 
     await waitFor(() => {
       expect(tableSse).not.toBeNull();
-      expect(within(inspector).getByRole("button", { name: "停止生成" })).toBeTruthy();
+      expect(within(panel).getByRole("button", { name: "停止生成" })).toBeTruthy();
     });
 
     // Push non-table response and close -> error message stays visible inside the still-open AI form!
@@ -482,20 +487,20 @@ describe("PR #14 Round 2 Regressions: 1 P0 + 11 P1 + Core P2", () => {
       tableSse?.close();
     });
     await waitFor(() => {
-      expect(within(inspector).getByRole("status").textContent).toContain("有效表格");
+      expect(within(panel).getByRole("status").textContent).toContain("有效表格");
     });
 
     // 2. Editing timeline lane name does NOT wipe out an in-progress timelineTaskDraft!
     const cardE = document.querySelector<HTMLElement>('[data-node-id="E"]') as HTMLElement;
-    fireEvent.doubleClick(cardE);
+    fireEvent.click(cardE);
     await waitFor(() => {
-      expect(inspector.getAttribute("data-inspector-node-id")).toBe("E");
+      expect(panel.getAttribute("data-panel-node-id")).toBe("E");
     });
-    const taskInput = within(inspector).getByLabelText("快速添加时间线任务") as HTMLInputElement;
+    const taskInput = within(panel).getByLabelText("快速添加时间线任务") as HTMLInputElement;
     fireEvent.change(taskInput, { target: { value: "正在输入的未提交任务" } });
     expect(taskInput.value).toBe("正在输入的未提交任务");
 
-    const laneInput = within(inspector).getByLabelText("泳道名称") as HTMLInputElement;
+    const laneInput = within(panel).getByLabelText("泳道名称") as HTMLInputElement;
     fireEvent.change(laneInput, { target: { value: "更新后的泳道名称" } });
     expect(taskInput.value).toBe("正在输入的未提交任务");
   });
@@ -529,12 +534,12 @@ describe("PR #14 Round 2 Regressions: 1 P0 + 11 P1 + Core P2", () => {
       expect(document.querySelector('[data-node-id="A"]')).toBeTruthy();
     });
 
-    // Spawn a child AI branch from parent A so a deferred `branch` edge (A -> child) is created!
+    // Spawn a child AI follow-up card from parent A via UnifiedRightPanel bottom composer so a deferred `branch` edge (A -> child) is created!
     const cardA = document.querySelector<HTMLElement>('[data-node-id="A"]') as HTMLElement;
-    fireEvent.click(within(cardA).getByRole("button", { name: "追问" }));
-    const followUpInput = within(cardA).getByRole("textbox");
+    fireEvent.click(cardA);
+    const followUpInput = screen.getByLabelText("追问输入框") as HTMLTextAreaElement;
     fireEvent.change(followUpInput, { target: { value: "流式子分支测试" } });
-    fireEvent.click(within(cardA).getByRole("button", { name: "发送" }));
+    fireEvent.click(document.querySelector('[data-followup-send-btn="true"]') as HTMLButtonElement);
 
     await waitFor(() => {
       expect(activeSse).not.toBeNull();
@@ -545,25 +550,25 @@ describe("PR #14 Round 2 Regressions: 1 P0 + 11 P1 + Core P2", () => {
 
     const streamingCard = await waitFor(() => {
       const el = document.querySelector<HTMLElement>(
-        '[data-node-kind="ai_branch"][data-ai-status="streaming"]',
+        '[data-node-kind="note"][data-ai-status="streaming"]',
       );
       expect(el).toBeTruthy();
       return el as HTMLElement;
     });
     const childNodeId = streamingCard.getAttribute("data-node-id") as string;
 
-    // Enter edit mode on streaming child card
-    fireEvent.doubleClick(streamingCard);
-    const inspector = await waitFor(
-      () => document.querySelector<HTMLElement>("[data-right-inspector='true']") as HTMLElement,
+    // Switch UnifiedRightPanel to Settings tab on streaming child card
+    const panel = await waitFor(
+      () => document.querySelector<HTMLElement>('[data-unified-panel="true"]') as HTMLElement,
     );
+    fireEvent.click(within(panel).getByRole("tab", { name: "样式" }));
 
     // P1-7a: Model select MUST be disabled while streaming!
-    const modelSelect = within(inspector).getByLabelText("卡片模型") as HTMLSelectElement;
+    const modelSelect = within(panel).getByLabelText("卡片模型") as HTMLSelectElement;
     expect(modelSelect.disabled).toBe(true);
 
     // P1-7b: Toggling isRoot during active streaming MUST NOT push transient streaming state into Outbox!
-    fireEvent.click(within(inspector).getByRole("switch", { name: "设为根节点" }));
+    fireEvent.click(within(panel).getByRole("switch", { name: "设为根节点" }));
     await new Promise((r) => setTimeout(r, 40));
 
     const outboxDuringStream = await storage.listOutbox();
@@ -572,8 +577,8 @@ describe("PR #14 Round 2 Regressions: 1 P0 + 11 P1 + Core P2", () => {
     );
     expect(outboxDuringStream.some((o) => o.entity === "edges")).toBe(false);
 
-    // P1-6: Converting the streaming child card to Note MUST flush BOTH the converted node AND its deferred branch edge to Outbox!
-    fireEvent.click(within(inspector).getByRole("button", { name: /笔记/ }));
+    // P1-6: Converting the streaming child card to Table MUST flush BOTH the converted node AND its deferred branch edge to Outbox!
+    fireEvent.click(within(panel).getByRole("button", { name: /表格/ }));
 
     await waitFor(async () => {
       const outbox = await storage.listOutbox();
@@ -584,7 +589,7 @@ describe("PR #14 Round 2 Regressions: 1 P0 + 11 P1 + Core P2", () => {
           (o.record as { target_node_id?: string }).target_node_id === childNodeId,
       );
       expect(nodeEntry).toBeTruthy();
-      expect((nodeEntry?.record as { kind?: string } | undefined)?.kind).toBe("note");
+      expect((nodeEntry?.record as { kind?: string } | undefined)?.kind).toBe("table");
       expect(edgeEntry).toBeTruthy();
     });
   });
@@ -634,7 +639,7 @@ describe("PR #14 Round 2 Regressions: 1 P0 + 11 P1 + Core P2", () => {
     const cardA = await waitFor(
       () => document.querySelector<HTMLElement>('[data-node-id="A"]') as HTMLElement,
     );
-    fireEvent.click(cardA.querySelector('[data-reading-toggle="A"]') as HTMLButtonElement);
+    fireEvent.click(cardA);
     const bodyEl = await waitFor(
       () => document.querySelector<HTMLElement>("[data-card-body-id='A']") as HTMLElement,
     );
@@ -649,8 +654,9 @@ describe("PR #14 Round 2 Regressions: 1 P0 + 11 P1 + Core P2", () => {
     expect(textNode).toBeTruthy();
     const resolvedTextNode = textNode as Text;
 
-    // Open per-card `···` menu on Card A
-    const moreBtn = within(cardA).getByRole("button", { name: "卡片更多操作" });
+    // Open per-card `···` menu on TimelineTaskCard E
+    const cardE = document.querySelector<HTMLElement>('[data-node-id="E"]') as HTMLElement;
+    const moreBtn = within(cardE).getByRole("button", { name: "时间线更多操作" });
     fireEvent.click(moreBtn);
     expect(moreBtn.getAttribute("aria-expanded")).toBe("true");
 
@@ -778,16 +784,17 @@ describe("PR #14 Round 2 Regressions: 1 P0 + 11 P1 + Core P2", () => {
     fireEvent.click(screen.getByRole("button", { name: "减弱" }));
     fireEvent.click(screen.getByRole("button", { name: "关闭设置" }));
 
-    // P2-1: Open left sidebar (288px), then double-click wide card -> left edge MUST stay >= 288px (never pushed under left sidebar!)
+    // P2-1: Open left sidebar (288px), then click wide card -> UnifiedRightPanel opens and left edge MUST stay >= 288px!
     fireEvent.click(screen.getByRole("button", { name: "侧边栏" }));
     const worldEl = document.querySelector<HTMLElement>(
       ".workspace-layer .world-container",
     ) as HTMLElement;
     await waitFor(() => expect(worldEl.style.transform).toContain("translate("));
+    fireEvent.click(cardEl);
     fireEvent.doubleClick(cardEl);
 
-    const inspector = await waitFor(
-      () => document.querySelector<HTMLElement>("[data-right-inspector='true']") as HTMLElement,
+    const panel = await waitFor(
+      () => document.querySelector<HTMLElement>('[data-unified-panel="true"]') as HTMLElement,
     );
     await waitFor(() => {
       const cam = parseWorldTransform(worldEl);
@@ -800,14 +807,15 @@ describe("PR #14 Round 2 Regressions: 1 P0 + 11 P1 + Core P2", () => {
     fireEvent.keyDown(window, { key: "l" });
     expect(document.body.classList.contains("is-edge-linking")).toBe(false);
 
-    // P2-7: Convert note -> table shows lossy hint; when undo expires/clears, lossy hint disappears!
-    fireEvent.click(within(inspector).getByRole("button", { name: /表格/ }));
-    expect(within(inspector).getByText("已保留原内容，可撤销")).toBeTruthy();
+    // P2-7: Convert note -> table via Settings tab shows lossy hint; when undo expires/clears, lossy hint disappears!
+    fireEvent.click(within(panel).getByRole("tab", { name: "样式" }));
+    fireEvent.click(within(panel).getByRole("button", { name: /表格/ }));
+    expect(within(panel).getByText("已保留原内容，可撤销")).toBeTruthy();
 
     // Wait for 3s undo window to expire -> lossy hint clears automatically
     await waitFor(
       () => {
-        expect(within(inspector).queryByText("已保留原内容，可撤销")).toBeNull();
+        expect(within(panel).queryByText("已保留原内容，可撤销")).toBeNull();
       },
       { timeout: 4000 },
     );

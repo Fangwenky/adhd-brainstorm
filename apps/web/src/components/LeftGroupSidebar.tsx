@@ -1,14 +1,16 @@
-import type {
-  CanvasNode,
-  CanvasNodeKind,
-  DerivedWorkspaceGroup,
-  Workspace,
+import {
+  type CanvasNode,
+  type DerivedWorkspaceGroup,
+  hasAiAnswer,
+  isNoteLikeKind,
+  type UserVisibleNodeKind,
+  type Workspace,
 } from "@adhd-brainstorm/shared";
 import { memo, useMemo, useState } from "react";
 import { CARD_KIND_META, CardKindGlyph, ORDERED_CARD_KINDS } from "./CardKindGlyph.js";
 
 type LeftSidebarView = "groups" | "nodes";
-type LeftSidebarKindFilter = "all" | CanvasNodeKind;
+type LeftSidebarKindFilter = "all" | UserVisibleNodeKind;
 
 export interface LeftGroupSidebarProps {
   readonly open: boolean;
@@ -29,16 +31,23 @@ export interface LeftGroupSidebarProps {
 }
 
 function getNodeDisplayTitle(node: CanvasNode): string {
-  if (node.kind === "ai_branch") {
-    const prompt = node.prompt.trim();
-    if (prompt.length > 0) return prompt;
-  }
   const title = node.title.trim();
   if (title.length > 0) return title;
+  if (isNoteLikeKind(node.kind)) {
+    const prompt = (node.prompt ?? "").trim();
+    if (prompt.length > 0) return prompt.split("\n")[0]?.trim() || prompt;
+    return "自由笔记";
+  }
   if (node.kind === "table") return "未命名表格";
   if (node.kind === "timeline_task") return "未命名时间线";
-  if (node.kind === "note") return "自由笔记";
   return "未命名卡片";
+}
+
+function isNodeStreaming(node: CanvasNode): boolean {
+  return (
+    isNoteLikeKind(node.kind) &&
+    (node.aiMeta?.status === "streaming" || node.aiMeta?.status === "queued")
+  );
 }
 
 export const LeftGroupSidebar = memo(function LeftGroupSidebar({
@@ -76,7 +85,10 @@ export const LeftGroupSidebar = memo(function LeftGroupSidebar({
   const spatiallySortedNodes = useMemo(() => {
     if (!open || mode !== "workspace" || view !== "nodes") return [];
     const active = nodes.filter(
-      (n) => n.deletedAt === null && (kindFilter === "all" || n.kind === kindFilter),
+      (n) =>
+        n.deletedAt === null &&
+        (kindFilter === "all" ||
+          (kindFilter === "note" ? isNoteLikeKind(n.kind) : n.kind === kindFilter)),
     );
     active.sort((a, b) => a.y - b.y || a.x - b.x || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
     return active;
@@ -283,7 +295,12 @@ export const LeftGroupSidebar = memo(function LeftGroupSidebar({
                                     onMouseLeave={() => onHoverGroup(null)}
                                     onClick={() => onFocusNode(node.id)}
                                   >
-                                    <CardKindGlyph kind={node.kind} size={10} />
+                                    <CardKindGlyph
+                                      kind={node.kind}
+                                      hasAiAnswer={hasAiAnswer(node)}
+                                      streaming={isNodeStreaming(node)}
+                                      size={10}
+                                    />
                                     {node.isRoot ? (
                                       <span
                                         className="left-sidebar__root-diamond"
@@ -373,7 +390,12 @@ export const LeftGroupSidebar = memo(function LeftGroupSidebar({
                             onMouseLeave={() => onHoverGroup(null)}
                             onClick={() => onFocusNode(node.id)}
                           >
-                            <CardKindGlyph kind={node.kind} size={10} />
+                            <CardKindGlyph
+                              kind={node.kind}
+                              hasAiAnswer={hasAiAnswer(node)}
+                              streaming={isNodeStreaming(node)}
+                              size={10}
+                            />
                             {node.isRoot ? (
                               <span
                                 className="left-sidebar__root-diamond"

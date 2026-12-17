@@ -21,7 +21,60 @@ import {
 } from "./adapters/model/testConnection.js";
 import { PhysicsEngine } from "./canvas/physicsEngine.js";
 import { ModelSettingsContent } from "./components/ModelDrawer.js";
-import { ReadingPanel } from "./components/ReadingPanel.js";
+import { UnifiedRightPanel, type UnifiedRightPanelProps } from "./components/UnifiedRightPanel.js";
+
+function makePanelProps(
+  overrides: Partial<UnifiedRightPanelProps> & Pick<UnifiedRightPanelProps, "node">,
+): UnifiedRightPanelProps {
+  const noop = () => {};
+  return {
+    activeTab: "detail",
+    detailEditing: "none",
+    canvasEditingThisNode: false,
+    anchors: [],
+    contextCrossLinkNodes: [],
+    availableModels: [],
+    activeTableCell: null,
+    tableStreaming: false,
+    tableAiError: null,
+    lossyConversionHint: false,
+    hasPreviousAiVersion: false,
+    onSelectTab: noop,
+    onChangeDetailEditing: noop,
+    onSwitchFromCanvasToPanelEdit: noop,
+    onClose: noop,
+    onLocateCard: noop,
+    onEnterCanvasEdit: noop,
+    onToggleRoot: noop,
+    onConvertKind: noop,
+    onSwitchAiModel: noop,
+    onUpdateNote: noop,
+    onUpdateUserPrompt: noop,
+    onUpdateAiAnswer: noop,
+    onUpdateKeyPoints: noop,
+    onExtractKeyPoints: noop,
+    onAskAi: noop,
+    onAbortStream: noop,
+    onRetryAi: noop,
+    onForkWithModel: noop,
+    onRestorePreviousAiVersion: noop,
+    onDeleteAiAnswer: noop,
+    onSubmitFollowUp: noop,
+    onUpdateTable: noop,
+    onGenerateTableWithAi: noop,
+    onAbortTableStream: noop,
+    onUpdateTimelineHeader: noop,
+    onUpdateTimelineRange: noop,
+    onUpdateTimelineLane: noop,
+    onToggleTaskStatus: noop,
+    onAddTimelineTask: noop,
+    onJumpToNode: noop,
+    onHighlightEdge: noop,
+    onDeleteNode: noop,
+    ...overrides,
+  };
+}
+
 import { TimelineTaskCard } from "./components/TimelineTaskCard.js";
 import { canvasNodeToSyncInput, workspaceToSyncInput } from "./persistence/spatialPersistence.js";
 
@@ -438,19 +491,17 @@ describe("ADHD-Brainstorm PR #22 (v0.3.2) Round 2 — Root-Cause Regressions", (
 
     render(<App storage={storage} initialWorkspaceId={wsA.id} fetchImpl={cloudFetch} />);
 
-    // Part A: Open ReadingPanel on ai-remote-del -> select text -> simulate remote sync deletion
-    const openBtnA = await waitFor(() => {
-      const btn = document.querySelector<HTMLButtonElement>(
-        '[data-reading-toggle="ai-remote-del"]',
-      );
-      expect(btn).toBeTruthy();
-      return btn as HTMLButtonElement;
+    // Part A: Open UnifiedRightPanel on ai-remote-del -> select text -> simulate remote sync deletion
+    const cardRemote = await waitFor(() => {
+      const el = document.querySelector<HTMLElement>('[data-node-id="ai-remote-del"]');
+      expect(el).toBeTruthy();
+      return el as HTMLElement;
     });
-    fireEvent.click(openBtnA);
+    fireEvent.click(cardRemote);
 
     const readingPanelA = await waitFor(() => {
-      const el = document.querySelector<HTMLElement>("[data-reading-panel='true']");
-      expect(el?.getAttribute("data-reading-node-id")).toBe("ai-remote-del");
+      const el = document.querySelector<HTMLElement>("[data-unified-panel='true']");
+      expect(el?.getAttribute("data-panel-node-id")).toBe("ai-remote-del");
       return el as HTMLElement;
     });
 
@@ -469,20 +520,20 @@ describe("ADHD-Brainstorm PR #22 (v0.3.2) Round 2 — Root-Cause Regressions", (
     fireEvent(window, new Event("focus"));
 
     await waitFor(() => {
-      expect(document.querySelector("[data-reading-panel='true']")).toBeNull();
+      expect(document.querySelector("[data-unified-panel='true']")).toBeNull();
       expect(document.querySelector(".selection-bar")).toBeNull();
     });
 
-    // Part B: Open ReadingPanel on ai-stay-a -> select text -> Cmd+K jump to card in ws-rp-b
-    const openBtnB = document.querySelector<HTMLButtonElement>(
-      '[data-reading-toggle="ai-stay-a"]',
-    ) as HTMLButtonElement;
-    expect(openBtnB).toBeTruthy();
-    fireEvent.click(openBtnB);
+    // Part B: Open UnifiedRightPanel on ai-stay-a -> select text -> Cmd+K jump to card in ws-rp-b
+    const cardStay = document.querySelector<HTMLElement>(
+      '[data-node-id="ai-stay-a"]',
+    ) as HTMLElement;
+    expect(cardStay).toBeTruthy();
+    fireEvent.click(cardStay);
 
     const readingPanelB = await waitFor(() => {
-      const el = document.querySelector<HTMLElement>("[data-reading-panel='true']");
-      expect(el?.getAttribute("data-reading-node-id")).toBe("ai-stay-a");
+      const el = document.querySelector<HTMLElement>("[data-unified-panel='true']");
+      expect(el?.getAttribute("data-panel-node-id")).toBe("ai-stay-a");
       return el as HTMLElement;
     });
 
@@ -511,16 +562,16 @@ describe("ADHD-Brainstorm PR #22 (v0.3.2) Round 2 — Root-Cause Regressions", (
     fireEvent.click(hitBtn);
 
     await waitFor(() => {
-      expect(document.querySelector("[data-reading-panel='true']")).toBeNull();
+      expect(document.querySelector("[data-unified-panel='true']")).toBeNull();
       expect(document.querySelector(".selection-bar")).toBeNull();
       expect(document.querySelector('[data-node-id="note-in-b"]')).toBeTruthy();
     });
   });
 
   // =========================================================================
-  // [P1-6 & P1-7 & P2-3] ReadingPanel scroll clears selection, repeat/double-submit & streaming guards, retry re-pin, ArrowLeft/Right intercept, todo pulse
+  // [P1-6 & P1-7 & P2-3] UnifiedRightPanel scroll clears selection, repeat/double-submit & streaming guards, retry re-pin
   // =========================================================================
-  it("[P1-6 & P1-7 & P2-3] clears selection on ReadingPanel scroll, guards repeat/double-submit & streaming follow-up, and re-pins auto-scroll on retry", async () => {
+  it("[P1-6 & P1-7 & P2-3] clears selection on UnifiedRightPanel scroll, guards repeat/double-submit & streaming follow-up, and re-pins auto-scroll on retry", async () => {
     const onClearSelection = vi.fn();
     const onSubmitFollowUp = vi.fn();
     const doneNode = createAiBranchNode({
@@ -534,22 +585,16 @@ describe("ADHD-Brainstorm PR #22 (v0.3.2) Round 2 — Root-Cause Regressions", (
     });
 
     const { rerender } = render(
-      <ReadingPanel
-        node={doneNode}
-        anchors={[]}
-        onClose={() => {}}
-        onLocateCard={() => {}}
-        onEnterEdit={() => {}}
-        onToggleRoot={() => {}}
-        onDeleteNode={() => {}}
-        onJumpToNode={() => {}}
-        onHighlightEdge={() => {}}
-        onClearSelection={onClearSelection}
-        onSubmitFollowUp={onSubmitFollowUp}
+      <UnifiedRightPanel
+        {...makePanelProps({
+          node: doneNode,
+          onClearSelection,
+          onSubmitFollowUp,
+        })}
       />,
     );
 
-    // P1-6: Scrolling reading body invokes onClearSelection
+    // P1-6: Scrolling panel body invokes onClearSelection
     const scrollBody = document.querySelector<HTMLElement>(
       "[data-reading-scroll-body='true']",
     ) as HTMLElement;
@@ -557,25 +602,26 @@ describe("ADHD-Brainstorm PR #22 (v0.3.2) Round 2 — Root-Cause Regressions", (
     expect(onClearSelection).toHaveBeenCalledTimes(1);
 
     // P1-7: e.repeat ignored, and rapid double-submit in same tick dispatches at most 1 follow-up
-    const input = screen.getByLabelText("追问输入框") as HTMLInputElement;
-    const sendBtn = screen.getByRole("button", { name: "发送追问" }) as HTMLButtonElement;
+    const input = screen.getByLabelText("追问输入框") as HTMLTextAreaElement;
+    const sendBtn = document.querySelector<HTMLButtonElement>(
+      '[data-followup-send-btn="true"]',
+    ) as HTMLButtonElement;
     fireEvent.change(input, { target: { value: "深入解释细节" } });
 
     fireEvent.keyDown(input, { key: "Enter", metaKey: true, repeat: true });
     expect(onSubmitFollowUp).toHaveBeenCalledTimes(0);
 
-    // Rapid double Cmd+Enter + double click in same turn
     fireEvent.keyDown(input, { key: "Enter", metaKey: true, repeat: false });
     fireEvent.keyDown(input, { key: "Enter", metaKey: true, repeat: false });
     fireEvent.click(sendBtn);
     expect(onSubmitFollowUp).toHaveBeenCalledTimes(1);
     expect(onSubmitFollowUp).toHaveBeenCalledWith("ai-rp-1", "深入解释细节");
 
-    // P1-7: streaming & queued ai_branch disable follow-up input and show "回答生成中…"
+    // P1-7: streaming & queued disable follow-up send with "生成中…" while still allowing draft typing!
     Object.defineProperty(scrollBody, "clientHeight", { value: 300, configurable: true });
     Object.defineProperty(scrollBody, "scrollHeight", { value: 900, configurable: true });
     scrollBody.scrollTop = 100;
-    fireEvent.scroll(scrollBody); // unpinned while done
+    fireEvent.scroll(scrollBody);
 
     const streamingNode = {
       ...doneNode,
@@ -583,70 +629,55 @@ describe("ADHD-Brainstorm PR #22 (v0.3.2) Round 2 — Root-Cause Regressions", (
       content: "重新生成中…",
     };
     rerender(
-      <ReadingPanel
-        node={streamingNode}
-        anchors={[]}
-        onClose={() => {}}
-        onLocateCard={() => {}}
-        onEnterEdit={() => {}}
-        onToggleRoot={() => {}}
-        onDeleteNode={() => {}}
-        onJumpToNode={() => {}}
-        onHighlightEdge={() => {}}
-        onClearSelection={onClearSelection}
-        onSubmitFollowUp={onSubmitFollowUp}
+      <UnifiedRightPanel
+        {...makePanelProps({
+          node: streamingNode,
+          onClearSelection,
+          onSubmitFollowUp,
+        })}
       />,
     );
 
-    const disabledInput = screen.getByLabelText("追问输入框") as HTMLInputElement;
-    const disabledBtn = screen.getByRole("button", { name: "发送追问" }) as HTMLButtonElement;
-    expect(disabledInput.disabled).toBe(true);
-    expect(disabledBtn.disabled).toBe(true);
-    expect(disabledInput.placeholder).toBe("回答生成中…");
+    const streamingBtn = document.querySelector<HTMLButtonElement>(
+      '[data-followup-send-btn="true"]',
+    ) as HTMLButtonElement;
+    expect(streamingBtn.disabled).toBe(true);
+    expect(streamingBtn.textContent).toContain("生成中");
 
     // P2-3: Same node transitioning done -> streaming re-pins scrollTop to bottom!
     expect(scrollBody.scrollTop).toBe(900);
     Object.defineProperty(scrollBody, "scrollHeight", { value: 1200, configurable: true });
     rerender(
-      <ReadingPanel
-        node={{ ...streamingNode, content: "重新生成中…更多流式增量文本" }}
-        anchors={[]}
-        onClose={() => {}}
-        onLocateCard={() => {}}
-        onEnterEdit={() => {}}
-        onToggleRoot={() => {}}
-        onDeleteNode={() => {}}
-        onJumpToNode={() => {}}
-        onHighlightEdge={() => {}}
-        onClearSelection={onClearSelection}
-        onSubmitFollowUp={onSubmitFollowUp}
+      <UnifiedRightPanel
+        {...makePanelProps({
+          node: { ...streamingNode, content: "重新生成中…更多流式增量文本" },
+          onClearSelection,
+          onSubmitFollowUp,
+        })}
       />,
     );
     expect(scrollBody.scrollTop).toBe(1200);
 
-    // Also verify queued status disables input with same placeholder
+    // Queued status also disables send with "生成中…"
     rerender(
-      <ReadingPanel
-        node={{ ...doneNode, aiMeta: { ...doneNode.aiMeta, status: "queued" as const } }}
-        anchors={[]}
-        onClose={() => {}}
-        onLocateCard={() => {}}
-        onEnterEdit={() => {}}
-        onToggleRoot={() => {}}
-        onDeleteNode={() => {}}
-        onJumpToNode={() => {}}
-        onHighlightEdge={() => {}}
-        onClearSelection={onClearSelection}
-        onSubmitFollowUp={onSubmitFollowUp}
+      <UnifiedRightPanel
+        {...makePanelProps({
+          node: { ...doneNode, aiMeta: { ...doneNode.aiMeta, status: "queued" as const } },
+          onClearSelection,
+          onSubmitFollowUp,
+        })}
       />,
     );
-    expect((screen.getByLabelText("追问输入框") as HTMLInputElement).disabled).toBe(true);
-    expect((screen.getByLabelText("追问输入框") as HTMLInputElement).placeholder).toBe(
-      "回答生成中…",
-    );
+    expect(
+      (
+        document.querySelector<HTMLButtonElement>(
+          '[data-followup-send-btn="true"]',
+        ) as HTMLButtonElement
+      ).disabled,
+    ).toBe(true);
   });
 
-  it("[P1-6 & P2-3] dismisses SelectionFloatingBar on ReadingPanel scroll, intercepts ArrowLeft/Right, and pulses task card on 转待办", async () => {
+  it("[P1-6 & P2-3] dismisses SelectionFloatingBar on UnifiedRightPanel scroll, intercepts ArrowLeft/Right, and pulses task card on 转待办", async () => {
     const storage = new MemoryStorage();
     render(
       <App storage={storage} initialWorkspaceId="ws-hub-0" fetchImpl={createOfflineFetch()} />,
@@ -659,13 +690,10 @@ describe("ADHD-Brainstorm PR #22 (v0.3.2) Round 2 — Root-Cause Regressions", (
     });
     const initialLeft = cardA.style.left;
 
-    const openBtn = Array.from(cardA.querySelectorAll("button")).find((b) =>
-      b.textContent?.includes("展开完整回答"),
-    );
-    fireEvent.click(openBtn as HTMLButtonElement);
+    fireEvent.click(cardA);
 
     const readingPanel = await waitFor(() => {
-      const el = document.querySelector<HTMLElement>("[data-reading-panel='true']");
+      const el = document.querySelector<HTMLElement>("[data-unified-panel='true']");
       expect(el).toBeTruthy();
       return el as HTMLElement;
     });

@@ -157,7 +157,7 @@ describe("v0.2 Acceptance Hotfix: Sidebar Grid Overflow + Blank AI Card Default 
     expect(getMergedDeclarations(rules, ".kind-tile")["min-width"]).toBe("0");
   });
 
-  it("[P2-1] double-clicking blank canvas creates blank ai_branch draft with collapsed=true, renders prompt+send cleanly, and stays in collapsed Plan-A key-points mode after streaming", async () => {
+  it("[P2-1] double-clicking blank canvas with legacy default_card_kind=ai_branch creates unified blank note in inline edit, runs in-place Ask AI, and renders key-points face without canvas expand button", async () => {
     const storage = new MemoryStorage({ clientId: "hotfix-p2-1-blank-ai" });
     await seedDemoDatasetIntoStorage(storage, createDemoDataset());
     const ws0 = await storage.getEntity("workspaces", "ws-hub-0");
@@ -179,38 +179,34 @@ describe("v0.2 Acceptance Hotfix: Sidebar Grid Overflow + Blank AI Card Default 
       return el as HTMLElement;
     });
 
-    // Double-click blank canvas (workspace defaultCardKind defaults to "ai_branch")
+    // Double-click blank canvas (legacy default_card_kind "ai_branch" normalizes to unified "note")
     fireEvent.doubleClick(wsLayer, { clientX: 680, clientY: 360 });
 
     const draftCard = await waitFor(() => {
       const el = document.querySelector<HTMLElement>(
-        '[data-node-kind="ai_branch"][data-ai-status="draft"]',
+        '[data-node-kind="note"][data-editing="true"]',
       );
       expect(el).toBeTruthy();
       return el as HTMLElement;
     });
 
     const draftNodeId = draftCard.getAttribute("data-node-id") as string;
-    expect(draftCard.getAttribute("data-ai-collapsed")).toBe("true");
 
-    // Draft UI MUST render prompt textarea and "发送 ⌘↵" button completely unaffected by collapsed=true
-    const promptInput = draftCard.querySelector<HTMLTextAreaElement>(
-      `[data-draft-prompt-input="${draftNodeId}"]`,
-    );
-    expect(promptInput).toBeTruthy();
-    const sendBtn = within(draftCard).getByRole("button", { name: "发送 ⌘↵" }) as HTMLButtonElement;
-    expect(sendBtn).toBeTruthy();
-    expect(sendBtn.disabled).toBe(true);
+    // Inline edit renders unified markdown editor and bottom-right "问 AI" capsule
+    const editor = within(draftCard).getByRole("textbox", {
+      name: "笔记内容",
+    }) as HTMLTextAreaElement;
+    expect(editor).toBeTruthy();
+    const askBtn = draftCard.querySelector<HTMLButtonElement>(`[data-ask-ai-btn="${draftNodeId}"]`);
+    expect(askBtn).toBeTruthy();
     expect(draftCard.querySelector("[data-card-keypoints]")).toBeNull();
 
-    // Type prompt and submit
-    fireEvent.change(promptInput as HTMLTextAreaElement, {
+    // Type content and click "问 AI" -> streams in-place on the same card
+    fireEvent.change(editor, {
       target: { value: "如何建立稳定的日常启动仪式？" },
     });
-    expect(sendBtn.disabled).toBe(false);
-    fireEvent.click(sendBtn);
+    fireEvent.click(askBtn as HTMLButtonElement);
 
-    // Wait for MockStreamEngine completion -> MUST stay in collapsed Plan-A key-points mode!
     await waitFor(
       () => {
         const card = document.querySelector<HTMLElement>(`[data-node-id="${draftNodeId}"]`);
@@ -222,15 +218,12 @@ describe("v0.2 Acceptance Hotfix: Sidebar Grid Overflow + Blank AI Card Default 
     const completedCard = document.querySelector<HTMLElement>(
       `[data-node-id="${draftNodeId}"]`,
     ) as HTMLElement;
-    expect(completedCard.getAttribute("data-ai-collapsed")).toBe("true");
-
-    const keyPointsItems = completedCard.querySelectorAll(".card__keypoints-list li");
+    const keyPointsItems = completedCard.querySelectorAll("[data-note-keypoints] li");
     expect(keyPointsItems.length).toBeGreaterThanOrEqual(3);
     expect(keyPointsItems.length).toBeLessThanOrEqual(5);
-
-    const expandBtn = completedCard.querySelector<HTMLButtonElement>(".card__expand-toggle");
-    expect(expandBtn?.textContent).toContain("展开完整回答");
-  });
+    // v0.4 subtraction: zero "展开完整回答" button on canvas card face!
+    expect(completedCard.querySelector(".card__expand-toggle")).toBeNull();
+  }, 10_000);
 
   it("[P2-2] newly spawned and converted table cards default to 480px width within CARD_WIDTH_BOUNDS and non-editing cells wrap naturally without single-line truncation", async () => {
     const stylesPath = resolve(__dirname, "./styles.css");
@@ -353,22 +346,23 @@ describe("v0.2 Acceptance Hotfix: Sidebar Grid Overflow + Blank AI Card Default 
     fireEvent.keyDown(document.activeElement ?? window, { key: "Escape" });
     fireEvent.keyDown(window, { key: "Escape" });
 
-    // Double-click the narrow 340px note -> convert to table via Right Inspector -> width relaxes to 480px!
+    // Click the narrow 340px note -> open UnifiedRightPanel -> Settings tab -> convert to table -> width relaxes to 480px!
     const noteEl = await waitFor(() => {
       const el = document.querySelector<HTMLElement>('[data-node-id="note-convert-to-table"]');
       expect(el).toBeTruthy();
       return el as HTMLElement;
     });
     expect(noteEl.style.width).toBe("340px");
-    fireEvent.doubleClick(noteEl);
+    fireEvent.click(noteEl);
 
-    const inspector = await waitFor(() => {
-      const el = document.querySelector<HTMLElement>('[data-right-inspector="true"]');
+    const panel = await waitFor(() => {
+      const el = document.querySelector<HTMLElement>('[data-unified-panel="true"]');
       expect(el).toBeTruthy();
       return el as HTMLElement;
     });
 
-    fireEvent.click(within(inspector).getByRole("button", { name: /表格/ }));
+    fireEvent.click(within(panel).getByRole("tab", { name: "样式" }));
+    fireEvent.click(within(panel).getByRole("button", { name: /表格/ }));
 
     await waitFor(() => {
       const convertedEl = document.querySelector<HTMLElement>(

@@ -1,0 +1,2648 @@
+import {
+  type AiNodeMeta,
+  type CanvasNode,
+  type CanvasNodeKind,
+  clampUtf16Safe,
+  composeMarkdownDoc,
+  hasAiAnswer,
+  type IncludedCrossLinkNode,
+  isNoteLikeKind,
+  isTableData,
+  isValidTableJson,
+  normalizeVisibleNodeKind,
+  parseMarkdownDoc,
+  serializeTableToMarkdown,
+  TABLE_BOUNDS,
+  type TableColumn,
+  type TableData,
+  type TableRow,
+} from "@adhd-brainstorm/shared";
+import {
+  type FormEvent,
+  type MutableRefObject,
+  memo,
+  type MouseEvent as ReactMouseEvent,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
+import { formatClockLabel, generateStorageId } from "../adapters/storage.js";
+import { exportDocumentToMarkdown } from "../export/markdownExport.js";
+import type { AnchorLinkTarget, AvailableModelOption } from "./AiBranchCard.js";
+import { CARD_KIND_META, CardKindGlyph, ORDERED_CARD_KINDS } from "./CardKindGlyph.js";
+import type { Cm6AnchorSpan } from "./cm6EditorLoader.js";
+import { getAskAiShortcutLabel } from "./NoteCard.js";
+import { SafeMarkdown } from "./SafeMarkdown.js";
+import type { TimelineTaskEditPatch } from "./TimelineTaskCard.js";
+import {
+  UnifiedMarkdownEditor,
+  type UnifiedMarkdownEditorHandle,
+} from "./UnifiedMarkdownEditor.js";
+
+export type RightPanelTab = "detail" | "points" | "settings";
+export type DetailEditTarget = "none" | "user" | "answer";
+export type TimelineRangePreset = "week" | "two_weeks" | "month";
+
+export interface RightPanelState {
+  readonly nodeId: string | null;
+  readonly activeTab: RightPanelTab;
+  readonly detailEditing: DetailEditTarget;
+}
+
+export interface ActiveTableCell {
+  readonly rowIdx: number;
+  readonly colIdx: number;
+}
+
+export interface PreviousAiVersionSnapshot {
+  readonly title: string;
+  readonly content: string;
+  readonly prompt?: string;
+  readonly aiMeta?: AiNodeMeta;
+  readonly thinking?: string;
+}
+
+export interface UnifiedRightPanelHandle {
+  readonly flush: () => void;
+}
+
+export interface UnifiedRightPanelProps {
+  readonly node: CanvasNode | null;
+  readonly activeTab: RightPanelTab;
+  readonly detailEditing: DetailEditTarget;
+  readonly canvasEditingThisNode: boolean;
+  readonly anchors: readonly AnchorLinkTarget[];
+  readonly thinking?: string;
+  readonly contextCrossLinkNodes: readonly IncludedCrossLinkNode[];
+  readonly availableModels: readonly AvailableModelOption[];
+  readonly activeTableCell: ActiveTableCell | null;
+  readonly tableStreaming: boolean;
+  readonly tableAiError: string | null;
+  readonly lossyConversionHint: boolean;
+  readonly hasPreviousAiVersion: boolean;
+  readonly demoHintVisible?: boolean;
+  readonly inert?: boolean;
+  readonly sessionResetSeq?: number;
+  readonly panelHandleRef?: MutableRefObject<UnifiedRightPanelHandle | null>;
+
+  readonly onSelectTab: (tab: RightPanelTab) => void;
+  readonly onChangeDetailEditing: (target: DetailEditTarget) => void;
+  readonly onSwitchFromCanvasToPanelEdit: (nodeId: string, target: DetailEditTarget) => void;
+  readonly onEditableFocusChange?: (focused: boolean) => void;
+  readonly onClose: () => void;
+  readonly onLocateCard: (nodeId: string) => void;
+  readonly onEnterCanvasEdit: (nodeId: string) => void;
+  readonly onToggleRoot: (nodeId: string) => void;
+  readonly onConvertKind: (nodeId: string, targetKind: CanvasNodeKind) => void;
+  readonly onSwitchAiModel: (nodeId: string, profileId: string, model: string) => void;
+  readonly onUpdateNote: (
+    nodeId: string,
+    patch: { title?: string; content?: string },
+    mappedAnchors?: readonly Cm6AnchorSpan[],
+    options?: { readonly skipOutbox?: boolean },
+  ) => void;
+  readonly onUpdateUserPrompt: (
+    nodeId: string,
+    promptDoc: string,
+    options?: { readonly skipOutbox?: boolean },
+  ) => void;
+  readonly onUpdateAiAnswer: (
+    nodeId: string,
+    nextContent: string,
+    mappedAnchors?: readonly Cm6AnchorSpan[],
+  ) => void;
+  readonly onUpdateKeyPoints: (nodeId: string, keyPoints: string[]) => void;
+  readonly onExtractKeyPoints: (nodeId: string) => void;
+  readonly onAskAi: (nodeId: string, overrideDoc?: string) => void;
+  readonly onAbortStream: (nodeId: string) => void;
+  readonly onRetryAi: (nodeId: string) => void;
+  readonly onForkWithModel: (nodeId: string, profileId?: string, model?: string) => void;
+  readonly onRestorePreviousAiVersion: (nodeId: string) => void;
+  readonly onDeleteAiAnswer: (nodeId: string) => void;
+  readonly onSubmitFollowUp: (sourceNodeId: string, prompt: string) => void;
+  readonly onUpdateTable: (nodeId: string, patch: { title?: string; table?: TableData }) => void;
+  readonly onGenerateTableWithAi: (nodeId: string, prompt: string) => void;
+  readonly onAbortTableStream: (nodeId: string) => void;
+  readonly onUpdateTimelineHeader: (
+    nodeId: string,
+    patch: { title?: string; description?: string },
+  ) => void;
+  readonly onUpdateTimelineRange: (nodeId: string, preset: TimelineRangePreset) => void;
+  readonly onUpdateTimelineLane: (nodeId: string, lane: string) => void;
+  readonly onToggleTaskStatus: (nodeId: string, taskId: string) => void;
+  readonly onAddTimelineTask: (
+    nodeId: string,
+    input: { readonly title: string; readonly startRatio: number; readonly endRatio: number },
+  ) => void;
+  readonly onUpdateTimelineTask?: (
+    nodeId: string,
+    taskId: string,
+    patch: TimelineTaskEditPatch,
+  ) => void;
+  readonly onDeleteTimelineTask?: (nodeId: string, taskId: string) => void;
+  readonly onJumpToNode: (nodeId: string) => void;
+  readonly onHighlightEdge: (targetNodeId: string | null) => void;
+  readonly onDoubleClickProseWord?: (event: ReactMouseEvent<HTMLElement>) => void;
+  readonly onClearSelection?: () => void;
+  readonly onOpenModelSettings?: () => void;
+  readonly onDeleteNode: (nodeId: string) => void;
+}
+
+const MAX_KEY_POINTS = 6;
+const POINTS_DEBOUNCE_MS = 150;
+
+const TIMELINE_STATUS_LABELS = {
+  todo: "待办",
+  doing: "进行中",
+  done: "已完成",
+} as const;
+
+function isImeComposingEvent(e: {
+  readonly isComposing?: boolean;
+  readonly keyCode?: number;
+  readonly nativeEvent?: { readonly isComposing?: boolean; readonly keyCode?: number };
+}): boolean {
+  return Boolean(
+    e.isComposing ||
+      e.nativeEvent?.isComposing ||
+      e.keyCode === 229 ||
+      e.nativeEvent?.keyCode === 229,
+  );
+}
+
+function readOwnCell(cells: Record<string, string>, colId: string): string {
+  return Object.hasOwn(cells, colId) ? (cells[colId] ?? "") : "";
+}
+
+function inferTimelinePreset(startAt: number, endAt: number): TimelineRangePreset {
+  const days = Math.max(1, Math.round((endAt - startAt) / (24 * 60 * 60 * 1000)));
+  if (days >= 24) return "month";
+  if (days >= 11) return "two_weeks";
+  return "week";
+}
+
+function getPanelDisplayTitle(node: CanvasNode): string {
+  const title = node.title.trim();
+  if (title.length > 0) return title;
+  if (isNoteLikeKind(node.kind)) {
+    const promptFirst = node.prompt ? parseMarkdownDoc(node.prompt).title.trim() : "";
+    if (promptFirst.length > 0) return promptFirst;
+    return "自由笔记";
+  }
+  if (node.kind === "table") return "未命名表格";
+  return "未命名时间线";
+}
+
+function serializeNodeForCopy(node: CanvasNode): string {
+  if (node.kind === "note" || node.kind === "ai_branch") {
+    if (hasAiAnswer(node)) {
+      const userPart = node.prompt?.trim() || node.title.trim();
+      const kps = (node.aiMeta?.keyPoints ?? []).filter((p) => p.trim().length > 0);
+      const parts: string[] = [];
+      if (userPart) parts.push(userPart);
+      if (kps.length > 0) {
+        parts.push(`> 要点\n${kps.map((p) => `> - ${p}`).join("\n")}`);
+      }
+      if (node.content.trim().length > 0) {
+        parts.push(`### AI 回答\n\n${node.content.trim()}`);
+      }
+      return parts.join("\n\n");
+    }
+    return exportDocumentToMarkdown(node.title, node.content);
+  }
+  if (node.kind === "table") {
+    const heading = node.title.trim() ? `# ${node.title.trim()}\n\n` : "";
+    const caption = node.table.caption?.trim() ? `${node.table.caption.trim()}\n\n` : "";
+    return `${heading}${caption}${serializeTableToMarkdown(node.table)}`;
+  }
+  const heading = node.title.trim() ? `# ${node.title.trim()}\n\n` : "";
+  const desc = node.timeline.description?.trim() ? `${node.timeline.description.trim()}\n\n` : "";
+  const lines = node.timeline.items.map(
+    (item) => `- [${item.status === "done" ? "x" : " "}] ${item.title}`,
+  );
+  return `${heading}${desc}${lines.join("\n")}`;
+}
+
+function resolveClickSourceOffset(
+  event: ReactMouseEvent<HTMLElement>,
+  containerEl: HTMLElement | null,
+): { readonly offset: number; readonly inBody: boolean } | null {
+  if (!containerEl) return null;
+  const docWithCaret = document as Document & {
+    caretPositionFromPoint?: (x: number, y: number) => { offsetNode: Node; offset: number } | null;
+    caretRangeFromPoint?: (x: number, y: number) => Range | null;
+  };
+  let offsetNode: Node | null = null;
+  let localOffset = 0;
+
+  if (typeof docWithCaret.caretPositionFromPoint === "function") {
+    const pos = docWithCaret.caretPositionFromPoint(event.clientX, event.clientY);
+    if (pos?.offsetNode && containerEl.contains(pos.offsetNode)) {
+      offsetNode = pos.offsetNode;
+      localOffset = pos.offset;
+    }
+  } else if (typeof docWithCaret.caretRangeFromPoint === "function") {
+    const range = docWithCaret.caretRangeFromPoint(event.clientX, event.clientY);
+    if (range?.startContainer && containerEl.contains(range.startContainer)) {
+      offsetNode = range.startContainer;
+      localOffset = range.startOffset;
+    }
+  }
+
+  const probeEl =
+    offsetNode instanceof Element
+      ? offsetNode
+      : (offsetNode?.parentElement ?? (event.target instanceof Element ? event.target : null));
+  const srcSpan = probeEl?.closest<HTMLElement>("[data-src-start]");
+  if (!srcSpan || !containerEl.contains(srcSpan)) {
+    return null;
+  }
+  const srcStart = Number(srcSpan.dataset.srcStart);
+  const srcEnd = Number(srcSpan.dataset.srcEnd);
+  if (!Number.isFinite(srcStart)) {
+    return null;
+  }
+  const resolved = srcStart + Math.max(0, localOffset);
+  return {
+    offset: Number.isFinite(srcEnd) ? Math.min(srcEnd, resolved) : resolved,
+    inBody: Boolean(srcSpan.closest("[data-card-body-id]")),
+  };
+}
+
+function isEditablePanelTarget(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) {
+    return false;
+  }
+  if (
+    target instanceof HTMLInputElement ||
+    target instanceof HTMLTextAreaElement ||
+    target instanceof HTMLSelectElement
+  ) {
+    return !target.disabled;
+  }
+  const cmContent = target.closest(".cm-content");
+  if (cmContent) {
+    if (cmContent.getAttribute("contenteditable") === "false") {
+      return false;
+    }
+    return !target.closest("[aria-disabled='true']");
+  }
+  if (target.isContentEditable || target.closest("[contenteditable='true']")) {
+    return !target.closest("[aria-disabled='true']");
+  }
+  return false;
+}
+
+function hasNonEmptySelection(): boolean {
+  if (typeof window === "undefined") return false;
+  const sel = window.getSelection();
+  return Boolean(sel && !sel.isCollapsed && sel.toString().trim().length > 0);
+}
+
+export const UnifiedRightPanel = memo(function UnifiedRightPanel({
+  node,
+  activeTab,
+  detailEditing,
+  canvasEditingThisNode,
+  anchors,
+  thinking,
+  contextCrossLinkNodes,
+  availableModels,
+  activeTableCell,
+  tableStreaming,
+  tableAiError,
+  lossyConversionHint,
+  hasPreviousAiVersion,
+  demoHintVisible = false,
+  inert = false,
+  sessionResetSeq = 0,
+  panelHandleRef,
+  onSelectTab,
+  onChangeDetailEditing,
+  onSwitchFromCanvasToPanelEdit,
+  onEditableFocusChange,
+  onClose,
+  onLocateCard,
+  onEnterCanvasEdit,
+  onToggleRoot,
+  onConvertKind,
+  onSwitchAiModel,
+  onUpdateNote,
+  onUpdateUserPrompt,
+  onUpdateAiAnswer,
+  onUpdateKeyPoints,
+  onExtractKeyPoints,
+  onAskAi,
+  onAbortStream,
+  onRetryAi,
+  onForkWithModel,
+  onRestorePreviousAiVersion,
+  onDeleteAiAnswer,
+  onSubmitFollowUp,
+  onUpdateTable,
+  onGenerateTableWithAi,
+  onAbortTableStream,
+  onUpdateTimelineHeader,
+  onUpdateTimelineRange,
+  onUpdateTimelineLane,
+  onToggleTaskStatus,
+  onAddTimelineTask,
+  onUpdateTimelineTask,
+  onDeleteTimelineTask,
+  onJumpToNode,
+  onHighlightEdge,
+  onDoubleClickProseWord,
+  onClearSelection,
+  onOpenModelSettings,
+  onDeleteNode,
+}: UnifiedRightPanelProps) {
+  const [menuOpen, setMenuOpen] = useState(false);
+  const [thinkingExpanded, setThinkingExpanded] = useState(false);
+  const [copied, setCopied] = useState(false);
+  const [followUpText, setFollowUpText] = useState("");
+  const [emptyHintVisible, setEmptyHintVisible] = useState(false);
+  const [initialCaretOffset, setInitialCaretOffset] = useState<number | null>(null);
+  const [pointsDraft, setPointsDraft] = useState<string[]>([]);
+  const [draggingPointIdx, setDraggingPointIdx] = useState<number | null>(null);
+  const [tableAiOpen, setTableAiOpen] = useState(false);
+  const [tableAiPrompt, setTableAiPrompt] = useState("");
+  const [timelineTaskDraft, setTimelineTaskDraft] = useState("");
+  const [laneDraft, setLaneDraft] = useState("");
+  const [tableBoundsNotice, setTableBoundsNotice] = useState<string | null>(null);
+
+  const panelRef = useRef<HTMLElement | null>(null);
+  const bodyRef = useRef<HTMLDivElement | null>(null);
+  const menuWrapRef = useRef<HTMLDivElement | null>(null);
+  const userEditBoxRef = useRef<HTMLDivElement | null>(null);
+  const userEditorHandleRef = useRef<UnifiedMarkdownEditorHandle | null>(null);
+  const answerEditorHandleRef = useRef<UnifiedMarkdownEditorHandle | null>(null);
+  const headerEditorHandleRef = useRef<UnifiedMarkdownEditorHandle | null>(null);
+  const followUpInputRef = useRef<HTMLTextAreaElement | null>(null);
+  const followUpDraftByNodeIdRef = useRef<Map<string, string>>(new Map());
+  const followUpTextRef = useRef("");
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const emptyHintTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const clickEditTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const prosePointerDownRef = useRef<{ readonly x: number; readonly y: number } | null>(null);
+  const pointsDebounceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const pointsDirtyRef = useRef(false);
+  const pointsDraftRef = useRef<string[]>([]);
+  const pointsNodeIdRef = useRef<string | null>(null);
+  const pointsInputRefs = useRef<Array<HTMLInputElement | null>>([]);
+  const mountedRef = useRef(true);
+  const flushingForAskAiRef = useRef(false);
+  const pinnedToBottomRef = useRef(false);
+  const prevNodeIdRef = useRef<string | null>(null);
+  const prevIsStreamingRef = useRef(false);
+
+  const nodeId = node?.id ?? null;
+  const nodeKind = node?.kind ?? null;
+  const isNoteLike = node !== null && isNoteLikeKind(node.kind);
+  const nodeHasAi = node !== null && hasAiAnswer(node);
+  const aiStatus = isNoteLike ? node.aiMeta?.status : undefined;
+  const isStreaming = nodeHasAi && (aiStatus === "streaming" || aiStatus === "queued");
+  const isError = nodeHasAi && aiStatus === "error";
+  const hasCacheHit = isNoteLike && (node.aiMeta?.usage?.cacheReadInputTokens ?? 0) > 0;
+  const isEditedAnswer = isNoteLike && Boolean(node.aiMeta?.editedByUser);
+  const effectiveTab: RightPanelTab = !isNoteLike && activeTab === "points" ? "detail" : activeTab;
+  const nodeContent = node?.content ?? "";
+  const shortcutLabel = useMemo(() => getAskAiShortcutLabel(), []);
+
+  const flashEmptyHint = useCallback(() => {
+    setEmptyHintVisible(true);
+    if (emptyHintTimerRef.current !== null) {
+      clearTimeout(emptyHintTimerRef.current);
+    }
+    emptyHintTimerRef.current = setTimeout(() => {
+      emptyHintTimerRef.current = null;
+      if (mountedRef.current) {
+        setEmptyHintVisible(false);
+      }
+    }, 1500);
+  }, []);
+
+  const cancelPendingClickEdit = useCallback(() => {
+    if (clickEditTimerRef.current !== null) {
+      clearTimeout(clickEditTimerRef.current);
+      clickEditTimerRef.current = null;
+    }
+  }, []);
+
+  const flushPointsDraft = useCallback(() => {
+    if (pointsDebounceTimerRef.current !== null) {
+      clearTimeout(pointsDebounceTimerRef.current);
+      pointsDebounceTimerRef.current = null;
+    }
+    if (pointsDirtyRef.current && pointsNodeIdRef.current) {
+      const targetId = pointsNodeIdRef.current;
+      pointsDirtyRef.current = false;
+      const cleaned = pointsDraftRef.current
+        .map((p) => p.trim())
+        .filter((p) => p.length > 0)
+        .slice(0, MAX_KEY_POINTS);
+      onUpdateKeyPoints(targetId, cleaned);
+    }
+  }, [onUpdateKeyPoints]);
+
+  const flushAllDrafts = useCallback(() => {
+    cancelPendingClickEdit();
+    userEditorHandleRef.current?.flush();
+    answerEditorHandleRef.current?.flush();
+    headerEditorHandleRef.current?.flush();
+    flushPointsDraft();
+  }, [cancelPendingClickEdit, flushPointsDraft]);
+
+  useEffect(() => {
+    if (!panelHandleRef) return;
+    panelHandleRef.current = { flush: flushAllDrafts };
+    return () => {
+      panelHandleRef.current = null;
+    };
+  }, [flushAllDrafts, panelHandleRef]);
+
+  // Synchronously flush drafts on window blur
+  useEffect(() => {
+    if (!nodeId) return;
+    const handleWindowBlur = () => {
+      flushAllDrafts();
+    };
+    window.addEventListener("blur", handleWindowBlur);
+    return () => window.removeEventListener("blur", handleWindowBlur);
+  }, [flushAllDrafts, nodeId]);
+
+  const flushPointsDraftRef = useRef(flushPointsDraft);
+  flushPointsDraftRef.current = flushPointsDraft;
+  const onEditableFocusChangeRef = useRef(onEditableFocusChange);
+  onEditableFocusChangeRef.current = onEditableFocusChange;
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      cancelPendingClickEdit();
+      if (copyTimerRef.current !== null) {
+        clearTimeout(copyTimerRef.current);
+        copyTimerRef.current = null;
+      }
+      if (emptyHintTimerRef.current !== null) {
+        clearTimeout(emptyHintTimerRef.current);
+        emptyHintTimerRef.current = null;
+      }
+      flushPointsDraftRef.current();
+      onEditableFocusChangeRef.current?.(false);
+    };
+  }, [cancelPendingClickEdit]);
+
+  // Clear cached follow-up drafts on logout / reset demo dataset
+  useEffect(() => {
+    if (sessionResetSeq === 0) return;
+    followUpDraftByNodeIdRef.current.clear();
+    followUpTextRef.current = "";
+    setFollowUpText("");
+    if (followUpInputRef.current) {
+      followUpInputRef.current.style.height = "auto";
+    }
+  }, [sessionResetSeq]);
+
+  // P1-1: Reconcile editable focus whenever panel UI transitions unmount or disable focused controls
+  // (browsers & JSDOM do not fire blur on unmount/disable, which would otherwise leak busyIds).
+  useEffect(() => {
+    void effectiveTab;
+    void detailEditing;
+    void canvasEditingThisNode;
+    void tableAiOpen;
+    void tableStreaming;
+    void nodeKind;
+    if (!nodeId) {
+      onEditableFocusChangeRef.current?.(false);
+      return;
+    }
+    const activeEl = typeof document !== "undefined" ? document.activeElement : null;
+    const stillEditableInPanel = Boolean(
+      activeEl instanceof HTMLElement &&
+        panelRef.current?.contains(activeEl) &&
+        isEditablePanelTarget(activeEl),
+    );
+    if (!stillEditableInPanel) {
+      onEditableFocusChangeRef.current?.(false);
+    }
+  }, [
+    nodeId,
+    effectiveTab,
+    detailEditing,
+    canvasEditingThisNode,
+    tableAiOpen,
+    tableStreaming,
+    nodeKind,
+  ]);
+
+  // Sync per-card state when switching nodes (flushing outgoing node's points draft first!)
+  const nodeTimelineLane = node?.kind === "timeline_task" ? node.timeline.lane : "";
+  const nodePromptForTable = node?.prompt ?? "";
+
+  useEffect(() => {
+    if (pointsNodeIdRef.current !== nodeId) {
+      flushPointsDraftRef.current();
+      pointsNodeIdRef.current = nodeId;
+    }
+    cancelPendingClickEdit();
+    setMenuOpen(false);
+    setThinkingExpanded(false);
+    setCopied(false);
+    setInitialCaretOffset(null);
+    setTableAiOpen(false);
+    setTimelineTaskDraft("");
+    setTableBoundsNotice(null);
+
+    const savedFollowUp = nodeId ? (followUpDraftByNodeIdRef.current.get(nodeId) ?? "") : "";
+    followUpTextRef.current = savedFollowUp;
+    setFollowUpText(savedFollowUp);
+    if (followUpInputRef.current) {
+      followUpInputRef.current.style.height = "auto";
+    }
+  }, [cancelPendingClickEdit, nodeId]);
+
+  useLayoutEffect(() => {
+    const el = followUpInputRef.current;
+    if (!el) return;
+    el.style.height = "auto";
+    if (followUpText.length > 0 && el.scrollHeight > 0) {
+      el.style.height = `${Math.min(144, el.scrollHeight)}px`;
+    }
+  }, [followUpText]);
+
+  // Keep pointsDraft synchronized with node.aiMeta.keyPoints when not holding dirty local edits
+  useEffect(() => {
+    if (!node || !isNoteLikeKind(node.kind)) {
+      pointsDraftRef.current = [];
+      setPointsDraft([]);
+      return;
+    }
+    if (pointsDirtyRef.current && pointsNodeIdRef.current === node.id) {
+      return;
+    }
+    const incoming = (node.aiMeta?.keyPoints ?? []).slice(0, MAX_KEY_POINTS);
+    pointsDraftRef.current = incoming;
+    setPointsDraft(incoming);
+  }, [node]);
+
+  useEffect(() => {
+    void nodeId;
+    setTableAiPrompt(nodeKind === "table" ? nodePromptForTable : "");
+  }, [nodeId, nodeKind, nodePromptForTable]);
+
+  useEffect(() => {
+    void nodeId;
+    void nodeKind;
+    setLaneDraft(nodeTimelineLane);
+  }, [nodeId, nodeKind, nodeTimelineLane]);
+
+  // Streaming auto-scroll positioning (preserved from v0.3.2 ReadingPanel)
+  useLayoutEffect(() => {
+    const bodyEl = bodyRef.current;
+    const nodeChanged = prevNodeIdRef.current !== nodeId;
+    const enteredStreaming = !prevIsStreamingRef.current && isStreaming;
+    prevNodeIdRef.current = nodeId;
+    prevIsStreamingRef.current = isStreaming;
+
+    if (nodeChanged) {
+      if (isStreaming) {
+        pinnedToBottomRef.current = true;
+        if (bodyEl) bodyEl.scrollTop = bodyEl.scrollHeight;
+      } else {
+        pinnedToBottomRef.current = false;
+        if (bodyEl) bodyEl.scrollTop = 0;
+      }
+      return;
+    }
+
+    if (enteredStreaming) {
+      pinnedToBottomRef.current = true;
+      if (bodyEl) bodyEl.scrollTop = bodyEl.scrollHeight;
+    }
+  }, [nodeId, isStreaming]);
+
+  useLayoutEffect(() => {
+    if (!isStreaming || !pinnedToBottomRef.current || nodeContent.length < 0) {
+      return;
+    }
+    const bodyEl = bodyRef.current;
+    if (bodyEl) {
+      bodyEl.scrollTop = bodyEl.scrollHeight;
+    }
+  }, [isStreaming, nodeContent]);
+
+  // Complete wheel / pinch / gesture isolation from spatial canvas
+  useEffect(() => {
+    const el = panelRef.current;
+    if (!el || !nodeId) {
+      return;
+    }
+    const handleWheel = (ev: WheelEvent) => {
+      if (ev.ctrlKey || ev.metaKey) {
+        ev.preventDefault();
+      }
+      ev.stopPropagation();
+    };
+    const handleGesture = (ev: Event) => {
+      ev.preventDefault();
+      ev.stopPropagation();
+    };
+    el.addEventListener("wheel", handleWheel, { passive: false });
+    el.addEventListener("gesturestart", handleGesture);
+    el.addEventListener("gesturechange", handleGesture);
+    return () => {
+      el.removeEventListener("wheel", handleWheel);
+      el.removeEventListener("gesturestart", handleGesture);
+      el.removeEventListener("gesturechange", handleGesture);
+    };
+  }, [nodeId]);
+
+  // Close header overflow menu on outside pointerdown or Escape
+  useEffect(() => {
+    if (!menuOpen) return;
+    const handleOutside = (ev: globalThis.PointerEvent) => {
+      if (menuWrapRef.current && !menuWrapRef.current.contains(ev.target as Node)) {
+        setMenuOpen(false);
+      }
+    };
+    const handleKey = (ev: KeyboardEvent) => {
+      if (isImeComposingEvent(ev)) return;
+      if (ev.key === "Escape") {
+        ev.stopPropagation();
+        setMenuOpen(false);
+      }
+    };
+    document.addEventListener("pointerdown", handleOutside, true);
+    window.addEventListener("keydown", handleKey, true);
+    return () => {
+      document.removeEventListener("pointerdown", handleOutside, true);
+      window.removeEventListener("keydown", handleKey, true);
+    };
+  }, [menuOpen]);
+
+  const handleBodyScroll = useCallback(() => {
+    const bodyEl = bodyRef.current;
+    if (!bodyEl) return;
+    const distFromBottom = bodyEl.scrollHeight - bodyEl.scrollTop - bodyEl.clientHeight;
+    pinnedToBottomRef.current = distFromBottom <= 24;
+    onClearSelection?.();
+  }, [onClearSelection]);
+
+  const handleCopyMarkdown = useCallback(async () => {
+    if (!node) return;
+    if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
+      try {
+        await navigator.clipboard.writeText(serializeNodeForCopy(node));
+        if (!mountedRef.current) return;
+        setCopied(true);
+        if (copyTimerRef.current !== null) clearTimeout(copyTimerRef.current);
+        copyTimerRef.current = setTimeout(() => {
+          copyTimerRef.current = null;
+          if (mountedRef.current) setCopied(false);
+        }, 1200);
+      } catch {
+        // Ignore clipboard errors
+      }
+    }
+    setMenuOpen(false);
+  }, [node]);
+
+  const handleTabSwitch = useCallback(
+    (nextTab: RightPanelTab) => {
+      if (nextTab === effectiveTab) return;
+      flushAllDrafts();
+      onSelectTab(nextTab);
+    },
+    [effectiveTab, flushAllDrafts, onSelectTab],
+  );
+
+  const handleClosePanel = useCallback(() => {
+    flushAllDrafts();
+    onClose();
+  }, [flushAllDrafts, onClose]);
+
+  // --- Detail Tab: User Content & AI Answer edit handlers ---
+  const composedUserDoc = useMemo(() => {
+    if (!node || !isNoteLikeKind(node.kind)) return "";
+    if (nodeHasAi) {
+      const promptText = node.prompt?.trim() ?? "";
+      return promptText.length > 0 ? promptText : node.title;
+    }
+    return composeMarkdownDoc(node.title, node.content);
+  }, [node, nodeHasAi]);
+
+  const userBodyOffset = useMemo(() => {
+    if (!node || !isNoteLikeKind(node.kind) || nodeHasAi) return 0;
+    const normalizedBody = node.content.replace(/\r\n?/g, "\n");
+    if (normalizedBody.length === 0) {
+      return composedUserDoc.length;
+    }
+    if (composedUserDoc === normalizedBody) {
+      return 0;
+    }
+    return Math.max(0, composedUserDoc.length - normalizedBody.length);
+  }, [composedUserDoc, node, nodeHasAi]);
+
+  const userAnchorSpans = useMemo<readonly Cm6AnchorSpan[] | undefined>(() => {
+    if (!node || !isNoteLikeKind(node.kind) || nodeHasAi || anchors.length === 0) {
+      return undefined;
+    }
+    const spans: Cm6AnchorSpan[] = [];
+    for (const anchor of anchors) {
+      if (
+        anchor.startOffset !== undefined &&
+        anchor.endOffset !== undefined &&
+        anchor.endOffset > anchor.startOffset
+      ) {
+        spans.push({
+          targetNodeId: anchor.targetNodeId,
+          from: anchor.startOffset + userBodyOffset,
+          to: anchor.endOffset + userBodyOffset,
+        });
+      }
+    }
+    return spans;
+  }, [anchors, node, nodeHasAi, userBodyOffset]);
+
+  const answerAnchorSpans = useMemo<readonly Cm6AnchorSpan[]>(() => {
+    if (!node || !nodeHasAi || anchors.length === 0) return [];
+    const spans: Cm6AnchorSpan[] = [];
+    for (const anchor of anchors) {
+      if (
+        anchor.startOffset !== undefined &&
+        anchor.endOffset !== undefined &&
+        anchor.endOffset > anchor.startOffset
+      ) {
+        spans.push({
+          targetNodeId: anchor.targetNodeId,
+          from: anchor.startOffset,
+          to: anchor.endOffset,
+        });
+      }
+    }
+    return spans;
+  }, [anchors, node, nodeHasAi]);
+
+  const handleUserDocChange = useCallback(
+    (nextDoc: string, mappedAnchors?: readonly Cm6AnchorSpan[]) => {
+      if (!node || !isNoteLikeKind(node.kind) || nextDoc === composedUserDoc) return;
+      const persistOpts = flushingForAskAiRef.current ? { skipOutbox: true } : undefined;
+      if (nodeHasAi) {
+        onUpdateUserPrompt(node.id, nextDoc, persistOpts);
+      } else {
+        const parsed = parseMarkdownDoc(nextDoc);
+        let bodyAnchors: Cm6AnchorSpan[] | undefined;
+        if (mappedAnchors !== undefined) {
+          const normalized = nextDoc.replace(/\r\n?/g, "\n");
+          const nextBodyOffset =
+            parsed.body.length === 0 ? normalized.length : normalized.length - parsed.body.length;
+          bodyAnchors = [];
+          for (const span of mappedAnchors) {
+            const from = Math.max(0, span.from - nextBodyOffset);
+            const to = Math.max(0, Math.min(parsed.body.length, span.to - nextBodyOffset));
+            if (to > from) {
+              bodyAnchors.push({ targetNodeId: span.targetNodeId, from, to });
+            }
+          }
+        }
+        onUpdateNote(
+          node.id,
+          { title: parsed.title, content: parsed.body },
+          bodyAnchors,
+          persistOpts,
+        );
+      }
+    },
+    [composedUserDoc, node, nodeHasAi, onUpdateNote, onUpdateUserPrompt],
+  );
+
+  const handleAnswerDocChange = useCallback(
+    (nextDoc: string, mappedAnchors?: readonly Cm6AnchorSpan[]) => {
+      if (!node || !isNoteLikeKind(node.kind) || nextDoc === node.content) return;
+      onUpdateAiAnswer(node.id, nextDoc, mappedAnchors);
+    },
+    [node, onUpdateAiAnswer],
+  );
+
+  const handleEnterDetailEdit = useCallback(
+    (target: "user" | "answer", caretOffset: number | null) => {
+      if (!node) return;
+      if (target === "answer" && isStreaming) return;
+      setInitialCaretOffset(caretOffset);
+      if (canvasEditingThisNode) {
+        onSwitchFromCanvasToPanelEdit(node.id, target);
+      } else {
+        onChangeDetailEditing(target);
+      }
+    },
+    [
+      canvasEditingThisNode,
+      isStreaming,
+      node,
+      onChangeDetailEditing,
+      onSwitchFromCanvasToPanelEdit,
+    ],
+  );
+
+  const handleProseClick = useCallback(
+    (event: ReactMouseEvent<HTMLElement>, target: "user" | "answer") => {
+      if (!node) return;
+      if (target === "answer" && isStreaming) return;
+      const targetEl = event.target as HTMLElement | null;
+      if (
+        targetEl?.closest(
+          "a, button, .card__anchor, .md__code-copy, .md__code-head, [data-non-selectable]",
+        )
+      ) {
+        return;
+      }
+      if (event.detail >= 2) {
+        cancelPendingClickEdit();
+        return;
+      }
+      if (prosePointerDownRef.current) {
+        const dist = Math.hypot(
+          event.clientX - prosePointerDownRef.current.x,
+          event.clientY - prosePointerDownRef.current.y,
+        );
+        prosePointerDownRef.current = null;
+        if (dist > 4) {
+          cancelPendingClickEdit();
+          return;
+        }
+      }
+      if (hasNonEmptySelection()) {
+        cancelPendingClickEdit();
+        return;
+      }
+      const clickHit = resolveClickSourceOffset(event, event.currentTarget);
+      let caretOffset = clickHit?.offset ?? null;
+      if (caretOffset !== null && target === "user" && !nodeHasAi && clickHit?.inBody) {
+        caretOffset += userBodyOffset;
+      }
+      // Synthetic fireEvent.click (detail === 0) enters edit immediately; pointer click (detail === 1)
+      // uses a brief 180ms window so double-clicking a word cleanly opens SelectionFloatingBar instead.
+      if (event.detail === 0) {
+        cancelPendingClickEdit();
+        handleEnterDetailEdit(target, caretOffset);
+        return;
+      }
+      cancelPendingClickEdit();
+      clickEditTimerRef.current = setTimeout(() => {
+        clickEditTimerRef.current = null;
+        if (!mountedRef.current || hasNonEmptySelection()) {
+          return;
+        }
+        handleEnterDetailEdit(target, caretOffset);
+      }, 180);
+    },
+    [cancelPendingClickEdit, handleEnterDetailEdit, isStreaming, node, nodeHasAi, userBodyOffset],
+  );
+
+  const handlePanelAskAi = useCallback(
+    (docOverride?: string) => {
+      if (!node) return;
+      const currentDoc =
+        docOverride !== undefined
+          ? docOverride
+          : detailEditing === "user"
+            ? (userEditorHandleRef.current?.getValue() ?? composedUserDoc)
+            : composedUserDoc;
+      if (currentDoc.trim().length === 0) {
+        flashEmptyHint();
+        return;
+      }
+      flushingForAskAiRef.current = true;
+      try {
+        userEditorHandleRef.current?.flush();
+      } finally {
+        flushingForAskAiRef.current = false;
+      }
+      onAskAi(node.id, currentDoc);
+    },
+    [composedUserDoc, detailEditing, flashEmptyHint, node, onAskAi],
+  );
+
+  // --- Follow-up Composer (Bottom 64px on Detail Tab) ---
+  const handleFollowUpChange = useCallback(
+    (nextVal: string) => {
+      followUpTextRef.current = nextVal;
+      setFollowUpText(nextVal);
+      if (nodeId) {
+        if (nextVal.length > 0) {
+          followUpDraftByNodeIdRef.current.set(nodeId, nextVal);
+        } else {
+          followUpDraftByNodeIdRef.current.delete(nodeId);
+        }
+      }
+      const el = followUpInputRef.current;
+      if (el) {
+        el.style.height = "auto";
+        if (el.scrollHeight > 0) {
+          el.style.height = `${Math.min(144, el.scrollHeight)}px`;
+        }
+      }
+    },
+    [nodeId],
+  );
+
+  const handleSubmitFollowUp = useCallback(() => {
+    if (!node || isStreaming) return;
+    const trimmed = followUpTextRef.current.trim();
+    if (trimmed.length === 0) return;
+    followUpTextRef.current = "";
+    followUpDraftByNodeIdRef.current.delete(node.id);
+    setFollowUpText("");
+    if (followUpInputRef.current) {
+      followUpInputRef.current.style.height = "auto";
+    }
+    onSubmitFollowUp(node.id, trimmed);
+  }, [isStreaming, node, onSubmitFollowUp]);
+
+  // --- Points Tab (150ms debounced sync back to canvas card face) ---
+  const schedulePointsCommit = useCallback(
+    (nextRows: string[], immediate = false) => {
+      if (!node) return;
+      pointsNodeIdRef.current = node.id;
+      pointsDraftRef.current = nextRows;
+      pointsDirtyRef.current = true;
+      setPointsDraft(nextRows);
+      if (pointsDebounceTimerRef.current !== null) {
+        clearTimeout(pointsDebounceTimerRef.current);
+        pointsDebounceTimerRef.current = null;
+      }
+      if (immediate) {
+        pointsDirtyRef.current = false;
+        const cleaned = nextRows
+          .map((p) => p.trim())
+          .filter((p) => p.length > 0)
+          .slice(0, MAX_KEY_POINTS);
+        onUpdateKeyPoints(node.id, cleaned);
+        return;
+      }
+      const targetId = node.id;
+      pointsDebounceTimerRef.current = setTimeout(() => {
+        pointsDebounceTimerRef.current = null;
+        if (!mountedRef.current || pointsNodeIdRef.current !== targetId) return;
+        pointsDirtyRef.current = false;
+        const cleaned = pointsDraftRef.current
+          .map((p) => p.trim())
+          .filter((p) => p.length > 0)
+          .slice(0, MAX_KEY_POINTS);
+        onUpdateKeyPoints(targetId, cleaned);
+      }, POINTS_DEBOUNCE_MS);
+    },
+    [node, onUpdateKeyPoints],
+  );
+
+  const focusPointRow = useCallback((idx: number) => {
+    queueMicrotask(() => {
+      const el = pointsInputRefs.current[idx];
+      if (el) {
+        el.focus();
+        const len = el.value.length;
+        try {
+          el.setSelectionRange(len, len);
+        } catch {
+          // Ignore
+        }
+      }
+    });
+  }, []);
+
+  const handleInsertPointRow = useCallback(
+    (afterIdx: number) => {
+      if (pointsDraftRef.current.length >= MAX_KEY_POINTS) return;
+      const insertAt = Math.max(0, Math.min(pointsDraftRef.current.length, afterIdx + 1));
+      const next = [
+        ...pointsDraftRef.current.slice(0, insertAt),
+        "",
+        ...pointsDraftRef.current.slice(insertAt),
+      ];
+      pointsDraftRef.current = next;
+      setPointsDraft(next);
+      focusPointRow(insertAt);
+    },
+    [focusPointRow],
+  );
+
+  const handleRemovePointRow = useCallback(
+    (idx: number) => {
+      const next = pointsDraftRef.current.filter((_, i) => i !== idx);
+      schedulePointsCommit(next);
+      if (next.length > 0) {
+        focusPointRow(Math.max(0, idx - 1));
+      }
+    },
+    [focusPointRow, schedulePointsCommit],
+  );
+
+  const handleMovePointRow = useCallback(
+    (fromIdx: number, toIdx: number) => {
+      const list = [...pointsDraftRef.current];
+      if (fromIdx < 0 || fromIdx >= list.length || toIdx < 0 || toIdx >= list.length) {
+        return;
+      }
+      if (fromIdx === toIdx) return;
+      const [moved] = list.splice(fromIdx, 1);
+      if (moved === undefined) return;
+      list.splice(toIdx, 0, moved);
+      schedulePointsCommit(list);
+      focusPointRow(toIdx);
+    },
+    [focusPointRow, schedulePointsCommit],
+  );
+
+  // --- Table & Timeline Detail/Settings helpers ---
+  const composedTableHeaderDoc = useMemo(() => {
+    if (node?.kind !== "table") return "";
+    return composeMarkdownDoc(node.title, node.table.caption ?? "");
+  }, [node]);
+
+  const handleTableHeaderDocChange = useCallback(
+    (nextDoc: string) => {
+      if (node?.kind !== "table" || tableStreaming || nextDoc === composedTableHeaderDoc) {
+        return;
+      }
+      const parsed = parseMarkdownDoc(nextDoc);
+      const nextCaption = clampUtf16Safe(parsed.body.trim(), TABLE_BOUNDS.maxCaptionChars);
+      const prevCaption = (node.table.caption ?? "").trim();
+      const patch: { title?: string; table?: TableData } = {};
+      if (parsed.title !== node.title) {
+        patch.title = parsed.title;
+      }
+      if (nextCaption !== prevCaption) {
+        const { caption: _prev, ...rest } = node.table;
+        const candidate: TableData =
+          nextCaption.length > 0 ? { ...rest, caption: nextCaption } : rest;
+        if (isTableData(candidate) && isValidTableJson(JSON.stringify(candidate))) {
+          setTableBoundsNotice(null);
+          patch.table = candidate;
+        } else {
+          setTableBoundsNotice("已达表格容量上限（最多 20 列 × 200 行，256 KiB）");
+        }
+      }
+      if (patch.title !== undefined || patch.table !== undefined) {
+        onUpdateTable(node.id, patch);
+      }
+    },
+    [composedTableHeaderDoc, node, onUpdateTable, tableStreaming],
+  );
+
+  const commitTableCandidate = useCallback(
+    (candidate: TableData) => {
+      if (node?.kind !== "table" || tableStreaming) return;
+      if (!isTableData(candidate) || !isValidTableJson(JSON.stringify(candidate))) {
+        setTableBoundsNotice("已达表格容量上限（最多 20 列 × 200 行，256 KiB）");
+        return;
+      }
+      setTableBoundsNotice(null);
+      onUpdateTable(node.id, { table: candidate });
+    },
+    [node, onUpdateTable, tableStreaming],
+  );
+
+  const handleTableAddRow = useCallback(() => {
+    if (node?.kind !== "table" || tableStreaming) return;
+    if (node.table.rows.length >= TABLE_BOUNDS.maxRows) return;
+    const insertIdx =
+      activeTableCell !== null
+        ? Math.min(node.table.rows.length, activeTableCell.rowIdx + 1)
+        : node.table.rows.length;
+    const cells: Record<string, string> = {};
+    for (const col of node.table.columns) {
+      cells[col.id] = "";
+    }
+    const newRow: TableRow = { id: generateStorageId("row"), cells };
+    const nextRows = [
+      ...node.table.rows.slice(0, insertIdx),
+      newRow,
+      ...node.table.rows.slice(insertIdx),
+    ];
+    commitTableCandidate({ ...node.table, rows: nextRows });
+  }, [activeTableCell, commitTableCandidate, node, tableStreaming]);
+
+  const handleTableDeleteRow = useCallback(() => {
+    if (node?.kind !== "table" || tableStreaming) return;
+    if (node.table.rows.length <= 1) return;
+    const targetIdx =
+      activeTableCell !== null && activeTableCell.rowIdx < node.table.rows.length
+        ? activeTableCell.rowIdx
+        : node.table.rows.length - 1;
+    const targetRow = node.table.rows[targetIdx];
+    if (!targetRow) return;
+    commitTableCandidate({
+      ...node.table,
+      rows: node.table.rows.filter((r) => r.id !== targetRow.id),
+    });
+  }, [activeTableCell, commitTableCandidate, node, tableStreaming]);
+
+  const handleTableAddCol = useCallback(() => {
+    if (node?.kind !== "table" || tableStreaming) return;
+    if (node.table.columns.length >= TABLE_BOUNDS.maxColumns) return;
+    const insertIdx =
+      activeTableCell !== null
+        ? Math.min(node.table.columns.length, activeTableCell.colIdx + 1)
+        : node.table.columns.length;
+    const newColId = generateStorageId("col");
+    const newCol: TableColumn = {
+      id: newColId,
+      label: `列 ${node.table.columns.length + 1}`,
+    };
+    const nextColumns = [
+      ...node.table.columns.slice(0, insertIdx),
+      newCol,
+      ...node.table.columns.slice(insertIdx),
+    ];
+    const nextRows = node.table.rows.map((row) => ({
+      ...row,
+      cells: { ...row.cells, [newColId]: "" },
+    }));
+    commitTableCandidate({ ...node.table, columns: nextColumns, rows: nextRows });
+  }, [activeTableCell, commitTableCandidate, node, tableStreaming]);
+
+  const handleTableDeleteCol = useCallback(() => {
+    if (node?.kind !== "table" || tableStreaming) return;
+    if (node.table.columns.length <= 1) return;
+    const targetIdx =
+      activeTableCell !== null && activeTableCell.colIdx < node.table.columns.length
+        ? activeTableCell.colIdx
+        : node.table.columns.length - 1;
+    const targetCol = node.table.columns[targetIdx];
+    if (!targetCol) return;
+    const nextColumns = node.table.columns.filter((c) => c.id !== targetCol.id);
+    const nextRows = node.table.rows.map((row) => {
+      const cleanedCells: Record<string, string> = {};
+      for (const col of nextColumns) {
+        cleanedCells[col.id] = readOwnCell(row.cells, col.id);
+      }
+      return { id: row.id, cells: cleanedCells };
+    });
+    commitTableCandidate({ ...node.table, columns: nextColumns, rows: nextRows });
+  }, [activeTableCell, commitTableCandidate, node, tableStreaming]);
+
+  const composedTimelineHeaderDoc = useMemo(() => {
+    if (node?.kind !== "timeline_task") return "";
+    return composeMarkdownDoc(node.title, node.timeline.description ?? "");
+  }, [node]);
+
+  const handleTimelineHeaderDocChange = useCallback(
+    (nextDoc: string) => {
+      if (node?.kind !== "timeline_task" || nextDoc === composedTimelineHeaderDoc) return;
+      const parsed = parseMarkdownDoc(nextDoc);
+      onUpdateTimelineHeader(node.id, { title: parsed.title, description: parsed.body });
+    },
+    [composedTimelineHeaderDoc, node, onUpdateTimelineHeader],
+  );
+
+  const handleSubmitTableAi = (e: FormEvent) => {
+    e.preventDefault();
+    if (node?.kind !== "table") return;
+    const trimmed = tableAiPrompt.trim();
+    if (!trimmed) return;
+    onGenerateTableWithAi(node.id, trimmed);
+  };
+
+  const handleSubmitTimelineTask = (e: FormEvent) => {
+    e.preventDefault();
+    if (node?.kind !== "timeline_task") return;
+    const trimmed = timelineTaskDraft.trim();
+    if (!trimmed) return;
+    onAddTimelineTask(node.id, {
+      title: trimmed,
+      startRatio: 0.2,
+      endRatio: 0.65,
+    });
+    setTimelineTaskDraft("");
+  };
+
+  if (!node) {
+    return null;
+  }
+
+  const displayTitle = getPanelDisplayTitle(node);
+  const visibleKind = normalizeVisibleNodeKind(node.kind);
+  const effectiveThinking = (
+    thinking ??
+    (isNoteLike ? node.aiMeta?.thinking : undefined) ??
+    ""
+  ).trim();
+  const pointsCount = isNoteLike
+    ? (node.aiMeta?.keyPoints ?? []).filter((p) => p.trim().length > 0).length
+    : 0;
+
+  const metaParts: string[] = [];
+  if (node.kind === "note" || node.kind === "ai_branch") {
+    if (nodeHasAi && node.aiMeta) {
+      if (node.aiMeta.model.trim().length > 0) {
+        metaParts.push(node.aiMeta.model.trim());
+      }
+      const statusText =
+        aiStatus === "streaming"
+          ? "生成中"
+          : aiStatus === "queued"
+            ? "排队中"
+            : aiStatus === "error"
+              ? "出错"
+              : aiStatus === "aborted"
+                ? "已停止"
+                : node.aiMeta.timestampLabel || formatClockLabel(node.updatedAt);
+      metaParts.push(statusText);
+      metaParts.push(`${node.content.trim().length.toLocaleString("en-US")} 字`);
+      if (hasCacheHit) metaParts.push("已缓存");
+      if (isEditedAnswer) metaParts.push("已编辑");
+    } else {
+      metaParts.push("笔记");
+      metaParts.push(formatClockLabel(node.updatedAt));
+      metaParts.push(`${node.content.trim().length.toLocaleString("en-US")} 字`);
+    }
+  } else if (node.kind === "table") {
+    metaParts.push("表格");
+    metaParts.push(formatClockLabel(node.updatedAt));
+    metaParts.push(`${node.table.columns.length} 列 × ${node.table.rows.length} 行`);
+  } else {
+    metaParts.push("时间线");
+    metaParts.push(formatClockLabel(node.updatedAt));
+    metaParts.push(`共 ${node.timeline.items.length} 项`);
+  }
+
+  const contextTooltip =
+    contextCrossLinkNodes.length > 0
+      ? contextCrossLinkNodes.map((item) => item.title).join("、")
+      : "";
+
+  const currentProviderId = isNoteLike ? (node.aiMeta?.providerId ?? "") : "";
+  const currentModelName = isNoteLike ? (node.aiMeta?.model ?? "") : "";
+  const modelSelectOptions = isNoteLike
+    ? (() => {
+        const list = availableModels.map((opt) => ({
+          value: `${opt.profileId}::${opt.model}`,
+          profileId: opt.profileId,
+          model: opt.model,
+          label: `${opt.name} · ${opt.model}`,
+        }));
+        const currentValue = `${currentProviderId}::${currentModelName}`;
+        if (
+          currentModelName.trim().length > 0 &&
+          !list.some((item) => item.value === currentValue)
+        ) {
+          list.unshift({
+            value: currentValue,
+            profileId: currentProviderId,
+            model: currentModelName,
+            label: currentModelName,
+          });
+        }
+        if (list.length === 0) {
+          list.push({
+            value: "mock-local::Demo",
+            profileId: "mock-local",
+            model: "Demo",
+            label: "Demo（内置演示模型）",
+          });
+        }
+        return list;
+      })()
+    : [];
+
+  const activeModelSelectValue = (() => {
+    const candidate = `${currentProviderId}::${currentModelName}`;
+    if (modelSelectOptions.some((opt) => opt.value === candidate)) {
+      return candidate;
+    }
+    return modelSelectOptions[0]?.value ?? "";
+  })();
+
+  const timelinePreset =
+    node.kind === "timeline_task"
+      ? inferTimelinePreset(node.timeline.startAt, node.timeline.endAt)
+      : "week";
+
+  const tabs: readonly {
+    readonly id: RightPanelTab;
+    readonly label: string;
+    readonly count?: number;
+  }[] = isNoteLike
+    ? [
+        { id: "detail", label: "详情" },
+        { id: "points", label: "要点", count: pointsCount },
+        { id: "settings", label: "样式" },
+      ]
+    : [
+        { id: "detail", label: "详情" },
+        { id: "settings", label: "样式" },
+      ];
+
+  const userHasContent = composedUserDoc.trim().length > 0;
+  const askButtonVariant = !userHasContent ? "is-empty" : nodeHasAi ? "is-outlined" : "is-solid";
+  const askButtonLabel = nodeHasAi ? "重新回答" : "问 AI";
+
+  return (
+    <aside
+      ref={panelRef}
+      className="unified-panel"
+      aria-label="融合右侧栏"
+      data-unified-panel="true"
+      data-panel-node-id={node.id}
+      data-panel-tab={effectiveTab}
+      data-detail-editing={detailEditing}
+      data-ui-overlay="true"
+      inert={inert}
+      aria-hidden={inert || undefined}
+      onPointerDown={(e) => e.stopPropagation()}
+      onDoubleClick={(e) => e.stopPropagation()}
+      onFocusCapture={(e) => {
+        if (isEditablePanelTarget(e.target)) {
+          onEditableFocusChange?.(true);
+        }
+      }}
+      onBlurCapture={(e) => {
+        const nextTarget = e.relatedTarget;
+        const stillEditingInPanel = Boolean(
+          nextTarget instanceof Node &&
+            panelRef.current?.contains(nextTarget) &&
+            isEditablePanelTarget(nextTarget),
+        );
+        if (!stillEditingInPanel) {
+          onEditableFocusChange?.(false);
+        }
+      }}
+    >
+      {/* Header (52px) */}
+      <div className="unified-panel__head">
+        <div className="unified-panel__title-wrap">
+          <CardKindGlyph
+            kind={node.kind}
+            hasAiAnswer={nodeHasAi}
+            streaming={isStreaming}
+            size={13}
+          />
+          <h2 className="unified-panel__title" title={displayTitle}>
+            {displayTitle}
+          </h2>
+        </div>
+
+        <div className="unified-panel__head-actions">
+          <button
+            type="button"
+            className="unified-panel__head-btn"
+            aria-label="定位原卡片"
+            onClick={() => onLocateCard(node.id)}
+          >
+            定位
+          </button>
+
+          <div ref={menuWrapRef} className="unified-panel__menu-wrap">
+            <button
+              type="button"
+              className="unified-panel__head-btn"
+              aria-label="侧栏更多操作"
+              aria-haspopup="menu"
+              aria-expanded={menuOpen}
+              onClick={() => setMenuOpen((prev) => !prev)}
+            >
+              ···
+            </button>
+
+            {menuOpen ? (
+              <div
+                className="popover-menu unified-panel__menu"
+                role="menu"
+                aria-label="卡片操作菜单"
+              >
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="popover-menu__item"
+                  onClick={() => {
+                    setMenuOpen(false);
+                    flushAllDrafts();
+                    onEnterCanvasEdit(node.id);
+                  }}
+                >
+                  <span>在卡片中编辑</span>
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="popover-menu__item"
+                  onClick={() => {
+                    setMenuOpen(false);
+                    onToggleRoot(node.id);
+                  }}
+                >
+                  <span>{node.isRoot ? "取消根节点" : "设为根节点"}</span>
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="popover-menu__item"
+                  onClick={() => void handleCopyMarkdown()}
+                >
+                  <span>{copied ? "已复制" : "复制 Markdown"}</span>
+                </button>
+                <hr className="popover-menu__sep" />
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="popover-menu__item"
+                  onClick={() => {
+                    setMenuOpen(false);
+                    onDeleteNode(node.id);
+                  }}
+                >
+                  <span>删除卡片</span>
+                </button>
+              </div>
+            ) : null}
+          </div>
+
+          <button
+            type="button"
+            className="unified-panel__head-btn unified-panel__close-btn"
+            aria-label="关闭右侧栏"
+            onClick={handleClosePanel}
+          >
+            ×
+          </button>
+        </div>
+      </div>
+
+      {/* Tab Bar (36px) */}
+      <div className="unified-panel__tabs" role="tablist" aria-label="右侧栏标签页">
+        {tabs.map((tab) => {
+          const isSelected = effectiveTab === tab.id;
+          return (
+            <button
+              key={tab.id}
+              type="button"
+              role="tab"
+              aria-selected={isSelected}
+              data-panel-tab-btn={tab.id}
+              className={`unified-panel__tab ${isSelected ? "is-active" : ""}`}
+              onClick={() => handleTabSwitch(tab.id)}
+            >
+              <span>{tab.label}</span>
+              {tab.id === "points" && (tab.count ?? 0) > 0 ? (
+                <span className="unified-panel__tab-count" data-points-count={tab.count}>
+                  {tab.count}
+                </span>
+              ) : null}
+            </button>
+          );
+        })}
+      </div>
+
+      {/* Scrollable Body */}
+      <div
+        ref={bodyRef}
+        className="unified-panel__body"
+        data-panel-scroll-body="true"
+        data-reading-scroll-body="true"
+        onScroll={handleBodyScroll}
+      >
+        <div key={`${node.id}-${effectiveTab}`} className="unified-panel__content">
+          {/* ==================== TAB 1: DETAIL ==================== */}
+          {effectiveTab === "detail" ? (
+            <>
+              <div className="unified-panel__meta-row">
+                <span className="unified-panel__meta">{metaParts.join(" · ")}</span>
+                {isNoteLike && contextCrossLinkNodes.length > 0 ? (
+                  <span
+                    className="unified-panel__context-badge"
+                    data-context-badge="true"
+                    title={contextTooltip}
+                  >
+                    上下文：本卡 + {contextCrossLinkNodes.length} 张相连卡片
+                  </span>
+                ) : null}
+              </div>
+
+              {node.sourceSelection && node.sourceSelection.quote.trim().length > 0 ? (
+                <button
+                  type="button"
+                  className="card__source-quote unified-panel__source-quote"
+                  data-source-quote-to={node.sourceSelection.sourceNodeId}
+                  title={node.sourceSelection.quote}
+                  onClick={() => {
+                    const srcId = node.sourceSelection?.sourceNodeId;
+                    if (srcId) {
+                      onJumpToNode(srcId);
+                    }
+                  }}
+                >
+                  ↳ “{node.sourceSelection.quote.trim()}”
+                </button>
+              ) : null}
+
+              {canvasEditingThisNode ? (
+                <div
+                  className="unified-panel__canvas-editing-banner"
+                  role="status"
+                  data-canvas-editing-banner="true"
+                >
+                  正在卡片中编辑
+                </div>
+              ) : null}
+
+              {isNoteLike ? (
+                <>
+                  {/* Block A: User Content ("你的内容") */}
+                  <div className="unified-panel__section" data-panel-section="user">
+                    {detailEditing === "user" && !canvasEditingThisNode ? (
+                      <div
+                        ref={userEditBoxRef}
+                        className="unified-panel__edit-box"
+                        data-panel-edit-box="user"
+                      >
+                        <UnifiedMarkdownEditor
+                          value={composedUserDoc}
+                          ariaLabel="编辑你的内容"
+                          placeholder="写点想法或问题…"
+                          variant="panel"
+                          firstLineAsTitle={true}
+                          initialAnchorSpans={userAnchorSpans}
+                          debounceMs={300}
+                          autoFocus={true}
+                          initialCaretOffset={initialCaretOffset}
+                          editorHandleRef={userEditorHandleRef}
+                          onChange={handleUserDocChange}
+                          onAskAi={(doc) => handlePanelAskAi(doc)}
+                          onSaveAndExit={() => {
+                            onChangeDetailEditing("none");
+                          }}
+                          onBlurDoc={(_finalDoc, _mappedAnchors, relatedTarget) => {
+                            const nextFocusEl =
+                              relatedTarget instanceof Node
+                                ? relatedTarget
+                                : typeof document !== "undefined"
+                                  ? document.activeElement
+                                  : null;
+                            if (nextFocusEl && userEditBoxRef.current?.contains(nextFocusEl)) {
+                              return;
+                            }
+                            onChangeDetailEditing("none");
+                          }}
+                        />
+                        <div className="unified-panel__edit-foot">
+                          <span className="note__edit-hint">Esc 完成</span>
+                          <div className="note__ask-wrap">
+                            {emptyHintVisible ? (
+                              <div
+                                className="note__ask-toast"
+                                role="status"
+                                data-ask-empty-hint="true"
+                              >
+                                先写点内容
+                              </div>
+                            ) : demoHintVisible ? (
+                              <div
+                                className="note__ask-toast"
+                                role="status"
+                                data-ask-demo-hint="true"
+                              >
+                                <span>正在用演示模型 · </span>
+                                <button
+                                  type="button"
+                                  className="note__ask-toast-link"
+                                  onMouseDown={(e) => e.preventDefault()}
+                                  onClick={() => onOpenModelSettings?.()}
+                                >
+                                  去设置
+                                </button>
+                              </div>
+                            ) : null}
+                            <button
+                              type="button"
+                              className={`ask-ai-btn ${askButtonVariant}`}
+                              data-panel-ask-ai-btn={node.id}
+                              onPointerDown={(e) => e.preventDefault()}
+                              onMouseDown={(e) => e.preventDefault()}
+                              onClick={() => handlePanelAskAi()}
+                            >
+                              <span>{askButtonLabel}</span>
+                              <kbd className="ask-ai-btn__kbd">{shortcutLabel}</kbd>
+                            </button>
+                          </div>
+                        </div>
+                      </div>
+                    ) : (
+                      // biome-ignore lint/a11y/noStaticElementInteractions: Click-to-edit selectable Markdown prose container with Enter-to-edit support and nested links/anchors.
+                      <section
+                        className="unified-panel__prose unified-panel__prose--clickable"
+                        data-panel-prose="user"
+                        onPointerDown={(e) => {
+                          prosePointerDownRef.current = { x: e.clientX, y: e.clientY };
+                        }}
+                        onMouseDown={(e) => {
+                          if (e.detail >= 2) {
+                            cancelPendingClickEdit();
+                          }
+                        }}
+                        onClick={(e) => handleProseClick(e, "user")}
+                        onKeyDown={(e) => {
+                          if (e.target === e.currentTarget && e.key === "Enter") {
+                            e.preventDefault();
+                            handleEnterDetailEdit("user", null);
+                          }
+                        }}
+                        onDoubleClick={(e) => {
+                          cancelPendingClickEdit();
+                          if (!nodeHasAi) {
+                            onDoubleClickProseWord?.(e);
+                          }
+                        }}
+                      >
+                        {nodeHasAi ? (
+                          <SafeMarkdown
+                            content={composedUserDoc || displayTitle}
+                            firstLineAsTitle={true}
+                          />
+                        ) : (
+                          <>
+                            {node.title.trim().length > 0 ? (
+                              <h1
+                                className="md__h1"
+                                data-src-start={0}
+                                data-src-end={node.title.length}
+                              >
+                                {node.title}
+                              </h1>
+                            ) : null}
+                            <div data-card-body-id={node.id} data-reading-body="true">
+                              {node.content.trim().length > 0 ? (
+                                <SafeMarkdown
+                                  content={node.content}
+                                  anchors={anchors}
+                                  onJumpToNode={onJumpToNode}
+                                  onHighlightEdge={onHighlightEdge}
+                                />
+                              ) : node.title.trim().length === 0 ? (
+                                <p className="unified-panel__empty">单击此处输入笔记内容…</p>
+                              ) : null}
+                            </div>
+                          </>
+                        )}
+                      </section>
+                    )}
+                  </div>
+
+                  {/* Block B: AI Answer ("AI 回答") — shown ONLY when hasAiAnswer(node) */}
+                  {nodeHasAi ? (
+                    <div className="unified-panel__answer-section" data-panel-section="answer">
+                      <div className="unified-panel__section-divider">
+                        <span>AI 回答</span>
+                      </div>
+
+                      {effectiveThinking.length > 0 ? (
+                        <div className="unified-panel__thinking">
+                          <button
+                            type="button"
+                            className="card__thinking-toggle"
+                            aria-expanded={thinkingExpanded}
+                            onClick={() => setThinkingExpanded((prev) => !prev)}
+                          >
+                            {thinkingExpanded ? "▾ 思考过程" : "▸ 思考过程"}
+                          </button>
+                          {thinkingExpanded ? (
+                            <div className="card__thinking-body">{effectiveThinking}</div>
+                          ) : null}
+                        </div>
+                      ) : null}
+
+                      {detailEditing === "answer" && !canvasEditingThisNode && !isStreaming ? (
+                        <div className="unified-panel__edit-box" data-panel-edit-box="answer">
+                          <UnifiedMarkdownEditor
+                            value={node.content}
+                            ariaLabel="编辑 AI 回答"
+                            placeholder="AI 回答内容…"
+                            variant="panel"
+                            firstLineAsTitle={false}
+                            initialAnchorSpans={answerAnchorSpans}
+                            debounceMs={300}
+                            autoFocus={true}
+                            initialCaretOffset={initialCaretOffset}
+                            editorHandleRef={answerEditorHandleRef}
+                            onChange={handleAnswerDocChange}
+                            onSaveAndExit={() => {
+                              onChangeDetailEditing("none");
+                            }}
+                            onBlurDoc={() => {
+                              onChangeDetailEditing("none");
+                            }}
+                          />
+                        </div>
+                      ) : (
+                        // biome-ignore lint/a11y/noStaticElementInteractions: Click-to-edit selectable Markdown answer prose container with Enter-to-edit support and nested anchor buttons.
+                        <section
+                          className="unified-panel__prose unified-panel__prose--clickable"
+                          data-card-body-id={node.id}
+                          data-reading-body="true"
+                          data-panel-prose="answer"
+                          onPointerDown={(e) => {
+                            prosePointerDownRef.current = { x: e.clientX, y: e.clientY };
+                          }}
+                          onMouseDown={(e) => {
+                            if (e.detail >= 2) {
+                              cancelPendingClickEdit();
+                            }
+                          }}
+                          onClick={(e) => handleProseClick(e, "answer")}
+                          onKeyDown={(e) => {
+                            if (e.target === e.currentTarget && e.key === "Enter" && !isStreaming) {
+                              e.preventDefault();
+                              handleEnterDetailEdit("answer", null);
+                            }
+                          }}
+                          onDoubleClick={(e) => {
+                            cancelPendingClickEdit();
+                            onDoubleClickProseWord?.(e);
+                          }}
+                        >
+                          <SafeMarkdown
+                            content={node.content}
+                            anchors={anchors}
+                            showCaret={isStreaming}
+                            onJumpToNode={onJumpToNode}
+                            onHighlightEdge={onHighlightEdge}
+                          />
+                        </section>
+                      )}
+
+                      {isStreaming ? (
+                        <div className="unified-panel__stream-bar">
+                          <button
+                            type="button"
+                            className="note__stop-btn"
+                            onClick={() => onAbortStream(node.id)}
+                          >
+                            ■ 停止
+                          </button>
+                        </div>
+                      ) : null}
+
+                      {isError ? (
+                        <div className="note__error-line" role="status">
+                          <span>生成中断 · </span>
+                          <button
+                            type="button"
+                            className="note__retry-link"
+                            onClick={() => onRetryAi(node.id)}
+                          >
+                            重试
+                          </button>
+                        </div>
+                      ) : null}
+                    </div>
+                  ) : null}
+                </>
+              ) : null}
+
+              {/* Table Detail View (interactive title/caption + table cells at panel width; read-only live preview while canvasEditingThisNode) */}
+              {node.kind === "table" ? (
+                canvasEditingThisNode ? (
+                  // biome-ignore lint/a11y/noStaticElementInteractions: Click-to-handoff read-only preview preserves Single Active Editor invariant while card is edited on canvas.
+                  // biome-ignore lint/a11y/useKeyWithClickEvents: Pointer handoff from canvas edit to panel edit.
+                  <div
+                    className="unified-panel__table-section unified-panel__readonly-preview"
+                    data-panel-readonly-preview="table"
+                    onClick={() => onSwitchFromCanvasToPanelEdit(node.id, "none")}
+                  >
+                    <h1 className="md__h1">{node.title.trim() || "未命名表格"}</h1>
+                    {node.table.caption?.trim() ? (
+                      <p className="unified-panel__caption">{node.table.caption.trim()}</p>
+                    ) : null}
+                    <div className="unified-panel__table-wrap">
+                      <table className="md__table unified-panel__table">
+                        <thead>
+                          <tr>
+                            {node.table.columns.map((col) => (
+                              <th
+                                key={col.id}
+                                style={col.align ? { textAlign: col.align } : undefined}
+                              >
+                                {col.label}
+                              </th>
+                            ))}
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {node.table.rows.map((row) => (
+                            <tr key={row.id}>
+                              {node.table.columns.map((col) => (
+                                <td
+                                  key={col.id}
+                                  style={col.align ? { textAlign: col.align } : undefined}
+                                >
+                                  {readOwnCell(row.cells, col.id)}
+                                </td>
+                              ))}
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  </div>
+                ) : (
+                  <div className="unified-panel__table-section">
+                    <UnifiedMarkdownEditor
+                      value={composedTableHeaderDoc}
+                      ariaLabel="表格标题与说明"
+                      placeholder="表格标题"
+                      variant="header"
+                      debounceMs={300}
+                      autoFocus={false}
+                      disabled={tableStreaming}
+                      editorHandleRef={headerEditorHandleRef}
+                      onChange={handleTableHeaderDocChange}
+                    />
+
+                    <div className="unified-panel__table-wrap">
+                      <table className="md__table unified-panel__table">
+                        <thead>
+                          <tr>
+                            {node.table.columns.map((col) => (
+                              <th
+                                key={col.id}
+                                style={col.align ? { textAlign: col.align } : undefined}
+                              >
+                                <input
+                                  type="text"
+                                  className="unified-panel__table-input unified-panel__table-input--head"
+                                  aria-label={`列标题 ${col.label}`}
+                                  value={col.label}
+                                  disabled={tableStreaming}
+                                  onChange={(e) => {
+                                    const nextLabel = clampUtf16Safe(
+                                      e.target.value,
+                                      TABLE_BOUNDS.maxLabelChars,
+                                    );
+                                    commitTableCandidate({
+                                      ...node.table,
+                                      columns: node.table.columns.map((c) =>
+                                        c.id === col.id ? { ...c, label: nextLabel } : c,
+                                      ),
+                                    });
+                                  }}
+                                />
+                              </th>
+                            ))}
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {node.table.rows.map((row, rIdx) => (
+                            <tr key={row.id}>
+                              {node.table.columns.map((col, cIdx) => (
+                                <td
+                                  key={col.id}
+                                  style={col.align ? { textAlign: col.align } : undefined}
+                                >
+                                  <input
+                                    type="text"
+                                    className="unified-panel__table-input"
+                                    aria-label={`第 ${rIdx + 1} 行 ${col.label}`}
+                                    data-panel-table-cell={`${rIdx}:${cIdx}`}
+                                    value={readOwnCell(row.cells, col.id)}
+                                    disabled={tableStreaming}
+                                    onChange={(e) => {
+                                      const nextVal = clampUtf16Safe(
+                                        e.target.value,
+                                        TABLE_BOUNDS.maxCellChars,
+                                      );
+                                      commitTableCandidate({
+                                        ...node.table,
+                                        rows: node.table.rows.map((r) =>
+                                          r.id === row.id
+                                            ? { ...r, cells: { ...r.cells, [col.id]: nextVal } }
+                                            : r,
+                                        ),
+                                      });
+                                    }}
+                                  />
+                                </td>
+                              ))}
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+
+                    <div className="unified-panel__inline-actions">
+                      <button
+                        type="button"
+                        className="drawer__btn-ghost"
+                        disabled={tableStreaming || node.table.rows.length >= TABLE_BOUNDS.maxRows}
+                        onClick={handleTableAddRow}
+                      >
+                        + 行
+                      </button>
+                      <button
+                        type="button"
+                        className="drawer__btn-ghost"
+                        disabled={
+                          tableStreaming || node.table.columns.length >= TABLE_BOUNDS.maxColumns
+                        }
+                        onClick={handleTableAddCol}
+                      >
+                        + 列
+                      </button>
+                      {tableBoundsNotice ? (
+                        <span className="unified-panel__hint" role="status">
+                          {tableBoundsNotice}
+                        </span>
+                      ) : null}
+                    </div>
+                  </div>
+                )
+              ) : null}
+
+              {/* Timeline Detail View (interactive title/description + task list at panel width; read-only live preview while canvasEditingThisNode) */}
+              {node.kind === "timeline_task" ? (
+                canvasEditingThisNode ? (
+                  // biome-ignore lint/a11y/noStaticElementInteractions: Click-to-handoff read-only preview preserves Single Active Editor invariant while card is edited on canvas.
+                  // biome-ignore lint/a11y/useKeyWithClickEvents: Pointer handoff from canvas edit to panel edit.
+                  <div
+                    className="unified-panel__timeline-section unified-panel__readonly-preview"
+                    data-panel-readonly-preview="timeline"
+                    onClick={() => onSwitchFromCanvasToPanelEdit(node.id, "none")}
+                  >
+                    <h1 className="md__h1">{node.title.trim() || "未命名时间线"}</h1>
+                    {node.timeline.description?.trim() ? (
+                      <p className="unified-panel__caption">{node.timeline.description.trim()}</p>
+                    ) : null}
+                    <div className="timeline__body unified-panel__timeline-body">
+                      <div className="timeline__axis">
+                        <span />
+                        <div className="timeline__ticks">
+                          {node.timeline.axisLabels.map((label) => (
+                            <span key={label}>{label}</span>
+                          ))}
+                        </div>
+                      </div>
+                      {node.timeline.items.map((item) => (
+                        <div
+                          key={item.id}
+                          className={`timeline__task ${item.status === "done" ? "is-done" : ""}`}
+                          data-reading-task-id={item.id}
+                          data-task-status={item.status}
+                        >
+                          <div className="timeline__task-name">
+                            <span className="timeline__task-label">{item.title}</span>
+                          </div>
+                          <div className="timeline__track-wrap">
+                            <div className="timeline__track">
+                              <span
+                                className="timeline__bar"
+                                style={{
+                                  left: `${item.startRatio * 100}%`,
+                                  width: `${Math.max(4, (item.endRatio - item.startRatio) * 100)}%`,
+                                }}
+                              />
+                            </div>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                ) : (
+                  <div className="unified-panel__timeline-section">
+                    <UnifiedMarkdownEditor
+                      value={composedTimelineHeaderDoc}
+                      ariaLabel="时间线标题与说明"
+                      placeholder="时间线标题"
+                      variant="header"
+                      debounceMs={300}
+                      autoFocus={false}
+                      editorHandleRef={headerEditorHandleRef}
+                      onChange={handleTimelineHeaderDocChange}
+                    />
+
+                    <div className="timeline__body unified-panel__timeline-body">
+                      <div className="timeline__axis">
+                        <span />
+                        <div className="timeline__ticks">
+                          {node.timeline.axisLabels.map((label) => (
+                            <span key={label}>{label}</span>
+                          ))}
+                        </div>
+                      </div>
+                      {node.timeline.items.map((item) => (
+                        <div
+                          key={item.id}
+                          className={`timeline__task ${item.status === "done" ? "is-done" : ""}`}
+                          data-reading-task-id={item.id}
+                          data-task-status={item.status}
+                        >
+                          <div className="timeline__task-name">
+                            <input
+                              type="checkbox"
+                              checked={item.status === "done"}
+                              aria-checked={
+                                item.status === "done"
+                                  ? "true"
+                                  : item.status === "doing"
+                                    ? "mixed"
+                                    : "false"
+                              }
+                              aria-label={`${item.title}（${TIMELINE_STATUS_LABELS[item.status]}）`}
+                              className={`timeline__checkbox is-${item.status}`}
+                              onChange={() => onToggleTaskStatus(node.id, item.id)}
+                            />
+                            {onUpdateTimelineTask ? (
+                              <input
+                                type="text"
+                                className="unified-panel__timeline-task-input"
+                                aria-label={`编辑任务 ${item.title}`}
+                                value={item.title}
+                                onChange={(e) =>
+                                  onUpdateTimelineTask(node.id, item.id, { title: e.target.value })
+                                }
+                              />
+                            ) : (
+                              <span className="timeline__task-label">{item.title}</span>
+                            )}
+                          </div>
+                          <div className="timeline__track-wrap">
+                            <div className="timeline__track">
+                              <span
+                                className="timeline__bar"
+                                style={{
+                                  left: `${item.startRatio * 100}%`,
+                                  width: `${Math.max(4, (item.endRatio - item.startRatio) * 100)}%`,
+                                }}
+                              />
+                            </div>
+                            {onDeleteTimelineTask ? (
+                              <button
+                                type="button"
+                                className="unified-panel__row-del"
+                                aria-label={`删除任务 ${item.title}`}
+                                onClick={() => onDeleteTimelineTask(node.id, item.id)}
+                              >
+                                ×
+                              </button>
+                            ) : null}
+                          </div>
+                        </div>
+                      ))}
+                      <i
+                        className="timeline__now"
+                        aria-hidden="true"
+                        style={{
+                          left: `calc(144px + (100% - 144px) * ${node.timeline.nowRatio})`,
+                        }}
+                      />
+                    </div>
+
+                    <form
+                      className="unified-panel__timeline-add"
+                      onSubmit={handleSubmitTimelineTask}
+                    >
+                      <input
+                        type="text"
+                        className="drawer__input"
+                        aria-label="在详情页添加任务"
+                        placeholder="输入新任务标题…"
+                        value={timelineTaskDraft}
+                        onChange={(e) => setTimelineTaskDraft(e.target.value)}
+                      />
+                      <button
+                        type="submit"
+                        className="drawer__btn-ghost"
+                        disabled={timelineTaskDraft.trim().length === 0}
+                      >
+                        + 添加任务
+                      </button>
+                    </form>
+                  </div>
+                )
+              ) : null}
+            </>
+          ) : null}
+
+          {/* ==================== TAB 2: POINTS (Note-like cards ONLY) ==================== */}
+          {effectiveTab === "points" && isNoteLike ? (
+            <div className="unified-panel__points-tab" data-panel-points-tab="true">
+              <div className="unified-panel__points-caption">显示在画布卡面上 · 最多 6 条</div>
+
+              <ul className="unified-panel__points-list">
+                {pointsDraft.map((point, idx) => {
+                  const rowKey = `${node.id}-slot-${String.fromCharCode(97 + idx)}`;
+                  return (
+                    <li
+                      key={rowKey}
+                      className={`unified-panel__point-row ${draggingPointIdx === idx ? "is-dragging" : ""}`}
+                      data-point-row={idx}
+                      onDragOver={(e) => {
+                        e.preventDefault();
+                      }}
+                      onDrop={(e) => {
+                        e.preventDefault();
+                        const transferRaw = e.dataTransfer?.getData("text/plain");
+                        const parsedTransfer =
+                          transferRaw !== undefined && transferRaw.trim().length > 0
+                            ? Number.parseInt(transferRaw, 10)
+                            : Number.NaN;
+                        const from =
+                          draggingPointIdx !== null
+                            ? draggingPointIdx
+                            : Number.isInteger(parsedTransfer)
+                              ? parsedTransfer
+                              : null;
+                        setDraggingPointIdx(null);
+                        if (from !== null && from !== idx) {
+                          handleMovePointRow(from, idx);
+                        }
+                      }}
+                      onDragEnd={() => setDraggingPointIdx(null)}
+                    >
+                      <span
+                        className="unified-panel__point-handle"
+                        aria-hidden="true"
+                        title="拖动排序"
+                        draggable={true}
+                        onDragStart={(e) => {
+                          setDraggingPointIdx(idx);
+                          e.dataTransfer?.setData("text/plain", String(idx));
+                        }}
+                        onDragEnd={() => setDraggingPointIdx(null)}
+                      >
+                        ⋮⋮
+                      </span>
+                      <input
+                        ref={(el) => {
+                          pointsInputRefs.current[idx] = el;
+                        }}
+                        type="text"
+                        className="unified-panel__point-input"
+                        aria-label={`要点 ${idx + 1}`}
+                        data-keypoint-input={idx}
+                        placeholder="输入一条要点…"
+                        value={point}
+                        onChange={(e) => {
+                          const next = [...pointsDraftRef.current];
+                          next[idx] = e.target.value;
+                          schedulePointsCommit(next);
+                        }}
+                        onBlur={() => flushPointsDraft()}
+                        onKeyDown={(e) => {
+                          if (isImeComposingEvent(e)) return;
+                          if (e.key === "Tab") {
+                            e.preventDefault();
+                            return;
+                          }
+                          if (e.key === "Enter" && !e.shiftKey) {
+                            e.preventDefault();
+                            handleInsertPointRow(idx);
+                            return;
+                          }
+                          if (e.key === "Backspace" && point.length === 0) {
+                            e.preventDefault();
+                            handleRemovePointRow(idx);
+                            return;
+                          }
+                          if (e.altKey && e.key === "ArrowUp") {
+                            e.preventDefault();
+                            handleMovePointRow(idx, idx - 1);
+                            return;
+                          }
+                          if (e.altKey && e.key === "ArrowDown") {
+                            e.preventDefault();
+                            handleMovePointRow(idx, idx + 1);
+                          }
+                        }}
+                      />
+                      <div className="unified-panel__point-actions">
+                        <button
+                          type="button"
+                          className="unified-panel__point-move"
+                          aria-label={`上移要点 ${idx + 1}`}
+                          disabled={idx === 0}
+                          onClick={() => handleMovePointRow(idx, idx - 1)}
+                        >
+                          ↑
+                        </button>
+                        <button
+                          type="button"
+                          className="unified-panel__point-move"
+                          aria-label={`下移要点 ${idx + 1}`}
+                          disabled={idx === pointsDraft.length - 1}
+                          onClick={() => handleMovePointRow(idx, idx + 1)}
+                        >
+                          ↓
+                        </button>
+                        <button
+                          type="button"
+                          className="unified-panel__point-del"
+                          aria-label={`删除要点 ${idx + 1}`}
+                          onClick={() => handleRemovePointRow(idx)}
+                        >
+                          ×
+                        </button>
+                      </div>
+                    </li>
+                  );
+                })}
+              </ul>
+
+              {pointsDraft.length < MAX_KEY_POINTS ? (
+                <button
+                  type="button"
+                  className="unified-panel__add-point-btn"
+                  data-add-keypoint-btn="true"
+                  onClick={() => handleInsertPointRow(pointsDraft.length - 1)}
+                >
+                  + 添加要点
+                </button>
+              ) : null}
+
+              <div className="unified-panel__points-extract">
+                <button
+                  type="button"
+                  className="drawer__btn-ghost"
+                  data-extract-keypoints-btn="true"
+                  disabled={
+                    isStreaming ||
+                    (node.content.trim().length === 0 && (node.prompt?.trim().length ?? 0) === 0)
+                  }
+                  onClick={() => {
+                    flushPointsDraft();
+                    onExtractKeyPoints(node.id);
+                  }}
+                >
+                  {pointsDraft.some((p) => p.trim().length > 0)
+                    ? "用 AI 重新提炼"
+                    : "用 AI 提炼要点"}
+                </button>
+              </div>
+            </div>
+          ) : null}
+
+          {/* ==================== TAB 3: SETTINGS (样式) ==================== */}
+          {effectiveTab === "settings" ? (
+            <div className="unified-panel__settings-tab" data-panel-settings-tab="true">
+              <div className="right-inspector__section-label">形态</div>
+              <fieldset
+                className="kind-tile-grid kind-tile-grid--three unstyled-fieldset"
+                aria-label="切换卡片形态"
+              >
+                {ORDERED_CARD_KINDS.map((kind) => {
+                  const active = visibleKind === kind;
+                  return (
+                    <button
+                      key={kind}
+                      type="button"
+                      aria-pressed={active}
+                      data-inspector-kind={kind}
+                      className={`kind-tile ${active ? "is-active" : ""}`}
+                      onClick={() => {
+                        if (!active) {
+                          flushAllDrafts();
+                          onConvertKind(node.id, kind);
+                        }
+                      }}
+                    >
+                      <CardKindGlyph kind={kind} hasAiAnswer={false} size={12} />
+                      <span>{CARD_KIND_META[kind].label}</span>
+                    </button>
+                  );
+                })}
+              </fieldset>
+
+              {lossyConversionHint ? (
+                <div className="right-inspector__hint" role="status" data-lossy-hint="true">
+                  已保留原内容，可撤销
+                </div>
+              ) : null}
+
+              <div className="right-inspector__section-label">属性</div>
+              <div className="right-inspector__row">
+                <span>设为根节点</span>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-label="设为根节点"
+                  aria-checked={node.isRoot}
+                  data-inspector-root-switch="true"
+                  className={`toggle-switch ${node.isRoot ? "is-on" : ""}`}
+                  onClick={() => onToggleRoot(node.id)}
+                />
+              </div>
+
+              {isNoteLike ? (
+                <div className="right-inspector__row right-inspector__row--stack">
+                  <label className="right-inspector__field">
+                    <span className="right-inspector__field-label">AI 模型</span>
+                    <select
+                      className="drawer__input right-inspector__select"
+                      aria-label="卡片模型"
+                      disabled={isStreaming}
+                      value={activeModelSelectValue}
+                      onChange={(e) => {
+                        const selected = modelSelectOptions.find(
+                          (opt) => opt.value === e.target.value,
+                        );
+                        if (selected) {
+                          onSwitchAiModel(node.id, selected.profileId, selected.model);
+                        }
+                      }}
+                    >
+                      {modelSelectOptions.map((opt) => (
+                        <option key={opt.value} value={opt.value}>
+                          {opt.label}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                </div>
+              ) : null}
+
+              {isNoteLike && nodeHasAi ? (
+                <>
+                  <div className="right-inspector__section-label">AI 回答</div>
+                  <div className="right-inspector__actions" data-panel-ai-actions="true">
+                    <button
+                      type="button"
+                      className="drawer__btn-ghost"
+                      disabled={isStreaming}
+                      onClick={() => onAskAi(node.id)}
+                    >
+                      重新回答
+                    </button>
+                    <button
+                      type="button"
+                      className="drawer__btn-ghost"
+                      disabled={isStreaming}
+                      onClick={() => onForkWithModel(node.id)}
+                    >
+                      换模型分叉
+                    </button>
+                    {hasPreviousAiVersion ? (
+                      <button
+                        type="button"
+                        className="drawer__btn-ghost"
+                        data-restore-prev-version-btn="true"
+                        onClick={() => onRestorePreviousAiVersion(node.id)}
+                      >
+                        上一版
+                      </button>
+                    ) : null}
+                    <button
+                      type="button"
+                      className="drawer__btn-ghost"
+                      data-delete-ai-answer-btn="true"
+                      onClick={() => onDeleteAiAnswer(node.id)}
+                    >
+                      删除回答
+                    </button>
+                  </div>
+                </>
+              ) : null}
+
+              {node.kind === "table" ? (
+                <>
+                  <div className="right-inspector__section-label">表格</div>
+                  <div className="right-inspector__row">
+                    <span>尺寸</span>
+                    <span className="right-inspector__meta-val" data-inspector-table-dims>
+                      {node.table.columns.length} 列 × {node.table.rows.length} 行
+                    </span>
+                  </div>
+                  <div className="right-inspector__row">
+                    <span>行与列</span>
+                    <fieldset className="seg-control unstyled-fieldset" aria-label="表格行列操作">
+                      <button
+                        type="button"
+                        className="seg-control__btn"
+                        disabled={tableStreaming || node.table.rows.length >= TABLE_BOUNDS.maxRows}
+                        onClick={handleTableAddRow}
+                      >
+                        + 行
+                      </button>
+                      <button
+                        type="button"
+                        className="seg-control__btn"
+                        disabled={
+                          tableStreaming || node.table.columns.length >= TABLE_BOUNDS.maxColumns
+                        }
+                        onClick={handleTableAddCol}
+                      >
+                        + 列
+                      </button>
+                      <button
+                        type="button"
+                        className="seg-control__btn"
+                        disabled={tableStreaming || node.table.rows.length <= 1}
+                        onClick={handleTableDeleteRow}
+                      >
+                        − 行
+                      </button>
+                      <button
+                        type="button"
+                        className="seg-control__btn"
+                        disabled={tableStreaming || node.table.columns.length <= 1}
+                        onClick={handleTableDeleteCol}
+                      >
+                        − 列
+                      </button>
+                    </fieldset>
+                  </div>
+
+                  <div className="right-inspector__row">
+                    <span>由 AI 生成</span>
+                    <button
+                      type="button"
+                      className="right-inspector__link-btn"
+                      aria-expanded={tableAiOpen}
+                      onClick={() => setTableAiOpen((prev) => !prev)}
+                    >
+                      {tableAiOpen ? "收起" : "描述表格 ›"}
+                    </button>
+                  </div>
+
+                  {tableAiOpen ? (
+                    <form className="right-inspector__subform" onSubmit={handleSubmitTableAi}>
+                      <input
+                        type="text"
+                        className="drawer__input"
+                        aria-label="由 AI 生成表格"
+                        placeholder="例如：对比 3 种学习策略…"
+                        value={tableAiPrompt}
+                        disabled={tableStreaming}
+                        onChange={(e) => setTableAiPrompt(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (isImeComposingEvent(e)) return;
+                          if (e.key === "Escape") {
+                            e.stopPropagation();
+                            setTableAiOpen(false);
+                          }
+                        }}
+                      />
+                      <div className="right-inspector__subform-actions">
+                        {tableStreaming ? (
+                          <button
+                            type="button"
+                            className="drawer__btn-ghost"
+                            onClick={() => onAbortTableStream(node.id)}
+                          >
+                            停止生成
+                          </button>
+                        ) : (
+                          <button
+                            type="submit"
+                            className="drawer__btn-primary"
+                            disabled={tableAiPrompt.trim().length === 0}
+                          >
+                            开始生成
+                          </button>
+                        )}
+                      </div>
+                      {tableAiError ? (
+                        <div className="drawer__error" role="status">
+                          {tableAiError}
+                        </div>
+                      ) : null}
+                    </form>
+                  ) : null}
+                </>
+              ) : null}
+
+              {node.kind === "timeline_task" ? (
+                <>
+                  <div className="right-inspector__section-label">时间线</div>
+                  <div className="right-inspector__row">
+                    <span>时间范围</span>
+                    <fieldset className="seg-control unstyled-fieldset" aria-label="时间线范围">
+                      {(
+                        [
+                          ["week", "本周"],
+                          ["two_weeks", "两周"],
+                          ["month", "本月"],
+                        ] as const
+                      ).map(([presetId, presetLabel]) => (
+                        <button
+                          key={presetId}
+                          type="button"
+                          aria-pressed={timelinePreset === presetId}
+                          className={`seg-control__btn ${timelinePreset === presetId ? "is-active" : ""}`}
+                          onClick={() => onUpdateTimelineRange(node.id, presetId)}
+                        >
+                          {presetLabel}
+                        </button>
+                      ))}
+                    </fieldset>
+                  </div>
+
+                  <div className="right-inspector__row right-inspector__row--stack">
+                    <label className="right-inspector__field">
+                      <span className="right-inspector__field-label">泳道名称</span>
+                      <input
+                        type="text"
+                        className="drawer__input"
+                        aria-label="时间线分组名称"
+                        placeholder="例如：本周专题"
+                        value={laneDraft}
+                        onChange={(e) => {
+                          const nextVal = e.target.value;
+                          setLaneDraft(nextVal);
+                          onUpdateTimelineLane(node.id, nextVal);
+                        }}
+                      />
+                    </label>
+                  </div>
+
+                  <form className="right-inspector__subform" onSubmit={handleSubmitTimelineTask}>
+                    <input
+                      type="text"
+                      className="drawer__input"
+                      aria-label="快速添加时间线任务"
+                      placeholder="输入新任务标题…"
+                      value={timelineTaskDraft}
+                      onChange={(e) => setTimelineTaskDraft(e.target.value)}
+                    />
+                    <div className="right-inspector__subform-actions">
+                      <button
+                        type="submit"
+                        className="drawer__btn-ghost"
+                        disabled={timelineTaskDraft.trim().length === 0}
+                      >
+                        + 添加任务
+                      </button>
+                    </div>
+                  </form>
+                </>
+              ) : null}
+
+              <div className="unified-panel__settings-foot">
+                <button
+                  type="button"
+                  className="right-inspector__delete-btn"
+                  data-inspector-delete="true"
+                  onClick={() => onDeleteNode(node.id)}
+                >
+                  删除卡片
+                </button>
+              </div>
+            </div>
+          ) : null}
+        </div>
+      </div>
+
+      {/* Bottom 64px Follow-Up Composer (ONLY on Detail Tab) */}
+      {effectiveTab === "detail" ? (
+        <div className="unified-panel__foot">
+          <div className="unified-panel__composer">
+            <textarea
+              ref={followUpInputRef}
+              className="unified-panel__input"
+              aria-label="追问输入框"
+              data-followup-input="true"
+              rows={1}
+              placeholder="追问，生成一张子卡片…"
+              value={followUpText}
+              onChange={(e) => handleFollowUpChange(e.target.value)}
+              onKeyDown={(e) => {
+                if (isImeComposingEvent(e)) return;
+                // Designer §3.3: ⌘J / Ctrl+J is explicitly disabled inside the follow-up composer!
+                if (
+                  (e.metaKey || e.ctrlKey) &&
+                  !e.altKey &&
+                  !e.shiftKey &&
+                  e.key.toLowerCase() === "j"
+                ) {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  return;
+                }
+                if (e.repeat) return;
+                if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  handleSubmitFollowUp();
+                  return;
+                }
+                if (e.key === "Escape") {
+                  e.stopPropagation();
+                  e.currentTarget.blur();
+                }
+              }}
+            />
+            <button
+              type="button"
+              className="unified-panel__send-btn"
+              data-followup-send-btn="true"
+              disabled={isStreaming || followUpText.trim().length === 0}
+              onClick={handleSubmitFollowUp}
+            >
+              {isStreaming ? "生成中…" : "发送 ⌘↵"}
+            </button>
+          </div>
+        </div>
+      ) : null}
+    </aside>
+  );
+});

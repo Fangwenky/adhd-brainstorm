@@ -1,6 +1,8 @@
 import {
   type CanvasEdge,
   type CanvasNode,
+  hasAiAnswer,
+  isNoteLikeKind,
   type ResolvedTheme,
   resolveTheme,
   staggeredPhaseDelaySec,
@@ -419,12 +421,14 @@ export class Canvas2DRenderer implements CanvasRenderer {
         const w = lerp(rect.w, 2 * r, u);
         const h = lerp(rect.h, 2 * r, u);
 
+        const isNoteLike = isNoteLikeKind(geom.node.kind);
+        const nodeHasAi = isNoteLike && hasAiAnswer(geom.node);
         const radius =
           geom.node.kind === "timeline_task"
             ? lerp(12 * z, 3, u)
             : geom.node.kind === "table"
               ? lerp(12 * z, Math.max(1.5, r * 0.2), u)
-              : geom.node.kind === "note"
+              : isNoteLike
                 ? lerp(4 * z, r, u)
                 : lerp(12 * z, r, u);
 
@@ -433,10 +437,25 @@ export class Canvas2DRenderer implements CanvasRenderer {
         ctx.fillStyle = this.theme.card;
         ctx.fill();
 
-        if (geom.node.kind === "note") {
+        if (isNoteLike) {
+          // v0.4 unified Far-LOD glyph: ○ hollow ring for plain note, ◉ hollow ring + 0.38 center dot for AI-answered note
           ctx.lineWidth = lerp(1, 1.5, u);
           ctx.strokeStyle = this.theme.inkAlpha(lerp(0.16, 1, u));
           ctx.stroke();
+          if (nodeHasAi && u > 0.08) {
+            const breatheWave =
+              geom.streaming && !frame.reducedMotion
+                ? Math.sin(((frame.nowSec + phaseOffset) * Math.PI * 2) / 2.4)
+                : 0;
+            const dotScale = geom.streaming && !frame.reducedMotion ? 1 + 0.22 * breatheWave : 1;
+            const dotAlpha =
+              geom.streaming && !frame.reducedMotion ? u * (0.68 + 0.32 * breatheWave) : u;
+            const dotR = Math.max(1.2, r * 0.38 * dotScale);
+            ctx.beginPath();
+            ctx.arc(rect.cx, rect.cy, dotR, 0, Math.PI * 2);
+            ctx.fillStyle = this.theme.inkAlpha(dotAlpha);
+            ctx.fill();
+          }
         } else if (geom.node.kind === "table") {
           // Far-LOD ⊞ symbol: ONLY stroked square + inner horizontal & vertical cross (Designer §8.2)
           ctx.lineWidth = lerp(1, 1.5, u);

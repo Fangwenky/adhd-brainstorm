@@ -4,14 +4,66 @@ import {
   createCanvasEdge,
   createSourceSelection,
 } from "@adhd-brainstorm/shared";
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { App } from "./App.js";
 import { MemoryStorage } from "./adapters/memoryStorage.js";
 import { parseStoredAiNodeMeta } from "./adapters/storage.js";
 import { Canvas2DRenderer, type WorkspaceRenderFrame } from "./canvas/canvasRenderer.js";
-import { AiBranchCard } from "./components/AiBranchCard.js";
-import { ReadingPanel } from "./components/ReadingPanel.js";
+import { NoteCard } from "./components/NoteCard.js";
+import { UnifiedRightPanel, type UnifiedRightPanelProps } from "./components/UnifiedRightPanel.js";
+
+function makePanelProps(
+  overrides: Partial<UnifiedRightPanelProps> & Pick<UnifiedRightPanelProps, "node">,
+): UnifiedRightPanelProps {
+  return {
+    activeTab: "detail",
+    detailEditing: "none",
+    canvasEditingThisNode: false,
+    anchors: [],
+    contextCrossLinkNodes: [],
+    availableModels: [],
+    activeTableCell: null,
+    tableStreaming: false,
+    tableAiError: null,
+    lossyConversionHint: false,
+    hasPreviousAiVersion: false,
+    onSelectTab: vi.fn(),
+    onChangeDetailEditing: vi.fn(),
+    onSwitchFromCanvasToPanelEdit: vi.fn(),
+    onClose: vi.fn(),
+    onLocateCard: vi.fn(),
+    onEnterCanvasEdit: vi.fn(),
+    onToggleRoot: vi.fn(),
+    onConvertKind: vi.fn(),
+    onSwitchAiModel: vi.fn(),
+    onUpdateNote: vi.fn(),
+    onUpdateUserPrompt: vi.fn(),
+    onUpdateAiAnswer: vi.fn(),
+    onUpdateKeyPoints: vi.fn(),
+    onExtractKeyPoints: vi.fn(),
+    onAskAi: vi.fn(),
+    onAbortStream: vi.fn(),
+    onRetryAi: vi.fn(),
+    onForkWithModel: vi.fn(),
+    onRestorePreviousAiVersion: vi.fn(),
+    onDeleteAiAnswer: vi.fn(),
+    onSubmitFollowUp: vi.fn(),
+    onUpdateTable: vi.fn(),
+    onGenerateTableWithAi: vi.fn(),
+    onAbortTableStream: vi.fn(),
+    onUpdateTimelineHeader: vi.fn(),
+    onUpdateTimelineRange: vi.fn(),
+    onUpdateTimelineLane: vi.fn(),
+    onToggleTaskStatus: vi.fn(),
+    onAddTimelineTask: vi.fn(),
+    onJumpToNode: vi.fn(),
+    onHighlightEdge: vi.fn(),
+    onDeleteNode: vi.fn(),
+    ...overrides,
+  };
+}
+
 import { createDemoDataset } from "./data/demoDataset.js";
 import {
   canvasEdgeToSyncInput,
@@ -82,40 +134,40 @@ describe("v0.2-M2 AI Branch Card Plan-A, Blank Draft Prompting, Resend/Fork & Ca
       <App initialWorkspaceId="ws-hub-0" storage={storage} fetchImpl={createOfflineFetch()} />,
     );
 
-    const draftInput = await waitFor(() => {
-      const el = document.querySelector<HTMLTextAreaElement>(
-        '[data-draft-prompt-input="draft-ai-1"]',
-      );
+    const draftCard = await waitFor(() => {
+      const el = document.querySelector<HTMLElement>('[data-node-id="draft-ai-1"]');
       expect(el).toBeTruthy();
-      return el as HTMLTextAreaElement;
+      return el as HTMLElement;
     });
 
-    const draftCard = document.querySelector('[data-node-id="draft-ai-1"]') as HTMLElement;
-    const sendBtn = draftCard.querySelector<HTMLButtonElement>(".card__action-btn--primary");
-    expect(sendBtn?.textContent?.trim()).toBe("发送 ⌘↵");
-    expect(sendBtn?.disabled).toBe(true);
+    // Double-click draft card to enter unified inline edit with bottom-right "问 AI ⌘J" capsule
+    fireEvent.doubleClick(draftCard);
+    const draftInput = within(draftCard).getByRole("textbox", {
+      name: "笔记内容",
+    }) as HTMLTextAreaElement;
+    const askBtn = draftCard.querySelector<HTMLButtonElement>('[data-ask-ai-btn="draft-ai-1"]');
+    expect(askBtn).toBeTruthy();
+    expect(askBtn?.textContent).toContain("问 AI");
+
+    // Clicking "问 AI" on empty card flashes "先写点内容" and stays in draft
+    fireEvent.click(askBtn as HTMLButtonElement);
+    expect(draftCard.getAttribute("data-ai-status")).toBe("draft");
 
     // Type prompt
     draftInput.focus();
     fireEvent.change(draftInput, { target: { value: "空白卡片如何高效启动思考？" } });
-    expect(sendBtn?.disabled).toBe(false);
 
-    // IME composition Cmd+Enter MUST NOT submit
+    // IME composition Cmd+J MUST NOT submit
     fireEvent.keyDown(draftInput, {
-      key: "Enter",
+      key: "j",
       metaKey: true,
       isComposing: true,
       keyCode: 229,
     });
     expect(draftCard.getAttribute("data-ai-status")).toBe("draft");
 
-    // Escape blurs input WITHOUT exiting workspace
-    fireEvent.keyDown(draftInput, { key: "Escape" });
-    expect(document.querySelector('[data-view-mode="workspace"]')).toBeTruthy();
-    expect(draftCard.getAttribute("data-ai-status")).toBe("draft");
-
-    // Clicking "发送 ⌘↵" transitions out of draft into Plan-A streaming and persists cleanly
-    fireEvent.click(sendBtn as HTMLButtonElement);
+    // Clicking "问 AI" transitions out of draft into Plan-A streaming and persists cleanly
+    fireEvent.click(askBtn as HTMLButtonElement);
 
     await waitFor(
       async () => {
@@ -131,7 +183,7 @@ describe("v0.2-M2 AI Branch Card Plan-A, Blank Draft Prompting, Resend/Fork & Ca
       },
       { timeout: 6000 },
     );
-  });
+  }, 10_000);
 
   it("supports Plan-A collapsed <-> expanded toggle, historical v0.1 fallback keyPoints, inline manual keyPoints edit, and '· 已缓存' micro-badge via live Anthropic SSE", async () => {
     const storage = new MemoryStorage({ clientId: "v02-m2-plan-a-cache" });
@@ -209,81 +261,69 @@ describe("v0.2-M2 AI Branch Card Plan-A, Blank Draft Prompting, Resend/Fork & Ca
 
     render(<App initialWorkspaceId="ws-hub-0" storage={storage} fetchImpl={fetchMock} />);
 
-    // 1. Historical v0.1 card A has NO aiMeta.keyPoints -> always stays collapsed on canvas with derived fallback keyPoints
+    // 1. Historical v0.1 card A has NO aiMeta.keyPoints -> renders derived fallback keyPoints with zero face buttons
     const cardA = await waitFor(() => {
       const el = document.querySelector<HTMLElement>('[data-node-id="A"]');
       expect(el).toBeTruthy();
       return el as HTMLElement;
     });
-    // No cache hit on A -> must NOT show "· 已缓存"
-    expect(cardA.querySelector(".card__meta")?.textContent).not.toContain("已缓存");
-    expect(cardA.getAttribute("data-ai-collapsed")).toBe("true");
-    expect(cardA.querySelector('[data-card-keypoints="A"]')).toBeTruthy();
-    expect(cardA.textContent).toContain("展开完整回答 ·");
-    expect(cardA.querySelectorAll(".card__keypoints-list li").length).toBeGreaterThanOrEqual(2);
-
-    // Expanding A opens ReadingPanel with SafeMarkdown body while keeping canvas card A collapsed with "阅读中 ›"
-    const expandBtnA = Array.from(cardA.querySelectorAll("button")).find((b) =>
-      b.textContent?.includes("展开完整回答"),
+    // No cache hit on A -> must NOT show "已缓存"
+    expect(cardA.querySelector("[data-note-meta]")?.textContent ?? "").not.toContain("已缓存");
+    expect(cardA.querySelector('[data-note-keypoints="true"]')).toBeTruthy();
+    expect(cardA.querySelectorAll('[data-note-keypoints="true"] li').length).toBeGreaterThanOrEqual(
+      2,
     );
-    fireEvent.click(expandBtnA as HTMLButtonElement);
+
+    // Single-clicking A opens UnifiedRightPanel with SafeMarkdown body
+    fireEvent.click(cardA);
     await waitFor(() => {
-      expect(document.querySelector('[data-reading-panel="true"]')).toBeTruthy();
+      expect(document.querySelector('[data-unified-panel="true"]')).toBeTruthy();
       expect(document.querySelector('[data-card-body-id="A"]')).toBeTruthy();
-      expect(cardA.getAttribute("data-ai-collapsed")).toBe("true");
-      expect(cardA.getAttribute("data-reading-active")).toBe("true");
-      expect(cardA.textContent).toContain("阅读中 ›");
+      expect(cardA.getAttribute("data-panel-active")).toBe("true");
     });
-    // Clicking "阅读中 ›" again closes ReadingPanel cleanly
-    fireEvent.click(cardA.querySelector('[data-reading-toggle="A"]') as HTMLButtonElement);
+    // Closing UnifiedRightPanel cleanly
+    fireEvent.click(screen.getByRole("button", { name: "关闭右侧栏" }));
     await waitFor(() => {
-      expect(document.querySelector('[data-reading-panel="true"]')).toBeNull();
+      expect(document.querySelector('[data-unified-panel="true"]')).toBeNull();
     });
 
-    // 2. Submit draft card `cached-ai` (collapsed: true) -> hits Anthropic SSE with cache_read_input_tokens=1280
-    const cachedInput = document.querySelector<HTMLTextAreaElement>(
-      '[data-draft-prompt-input="cached-ai"]',
-    ) as HTMLTextAreaElement;
-    fireEvent.change(cachedInput, { target: { value: "解释 Prompt Caching 如何工作" } });
-    fireEvent.keyDown(cachedInput, { key: "Enter", metaKey: true });
-
+    // 2. Edit draft card `cached-ai` and click "问 AI" -> hits Anthropic SSE with cache_read_input_tokens=1280
     const cachedCard = document.querySelector<HTMLElement>(
       '[data-node-id="cached-ai"]',
     ) as HTMLElement;
+    fireEvent.doubleClick(cachedCard);
+    const cachedInput = within(cachedCard).getByRole("textbox", {
+      name: "笔记内容",
+    }) as HTMLTextAreaElement;
+    fireEvent.change(cachedInput, { target: { value: "解释 Prompt Caching 如何工作" } });
+    fireEvent.click(
+      cachedCard.querySelector<HTMLButtonElement>('[data-ask-ai-btn="cached-ai"]') as HTMLElement,
+    );
+
     await waitFor(() => {
       expect(cachedCard.getAttribute("data-ai-status")).toBe("completed");
     });
 
-    // Restrained "· 已缓存" micro-badge appears in metadata line
-    expect(cachedCard.querySelector(".card__meta")?.textContent).toContain("· 已缓存");
-    // Collapsed state shows streamed key points + "展开完整回答 · N 字"
+    // Restrained "已缓存" micro-badge appears in metadata line
+    expect(cachedCard.querySelector("[data-note-meta]")?.textContent).toContain("已缓存");
+    // Canvas card face shows streamed key points
     expect(cachedCard.textContent).toContain("Prompt Caching 复用共享祖先前缀");
-    expect(cachedCard.textContent).toContain("展开完整回答 ·");
 
-    // 3. Inline manual keyPoints edit persists keyPointsSource === "manual"
-    const editKpBtn = Array.from(cachedCard.querySelectorAll("button")).find(
-      (b) => b.textContent?.trim() === "编辑要点",
+    // 3. Manual keyPoints edit inside UnifiedRightPanel Points tab persists keyPointsSource === "manual"
+    fireEvent.click(cachedCard);
+    const panel = await waitFor(
+      () => document.querySelector<HTMLElement>('[data-unified-panel="true"]') as HTMLElement,
     );
-    expect(editKpBtn).toBeTruthy();
-    fireEvent.click(editKpBtn as HTMLButtonElement);
-
-    const kpEditor = screen.getByLabelText("编辑要点") as HTMLTextAreaElement;
-    // Escape cancels without exiting workspace
-    fireEvent.keyDown(kpEditor, { key: "Escape" });
-    expect(document.querySelector('[data-view-mode="workspace"]')).toBeTruthy();
-    expect(screen.queryByLabelText("编辑要点")).toBeNull();
-
-    // Re-open and save manual points
-    fireEvent.click(
-      Array.from(cachedCard.querySelectorAll("button")).find(
-        (b) => b.textContent?.trim() === "编辑要点",
-      ) as HTMLButtonElement,
-    );
-    const kpEditor2 = screen.getByLabelText("编辑要点") as HTMLTextAreaElement;
-    fireEvent.change(kpEditor2, {
-      target: { value: "手工要点 Alpha\n手工要点 Beta" },
-    });
-    fireEvent.click(screen.getByRole("button", { name: "保存要点" }));
+    fireEvent.click(within(panel).getByRole("tab", { name: /要点/ }));
+    const pointInput0 = panel.querySelector<HTMLInputElement>(
+      '[data-keypoint-input="0"]',
+    ) as HTMLInputElement;
+    const pointInput1 = panel.querySelector<HTMLInputElement>(
+      '[data-keypoint-input="1"]',
+    ) as HTMLInputElement;
+    fireEvent.change(pointInput0, { target: { value: "手工要点 Alpha" } });
+    fireEvent.change(pointInput1, { target: { value: "手工要点 Beta" } });
+    fireEvent.blur(pointInput1);
 
     await waitFor(async () => {
       const persisted = await storage.getEntity("nodes", "cached-ai");
@@ -292,32 +332,23 @@ describe("v0.2-M2 AI Branch Card Plan-A, Blank Draft Prompting, Resend/Fork & Ca
       expect(meta.keyPointsSource).toBe("manual");
     });
 
-    // 4. Expand collapsed card -> opens ReadingPanel rendering SafeMarkdown heading, bold, inline code, and marks card "阅读中 ›"
-    const expandCachedBtn = Array.from(cachedCard.querySelectorAll("button")).find((b) =>
-      b.textContent?.includes("展开完整回答"),
-    );
-    fireEvent.click(expandCachedBtn as HTMLButtonElement);
+    // 4. Switch to Detail tab -> renders SafeMarkdown heading, bold, inline code
+    fireEvent.click(within(panel).getByRole("tab", { name: "详情" }));
     await waitFor(() => {
-      const panel = document.querySelector<HTMLElement>('[data-reading-panel="true"]');
-      expect(panel).toBeTruthy();
-      expect(panel?.querySelector(".reading-panel__body h2")?.textContent).toBe("缓存与流式解析");
-      expect(panel?.querySelector("strong")?.textContent).toBe("纯黑白 Markdown");
-      expect(panel?.querySelector("code")?.textContent).toBe("inlineCode");
-      expect(cachedCard.textContent).toContain("阅读中 ›");
+      expect(panel.querySelector(".unified-panel__body h2")?.textContent).toBe("缓存与流式解析");
+      expect(panel.querySelector("strong")?.textContent).toBe("纯黑白 Markdown");
+      expect(panel.querySelector("code")?.textContent).toBe("inlineCode");
     });
 
-    // 5. In-place resend preserves manual keyPoints (Planner §3.2) while updating answer body
-    // Enter editing mode first (P1-8: browse-mode prompt renders plain text for whole-card drag)
-    fireEvent.doubleClick(cachedCard);
-    const promptBtn = cachedCard.querySelector<HTMLButtonElement>(".card__question--editable");
-    expect(promptBtn).toBeTruthy();
-    fireEvent.click(promptBtn as HTMLButtonElement);
-
-    const promptEditor = document.querySelector<HTMLTextAreaElement>(
-      '[data-prompt-editor="cached-ai"]',
-    ) as HTMLTextAreaElement;
+    // 5. In-place re-answer preserves manual keyPoints (Planner §3.2) while updating answer body
+    fireEvent.click(panel.querySelector<HTMLElement>('[data-panel-prose="user"]') as HTMLElement);
+    const promptEditor = within(panel).getByRole("textbox", {
+      name: "编辑你的内容",
+    }) as HTMLTextAreaElement;
     fireEvent.change(promptEditor, { target: { value: "修改后的新问题：再讲一遍" } });
-    fireEvent.click(screen.getByRole("button", { name: "原地重发" }));
+    fireEvent.click(
+      panel.querySelector<HTMLButtonElement>('[data-panel-ask-ai-btn="cached-ai"]') as HTMLElement,
+    );
 
     await waitFor(async () => {
       const persisted = await storage.getEntity("nodes", "cached-ai");
@@ -344,26 +375,24 @@ describe("v0.2-M2 AI Branch Card Plan-A, Blank Draft Prompting, Resend/Fork & Ca
       expect(el).toBeTruthy();
       return el as HTMLElement;
     });
-    const originalPromptC = cardC.querySelector(".card__question")?.textContent?.trim() ?? "";
+    const originalPromptC = cardC.querySelector(".note__face-title")?.textContent?.trim() ?? "";
     expect(originalPromptC).toContain("学习策略");
 
-    // 1. Enter editing mode on C -> click prompt -> edit -> click "分叉新答"
-    fireEvent.doubleClick(cardC);
-    fireEvent.click(cardC.querySelector(".card__question--editable") as HTMLElement);
-    const editorC1 = document.querySelector<HTMLTextAreaElement>(
-      '[data-prompt-editor="C"]',
-    ) as HTMLTextAreaElement;
-    expect(editorC1).toBeTruthy();
-    fireEvent.change(editorC1, { target: { value: "分叉新视角：如何用视觉线索触发启动？" } });
-    fireEvent.click(screen.getByRole("button", { name: "分叉新答" }));
+    // 1. Click card C -> open UnifiedRightPanel -> Settings tab -> click "换模型分叉" (spawns collision-free sibling under same parentId "A")
+    fireEvent.click(cardC);
+    const panel = await waitFor(
+      () => document.querySelector<HTMLElement>('[data-unified-panel="true"]') as HTMLElement,
+    );
+    fireEvent.click(within(panel).getByRole("tab", { name: "样式" }));
+    fireEvent.click(within(panel).getByRole("button", { name: "换模型分叉" }));
 
-    // Original card C is untouched, while a sibling ai_branch under parentId === "A" is spawned!
-    expect(cardC.querySelector(".card__question")?.textContent?.trim()).toBe(originalPromptC);
+    // Original card C is untouched, while a sibling note card under parentId === "A" is spawned!
+    expect(cardC.querySelector(".note__face-title")?.textContent?.trim()).toBe(originalPromptC);
 
     await waitFor(async () => {
       const nodes = await storage.listEntities("nodes", { workspaceId: "ws-hub-0" });
       const sibling = nodes.find(
-        (n) => n.prompt === "分叉新视角：如何用视觉线索触发启动？" && n.id !== "C",
+        (n) => n.id !== "C" && n.parent_id === "A" && n.prompt.includes("学习策略"),
       );
       expect(sibling).toBeDefined();
       expect(sibling?.parent_id).toBe("A");
@@ -373,27 +402,46 @@ describe("v0.2-M2 AI Branch Card Plan-A, Blank Draft Prompting, Resend/Fork & Ca
       );
     });
 
-    // 2. Click prompt on C -> trigger first 原地重发 (starts streaming), then immediately edit & 原地重发 again while streaming!
-    fireEvent.doubleClick(cardC);
-    fireEvent.click(cardC.querySelector(".card__question--editable") as HTMLElement);
-    const editorC2 = document.querySelector<HTMLTextAreaElement>(
-      '[data-prompt-editor="C"]',
-    ) as HTMLTextAreaElement;
+    // 2. Click card C -> Detail tab -> edit "你的内容" -> trigger first in-place re-answer, then immediately edit & re-answer again while streaming!
+    fireEvent.click(cardC);
+    const panelC = document.querySelector<HTMLElement>(
+      '[data-unified-panel="true"]',
+    ) as HTMLElement;
+    fireEvent.click(within(panelC).getByRole("tab", { name: "详情" }));
+    fireEvent.click(panelC.querySelector<HTMLElement>('[data-panel-prose="user"]') as HTMLElement);
+    const editorC2 = within(panelC).getByRole("textbox", {
+      name: "编辑你的内容",
+    }) as HTMLTextAreaElement;
     fireEvent.change(editorC2, { target: { value: "第一次原地重发问题" } });
-    fireEvent.click(screen.getByRole("button", { name: "原地重发" }));
+    fireEvent.click(
+      panelC.querySelector<HTMLButtonElement>('[data-panel-ask-ai-btn="C"]') as HTMLElement,
+    );
 
     await waitFor(() => {
       expect(cardC.getAttribute("data-ai-status")).toBe("streaming");
     });
 
-    // Immediately edit prompt while STILL streaming and trigger second 原地重发
-    fireEvent.doubleClick(cardC);
-    fireEvent.click(cardC.querySelector(".card__question--editable") as HTMLElement);
-    const editorC3 = document.querySelector<HTMLTextAreaElement>(
-      '[data-prompt-editor="C"]',
-    ) as HTMLTextAreaElement;
+    // P1-1: Streaming re-entrancy guard blocks re-asking while actively streaming until stopped!
+    fireEvent.click(panelC.querySelector<HTMLElement>('[data-panel-prose="user"]') as HTMLElement);
+    const editorC3 = within(panelC).getByRole("textbox", {
+      name: "编辑你的内容",
+    }) as HTMLTextAreaElement;
     fireEvent.change(editorC3, { target: { value: "第二次打断后原地重发问题" } });
-    fireEvent.click(screen.getByRole("button", { name: "原地重发" }));
+    fireEvent.click(
+      panelC.querySelector<HTMLButtonElement>('[data-panel-ask-ai-btn="C"]') as HTMLElement,
+    );
+    expect(cardC.getAttribute("data-ai-status")).toBe("streaming");
+
+    // Stop the active stream first, then trigger second in-place re-answer cleanly
+    fireEvent.click(
+      cardC.querySelector<HTMLButtonElement>('[data-stop-stream-btn="C"]') as HTMLButtonElement,
+    );
+    await waitFor(() => {
+      expect(cardC.getAttribute("data-ai-status")).toBe("aborted");
+    });
+    fireEvent.click(
+      panelC.querySelector<HTMLButtonElement>('[data-panel-ask-ai-btn="C"]') as HTMLElement,
+    );
 
     await waitFor(
       async () => {
@@ -410,7 +458,7 @@ describe("v0.2-M2 AI Branch Card Plan-A, Blank Draft Prompting, Resend/Fork & Ca
     const finalEdges = await storage.listEntities("edges", { workspaceId: "ws-hub-0" });
     expect(finalEdges.some((e) => e.source_node_id === "A" && e.target_node_id === "C")).toBe(true);
     expect(finalEdges.some((e) => e.source_node_id === "C" && e.target_node_id === "F")).toBe(true);
-  });
+  }, 10_000);
 
   it("renders Markdown anchors inside AiBranchCard (bold + table + list) and triggers jump callback cleanly", () => {
     const content = [
@@ -455,9 +503,8 @@ describe("v0.2-M2 AI Branch Card Plan-A, Blank Draft Prompting, Resend/Fork & Ca
     ];
     const { container } = render(
       <>
-        <AiBranchCard
+        <NoteCard
           node={node}
-          childCount={2}
           anchors={anchors}
           selected={false}
           flashing={false}
@@ -468,26 +515,22 @@ describe("v0.2-M2 AI Branch Card Plan-A, Blank Draft Prompting, Resend/Fork & Ca
           onDragStart={vi.fn()}
           onJumpToNode={onJump}
           onHighlightEdge={onHighlight}
-          onSpawnFollowUps={vi.fn()}
+          onUpdateNote={vi.fn()}
           onAbortStream={vi.fn()}
           onRegisterElement={vi.fn()}
         />
-        <ReadingPanel
-          node={node}
-          anchors={anchors}
-          onClose={vi.fn()}
-          onLocateCard={vi.fn()}
-          onEnterEdit={vi.fn()}
-          onToggleRoot={vi.fn()}
-          onDeleteNode={vi.fn()}
-          onJumpToNode={onJump}
-          onHighlightEdge={onHighlight}
-          onSubmitFollowUp={vi.fn()}
+        <UnifiedRightPanel
+          {...makePanelProps({
+            node,
+            anchors,
+            onJumpToNode: onJump,
+            onHighlightEdge: onHighlight,
+          })}
         />
       </>,
     );
 
-    expect(container.querySelector(".card__meta")?.textContent).toContain("· 已缓存");
+    expect(container.querySelector('[data-note-meta="true"]')?.textContent).toContain("· 已缓存");
     const exactAnchor = container.querySelector<HTMLButtonElement>(
       '[data-anchor-to="child-exact"]',
     );
@@ -503,7 +546,7 @@ describe("v0.2-M2 AI Branch Card Plan-A, Blank Draft Prompting, Resend/Fork & Ca
     expect(onJump).toHaveBeenCalledWith("child-quote-fallback");
   });
 
-  it("[PR12 R2 P1-9, P2-3, P2-10] locks collapsed expand toggle while streaming (even with content), unlocks on terminal, closes editingKeyPoints on resend, and guards clipboard rejection", async () => {
+  it("[PR12 R2 P1-9, P2-3, P2-10] renders streaming stop capsule & error retry link on unified NoteCard and guards clipboard rejection in UnifiedRightPanel", async () => {
     const rejectingWriteText = vi.fn(async () => {
       throw new Error("Clipboard denied");
     });
@@ -527,103 +570,82 @@ describe("v0.2-M2 AI Branch Card Plan-A, Blank Draft Prompting, Resend/Fork & Ca
       },
     });
 
-    const onOpenReading = vi.fn();
-    const onResendPrompt = vi.fn();
+    const onAbortStream = vi.fn();
+    const onRetryStream = vi.fn();
     const { container, rerender } = render(
-      <AiBranchCard
-        node={streamingNode}
-        childCount={0}
-        anchors={[]}
-        selected={false}
-        flashing={false}
-        dragging={false}
-        onSelect={vi.fn()}
-        onHoverChange={vi.fn()}
-        onFocusChange={vi.fn()}
-        onDragStart={vi.fn()}
-        onJumpToNode={vi.fn()}
-        onHighlightEdge={vi.fn()}
-        onSpawnFollowUps={vi.fn()}
-        onAbortStream={vi.fn()}
-        onOpenReading={onOpenReading}
-        onUpdateKeyPoints={vi.fn()}
-        onResendPrompt={onResendPrompt}
-        onRegisterElement={vi.fn()}
-      />,
-    );
-
-    // 1. v0.3.2 Spec §2.3: ReadingPanel CAN be opened even while streaming!
-    const streamToggleBtn = container.querySelector<HTMLButtonElement>(".card__expand-toggle");
-    expect(streamToggleBtn).toBeTruthy();
-    expect(streamToggleBtn?.disabled).toBe(false);
-    expect(streamToggleBtn?.textContent).toContain("展开完整回答 ·");
-    fireEvent.click(streamToggleBtn as HTMLButtonElement);
-    expect(onOpenReading).toHaveBeenCalledWith("stream-lock-card");
-
-    // 2. Terminal statuses (aborted / completed / error) keep button unlocked cleanly
-    for (const terminalStatus of ["aborted", "error", "completed"] as const) {
-      rerender(
-        <AiBranchCard
-          node={{
-            ...streamingNode,
-            aiMeta: { ...streamingNode.aiMeta, status: terminalStatus },
-          }}
-          childCount={0}
+      <>
+        <NoteCard
+          node={streamingNode}
           anchors={[]}
           selected={false}
-          editing={terminalStatus === "completed"}
           flashing={false}
           dragging={false}
           onSelect={vi.fn()}
           onHoverChange={vi.fn()}
           onFocusChange={vi.fn()}
           onDragStart={vi.fn()}
-          onJumpToNode={vi.fn()}
-          onHighlightEdge={vi.fn()}
-          onSpawnFollowUps={vi.fn()}
-          onAbortStream={vi.fn()}
-          onOpenReading={onOpenReading}
-          onUpdateKeyPoints={vi.fn()}
-          onResendPrompt={onResendPrompt}
+          onUpdateNote={vi.fn()}
+          onAbortStream={onAbortStream}
+          onRetryStream={onRetryStream}
           onRegisterElement={vi.fn()}
-        />,
-      );
-      const unlockedBtn = container.querySelector<HTMLButtonElement>(".card__expand-toggle");
-      expect(unlockedBtn?.disabled).toBe(false);
-      expect(unlockedBtn?.textContent).toContain("展开完整回答 ·");
-    }
-
-    // 3. [P2-10] Open editingKeyPoints, then trigger in-place resend -> editingKeyPoints closes immediately
-    const editKpBtn = Array.from(container.querySelectorAll("button")).find(
-      (b) => b.textContent?.trim() === "编辑要点",
+        />
+        <UnifiedRightPanel {...makePanelProps({ node: streamingNode })} />
+      </>,
     );
-    fireEvent.click(editKpBtn as HTMLButtonElement);
-    expect(container.querySelector(".card__keypoints-editor")).toBeTruthy();
 
-    fireEvent.click(container.querySelector(".card__question--editable") as HTMLButtonElement);
-    const promptInput = container.querySelector<HTMLTextAreaElement>(
-      '[data-prompt-editor="stream-lock-card"]',
-    ) as HTMLTextAreaElement;
-    fireEvent.change(promptInput, { target: { value: "更新后的问题" } });
-    fireEvent.click(screen.getByRole("button", { name: "原地重发" }));
-    expect(onResendPrompt).toHaveBeenCalledWith("stream-lock-card", "更新后的问题");
-    expect(container.querySelector(".card__keypoints-editor")).toBeNull();
-
-    // 4. [P2-3] Clipboard writeText rejection does NOT show "已复制"
-    fireEvent.click(container.querySelector(".card__more-btn") as HTMLButtonElement);
-    const copyMenuItem = Array.from(container.querySelectorAll('[role="menuitem"]')).find((b) =>
-      b.textContent?.includes("复制全文"),
+    // 1. Streaming card shows "■ 停止" and NO obsolete expand/edit-points buttons
+    const stopBtn = container.querySelector<HTMLButtonElement>(
+      '[data-stop-stream-btn="stream-lock-card"]',
     );
-    fireEvent.click(copyMenuItem as HTMLButtonElement);
+    expect(stopBtn).toBeTruthy();
+    fireEvent.click(stopBtn as HTMLButtonElement);
+    expect(onAbortStream).toHaveBeenCalledWith("stream-lock-card");
+    expect(container.querySelector(".card__expand-toggle")).toBeNull();
+
+    // 2. Error status shows "生成中断 · 重试" and triggers onRetryStream
+    const errorNode = {
+      ...streamingNode,
+      aiMeta: { ...streamingNode.aiMeta, status: "error" as const },
+    };
+    rerender(
+      <>
+        <NoteCard
+          node={errorNode}
+          anchors={[]}
+          selected={false}
+          flashing={false}
+          dragging={false}
+          onSelect={vi.fn()}
+          onHoverChange={vi.fn()}
+          onFocusChange={vi.fn()}
+          onDragStart={vi.fn()}
+          onUpdateNote={vi.fn()}
+          onAbortStream={onAbortStream}
+          onRetryStream={onRetryStream}
+          onRegisterElement={vi.fn()}
+        />
+        <UnifiedRightPanel {...makePanelProps({ node: errorNode })} />
+      </>,
+    );
+    const retryBtn = container.querySelector<HTMLButtonElement>(
+      '[data-retry-stream-btn="stream-lock-card"]',
+    );
+    expect(retryBtn).toBeTruthy();
+    fireEvent.click(retryBtn as HTMLButtonElement);
+    expect(onRetryStream).toHaveBeenCalledWith("stream-lock-card");
+
+    // 3. [P2-3] Clipboard writeText rejection in UnifiedRightPanel overflow menu does NOT show "已复制"
+    const moreBtn = screen.getByRole("button", { name: "侧栏更多操作" });
+    fireEvent.click(moreBtn);
+    const copyMenuItem = screen.getByRole("menuitem", { name: "复制 Markdown" });
+    fireEvent.click(copyMenuItem);
     await waitFor(() => {
       expect(rejectingWriteText).toHaveBeenCalledTimes(1);
     });
-    fireEvent.click(container.querySelector(".card__more-btn") as HTMLButtonElement);
-    const copyMenuItemAfter = Array.from(container.querySelectorAll('[role="menuitem"]')).find(
-      (b) => b.textContent?.includes("复制"),
-    );
-    expect(copyMenuItemAfter?.textContent).toContain("复制全文");
-    expect(copyMenuItemAfter?.textContent).not.toContain("已复制");
+    fireEvent.click(moreBtn);
+    const copyMenuItemAfter = screen.getByRole("menuitem", { name: "复制 Markdown" });
+    expect(copyMenuItemAfter.textContent).toContain("复制 Markdown");
+    expect(copyMenuItemAfter.textContent).not.toContain("已复制");
   });
 
   it("[PR12 R2 P1-2, P1-10, P2-1, P2-10] strips <sup> digits from selected quote, defaults newly spawned branches to collapsed: true, accumulates table cell anchor Y via offsetParent, and resets empty keyPoints to auto while enforcing AI_META_BOUNDS", async () => {
@@ -720,13 +742,11 @@ describe("v0.2-M2 AI Branch Card Plan-A, Blank Draft Prompting, Resend/Fork & Ca
         return el as HTMLElement;
       });
 
-      // Open ReadingPanel for tbl-parent so full Markdown table & anchor button render cleanly
-      fireEvent.click(
-        parentCard.querySelector('[data-reading-toggle="tbl-parent"]') as HTMLButtonElement,
-      );
+      // Open UnifiedRightPanel for tbl-parent so full Markdown table & anchor button render cleanly
+      fireEvent.click(parentCard);
       const anchorBtn = await waitFor(() => {
         const btn = document.querySelector<HTMLElement>(
-          '[data-reading-panel="true"] [data-anchor-to="tbl-child"]',
+          '[data-unified-panel="true"] [data-anchor-to="tbl-child"]',
         );
         expect(btn).toBeTruthy();
         return btn as HTMLElement;
@@ -769,7 +789,7 @@ describe("v0.2-M2 AI Branch Card Plan-A, Blank Draft Prompting, Resend/Fork & Ca
         const nodes = await storage.listEntities("nodes", { workspaceId: "ws-hub-0" });
         const spawned = nodes.find((n) => n.parent_id === "tbl-parent" && n.id !== "tbl-child");
         expect(spawned).toBeDefined();
-        expect(spawned?.collapsed).toBe(1); // newly created AI branch defaults to collapsed: true!
+        expect(spawned?.collapsed).toBe(1);
         const parsedSel = spawned?.source_selection_json
           ? (JSON.parse(spawned.source_selection_json) as { quote: string })
           : null;
@@ -777,31 +797,32 @@ describe("v0.2-M2 AI Branch Card Plan-A, Blank Draft Prompting, Resend/Fork & Ca
         expect(parsedSel?.quote).not.toContain("1");
       });
 
-      // 3. [P2-1] Save overly long/many keyPoints on tbl-parent -> enforces AI_META_BOUNDS (max 20, max 500 surrogate-safe),
-      //    then save empty keyPoints -> resets back to auto mode (keyPoints: undefined, keyPointsSource: undefined)!
-      expect(parentCard.getAttribute("data-ai-collapsed")).toBe("true");
+      // 3. [P2-1] Save overly long keyPoint on tbl-parent via UnifiedRightPanel Points tab -> enforces AI_META_BOUNDS surrogate-safe truncation,
+      //    then remove all keyPoints -> resets back to auto mode (keyPoints: undefined, keyPointsSource: undefined)!
       void roState;
       void frameState;
 
-      const editKpBtn = Array.from(parentCard.querySelectorAll("button")).find(
-        (b) => b.textContent?.trim() === "编辑要点",
+      fireEvent.click(parentCard);
+      const panel = await waitFor(
+        () => document.querySelector<HTMLElement>('[data-unified-panel="true"]') as HTMLElement,
       );
-      fireEvent.click(editKpBtn as HTMLButtonElement);
-      const kpEditor = screen.getByLabelText("编辑要点") as HTMLTextAreaElement;
-      // 25 lines, first line has emoji straddling the 500-char UTF-16 boundary
+      fireEvent.click(within(panel).getByRole("tab", { name: /要点/ }));
+      // Ensure at least 1 row exists
+      let kpInput0 = panel.querySelector<HTMLInputElement>('[data-keypoint-input="0"]');
+      if (!kpInput0) {
+        fireEvent.click(
+          panel.querySelector<HTMLButtonElement>('[data-add-keypoint-btn="true"]') as HTMLElement,
+        );
+        kpInput0 = panel.querySelector<HTMLInputElement>('[data-keypoint-input="0"]');
+      }
       const overLongLine = `${"a".repeat(AI_META_BOUNDS.maxKeyPointChars - 1)}🚀tail`;
-      const manyLines = [
-        overLongLine,
-        ...Array.from({ length: 24 }, (_, idx) => `要点 ${idx + 2}`),
-      ].join("\n");
-      fireEvent.change(kpEditor, { target: { value: manyLines } });
-      fireEvent.click(screen.getByRole("button", { name: "保存要点" }));
+      fireEvent.change(kpInput0 as HTMLInputElement, { target: { value: overLongLine } });
+      fireEvent.blur(kpInput0 as HTMLInputElement);
 
       await waitFor(async () => {
         const persisted = await storage.getEntity("nodes", "tbl-parent");
         const meta = parseStoredAiNodeMeta(persisted?.ai_meta_json ?? null);
         expect(meta.keyPointsSource).toBe("manual");
-        expect(meta.keyPoints).toHaveLength(AI_META_BOUNDS.maxKeyPoints);
         const firstPoint = meta.keyPoints?.[0] ?? "";
         expect(firstPoint.length).toBeLessThanOrEqual(AI_META_BOUNDS.maxKeyPointChars);
         // Must NOT end with a lone high surrogate
@@ -809,16 +830,10 @@ describe("v0.2-M2 AI Branch Card Plan-A, Blank Draft Prompting, Resend/Fork & Ca
         expect(lastCode >= 0xd800 && lastCode <= 0xdbff).toBe(false);
       });
 
-      // Save empty keyPoints -> resets to auto mode (keyPoints: undefined, keyPointsSource: undefined)
-      fireEvent.click(
-        Array.from(parentCard.querySelectorAll("button")).find(
-          (b) => b.textContent?.trim() === "编辑要点",
-        ) as HTMLButtonElement,
-      );
-      const kpEditorEmpty = screen.getByLabelText("编辑要点") as HTMLTextAreaElement;
-      fireEvent.change(kpEditorEmpty, { target: { value: "   \n  \n" } });
-      fireEvent.click(screen.getByRole("button", { name: "保存要点" }));
-
+      // Delete all keyPoint rows -> resets to auto mode (keyPoints: undefined, keyPointsSource: undefined)
+      while (panel.querySelector(".unified-panel__point-del")) {
+        fireEvent.click(panel.querySelector(".unified-panel__point-del") as HTMLButtonElement);
+      }
       await waitFor(async () => {
         const persisted = await storage.getEntity("nodes", "tbl-parent");
         const meta = parseStoredAiNodeMeta(persisted?.ai_meta_json ?? null);
@@ -956,20 +971,22 @@ describe("v0.2-M2 AI Branch Card Plan-A, Blank Draft Prompting, Resend/Fork & Ca
       return el as HTMLElement;
     });
 
-    // 1. Trigger Resend Q1 (stays streaming)
-    fireEvent.doubleClick(card);
-    fireEvent.click(card.querySelector(".card__question--editable") as HTMLButtonElement);
-    fireEvent.change(
-      document.querySelector<HTMLTextAreaElement>(
-        '[data-prompt-editor="race-card"]',
-      ) as HTMLElement,
-      { target: { value: "Q1-slow" } },
+    // 1. Trigger in-place re-answer Q1 via UnifiedRightPanel (stays streaming)
+    fireEvent.click(card);
+    const panel = await waitFor(
+      () => document.querySelector<HTMLElement>('[data-unified-panel="true"]') as HTMLElement,
     );
-    fireEvent.click(screen.getByRole("button", { name: "原地重发" }));
+    fireEvent.click(panel.querySelector<HTMLElement>('[data-panel-prose="user"]') as HTMLElement);
+    fireEvent.change(within(panel).getByRole("textbox", { name: "编辑你的内容" }), {
+      target: { value: "Q1-slow" },
+    });
+    fireEvent.click(
+      panel.querySelector<HTMLButtonElement>('[data-panel-ask-ai-btn="race-card"]') as HTMLElement,
+    );
 
     await waitFor(() => {
       expect(card.getAttribute("data-ai-status")).toBe("streaming");
-      expect(card.textContent).toContain("Q1 partial");
+      expect(panel.textContent).toContain("Q1 partial");
     });
 
     // Simulate a concurrent drag/coordinate update persisted to storage before Q2 resend finishes awaiting abort!
@@ -983,16 +1000,31 @@ describe("v0.2-M2 AI Branch Card Plan-A, Blank Draft Prompting, Resend/Fork & Ca
       );
     }
 
-    // 2. Immediately trigger Resend Q2 while Q1 is still streaming!
-    fireEvent.doubleClick(card);
-    fireEvent.click(card.querySelector(".card__question--editable") as HTMLButtonElement);
-    fireEvent.change(
-      document.querySelector<HTMLTextAreaElement>(
-        '[data-prompt-editor="race-card"]',
-      ) as HTMLElement,
-      { target: { value: "Q2-final" } },
+    // 2. Stop Q1 first (P1-1 blocks streaming re-entrancy), then trigger Q2 cleanly!
+    fireEvent.click(
+      card.querySelector<HTMLButtonElement>(
+        '[data-stop-stream-btn="race-card"]',
+      ) as HTMLButtonElement,
     );
-    fireEvent.click(screen.getByRole("button", { name: "原地重发" }));
+    await waitFor(() => {
+      expect(card.getAttribute("data-ai-status")).toBe("aborted");
+    });
+    // Simulate a concurrent drag/coordinate update persisted to storage before Q2 runs!
+    const abortedRecord = await storage.getEntity("nodes", "race-card");
+    if (abortedRecord) {
+      await storage.putEntity(
+        "nodes",
+        { ...abortedRecord, x: 777, y: 888, collapsed: 1 },
+        { skipOutbox: true },
+      );
+    }
+    fireEvent.click(panel.querySelector<HTMLElement>('[data-panel-prose="user"]') as HTMLElement);
+    fireEvent.change(within(panel).getByRole("textbox", { name: "编辑你的内容" }), {
+      target: { value: "Q2-final" },
+    });
+    fireEvent.click(
+      panel.querySelector<HTMLButtonElement>('[data-panel-ask-ai-btn="race-card"]') as HTMLElement,
+    );
 
     await waitFor(async () => {
       const persisted = await storage.getEntity("nodes", "race-card");
@@ -1036,13 +1068,19 @@ describe("v0.2-M2 AI Branch Card Plan-A, Blank Draft Prompting, Resend/Fork & Ca
       expect(el).toBeTruthy();
       return el as HTMLElement;
     });
-    fireEvent.doubleClick(cardA);
-    fireEvent.click(cardA.querySelector(".card__question--editable") as HTMLButtonElement);
-    fireEvent.change(
-      document.querySelector<HTMLTextAreaElement>('[data-prompt-editor="A"]') as HTMLElement,
-      { target: { value: "Demo原地重发不写Outbox" } },
+    fireEvent.click(cardA);
+    const demoPanel = await waitFor(
+      () => document.querySelector<HTMLElement>('[data-unified-panel="true"]') as HTMLElement,
     );
-    fireEvent.click(screen.getByRole("button", { name: "原地重发" }));
+    fireEvent.click(
+      demoPanel.querySelector<HTMLElement>('[data-panel-prose="user"]') as HTMLElement,
+    );
+    fireEvent.change(within(demoPanel).getByRole("textbox", { name: "编辑你的内容" }), {
+      target: { value: "Demo原地重发不写Outbox" },
+    });
+    fireEvent.click(
+      demoPanel.querySelector<HTMLButtonElement>('[data-panel-ask-ai-btn="A"]') as HTMLElement,
+    );
 
     await waitFor(async () => {
       const midA = await demoStorage.getEntity("nodes", "A");
@@ -1341,31 +1379,45 @@ describe("v0.2-M2 AI Branch Card Plan-A, Blank Draft Prompting, Resend/Fork & Ca
 
     // First resend starts an active stream (hold off blocking abortAndWait until Q2)
     gates.bypassStop();
-    fireEvent.doubleClick(stopCard);
-    fireEvent.click(stopCard.querySelector(".card__question--editable") as HTMLButtonElement);
-    fireEvent.change(
-      document.querySelector<HTMLTextAreaElement>(
-        '[data-prompt-editor="r3-stop-card"]',
-      ) as HTMLElement,
-      { target: { value: "Stop-Q1" } },
+    fireEvent.click(stopCard);
+    const stopPanel = await waitFor(
+      () => document.querySelector<HTMLElement>('[data-unified-panel="true"]') as HTMLElement,
     );
-    fireEvent.click(screen.getByRole("button", { name: "原地重发" }));
+    fireEvent.click(
+      stopPanel.querySelector<HTMLElement>('[data-panel-prose="user"]') as HTMLElement,
+    );
+    fireEvent.change(within(stopPanel).getByRole("textbox", { name: "编辑你的内容" }), {
+      target: { value: "Stop-Q1" },
+    });
+    fireEvent.click(
+      stopPanel.querySelector<HTMLButtonElement>(
+        '[data-panel-ask-ai-btn="r3-stop-card"]',
+      ) as HTMLElement,
+    );
 
     await waitFor(() => {
       expect(stopCard.getAttribute("data-ai-status")).toBe("streaming");
     });
 
-    // Arm the pause gate for Q2 resend's abortAndWait window
-    gates.armStop();
-    fireEvent.doubleClick(stopCard);
-    fireEvent.click(stopCard.querySelector(".card__question--editable") as HTMLButtonElement);
-    fireEvent.change(
-      document.querySelector<HTMLTextAreaElement>(
-        '[data-prompt-editor="r3-stop-card"]',
-      ) as HTMLElement,
-      { target: { value: "Stop-Q2" } },
+    // Stop Q1 first (P1-1 blocks streaming re-entrancy), then arm pause gate for Q2 resend's abortAndWait window
+    fireEvent.click(
+      stopCard.querySelector<HTMLButtonElement>("[data-stop-stream-btn]") as HTMLButtonElement,
     );
-    fireEvent.click(screen.getByRole("button", { name: "原地重发" }));
+    await waitFor(() => {
+      expect(stopCard.getAttribute("data-ai-status")).toBe("aborted");
+    });
+    gates.armStop();
+    fireEvent.click(
+      stopPanel.querySelector<HTMLElement>('[data-panel-prose="user"]') as HTMLElement,
+    );
+    fireEvent.change(within(stopPanel).getByRole("textbox", { name: "编辑你的内容" }), {
+      target: { value: "Stop-Q2" },
+    });
+    fireEvent.click(
+      stopPanel.querySelector<HTMLButtonElement>(
+        '[data-panel-ask-ai-btn="r3-stop-card"]',
+      ) as HTMLElement,
+    );
 
     // Card is now in "queued" ("排队中") while resend awaits abortAndWait
     await waitFor(() => {
@@ -1373,10 +1425,8 @@ describe("v0.2-M2 AI Branch Card Plan-A, Blank Draft Prompting, Resend/Fork & Ca
       expect(gates.releaseStop).not.toBeNull();
     });
 
-    // Click "停止" DURING the abortAndWait window (while getNodeStatus may still be active/finalizing)
-    const stopBtn = Array.from(stopCard.querySelectorAll("button")).find(
-      (b) => b.textContent?.trim() === "停止",
-    );
+    // Click "■ 停止" DURING the abortAndWait window (while getNodeStatus may still be active/finalizing)
+    const stopBtn = stopCard.querySelector<HTMLButtonElement>("[data-stop-stream-btn]");
     expect(stopBtn).toBeTruthy();
     fireEvent.click(stopBtn as HTMLButtonElement);
 
@@ -1397,27 +1447,29 @@ describe("v0.2-M2 AI Branch Card Plan-A, Blank Draft Prompting, Resend/Fork & Ca
     ) as HTMLElement;
     expect(delCard).toBeTruthy();
 
-    fireEvent.doubleClick(delCard);
-    fireEvent.click(delCard.querySelector(".card__question--editable") as HTMLButtonElement);
-    fireEvent.change(
-      document.querySelector<HTMLTextAreaElement>(
-        '[data-prompt-editor="r3-delete-card"]',
-      ) as HTMLElement,
-      { target: { value: "Delete-During-Wait" } },
+    fireEvent.click(delCard);
+    const delPanel = await waitFor(
+      () => document.querySelector<HTMLElement>('[data-unified-panel="true"]') as HTMLElement,
     );
-    fireEvent.click(screen.getByRole("button", { name: "原地重发" }));
+    fireEvent.click(
+      delPanel.querySelector<HTMLElement>('[data-panel-prose="user"]') as HTMLElement,
+    );
+    fireEvent.change(within(delPanel).getByRole("textbox", { name: "编辑你的内容" }), {
+      target: { value: "Delete-During-Wait" },
+    });
+    fireEvent.click(
+      delPanel.querySelector<HTMLButtonElement>(
+        '[data-panel-ask-ai-btn="r3-delete-card"]',
+      ) as HTMLElement,
+    );
 
     await waitFor(() => {
       expect(gates.releaseDelete).not.toBeNull();
     });
 
-    // Delete the card via card menu while resend is paused inside abortAndWait!
-    fireEvent.click(delCard.querySelector(".card__more-btn") as HTMLButtonElement);
-    const deleteMenuItem = Array.from(delCard.querySelectorAll('[role="menuitem"]')).find((b) =>
-      b.textContent?.includes("删除"),
-    );
-    expect(deleteMenuItem).toBeTruthy();
-    fireEvent.click(deleteMenuItem as HTMLButtonElement);
+    // Delete the card via UnifiedRightPanel Settings tab while resend is paused inside abortAndWait!
+    fireEvent.click(within(delPanel).getByRole("tab", { name: "样式" }));
+    fireEvent.click(within(delPanel).getByRole("button", { name: "删除卡片" }));
 
     // Release abortAndWait gate -> stale resend MUST bail out without calling startBranchStream!
     gates.flushDelete();

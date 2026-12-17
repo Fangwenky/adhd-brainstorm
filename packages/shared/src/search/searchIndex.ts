@@ -32,6 +32,7 @@ export interface SearchDocumentHit {
   readonly snippet: string;
   readonly snippetRanges: readonly TextMatchRange[];
   readonly matchedField: SearchMatchedField;
+  readonly snippetField?: SearchMatchedField;
   readonly score: number;
   readonly updatedAt: number;
 }
@@ -75,6 +76,7 @@ interface IndexedDocument {
   readonly title: string;
   readonly titleLower: string;
   readonly fallbackSnippet: string;
+  readonly fallbackSnippetField: SearchMatchedField | null;
   readonly fields: readonly IndexedField[];
   readonly combinedLower: string;
   readonly updatedAt: number;
@@ -430,6 +432,7 @@ export function createSearchIndex(input: SearchIndexInput): SearchIndex {
       title,
       titleLower: titleField?.lower ?? title.toLowerCase(),
       fallbackSnippet: summaryField?.raw ?? "",
+      fallbackSnippetField: summaryField ? "summary" : null,
       fields,
       combinedLower: fields.map((f) => f.lower).join("\n"),
       updatedAt: ws.updatedAt,
@@ -478,8 +481,11 @@ export function createSearchIndex(input: SearchIndexInput): SearchIndex {
 
     const displayTitle = titleField?.raw ?? promptField?.raw ?? node.id;
     const displayTitleLower = titleField?.lower ?? promptField?.lower ?? displayTitle.toLowerCase();
-    const fallbackSnippet =
-      fields.find((f) => f.name !== "title")?.raw ?? normalizeWhitespace(node.summary);
+    const fallbackNonTitleField = fields.find((f) => f.name !== "title") ?? null;
+    const normalizedSummary = normalizeWhitespace(node.summary);
+    const fallbackSnippet = fallbackNonTitleField?.raw ?? normalizedSummary;
+    const fallbackSnippetField: SearchMatchedField | null =
+      fallbackNonTitleField?.name ?? (normalizedSummary.length > 0 ? "summary" : null);
 
     documents.push({
       id: node.id,
@@ -490,6 +496,7 @@ export function createSearchIndex(input: SearchIndexInput): SearchIndex {
       title: displayTitle,
       titleLower: displayTitleLower,
       fallbackSnippet,
+      fallbackSnippetField,
       fields,
       combinedLower: fields.map((f) => f.lower).join("\n"),
       updatedAt: node.updatedAt,
@@ -643,6 +650,9 @@ export function createSearchIndex(input: SearchIndexInput): SearchIndex {
           snippetSourceField.name === "title" && doc.fallbackSnippet.length > 0;
         const snippetSourceText = useFallbackSnippet ? doc.fallbackSnippet : snippetSourceField.raw;
         const snippetPreLower = useFallbackSnippet ? undefined : snippetSourceField.lower;
+        const snippetField: SearchMatchedField = useFallbackSnippet
+          ? (doc.fallbackSnippetField ?? snippetSourceField.name)
+          : snippetSourceField.name;
         const { snippet, ranges: snippetRanges } = buildHighlightedSnippet(
           snippetSourceText,
           highlightTerms,
@@ -661,6 +671,7 @@ export function createSearchIndex(input: SearchIndexInput): SearchIndex {
           snippet,
           snippetRanges,
           matchedField: bestField.name,
+          snippetField,
           score,
           updatedAt: doc.updatedAt,
         };

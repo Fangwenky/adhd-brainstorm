@@ -505,17 +505,19 @@ describe("ADHD-Brainstorm PR #18 Round 2 Regressions (4 P0 + 12 P1 + 7 P2)", () 
       expect(reloadedD?.textContent).toContain("退出画布后应立即刷新");
     });
 
-    // Scenario B: Edit NoteCard D -> delete currently edited node D via RightInspectorSidebar (handleDeleteNode)
+    // Scenario B: Select & edit NoteCard D -> delete currently edited node D via UnifiedRightPanel Settings tab (handleDeleteNode)
     const cardD2 = document.querySelector<HTMLElement>('[data-node-id="D"]') as HTMLElement;
+    fireEvent.click(cardD2);
     fireEvent.doubleClick(cardD2);
     expect(cardD2.getAttribute("data-editing")).toBe("true");
 
-    const inspector = await waitFor(() => {
-      const el = document.querySelector<HTMLElement>("[data-right-inspector]");
+    const panel = await waitFor(() => {
+      const el = document.querySelector<HTMLElement>("[data-unified-panel]");
       expect(el).toBeTruthy();
       return el as HTMLElement;
     });
-    fireEvent.click(within(inspector).getByRole("button", { name: /删除/ }));
+    fireEvent.click(within(panel).getByRole("tab", { name: "样式" }));
+    fireEvent.click(within(panel).getByRole("button", { name: "删除卡片" }));
     await waitFor(() => {
       expect(document.querySelector('[data-node-id="D"]')).toBeNull();
     });
@@ -1026,15 +1028,15 @@ describe("ADHD-Brainstorm PR #18 Round 2 Regressions (4 P0 + 12 P1 + 7 P2)", () 
     });
 
     const syncHud = document.querySelector<HTMLElement>(".hud--sync") as HTMLElement;
-    expect(syncHud.classList.contains("is-inspector-open")).toBe(false);
+    expect(syncHud.classList.contains("is-reading-open")).toBe(false);
 
     const cardD = document.querySelector<HTMLElement>('[data-node-id="D"]') as HTMLElement;
-    fireEvent.doubleClick(cardD);
-    expect(syncHud.classList.contains("is-inspector-open")).toBe(true);
+    fireEvent.click(cardD);
+    expect(syncHud.classList.contains("is-reading-open")).toBe(true);
 
-    // Exit edit mode -> .hud--sync returns to normal right edge
-    fireEvent.keyDown(screen.getByRole("textbox", { name: "笔记内容" }), { key: "Escape" });
-    expect(syncHud.classList.contains("is-inspector-open")).toBe(false);
+    // Close UnifiedRightPanel via Escape -> .hud--sync returns to normal right edge
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(syncHud.classList.contains("is-reading-open")).toBe(false);
 
     // Open AuthGateModal in dialog mode while in workspace -> Escape closes ONLY dialog and does NOT exit workspace!
     fireEvent.click(screen.getByRole("button", { name: "未登录 · 点击登录" }));

@@ -6,7 +6,7 @@ import {
   type SyncNodeRecord,
   type TimelineTaskNode,
 } from "@adhd-brainstorm/shared";
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { StrictMode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { App } from "./App.js";
@@ -52,10 +52,15 @@ function clickCreateNoteFromDock() {
   fireEvent.click(screen.getByRole("menuitem", { name: /笔记/ }));
 }
 
-function openCardMoreMenu(card: HTMLElement) {
-  const moreBtn = card.querySelector('button[aria-label="卡片更多操作"]') as HTMLButtonElement;
-  expect(moreBtn).toBeTruthy();
-  fireEvent.click(moreBtn);
+function spawnFollowUpFromCard(nodeId: string, prompt = "探索一个新的延伸角度") {
+  const card = document.querySelector<HTMLElement>(`[data-node-id="${nodeId}"]`);
+  expect(card).toBeTruthy();
+  fireEvent.click(card as HTMLElement);
+  const input = screen.getByLabelText("追问输入框") as HTMLTextAreaElement;
+  fireEvent.change(input, { target: { value: prompt } });
+  const sendBtn = document.querySelector<HTMLButtonElement>('[data-followup-send-btn="true"]');
+  expect(sendBtn).toBeTruthy();
+  fireEvent.click(sendBtn as HTMLButtonElement);
 }
 
 function getSyncStatusAttr(): string | null {
@@ -371,8 +376,7 @@ describe("PR #6 Round 2 regression suite (5 P0 + 9 P1 + P2)", () => {
     });
 
     clickCreateNoteFromDock();
-    fireEvent.click(screen.getByRole("button", { name: "选择新建卡片类型" }));
-    fireEvent.click(screen.getByRole("menuitem", { name: /AI 问答/ }));
+    spawnFollowUpFromCard("A", "UUID 碰撞测试 1");
 
     let idsAfterFirstRun: string[] = [];
     await waitFor(async () => {
@@ -397,8 +401,13 @@ describe("PR #6 Round 2 regression suite (5 P0 + 9 P1 + P2)", () => {
     });
 
     clickCreateNoteFromDock();
-    fireEvent.click(screen.getByRole("button", { name: "选择新建卡片类型" }));
-    fireEvent.click(screen.getByRole("menuitem", { name: /AI 问答/ }));
+    const visibleFollowUpTargetId =
+      document.querySelector('[data-node-id="A"]')?.getAttribute("data-node-id") ??
+      document
+        .querySelector<HTMLElement>('[data-node-kind="note"], [data-node-kind="ai_branch"]')
+        ?.getAttribute("data-node-id") ??
+      "A";
+    spawnFollowUpFromCard(visibleFollowUpTargetId, "UUID 碰撞测试 2");
 
     await waitFor(async () => {
       const nodes = await storage.listEntities("nodes", { workspaceId: "ws-hub-0" });
@@ -689,8 +698,7 @@ describe("PR #6 Round 2 regression suite (5 P0 + 9 P1 + P2)", () => {
     });
 
     // Start a real streaming branch and emit live thinking + delta (not yet checkpointed!)
-    fireEvent.click(screen.getByRole("button", { name: "选择新建卡片类型" }));
-    fireEvent.click(screen.getByRole("menuitem", { name: /AI 问答/ }));
+    spawnFollowUpFromCard("A", "实时思考流式测试");
     await waitFor(() => {
       expect(activeSse).not.toBeNull();
     });
@@ -702,7 +710,7 @@ describe("PR #6 Round 2 regression suite (5 P0 + 9 P1 + P2)", () => {
       });
     });
     await waitFor(() => {
-      expect(screen.getByText(/正在实时流式输出的文本…/)).toBeTruthy();
+      expect(screen.getAllByText(/正在实时流式输出的文本…/).length).toBeGreaterThan(0);
     });
 
     // Enter unified edit mode on NoteCard D and type uncommitted text
@@ -742,12 +750,18 @@ describe("PR #6 Round 2 regression suite (5 P0 + 9 P1 + P2)", () => {
       expect(storedA?.content).toContain("来自另一台设备的远端更新 A");
     });
 
-    // Active streaming text, thinking toggle, and focused NoteCard editor are all preserved intact!
-    expect(screen.getByText(/正在实时流式输出的文本…/)).toBeTruthy();
-    expect(screen.getByText("展开思考过程")).toBeTruthy();
+    // Active streaming text and focused NoteCard editor are preserved intact!
+    expect(screen.getAllByText(/正在实时流式输出的文本…/).length).toBeGreaterThan(0);
     expect((screen.getByRole("textbox", { name: "笔记内容" }) as HTMLTextAreaElement).value).toBe(
       "用户正在输入的标题",
     );
+    // Clicking the streaming card opens UnifiedRightPanel and confirms live thinking was preserved too!
+    const streamingCardEl = document.querySelector<HTMLElement>(
+      '[data-node-kind="note"][data-ai-status="streaming"]',
+    );
+    expect(streamingCardEl).toBeTruthy();
+    fireEvent.click(streamingCardEl as HTMLElement);
+    expect(screen.getByRole("button", { name: /思考过程/ })).toBeTruthy();
 
     act(() => {
       activeSse?.close();
@@ -1173,19 +1187,8 @@ describe("PR #6 Round 2 regression suite (5 P0 + 9 P1 + P2)", () => {
       expect(getActiveModelAttr()).toBe("deepseek-r1");
     });
 
-    // Spawn a real child branch from A
-    const cardA = document.querySelector('[data-node-id="A"]') as HTMLElement;
-    const followBtn = Array.from(cardA.querySelectorAll("button")).find(
-      (b) => b.textContent?.trim() === "追问",
-    );
-    fireEvent.click(followBtn as HTMLButtonElement);
-    fireEvent.change(cardA.querySelector("textarea") as HTMLTextAreaElement, {
-      target: { value: "测试边延迟入箱与思考清理" },
-    });
-    const sendBtn = Array.from(cardA.querySelectorAll("button")).find(
-      (b) => b.textContent?.trim() === "发送",
-    );
-    fireEvent.click(sendBtn as HTMLButtonElement);
+    // Spawn a real child branch from A via UnifiedRightPanel bottom composer
+    spawnFollowUpFromCard("A", "测试边延迟入箱与思考清理");
 
     await waitFor(() => {
       expect(streams).toHaveLength(1);
@@ -1199,12 +1202,12 @@ describe("PR #6 Round 2 regression suite (5 P0 + 9 P1 + P2)", () => {
     });
 
     await waitFor(() => {
-      expect(screen.getByText(/第一版输出/)).toBeTruthy();
+      expect(screen.getAllByText(/第一版输出/).length).toBeGreaterThan(0);
     });
 
     // [P1-7] While stream is still active, NEITHER the new node NOR its branch edge is in local_outbox!
     const outboxMidStream = await storage.listOutbox();
-    expect(outboxMidStream.some((e) => e.entity === "nodes" && e.id.startsWith("branch_"))).toBe(
+    expect(outboxMidStream.some((e) => e.entity === "nodes" && e.id.startsWith("note_"))).toBe(
       false,
     );
     expect(outboxMidStream.some((e) => e.entity === "edges" && e.id.startsWith("edge_"))).toBe(
@@ -1219,7 +1222,7 @@ describe("PR #6 Round 2 regression suite (5 P0 + 9 P1 + P2)", () => {
     let createdBranchId = "";
     await waitFor(async () => {
       const outboxAfter = await storage.listOutbox();
-      const nodeEntry = outboxAfter.find((e) => e.entity === "nodes" && e.id.startsWith("branch_"));
+      const nodeEntry = outboxAfter.find((e) => e.entity === "nodes" && e.id.startsWith("note_"));
       const edgeEntry = outboxAfter.find((e) => e.entity === "edges" && e.id.startsWith("edge_"));
       expect(nodeEntry).toBeDefined();
       expect(edgeEntry).toBeDefined();
@@ -1227,25 +1230,24 @@ describe("PR #6 Round 2 regression suite (5 P0 + 9 P1 + P2)", () => {
     });
 
     const branchCard = document.querySelector(`[data-node-id="${createdBranchId}"]`) as HTMLElement;
-    expect(branchCard.textContent).toContain("展开思考过程");
+    const panel = document.querySelector<HTMLElement>('[data-unified-panel="true"]') as HTMLElement;
+    expect(panel.textContent).toContain("思考过程");
 
-    // [P1-6] Switch model to Fast Model via ··· -> 换模型 submenu (which produces NO thinking) -> stale thinking MUST clear!
-    openCardMoreMenu(branchCard);
-    const switchModelBtn = Array.from(branchCard.querySelectorAll('[role="menuitem"]')).find((b) =>
-      b.textContent?.includes("换模型"),
+    // [P1-6] Switch model to Fast Model via UnifiedRightPanel Settings tab and re-answer (which produces NO thinking) -> stale thinking MUST clear!
+    fireEvent.click(within(panel).getByRole("tab", { name: "样式" }));
+    const modelSelect = within(panel).getByLabelText("卡片模型") as HTMLSelectElement;
+    const fastOpt = Array.from(modelSelect.options).find((o) =>
+      o.textContent?.includes("Fast Model"),
     );
-    expect(switchModelBtn).toBeTruthy();
-    fireEvent.click(switchModelBtn as HTMLButtonElement);
-    const fastModelItem = Array.from(branchCard.querySelectorAll('[role="menuitem"]')).find((b) =>
-      b.textContent?.includes("Fast Model"),
-    );
-    expect(fastModelItem).toBeTruthy();
-    fireEvent.click(fastModelItem as HTMLButtonElement);
+    expect(fastOpt).toBeTruthy();
+    fireEvent.change(modelSelect, { target: { value: fastOpt?.value ?? "" } });
+    fireEvent.click(within(panel).getByRole("button", { name: "重新回答" }));
 
     await waitFor(() => {
       expect(streams).toHaveLength(2);
     });
-    expect(branchCard.textContent).not.toContain("展开思考过程");
+    fireEvent.click(within(panel).getByRole("tab", { name: "详情" }));
+    expect(panel.textContent).not.toContain("思考过程");
 
     act(() => {
       streams[1]?.sse.pushData({
@@ -1256,7 +1258,7 @@ describe("PR #6 Round 2 regression suite (5 P0 + 9 P1 + P2)", () => {
 
     await waitFor(() => {
       expect(branchCard.getAttribute("data-ai-status")).toBe("completed");
-      expect(branchCard.textContent).toContain("快速模型无思考结论");
+      expect(panel.textContent).toContain("快速模型无思考结论");
     });
     expect(branchCard.textContent).not.toContain("展开思考过程");
     const persistedNode = await storage.getEntity("nodes", createdBranchId);
@@ -1287,7 +1289,7 @@ describe("PR #6 Round 2 regression suite (5 P0 + 9 P1 + P2)", () => {
     fireEvent.click(screen.getByRole("treeitem", { name: "注意力与 ADHD" }));
 
     await waitFor(() => {
-      expect(screen.getByText("用户持久化修改后的卡片 B 内容")).toBeTruthy();
+      expect(screen.getAllByText("用户持久化修改后的卡片 B 内容").length).toBeGreaterThan(0);
     });
     const bAfterEnter = await demoStorage.getEntity("nodes", "B");
     expect(bAfterEnter?.content).toBe("用户持久化修改后的卡片 B 内容");
@@ -1360,12 +1362,14 @@ describe("PR #6 Round 2 regression suite (5 P0 + 9 P1 + P2)", () => {
 
     // 2. Deleting active edge-linking source card cleanly cancels active edge-linking state
     const cardA = document.querySelector('[data-node-id="A"]') as HTMLElement;
-    fireEvent.pointerDown(cardA);
+    fireEvent.click(cardA);
+    const panelA = document.querySelector<HTMLElement>(
+      '[data-unified-panel="true"]',
+    ) as HTMLElement;
+    fireEvent.click(within(panelA).getByRole("tab", { name: "样式" }));
     fireEvent.keyDown(window, { key: "l" });
     expect(document.body.classList.contains("is-edge-linking")).toBe(true);
-    openCardMoreMenu(cardA);
-    const deleteBtn = cardA.querySelector('button[aria-label="删除卡片"]') as HTMLButtonElement;
-    fireEvent.click(deleteBtn);
+    fireEvent.click(within(panelA).getByRole("button", { name: "删除卡片" }));
     expect(document.body.classList.contains("is-edge-linking")).toBe(false);
 
     // 3. TimelineTaskCard empty ratio input falls back cleanly to item.startRatio / item.endRatio
@@ -1568,8 +1572,7 @@ describe("PR #6 Round 3 regression suite (5 P1 + 4 P2)", () => {
     });
 
     // 1. Start a real AI stream and emit first delta so card is actively streaming
-    fireEvent.click(screen.getByRole("button", { name: "选择新建卡片类型" }));
-    fireEvent.click(screen.getByRole("menuitem", { name: /AI 问答/ }));
+    spawnFollowUpFromCard("A", "重载窗口测试");
     await waitFor(() => {
       expect(activeSse).not.toBeNull();
     });
@@ -1579,15 +1582,15 @@ describe("PR #6 Round 3 regression suite (5 P1 + 4 P2)", () => {
       });
     });
     await waitFor(() => {
-      expect(screen.getByText(/流式完成前的内容/)).toBeTruthy();
+      expect(screen.getAllByText(/流式完成前的内容/).length).toBeGreaterThan(0);
     });
 
     const streamingCard = document.querySelector(
-      '[data-node-kind="ai_branch"][data-ai-status="streaming"]',
+      '[data-node-kind="note"][data-ai-status="streaming"]',
     ) as HTMLElement;
     expect(streamingCard).toBeTruthy();
     const streamingNodeId = streamingCard.dataset.nodeId ?? "";
-    expect(streamingNodeId.startsWith("branch_")).toBe(true);
+    expect(streamingNodeId.startsWith("note_")).toBe(true);
 
     // 2. Pause the NEXT `loadSpatialStateFromStorage` read mid-flight so we can deterministically
     //    finish the stream AND create/edit a card inside the async read window!
@@ -1649,7 +1652,7 @@ describe("PR #6 Round 3 regression suite (5 P1 + 4 P2)", () => {
     resolveReadGate();
 
     await waitFor(() => {
-      expect(screen.getByText(/远端同步到达的卡片 A 更新/)).toBeTruthy();
+      expect(screen.getAllByText(/远端同步到达的卡片 A 更新/).length).toBeGreaterThan(0);
     });
 
     // Branch card MUST remain "completed" (never rolled back to "streaming"), AND both new + edited notes survive!
@@ -1732,24 +1735,13 @@ describe("PR #6 Round 3 regression suite (5 P1 + 4 P2)", () => {
       expect(getActiveModelAttr()).toBe("gpt-4o-mini");
     });
 
-    const cardA = document.querySelector('[data-node-id="A"]') as HTMLElement;
-    const followBtn = Array.from(cardA.querySelectorAll("button")).find(
-      (b) => b.textContent?.trim() === "追问",
-    );
-    fireEvent.click(followBtn as HTMLButtonElement);
-    fireEvent.change(cardA.querySelector("textarea") as HTMLTextAreaElement, {
-      target: { value: "失败后重载恢复分支边" },
-    });
-    const sendBtn = Array.from(cardA.querySelectorAll("button")).find(
-      (b) => b.textContent?.trim() === "发送",
-    );
-    fireEvent.click(sendBtn as HTMLButtonElement);
+    spawnFollowUpFromCard("A", "失败后重载恢复分支边");
 
     let failedBranchId = "";
     let deferredEdgeId = "";
     await waitFor(async () => {
       const nodes = await storage.listEntities("nodes", { workspaceId: "ws-hub-0" });
-      const created = nodes.find((n) => n.id.startsWith("branch_"));
+      const created = nodes.find((n) => n.id.startsWith("note_"));
       expect(created).toBeDefined();
       expect(created?.ai_meta_json ?? "").toContain('"status":"error"');
       failedBranchId = created?.id ?? "";
@@ -1802,10 +1794,10 @@ describe("PR #6 Round 3 regression suite (5 P1 + 4 P2)", () => {
       });
 
     const branchCard = document.querySelector(`[data-node-id="${failedBranchId}"]`) as HTMLElement;
-    openCardMoreMenu(branchCard);
-    const retryBtn1 = Array.from(branchCard.querySelectorAll('[role="menuitem"]')).find((b) =>
-      b.textContent?.includes("重试"),
+    const retryBtn1 = Array.from(branchCard.querySelectorAll("button")).find(
+      (b) => b.textContent?.trim() === "重试",
     );
+    expect(retryBtn1).toBeTruthy();
     fireEvent.click(retryBtn1 as HTMLButtonElement);
 
     await waitFor(() => {
@@ -1818,9 +1810,8 @@ describe("PR #6 Round 3 regression suite (5 P1 + 4 P2)", () => {
       expect(branchCard.getAttribute("data-ai-status")).toBe("streaming");
     });
 
-    const stopBtn = Array.from(branchCard.querySelectorAll("button")).find(
-      (b) => b.textContent?.trim() === "停止",
-    );
+    const stopBtn = branchCard.querySelector<HTMLButtonElement>("[data-stop-stream-btn]");
+    expect(stopBtn).toBeTruthy();
     fireEvent.click(stopBtn as HTMLButtonElement);
 
     await waitFor(() => {
@@ -1833,16 +1824,16 @@ describe("PR #6 Round 3 regression suite (5 P1 + 4 P2)", () => {
     expect(outboxAfterAbortErr.some((e) => e.id === deferredEdgeId)).toBe(false);
     putSpy.mockRestore();
 
-    // Attempt 3: Clean retry completion -> recovers persisted seq=0 branch edge into local_outbox!
-    openCardMoreMenu(branchCard);
-    const retryBtn2 = Array.from(branchCard.querySelectorAll('[role="menuitem"]')).find((b) =>
-      b.textContent?.includes("重试"),
-    );
-    fireEvent.click(retryBtn2 as HTMLButtonElement);
+    // Attempt 3: Clean retry completion via UnifiedRightPanel Settings tab -> recovers persisted seq=0 branch edge into local_outbox!
+    fireEvent.click(branchCard);
+    const panel2 = document.querySelector<HTMLElement>(
+      '[data-unified-panel="true"]',
+    ) as HTMLElement;
+    fireEvent.click(within(panel2).getByRole("tab", { name: "样式" }));
+    fireEvent.click(within(panel2).getByRole("button", { name: "重新回答" }));
 
     await waitFor(async () => {
       expect(branchCard.getAttribute("data-ai-status")).toBe("completed");
-      expect(branchCard.textContent).toContain("重载后重试成功");
       const outbox = await storage.listOutbox();
       expect(outbox.some((e) => e.entity === "nodes" && e.id === failedBranchId)).toBe(true);
       expect(outbox.some((e) => e.entity === "edges" && e.id === deferredEdgeId)).toBe(true);
@@ -1952,8 +1943,7 @@ describe("PR #6 Round 3 regression suite (5 P1 + 4 P2)", () => {
     });
 
     // Start a real AI stream
-    fireEvent.click(screen.getByRole("button", { name: "选择新建卡片类型" }));
-    fireEvent.click(screen.getByRole("menuitem", { name: /AI 问答/ }));
+    spawnFollowUpFromCard("A", "重置时的在途流问题");
     await waitFor(() => {
       expect(activeSse).not.toBeNull();
     });
@@ -1961,14 +1951,16 @@ describe("PR #6 Round 3 regression suite (5 P1 + 4 P2)", () => {
       activeSse?.pushData({ choices: [{ delta: { content: "重置时的在途流" } }] });
     });
     await waitFor(() => {
-      expect(screen.getByText(/重置时的在途流/)).toBeTruthy();
+      expect(screen.getAllByText(/重置时的在途流/).length).toBeGreaterThan(0);
     });
 
     const streamingNodeId =
       document
-        .querySelector('[data-node-kind="ai_branch"][data-ai-status="streaming"]')
+        .querySelector('[data-node-kind="note"][data-ai-status="streaming"]')
         ?.getAttribute("data-node-id") ?? "";
-    expect(streamingNodeId.startsWith("branch_")).toBe(true);
+    expect(streamingNodeId.startsWith("note_")).toBe(true);
+    // Close UnifiedRightPanel so bottom-right Settings gear button is visible
+    fireEvent.keyDown(window, { key: "Escape" });
 
     // Delay the aborting stream's terminal storage write by 50ms to prove reset awaits abortAllAndWait()
     const eventsOrder: string[] = [];
@@ -2160,8 +2152,7 @@ describe("PR #6 Round 3 regression suite (5 P1 + 4 P2)", () => {
     });
 
     // Start Stream #1 via proxy -> uses tok-v1
-    fireEvent.click(screen.getByRole("button", { name: "选择新建卡片类型" }));
-    fireEvent.click(screen.getByRole("menuitem", { name: /AI 问答/ }));
+    spawnFollowUpFromCard("A", "代理流一测试");
     await waitFor(() => {
       expect(proxyStreams).toHaveLength(1);
     });
@@ -2170,7 +2161,7 @@ describe("PR #6 Round 3 regression suite (5 P1 + 4 P2)", () => {
       proxyStreams[0]?.sse.pushData({ choices: [{ delta: { content: "流一进行中…" } }] });
     });
     await waitFor(() => {
-      expect(screen.getByText(/流一进行中…/)).toBeTruthy();
+      expect(screen.getAllByText(/流一进行中…/).length).toBeGreaterThan(0);
     });
 
     // Trigger a background sync 401 -> clears cross-origin token and enters auth_required
@@ -2208,8 +2199,7 @@ describe("PR #6 Round 3 regression suite (5 P1 + 4 P2)", () => {
     });
 
     // Start Stream #2 -> lazily picks up latest tok-v2 via getAuthToken()!
-    fireEvent.click(screen.getByRole("button", { name: "选择新建卡片类型" }));
-    fireEvent.click(screen.getByRole("menuitem", { name: /AI 问答/ }));
+    spawnFollowUpFromCard("A", "代理流二测试");
     await waitFor(() => {
       expect(proxyStreams).toHaveLength(2);
     });
@@ -2270,8 +2260,7 @@ describe("PR #6 Round 3 regression suite (5 P1 + 4 P2)", () => {
       expect(getActiveModelAttr()).toBe("gpt-4o-mini");
     });
 
-    fireEvent.click(screen.getByRole("button", { name: "选择新建卡片类型" }));
-    fireEvent.click(screen.getByRole("menuitem", { name: /AI 问答/ }));
+    spawnFollowUpFromCard("A", "纯函数并发更新测试");
     await waitFor(() => {
       expect(activeSse).not.toBeNull();
     });
@@ -2408,8 +2397,7 @@ describe("PR #6 Round 3 regression suite (5 P1 + 4 P2)", () => {
       expect(getActiveModelAttr()).toBe("mock-gpt-4o-stream");
     });
 
-    fireEvent.click(screen.getByRole("button", { name: "选择新建卡片类型" }));
-    fireEvent.click(screen.getByRole("menuitem", { name: /AI 问答/ }));
+    spawnFollowUpFromCard("A", "真实 SSE 徽章重载测试");
     await waitFor(() => {
       expect(activeSse).not.toBeNull();
     });

@@ -5,11 +5,11 @@ import {
   isTableData,
   isValidTableJson,
 } from "@adhd-brainstorm/shared";
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { App } from "./App.js";
 import { MemoryStorage } from "./adapters/memoryStorage.js";
-import { AiBranchCard } from "./components/AiBranchCard.js";
+import { NoteCard } from "./components/NoteCard.js";
 import { createDemoDataset } from "./data/demoDataset.js";
 import {
   canvasNodeToSyncInput,
@@ -591,24 +591,29 @@ describe("PR #13 Round 2 Regressions (P0-1..P0-4, P1-1..P1-13 & Core P2s)", () =
       return el as HTMLElement;
     });
 
-    // 1. [P1-4] Double-click blank canvas (default ai_branch) -> type text without submitting -> click blank canvas -> PRESERVED & PERSISTED!
+    // 1. [P1-4] Double-click blank canvas (legacy default ai_branch -> unified note) -> type text without triggering AI -> click blank canvas -> PRESERVED & PERSISTED!
     fireEvent.doubleClick(wsLayer, { clientX: 520, clientY: 320 });
-    const draftInput = await waitFor(() => {
-      const el = document.querySelector<HTMLTextAreaElement>("[data-draft-prompt-input]");
+    const editingCard = await waitFor(() => {
+      const el = document.querySelector<HTMLElement>(
+        '[data-editing="true"][data-node-kind="note"]',
+      );
       expect(el).toBeTruthy();
-      return el as HTMLTextAreaElement;
+      return el as HTMLElement;
     });
-    const draftNodeId = draftInput.getAttribute("data-draft-prompt-input") as string;
+    const draftNodeId = editingCard.getAttribute("data-node-id") as string;
+    const draftInput = within(editingCard).getByRole("textbox", {
+      name: "笔记内容",
+    }) as HTMLTextAreaElement;
     fireEvent.change(draftInput, { target: { value: "还没发出去但不能丢的草稿问题" } });
 
-    // Click away on blank canvas -> exits editing mode, preserves draft card & persists it!
+    // Click away on blank canvas -> exits editing mode, preserves card & persists it!
     fireEvent.pointerDown(wsLayer, { pointerId: 1, button: 0, clientX: 40, clientY: 40 });
     fireEvent.pointerUp(wsLayer, { pointerId: 1, button: 0, clientX: 40, clientY: 40 });
 
     expect(document.querySelector(`[data-node-id="${draftNodeId}"]`)).toBeTruthy();
     await waitFor(async () => {
       const saved = await storage.getEntity("nodes", draftNodeId);
-      expect(saved?.prompt).toBe("还没发出去但不能丢的草稿问题");
+      expect(saved?.title).toBe("还没发出去但不能丢的草稿问题");
     });
 
     // 2. [P1-5 #1] Transient blank Note: typing spaces then deleting back to empty pushes 0 entries to D1 outbox!
@@ -665,7 +670,7 @@ describe("PR #13 Round 2 Regressions (P0-1..P0-4, P1-1..P1-13 & Core P2s)", () =
     expect((await storage2.listEntities("nodes")).length).toBe(nodesCountBefore);
     expect(await storage2.listOutbox()).toHaveLength(0);
 
-    // 3. [P1-5 #2] Deleting an unpersisted transient card via `···` menu -> 0 tombstone, 0 undo pill, 0 outbox!
+    // 3. [P1-5 #2] Clicking blank canvas on an untouched transient card auto-cleans it with 0 tombstone, 0 undo pill, 0 outbox!
     fireEvent.doubleClick(wsLayer2, { clientX: 540, clientY: 360 });
     const transientToDelete = await waitFor(
       () =>
@@ -674,10 +679,8 @@ describe("PR #13 Round 2 Regressions (P0-1..P0-4, P1-1..P1-13 & Core P2s)", () =
         ) as HTMLElement,
     );
     const transientDelId = transientToDelete.getAttribute("data-node-id") as string;
-    fireEvent.click(
-      transientToDelete.querySelector('[aria-label="笔记更多操作"]') as HTMLButtonElement,
-    );
-    fireEvent.click(screen.getByLabelText("删除笔记"));
+    fireEvent.pointerDown(wsLayer2, { button: 0, clientX: 40, clientY: 40, pointerId: 9 });
+    fireEvent.pointerUp(wsLayer2, { button: 0, clientX: 40, clientY: 40, pointerId: 9 });
 
     expect(document.querySelector(`[data-node-id="${transientDelId}"]`)).toBeNull();
     expect(document.querySelector("[data-edge-undo-pill]")).toBeNull();
@@ -711,13 +714,17 @@ describe("PR #13 Round 2 Regressions (P0-1..P0-4, P1-1..P1-13 & Core P2s)", () =
     });
     const wsLayer = document.querySelector<HTMLElement>(".workspace-layer") as HTMLElement;
 
-    // 1. [P1-9] Pressing top drag handle synchronously selects card
+    // 1. [P1-9] Pressing top drag handle synchronously selects card; Escape closes UnifiedRightPanel keeping card selected for keyboard nudging
     const dragHandle = card.querySelector<HTMLElement>(
       '[data-card-drag-handle="true"]',
     ) as HTMLElement;
     fireEvent.pointerDown(dragHandle, { pointerId: 1, button: 0, clientX: 250, clientY: 205 });
     expect(card.classList.contains("is-selected")).toBe(true);
     fireEvent.pointerUp(wsLayer, { pointerId: 1, button: 0, clientX: 250, clientY: 205 });
+    // Close UnifiedRightPanel (Designer §4: arrow keys don't nudge canvas while panel is open)
+    if (document.querySelector('[data-unified-panel="true"]')) {
+      fireEvent.keyDown(window, { key: "Escape" });
+    }
 
     // 2. [P1-6] ArrowRight nudges +8px, Shift+ArrowDown nudges +40px and persists
     fireEvent.keyDown(window, { key: "ArrowRight" });
@@ -756,7 +763,7 @@ describe("PR #13 Round 2 Regressions (P0-1..P0-4, P1-1..P1-13 & Core P2s)", () =
     expect(card.getAttribute("data-editing")).toBe("true");
   });
 
-  it("[P1-8] renders browse-mode AI prompt as plain non-button text for whole-card drag and resets editingPrompt & editingKeyPoints when editing transitions true -> false", () => {
+  it("[P1-8] renders browse-mode legacy ai_branch in unified NoteCard with zero face buttons and cleanly toggles inline editor when editing transitions true -> false", () => {
     const node = createAiBranchNode({
       id: "ai-p1-8",
       workspaceId: "ws-1",
@@ -773,7 +780,6 @@ describe("PR #13 Round 2 Regressions (P0-1..P0-4, P1-1..P1-13 & Core P2s)", () =
 
     const baseProps = {
       node,
-      childCount: 0,
       anchors: [],
       selected: true,
       flashing: false,
@@ -784,38 +790,33 @@ describe("PR #13 Round 2 Regressions (P0-1..P0-4, P1-1..P1-13 & Core P2s)", () =
       onDragStart: vi.fn(),
       onJumpToNode: vi.fn(),
       onHighlightEdge: vi.fn(),
-      onSpawnFollowUps: vi.fn(),
+      onUpdateNote: vi.fn(),
+      onUpdateUserPrompt: vi.fn(),
+      onAskAi: vi.fn(),
       onAbortStream: vi.fn(),
-      onUpdateKeyPoints: vi.fn(),
-      onResendPrompt: vi.fn(),
-      onForkEditedPrompt: vi.fn(),
       onRegisterElement: vi.fn(),
     };
 
-    // Browse mode: NO editable prompt button blocking whole-card drag
-    const { container, rerender } = render(<AiBranchCard {...baseProps} editing={false} />);
-    expect(container.querySelector("button.card__question--editable")).toBeNull();
-    expect(container.querySelector("div.card__question")?.textContent).toBe("浏览态应当可直接拖拽");
-
-    // Edit mode: editable button appears, open BOTH prompt editor and keyPoints editor
-    rerender(<AiBranchCard {...baseProps} editing />);
-    const promptBtn = container.querySelector(
-      "button.card__question--editable",
-    ) as HTMLButtonElement;
-    expect(promptBtn).toBeTruthy();
-    fireEvent.click(promptBtn);
-    expect(container.querySelector('[data-prompt-editor="ai-p1-8"]')).toBeTruthy();
-
-    const editKpBtn = Array.from(container.querySelectorAll("button")).find(
-      (b) => b.textContent?.trim() === "编辑要点",
+    // Browse mode: clean title + keyPoints with NO obsolete face buttons blocking whole-card drag
+    const { container, rerender } = render(<NoteCard {...baseProps} editing={false} />);
+    expect(container.querySelector(".note__face-title")?.textContent).toBe("浏览态应当可直接拖拽");
+    expect(container.querySelector('[data-note-keypoints="true"]')?.textContent).toContain(
+      "要点 1",
     );
-    fireEvent.click(editKpBtn as HTMLButtonElement);
-    expect(container.querySelector(".card__keypoints-editor")).toBeTruthy();
+    expect(container.textContent).not.toContain("编辑要点");
+    expect(container.textContent).not.toContain("展开完整回答");
 
-    // Transition editing true -> false synchronously resets both inline editors!
-    rerender(<AiBranchCard {...baseProps} editing={false} />);
-    expect(container.querySelector('[data-prompt-editor="ai-p1-8"]')).toBeNull();
-    expect(container.querySelector(".card__keypoints-editor")).toBeNull();
+    // Edit mode: mounts unified editor + bottom-right "重新回答" button
+    rerender(<NoteCard {...baseProps} editing />);
+    expect(container.querySelector('[data-unified-md-editor="note"]')).toBeTruthy();
+    expect(container.querySelector('[data-ask-ai-btn="ai-p1-8"]')?.textContent).toContain(
+      "重新回答",
+    );
+
+    // Transition editing true -> false cleanly exits inline editor back to keyPoints face
+    rerender(<NoteCard {...baseProps} editing={false} />);
+    expect(container.querySelector('[data-unified-md-editor="note"]')).toBeNull();
+    expect(container.querySelector('[data-note-keypoints="true"]')).toBeTruthy();
   });
 
   it("[P1-10, P1-11, P2-6] skips StreamCoordinator table write if card converted away from table, strips markdown code fences, preserves original table on parse failure, and always wraps table prompt even when cell contains prompt substring", async () => {
@@ -1055,28 +1056,23 @@ describe("PR #13 Round 2 Regressions (P0-1..P0-4, P1-1..P1-13 & Core P2s)", () =
     });
     const cardB = document.querySelector<HTMLElement>('[data-node-id="note-b-p23"]') as HTMLElement;
 
-    // 1. [P2-2] Open ReadingPanel on ai-code-p22 -> double-clicking decorative .md__code-lang does NOT create a bogus selection
+    // 1. [P2-2] Open UnifiedRightPanel on ai-code-p22 -> double-clicking decorative .md__code-lang does NOT create a bogus selection
     window.getSelection()?.removeAllRanges();
-    fireEvent.click(
-      cardAi.querySelector('[data-reading-toggle="ai-code-p22"]') as HTMLButtonElement,
-    );
+    fireEvent.click(cardAi);
     const codeLang = document.querySelector<HTMLElement>(
-      '[data-reading-panel="true"] .md__code-lang',
+      '[data-unified-panel="true"] .md__code-lang',
     );
     expect(codeLang).toBeTruthy();
     fireEvent.doubleClick(codeLang as HTMLElement);
     expect(window.getSelection()?.toString() ?? "").toBe("");
 
-    // 2. [P2-3] Double-clicking cardAi enters edit mode (mutually exclusive with ReadingPanel),
-    //    then clicking a control button on cardB cleanly exits cardAi editing!
+    // 2. [P2-3] Double-clicking cardAi enters edit mode (UnifiedRightPanel stays open showing live preview),
+    //    then clicking cardB cleanly exits cardAi editing!
     fireEvent.doubleClick(cardAi);
-    expect(document.querySelector('[data-reading-panel="true"]')).toBeNull();
+    expect(document.querySelector('[data-unified-panel="true"]')).toBeTruthy();
     expect(cardAi.getAttribute("data-editing")).toBe("true");
-    const moreBtnB = cardB.querySelector<HTMLButtonElement>(
-      '[aria-label="笔记更多操作"]',
-    ) as HTMLButtonElement;
     fireEvent.pointerDown(cardB);
-    fireEvent.click(moreBtnB);
+    fireEvent.click(cardB);
     expect(cardAi.getAttribute("data-editing")).toBe("false");
     expect(cardB.classList.contains("is-selected")).toBe(true);
   });
@@ -1096,10 +1092,11 @@ describe("PR #13 Round 2 Regressions (P0-1..P0-4, P1-1..P1-13 & Core P2s)", () =
         () => document.querySelector<HTMLElement>(".workspace-layer") as HTMLElement,
       );
       fireEvent.doubleClick(wsLayer, { clientX: 620, clientY: 360 });
+      const expectedKind = kind === "ai_branch" ? "note" : kind;
       const editingCard = await waitFor(
         () =>
           document.querySelector<HTMLElement>(
-            `[data-editing="true"][data-node-kind="${kind}"]`,
+            `[data-editing="true"][data-node-kind="${expectedKind}"]`,
           ) as HTMLElement,
       );
       const spawnedId = editingCard.getAttribute("data-node-id") as string;

@@ -10,8 +10,7 @@ import {
   testModelConnection,
 } from "./adapters/model/testConnection.js";
 import { ModelSettingsContent } from "./components/ModelDrawer.js";
-import { ReadingPanel } from "./components/ReadingPanel.js";
-import { RightInspectorSidebar } from "./components/RightInspectorSidebar.js";
+import { UnifiedRightPanel } from "./components/UnifiedRightPanel.js";
 
 function createOfflineFetch(): typeof fetch {
   return vi.fn(async () => {
@@ -268,100 +267,9 @@ describe("ADHD-Brainstorm PR #22 (v0.3.2) Round 3 — Security P1 + 5 P2 Regress
   });
 
   // =========================================================================
-  // [P2-3] Disable "在阅读侧栏中打开" for draft AI card & guard handleOpenReadingPanel after exitEditingNode()
+  // [P2-3] UnifiedRightPanel guards against auto-deleted transient blank cards on card switch
   // =========================================================================
-  it("[P2-3] disables '在阅读侧栏中打开' in RightInspectorSidebar for draft AI cards and guards handleOpenReadingPanel against auto-deleted transient blank cards", async () => {
-    const draftNode = createAiBranchNode({
-      id: "ai-draft-1",
-      workspaceId: "ws-0",
-      x: 0,
-      y: 0,
-      prompt: "",
-      content: "",
-      aiMeta: {
-        providerId: "p-1",
-        model: "gpt-4o-mini",
-        status: "draft",
-      },
-    });
-    const completedNode = createAiBranchNode({
-      id: "ai-done-1",
-      workspaceId: "ws-0",
-      x: 0,
-      y: 0,
-      prompt: "测试提问",
-      content: "完整回答正文",
-      aiMeta: {
-        providerId: "p-1",
-        model: "gpt-4o-mini",
-        status: "completed",
-      },
-    });
-
-    const onOpenReading = vi.fn();
-    const { rerender, unmount } = render(
-      <RightInspectorSidebar
-        node={draftNode}
-        availableModels={[]}
-        tableStreaming={false}
-        tableAiError={null}
-        activeTableCell={null}
-        lossyConversionHint={false}
-        onConvertKind={() => {}}
-        onToggleRoot={() => {}}
-        onSwitchAiModel={() => {}}
-        onRetryAi={() => {}}
-        onResendAi={() => {}}
-        onForkAi={() => {}}
-        onOpenReading={onOpenReading}
-        onUpdateTable={() => {}}
-        onGenerateTableWithAi={() => {}}
-        onAbortTableStream={() => {}}
-        onUpdateTimelineRange={() => {}}
-        onUpdateTimelineLane={() => {}}
-        onAddTimelineTask={() => {}}
-        onDeleteNode={() => {}}
-      />,
-    );
-
-    const draftBtn = screen.getByRole("button", { name: "在阅读侧栏中打开" }) as HTMLButtonElement;
-    expect(draftBtn.disabled).toBe(true);
-    fireEvent.click(draftBtn);
-    expect(onOpenReading).not.toHaveBeenCalled();
-
-    rerender(
-      <RightInspectorSidebar
-        node={completedNode}
-        availableModels={[]}
-        tableStreaming={false}
-        tableAiError={null}
-        activeTableCell={null}
-        lossyConversionHint={false}
-        onConvertKind={() => {}}
-        onToggleRoot={() => {}}
-        onSwitchAiModel={() => {}}
-        onRetryAi={() => {}}
-        onResendAi={() => {}}
-        onForkAi={() => {}}
-        onOpenReading={onOpenReading}
-        onUpdateTable={() => {}}
-        onGenerateTableWithAi={() => {}}
-        onAbortTableStream={() => {}}
-        onUpdateTimelineRange={() => {}}
-        onUpdateTimelineLane={() => {}}
-        onAddTimelineTask={() => {}}
-        onDeleteNode={() => {}}
-      />,
-    );
-    const doneBtn = screen.getByRole("button", { name: "在阅读侧栏中打开" }) as HTMLButtonElement;
-    expect(doneBtn.disabled).toBe(false);
-    fireEvent.click(doneBtn);
-    expect(onOpenReading).toHaveBeenCalledWith("ai-done-1");
-    unmount();
-
-    // Integration: Create transient blank draft AI card via canvas double-click -> inspector opens with disabled button.
-    // Even if onOpenReading is triggered for that transient blank node, exitEditingNode() auto-deletes it and
-    // handleOpenReadingPanel MUST NOT open ReadingPanel or corrupt readingNodeIdRef with a deleted node ID.
+  it("[P2-3] auto-deletes transient blank cards cleanly and switches UnifiedRightPanel to clicked card without corrupting state", async () => {
     const storage = new MemoryStorage();
     render(
       <App storage={storage} initialWorkspaceId="ws-hub-0" fetchImpl={createOfflineFetch()} />,
@@ -376,107 +284,105 @@ describe("ADHD-Brainstorm PR #22 (v0.3.2) Round 3 — Security P1 + 5 P2 Regress
 
     fireEvent.doubleClick(stage, { clientX: 420, clientY: 320 });
 
-    const inspector = await waitFor(() => {
-      const el = document.querySelector<HTMLElement>('[data-right-inspector="true"]');
+    const transientCard = await waitFor(() => {
+      const el = document.querySelector<HTMLElement>('.card[data-editing="true"]');
       expect(el).toBeTruthy();
       return el as HTMLElement;
     });
-    const transientNodeId = inspector.getAttribute("data-inspector-node-id");
+    const transientNodeId = transientCard.getAttribute("data-node-id");
     expect(transientNodeId).toBeTruthy();
 
-    // Switch default blank note to ai_branch draft if needed
-    const aiKindBtn = inspector.querySelector<HTMLButtonElement>(
-      '[data-inspector-kind="ai_branch"]',
-    ) as HTMLButtonElement;
-    if (aiKindBtn && aiKindBtn.getAttribute("aria-pressed") !== "true") {
-      fireEvent.click(aiKindBtn);
-    }
-
-    const openReadingBtn = await waitFor(() => {
-      const btn = screen.getByRole("button", { name: "在阅读侧栏中打开" }) as HTMLButtonElement;
-      expect(btn.disabled).toBe(true);
-      return btn;
-    });
-
-    // Clicking the disabled button MUST NOT open ReadingPanel or delete the draft card prematurely
-    fireEvent.click(openReadingBtn);
-    expect(document.querySelector('[data-reading-panel="true"]')).toBeNull();
-
-    // Opening ReadingPanel on an existing card exits editing, auto-deletes the transient blank card,
-    // verifies the target still exists, and opens ReadingPanel cleanly on "A"
-    const toggleA = document.querySelector<HTMLButtonElement>(
-      '[data-reading-toggle="A"]',
-    ) as HTMLButtonElement;
-    expect(toggleA).toBeTruthy();
-    fireEvent.click(toggleA);
+    // Clicking existing card A exits editing, auto-deletes the transient blank card, and opens UnifiedRightPanel cleanly on A
+    const cardA = document.querySelector<HTMLElement>('[data-node-id="A"]') as HTMLElement;
+    fireEvent.click(cardA);
     await waitFor(() => {
       expect(document.querySelector(`[data-node-id="${transientNodeId}"]`)).toBeNull();
       expect(
         document
-          .querySelector<HTMLElement>('[data-reading-panel="true"]')
-          ?.getAttribute("data-reading-node-id"),
-      ).toBe("A");
-    });
-
-    // Double-clicking completed card "A" opens inspector with enabled "在阅读侧栏中打开" button
-    const cardA = document.querySelector<HTMLElement>('[data-node-id="A"]') as HTMLElement;
-    fireEvent.doubleClick(cardA);
-    const enabledOpenBtn = await waitFor(() => {
-      const btn = screen.getByRole("button", { name: "在阅读侧栏中打开" }) as HTMLButtonElement;
-      expect(btn.disabled).toBe(false);
-      return btn;
-    });
-    fireEvent.click(enabledOpenBtn);
-    await waitFor(() => {
-      expect(
-        document
-          .querySelector<HTMLElement>('[data-reading-panel="true"]')
-          ?.getAttribute("data-reading-node-id"),
+          .querySelector<HTMLElement>('[data-unified-panel="true"]')
+          ?.getAttribute("data-panel-node-id"),
       ).toBe("A");
     });
   });
 
   // =========================================================================
-  // [P2-4] ReadingPanel disables bottom follow-up input & send button for draft AI card
+  // [P2-4] UnifiedRightPanel disables follow-up send while streaming (while keeping draft editable)
   // =========================================================================
-  it("[P2-4] disables bottom follow-up input and send button when ReadingPanel displays a draft ai_branch node", () => {
+  it("[P2-4] disables follow-up send button while streaming in UnifiedRightPanel", () => {
     const onSubmitFollowUp = vi.fn();
-    const draftNode = createAiBranchNode({
-      id: "ai-draft-rp",
+    const streamingNode = createAiBranchNode({
+      id: "ai-streaming-rp",
       workspaceId: "ws-0",
       x: 0,
       y: 0,
-      prompt: "",
-      content: "",
+      prompt: "正在生成的问题",
+      content: "生成中…",
       aiMeta: {
         providerId: "p-1",
         model: "gpt-4o-mini",
-        status: "draft",
+        status: "streaming",
       },
     });
 
     render(
-      <ReadingPanel
-        node={draftNode}
+      <UnifiedRightPanel
+        node={streamingNode}
+        activeTab="detail"
+        detailEditing="none"
+        canvasEditingThisNode={false}
         anchors={[]}
+        contextCrossLinkNodes={[]}
+        availableModels={[]}
+        activeTableCell={null}
+        tableStreaming={false}
+        tableAiError={null}
+        lossyConversionHint={false}
+        hasPreviousAiVersion={false}
+        onSelectTab={() => {}}
+        onChangeDetailEditing={() => {}}
+        onSwitchFromCanvasToPanelEdit={() => {}}
         onClose={() => {}}
         onLocateCard={() => {}}
-        onEnterEdit={() => {}}
+        onEnterCanvasEdit={() => {}}
         onToggleRoot={() => {}}
-        onDeleteNode={() => {}}
+        onConvertKind={() => {}}
+        onSwitchAiModel={() => {}}
+        onUpdateNote={() => {}}
+        onUpdateUserPrompt={() => {}}
+        onUpdateAiAnswer={() => {}}
+        onUpdateKeyPoints={() => {}}
+        onExtractKeyPoints={() => {}}
+        onAskAi={() => {}}
+        onAbortStream={() => {}}
+        onRetryAi={() => {}}
+        onForkWithModel={() => {}}
+        onRestorePreviousAiVersion={() => {}}
+        onDeleteAiAnswer={() => {}}
+        onSubmitFollowUp={onSubmitFollowUp}
+        onUpdateTable={() => {}}
+        onGenerateTableWithAi={() => {}}
+        onAbortTableStream={() => {}}
+        onUpdateTimelineHeader={() => {}}
+        onUpdateTimelineRange={() => {}}
+        onUpdateTimelineLane={() => {}}
+        onToggleTaskStatus={() => {}}
+        onAddTimelineTask={() => {}}
         onJumpToNode={() => {}}
         onHighlightEdge={() => {}}
-        onSubmitFollowUp={onSubmitFollowUp}
+        onDeleteNode={() => {}}
       />,
     );
 
-    const input = screen.getByLabelText("追问输入框") as HTMLInputElement;
-    const sendBtn = screen.getByRole("button", { name: "发送追问" }) as HTMLButtonElement;
+    const input = screen.getByLabelText("追问输入框") as HTMLTextAreaElement;
+    const sendBtn = document.querySelector<HTMLButtonElement>(
+      '[data-followup-send-btn="true"]',
+    ) as HTMLButtonElement;
 
-    expect(input.disabled).toBe(true);
     expect(sendBtn.disabled).toBe(true);
+    expect(sendBtn.textContent).toContain("生成中");
 
-    fireEvent.change(input, { target: { value: "不应该能发送" } });
+    fireEvent.change(input, { target: { value: "草稿内容可以输入但不能发送" } });
+    expect(input.value).toBe("草稿内容可以输入但不能发送");
     fireEvent.keyDown(input, { key: "Enter", metaKey: true });
     fireEvent.click(sendBtn);
     expect(onSubmitFollowUp).not.toHaveBeenCalled();
@@ -485,26 +391,26 @@ describe("ADHD-Brainstorm PR #22 (v0.3.2) Round 3 — Security P1 + 5 P2 Regress
   // =========================================================================
   // [P2-5] evaluateSelection requires range rect to intersect [data-reading-scroll-body] viewport
   // =========================================================================
-  it("[P2-5] prevents an out-of-view scrolled ReadingPanel selection from re-popping SelectionFloatingBar when clicking a header button", async () => {
+  it("[P2-5] prevents an out-of-view scrolled UnifiedRightPanel selection from re-popping SelectionFloatingBar when clicking a header button", async () => {
     const storage = new MemoryStorage();
     render(
       <App storage={storage} initialWorkspaceId="ws-hub-0" fetchImpl={createOfflineFetch()} />,
     );
 
-    const openBtn = await waitFor(() => {
-      const btn = document.querySelector<HTMLButtonElement>('[data-reading-toggle="A"]');
-      expect(btn).toBeTruthy();
-      return btn as HTMLButtonElement;
+    const cardA = await waitFor(() => {
+      const el = document.querySelector<HTMLElement>('[data-node-id="A"]');
+      expect(el).toBeTruthy();
+      return el as HTMLElement;
     });
-    fireEvent.click(openBtn);
+    fireEvent.click(cardA);
 
-    const readingPanel = await waitFor(() => {
-      const el = document.querySelector<HTMLElement>('[data-reading-panel="true"]');
+    const panel = await waitFor(() => {
+      const el = document.querySelector<HTMLElement>('[data-unified-panel="true"]');
       expect(el).toBeTruthy();
       return el as HTMLElement;
     });
 
-    const scrollBody = readingPanel.querySelector<HTMLElement>(
+    const scrollBody = panel.querySelector<HTMLElement>(
       '[data-reading-scroll-body="true"]',
     ) as HTMLElement;
     expect(scrollBody).toBeTruthy();
@@ -512,7 +418,7 @@ describe("ADHD-Brainstorm PR #22 (v0.3.2) Round 3 — Security P1 + 5 P2 Regress
     // Give the scroll container realistic measured viewport bounds (64px below header to 640px)
     vi.spyOn(scrollBody, "getBoundingClientRect").mockReturnValue(makeRect(64, 640, 600, 1120));
 
-    const paragraph = readingPanel.querySelector<HTMLElement>(
+    const paragraph = panel.querySelector<HTMLElement>(
       '[data-reading-body="true"] p',
     ) as HTMLElement;
     expect(paragraph).toBeTruthy();
