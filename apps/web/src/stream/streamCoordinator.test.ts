@@ -1698,11 +1698,16 @@ describe("StreamCoordinator concurrent orchestration", () => {
     expect(savedPreservedMeta.keyPointsSource).toBe("manual");
   });
 
-  it("[PR14 R2 P1-4] refuses non-table AI stream write-back (checkpoint, abort, completion) if node was converted to table or timeline_task", async () => {
+  it("[PR14 R2 P1-4] refuses AI stream write-back (checkpoint, abort, completion) if node was concurrently converted to another kind (note, table, or timeline_task)", async () => {
     const storage = new MemoryStorage({ clientId: "sc-p14-kind-guard" });
     await storage.putEntity(
       "provider_profiles",
       makeProfile("p-p14", "openai_compat", "gpt-4o-mini"),
+      { skipOutbox: true },
+    );
+    await storage.putEntity(
+      "nodes",
+      makeNode("n-to-note", { prompt: "原始笔记问答", content: "初始0" }),
       { skipOutbox: true },
     );
     await storage.putEntity(
@@ -1716,8 +1721,10 @@ describe("StreamCoordinator concurrent orchestration", () => {
       { skipOutbox: true },
     );
 
+    const noteGate = new Deferred<void>();
     const tableGate = new Deferred<void>();
     const tlGate = new Deferred<void>();
+    const noteDeltaSent = new Deferred<void>();
     const tableDeltaSent = new Deferred<void>();
     const tlDeltaSent = new Deferred<void>();
 
@@ -1726,6 +1733,13 @@ describe("StreamCoordinator concurrent orchestration", () => {
       requiresDesktop: false,
       async *stream(req) {
         yield { type: "start", model: req.model, startedAt: 1000 };
+        if (req.nodeId === "n-to-note") {
+          yield { type: "delta", text: "STALE_AI_DELTA_FOR_NOTE" };
+          noteDeltaSent.resolve();
+          await noteGate.promise;
+          yield { type: "done", finishReason: "stop" };
+          return;
+        }
         if (req.nodeId === "n-to-table") {
           yield { type: "delta", text: "STALE_AI_DELTA_FOR_TABLE" };
           tableDeltaSent.resolve();
@@ -1746,6 +1760,41 @@ describe("StreamCoordinator concurrent orchestration", () => {
       checkpointIntervalMs: 10,
     });
 
+    // 1. ai_branch -> note concurrent conversion must reject checkpoint & completion write-back!
+    const hNote = await coordinator.startBranchStream({
+      nodeId: "n-to-note",
+      profileId: "p-p14",
+    });
+    await noteDeltaSent.promise;
+
+    const curNote = await storage.getEntity("nodes", "n-to-note");
+    expect(curNote).toBeTruthy();
+    if (curNote) {
+      await storage.putEntity(
+        "nodes",
+        {
+          ...curNote,
+          kind: "note",
+          title: "用户笔记标题",
+          content: "用户已转换后的干净笔记内容",
+          ai_meta_json: null,
+        },
+        { skipOutbox: true },
+      );
+    }
+
+    await new Promise((r) => setTimeout(r, 30));
+    noteGate.resolve();
+    await hNote.done;
+
+    const afterNote = await storage.getEntity("nodes", "n-to-note");
+    expect(afterNote?.kind).toBe("note");
+    expect(afterNote?.content).toBe("用户已转换后的干净笔记内容");
+    expect(afterNote?.content).not.toContain("STALE_AI_DELTA_FOR_NOTE");
+    expect(afterNote?.ai_meta_json).toBeNull();
+    expect(await storage.countOutbox()).toBe(0);
+
+    // 2. ai_branch -> table concurrent conversion
     const hTable = await coordinator.startBranchStream({
       nodeId: "n-to-table",
       profileId: "p-p14",
@@ -1763,6 +1812,7 @@ describe("StreamCoordinator concurrent orchestration", () => {
           kind: "table",
           title: "用户表格标题",
           content: "| 列 | 值 |\n| --- | --- |\n| A | 1 |",
+          ai_meta_json: null,
         },
         { skipOutbox: true },
       );
@@ -1777,8 +1827,10 @@ describe("StreamCoordinator concurrent orchestration", () => {
     expect(afterTable?.kind).toBe("table");
     expect(afterTable?.content).toBe("| 列 | 值 |\n| --- | --- |\n| A | 1 |");
     expect(afterTable?.content).not.toContain("STALE_AI_DELTA_FOR_TABLE");
+    expect(afterTable?.ai_meta_json).toBeNull();
+    expect(await storage.countOutbox()).toBe(0);
 
-    // Repeat for conversion to `timeline_task` with stream abort
+    // 3. Repeat for conversion to `timeline_task` with stream abort
     const hTl = await coordinator.startBranchStream({
       nodeId: "n-to-tl",
       profileId: "p-p14",
@@ -1795,6 +1847,7 @@ describe("StreamCoordinator concurrent orchestration", () => {
           kind: "timeline_task",
           title: "时间线卡片",
           content: "转换后时间线原内容",
+          ai_meta_json: null,
         },
         { skipOutbox: true },
       );
@@ -1808,6 +1861,8 @@ describe("StreamCoordinator concurrent orchestration", () => {
     expect(afterTl?.kind).toBe("timeline_task");
     expect(afterTl?.content).toBe("转换后时间线原内容");
     expect(afterTl?.content).not.toContain("STALE_AI_DELTA_FOR_TIMELINE");
+    expect(afterTl?.ai_meta_json).toBeNull();
+    expect(await storage.countOutbox()).toBe(0);
   });
 
   it("[PR14 R3 P2-4] #finalizeStartingAbort unconditionally re-reads storage even when queuedWritten is false so concurrent conversion/deletion is never overwritten", async () => {
@@ -1878,6 +1933,135 @@ describe("StreamCoordinator concurrent orchestration", () => {
     expect(finalNode?.kind).toBe("note");
     expect(finalNode?.title).toBe("已转换为笔记");
     expect(finalNode?.content).toBe("用户新编辑的笔记内容");
+    expect(finalNode?.ai_meta_json).toBeNull();
+    expect(await storage.countOutbox()).toBe(0);
+  });
+
+  it("[PR23 R2 P1-1] rejects non-streamable node kinds (timeline_task) at startBranchStream entry without modifying storage or outbox", async () => {
+    const storage = new MemoryStorage({ clientId: "client-reject-timeline" });
+    await storage.putEntity("provider_profiles", makeProfile("p-tl", "openai_compat", "gpt-4o"), {
+      skipOutbox: true,
+    });
+    const originalTimelineJson = JSON.stringify({
+      lane: "冲刺",
+      items: [
+        {
+          id: "t1",
+          title: "保持不变",
+          status: "todo",
+          priority: "high",
+          startRatio: 0,
+          endRatio: 0.5,
+        },
+      ],
+    });
+    await storage.putEntity(
+      "nodes",
+      makeNode("n-timeline-reject", {
+        kind: "timeline_task",
+        title: "时间线任务卡",
+        prompt: "即便有 prompt 也不应允许流式写入",
+        content: "原始时间线说明内容",
+        timeline_json: originalTimelineJson,
+        ai_meta_json: null,
+      }),
+      { skipOutbox: true },
+    );
+    const beforeNode = await storage.getEntity("nodes", "n-timeline-reject");
+
+    const adapter: ModelAdapter = {
+      kind: "openai_compat",
+      requiresDesktop: false,
+      async *stream(): AsyncIterable<StreamChunk> {
+        yield { type: "done", finishReason: "stop" };
+      },
+    };
+    const coordinator = new StreamCoordinator({
+      storage,
+      adapters: new Map([["openai_compat", adapter]]),
+    });
+
+    await expect(
+      coordinator.startBranchStream({
+        nodeId: "n-timeline-reject",
+        profileId: "p-tl",
+      }),
+    ).rejects.toThrow(RangeError);
+
+    expect(coordinator.getNodeStatus("n-timeline-reject")).toBeNull();
+    expect(await storage.countOutbox()).toBe(0);
+    const afterNode = await storage.getEntity("nodes", "n-timeline-reject");
+    expect(afterNode).toEqual(beforeNode);
+  });
+
+  it("[PR23 R2 P2-1] preserves handwritten note content when aborted while queued (#finalizeQueuedAbort)", async () => {
+    const storage = new MemoryStorage({ clientId: "client-queued-abort-preserve" });
+    await storage.putEntity("provider_profiles", makeProfile("p-qa", "openai_compat", "gpt-4o"), {
+      skipOutbox: true,
+    });
+    await storage.putEntity(
+      "nodes",
+      makeNode("n-blocker", { kind: "note", prompt: "占用唯一并发槽", content: "阻塞节点" }),
+      { skipOutbox: true },
+    );
+    await storage.putEntity(
+      "nodes",
+      makeNode("n-queued-note", {
+        kind: "note",
+        title: "手写灵感卡",
+        prompt: "",
+        content: "用户精心写下的原始手写正文，排队取消后绝不能清空！",
+      }),
+      { skipOutbox: true },
+    );
+
+    const blockerStarted = new Deferred<void>();
+    const blockerGate = new Deferred<void>();
+    const adapter: ModelAdapter = {
+      kind: "openai_compat",
+      requiresDesktop: false,
+      async *stream(req): AsyncIterable<StreamChunk> {
+        yield { type: "start", model: req.model, startedAt: 1000 };
+        blockerStarted.resolve();
+        await blockerGate.promise;
+        yield { type: "done", finishReason: "stop" };
+      },
+    };
+
+    const coordinator = new StreamCoordinator({
+      storage,
+      adapters: new Map([["openai_compat", adapter]]),
+      maxConcurrent: 1,
+    });
+
+    // Occupy the single concurrency slot with n-blocker
+    const blockerHandle = await coordinator.startBranchStream({
+      nodeId: "n-blocker",
+      profileId: "p-qa",
+    });
+    await blockerStarted.promise;
+
+    // Queue handwritten note node behind n-blocker, then abort it while still queued
+    const queuedHandle = await coordinator.startBranchStream({
+      nodeId: "n-queued-note",
+      profileId: "p-qa",
+    });
+    expect(coordinator.getNodeStatus("n-queued-note")).toBe("queued");
+
+    expect(coordinator.abort("n-queued-note")).toBe(true);
+    const queuedResult = await queuedHandle.done;
+
+    expect(queuedResult.status).toBe("aborted");
+    expect(queuedResult.streamMode).toBe("note");
+    expect(queuedResult.content).toBe("用户精心写下的原始手写正文，排队取消后绝不能清空！");
+
+    const savedNote = await storage.getEntity("nodes", "n-queued-note");
+    expect(savedNote?.kind).toBe("note");
+    expect(savedNote?.content).toBe("用户精心写下的原始手写正文，排队取消后绝不能清空！");
+    expect(parseStoredAiNodeMeta(savedNote?.ai_meta_json ?? null).status).toBe("aborted");
+
+    blockerGate.resolve();
+    await blockerHandle.done;
   });
 
   it("supports v0.4 in-place streaming on note nodes with Plan-A keyPoints, 1s skipOutbox checkpoints, preserved handwritten prompt, 1-hop cross_link context, and legacy ai_branch retry compat", async () => {

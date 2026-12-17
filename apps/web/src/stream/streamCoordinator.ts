@@ -205,6 +205,7 @@ interface InternalJob {
   readonly manualKeyPoints: string[] | null;
   readonly isTableNode: boolean;
   readonly streamMode: StreamMode;
+  readonly initialContent: string;
   status: "queued" | "streaming" | "completed" | "aborted" | "error";
   content: string;
   thinking: string;
@@ -378,6 +379,11 @@ export class StreamCoordinator {
         if (!node || node.deleted_at !== null) {
           throw new RangeError(`Node "${input.nodeId}" was not found or is deleted.`);
         }
+        if (node.kind !== "table" && !isNoteLikeKind(node.kind)) {
+          throw new RangeError(
+            `Node "${input.nodeId}" has kind "${node.kind}" which does not support AI streaming.`,
+          );
+        }
 
         const explicitPrompt = input.prompt?.trim() ?? "";
         const storedPrompt = node.prompt.trim();
@@ -480,6 +486,7 @@ export class StreamCoordinator {
           manualKeyPoints,
           isTableNode,
           streamMode,
+          initialContent: node.content,
           status: "queued",
           content: "",
           thinking: "",
@@ -850,13 +857,15 @@ export class StreamCoordinator {
         ? [...initialMeta.keyPoints]
         : null;
 
+    const isStreamableKind = node !== null && (node.kind === "table" || isNoteLikeKind(node.kind));
     const streamMode: StreamMode = resolveStreamMode(node?.kind);
     try {
       const latestNode = await this.#storage.getEntity("nodes", input.nodeId);
       if (
+        isStreamableKind &&
         latestNode &&
         latestNode.deleted_at === null &&
-        (streamMode === "table" ? latestNode.kind === "table" : isNoteLikeKind(latestNode.kind))
+        latestNode.kind === streamMode
       ) {
         const meta = parseStoredAiNodeMeta(latestNode.ai_meta_json);
         if (meta.keyPointsSource === "manual" && Array.isArray(meta.keyPoints)) {
@@ -942,14 +951,12 @@ export class StreamCoordinator {
     const nowMs = this.#now();
     const terminalTimestampLabel = formatClockLabel(nowMs);
     const streamMode: StreamMode = job.streamMode;
+    let restoredContent = job.initialContent;
 
     try {
       const latestNode = await this.#storage.getEntity("nodes", job.input.nodeId);
-      if (
-        latestNode &&
-        latestNode.deleted_at === null &&
-        (job.isTableNode ? latestNode.kind === "table" : isNoteLikeKind(latestNode.kind))
-      ) {
+      if (latestNode && latestNode.deleted_at === null && latestNode.kind === job.streamMode) {
+        restoredContent = job.isTableNode ? latestNode.content : job.initialContent;
         const finalMeta: StoredAiNodeMeta = {
           providerId: job.profile.id,
           model: job.model,
@@ -964,7 +971,7 @@ export class StreamCoordinator {
           {
             ...latestNode,
             prompt: job.prompt,
-            content: job.isTableNode ? latestNode.content : job.content,
+            content: restoredContent,
             ai_meta_json: JSON.stringify(finalMeta),
           },
           { skipOutbox, now: nowMs },
@@ -983,7 +990,7 @@ export class StreamCoordinator {
         nodeId: job.input.nodeId,
         streamMode,
         status: "aborted",
-        content: job.content,
+        content: restoredContent,
         thinking: job.thinking,
         ...(job.manualKeyPoints !== null
           ? { keyPoints: [...job.manualKeyPoints], keyPointsSource: "manual" as const }
@@ -1056,7 +1063,7 @@ export class StreamCoordinator {
       !latestNode ||
       latestNode.deleted_at !== null ||
       job.status !== "streaming" ||
-      !(job.isTableNode ? latestNode.kind === "table" : isNoteLikeKind(latestNode.kind))
+      latestNode.kind !== job.streamMode
     ) {
       return;
     }
@@ -1453,11 +1460,7 @@ export class StreamCoordinator {
       this.#clearCheckpointTimer(job);
 
       const latestNode = await this.#storage.getEntity("nodes", job.input.nodeId);
-      if (
-        latestNode &&
-        latestNode.deleted_at === null &&
-        (job.isTableNode ? latestNode.kind === "table" : isNoteLikeKind(latestNode.kind))
-      ) {
+      if (latestNode && latestNode.deleted_at === null && latestNode.kind === job.streamMode) {
         terminalNowMs = this.#now();
         terminalTimestampLabel =
           terminalStatus === "error" ? "出错" : formatClockLabel(terminalNowMs);

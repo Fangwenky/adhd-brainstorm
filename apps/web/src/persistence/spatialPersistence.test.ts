@@ -1095,7 +1095,7 @@ describe("spatialPersistence demo seed LWW, insert-if-absent, tombstone safety, 
     });
 
     const readWs = await storage.getEntity("workspaces", "ws-legacy-v01");
-    expect(readWs?.default_card_kind).toBe("ai_branch");
+    expect(readWs?.default_card_kind).toBe("note");
     const readNode = await storage.getEntity("nodes", "node-legacy-v01");
     expect(readNode?.is_root).toBe(0);
     expect(readNode?.table_json).toBeNull();
@@ -1154,7 +1154,7 @@ describe("spatialPersistence demo seed LWW, insert-if-absent, tombstone safety, 
 
     const hydrated = await loadSpatialStateFromStorage(storage);
     const loadedLegacyWs = hydrated.workspaces.find((w) => w.id === "ws-legacy-v01");
-    expect(loadedLegacyWs?.defaultCardKind).toBe("ai_branch");
+    expect(loadedLegacyWs?.defaultCardKind).toBe("note");
     const loadedV02Ws = hydrated.workspaces.find((w) => w.id === "ws-v02");
     expect(loadedV02Ws?.defaultCardKind).toBe("table");
 
@@ -1328,12 +1328,12 @@ describe("spatialPersistence demo seed LWW, insert-if-absent, tombstone safety, 
     expect(readwriteTxCount).toBe(0);
     expect(entityPutCount).toBe(0);
     expect(await idbStorage.countOutbox()).toBe(0);
-    expect(wsRead?.default_card_kind).toBe("ai_branch");
+    expect(wsRead?.default_card_kind).toBe("note");
     expect(wsRead?.updated_at).toBe(bareV01WsUpdatedAt);
     expect(nodeRead?.is_root).toBe(0);
     expect(nodeRead?.table_json).toBeNull();
     expect(nodeRead?.updated_at).toBe(bareV01NodeUpdatedAt);
-    expect(hydratedV01.workspaces[0]?.defaultCardKind).toBe("ai_branch");
+    expect(hydratedV01.workspaces[0]?.defaultCardKind).toBe("note");
     expect(hydratedV01.workspaceContent["ws-bare-v01"]?.nodes[0]?.isRoot).toBe(false);
     // Underlying raw IDB row updated_at was NEVER modified!
     expect(stores.get("workspaces")?.rows.get("ws-bare-v01")?.updated_at).toBe(bareV01WsUpdatedAt);
@@ -1499,6 +1499,69 @@ describe("spatialPersistence demo seed LWW, insert-if-absent, tombstone safety, 
       0,
     );
     expect(wsFromMissingKind.defaultCardKind).toBe("note");
+
+    // prepareLocalEntityWrite defaults missing default_card_kind to "note" on new writes,
+    // while preserving explicit legacy "ai_branch" records untouched!
+    const preparedNewWs = prepareLocalEntityWrite(
+      "workspaces",
+      {
+        id: "ws-prep-default",
+        title: "缺省写入画布",
+        summary: "",
+        x: 0,
+        y: 0,
+        theme_token: "paper",
+        pinned: 0,
+        viewport_json: '{"x":0,"y":0,"zoom":1}',
+      },
+      undefined,
+      undefined,
+      "c1",
+      10_000,
+      false,
+    );
+    expect(preparedNewWs.record.default_card_kind).toBe("note");
+
+    const legacyAiWsRecord: SyncWorkspaceRecord = {
+      id: "ws-legacy-explicit-ai",
+      title: "历史 AI 画布",
+      summary: "",
+      x: 0,
+      y: 0,
+      theme_token: "paper",
+      pinned: 0,
+      default_card_kind: "ai_branch",
+      viewport_json: '{"x":0,"y":0,"zoom":1}',
+      created_at: 1000,
+      updated_at: 1000,
+      deleted_at: null,
+      client_rev: 1,
+      client_id: "c1",
+      seq: 1,
+    };
+    await storage.applyRemoteChanges({ workspaces: [legacyAiWsRecord] });
+    const readLegacyAiWs = await storage.getEntity("workspaces", "ws-legacy-explicit-ai");
+    expect(readLegacyAiWs?.default_card_kind).toBe("ai_branch");
+
+    const preparedUpdateLegacyWs = prepareLocalEntityWrite(
+      "workspaces",
+      {
+        id: "ws-legacy-explicit-ai",
+        title: "重命名历史 AI 画布",
+        summary: "",
+        x: 0,
+        y: 0,
+        theme_token: "paper",
+        pinned: 0,
+        viewport_json: '{"x":0,"y":0,"zoom":1}',
+      },
+      legacyAiWsRecord,
+      undefined,
+      "c1",
+      11_000,
+      false,
+    );
+    expect(preparedUpdateLegacyWs.record.default_card_kind).toBe("ai_branch");
 
     // localPreferences defaults to "note" and normalizes stored legacy "ai_branch" -> "note"
     expect(DEFAULT_LOCAL_PREFERENCES.defaultNewWorkspaceCardKind).toBe("note");

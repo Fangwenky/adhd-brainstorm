@@ -531,9 +531,7 @@ export function normalizeSyncEntityRecord<E extends SyncEntityName>(
     const ws = record as SyncWorkspaceRecord;
     return {
       ...ws,
-      default_card_kind: isCanvasNodeKind(ws.default_card_kind)
-        ? ws.default_card_kind
-        : "ai_branch",
+      default_card_kind: isCanvasNodeKind(ws.default_card_kind) ? ws.default_card_kind : "note",
     } as SyncEntityRecordMap[E];
   }
   if (entity === "nodes") {
@@ -623,8 +621,8 @@ export function prepareLocalEntityWrite<E extends SyncEntityName>(
             "default_card_kind" in input && isCanvasNodeKind(input.default_card_kind)
               ? input.default_card_kind
               : isCanvasNodeKind((existing as SyncWorkspaceRecord | undefined)?.default_card_kind)
-                ? ((existing as SyncWorkspaceRecord).default_card_kind ?? "ai_branch")
-                : "ai_branch",
+                ? ((existing as SyncWorkspaceRecord).default_card_kind ?? "note")
+                : "note",
         }
       : {}),
     ...(entity === "nodes"

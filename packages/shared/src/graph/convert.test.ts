@@ -891,4 +891,37 @@ describe("lossless 4-kind card conversion & GFM pipe-table serialization", () =>
     expect(normalizedLegacyTarget.prompt).toBe(legacyAi.prompt);
     expect(normalizedLegacyTarget.aiMeta).toEqual(legacyAi.aiMeta);
   });
+
+  it("[PR23 R2 P2-3] preserves and normalizes aiMeta in same-kind convertNodeKind(streamingTableNode, 'table')", () => {
+    const streamingTableNode = createTableNode({
+      id: "table-streaming-noop",
+      workspaceId: "ws-1",
+      title: "流式表格卡",
+      prompt: "对比三种方案",
+      aiMeta: {
+        providerId: "anthropic",
+        model: "claude-sonnet",
+        status: "streaming",
+        timestampLabel: "生成中",
+        keyPoints: ["低延迟", "零迁移"],
+        keyPointsSource: "stream",
+        usage: { inputTokens: 150, outputTokens: 60 },
+      },
+      createdAt: 1000,
+    });
+
+    const converted = convertNodeKind(streamingTableNode, "table", { now: 2000 });
+    expect(converted.kind).toBe("table");
+    expect(converted.aiMeta).toEqual({
+      providerId: "anthropic",
+      model: "claude-sonnet",
+      status: "aborted",
+      timestampLabel: "已停止",
+      keyPoints: ["低延迟", "零迁移"],
+      keyPointsSource: "stream",
+      usage: { inputTokens: 150, outputTokens: 60 },
+    });
+    expect(converted.aiMeta?.keyPoints).not.toBe(streamingTableNode.aiMeta?.keyPoints);
+    expect(converted.aiMeta?.usage).not.toBe(streamingTableNode.aiMeta?.usage);
+  });
 });

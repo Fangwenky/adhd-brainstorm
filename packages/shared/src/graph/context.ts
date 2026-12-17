@@ -155,9 +155,18 @@ function compareNodesDeterministic(a: CanvasNode, b: CanvasNode): number {
 
 function escapeAttribute(value: string): string {
   return value
-    .replace(/"/g, "'")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
     .replace(/[\r\n]+/g, " ")
     .trim();
+}
+
+function escapeClosingTags(content: string): string {
+  return content.replace(/<\/(related|branch)(\s*)>/gi, (_match, tag: string, ws: string) => {
+    return `&lt;/${tag}${ws}&gt;`;
+  });
 }
 
 function formatHeadTailExcerpt(text: string, maxChars: number): string {
@@ -891,8 +900,9 @@ export function buildPromptMessages(
         }
         if (blocks.length > 0) {
           const title = escapeAttribute(branch.parent.title || branch.parent.id);
+          const safeBody = escapeClosingTags(blocks.join("\n\n"));
           renderedBranches.push(
-            `<branch index="${branchIndex}" title="${title}">\n${blocks.join("\n\n")}\n</branch>`,
+            `<branch index="${branchIndex}" title="${title}">\n${safeBody}\n</branch>`,
           );
           branchIndex += 1;
         }
@@ -920,8 +930,9 @@ export function buildPromptMessages(
         }
         const displayTitle = resolveNodeDisplayTitle(node);
         const escapedTitle = escapeAttribute(displayTitle);
+        const safeBody = escapeClosingTags(body);
         renderedRelated.push(
-          `<related index="${relatedIndex}" title="${escapedTitle}">\n${body}\n</related>`,
+          `<related index="${relatedIndex}" title="${escapedTitle}">\n${safeBody}\n</related>`,
         );
         includedCrossLinkNodes.push({ id: node.id, title: displayTitle });
         relatedIndex += 1;

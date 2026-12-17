@@ -717,6 +717,7 @@ export function convertNodeKind<K extends CanvasNodeKind>(
         isRoot: node.isRoot ?? false,
         table: safeTable,
         summary: summarizeTableData(safeTable),
+        ...(preservedAiMeta !== undefined ? { aiMeta: preservedAiMeta } : {}),
         updatedAt,
       } as Extract<CanvasNode, { kind: NormalizedConvertedKind<K> }>;
     }
