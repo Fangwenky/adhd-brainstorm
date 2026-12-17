@@ -85,19 +85,30 @@ export interface UnifiedRightPanelProps {
   readonly hasPreviousAiVersion: boolean;
   readonly demoHintVisible?: boolean;
   readonly inert?: boolean;
+  readonly sessionResetSeq?: number;
   readonly panelHandleRef?: MutableRefObject<UnifiedRightPanelHandle | null>;
 
   readonly onSelectTab: (tab: RightPanelTab) => void;
   readonly onChangeDetailEditing: (target: DetailEditTarget) => void;
-  readonly onSwitchFromCanvasToPanelEdit: (nodeId: string, target: "user" | "answer") => void;
+  readonly onSwitchFromCanvasToPanelEdit: (nodeId: string, target: DetailEditTarget) => void;
+  readonly onEditableFocusChange?: (focused: boolean) => void;
   readonly onClose: () => void;
   readonly onLocateCard: (nodeId: string) => void;
   readonly onEnterCanvasEdit: (nodeId: string) => void;
   readonly onToggleRoot: (nodeId: string) => void;
   readonly onConvertKind: (nodeId: string, targetKind: CanvasNodeKind) => void;
   readonly onSwitchAiModel: (nodeId: string, profileId: string, model: string) => void;
-  readonly onUpdateNote: (nodeId: string, patch: { title?: string; content?: string }) => void;
-  readonly onUpdateUserPrompt: (nodeId: string, promptDoc: string) => void;
+  readonly onUpdateNote: (
+    nodeId: string,
+    patch: { title?: string; content?: string },
+    mappedAnchors?: readonly Cm6AnchorSpan[],
+    options?: { readonly skipOutbox?: boolean },
+  ) => void;
+  readonly onUpdateUserPrompt: (
+    nodeId: string,
+    promptDoc: string,
+    options?: { readonly skipOutbox?: boolean },
+  ) => void;
   readonly onUpdateAiAnswer: (
     nodeId: string,
     nextContent: string,
@@ -258,6 +269,19 @@ function resolveClickSourceOffset(
   return Number.isFinite(srcEnd) ? Math.min(srcEnd, resolved) : resolved;
 }
 
+function isEditablePanelTarget(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) {
+    return false;
+  }
+  return (
+    target.tagName === "INPUT" ||
+    target.tagName === "TEXTAREA" ||
+    target.tagName === "SELECT" ||
+    target.isContentEditable ||
+    Boolean(target.closest("[contenteditable='true']"))
+  );
+}
+
 function hasNonEmptySelection(): boolean {
   if (typeof window === "undefined") return false;
   const sel = window.getSelection();
@@ -280,10 +304,12 @@ export const UnifiedRightPanel = memo(function UnifiedRightPanel({
   hasPreviousAiVersion,
   demoHintVisible = false,
   inert = false,
+  sessionResetSeq = 0,
   panelHandleRef,
   onSelectTab,
   onChangeDetailEditing,
   onSwitchFromCanvasToPanelEdit,
+  onEditableFocusChange,
   onClose,
   onLocateCard,
   onEnterCanvasEdit,
@@ -336,6 +362,7 @@ export const UnifiedRightPanel = memo(function UnifiedRightPanel({
   const panelRef = useRef<HTMLElement | null>(null);
   const bodyRef = useRef<HTMLDivElement | null>(null);
   const menuWrapRef = useRef<HTMLDivElement | null>(null);
+  const userEditBoxRef = useRef<HTMLDivElement | null>(null);
   const userEditorHandleRef = useRef<UnifiedMarkdownEditorHandle | null>(null);
   const answerEditorHandleRef = useRef<UnifiedMarkdownEditorHandle | null>(null);
   const headerEditorHandleRef = useRef<UnifiedMarkdownEditorHandle | null>(null);
@@ -352,6 +379,7 @@ export const UnifiedRightPanel = memo(function UnifiedRightPanel({
   const pointsNodeIdRef = useRef<string | null>(null);
   const pointsInputRefs = useRef<Array<HTMLInputElement | null>>([]);
   const mountedRef = useRef(true);
+  const flushingForAskAiRef = useRef(false);
   const pinnedToBottomRef = useRef(false);
   const prevNodeIdRef = useRef<string | null>(null);
   const prevIsStreamingRef = useRef(false);
@@ -431,6 +459,11 @@ export const UnifiedRightPanel = memo(function UnifiedRightPanel({
     return () => window.removeEventListener("blur", handleWindowBlur);
   }, [flushAllDrafts, nodeId]);
 
+  const flushPointsDraftRef = useRef(flushPointsDraft);
+  flushPointsDraftRef.current = flushPointsDraft;
+  const onEditableFocusChangeRef = useRef(onEditableFocusChange);
+  onEditableFocusChangeRef.current = onEditableFocusChange;
+
   useEffect(() => {
     mountedRef.current = true;
     return () => {
@@ -444,12 +477,27 @@ export const UnifiedRightPanel = memo(function UnifiedRightPanel({
         clearTimeout(emptyHintTimerRef.current);
         emptyHintTimerRef.current = null;
       }
-      if (pointsDebounceTimerRef.current !== null) {
-        clearTimeout(pointsDebounceTimerRef.current);
-        pointsDebounceTimerRef.current = null;
-      }
+      flushPointsDraftRef.current();
+      onEditableFocusChangeRef.current?.(false);
     };
   }, [cancelPendingClickEdit]);
+
+  // Clear cached follow-up drafts on logout / reset demo dataset
+  useEffect(() => {
+    if (sessionResetSeq === 0) return;
+    followUpDraftByNodeIdRef.current.clear();
+    followUpTextRef.current = "";
+    setFollowUpText("");
+    if (followUpInputRef.current) {
+      followUpInputRef.current.style.height = "auto";
+    }
+  }, [sessionResetSeq]);
+
+  useEffect(() => {
+    if (!nodeId) {
+      onEditableFocusChangeRef.current?.(false);
+    }
+  }, [nodeId]);
 
   // Sync per-card state when switching nodes (flushing outgoing node's points draft first!)
   const nodeTimelineLane = node?.kind === "timeline_task" ? node.timeline.lane : "";
@@ -457,7 +505,7 @@ export const UnifiedRightPanel = memo(function UnifiedRightPanel({
 
   useEffect(() => {
     if (pointsNodeIdRef.current !== nodeId) {
-      flushPointsDraft();
+      flushPointsDraftRef.current();
       pointsNodeIdRef.current = nodeId;
     }
     cancelPendingClickEdit();
@@ -472,7 +520,19 @@ export const UnifiedRightPanel = memo(function UnifiedRightPanel({
     const savedFollowUp = nodeId ? (followUpDraftByNodeIdRef.current.get(nodeId) ?? "") : "";
     followUpTextRef.current = savedFollowUp;
     setFollowUpText(savedFollowUp);
-  }, [cancelPendingClickEdit, flushPointsDraft, nodeId]);
+    if (followUpInputRef.current) {
+      followUpInputRef.current.style.height = "auto";
+    }
+  }, [cancelPendingClickEdit, nodeId]);
+
+  useLayoutEffect(() => {
+    const el = followUpInputRef.current;
+    if (!el) return;
+    el.style.height = "auto";
+    if (followUpText.length > 0 && el.scrollHeight > 0) {
+      el.style.height = `${Math.min(144, el.scrollHeight)}px`;
+    }
+  }, [followUpText]);
 
   // Keep pointsDraft synchronized with node.aiMeta.keyPoints when not holding dirty local edits
   useEffect(() => {
@@ -635,6 +695,39 @@ export const UnifiedRightPanel = memo(function UnifiedRightPanel({
     return composeMarkdownDoc(node.title, node.content);
   }, [node, nodeHasAi]);
 
+  const userBodyOffset = useMemo(() => {
+    if (!node || !isNoteLikeKind(node.kind) || nodeHasAi) return 0;
+    const normalizedBody = node.content.replace(/\r\n?/g, "\n");
+    if (normalizedBody.length === 0) {
+      return composedUserDoc.length;
+    }
+    if (composedUserDoc === normalizedBody) {
+      return 0;
+    }
+    return Math.max(0, composedUserDoc.length - normalizedBody.length);
+  }, [composedUserDoc, node, nodeHasAi]);
+
+  const userAnchorSpans = useMemo<readonly Cm6AnchorSpan[] | undefined>(() => {
+    if (!node || !isNoteLikeKind(node.kind) || nodeHasAi || anchors.length === 0) {
+      return undefined;
+    }
+    const spans: Cm6AnchorSpan[] = [];
+    for (const anchor of anchors) {
+      if (
+        anchor.startOffset !== undefined &&
+        anchor.endOffset !== undefined &&
+        anchor.endOffset > anchor.startOffset
+      ) {
+        spans.push({
+          targetNodeId: anchor.targetNodeId,
+          from: anchor.startOffset + userBodyOffset,
+          to: anchor.endOffset + userBodyOffset,
+        });
+      }
+    }
+    return spans;
+  }, [anchors, node, nodeHasAi, userBodyOffset]);
+
   const answerAnchorSpans = useMemo<readonly Cm6AnchorSpan[]>(() => {
     if (!node || !nodeHasAi || anchors.length === 0) return [];
     const spans: Cm6AnchorSpan[] = [];
@@ -655,13 +748,33 @@ export const UnifiedRightPanel = memo(function UnifiedRightPanel({
   }, [anchors, node, nodeHasAi]);
 
   const handleUserDocChange = useCallback(
-    (nextDoc: string) => {
+    (nextDoc: string, mappedAnchors?: readonly Cm6AnchorSpan[]) => {
       if (!node || !isNoteLikeKind(node.kind) || nextDoc === composedUserDoc) return;
+      const persistOpts = flushingForAskAiRef.current ? { skipOutbox: true } : undefined;
       if (nodeHasAi) {
-        onUpdateUserPrompt(node.id, nextDoc);
+        onUpdateUserPrompt(node.id, nextDoc, persistOpts);
       } else {
         const parsed = parseMarkdownDoc(nextDoc);
-        onUpdateNote(node.id, { title: parsed.title, content: parsed.body });
+        let bodyAnchors: Cm6AnchorSpan[] | undefined;
+        if (mappedAnchors !== undefined) {
+          const normalized = nextDoc.replace(/\r\n?/g, "\n");
+          const nextBodyOffset =
+            parsed.body.length === 0 ? normalized.length : normalized.length - parsed.body.length;
+          bodyAnchors = [];
+          for (const span of mappedAnchors) {
+            const from = Math.max(0, span.from - nextBodyOffset);
+            const to = Math.max(0, Math.min(parsed.body.length, span.to - nextBodyOffset));
+            if (to > from) {
+              bodyAnchors.push({ targetNodeId: span.targetNodeId, from, to });
+            }
+          }
+        }
+        onUpdateNote(
+          node.id,
+          { title: parsed.title, content: parsed.body },
+          bodyAnchors,
+          persistOpts,
+        );
       }
     },
     [composedUserDoc, node, nodeHasAi, onUpdateNote, onUpdateUserPrompt],
@@ -726,7 +839,15 @@ export const UnifiedRightPanel = memo(function UnifiedRightPanel({
         cancelPendingClickEdit();
         return;
       }
-      const caretOffset = resolveClickSourceOffset(event, event.currentTarget);
+      let caretOffset = resolveClickSourceOffset(event, event.currentTarget);
+      if (
+        caretOffset !== null &&
+        target === "user" &&
+        !nodeHasAi &&
+        targetEl?.closest("[data-card-body-id]")
+      ) {
+        caretOffset += userBodyOffset;
+      }
       // Synthetic fireEvent.click (detail === 0) enters edit immediately; pointer click (detail === 1)
       // uses a brief 180ms window so double-clicking a word cleanly opens SelectionFloatingBar instead.
       if (event.detail === 0) {
@@ -743,7 +864,7 @@ export const UnifiedRightPanel = memo(function UnifiedRightPanel({
         handleEnterDetailEdit(target, caretOffset);
       }, 180);
     },
-    [cancelPendingClickEdit, handleEnterDetailEdit, isStreaming, node],
+    [cancelPendingClickEdit, handleEnterDetailEdit, isStreaming, node, nodeHasAi, userBodyOffset],
   );
 
   const handlePanelAskAi = useCallback(
@@ -758,6 +879,12 @@ export const UnifiedRightPanel = memo(function UnifiedRightPanel({
       if (currentDoc.trim().length === 0) {
         flashEmptyHint();
         return;
+      }
+      flushingForAskAiRef.current = true;
+      try {
+        userEditorHandleRef.current?.flush();
+      } finally {
+        flushingForAskAiRef.current = false;
       }
       onAskAi(node.id, currentDoc);
     },
@@ -1192,6 +1319,22 @@ export const UnifiedRightPanel = memo(function UnifiedRightPanel({
       aria-hidden={inert || undefined}
       onPointerDown={(e) => e.stopPropagation()}
       onDoubleClick={(e) => e.stopPropagation()}
+      onFocusCapture={(e) => {
+        if (isEditablePanelTarget(e.target)) {
+          onEditableFocusChange?.(true);
+        }
+      }}
+      onBlurCapture={(e) => {
+        const nextTarget = e.relatedTarget;
+        const stillEditingInPanel = Boolean(
+          nextTarget instanceof Node &&
+            panelRef.current?.contains(nextTarget) &&
+            isEditablePanelTarget(nextTarget),
+        );
+        if (!stillEditingInPanel) {
+          onEditableFocusChange?.(false);
+        }
+      }}
     >
       {/* Header (52px) */}
       <div className="unified-panel__head">
@@ -1343,6 +1486,23 @@ export const UnifiedRightPanel = memo(function UnifiedRightPanel({
                 ) : null}
               </div>
 
+              {node.sourceSelection && node.sourceSelection.quote.trim().length > 0 ? (
+                <button
+                  type="button"
+                  className="card__source-quote unified-panel__source-quote"
+                  data-source-quote-to={node.sourceSelection.sourceNodeId}
+                  title={node.sourceSelection.quote}
+                  onClick={() => {
+                    const srcId = node.sourceSelection?.sourceNodeId;
+                    if (srcId) {
+                      onJumpToNode(srcId);
+                    }
+                  }}
+                >
+                  ↳ “{node.sourceSelection.quote.trim()}”
+                </button>
+              ) : null}
+
               {canvasEditingThisNode ? (
                 <div
                   className="unified-panel__canvas-editing-banner"
@@ -1358,25 +1518,39 @@ export const UnifiedRightPanel = memo(function UnifiedRightPanel({
                   {/* Block A: User Content ("你的内容") */}
                   <div className="unified-panel__section" data-panel-section="user">
                     {detailEditing === "user" && !canvasEditingThisNode ? (
-                      <div className="unified-panel__edit-box" data-panel-edit-box="user">
+                      <div
+                        ref={userEditBoxRef}
+                        className="unified-panel__edit-box"
+                        data-panel-edit-box="user"
+                      >
                         <UnifiedMarkdownEditor
                           value={composedUserDoc}
                           ariaLabel="编辑你的内容"
                           placeholder="写点想法或问题…"
                           variant="panel"
                           firstLineAsTitle={true}
+                          initialAnchorSpans={userAnchorSpans}
                           debounceMs={300}
                           autoFocus={true}
                           initialCaretOffset={initialCaretOffset}
                           editorHandleRef={userEditorHandleRef}
                           onChange={handleUserDocChange}
                           onAskAi={(doc) => handlePanelAskAi(doc)}
-                          onSaveAndExit={(finalDoc) => {
-                            handleUserDocChange(finalDoc);
+                          onSaveAndExit={(finalDoc, mappedAnchors) => {
+                            handleUserDocChange(finalDoc, mappedAnchors);
                             onChangeDetailEditing("none");
                           }}
-                          onBlurDoc={(finalDoc) => {
-                            handleUserDocChange(finalDoc);
+                          onBlurDoc={(finalDoc, mappedAnchors, relatedTarget) => {
+                            handleUserDocChange(finalDoc, mappedAnchors);
+                            const nextFocusEl =
+                              relatedTarget instanceof Node
+                                ? relatedTarget
+                                : typeof document !== "undefined"
+                                  ? document.activeElement
+                                  : null;
+                            if (nextFocusEl && userEditBoxRef.current?.contains(nextFocusEl)) {
+                              return;
+                            }
                             onChangeDetailEditing("none");
                           }}
                         />
@@ -1412,6 +1586,7 @@ export const UnifiedRightPanel = memo(function UnifiedRightPanel({
                               type="button"
                               className={`ask-ai-btn ${askButtonVariant}`}
                               data-panel-ask-ai-btn={node.id}
+                              onPointerDown={(e) => e.preventDefault()}
                               onMouseDown={(e) => e.preventDefault()}
                               onClick={() => handlePanelAskAi()}
                             >
@@ -1456,7 +1631,13 @@ export const UnifiedRightPanel = memo(function UnifiedRightPanel({
                         ) : (
                           <>
                             {node.title.trim().length > 0 ? (
-                              <h1 className="md__h1">{node.title}</h1>
+                              <h1
+                                className="md__h1"
+                                data-src-start={0}
+                                data-src-end={node.title.length}
+                              >
+                                {node.title}
+                              </h1>
                             ) : null}
                             <div data-card-body-id={node.id} data-reading-body="true">
                               {node.content.trim().length > 0 ? (
@@ -1589,230 +1770,328 @@ export const UnifiedRightPanel = memo(function UnifiedRightPanel({
                 </>
               ) : null}
 
-              {/* Table Detail View (interactive title/caption + table cells at panel width) */}
+              {/* Table Detail View (interactive title/caption + table cells at panel width; read-only live preview while canvasEditingThisNode) */}
               {node.kind === "table" ? (
-                <div className="unified-panel__table-section">
-                  <UnifiedMarkdownEditor
-                    value={composedTableHeaderDoc}
-                    ariaLabel="表格标题与说明"
-                    placeholder="表格标题"
-                    variant="header"
-                    debounceMs={300}
-                    autoFocus={false}
-                    disabled={tableStreaming}
-                    editorHandleRef={headerEditorHandleRef}
-                    onChange={handleTableHeaderDocChange}
-                    onBlurDoc={handleTableHeaderDocChange}
-                  />
-
-                  <div className="unified-panel__table-wrap">
-                    <table className="md__table unified-panel__table">
-                      <thead>
-                        <tr>
-                          {node.table.columns.map((col) => (
-                            <th
-                              key={col.id}
-                              style={col.align ? { textAlign: col.align } : undefined}
-                            >
-                              <input
-                                type="text"
-                                className="unified-panel__table-input unified-panel__table-input--head"
-                                aria-label={`列标题 ${col.label}`}
-                                value={col.label}
-                                disabled={tableStreaming}
-                                onChange={(e) => {
-                                  const nextLabel = clampUtf16Safe(
-                                    e.target.value,
-                                    TABLE_BOUNDS.maxLabelChars,
-                                  );
-                                  commitTableCandidate({
-                                    ...node.table,
-                                    columns: node.table.columns.map((c) =>
-                                      c.id === col.id ? { ...c, label: nextLabel } : c,
-                                    ),
-                                  });
-                                }}
-                              />
-                            </th>
+                canvasEditingThisNode ? (
+                  // biome-ignore lint/a11y/noStaticElementInteractions: Click-to-handoff read-only preview preserves Single Active Editor invariant while card is edited on canvas.
+                  // biome-ignore lint/a11y/useKeyWithClickEvents: Pointer handoff from canvas edit to panel edit.
+                  <div
+                    className="unified-panel__table-section unified-panel__readonly-preview"
+                    data-panel-readonly-preview="table"
+                    onClick={() => onSwitchFromCanvasToPanelEdit(node.id, "none")}
+                  >
+                    <h1 className="md__h1">{node.title.trim() || "未命名表格"}</h1>
+                    {node.table.caption?.trim() ? (
+                      <p className="unified-panel__caption">{node.table.caption.trim()}</p>
+                    ) : null}
+                    <div className="unified-panel__table-wrap">
+                      <table className="md__table unified-panel__table">
+                        <thead>
+                          <tr>
+                            {node.table.columns.map((col) => (
+                              <th
+                                key={col.id}
+                                style={col.align ? { textAlign: col.align } : undefined}
+                              >
+                                {col.label}
+                              </th>
+                            ))}
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {node.table.rows.map((row) => (
+                            <tr key={row.id}>
+                              {node.table.columns.map((col) => (
+                                <td
+                                  key={col.id}
+                                  style={col.align ? { textAlign: col.align } : undefined}
+                                >
+                                  {readOwnCell(row.cells, col.id)}
+                                </td>
+                              ))}
+                            </tr>
                           ))}
-                        </tr>
-                      </thead>
-                      <tbody>
-                        {node.table.rows.map((row, rIdx) => (
-                          <tr key={row.id}>
-                            {node.table.columns.map((col, cIdx) => (
-                              <td
+                        </tbody>
+                      </table>
+                    </div>
+                  </div>
+                ) : (
+                  <div className="unified-panel__table-section">
+                    <UnifiedMarkdownEditor
+                      value={composedTableHeaderDoc}
+                      ariaLabel="表格标题与说明"
+                      placeholder="表格标题"
+                      variant="header"
+                      debounceMs={300}
+                      autoFocus={false}
+                      disabled={tableStreaming}
+                      editorHandleRef={headerEditorHandleRef}
+                      onChange={handleTableHeaderDocChange}
+                      onSaveAndExit={handleTableHeaderDocChange}
+                      onBlurDoc={handleTableHeaderDocChange}
+                    />
+
+                    <div className="unified-panel__table-wrap">
+                      <table className="md__table unified-panel__table">
+                        <thead>
+                          <tr>
+                            {node.table.columns.map((col) => (
+                              <th
                                 key={col.id}
                                 style={col.align ? { textAlign: col.align } : undefined}
                               >
                                 <input
                                   type="text"
-                                  className="unified-panel__table-input"
-                                  aria-label={`第 ${rIdx + 1} 行 ${col.label}`}
-                                  data-panel-table-cell={`${rIdx}:${cIdx}`}
-                                  value={readOwnCell(row.cells, col.id)}
+                                  className="unified-panel__table-input unified-panel__table-input--head"
+                                  aria-label={`列标题 ${col.label}`}
+                                  value={col.label}
                                   disabled={tableStreaming}
                                   onChange={(e) => {
-                                    const nextVal = clampUtf16Safe(
+                                    const nextLabel = clampUtf16Safe(
                                       e.target.value,
-                                      TABLE_BOUNDS.maxCellChars,
+                                      TABLE_BOUNDS.maxLabelChars,
                                     );
                                     commitTableCandidate({
                                       ...node.table,
-                                      rows: node.table.rows.map((r) =>
-                                        r.id === row.id
-                                          ? { ...r, cells: { ...r.cells, [col.id]: nextVal } }
-                                          : r,
+                                      columns: node.table.columns.map((c) =>
+                                        c.id === col.id ? { ...c, label: nextLabel } : c,
                                       ),
                                     });
                                   }}
                                 />
-                              </td>
+                              </th>
                             ))}
                           </tr>
-                        ))}
-                      </tbody>
-                    </table>
-                  </div>
+                        </thead>
+                        <tbody>
+                          {node.table.rows.map((row, rIdx) => (
+                            <tr key={row.id}>
+                              {node.table.columns.map((col, cIdx) => (
+                                <td
+                                  key={col.id}
+                                  style={col.align ? { textAlign: col.align } : undefined}
+                                >
+                                  <input
+                                    type="text"
+                                    className="unified-panel__table-input"
+                                    aria-label={`第 ${rIdx + 1} 行 ${col.label}`}
+                                    data-panel-table-cell={`${rIdx}:${cIdx}`}
+                                    value={readOwnCell(row.cells, col.id)}
+                                    disabled={tableStreaming}
+                                    onChange={(e) => {
+                                      const nextVal = clampUtf16Safe(
+                                        e.target.value,
+                                        TABLE_BOUNDS.maxCellChars,
+                                      );
+                                      commitTableCandidate({
+                                        ...node.table,
+                                        rows: node.table.rows.map((r) =>
+                                          r.id === row.id
+                                            ? { ...r, cells: { ...r.cells, [col.id]: nextVal } }
+                                            : r,
+                                        ),
+                                      });
+                                    }}
+                                  />
+                                </td>
+                              ))}
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
 
-                  <div className="unified-panel__inline-actions">
-                    <button
-                      type="button"
-                      className="drawer__btn-ghost"
-                      disabled={tableStreaming || node.table.rows.length >= TABLE_BOUNDS.maxRows}
-                      onClick={handleTableAddRow}
-                    >
-                      + 行
-                    </button>
-                    <button
-                      type="button"
-                      className="drawer__btn-ghost"
-                      disabled={
-                        tableStreaming || node.table.columns.length >= TABLE_BOUNDS.maxColumns
-                      }
-                      onClick={handleTableAddCol}
-                    >
-                      + 列
-                    </button>
-                    {tableBoundsNotice ? (
-                      <span className="unified-panel__hint" role="status">
-                        {tableBoundsNotice}
-                      </span>
-                    ) : null}
+                    <div className="unified-panel__inline-actions">
+                      <button
+                        type="button"
+                        className="drawer__btn-ghost"
+                        disabled={tableStreaming || node.table.rows.length >= TABLE_BOUNDS.maxRows}
+                        onClick={handleTableAddRow}
+                      >
+                        + 行
+                      </button>
+                      <button
+                        type="button"
+                        className="drawer__btn-ghost"
+                        disabled={
+                          tableStreaming || node.table.columns.length >= TABLE_BOUNDS.maxColumns
+                        }
+                        onClick={handleTableAddCol}
+                      >
+                        + 列
+                      </button>
+                      {tableBoundsNotice ? (
+                        <span className="unified-panel__hint" role="status">
+                          {tableBoundsNotice}
+                        </span>
+                      ) : null}
+                    </div>
                   </div>
-                </div>
+                )
               ) : null}
 
-              {/* Timeline Detail View (interactive title/description + task list at panel width) */}
+              {/* Timeline Detail View (interactive title/description + task list at panel width; read-only live preview while canvasEditingThisNode) */}
               {node.kind === "timeline_task" ? (
-                <div className="unified-panel__timeline-section">
-                  <UnifiedMarkdownEditor
-                    value={composedTimelineHeaderDoc}
-                    ariaLabel="时间线标题与说明"
-                    placeholder="时间线标题"
-                    variant="header"
-                    debounceMs={300}
-                    autoFocus={false}
-                    editorHandleRef={headerEditorHandleRef}
-                    onChange={handleTimelineHeaderDocChange}
-                    onBlurDoc={handleTimelineHeaderDocChange}
-                  />
-
-                  <div className="timeline__body unified-panel__timeline-body">
-                    <div className="timeline__axis">
-                      <span />
-                      <div className="timeline__ticks">
-                        {node.timeline.axisLabels.map((label) => (
-                          <span key={label}>{label}</span>
-                        ))}
+                canvasEditingThisNode ? (
+                  // biome-ignore lint/a11y/noStaticElementInteractions: Click-to-handoff read-only preview preserves Single Active Editor invariant while card is edited on canvas.
+                  // biome-ignore lint/a11y/useKeyWithClickEvents: Pointer handoff from canvas edit to panel edit.
+                  <div
+                    className="unified-panel__timeline-section unified-panel__readonly-preview"
+                    data-panel-readonly-preview="timeline"
+                    onClick={() => onSwitchFromCanvasToPanelEdit(node.id, "none")}
+                  >
+                    <h1 className="md__h1">{node.title.trim() || "未命名时间线"}</h1>
+                    {node.timeline.description?.trim() ? (
+                      <p className="unified-panel__caption">{node.timeline.description.trim()}</p>
+                    ) : null}
+                    <div className="timeline__body unified-panel__timeline-body">
+                      <div className="timeline__axis">
+                        <span />
+                        <div className="timeline__ticks">
+                          {node.timeline.axisLabels.map((label) => (
+                            <span key={label}>{label}</span>
+                          ))}
+                        </div>
                       </div>
-                    </div>
-                    {node.timeline.items.map((item) => (
-                      <div
-                        key={item.id}
-                        className={`timeline__task ${item.status === "done" ? "is-done" : ""}`}
-                        data-reading-task-id={item.id}
-                        data-task-status={item.status}
-                      >
-                        <div className="timeline__task-name">
-                          <input
-                            type="checkbox"
-                            checked={item.status === "done"}
-                            aria-checked={
-                              item.status === "done"
-                                ? "true"
-                                : item.status === "doing"
-                                  ? "mixed"
-                                  : "false"
-                            }
-                            aria-label={`${item.title}（${TIMELINE_STATUS_LABELS[item.status]}）`}
-                            className={`timeline__checkbox is-${item.status}`}
-                            onChange={() => onToggleTaskStatus(node.id, item.id)}
-                          />
-                          {onUpdateTimelineTask ? (
-                            <input
-                              type="text"
-                              className="unified-panel__timeline-task-input"
-                              aria-label={`编辑任务 ${item.title}`}
-                              value={item.title}
-                              onChange={(e) =>
-                                onUpdateTimelineTask(node.id, item.id, { title: e.target.value })
-                              }
-                            />
-                          ) : (
+                      {node.timeline.items.map((item) => (
+                        <div
+                          key={item.id}
+                          className={`timeline__task ${item.status === "done" ? "is-done" : ""}`}
+                          data-reading-task-id={item.id}
+                          data-task-status={item.status}
+                        >
+                          <div className="timeline__task-name">
                             <span className="timeline__task-label">{item.title}</span>
-                          )}
-                        </div>
-                        <div className="timeline__track-wrap">
-                          <div className="timeline__track">
-                            <span
-                              className="timeline__bar"
-                              style={{
-                                left: `${item.startRatio * 100}%`,
-                                width: `${Math.max(4, (item.endRatio - item.startRatio) * 100)}%`,
-                              }}
-                            />
                           </div>
-                          {onDeleteTimelineTask ? (
-                            <button
-                              type="button"
-                              className="unified-panel__row-del"
-                              aria-label={`删除任务 ${item.title}`}
-                              onClick={() => onDeleteTimelineTask(node.id, item.id)}
-                            >
-                              ×
-                            </button>
-                          ) : null}
+                          <div className="timeline__track-wrap">
+                            <div className="timeline__track">
+                              <span
+                                className="timeline__bar"
+                                style={{
+                                  left: `${item.startRatio * 100}%`,
+                                  width: `${Math.max(4, (item.endRatio - item.startRatio) * 100)}%`,
+                                }}
+                              />
+                            </div>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                ) : (
+                  <div className="unified-panel__timeline-section">
+                    <UnifiedMarkdownEditor
+                      value={composedTimelineHeaderDoc}
+                      ariaLabel="时间线标题与说明"
+                      placeholder="时间线标题"
+                      variant="header"
+                      debounceMs={300}
+                      autoFocus={false}
+                      editorHandleRef={headerEditorHandleRef}
+                      onChange={handleTimelineHeaderDocChange}
+                      onSaveAndExit={handleTimelineHeaderDocChange}
+                      onBlurDoc={handleTimelineHeaderDocChange}
+                    />
+
+                    <div className="timeline__body unified-panel__timeline-body">
+                      <div className="timeline__axis">
+                        <span />
+                        <div className="timeline__ticks">
+                          {node.timeline.axisLabels.map((label) => (
+                            <span key={label}>{label}</span>
+                          ))}
                         </div>
                       </div>
-                    ))}
-                    <i
-                      className="timeline__now"
-                      aria-hidden="true"
-                      style={{
-                        left: `calc(144px + (100% - 144px) * ${node.timeline.nowRatio})`,
-                      }}
-                    />
-                  </div>
+                      {node.timeline.items.map((item) => (
+                        <div
+                          key={item.id}
+                          className={`timeline__task ${item.status === "done" ? "is-done" : ""}`}
+                          data-reading-task-id={item.id}
+                          data-task-status={item.status}
+                        >
+                          <div className="timeline__task-name">
+                            <input
+                              type="checkbox"
+                              checked={item.status === "done"}
+                              aria-checked={
+                                item.status === "done"
+                                  ? "true"
+                                  : item.status === "doing"
+                                    ? "mixed"
+                                    : "false"
+                              }
+                              aria-label={`${item.title}（${TIMELINE_STATUS_LABELS[item.status]}）`}
+                              className={`timeline__checkbox is-${item.status}`}
+                              onChange={() => onToggleTaskStatus(node.id, item.id)}
+                            />
+                            {onUpdateTimelineTask ? (
+                              <input
+                                type="text"
+                                className="unified-panel__timeline-task-input"
+                                aria-label={`编辑任务 ${item.title}`}
+                                value={item.title}
+                                onChange={(e) =>
+                                  onUpdateTimelineTask(node.id, item.id, { title: e.target.value })
+                                }
+                              />
+                            ) : (
+                              <span className="timeline__task-label">{item.title}</span>
+                            )}
+                          </div>
+                          <div className="timeline__track-wrap">
+                            <div className="timeline__track">
+                              <span
+                                className="timeline__bar"
+                                style={{
+                                  left: `${item.startRatio * 100}%`,
+                                  width: `${Math.max(4, (item.endRatio - item.startRatio) * 100)}%`,
+                                }}
+                              />
+                            </div>
+                            {onDeleteTimelineTask ? (
+                              <button
+                                type="button"
+                                className="unified-panel__row-del"
+                                aria-label={`删除任务 ${item.title}`}
+                                onClick={() => onDeleteTimelineTask(node.id, item.id)}
+                              >
+                                ×
+                              </button>
+                            ) : null}
+                          </div>
+                        </div>
+                      ))}
+                      <i
+                        className="timeline__now"
+                        aria-hidden="true"
+                        style={{
+                          left: `calc(144px + (100% - 144px) * ${node.timeline.nowRatio})`,
+                        }}
+                      />
+                    </div>
 
-                  <form className="unified-panel__timeline-add" onSubmit={handleSubmitTimelineTask}>
-                    <input
-                      type="text"
-                      className="drawer__input"
-                      aria-label="在详情页添加任务"
-                      placeholder="输入新任务标题…"
-                      value={timelineTaskDraft}
-                      onChange={(e) => setTimelineTaskDraft(e.target.value)}
-                    />
-                    <button
-                      type="submit"
-                      className="drawer__btn-ghost"
-                      disabled={timelineTaskDraft.trim().length === 0}
+                    <form
+                      className="unified-panel__timeline-add"
+                      onSubmit={handleSubmitTimelineTask}
                     >
-                      + 添加任务
-                    </button>
-                  </form>
-                </div>
+                      <input
+                        type="text"
+                        className="drawer__input"
+                        aria-label="在详情页添加任务"
+                        placeholder="输入新任务标题…"
+                        value={timelineTaskDraft}
+                        onChange={(e) => setTimelineTaskDraft(e.target.value)}
+                      />
+                      <button
+                        type="submit"
+                        className="drawer__btn-ghost"
+                        disabled={timelineTaskDraft.trim().length === 0}
+                      >
+                        + 添加任务
+                      </button>
+                    </form>
+                  </div>
+                )
               ) : null}
             </>
           ) : null}
@@ -1830,17 +2109,22 @@ export const UnifiedRightPanel = memo(function UnifiedRightPanel({
                       key={rowKey}
                       className={`unified-panel__point-row ${draggingPointIdx === idx ? "is-dragging" : ""}`}
                       data-point-row={idx}
-                      draggable
-                      onDragStart={(e) => {
-                        setDraggingPointIdx(idx);
-                        e.dataTransfer?.setData("text/plain", String(idx));
-                      }}
                       onDragOver={(e) => {
                         e.preventDefault();
                       }}
                       onDrop={(e) => {
                         e.preventDefault();
-                        const from = draggingPointIdx;
+                        const transferRaw = e.dataTransfer?.getData("text/plain");
+                        const parsedTransfer =
+                          transferRaw !== undefined && transferRaw.trim().length > 0
+                            ? Number.parseInt(transferRaw, 10)
+                            : Number.NaN;
+                        const from =
+                          draggingPointIdx !== null
+                            ? draggingPointIdx
+                            : Number.isInteger(parsedTransfer)
+                              ? parsedTransfer
+                              : null;
                         setDraggingPointIdx(null);
                         if (from !== null && from !== idx) {
                           handleMovePointRow(from, idx);
@@ -1852,6 +2136,12 @@ export const UnifiedRightPanel = memo(function UnifiedRightPanel({
                         className="unified-panel__point-handle"
                         aria-hidden="true"
                         title="拖动排序"
+                        draggable={true}
+                        onDragStart={(e) => {
+                          setDraggingPointIdx(idx);
+                          e.dataTransfer?.setData("text/plain", String(idx));
+                        }}
+                        onDragEnd={() => setDraggingPointIdx(null)}
                       >
                         ⋮⋮
                       </span>
@@ -2288,13 +2578,19 @@ export const UnifiedRightPanel = memo(function UnifiedRightPanel({
               value={followUpText}
               onChange={(e) => handleFollowUpChange(e.target.value)}
               onKeyDown={(e) => {
-                if (isImeComposingEvent(e) || e.repeat) return;
+                if (isImeComposingEvent(e)) return;
                 // Designer §3.3: ⌘J / Ctrl+J is explicitly disabled inside the follow-up composer!
-                if ((e.metaKey || e.ctrlKey) && !e.altKey && e.key.toLowerCase() === "j") {
+                if (
+                  (e.metaKey || e.ctrlKey) &&
+                  !e.altKey &&
+                  !e.shiftKey &&
+                  e.key.toLowerCase() === "j"
+                ) {
                   e.preventDefault();
                   e.stopPropagation();
                   return;
                 }
+                if (e.repeat) return;
                 if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
                   e.preventDefault();
                   e.stopPropagation();

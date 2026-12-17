@@ -243,6 +243,9 @@ function buildUnifiedMarkdownSetup(options: {
               }
               options.onAnchorsChange?.(view.state.field(anchorSpansField));
               options.onSaveAndExit(view.state.doc.toString());
+              if (!options.isDestroyed?.()) {
+                view.contentDOM.blur();
+              }
               return true;
             },
           },
@@ -256,6 +259,9 @@ function buildUnifiedMarkdownSetup(options: {
         }
         options.onAnchorsChange?.(view.state.field(anchorSpansField));
         options.onSaveAndExit(view.state.doc.toString());
+        if (!options.isDestroyed?.()) {
+          view.contentDOM.blur();
+        }
         return true;
       },
     },
@@ -311,11 +317,14 @@ function buildUnifiedMarkdownSetup(options: {
         options.onAskAi &&
         (event.metaKey || event.ctrlKey) &&
         !event.altKey &&
+        !event.shiftKey &&
         event.key.toLowerCase() === "j"
       ) {
         event.preventDefault();
         event.stopPropagation();
-        options.onAskAi(view.state.doc.toString());
+        if (!event.repeat) {
+          options.onAskAi(view.state.doc.toString());
+        }
         return true;
       }
       if (event.key === "Escape" || event.code === "Escape") {

@@ -133,11 +133,21 @@ describe("Phase 0 Spatial Prototype UI behaviors", () => {
     expect(newBtn).toBeTruthy();
     expect(todoBtn).toBeTruthy();
 
-    const cardsBefore = document.querySelectorAll("[data-node-id]").length;
+    const cardIdsBefore = new Set(
+      Array.from(document.querySelectorAll<HTMLElement>("[data-node-id]")).map(
+        (el) => el.dataset.nodeId ?? "",
+      ),
+    );
     fireEvent.click(branchBtn);
 
-    const cardsAfterBranch = document.querySelectorAll("[data-node-id]").length;
-    expect(cardsAfterBranch).toBe(cardsBefore + 1);
+    const cardsAfterBranch = Array.from(document.querySelectorAll<HTMLElement>("[data-node-id]"));
+    expect(cardsAfterBranch).toHaveLength(cardIdsBefore.size + 1);
+    const spawnedChildCard = cardsAfterBranch.find(
+      (el) => !cardIdsBefore.has(el.dataset.nodeId ?? ""),
+    ) as HTMLElement;
+    expect(spawnedChildCard).toBeTruthy();
+    fireEvent.click(spawnedChildCard);
+    expect(screen.getByText(/↳ “启动阈值”/)).toBeTruthy();
 
     // Re-select card A in panel to test "另开问题" and "转待办"
     fireEvent.click(document.querySelector<HTMLElement>('[data-node-id="A"]') as HTMLElement);
@@ -152,7 +162,7 @@ describe("Phase 0 Spatial Prototype UI behaviors", () => {
       vi.advanceTimersByTime(140);
     });
     fireEvent.click(screen.getByRole("button", { name: /另开问题/ }));
-    expect(document.querySelectorAll("[data-node-id]").length).toBe(cardsAfterBranch + 1);
+    expect(document.querySelectorAll("[data-node-id]").length).toBe(cardsAfterBranch.length + 1);
 
     // Re-select card A in panel for "转待办"
     fireEvent.click(document.querySelector<HTMLElement>('[data-node-id="A"]') as HTMLElement);
@@ -208,8 +218,12 @@ describe("Phase 0 Spatial Prototype UI behaviors", () => {
     const allCards = Array.from(document.querySelectorAll<HTMLElement>("[data-node-id]")).map(
       (el) => el.textContent ?? "",
     );
-    expect(allCards.some((text) => text.includes("并行问题甲"))).toBe(true);
-    expect(allCards.some((text) => text.includes("并行问题乙"))).toBe(true);
+    expect(allCards.some((text) => text.includes("并行问题甲") && text.includes("并行思路"))).toBe(
+      true,
+    );
+    expect(allCards.some((text) => text.includes("并行问题乙") && text.includes("并行思路"))).toBe(
+      true,
+    );
   });
 
   it("toggles timeline task checkboxes and creates new free notes interactively", () => {

@@ -168,6 +168,10 @@ function getNodeDisplayLabel(node: CanvasNode): string {
     return cleanTitle;
   }
   if (isNoteLikeKind(node.kind)) {
+    const parsedPromptTitle = flattenSingleLine(parseMarkdownDoc(node.prompt ?? "").title);
+    if (parsedPromptTitle.length > 0) {
+      return parsedPromptTitle;
+    }
     const cleanPrompt = flattenSingleLine(node.prompt ?? "");
     if (cleanPrompt.length > 0) {
       return cleanPrompt;
@@ -232,10 +236,15 @@ function renderUnifiedNoteSection(
 
   // 1. User content (Designer §6 order: Content -> > 要点 -> ### AI 回答)
   if (nodeHasAi) {
-    const promptBody = node.prompt ? parseMarkdownDoc(node.prompt).body.trim() : "";
-    if (promptBody.length > 0) {
-      lines.push("");
-      lines.push(promptBody);
+    const rawPrompt = (node.prompt ?? "").trim();
+    if (rawPrompt.length > 0) {
+      const parsedPrompt = parseMarkdownDoc(rawPrompt);
+      const promptContent =
+        flattenSingleLine(parsedPrompt.title) === heading ? parsedPrompt.body.trim() : rawPrompt;
+      if (promptContent.length > 0) {
+        lines.push("");
+        lines.push(promptContent);
+      }
     }
   } else if (node.content.trim().length > 0) {
     lines.push("");

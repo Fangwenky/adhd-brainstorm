@@ -1426,14 +1426,34 @@ export function resolveMarkdownAnchorSpans(
     }
   }
 
-  // Pass 2: quote-fallback for anchors without valid exact offsets (scoped to >= minOffset body text)
+  // Pass 2: quote-fallback for anchors without exact offset matches (skip explicitly invalidated [0, 0] spans)
   for (const anchor of anchors) {
     if (resolvedIds.has(anchor.targetNodeId) || anchor.quote.length === 0) {
+      continue;
+    }
+    const explicitlyInvalidated =
+      anchor.startOffset !== undefined &&
+      anchor.endOffset !== undefined &&
+      anchor.endOffset <= anchor.startOffset;
+    if (explicitlyInvalidated) {
+      unresolvedAnchors.push(anchor);
       continue;
     }
     const idx = source.indexOf(anchor.quote, minOffset);
     if (idx >= 0) {
       spans.push({ start: idx, end: idx + anchor.quote.length, anchor });
+      resolvedIds.add(anchor.targetNodeId);
+    } else if (
+      anchor.startOffset !== undefined &&
+      anchor.endOffset !== undefined &&
+      anchor.startOffset >= minOffset &&
+      anchor.endOffset <= source.length &&
+      anchor.endOffset > anchor.startOffset &&
+      source.slice(anchor.startOffset, anchor.endOffset).trim().length > 0
+    ) {
+      // Pass 3 (P1-9): Preserve valid non-empty remapped anchor ranges after partial edits inside
+      // an anchored phrase so browse-mode underlines stay 100% consistent with edit-mode CM6 marks.
+      spans.push({ start: anchor.startOffset, end: anchor.endOffset, anchor });
       resolvedIds.add(anchor.targetNodeId);
     } else {
       unresolvedAnchors.push(anchor);

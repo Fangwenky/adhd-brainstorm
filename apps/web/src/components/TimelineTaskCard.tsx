@@ -489,6 +489,12 @@ export const TimelineTaskCard = memo(function TimelineTaskCard({
                       className="timeline__task-label"
                       title="双击或按 Enter / F2 编辑任务"
                       onPointerDown={(e) => e.stopPropagation()}
+                      onClick={(e) => {
+                        if (!editing && !isEditing) {
+                          e.stopPropagation();
+                          onClickCard?.(node.id);
+                        }
+                      }}
                       onDoubleClick={(e) => {
                         e.stopPropagation();
                         if (onUpdateTask) {

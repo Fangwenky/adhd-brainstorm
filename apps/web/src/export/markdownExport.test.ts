@@ -554,4 +554,58 @@ describe("markdownExport", () => {
     expect(hasLoneSurrogate(mdName)).toBe(false);
     expect(hasLoneSurrogate(jsonName)).toBe(false);
   });
+
+  it("[PR24 R2 P1-12] preserves custom-title AI note prompt and avoids duplicating line 2 of untitled multiline legacy ai_branch", () => {
+    const ws = createWorkspace({
+      id: "ws-p112",
+      title: "导出回归测试",
+      createdAt: 100,
+    });
+
+    // Case 1: Custom-titled AI note whose title differs from prompt -> prompt MUST NOT be dropped!
+    const customTitledAiNote = createNoteNode({
+      id: "ai-custom-title",
+      workspaceId: ws.id,
+      title: "自定义专注卡片",
+      prompt: "如何设计低阻力的 10 分钟番茄钟？",
+      content: "把启动动作拆解到 2 分钟以内。",
+      aiMeta: {
+        providerId: "mock-local",
+        model: "Demo",
+        status: "completed",
+        timestampLabel: "10:15",
+      },
+      createdAt: 100,
+    });
+
+    // Case 2: Untitled multiline legacy ai_branch -> heading takes line 1 ONLY, body emits line 2 ONCE!
+    const untitledLegacyAi = createAiBranchNode({
+      id: "ai-untitled-multi",
+      workspaceId: ws.id,
+      title: "",
+      prompt: "第一行核心问题\n\n第二行补充上下文",
+      content: "这里是详细回答。",
+      aiMeta: {
+        providerId: "mock-local",
+        model: "Demo",
+        status: "completed",
+        timestampLabel: "10:20",
+      },
+      createdAt: 200,
+    });
+
+    const md = exportWorkspaceToMarkdown(ws, [customTitledAiNote, untitledLegacyAi], []);
+
+    // Custom-title AI note keeps BOTH its custom heading AND its full user prompt!
+    expect(md).toContain("## 自定义专注卡片");
+    expect(md).toContain("如何设计低阻力的 10 分钟番茄钟？");
+    expect(md).toContain("把启动动作拆解到 2 分钟以内。");
+
+    // Untitled multiline legacy ai_branch uses ONLY line 1 as heading and emits line 2 strictly ONCE!
+    expect(md).toContain("## 第一行核心问题\n");
+    expect(md).not.toContain("## 第一行核心问题 第二行补充上下文");
+    const occurrencesOfLine2 = md.split("第二行补充上下文").length - 1;
+    expect(occurrencesOfLine2).toBe(1);
+    expect(md).toContain("### AI 回答\n\n这里是详细回答。");
+  });
 });

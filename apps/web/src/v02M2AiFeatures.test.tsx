@@ -421,12 +421,24 @@ describe("v0.2-M2 AI Branch Card Plan-A, Blank Draft Prompting, Resend/Fork & Ca
       expect(cardC.getAttribute("data-ai-status")).toBe("streaming");
     });
 
-    // Immediately edit prompt in panel while STILL streaming and trigger second in-place re-answer
+    // P1-1: Streaming re-entrancy guard blocks re-asking while actively streaming until stopped!
     fireEvent.click(panelC.querySelector<HTMLElement>('[data-panel-prose="user"]') as HTMLElement);
     const editorC3 = within(panelC).getByRole("textbox", {
       name: "编辑你的内容",
     }) as HTMLTextAreaElement;
     fireEvent.change(editorC3, { target: { value: "第二次打断后原地重发问题" } });
+    fireEvent.click(
+      panelC.querySelector<HTMLButtonElement>('[data-panel-ask-ai-btn="C"]') as HTMLElement,
+    );
+    expect(cardC.getAttribute("data-ai-status")).toBe("streaming");
+
+    // Stop the active stream first, then trigger second in-place re-answer cleanly
+    fireEvent.click(
+      cardC.querySelector<HTMLButtonElement>('[data-stop-stream-btn="C"]') as HTMLButtonElement,
+    );
+    await waitFor(() => {
+      expect(cardC.getAttribute("data-ai-status")).toBe("aborted");
+    });
     fireEvent.click(
       panelC.querySelector<HTMLButtonElement>('[data-panel-ask-ai-btn="C"]') as HTMLElement,
     );
@@ -988,7 +1000,24 @@ describe("v0.2-M2 AI Branch Card Plan-A, Blank Draft Prompting, Resend/Fork & Ca
       );
     }
 
-    // 2. Immediately trigger Q2 while Q1 is still streaming!
+    // 2. Stop Q1 first (P1-1 blocks streaming re-entrancy), then trigger Q2 cleanly!
+    fireEvent.click(
+      card.querySelector<HTMLButtonElement>(
+        '[data-stop-stream-btn="race-card"]',
+      ) as HTMLButtonElement,
+    );
+    await waitFor(() => {
+      expect(card.getAttribute("data-ai-status")).toBe("aborted");
+    });
+    // Simulate a concurrent drag/coordinate update persisted to storage before Q2 runs!
+    const abortedRecord = await storage.getEntity("nodes", "race-card");
+    if (abortedRecord) {
+      await storage.putEntity(
+        "nodes",
+        { ...abortedRecord, x: 777, y: 888, collapsed: 1 },
+        { skipOutbox: true },
+      );
+    }
     fireEvent.click(panel.querySelector<HTMLElement>('[data-panel-prose="user"]') as HTMLElement);
     fireEvent.change(within(panel).getByRole("textbox", { name: "编辑你的内容" }), {
       target: { value: "Q2-final" },
@@ -1370,7 +1399,13 @@ describe("v0.2-M2 AI Branch Card Plan-A, Blank Draft Prompting, Resend/Fork & Ca
       expect(stopCard.getAttribute("data-ai-status")).toBe("streaming");
     });
 
-    // Arm the pause gate for Q2 resend's abortAndWait window
+    // Stop Q1 first (P1-1 blocks streaming re-entrancy), then arm pause gate for Q2 resend's abortAndWait window
+    fireEvent.click(
+      stopCard.querySelector<HTMLButtonElement>("[data-stop-stream-btn]") as HTMLButtonElement,
+    );
+    await waitFor(() => {
+      expect(stopCard.getAttribute("data-ai-status")).toBe("aborted");
+    });
     gates.armStop();
     fireEvent.click(
       stopPanel.querySelector<HTMLElement>('[data-panel-prose="user"]') as HTMLElement,

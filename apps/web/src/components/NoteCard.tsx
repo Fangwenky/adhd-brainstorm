@@ -24,6 +24,7 @@ import type { AnchorLinkTarget } from "./AiBranchCard.js";
 import { CardQuickDeleteButton } from "./CardQuickDeleteButton.js";
 import { SafeMarkdown } from "./SafeMarkdown.js";
 import {
+  type Cm6AnchorSpan,
   UnifiedMarkdownEditor,
   type UnifiedMarkdownEditorHandle,
 } from "./UnifiedMarkdownEditor.js";
@@ -89,8 +90,17 @@ export interface NoteCardProps {
   readonly onDragStart: (nodeId: string, event: PointerEvent<HTMLElement>) => void;
   readonly onJumpToNode?: (nodeId: string) => void;
   readonly onHighlightEdge?: (targetNodeId: string | null) => void;
-  readonly onUpdateNote: (nodeId: string, patch: { title?: string; content?: string }) => void;
-  readonly onUpdateUserPrompt?: (nodeId: string, promptDoc: string) => void;
+  readonly onUpdateNote: (
+    nodeId: string,
+    patch: { title?: string; content?: string },
+    mappedAnchors?: readonly Cm6AnchorSpan[],
+    options?: { readonly skipOutbox?: boolean },
+  ) => void;
+  readonly onUpdateUserPrompt?: (
+    nodeId: string,
+    promptDoc: string,
+    options?: { readonly skipOutbox?: boolean },
+  ) => void;
   readonly onAskAi?: (nodeId: string, overrideDoc?: string) => void;
   readonly onAbortStream?: (nodeId: string) => void;
   readonly onRetryStream?: (nodeId: string) => void;
@@ -137,6 +147,7 @@ export const NoteCard = memo(function NoteCard({
   const emptyHintTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const browseBodyRef = useRef<HTMLDivElement | null>(null);
   const editorHandleRef = useRef<UnifiedMarkdownEditorHandle | null>(null);
+  const flushingForAskAiRef = useRef(false);
   const pendingClickCoordsRef = useRef<{ readonly x: number; readonly y: number } | null>(null);
 
   const nodeHasAi = hasAiAnswer(node);
@@ -264,17 +275,18 @@ export const NoteCard = memo(function NoteCard({
       if (nextDoc === composedUserDoc) {
         return;
       }
+      const persistOpts = flushingForAskAiRef.current ? { skipOutbox: true } : undefined;
       if (nodeHasAi) {
         if (onUpdateUserPrompt) {
-          onUpdateUserPrompt(node.id, nextDoc);
+          onUpdateUserPrompt(node.id, nextDoc, persistOpts);
         } else {
           const parsed = parseMarkdownDoc(nextDoc);
-          onUpdateNote(node.id, { title: parsed.title });
+          onUpdateNote(node.id, { title: parsed.title }, undefined, persistOpts);
         }
         return;
       }
       const parsed = parseMarkdownDoc(nextDoc);
-      onUpdateNote(node.id, { title: parsed.title, content: parsed.body });
+      onUpdateNote(node.id, { title: parsed.title, content: parsed.body }, undefined, persistOpts);
     },
     [composedUserDoc, node.id, nodeHasAi, onUpdateNote, onUpdateUserPrompt],
   );
@@ -302,11 +314,19 @@ export const NoteCard = memo(function NoteCard({
         docOverride !== undefined
           ? docOverride
           : editing
-            ? (editorHandleRef.current?.flush() ?? liveEditDoc)
+            ? (editorHandleRef.current?.getValue() ?? liveEditDoc)
             : composedUserDoc;
       if (currentDoc.trim().length === 0) {
         flashEmptyHint();
         return;
+      }
+      if (editing) {
+        flushingForAskAiRef.current = true;
+        try {
+          editorHandleRef.current?.flush();
+        } finally {
+          flushingForAskAiRef.current = false;
+        }
       }
       onAskAi?.(node.id, currentDoc);
     },
@@ -380,10 +400,7 @@ export const NoteCard = memo(function NoteCard({
   const askButtonVariant = !editHasContent ? "is-empty" : nodeHasAi ? "is-outlined" : "is-solid";
   const askButtonLabel = nodeHasAi ? "重新回答" : "问 AI";
 
-  const midSummary =
-    effectiveKeyPoints[0] ??
-    (nodeHasAi ? deriveFirstSentence(node.content) : deriveFirstSentence(node.content)) ??
-    node.summary;
+  const midSummary = effectiveKeyPoints[0] || deriveFirstSentence(node.content) || node.summary;
 
   return (
     <article
@@ -544,7 +561,7 @@ export const NoteCard = memo(function NoteCard({
                     <span className="note__keypoint-text">
                       {kp.text}
                       {isStreaming && idx === keyedKeyPoints.length - 1 ? (
-                        <span className="stream-caret" aria-hidden="true" />
+                        <span className="card__caret" aria-hidden="true" />
                       ) : null}
                     </span>
                   </li>
@@ -553,7 +570,7 @@ export const NoteCard = memo(function NoteCard({
             ) : isStreaming ? (
               <div className="note__streaming-placeholder">
                 <span>正在思考并提炼要点</span>
-                <span className="stream-caret" aria-hidden="true" />
+                <span className="card__caret" aria-hidden="true" />
               </div>
             ) : null}
 
@@ -592,6 +609,15 @@ export const NoteCard = memo(function NoteCard({
                 >
                   重试
                 </button>
+              </div>
+            ) : null}
+            {emptyHintVisible ? (
+              <div
+                className="note__ask-toast note__ask-toast--browse"
+                role="status"
+                data-ask-empty-hint="true"
+              >
+                先写点内容
               </div>
             ) : null}
             {demoHintVisible ? (

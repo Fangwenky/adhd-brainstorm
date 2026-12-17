@@ -605,7 +605,15 @@ export const TableCard = memo(function TableCard({
       onClick={(e) => {
         if (editing) return;
         const targetEl = e.target as Element | null;
-        if (targetEl?.closest("button, input, textarea, [data-no-drag], .popover-menu")) {
+        if (targetEl?.closest("button, [data-no-drag], .popover-menu")) {
+          return;
+        }
+        const inputEl = targetEl?.closest("input, textarea");
+        if (
+          inputEl &&
+          !inputEl.classList.contains("table-card__header-input") &&
+          !inputEl.classList.contains("table-card__cell-input")
+        ) {
           return;
         }
         onClickCard?.(node.id);

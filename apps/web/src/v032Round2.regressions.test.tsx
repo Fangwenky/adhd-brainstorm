@@ -601,12 +601,15 @@ describe("ADHD-Brainstorm PR #22 (v0.3.2) Round 2 — Root-Cause Regressions", (
     fireEvent.scroll(scrollBody);
     expect(onClearSelection).toHaveBeenCalledTimes(1);
 
-    // P1-7: rapid double-submit in same tick dispatches at most 1 follow-up
+    // P1-7: e.repeat ignored, and rapid double-submit in same tick dispatches at most 1 follow-up
     const input = screen.getByLabelText("追问输入框") as HTMLTextAreaElement;
     const sendBtn = document.querySelector<HTMLButtonElement>(
       '[data-followup-send-btn="true"]',
     ) as HTMLButtonElement;
     fireEvent.change(input, { target: { value: "深入解释细节" } });
+
+    fireEvent.keyDown(input, { key: "Enter", metaKey: true, repeat: true });
+    expect(onSubmitFollowUp).toHaveBeenCalledTimes(0);
 
     fireEvent.keyDown(input, { key: "Enter", metaKey: true, repeat: false });
     fireEvent.keyDown(input, { key: "Enter", metaKey: true, repeat: false });

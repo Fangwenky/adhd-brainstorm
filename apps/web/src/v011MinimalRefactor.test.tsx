@@ -1121,13 +1121,19 @@ describe("PR #10 Round 3 Surgical Regression Suite (P1-2, P1-3, P1-4)", () => {
     });
     fireEvent.click(screen.getByRole("button", { name: "关闭右侧栏" }));
 
-    // Clicking card B opens UnifiedRightPanel; verify sourceSelection points to restored parent
+    // Clicking quote jump-back inside UnifiedRightPanel on surviving child card B flashes the newly restored parent card!
     const cardB = document.querySelector('[data-node-id="B"]') as HTMLElement;
     expect(cardB).toBeTruthy();
     fireEvent.click(cardB);
-    await waitFor(() => {
+    const quoteJumpBtn = await waitFor(() => {
       const panel = document.querySelector<HTMLElement>('[data-unified-panel="true"]');
-      expect(panel).toBeTruthy();
+      const btn = panel?.querySelector<HTMLButtonElement>(".card__source-quote");
+      expect(btn).toBeTruthy();
+      return btn as HTMLButtonElement;
+    });
+    fireEvent.click(quoteJumpBtn);
+    await waitFor(() => {
+      expect(restoredCardEl.classList.contains("is-flashing")).toBe(true);
     });
   });
 

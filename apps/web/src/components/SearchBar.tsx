@@ -450,8 +450,9 @@ export const SearchBar = memo(function SearchBar({
                         (matchedNode.aiMeta?.status === "streaming" ||
                           matchedNode.aiMeta?.status === "queued"),
                     );
+                    const effectiveSnippetField = hit.snippetField ?? hit.matchedField;
                     const showAnswerPrefix =
-                      hit.entity === "node" && hitHasAi && hit.matchedField === "content";
+                      hit.entity === "node" && hitHasAi && effectiveSnippetField === "content";
                     return (
                       <button
                         key={`${hit.entity}-${hit.id}`}

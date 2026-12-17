@@ -115,7 +115,11 @@ export interface UnifiedMarkdownEditorProps {
   readonly value: string;
   readonly onChange: (nextDoc: string, mappedAnchors?: readonly Cm6AnchorSpan[]) => void;
   readonly onSaveAndExit?: (finalDoc: string, mappedAnchors?: readonly Cm6AnchorSpan[]) => void;
-  readonly onBlurDoc?: (finalDoc: string, mappedAnchors?: readonly Cm6AnchorSpan[]) => void;
+  readonly onBlurDoc?: (
+    finalDoc: string,
+    mappedAnchors?: readonly Cm6AnchorSpan[],
+    relatedTarget?: EventTarget | null,
+  ) => void;
   readonly onAskAi?: (currentDoc: string) => void;
   readonly onFocusChange?: (focused: boolean) => void;
   readonly ariaLabel: string;
@@ -249,13 +253,16 @@ export function UnifiedMarkdownEditor({
     }
   }, []);
 
-  const invokeBlurDoc = useCallback((doc: string, anchors?: readonly Cm6AnchorSpan[]) => {
-    if (hasAnchorTrackingRef.current) {
-      onBlurDocRef.current?.(doc, anchors);
-    } else {
-      onBlurDocRef.current?.(doc);
-    }
-  }, []);
+  const invokeBlurDoc = useCallback(
+    (doc: string, anchors?: readonly Cm6AnchorSpan[], relatedTarget?: EventTarget | null) => {
+      if (hasAnchorTrackingRef.current) {
+        onBlurDocRef.current?.(doc, anchors, relatedTarget);
+      } else {
+        onBlurDocRef.current?.(doc, undefined, relatedTarget);
+      }
+    },
+    [],
+  );
 
   const emitNow = useCallback(
     (doc: string, mappedAnchors?: readonly Cm6AnchorSpan[]) => {
@@ -501,7 +508,11 @@ export function UnifiedMarkdownEditor({
             ? cm6Ref.current.getMappedAnchors()
             : latestAnchorsRef.current;
           emitNow(doc, anchors);
-          invokeBlurDoc(doc, anchors);
+          invokeBlurDoc(
+            doc,
+            anchors,
+            typeof document !== "undefined" ? document.activeElement : null,
+          );
         },
       });
       cm6Ref.current = mounted;
@@ -632,7 +643,7 @@ export function UnifiedMarkdownEditor({
             pendingBlurAfterCompositionRef.current = false;
             onFocusChangeRef.current?.(true);
           }}
-          onBlur={() => {
+          onBlur={(e) => {
             if (swappingToCm6Ref.current) {
               return;
             }
@@ -643,7 +654,7 @@ export function UnifiedMarkdownEditor({
               return;
             }
             emitNow(latestValueRef.current, latestAnchorsRef.current);
-            invokeBlurDoc(latestValueRef.current, latestAnchorsRef.current);
+            invokeBlurDoc(latestValueRef.current, latestAnchorsRef.current, e.relatedTarget);
           }}
           onCompositionStart={() => {
             isComposingRef.current = true;
@@ -705,12 +716,15 @@ export function UnifiedMarkdownEditor({
               onAskAiRef.current &&
               (e.metaKey || e.ctrlKey) &&
               !e.altKey &&
+              !e.shiftKey &&
               e.key.toLowerCase() === "j"
             ) {
               e.preventDefault();
               e.stopPropagation();
-              emitNow(latestValueRef.current, latestAnchorsRef.current);
-              onAskAiRef.current(latestValueRef.current);
+              if (!e.repeat) {
+                emitNow(latestValueRef.current, latestAnchorsRef.current);
+                onAskAiRef.current(latestValueRef.current);
+              }
               return;
             }
             if (disableTab && e.key === "Tab") {
@@ -721,13 +735,14 @@ export function UnifiedMarkdownEditor({
               e.preventDefault();
               e.stopPropagation();
               handleSaveAndExitInternal(latestValueRef.current, latestAnchorsRef.current);
+              e.currentTarget.blur();
               return;
             }
             if (e.key === "Escape") {
               e.preventDefault();
               e.stopPropagation();
-              e.currentTarget.blur();
               handleSaveAndExitInternal(latestValueRef.current, latestAnchorsRef.current);
+              e.currentTarget.blur();
             }
           }}
         />

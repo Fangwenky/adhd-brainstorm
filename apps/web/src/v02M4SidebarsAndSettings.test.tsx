@@ -688,11 +688,17 @@ describe("v0.2-M4 Deliverable 2: RightInspectorSidebar & 4-Kind Lossless Convers
       <App initialWorkspaceId="ws-hub-0" storage={storage} fetchImpl={createOfflineFetch()} />,
     );
 
-    // 1. Transient blank card consistency: double-click blank canvas -> exit while blank -> 0 dirty Outbox writes!
+    // 1. Transient blank card consistency: open panel -> double-click blank canvas -> switch kinds (note -> table -> timeline_task) -> exit while blank -> 0 dirty Outbox writes!
     const wsLayer = await waitFor(
       () => document.querySelector<HTMLElement>(".workspace-layer") as HTMLElement,
     );
     const outboxBefore = await storage.countOutbox();
+
+    // Open UnifiedRightPanel first so double-clicking blank canvas binds panel to the new transient card
+    fireEvent.click(document.querySelector<HTMLElement>('[data-node-id="D"]') as HTMLElement);
+    await waitFor(() => {
+      expect(document.querySelector('[data-unified-panel="true"]')).toBeTruthy();
+    });
 
     fireEvent.doubleClick(wsLayer, { clientX: 600, clientY: 360 });
     const transientCard = await waitFor(
@@ -702,10 +708,37 @@ describe("v0.2-M4 Deliverable 2: RightInspectorSidebar & 4-Kind Lossless Convers
     expect(transientId).toBeTruthy();
     expect(await storage.countOutbox()).toBe(outboxBefore);
 
-    // Exit edit mode while still blank -> cleanly discarded with ZERO Outbox pollution!
+    const transientPanel = await waitFor(() => {
+      const el = document.querySelector<HTMLElement>('[data-unified-panel="true"]');
+      expect(el?.getAttribute("data-panel-node-id")).toBe(transientId);
+      return el as HTMLElement;
+    });
+    fireEvent.click(within(transientPanel).getByRole("tab", { name: "样式" }));
+
+    // Switch transient blank card across all 3 visible kinds: note -> table -> timeline_task with ZERO Outbox writes
+    fireEvent.click(within(transientPanel).getByRole("button", { name: /表格/ }));
+    expect(
+      document.querySelector(`[data-node-id="${transientId}"]`)?.getAttribute("data-node-kind"),
+    ).toBe("table");
+    expect(await storage.countOutbox()).toBe(outboxBefore);
+
+    fireEvent.click(within(transientPanel).getByRole("button", { name: /时间线/ }));
+    expect(
+      document.querySelector(`[data-node-id="${transientId}"]`)?.getAttribute("data-node-kind"),
+    ).toBe("timeline_task");
+    expect(await storage.countOutbox()).toBe(outboxBefore);
+
+    fireEvent.click(within(transientPanel).getByRole("button", { name: /笔记/ }));
+    expect(
+      document.querySelector(`[data-node-id="${transientId}"]`)?.getAttribute("data-node-kind"),
+    ).toBe("note");
+    expect(await storage.countOutbox()).toBe(outboxBefore);
+
+    // Exit edit mode while still blank -> cleanly discarded AND stale panel closed with ZERO Outbox pollution!
     fireEvent.keyDown(window, { key: "Escape" });
     await waitFor(() => {
       expect(document.querySelector(`[data-node-id="${transientId}"]`)).toBeNull();
+      expect(document.querySelector('[data-unified-panel="true"]')).toBeNull();
     });
     expect(await storage.countOutbox()).toBe(outboxBefore);
     expect(await storage.getEntity("nodes", transientId)).toBeNull();
