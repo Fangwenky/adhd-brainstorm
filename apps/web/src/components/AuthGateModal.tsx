@@ -417,6 +417,11 @@ export function AuthGateModal({
                 aria-label="账号"
                 aria-invalid={errorField === "username"}
                 value={username}
+                onFocus={(e) => {
+                  if (typeof e.currentTarget.scrollIntoView === "function") {
+                    e.currentTarget.scrollIntoView({ block: "nearest" });
+                  }
+                }}
                 onChange={(e) => {
                   setUsername(e.target.value);
                   if (errorField === "username") {
@@ -443,6 +448,11 @@ export function AuthGateModal({
                 aria-label="密码"
                 aria-invalid={errorField === "password"}
                 value={password}
+                onFocus={(e) => {
+                  if (typeof e.currentTarget.scrollIntoView === "function") {
+                    e.currentTarget.scrollIntoView({ block: "nearest" });
+                  }
+                }}
                 onChange={(e) => {
                   setPassword(e.target.value);
                   if (errorField === "password") {
@@ -488,6 +498,11 @@ export function AuthGateModal({
                   aria-label="确认密码"
                   aria-invalid={errorField === "confirm"}
                   value={confirmPassword}
+                  onFocus={(e) => {
+                    if (typeof e.currentTarget.scrollIntoView === "function") {
+                      e.currentTarget.scrollIntoView({ block: "nearest" });
+                    }
+                  }}
                   onChange={(e) => {
                     setConfirmPassword(e.target.value);
                     if (errorField === "confirm") {

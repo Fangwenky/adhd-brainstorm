@@ -10,6 +10,7 @@ export interface SyncStatusIndicatorProps {
   readonly localTrialDismissed?: boolean;
   readonly inspectorOpen?: boolean;
   readonly readingPanelOpen?: boolean;
+  readonly mobileCompact?: boolean;
   readonly inert?: boolean;
   readonly sessionExpiresAt: number | null;
   readonly labelDelayMs?: number;
@@ -127,6 +128,7 @@ export const SyncStatusIndicator = memo(function SyncStatusIndicator({
   localTrialDismissed = false,
   inspectorOpen = false,
   readingPanelOpen = false,
+  mobileCompact = false,
   inert = false,
   sessionExpiresAt,
   labelDelayMs = 800,
@@ -243,14 +245,18 @@ export const SyncStatusIndicator = memo(function SyncStatusIndicator({
   if (visualKind === "local_only") {
     return (
       <div
-        className={`hud hud--sync ${inspectorOpen ? "is-inspector-open" : ""} ${readingPanelOpen ? "is-reading-open" : ""}`.trim()}
+        className={`hud hud--sync ${inspectorOpen ? "is-inspector-open" : ""} ${readingPanelOpen ? "is-reading-open" : ""} ${mobileCompact ? "is-mobile-compact" : ""}`.trim()}
         data-sync-indicator="local_only"
+        data-mobile-compact={mobileCompact ? "true" : undefined}
         data-ui-overlay="true"
         title="仅保存在本机"
         inert={inert}
         aria-hidden={inert || undefined}
       >
-        <span className="sync-pill sync-pill--static" title="仅保存在本机">
+        <span
+          className={`sync-pill sync-pill--static ${mobileCompact ? "is-mobile-compact" : ""}`.trim()}
+          title="仅保存在本机"
+        >
           <i className="sync-dot sync-dot--hollow" aria-hidden="true" />
         </span>
       </div>
@@ -283,33 +289,33 @@ export const SyncStatusIndicator = memo(function SyncStatusIndicator({
     case "syncing":
       tooltip = "同步中…";
       dotClass = "sync-dot sync-dot--breathing";
-      pillText = syncingLabelVisible ? "同步中…" : null;
+      pillText = mobileCompact ? null : syncingLabelVisible ? "同步中…" : null;
       break;
     case "pending":
       tooltip = `待同步 ${pending}`;
       dotClass = "sync-dot sync-dot--solid";
-      pillText = `待同步 ${pending}`;
+      pillText = mobileCompact ? null : `待同步 ${pending}`;
       break;
     case "offline":
-      pillText =
-        pending > 0 ? `离线，恢复后自动同步 · ${pending} 项待同步` : "离线，恢复后自动同步";
-      tooltip = pillText;
+      tooltip = pending > 0 ? `离线，恢复后自动同步 · ${pending} 项待同步` : "离线，恢复后自动同步";
+      pillText = mobileCompact ? "离线" : tooltip;
       dotClass = "sync-dot sync-dot--hollow";
+      isBordered = mobileCompact;
       break;
     case "backoff":
-      pillText = "重新连接中…";
-      tooltip = pillText;
+      tooltip = "重新连接中…";
+      pillText = mobileCompact ? null : tooltip;
       dotClass = "sync-dot sync-dot--breathing";
       break;
     case "auth_required":
-      pillText = "未登录 · 点击登录";
-      tooltip = pillText;
+      tooltip = "未登录 · 点击登录";
+      pillText = mobileCompact ? "登录" : tooltip;
       dotClass = "sync-dot sync-dot--hollow";
       isBordered = true;
       break;
     case "error":
-      pillText = "同步出错 · 点击重试";
-      tooltip = syncSnapshot?.lastError ?? pillText;
+      tooltip = syncSnapshot?.lastError ?? "同步出错 · 点击重试";
+      pillText = mobileCompact ? "出错" : "同步出错 · 点击重试";
       dotClass = "sync-dot sync-dot--dashed";
       isBordered = true;
       break;
@@ -331,15 +337,16 @@ export const SyncStatusIndicator = memo(function SyncStatusIndicator({
   return (
     <div
       ref={wrapRef}
-      className={`hud hud--sync ${inspectorOpen ? "is-inspector-open" : ""} ${readingPanelOpen ? "is-reading-open" : ""}`.trim()}
+      className={`hud hud--sync ${inspectorOpen ? "is-inspector-open" : ""} ${readingPanelOpen ? "is-reading-open" : ""} ${mobileCompact ? "is-mobile-compact" : ""}`.trim()}
       data-sync-indicator={visualKind}
+      data-mobile-compact={mobileCompact ? "true" : undefined}
       data-ui-overlay="true"
       inert={inert}
       aria-hidden={inert || undefined}
     >
       <button
         type="button"
-        className={`sync-pill ${isBordered ? "is-bordered" : ""} ${pillText ? "has-label" : ""}`}
+        className={`sync-pill ${isBordered ? "is-bordered" : ""} ${pillText ? "has-label" : ""} ${mobileCompact ? "is-mobile-compact" : ""}`.trim()}
         aria-label={pillText ?? tooltip}
         title={tooltip}
         aria-haspopup={visualKind === "auth_required" ? "dialog" : "true"}
@@ -348,8 +355,16 @@ export const SyncStatusIndicator = memo(function SyncStatusIndicator({
         onDoubleClick={(e) => e.stopPropagation()}
         onClick={handlePillClick}
       >
-        <i className={dotClass} aria-hidden="true" />
-        {pillText ? <span className="sync-pill__label">{pillText}</span> : null}
+        {mobileCompact && pillText ? (
+          <span className="sync-pill__compact-badge" data-sync-compact-pill="true">
+            {pillText}
+          </span>
+        ) : (
+          <>
+            <i className={dotClass} aria-hidden="true" />
+            {pillText ? <span className="sync-pill__label">{pillText}</span> : null}
+          </>
+        )}
       </button>
 
       {popoverOpen ? (

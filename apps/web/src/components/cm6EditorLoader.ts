@@ -420,13 +420,19 @@ export function mountCm6Editor(options: Cm6MountOptions): Cm6MountedEditor {
     if (focusOpts?.selection) {
       const anchor = Math.max(0, Math.min(docLen, focusOpts.selection.anchor));
       const head = Math.max(0, Math.min(docLen, focusOpts.selection.head));
-      view.dispatch({ selection: { anchor, head } });
+      view.dispatch({
+        selection: { anchor, head },
+        effects: EditorView.scrollIntoView(head, { yMargin: 24 }),
+      });
       view.focus();
       return;
     }
     if (focusOpts?.initialCaretOffset !== undefined && focusOpts.initialCaretOffset !== null) {
       const clamped = Math.max(0, Math.min(docLen, focusOpts.initialCaretOffset));
-      view.dispatch({ selection: { anchor: clamped } });
+      view.dispatch({
+        selection: { anchor: clamped },
+        effects: EditorView.scrollIntoView(clamped, { yMargin: 24 }),
+      });
       view.focus();
       return;
     }
@@ -435,12 +441,21 @@ export function mountCm6Editor(options: Cm6MountOptions): Cm6MountedEditor {
       targetPos = view.posAtCoords(focusOpts.initialClickCoords);
     }
     if (targetPos !== null) {
-      view.dispatch({ selection: { anchor: targetPos } });
+      view.dispatch({
+        selection: { anchor: targetPos },
+        effects: EditorView.scrollIntoView(targetPos, { yMargin: 24 }),
+      });
     } else if (options.firstLineAsTitle === false) {
-      view.dispatch({ selection: { anchor: docLen } });
+      view.dispatch({
+        selection: { anchor: docLen },
+        effects: EditorView.scrollIntoView(docLen, { yMargin: 24 }),
+      });
     } else {
       const firstLineEnd = view.state.doc.line(1).to;
-      view.dispatch({ selection: { anchor: firstLineEnd } });
+      view.dispatch({
+        selection: { anchor: firstLineEnd },
+        effects: EditorView.scrollIntoView(firstLineEnd, { yMargin: 24 }),
+      });
     }
     view.focus();
   };
@@ -472,6 +487,8 @@ export function mountCm6Editor(options: Cm6MountOptions): Cm6MountedEditor {
     },
     positionAndFocus,
     focus: () => {
+      const head = view.state.selection.main.head;
+      view.dispatch({ effects: EditorView.scrollIntoView(head, { yMargin: 24 }) });
       view.focus();
     },
     destroy: () => {

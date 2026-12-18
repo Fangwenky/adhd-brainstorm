@@ -175,6 +175,7 @@ import {
   type SyncRuntimeConfig,
   useCloudAndModelRuntime,
 } from "../hooks/useCloudAndModelRuntime.js";
+import { useIsMobileViewport } from "../hooks/useIsMobileViewport.js";
 import { useMobileBackNavigation } from "../hooks/useMobileBackNavigation.js";
 import { useVisualViewport } from "../hooks/useVisualViewport.js";
 import {
@@ -213,6 +214,7 @@ import { CardQuickDeleteButton } from "./CardQuickDeleteButton.js";
 import type { Cm6AnchorSpan } from "./cm6EditorLoader.js";
 import { LabPanel, type LabTuningParams } from "./LabPanel.js";
 import { LeftGroupSidebar } from "./LeftGroupSidebar.js";
+import { computeMobileHalfCardCenterY, type MobileSheetSnap } from "./mobileSheetGestures.js";
 import { NoteCard } from "./NoteCard.js";
 import { SearchBar } from "./SearchBar.js";
 import {
@@ -263,6 +265,8 @@ const DEFAULT_DOC_CARD_HEIGHT = 64;
 const ATLAS_MIN_CARD_GAP_PX = 48;
 const MAX_UNDO_STACK_DEPTH = 20;
 const UNDO_TOAST_HIDE_MS = 4_000;
+const UNDO_TOAST_HIDE_MOBILE_MS = 5_000;
+const MOBILE_ATLAS_INITIAL_ZOOM = 0.9;
 
 function isEditableKeyboardTarget(target: EventTarget | null): boolean {
   if (!(target instanceof Element)) {
@@ -1023,6 +1027,17 @@ export function SpatialApp({
   const [leftSidebarOpen, setLeftSidebarOpen] = useState<boolean>(false);
   const [leftSidebarPinned, setLeftSidebarPinned] = useState<boolean>(false);
   const [settingsTab, setSettingsTab] = useState<SettingsTabId | null>(null);
+  const isMobileViewport = useIsMobileViewport();
+  const isMobileViewportRef = useRef(isMobileViewport);
+  isMobileViewportRef.current = isMobileViewport;
+  const [mobileSheetSnap, setMobileSheetSnap] = useState<MobileSheetSnap>("half");
+  const mobileSheetSnapRef = useRef<MobileSheetSnap>("half");
+  mobileSheetSnapRef.current = mobileSheetSnap;
+  const [panelMobileMenuOpen, setPanelMobileMenuOpen] = useState(false);
+  const [panelMobileMenuCloseSignal, setPanelMobileMenuCloseSignal] = useState(0);
+  const lastInputTypeRef = useRef<"mouse" | "touch" | "pen">("mouse");
+  const mobileAtlasCenteredRef = useRef(false);
+
   const [dockMenuOpen, setDockMenuOpen] = useState<boolean>(false);
   const [activeTableCellByNodeId, setActiveTableCellByNodeId] = useState<
     Record<string, ActiveTableCell | null>
@@ -1563,12 +1578,16 @@ export function SpatialApp({
     }
     undoActionRef.current = nextUndo;
     setUndoAction(nextUndo);
+    const hideDelayMs =
+      isMobileViewportRef.current || lastInputTypeRef.current === "touch"
+        ? UNDO_TOAST_HIDE_MOBILE_MS
+        : UNDO_TOAST_HIDE_MS;
     undoTimerRef.current = window.setTimeout(() => {
       undoTimerRef.current = null;
       undoActionRef.current = null;
       setUndoAction(null);
       setLossyConversionNodeId(null);
-    }, UNDO_TOAST_HIDE_MS);
+    }, hideDelayMs);
   }, []);
 
   const clearEdgeHighlightClasses = useCallback(() => {
@@ -4259,6 +4278,44 @@ export function SpatialApp({
   // ===== Android Soft Keyboard visualViewport Avoidance (ZERO per-frame setState) =====
   useVisualViewport();
 
+  // Track last active input pointerType (`touch` vs `mouse`/`pen`) for coarse-touch selection & undo behavior
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const onPointerDownTrack = (e: globalThis.PointerEvent) => {
+      if (e.pointerType === "touch" || e.pointerType === "pen" || e.pointerType === "mouse") {
+        lastInputTypeRef.current = e.pointerType;
+      }
+    };
+    window.addEventListener("pointerdown", onPointerDownTrack, true);
+    return () => {
+      window.removeEventListener("pointerdown", onPointerDownTrack, true);
+    };
+  }, []);
+
+  // Atlas portrait `< 768px`: initialize camera at 0.9 scale centered on the most recently edited workspace card
+  useEffect(() => {
+    if (!isMobileViewport || mobileAtlasCenteredRef.current) {
+      return;
+    }
+    const activeWorkspaces = workspaces.filter((ws) => ws.deletedAt === null);
+    if (activeWorkspaces.length === 0) {
+      return;
+    }
+    mobileAtlasCenteredRef.current = true;
+    const mostRecent = activeWorkspaces.reduce((best, candidate) =>
+      candidate.updatedAt > best.updatedAt ? candidate : best,
+    );
+    const width = viewportSizeRef.current.width || window.innerWidth || 390;
+    const height = viewportSizeRef.current.height || window.innerHeight || 844;
+    const cardW = Math.min(248, Math.max(160, Math.round(width * 0.64)));
+    const cardH = estimateDocCardHeight(mostRecent.summary);
+    atlasCamRef.current.zoom = MOBILE_ATLAS_INITIAL_ZOOM;
+    atlasCamRef.current.x = width / 2 - (mostRecent.x + cardW / 2) * MOBILE_ATLAS_INITIAL_ZOOM;
+    atlasCamRef.current.y = height / 2 - (mostRecent.y + cardH / 2) * MOBILE_ATLAS_INITIAL_ZOOM;
+    atlasCamRef.current.vx = 0;
+    atlasCamRef.current.vy = 0;
+  }, [isMobileViewport, workspaces]);
+
   // ===== Sync Theme & Reduced Motion to DOM + Canvas Renderers =====
   useEffect(() => {
     document.documentElement.dataset.theme = theme;
@@ -5168,8 +5225,29 @@ export function SpatialApp({
     };
 
     handleResize();
-    atlasCamRef.current.x = viewportSizeRef.current.width / 2;
-    atlasCamRef.current.y = viewportSizeRef.current.height / 2;
+    if (isMobileViewportRef.current || viewportSizeRef.current.width < 768) {
+      const activeWorkspaces = workspacesRef.current.filter((ws) => ws.deletedAt === null);
+      if (activeWorkspaces.length > 0) {
+        mobileAtlasCenteredRef.current = true;
+        const mostRecent = activeWorkspaces.reduce((best, candidate) =>
+          candidate.updatedAt > best.updatedAt ? candidate : best,
+        );
+        const w = viewportSizeRef.current.width;
+        const h = viewportSizeRef.current.height;
+        const cardW = Math.min(248, Math.max(160, Math.round(w * 0.64)));
+        const cardH = estimateDocCardHeight(mostRecent.summary);
+        atlasCamRef.current.zoom = MOBILE_ATLAS_INITIAL_ZOOM;
+        atlasCamRef.current.x = w / 2 - (mostRecent.x + cardW / 2) * MOBILE_ATLAS_INITIAL_ZOOM;
+        atlasCamRef.current.y = h / 2 - (mostRecent.y + cardH / 2) * MOBILE_ATLAS_INITIAL_ZOOM;
+      } else {
+        atlasCamRef.current.zoom = MOBILE_ATLAS_INITIAL_ZOOM;
+        atlasCamRef.current.x = viewportSizeRef.current.width / 2;
+        atlasCamRef.current.y = viewportSizeRef.current.height / 2;
+      }
+    } else {
+      atlasCamRef.current.x = viewportSizeRef.current.width / 2;
+      atlasCamRef.current.y = viewportSizeRef.current.height / 2;
+    }
     window.addEventListener("resize", handleResize);
 
     let rafId = 0;
@@ -7010,6 +7088,12 @@ export function SpatialApp({
     [cancelAtlasPendingClick],
   );
 
+  const handleCancelAtlasSummaryEdit = useCallback(() => {
+    editingAtlasSummaryIdRef.current = null;
+    atlasEditClickCoordsRef.current = null;
+    setEditingAtlasSummaryId(null);
+  }, []);
+
   const handleCommitAtlasSummaryEdit = useCallback(
     (explicitDoc?: string) => {
       if (clearingLocalDataRef.current) {
@@ -7639,7 +7723,36 @@ export function SpatialApp({
       const rightEdge = Math.max(leftEdge + 120, width - panelW - 24);
       const nodeH = cardHeightsRef.current.get(nodeId) ?? targetNode.height ?? 240;
 
-      if (options?.forceCenter) {
+      if (isMobileViewportRef.current || width < 768) {
+        let sat = 0;
+        if (typeof window !== "undefined" && typeof document !== "undefined") {
+          const parsedSat = Number.parseFloat(
+            window.getComputedStyle(document.documentElement).getPropertyValue("--sat"),
+          );
+          if (Number.isFinite(parsedSat) && parsedSat > 0) sat = parsedSat;
+        }
+        const targetScreenCx = width / 2;
+        const targetScreenCy = computeMobileHalfCardCenterY(height, sat, 48);
+        const cardCx = targetNode.x + targetNode.width / 2;
+        const cardCy = targetNode.y + nodeH / 2;
+        const tx = targetScreenCx - cardCx * cam.zoom;
+        const ty = targetScreenCy - cardCy * cam.zoom;
+        if (reducedMotionRef.current) {
+          cam.x = tx;
+          cam.y = ty;
+          cam.vx = 0;
+          cam.vy = 0;
+          syncVisibleNodeIds();
+        } else {
+          cameraFlyRef.current = {
+            board: "workspace",
+            tx,
+            ty,
+            tz: cam.zoom,
+            onArrived: () => syncVisibleNodeIds(),
+          };
+        }
+      } else if (options?.forceCenter) {
         const targetScreenCx = width < 1100 ? width / 2 : (leftEdge + rightEdge) / 2;
         const targetScreenCy = height / 2;
         const cardCx = targetNode.x + targetNode.width / 2;
@@ -7695,11 +7808,18 @@ export function SpatialApp({
   );
 
   const openRightPanelForNodeRef = useRef<
-    ((nodeId: string, options?: { readonly forceTab?: RightPanelTab }) => void) | null
+    | ((
+        nodeId: string,
+        options?: { readonly forceTab?: RightPanelTab; readonly mobileSnap?: MobileSheetSnap },
+      ) => void)
+    | null
   >(null);
 
   const openRightPanelForNode = useCallback(
-    (nodeId: string, options?: { readonly forceTab?: RightPanelTab }) => {
+    (
+      nodeId: string,
+      options?: { readonly forceTab?: RightPanelTab; readonly mobileSnap?: MobileSheetSnap },
+    ) => {
       const wsId = activeWorkspaceIdRef.current;
       const targetNode = wsId
         ? workspaceContentRef.current[wsId]?.nodes.find(
@@ -7736,12 +7856,24 @@ export function SpatialApp({
         activeTab: nextTab,
         detailEditing: prev.nodeId === nodeId ? prev.detailEditing : "none",
       };
+      let nextSnap: MobileSheetSnap = mobileSheetSnapRef.current;
+      if (isMobileViewportRef.current) {
+        if (options?.mobileSnap) {
+          nextSnap = options.mobileSnap;
+        } else if (prev.nodeId === null) {
+          nextSnap = "half";
+        }
+        mobileSheetSnapRef.current = nextSnap;
+        setMobileSheetSnap(nextSnap);
+      }
       rightPanelRef.current = nextState;
       setRightPanel(nextState);
       setLossyConversionNodeId(null);
       selectedNodeIdRef.current = nodeId;
       setSelectedNodeId(nodeId);
-      flyCameraToCardLeftOfPanel(nodeId, { forceCenter: false, pulse: false });
+      if (!isMobileViewportRef.current || nextSnap === "half") {
+        flyCameraToCardLeftOfPanel(nodeId, { forceCenter: false, pulse: false });
+      }
     },
     [cleanupOrPromoteTransientNode, exitEditingNode, flyCameraToCardLeftOfPanel],
   );
@@ -7842,6 +7974,20 @@ export function SpatialApp({
 
   const enterEditingNode = useCallback(
     (nodeId: string, dblClickEvent?: ReactMouseEvent<HTMLElement>) => {
+      // Mobile `< 768px`: all text editing happens inside the fullscreen bottom sheet (never inline on canvas)
+      if (isMobileViewportRef.current) {
+        openRightPanelForNodeRef.current?.(nodeId, { forceTab: "detail", mobileSnap: "full" });
+        const wsId = activeWorkspaceIdRef.current;
+        const targetNode = wsId
+          ? workspaceContentRef.current[wsId]?.nodes.find(
+              (n) => n.id === nodeId && n.deletedAt === null,
+            )
+          : undefined;
+        if (targetNode && isNoteLikeKind(targetNode.kind)) {
+          handleChangeDetailEditing("user");
+        }
+        return;
+      }
       // Single Active Editor Invariant: entering canvas inline edit flushes & ends any active panel edit,
       // while keeping UnifiedRightPanel open if it was already open (showing live preview + "正在卡片中编辑")!
       panelInputFocusedRef.current = false;
@@ -7898,6 +8044,7 @@ export function SpatialApp({
       cleanupOrPromoteTransientNode,
       exitEditingNode,
       flyCameraToCardLeftOfPanel,
+      handleChangeDetailEditing,
       selectWordInAiBodyFromDoubleClick,
       syncFrozenCards,
     ],
@@ -8915,9 +9062,27 @@ export function SpatialApp({
     };
 
     document.addEventListener("mouseup", handleMouseUp);
+    const handleSelectionChange = () => {
+      if (
+        settingsTabRef.current !== null ||
+        authGateVisibleRef.current ||
+        portalRef.current.getMode() !== "workspace"
+      ) {
+        return;
+      }
+      if (!isMobileViewportRef.current && lastInputTypeRef.current !== "touch") {
+        return;
+      }
+      if (selectionTimerRef.current !== null) {
+        window.clearTimeout(selectionTimerRef.current);
+      }
+      selectionTimerRef.current = window.setTimeout(evaluateSelection, 150);
+    };
+    document.addEventListener("selectionchange", handleSelectionChange);
     return () => {
       evaluateSelectionRef.current = null;
       document.removeEventListener("mouseup", handleMouseUp);
+      document.removeEventListener("selectionchange", handleSelectionChange);
       if (selectionTimerRef.current !== null) {
         window.clearTimeout(selectionTimerRef.current);
       }
@@ -9559,7 +9724,16 @@ export function SpatialApp({
     setSelectedNodeId(noteNode.id);
     syncFrozenCards(performance.now());
     void persistNodeToStorage(noteNode);
-  }, [collectActivePhysicsTargets, persistNodeToStorage, syncFrozenCards]);
+    if (isMobileViewportRef.current) {
+      openRightPanelForNodeRef.current?.(noteNode.id, { forceTab: "detail", mobileSnap: "full" });
+      handleChangeDetailEditing("user");
+    }
+  }, [
+    collectActivePhysicsTargets,
+    handleChangeDetailEditing,
+    persistNodeToStorage,
+    syncFrozenCards,
+  ]);
 
   const handleCreateTable = useCallback(() => {
     const wsId = activeWorkspaceIdRef.current;
@@ -9620,6 +9794,9 @@ export function SpatialApp({
     setSelectedNodeId(tableNode.id);
     syncFrozenCards(performance.now());
     void persistNodeToStorage(tableNode);
+    if (isMobileViewportRef.current) {
+      openRightPanelForNodeRef.current?.(tableNode.id, { forceTab: "detail", mobileSnap: "full" });
+    }
   }, [collectActivePhysicsTargets, persistNodeToStorage, syncFrozenCards]);
 
   const handleCreateTimeline = useCallback(() => {
@@ -9672,6 +9849,12 @@ export function SpatialApp({
     setSelectedNodeId(timelineNode.id);
     syncFrozenCards(performance.now());
     void persistNodeToStorage(timelineNode);
+    if (isMobileViewportRef.current) {
+      openRightPanelForNodeRef.current?.(timelineNode.id, {
+        forceTab: "detail",
+        mobileSnap: "full",
+      });
+    }
   }, [collectActivePhysicsTargets, persistNodeToStorage, syncFrozenCards]);
 
   const handleCreateCardByKind = useCallback(
@@ -13538,7 +13721,7 @@ export function SpatialApp({
           armSuppressNextCardClick(result.cardId, 350);
           if (result.isDoubleTap) {
             suppressNextDblClickUntilMsRef.current = now + 350;
-            openRightPanelForNode(result.cardId, { forceTab: "detail" });
+            openRightPanelForNode(result.cardId, { forceTab: "detail", mobileSnap: "full" });
             const wsId = activeWorkspaceIdRef.current;
             const tappedNode = wsId
               ? workspaceContentRef.current[wsId]?.nodes.find(
@@ -13991,9 +14174,12 @@ export function SpatialApp({
   const authGateVisible = isProbingSameOriginGate || showBlockingAuthGate || showDialogAuthGate;
   authGateVisibleRef.current = authGateVisible;
 
-  // ===== v0.5-M1 Android Hardware / Gesture Back Button Single-Sentinel Navigation Stack =====
+  const mobileAtlasEditSheetOpen =
+    isMobileViewport && (editingAtlasSummaryId !== null || draftWorkspace !== null);
+
+  // ===== v0.5-M1 & M2 Android Hardware / Gesture Back Button Single-Sentinel Navigation Stack =====
   // P2-1: Disable back-nav interception when fullscreen blocking AuthGateModal is visible so
-  // users are never trapped on the login gate; include dockMenu, activeSelection, and draftWorkspace.
+  // users are never trapped on the login gate; include all Tier 1-5 mobile UI layers.
   useMobileBackNavigation({
     enabled: !(isProbingSameOriginGate || showBlockingAuthGate),
     state: {
@@ -14001,16 +14187,18 @@ export function SpatialApp({
       searchOpen,
       authGateDialogOpen: showDialogAuthGate,
       dockMenuOpen,
+      mobileActionSheetOpen: panelMobileMenuOpen,
+      atlasEditSheetOpen: mobileAtlasEditSheetOpen,
       connectingActive: connectingFrom !== null || edgeConnectActive,
       longPressActionOpen: longPressActionTarget !== null,
       activeSelectionOpen: activeSelection !== null,
       selectedEdgeActive,
       detailEditingActive: rightPanel.detailEditing !== "none",
       canvasEditingActive: canvasEditingNodeId !== null,
-      atlasSummaryEditingActive: editingAtlasSummaryId !== null,
-      draftWorkspaceOpen: draftWorkspace !== null,
+      atlasSummaryEditingActive: !isMobileViewport && editingAtlasSummaryId !== null,
+      draftWorkspaceOpen: !isMobileViewport && draftWorkspace !== null,
       rightPanelOpen: rightPanel.nodeId !== null,
-      leftSidebarOpen: leftSidebarOpen && !leftSidebarPinned,
+      leftSidebarOpen: isMobileViewport ? leftSidebarOpen : leftSidebarOpen && !leftSidebarPinned,
       inWorkspace: uiMode === "workspace" || uiMode === "entering",
     },
     handlers: {
@@ -14022,6 +14210,14 @@ export function SpatialApp({
       },
       onCloseAuthGate: () => setAuthGateDialogOpen(false),
       onCloseDockMenu: () => setDockMenuOpen(false),
+      onCloseMobileActionSheet: () => setPanelMobileMenuCloseSignal((seq) => seq + 1),
+      onCloseAtlasEditSheet: () => {
+        if (draftWorkspaceRef.current) {
+          handleDiscardDraftWorkspace();
+        } else {
+          handleCancelAtlasSummaryEdit();
+        }
+      },
       onCancelConnect: () => {
         clearTouchConnectMode();
         cancelActiveEdgeLink();
@@ -14138,6 +14334,23 @@ export function SpatialApp({
     };
   }, []);
 
+  const suppressFloatingSelBar =
+    activeSelection !== null &&
+    rightPanelVisible &&
+    (isMobileViewport || lastInputTypeRef.current === "touch");
+
+  const mobileUndoLabel = undoAction
+    ? undoAction.type === "card"
+      ? `已删除「${undoAction.node.title.trim() || "卡片"}」`
+      : undoAction.type === "workspace"
+        ? `已删除「${undoAction.workspace.title.trim() || "画布"}」`
+        : undoAction.type === "edge"
+          ? "已断开连线"
+          : undoAction.type === "convert"
+            ? "已切换形态"
+            : "已修改画布"
+    : "";
+
   // P0-1: NEVER unmount `.stage` or `<canvas>` when `showBlockingAuthGate` is true so
   // ResizeObserver, RAF loop, Canvas2D context, wheel, and dblclick listeners initialize once
   // and remain intact after login or "暂不同步，仅本地试用".
@@ -14147,6 +14360,8 @@ export function SpatialApp({
       data-service={APP_METADATA.service}
       data-version={APP_METADATA.version}
       data-view-mode={uiMode}
+      data-mobile={isMobileViewport ? "true" : "false"}
+      data-mobile-sheet-snap={isMobileViewport && rightPanelVisible ? mobileSheetSnap : undefined}
     >
       <div
         className="stage"
@@ -14207,7 +14422,7 @@ export function SpatialApp({
                   ? "空白"
                   : `${liveCardCount} 张卡 · ${formatRelativeAge(ws.lastVisitedDaysAgo)}`;
 
-              const isEditingSummary = editingAtlasSummaryId === ws.id;
+              const isEditingSummary = !isMobileViewport && editingAtlasSummaryId === ws.id;
               const hasSummary = ws.summary.trim().length > 0;
               const isPulsingWs = pulsingWorkspaceId === ws.id;
 
@@ -14357,7 +14572,7 @@ export function SpatialApp({
               );
             })}
 
-            {draftWorkspace ? (
+            {!isMobileViewport && draftWorkspace ? (
               <div
                 className="doc-card is-creating is-editing"
                 style={{ left: `${draftWorkspace.x}px`, top: `${draftWorkspace.y}px` }}
@@ -14633,19 +14848,29 @@ export function SpatialApp({
       {undoAction ? (
         <button
           type="button"
-          className="edge-undo-pill"
+          className={`edge-undo-pill ${isMobileViewport ? "is-mobile-toast" : ""} ${isMobileViewport && rightPanelVisible ? `is-above-sheet is-snap-${mobileSheetSnap}` : ""}`.trim()}
           data-edge-undo-pill
           data-undo-type={undoAction.type}
+          data-mobile-undo-toast={isMobileViewport ? "true" : undefined}
           inert={authGateVisible}
           aria-hidden={authGateVisible || undefined}
-          style={{ left: `${undoAction.x}px`, top: `${undoAction.y}px` }}
+          style={
+            isMobileViewport ? undefined : { left: `${undoAction.x}px`, top: `${undoAction.y}px` }
+          }
           onPointerDown={(e) => e.stopPropagation()}
           onClick={(e) => {
             e.stopPropagation();
             handleUndoAction();
           }}
         >
-          撤销
+          {isMobileViewport ? (
+            <>
+              <span className="edge-undo-pill__msg">{mobileUndoLabel}</span>
+              <strong className="edge-undo-pill__action">撤销</strong>
+            </>
+          ) : (
+            "撤销"
+          )}
         </button>
       ) : null}
 
@@ -14696,7 +14921,7 @@ export function SpatialApp({
               const target = longPressActionTarget;
               clearLongPressActionTarget();
               if (target.board === "workspace") {
-                openRightPanelForNode(target.id, { forceTab: "detail" });
+                openRightPanelForNode(target.id, { forceTab: "detail", mobileSnap: "full" });
                 const wsId = activeWorkspaceIdRef.current;
                 const node = wsId
                   ? workspaceContentRef.current[wsId]?.nodes.find(
@@ -14745,61 +14970,146 @@ export function SpatialApp({
         </div>
       ) : null}
 
-      {/* Top-left Sidebar Toggle + SearchBar + Breadcrumb HUD (Top-right intentionally empty) */}
-      <div
-        className={`hud hud--top-left ${searchOpen ? "is-search-open" : ""}`.trim()}
-        inert={authGateVisible}
-        aria-hidden={authGateVisible || undefined}
-      >
-        <button
-          type="button"
-          className={`hud__icon-btn ${leftSidebarOpen ? "is-active" : ""}`}
-          data-left-sidebar-toggle="true"
-          aria-label="侧边栏"
-          aria-expanded={leftSidebarOpen}
-          title="侧边栏 (⌘\)"
-          onClick={handleToggleLeftSidebar}
+      {/* Top HUD: Minimal 48px 4-element Mobile Topbar (< 768px) OR Desktop v0.4 Top-left + Top-right */}
+      {isMobileViewport ? (
+        <header
+          className="hud hud--mobile-topbar"
+          data-mobile-topbar="true"
+          data-ui-overlay="true"
+          inert={authGateVisible}
+          aria-hidden={authGateVisible || undefined}
+          onPointerDown={(e) => e.stopPropagation()}
         >
-          <svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true">
-            <rect
-              x="1.75"
-              y="2.75"
-              width="12.5"
-              height="10.5"
-              rx="2"
-              fill="none"
-              stroke="currentColor"
-              strokeWidth="1.5"
-            />
-            <path d="M6 3v10" stroke="currentColor" strokeWidth="1.5" />
-          </svg>
-        </button>
-        <SearchBar
-          workspaces={workspaces}
-          nodes={allWorkspaceNodes}
-          mode={uiMode === "atlas" ? "atlas" : "workspace"}
-          activeWorkspaceId={activeWorkspaceId}
-          disabled={settingsTab !== null || authGateVisible}
-          closeSignal={searchCloseSignal}
-          onSelectHit={handleSelectSearchHit}
-          onOpenChange={handleSearchOpenChange}
-        />
-        <nav className="hud--crumb" aria-label="空间导航">
-          {uiMode === "atlas" ? (
-            <strong>Atlas</strong>
-          ) : (
-            <>
-              <button type="button" className="hud__link" onClick={exitWorkspace}>
-                Atlas
-              </button>
-              <span aria-hidden="true">/</span>
-              <strong>{activeWorkspace?.title ?? "子画布"}</strong>
-            </>
-          )}
-        </nav>
-      </div>
+          <button
+            type="button"
+            className={`hud__icon-btn mobile-topbar__btn ${leftSidebarOpen ? "is-active" : ""}`}
+            data-left-sidebar-toggle="true"
+            aria-label="侧边栏"
+            aria-expanded={leftSidebarOpen}
+            onClick={handleToggleLeftSidebar}
+          >
+            <svg viewBox="0 0 16 16" width="20" height="20" aria-hidden="true">
+              <rect
+                x="1.75"
+                y="2.75"
+                width="12.5"
+                height="10.5"
+                rx="2"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="1.5"
+              />
+              <path d="M6 3v10" stroke="currentColor" strokeWidth="1.5" />
+            </svg>
+          </button>
 
-      {/* Left Group & Node List Sidebar (Collapsed by default, ⌘\ toggles, floating or pinned) */}
+          {uiMode === "atlas" ? (
+            <span className="mobile-topbar__title" data-mobile-topbar-title="atlas">
+              Atlas
+            </span>
+          ) : (
+            <button
+              type="button"
+              className="mobile-topbar__back-title"
+              data-mobile-topbar-title="workspace"
+              aria-label={`返回 Atlas，当前画布 ${activeWorkspace?.title ?? "子画布"}`}
+              onClick={exitWorkspace}
+            >
+              <span className="mobile-topbar__chev" aria-hidden="true">
+                ‹
+              </span>
+              <span className="mobile-topbar__title-text">
+                {activeWorkspace?.title ?? "子画布"}
+              </span>
+            </button>
+          )}
+
+          <SearchBar
+            workspaces={workspaces}
+            nodes={allWorkspaceNodes}
+            mode={uiMode === "atlas" ? "atlas" : "workspace"}
+            activeWorkspaceId={activeWorkspaceId}
+            disabled={settingsTab !== null || authGateVisible}
+            mobileMode={true}
+            closeSignal={searchCloseSignal}
+            onSelectHit={handleSelectSearchHit}
+            onOpenChange={handleSearchOpenChange}
+          />
+
+          <SyncStatusIndicator
+            authStatus={cloudRuntime.authStatus}
+            syncSnapshot={cloudRuntime.syncSnapshot}
+            pendingOutboxCount={cloudRuntime.pendingOutboxCount}
+            localTrialDismissed={localTrialDismissed}
+            inspectorOpen={false}
+            readingPanelOpen={rightPanelVisible}
+            mobileCompact={true}
+            inert={authGateVisible}
+            sessionExpiresAt={cloudRuntime.sessionExpiresAt}
+            onOpenAuthGate={() => setAuthGateDialogOpen(true)}
+            onOpenSyncSettings={() => openSettingsModal("sync")}
+            onRetrySync={cloudRuntime.handleSyncNow}
+          />
+        </header>
+      ) : (
+        <>
+          {/* Top-left Sidebar Toggle + SearchBar + Breadcrumb HUD (Top-right intentionally empty) */}
+          <div
+            className={`hud hud--top-left ${searchOpen ? "is-search-open" : ""}`.trim()}
+            inert={authGateVisible}
+            aria-hidden={authGateVisible || undefined}
+          >
+            <button
+              type="button"
+              className={`hud__icon-btn ${leftSidebarOpen ? "is-active" : ""}`}
+              data-left-sidebar-toggle="true"
+              aria-label="侧边栏"
+              aria-expanded={leftSidebarOpen}
+              title="侧边栏 (⌘\)"
+              onClick={handleToggleLeftSidebar}
+            >
+              <svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true">
+                <rect
+                  x="1.75"
+                  y="2.75"
+                  width="12.5"
+                  height="10.5"
+                  rx="2"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="1.5"
+                />
+                <path d="M6 3v10" stroke="currentColor" strokeWidth="1.5" />
+              </svg>
+            </button>
+            <SearchBar
+              workspaces={workspaces}
+              nodes={allWorkspaceNodes}
+              mode={uiMode === "atlas" ? "atlas" : "workspace"}
+              activeWorkspaceId={activeWorkspaceId}
+              disabled={settingsTab !== null || authGateVisible}
+              closeSignal={searchCloseSignal}
+              onSelectHit={handleSelectSearchHit}
+              onOpenChange={handleSearchOpenChange}
+            />
+            <nav className="hud--crumb" aria-label="空间导航">
+              {uiMode === "atlas" ? (
+                <strong>Atlas</strong>
+              ) : (
+                <>
+                  <button type="button" className="hud__link" onClick={exitWorkspace}>
+                    Atlas
+                  </button>
+                  <span aria-hidden="true">/</span>
+                  <strong>{activeWorkspace?.title ?? "子画布"}</strong>
+                </>
+              )}
+            </nav>
+          </div>
+        </>
+      )}
+
+      {/* Left Group & Node List Sidebar (Collapsed by default, ⌘\ toggles, floating/pinned desktop or overlay drawer mobile) */}
       <LeftGroupSidebar
         open={leftSidebarOpen}
         pinned={leftSidebarPinned}
@@ -14809,7 +15119,9 @@ export function SpatialApp({
         groups={derivedWorkspaceGroups}
         nodes={currentBundle.nodes}
         activeNodeId={canvasEditingNodeId ?? rightPanel.nodeId ?? selectedNodeId}
+        isMobileViewport={isMobileViewport}
         inert={authGateVisible}
+        onClose={() => setLeftSidebarVisibility(false)}
         onTogglePin={handleToggleLeftSidebarPin}
         onHoverGroup={handleHoverGroup}
         onFocusGroup={flyToWorkspaceGroup}
@@ -14818,7 +15130,7 @@ export function SpatialApp({
         onFocusWorkspace={flyToAtlasWorkspace}
       />
 
-      {/* Fused 3-Tab UnifiedRightPanel (v0.4: replaces ReadingPanel & RightInspectorSidebar) */}
+      {/* Fused 3-Tab UnifiedRightPanel (Desktop side panel OR Mobile 2-snap draggable Bottom Sheet) */}
       <UnifiedRightPanel
         node={panelNode}
         activeTab={rightPanel.activeTab}
@@ -14839,6 +15151,17 @@ export function SpatialApp({
         inert={authGateVisible}
         sessionResetSeq={panelSessionResetSeq}
         panelHandleRef={unifiedPanelHandleRef}
+        isMobileViewport={isMobileViewport}
+        mobileSheetSnap={mobileSheetSnap}
+        onMobileSheetSnapChange={(nextSnap) => {
+          mobileSheetSnapRef.current = nextSnap;
+          setMobileSheetSnap(nextSnap);
+        }}
+        onStartConnect={(targetNodeId) => startTouchConnectMode("workspace", targetNodeId)}
+        touchInlineSelection={suppressFloatingSelBar ? activeSelection : null}
+        onSelectionBarAction={handleSelectionBarAction}
+        onMobileMenuOpenChange={setPanelMobileMenuOpen}
+        mobileMenuCloseSignal={panelMobileMenuCloseSignal}
         onSelectTab={handleSelectPanelTab}
         onChangeDetailEditing={handleChangeDetailEditing}
         onSwitchFromCanvasToPanelEdit={handleSwitchFromCanvasToPanelEdit}
@@ -14879,13 +15202,13 @@ export function SpatialApp({
         onDeleteNode={handleDeleteNode}
       />
 
-      {/* Bottom-left Minimalist Creation Dock (Shifts right when LeftGroupSidebar is open) */}
+      {/* Bottom-left Minimalist Creation Dock (Shifts right when LeftGroupSidebar is open; fades out when mobile sheet is open) */}
       <div
         ref={dockWrapRef}
-        className={`hud hud--dock ${leftSidebarOpen ? "is-left-shifted" : ""}`}
+        className={`hud hud--dock ${leftSidebarOpen && !isMobileViewport ? "is-left-shifted" : ""} ${isMobileViewport && rightPanelVisible ? "is-sheet-hidden" : ""}`.trim()}
         data-hud-dock
-        inert={authGateVisible}
-        aria-hidden={authGateVisible || undefined}
+        inert={authGateVisible || (isMobileViewport && rightPanelVisible)}
+        aria-hidden={authGateVisible || (isMobileViewport && rightPanelVisible) || undefined}
       >
         {uiMode === "atlas" ? (
           <button type="button" className="hud__pill" onClick={handleStartDraftWorkspace}>
@@ -14912,7 +15235,7 @@ export function SpatialApp({
             >
               ▾
             </button>
-            {dockMenuOpen ? (
+            {dockMenuOpen && !isMobileViewport ? (
               <div className="popover-menu dock-create-menu" role="menu" aria-label="新建卡片类型">
                 {ORDERED_CARD_KINDS.map((kind) => (
                   <button
@@ -14936,28 +15259,76 @@ export function SpatialApp({
         )}
       </div>
 
-      {/* Top-right Minimal Realtime Sync Status Indicator (Designer §2.1) */}
-      <SyncStatusIndicator
-        authStatus={cloudRuntime.authStatus}
-        syncSnapshot={cloudRuntime.syncSnapshot}
-        pendingOutboxCount={cloudRuntime.pendingOutboxCount}
-        localTrialDismissed={localTrialDismissed}
-        inspectorOpen={false}
-        readingPanelOpen={rightPanelVisible}
-        inert={authGateVisible}
-        sessionExpiresAt={cloudRuntime.sessionExpiresAt}
-        onOpenAuthGate={() => setAuthGateDialogOpen(true)}
-        onOpenSyncSettings={() => openSettingsModal("sync")}
-        onRetrySync={cloudRuntime.handleSyncNow}
-      />
-
-      {/* Bottom-right Unified Settings Gear Button (Hidden while UnifiedRightPanel is open; zero notification dot per v0.3) */}
-      {!rightPanelVisible ? (
+      {/* Mobile Bottom Action Sheet for + 笔记 ▾ New Card Kind Menu */}
+      {isMobileViewport && dockMenuOpen ? (
         <div
-          className="hud hud--sys"
-          data-hud-sys
+          className="mobile-action-sheet-layer"
+          data-mobile-action-sheet="dock-create"
+          data-ui-overlay="true"
+          onPointerDown={(e) => e.stopPropagation()}
+        >
+          <button
+            type="button"
+            className="mobile-action-sheet__scrim"
+            aria-label="关闭新建卡片菜单"
+            tabIndex={-1}
+            onClick={() => setDockMenuOpen(false)}
+          />
+          <div className="mobile-action-sheet" role="menu" aria-label="新建卡片类型">
+            {ORDERED_CARD_KINDS.map((kind) => (
+              <button
+                key={kind}
+                type="button"
+                role="menuitem"
+                className="mobile-action-sheet__item"
+                data-dock-create-kind={kind}
+                onClick={() => handleCreateCardByKind(kind)}
+              >
+                <span className="dock-create-menu__label">
+                  <CardKindGlyph kind={kind} size={12} />
+                  <span>{CARD_KIND_META[kind].label}</span>
+                </span>
+                {kind === activeDefaultCardKind ? (
+                  <span className="mobile-action-sheet__badge">默认</span>
+                ) : null}
+              </button>
+            ))}
+            <div className="mobile-action-sheet__gap" aria-hidden="true" />
+            <button
+              type="button"
+              className="mobile-action-sheet__cancel"
+              onClick={() => setDockMenuOpen(false)}
+            >
+              取消
+            </button>
+          </div>
+        </div>
+      ) : null}
+
+      {/* Top-right Minimal Realtime Sync Status Indicator (Desktop only — mobile renders compact dot inside topbar) */}
+      {!isMobileViewport ? (
+        <SyncStatusIndicator
+          authStatus={cloudRuntime.authStatus}
+          syncSnapshot={cloudRuntime.syncSnapshot}
+          pendingOutboxCount={cloudRuntime.pendingOutboxCount}
+          localTrialDismissed={localTrialDismissed}
+          inspectorOpen={false}
+          readingPanelOpen={rightPanelVisible}
           inert={authGateVisible}
-          aria-hidden={authGateVisible || undefined}
+          sessionExpiresAt={cloudRuntime.sessionExpiresAt}
+          onOpenAuthGate={() => setAuthGateDialogOpen(true)}
+          onOpenSyncSettings={() => openSettingsModal("sync")}
+          onRetrySync={cloudRuntime.handleSyncNow}
+        />
+      ) : null}
+
+      {/* Bottom-right Unified Settings Gear Button (Hidden on desktop while panel open; smoothly fades on mobile) */}
+      {!rightPanelVisible || isMobileViewport ? (
+        <div
+          className={`hud hud--sys ${isMobileViewport && rightPanelVisible ? "is-sheet-hidden" : ""}`.trim()}
+          data-hud-sys
+          inert={authGateVisible || (isMobileViewport && rightPanelVisible)}
+          aria-hidden={authGateVisible || (isMobileViewport && rightPanelVisible) || undefined}
         >
           <button
             type="button"
@@ -15055,10 +15426,117 @@ export function SpatialApp({
         </div>
       ) : null}
 
+      {/* Mobile Fullscreen Single-Zone Atlas Edit Sheet (Designer §7 — zero tabs; line 1 = title, rest = summary) */}
+      {mobileAtlasEditSheetOpen ? (
+        <div
+          className="mobile-atlas-edit-sheet"
+          role="dialog"
+          aria-modal="true"
+          aria-label={draftWorkspace ? "新建画布" : "编辑画布"}
+          data-mobile-atlas-edit-sheet="true"
+          data-ui-overlay="true"
+          onPointerDown={(e) => e.stopPropagation()}
+          onDoubleClick={(e) => e.stopPropagation()}
+        >
+          <div className="mobile-atlas-edit-sheet__head">
+            <button
+              type="button"
+              className="mobile-atlas-edit-sheet__btn"
+              data-mobile-atlas-cancel="true"
+              onClick={() => {
+                if (draftWorkspaceRef.current) {
+                  handleDiscardDraftWorkspace();
+                } else {
+                  handleCancelAtlasSummaryEdit();
+                }
+              }}
+            >
+              取消
+            </button>
+            <h2 className="mobile-atlas-edit-sheet__title">
+              {draftWorkspace ? "新建画布" : "编辑画布"}
+            </h2>
+            <button
+              type="button"
+              className="mobile-atlas-edit-sheet__btn mobile-atlas-edit-sheet__btn--done"
+              data-mobile-atlas-done="true"
+              onClick={() => {
+                if (draftWorkspaceRef.current) {
+                  const val =
+                    draftEditorHandleRef.current?.flush() ?? draftWorkspaceRef.current.title;
+                  handleCommitDraftWorkspace(val);
+                } else {
+                  const val = atlasEditorHandleRef.current?.flush() ?? atlasSummaryDraftRef.current;
+                  handleCommitAtlasSummaryEdit(val);
+                }
+              }}
+            >
+              完成
+            </button>
+          </div>
+          <div className="mobile-atlas-edit-sheet__body sheet__body">
+            {draftWorkspace ? (
+              <UnifiedMarkdownEditor
+                value={draftWorkspace.title}
+                ariaLabel="新画布名称"
+                placeholder="第一行输入画布标题，换行输入简介…"
+                variant="atlas"
+                firstLineAsTitle={true}
+                disableTab={true}
+                saveOnModEnter={true}
+                autoFocus={true}
+                debounceMs={0}
+                editorHandleRef={draftEditorHandleRef}
+                onChange={(nextDoc) => {
+                  discardingDraftWorkspaceRef.current = false;
+                  if (draftWorkspaceRef.current) {
+                    const next = { ...draftWorkspaceRef.current, title: nextDoc };
+                    draftWorkspaceRef.current = next;
+                    setDraftWorkspace(next);
+                  }
+                }}
+                onSaveAndExit={(finalDoc) => {
+                  discardingDraftWorkspaceRef.current = false;
+                  if (draftWorkspaceRef.current) {
+                    draftWorkspaceRef.current = {
+                      ...draftWorkspaceRef.current,
+                      title: finalDoc,
+                    };
+                  }
+                  handleCommitDraftWorkspace(finalDoc);
+                }}
+              />
+            ) : (
+              <UnifiedMarkdownEditor
+                value={atlasSummaryDraft}
+                ariaLabel="画布标题与简介"
+                placeholder="第一行输入画布标题，换行输入简介…"
+                variant="atlas"
+                firstLineAsTitle={true}
+                disableTab={true}
+                saveOnModEnter={true}
+                autoFocus={true}
+                debounceMs={0}
+                editorHandleRef={atlasEditorHandleRef}
+                onChange={(nextDoc) => {
+                  atlasSummaryDraftRef.current = nextDoc;
+                  setAtlasSummaryDraft(nextDoc);
+                }}
+                onSaveAndExit={(finalDoc) => {
+                  atlasSummaryDraftRef.current = finalDoc;
+                  handleCommitAtlasSummaryEdit(finalDoc);
+                }}
+              />
+            )}
+          </div>
+        </div>
+      ) : null}
+
       {/* Unified 5-Tab Settings Center Modal (⌘,) */}
       <SettingsModal
         open={settingsTab !== null}
         activeTab={settingsTab ?? "models"}
+        isMobileViewport={isMobileViewport}
         onSelectTab={setSettingsTab}
         onClose={closeSettingsModal}
         mode={uiMode === "atlas" ? "atlas" : "workspace"}
@@ -15130,7 +15608,10 @@ export function SpatialApp({
         inert={authGateVisible}
         aria-hidden={authGateVisible || undefined}
       >
-        <SelectionFloatingBar selection={activeSelection} onAction={handleSelectionBarAction} />
+        <SelectionFloatingBar
+          selection={suppressFloatingSelBar ? null : activeSelection}
+          onAction={handleSelectionBarAction}
+        />
 
         {/* Lightweight ?lab=1 Tuning Panel & Zoom Readout (Strictly absent unless ?lab=1 is set) */}
         {labEnabled ? (

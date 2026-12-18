@@ -8,6 +8,8 @@ export interface BackNavLayerState {
   readonly searchOpen: boolean;
   readonly authGateDialogOpen: boolean;
   readonly dockMenuOpen?: boolean;
+  readonly mobileActionSheetOpen?: boolean;
+  readonly atlasEditSheetOpen?: boolean;
   /** Tier 2: Transient modes */
   readonly connectingActive: boolean;
   readonly longPressActionOpen: boolean;
@@ -30,6 +32,8 @@ export type BackNavAction =
   | "close_search"
   | "close_auth_gate"
   | "close_dock_menu"
+  | "close_mobile_action_sheet"
+  | "close_atlas_edit_sheet"
   | "cancel_connect"
   | "close_long_press_action"
   | "clear_active_selection"
@@ -47,6 +51,8 @@ export interface BackNavHandlers {
   readonly onCloseSearch: () => void;
   readonly onCloseAuthGate: () => void;
   readonly onCloseDockMenu?: () => void;
+  readonly onCloseMobileActionSheet?: () => void;
+  readonly onCloseAtlasEditSheet?: () => void;
   readonly onCancelConnect: () => void;
   readonly onCloseLongPressAction: () => void;
   readonly onClearActiveSelection?: () => void;
@@ -83,6 +89,8 @@ export function countActiveBackLayers(state: BackNavLayerState): number {
   if (state.searchOpen) count += 1;
   if (state.authGateDialogOpen) count += 1;
   if (state.dockMenuOpen) count += 1;
+  if (state.mobileActionSheetOpen) count += 1;
+  if (state.atlasEditSheetOpen) count += 1;
   if (state.connectingActive) count += 1;
   if (state.longPressActionOpen) count += 1;
   if (state.activeSelectionOpen) count += 1;
@@ -110,7 +118,9 @@ export function resolveTopBackLayer(state: BackNavLayerState): BackNavAction | n
   if (state.settingsOpen) return "close_settings";
   if (state.searchOpen) return "close_search";
   if (state.authGateDialogOpen) return "close_auth_gate";
+  if (state.mobileActionSheetOpen) return "close_mobile_action_sheet";
   if (state.dockMenuOpen) return "close_dock_menu";
+  if (state.atlasEditSheetOpen) return "close_atlas_edit_sheet";
 
   if (state.connectingActive) return "cancel_connect";
   if (state.longPressActionOpen) return "close_long_press_action";
@@ -146,6 +156,10 @@ export function simulateCloseTopLayer(
       return { ...state, authGateDialogOpen: false };
     case "close_dock_menu":
       return { ...state, dockMenuOpen: false };
+    case "close_mobile_action_sheet":
+      return { ...state, mobileActionSheetOpen: false };
+    case "close_atlas_edit_sheet":
+      return { ...state, atlasEditSheetOpen: false };
     case "cancel_connect":
       return { ...state, connectingActive: false };
     case "close_long_press_action":
@@ -225,6 +239,12 @@ function dispatchBackAction(action: BackNavAction, handlers: BackNavHandlers): v
       return;
     case "close_dock_menu":
       handlers.onCloseDockMenu?.();
+      return;
+    case "close_mobile_action_sheet":
+      handlers.onCloseMobileActionSheet?.();
+      return;
+    case "close_atlas_edit_sheet":
+      handlers.onCloseAtlasEditSheet?.();
       return;
     case "cancel_connect":
       handlers.onCancelConnect();
