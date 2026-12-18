@@ -151,11 +151,20 @@ export const SyncStatusIndicator = memo(function SyncStatusIndicator({
   const lastPopoverCloseSignalRef = useRef<number>(popoverCloseSignal);
 
   useEffect(() => {
-    onPopoverOpenChange?.(popoverOpen);
+    onPopoverOpenChange?.(popoverOpen && !inert);
     return () => {
       onPopoverOpenChange?.(false);
     };
-  }, [onPopoverOpenChange, popoverOpen]);
+  }, [inert, onPopoverOpenChange, popoverOpen]);
+
+  useEffect(() => {
+    if (!inert) {
+      return;
+    }
+    clickInterceptorCleanupRef.current?.();
+    clickInterceptorCleanupRef.current = null;
+    setPopoverOpen(false);
+  }, [inert]);
 
   useEffect(() => {
     if (popoverCloseSignal !== lastPopoverCloseSignalRef.current) {
@@ -199,7 +208,7 @@ export const SyncStatusIndicator = memo(function SyncStatusIndicator({
   // P1-10: Close popover on outside click and consume BOTH pointerdown and the trailing capture-phase
   // click so outside clicks NEVER leak through to trigger Atlas dive or card selection/drag underneath.
   useEffect(() => {
-    if (!popoverOpen) {
+    if (!popoverOpen || inert) {
       return;
     }
     const handleOutside = (ev: globalThis.PointerEvent) => {
@@ -247,7 +256,7 @@ export const SyncStatusIndicator = memo(function SyncStatusIndicator({
       window.removeEventListener("pointerdown", handleOutside, true);
       window.removeEventListener("keydown", handleKey, true);
     };
-  }, [popoverOpen]);
+  }, [inert, popoverOpen]);
 
   // Close popover if status transitions to local_only or auth_required
   useEffect(() => {
@@ -290,6 +299,9 @@ export const SyncStatusIndicator = memo(function SyncStatusIndicator({
   }
 
   const handlePillClick = () => {
+    if (inert) {
+      return;
+    }
     if (visualKind === "auth_required") {
       onOpenAuthGate();
       return;
@@ -393,7 +405,7 @@ export const SyncStatusIndicator = memo(function SyncStatusIndicator({
         )}
       </button>
 
-      {popoverOpen
+      {popoverOpen && !inert
         ? (() => {
             const popoverEl = (
               <div

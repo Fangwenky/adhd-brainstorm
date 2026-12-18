@@ -6267,7 +6267,8 @@ button.unified-panel__context-badge {
 }
 
 /* ----- SearchBar Mobile Fullscreen Overlay ----- */
-.search-bar--mobile-overlay {
+.search-bar.search-bar--mobile-overlay,
+.search-bar.search-bar--mobile-overlay.is-open {
   position: fixed;
   top: var(--vv-top, 0px);
   left: 0;
@@ -6286,7 +6287,8 @@ button.unified-panel__context-badge {
   pointer-events: auto;
 }
 
-html[data-kb-open="true"] .search-bar--mobile-overlay {
+html[data-kb-open="true"] .search-bar.search-bar--mobile-overlay,
+html[data-kb-open="true"] .search-bar.search-bar--mobile-overlay.is-open {
   padding-bottom: 0;
 }
 
@@ -6301,13 +6303,14 @@ html[data-kb-open="true"] .search-bar--mobile-overlay {
   background: var(--surface-card);
 }
 
-.search-bar__field--mobile {
+.search-bar.search-bar--mobile-overlay .search-bar__field--mobile {
   flex: 1 1 auto;
   min-width: 0;
   height: 40px;
   border-radius: var(--r-pill);
   border: 1px solid var(--line-3);
   background: var(--surface-sunken);
+  box-shadow: none;
   padding: 0 12px;
   display: flex;
   align-items: center;
@@ -6337,6 +6340,7 @@ html[data-kb-open="true"] .search-bar--mobile-overlay {
   position: static;
   flex: 1 1 auto;
   width: 100%;
+  max-width: none;
   max-height: none;
   overflow-y: auto;
   border: none;
@@ -7000,6 +7004,7 @@ html[data-kb-open="true"] .mobile-atlas-edit-sheet {
 
 .settings-modal.is-mobile-fullscreen .settings-modal__tab {
   flex: 0 0 auto;
+  width: auto;
   height: 36px;
   min-height: 36px;
   padding: 0 14px;
@@ -7008,6 +7013,7 @@ html[data-kb-open="true"] .mobile-atlas-edit-sheet {
   background: var(--surface-sunken);
   color: var(--ink-2);
   font-size: 14px;
+  text-align: center;
   white-space: nowrap;
 }
 

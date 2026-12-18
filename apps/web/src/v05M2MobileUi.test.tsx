@@ -1092,7 +1092,9 @@ describe("v0.5-M2 Mobile < 768px Full Responsive UI & Desktop Regression Suite",
     const css = readFileSync(resolve(webRoot, "src/styles.css"), "utf8");
 
     // P0-1: pointer-events: auto on mobile search overlay and sync popover
-    expect(css).toMatch(/\.search-bar--mobile-overlay\s*\{[^}]*pointer-events:\s*auto;/s);
+    expect(css).toMatch(
+      /\.search-bar\.search-bar--mobile-overlay,\s*\.search-bar\.search-bar--mobile-overlay\.is-open\s*\{[^}]*pointer-events:\s*auto;/s,
+    );
     expect(css).toMatch(/\.sync-popover\s*\{[^}]*pointer-events:\s*auto;/s);
 
     // P0-2: readingPanelOpen sync-hiding narrowed to >= 768px and <= 1099px, and mobile compact explicitly opacity: 1
@@ -1102,7 +1104,10 @@ describe("v0.5-M2 Mobile < 768px Full Responsive UI & Desktop Regression Suite",
     expect(css).toMatch(/\.hud--sync\.is-mobile-compact[^{]*\{[^}]*opacity:\s*1;/s);
 
     // P0-3: NO --kb-inset inside SearchBar, SettingsModal pane-body, or AuthGateModal
-    const searchOverlayBlock = css.match(/\.search-bar--mobile-overlay\s*\{[^}]*\}/s)?.[0] ?? "";
+    const searchOverlayBlock =
+      css.match(
+        /\.search-bar\.search-bar--mobile-overlay,\s*\.search-bar\.search-bar--mobile-overlay\.is-open\s*\{[^}]*\}/s,
+      )?.[0] ?? "";
     expect(searchOverlayBlock).toContain("top: var(--vv-top, 0px)");
     expect(searchOverlayBlock).not.toContain("--kb-inset");
 
@@ -1515,5 +1520,307 @@ describe("v0.5-M2 Mobile < 768px Full Responsive UI & Desktop Regression Suite",
     expect(onSearchOpenChange).toHaveBeenLastCalledWith(true);
     unmountSearch();
     expect(onSearchOpenChange).toHaveBeenLastCalledWith(false);
+  });
+
+  it("[PR26 R3 P0-1/P1-1] enforces mobile SearchBar overlay specificity (width: 100vw, max-width: none, box-shadow: none) and SettingsModal horizontal tab pill sizing", () => {
+    const webRoot = resolve(__dirname, "..");
+    const css = readFileSync(resolve(webRoot, "src/styles.css"), "utf8");
+
+    // P0-1: .search-bar.search-bar--mobile-overlay.is-open beats desktop .search-bar.is-open (width: 440px)
+    expect(css).toMatch(
+      /\.search-bar\.search-bar--mobile-overlay,\s*\.search-bar\.search-bar--mobile-overlay\.is-open\s*\{[^}]*width:\s*100vw;/s,
+    );
+    expect(css).toMatch(
+      /html\[data-kb-open="true"\]\s+\.search-bar\.search-bar--mobile-overlay,\s*html\[data-kb-open="true"\]\s+\.search-bar\.search-bar--mobile-overlay\.is-open\s*\{[^}]*padding-bottom:\s*0;/s,
+    );
+    expect(css).toMatch(
+      /\.search-bar\.search-bar--mobile-overlay\s+\.search-bar__field--mobile\s*\{[^}]*box-shadow:\s*none;/s,
+    );
+    expect(css).toMatch(/\.search-bar__dropdown--mobile\s*\{[^}]*max-width:\s*none;/s);
+
+    // P1-1: Mobile SettingsModal 5 horizontal tab pills override desktop width: 100% / text-align: left
+    const mobileTabBlock =
+      css.match(
+        /\.settings-modal\.is-mobile-fullscreen\s+\.settings-modal__tab\s*\{[^}]*\}/s,
+      )?.[0] ?? "";
+    expect(mobileTabBlock).toContain("width: auto;");
+    expect(mobileTabBlock).toContain("text-align: center;");
+  });
+
+  it("[PR26 R3 P1-2] closes portaled UnifiedRightPanel action sheet, SyncStatusIndicator popover, and dock-create menu when inert / authGateVisible becomes true and prevents reopening while inert", async () => {
+    installViewportMock(390, 844);
+
+    // 1. UnifiedRightPanel portaled mobile ··· action sheet
+    const noteNode = createNoteNode({
+      id: "note-inert-1",
+      workspaceId: "ws-1",
+      title: "测试卡片",
+      content: "内容",
+    });
+    const onMobileMenuOpenChange = vi.fn();
+    const panelProps = {
+      node: noteNode,
+      activeTab: "detail" as const,
+      detailEditing: "none" as const,
+      canvasEditingThisNode: false,
+      anchors: [],
+      contextCrossLinkNodes: [],
+      availableModels: [],
+      activeTableCell: null,
+      tableStreaming: false,
+      tableAiError: null,
+      lossyConversionHint: false,
+      hasPreviousAiVersion: false,
+      isMobileViewport: true,
+      inert: false,
+      onMobileMenuOpenChange,
+      onSelectTab: vi.fn(),
+      onChangeDetailEditing: vi.fn(),
+      onSwitchFromCanvasToPanelEdit: vi.fn(),
+      onClose: vi.fn(),
+      onLocateCard: vi.fn(),
+      onEnterCanvasEdit: vi.fn(),
+      onToggleRoot: vi.fn(),
+      onConvertKind: vi.fn(),
+      onSwitchAiModel: vi.fn(),
+      onUpdateNote: vi.fn(),
+      onUpdateUserPrompt: vi.fn(),
+      onUpdateAiAnswer: vi.fn(),
+      onUpdateKeyPoints: vi.fn(),
+      onExtractKeyPoints: vi.fn(),
+      onAskAi: vi.fn(),
+      onAbortStream: vi.fn(),
+      onRetryAi: vi.fn(),
+      onForkWithModel: vi.fn(),
+      onRestorePreviousAiVersion: vi.fn(),
+      onDeleteAiAnswer: vi.fn(),
+      onSubmitFollowUp: vi.fn(),
+      onUpdateTable: vi.fn(),
+      onGenerateTableWithAi: vi.fn(),
+      onAbortTableStream: vi.fn(),
+      onUpdateTimelineHeader: vi.fn(),
+      onUpdateTimelineRange: vi.fn(),
+      onUpdateTimelineLane: vi.fn(),
+      onToggleTaskStatus: vi.fn(),
+      onAddTimelineTask: vi.fn(),
+      onJumpToNode: vi.fn(),
+      onHighlightEdge: vi.fn(),
+      onDeleteNode: vi.fn(),
+    };
+
+    const { rerender: rerenderPanel } = render(<UnifiedRightPanel {...panelProps} />);
+    const panelMenuBtn = screen.getByRole("button", { name: "侧栏更多操作" });
+    fireEvent.click(panelMenuBtn);
+    expect(document.querySelector('[data-mobile-action-sheet="panel-menu"]')).not.toBeNull();
+    expect(onMobileMenuOpenChange).toHaveBeenLastCalledWith(true);
+
+    // Transitioning inert -> true immediately closes portaled action sheet
+    rerenderPanel(<UnifiedRightPanel {...panelProps} inert={true} />);
+    expect(document.querySelector('[data-mobile-action-sheet="panel-menu"]')).toBeNull();
+    expect(onMobileMenuOpenChange).toHaveBeenLastCalledWith(false);
+
+    // Cannot be re-opened while inert
+    fireEvent.click(panelMenuBtn);
+    expect(document.querySelector('[data-mobile-action-sheet="panel-menu"]')).toBeNull();
+
+    // Returning inert -> false keeps it closed (no stale state)
+    rerenderPanel(<UnifiedRightPanel {...panelProps} inert={false} />);
+    expect(document.querySelector('[data-mobile-action-sheet="panel-menu"]')).toBeNull();
+
+    cleanup();
+
+    // 2. SyncStatusIndicator portaled mobile popover
+    const onPopoverOpenChange = vi.fn();
+    const syncProps = {
+      authStatus: AUTHED_STATUS,
+      syncSnapshot: {
+        state: "idle" as const,
+        lastSyncAt: Date.now(),
+        pendingOutboxCount: 0,
+        backoffAttempt: 0,
+        nextRetryAt: null,
+        lastError: null,
+        cursor: 1,
+      },
+      pendingOutboxCount: 0,
+      mobileCompact: true,
+      inert: false,
+      sessionExpiresAt: null,
+      onPopoverOpenChange,
+      onOpenAuthGate: vi.fn(),
+      onOpenSyncSettings: vi.fn(),
+      onRetrySync: vi.fn(async () => ({ ok: true })),
+    };
+
+    const { rerender: rerenderSync } = render(<SyncStatusIndicator {...syncProps} />);
+    const syncPill = screen.getByRole("button");
+    fireEvent.click(syncPill);
+    expect(document.querySelector('[data-sync-popover="true"]')).not.toBeNull();
+    expect(onPopoverOpenChange).toHaveBeenLastCalledWith(true);
+
+    // Transitioning inert -> true immediately closes portaled popover
+    rerenderSync(<SyncStatusIndicator {...syncProps} inert={true} />);
+    expect(document.querySelector('[data-sync-popover="true"]')).toBeNull();
+    expect(onPopoverOpenChange).toHaveBeenLastCalledWith(false);
+
+    // Cannot be re-opened while inert
+    fireEvent.click(syncPill);
+    expect(document.querySelector('[data-sync-popover="true"]')).toBeNull();
+
+    // Returning inert -> false keeps popover closed
+    rerenderSync(<SyncStatusIndicator {...syncProps} inert={false} />);
+    expect(document.querySelector('[data-sync-popover="true"]')).toBeNull();
+
+    cleanup();
+
+    // 3. SpatialApp dock-create mobile action sheet closes when AuthGateModal opens (authGateVisible = true)
+    const mockFetch = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith("/api/auth/status")) {
+        return new Response(
+          JSON.stringify({
+            initialized: true,
+            authenticated: false,
+            hasEnvPassword: false,
+            hasUsername: true,
+            username: "tester",
+            vaultSalt: null,
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      return new Response("{}", { status: 404 });
+    });
+    vi.stubGlobal("fetch", mockFetch);
+
+    try {
+      const storage = new MemoryStorage();
+      render(<App initialWorkspaceId="ws-hub-0" storage={storage} />);
+
+      // Wait for auth status probe so mobile topbar shows the compact "登录" pill
+      const loginPill = await screen.findByRole("button", { name: "登录" });
+
+      // Open dock-create mobile bottom action sheet
+      const dockMoreBtn = document.querySelector<HTMLElement>(
+        '[data-dock-create-more="true"]',
+      ) as HTMLElement;
+      fireEvent.click(dockMoreBtn);
+      expect(document.querySelector('[data-mobile-action-sheet="dock-create"]')).not.toBeNull();
+
+      // Open AuthGateModal -> authGateVisible becomes true -> dock-create MUST close automatically
+      fireEvent.click(loginPill);
+      expect(document.querySelector("[data-auth-gate]")).not.toBeNull();
+      expect(document.querySelector('[data-mobile-action-sheet="dock-create"]')).toBeNull();
+
+      // Clicking dock-create toggle while AuthGateModal is open MUST NOT re-open it
+      fireEvent.click(dockMoreBtn);
+      expect(document.querySelector('[data-mobile-action-sheet="dock-create"]')).toBeNull();
+
+      // Dismissing AuthGateModal keeps dock-create closed
+      fireEvent.click(screen.getByRole("button", { name: "关闭登录窗口" }));
+      expect(document.querySelector("[data-auth-gate]")).toBeNull();
+      expect(document.querySelector('[data-mobile-action-sheet="dock-create"]')).toBeNull();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("[PR26 R3 P2-1/P2-2/P2-3] Escape closes mobile action sheet, deleting a key point row on mobile does not focus remaining input, and suppressFloatingSelBar aligns with canvasEditingNodeId", () => {
+    installViewportMock(390, 844);
+
+    const rawAiNode = createAiBranchNode({
+      id: "ai-p2-1",
+      workspaceId: "ws-1",
+      title: "要点卡片",
+      prompt: "测试问题",
+      content: "测试回答",
+    });
+    const aiNode = {
+      ...rawAiNode,
+      aiMeta: {
+        ...rawAiNode.aiMeta,
+        providerId: "demo",
+        model: "Demo",
+        status: "completed" as const,
+        keyPoints: ["第一条要点", "第二条要点", "第三条要点"],
+      },
+    };
+
+    const onUpdateKeyPoints = vi.fn();
+    render(
+      <UnifiedRightPanel
+        node={aiNode}
+        activeTab="points"
+        detailEditing="none"
+        canvasEditingThisNode={false}
+        anchors={[]}
+        contextCrossLinkNodes={[]}
+        availableModels={[]}
+        activeTableCell={null}
+        tableStreaming={false}
+        tableAiError={null}
+        lossyConversionHint={false}
+        hasPreviousAiVersion={false}
+        isMobileViewport={true}
+        onSelectTab={vi.fn()}
+        onChangeDetailEditing={vi.fn()}
+        onSwitchFromCanvasToPanelEdit={vi.fn()}
+        onClose={vi.fn()}
+        onLocateCard={vi.fn()}
+        onEnterCanvasEdit={vi.fn()}
+        onToggleRoot={vi.fn()}
+        onConvertKind={vi.fn()}
+        onSwitchAiModel={vi.fn()}
+        onUpdateNote={vi.fn()}
+        onUpdateUserPrompt={vi.fn()}
+        onUpdateAiAnswer={vi.fn()}
+        onUpdateKeyPoints={onUpdateKeyPoints}
+        onExtractKeyPoints={vi.fn()}
+        onAskAi={vi.fn()}
+        onAbortStream={vi.fn()}
+        onRetryAi={vi.fn()}
+        onForkWithModel={vi.fn()}
+        onRestorePreviousAiVersion={vi.fn()}
+        onDeleteAiAnswer={vi.fn()}
+        onSubmitFollowUp={vi.fn()}
+        onUpdateTable={vi.fn()}
+        onGenerateTableWithAi={vi.fn()}
+        onAbortTableStream={vi.fn()}
+        onUpdateTimelineHeader={vi.fn()}
+        onUpdateTimelineRange={vi.fn()}
+        onUpdateTimelineLane={vi.fn()}
+        onToggleTaskStatus={vi.fn()}
+        onAddTimelineTask={vi.fn()}
+        onJumpToNode={vi.fn()}
+        onHighlightEdge={vi.fn()}
+        onDeleteNode={vi.fn()}
+      />,
+    );
+
+    // P2-1: Open mobile ··· action sheet -> outside pointerdown does not run desktop close, Escape closes it
+    fireEvent.click(screen.getByRole("button", { name: "侧栏更多操作" }));
+    expect(document.querySelector('[data-mobile-action-sheet="panel-menu"]')).not.toBeNull();
+    act(() => {
+      dispatchPointer(document.body, "pointerdown", { clientX: 10, clientY: 10 });
+    });
+    expect(document.querySelector('[data-mobile-action-sheet="panel-menu"]')).not.toBeNull();
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(document.querySelector('[data-mobile-action-sheet="panel-menu"]')).toBeNull();
+
+    // P2-3: Deleting a key point row on mobile MUST NOT focus the previous/next row input (no keyboard pop-up)
+    const delBtn = screen.getByRole("button", { name: "删除要点 2" });
+    fireEvent.click(delBtn);
+    const remainingInputs = Array.from(
+      document.querySelectorAll<HTMLInputElement>("[data-keypoint-input]"),
+    );
+    expect(remainingInputs.length).toBe(2);
+    expect(remainingInputs.includes(document.activeElement as HTMLInputElement)).toBe(false);
+
+    // P2-2: SpatialApp suppressFloatingSelBar includes canvasEditingNodeId !== rightPanel.nodeId
+    const webRoot = resolve(__dirname, "..");
+    const spatialAppSrc = readFileSync(resolve(webRoot, "src/components/SpatialApp.tsx"), "utf8");
+    const suppressBlock =
+      spatialAppSrc.match(/const suppressFloatingSelBar\s*=[\s\S]*?;/)?.[0] ?? "";
+    expect(suppressBlock).toContain("canvasEditingNodeId !== rightPanel.nodeId");
   });
 });

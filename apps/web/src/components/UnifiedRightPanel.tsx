@@ -729,10 +729,11 @@ export const UnifiedRightPanel = memo(function UnifiedRightPanel({
     };
   }, [nodeId]);
 
-  // Close header overflow menu on outside pointerdown or Escape (desktop popover mode)
+  // Close header overflow menu on outside pointerdown (desktop popover) or Escape (desktop & mobile)
   useEffect(() => {
-    if (!menuOpen || isMobile) return;
+    if (!menuOpen || inert) return;
     const handleOutside = (ev: globalThis.PointerEvent) => {
+      if (isMobile) return;
       if (menuWrapRef.current && !menuWrapRef.current.contains(ev.target as Node)) {
         setMenuOpen(false);
       }
@@ -750,15 +751,22 @@ export const UnifiedRightPanel = memo(function UnifiedRightPanel({
       document.removeEventListener("pointerdown", handleOutside, true);
       window.removeEventListener("keydown", handleKey, true);
     };
-  }, [isMobile, menuOpen]);
+  }, [inert, isMobile, menuOpen]);
+
+  // Close overflow menu / portaled mobile action sheet whenever panel becomes inert (e.g. blocking AuthGateModal)
+  useEffect(() => {
+    if (inert) {
+      setMenuOpen(false);
+    }
+  }, [inert]);
 
   // Report mobile ··· action sheet open state to parent (for Android back-nav Tier 1 LIFO)
   useEffect(() => {
-    onMobileMenuOpenChange?.(isMobile && menuOpen && nodeId !== null);
+    onMobileMenuOpenChange?.(isMobile && menuOpen && !inert && nodeId !== null);
     return () => {
       onMobileMenuOpenChange?.(false);
     };
-  }, [isMobile, menuOpen, nodeId, onMobileMenuOpenChange]);
+  }, [inert, isMobile, menuOpen, nodeId, onMobileMenuOpenChange]);
 
   // Programmatic close trigger for mobile ··· action sheet (Android back button)
   useEffect(() => {
@@ -1422,11 +1430,11 @@ export const UnifiedRightPanel = memo(function UnifiedRightPanel({
     (idx: number) => {
       const next = pointsDraftRef.current.filter((_, i) => i !== idx);
       schedulePointsCommit(next);
-      if (next.length > 0) {
+      if (next.length > 0 && !isMobile) {
         focusPointRow(Math.max(0, idx - 1));
       }
     },
-    [focusPointRow, schedulePointsCommit],
+    [focusPointRow, isMobile, schedulePointsCommit],
   );
 
   const handleMovePointRow = useCallback(
@@ -1833,13 +1841,16 @@ export const UnifiedRightPanel = memo(function UnifiedRightPanel({
               className="unified-panel__head-btn"
               aria-label="侧栏更多操作"
               aria-haspopup="menu"
-              aria-expanded={menuOpen}
-              onClick={() => setMenuOpen((prev) => !prev)}
+              aria-expanded={menuOpen && !inert}
+              onClick={() => {
+                if (inert) return;
+                setMenuOpen((prev) => !prev);
+              }}
             >
               ···
             </button>
 
-            {menuOpen && !isMobile ? (
+            {menuOpen && !isMobile && !inert ? (
               <div
                 className="popover-menu unified-panel__menu"
                 role="menu"
@@ -3242,7 +3253,7 @@ export const UnifiedRightPanel = memo(function UnifiedRightPanel({
       ) : null}
 
       {/* Mobile Bottom Action Sheet for Panel ··· Menu (portaled to document.body to escape aside stacking context) */}
-      {isMobile && menuOpen
+      {isMobile && menuOpen && !inert
         ? (() => {
             const actionSheet = (
               <div

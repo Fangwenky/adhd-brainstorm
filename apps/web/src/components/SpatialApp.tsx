@@ -14328,6 +14328,7 @@ export function SpatialApp({
       settingsTabRef.current = null;
       setSettingsTab(null);
     }
+    setDockMenuOpen(false);
     cancelAtlasPendingClick();
     cancelAllTouches();
     handleAtlasLayerPointerCancel();
@@ -14422,6 +14423,7 @@ export function SpatialApp({
     rightPanelVisible &&
     rightPanel.activeTab === "detail" &&
     rightPanel.detailEditing === "none" &&
+    canvasEditingNodeId !== rightPanel.nodeId &&
     activeSelection.sourceNodeId === rightPanel.nodeId &&
     (isMobileViewport || lastInputTypeRef.current === "touch");
 
@@ -15318,12 +15320,15 @@ export function SpatialApp({
               data-dock-create-more="true"
               aria-label="选择新建卡片类型"
               aria-haspopup="menu"
-              aria-expanded={dockMenuOpen}
-              onClick={() => setDockMenuOpen((prev) => !prev)}
+              aria-expanded={dockMenuOpen && !authGateVisible}
+              onClick={() => {
+                if (authGateVisible) return;
+                setDockMenuOpen((prev) => !prev);
+              }}
             >
               ▾
             </button>
-            {dockMenuOpen && !isMobileViewport ? (
+            {dockMenuOpen && !isMobileViewport && !authGateVisible ? (
               <div className="popover-menu dock-create-menu" role="menu" aria-label="新建卡片类型">
                 {ORDERED_CARD_KINDS.map((kind) => (
                   <button
@@ -15348,7 +15353,7 @@ export function SpatialApp({
       </div>
 
       {/* Mobile Bottom Action Sheet for + 笔记 ▾ New Card Kind Menu */}
-      {isMobileViewport && dockMenuOpen ? (
+      {isMobileViewport && dockMenuOpen && !authGateVisible ? (
         <div
           className="mobile-action-sheet-layer"
           data-mobile-action-sheet="dock-create"
