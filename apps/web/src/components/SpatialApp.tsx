@@ -1035,6 +1035,15 @@ export function SpatialApp({
   mobileSheetSnapRef.current = mobileSheetSnap;
   const [panelMobileMenuOpen, setPanelMobileMenuOpen] = useState(false);
   const [panelMobileMenuCloseSignal, setPanelMobileMenuCloseSignal] = useState(0);
+  const [modelRowMenuOpen, setModelRowMenuOpen] = useState(false);
+  const modelRowMenuOpenRef = useRef(false);
+  modelRowMenuOpenRef.current = modelRowMenuOpen;
+  const [modelRowMenuCloseSignal, setModelRowMenuCloseSignal] = useState(0);
+  const [syncPopoverOpen, setSyncPopoverOpen] = useState(false);
+  const [syncPopoverCloseSignal, setSyncPopoverCloseSignal] = useState(0);
+  const cleanupOrPromoteTransientNodeRef = useRef<((preferredWsId?: string | null) => void) | null>(
+    null,
+  );
   const lastInputTypeRef = useRef<"mouse" | "touch" | "pen">("mouse");
   const mobileAtlasCenteredRef = useRef(false);
 
@@ -1667,10 +1676,33 @@ export function SpatialApp({
       clearLongPressActionTarget();
       clearHoveredEdgeOverlay();
       cancelActiveEdgeLink();
+      panelInputFocusedRef.current = false;
+      setPanelInputFocused(false);
+      if (activeSelectionRef.current) {
+        window.getSelection()?.removeAllRanges();
+        clearActiveSelectionRef.current?.(performance.now());
+      }
       if (board === "workspace" && rightPanelRef.current.nodeId !== null) {
         unifiedPanelHandleRef.current?.flush();
         rightPanelRef.current = CLOSED_RIGHT_PANEL;
         setRightPanel(CLOSED_RIGHT_PANEL);
+      }
+      if (
+        board === "workspace" &&
+        transientNewNodeIdRef.current !== null &&
+        canvasEditingNodeIdRef.current !== transientNewNodeIdRef.current
+      ) {
+        cleanupOrPromoteTransientNodeRef.current?.(activeWorkspaceIdRef.current);
+        const wsId = activeWorkspaceIdRef.current;
+        const stillExists = Boolean(
+          wsId &&
+            workspaceContentRef.current[wsId]?.nodes.some(
+              (n) => n.id === id && n.deletedAt === null,
+            ),
+        );
+        if (!stillExists) {
+          return;
+        }
       }
       const next = { board, id } as const;
       connectingFromRef.current = next;
@@ -1882,6 +1914,7 @@ export function SpatialApp({
     },
     [enqueuePersist, storage],
   );
+  cleanupOrPromoteTransientNodeRef.current = cleanupOrPromoteTransientNode;
 
   const handleRegisterNodeEditorFlush = useCallback(
     (nodeId: string, flush: (() => void) | null) => {
@@ -4618,12 +4651,15 @@ export function SpatialApp({
     (nextOpen: boolean) => {
       leftSidebarOpenRef.current = nextOpen;
       setLeftSidebarOpen(nextOpen);
+      if (nextOpen && isMobileViewportRef.current) {
+        clearLongPressActionTarget();
+      }
       if (!nextOpen) {
         handleHoverGroup(null);
       }
       applyLeftPinCameraShift(nextOpen && leftSidebarPinnedRef.current);
     },
-    [applyLeftPinCameraShift, handleHoverGroup],
+    [applyLeftPinCameraShift, clearLongPressActionTarget, handleHoverGroup],
   );
 
   const handleToggleLeftSidebar = useCallback(() => {
@@ -5502,8 +5538,10 @@ export function SpatialApp({
         if (nextAtlasMode !== prevAtlasMode) {
           setAtlasDotMode(nextAtlasMode === "dot");
         }
-        // Designer §5: Zooming below dot threshold (0.60) while editing an Atlas card auto-saves & exits.
+        // Designer §5: Zooming below dot threshold (0.60) while editing an Atlas card auto-saves & exits
+        // (desktop inline editor only — never close mobile fullscreen Atlas edit sheet!).
         if (
+          !isMobileViewportRef.current &&
           atlasZoomNow < ATLAS_LOD_METRICS.dotMaxZoom &&
           (editingAtlasSummaryIdRef.current !== null || draftWorkspaceRef.current !== null) &&
           !atlasZoomCommitQueuedRef.current
@@ -7837,6 +7875,10 @@ export function SpatialApp({
         unifiedPanelHandleRef.current?.flush();
         panelInputFocusedRef.current = false;
         setPanelInputFocused(false);
+        if (activeSelectionRef.current) {
+          window.getSelection()?.removeAllRanges();
+          clearActiveSelection(performance.now());
+        }
         if (
           transientNewNodeIdRef.current === prev.nodeId &&
           canvasEditingNodeIdRef.current !== prev.nodeId
@@ -7875,7 +7917,12 @@ export function SpatialApp({
         flyCameraToCardLeftOfPanel(nodeId, { forceCenter: false, pulse: false });
       }
     },
-    [cleanupOrPromoteTransientNode, exitEditingNode, flyCameraToCardLeftOfPanel],
+    [
+      cleanupOrPromoteTransientNode,
+      clearActiveSelection,
+      exitEditingNode,
+      flyCameraToCardLeftOfPanel,
+    ],
   );
   openRightPanelForNodeRef.current = openRightPanelForNode;
 
@@ -7892,6 +7939,10 @@ export function SpatialApp({
 
   const handleLocatePanelCard = useCallback(
     (nodeId: string) => {
+      if (isMobileViewportRef.current && mobileSheetSnapRef.current === "full") {
+        mobileSheetSnapRef.current = "half";
+        setMobileSheetSnap("half");
+      }
       selectedNodeIdRef.current = nodeId;
       setSelectedNodeId(nodeId);
       flyCameraToCardLeftOfPanel(nodeId, { forceCenter: true, pulse: true });
@@ -7899,20 +7950,27 @@ export function SpatialApp({
     [flyCameraToCardLeftOfPanel],
   );
 
-  const handleSelectPanelTab = useCallback((tab: RightPanelTab) => {
-    const prev = rightPanelRef.current;
-    if (prev.nodeId === null) return;
-    unifiedPanelHandleRef.current?.flush();
-    panelInputFocusedRef.current = false;
-    setPanelInputFocused(false);
-    const nextState: RightPanelState = {
-      ...prev,
-      activeTab: tab,
-      detailEditing: "none",
-    };
-    rightPanelRef.current = nextState;
-    setRightPanel(nextState);
-  }, []);
+  const handleSelectPanelTab = useCallback(
+    (tab: RightPanelTab) => {
+      const prev = rightPanelRef.current;
+      if (prev.nodeId === null) return;
+      unifiedPanelHandleRef.current?.flush();
+      panelInputFocusedRef.current = false;
+      setPanelInputFocused(false);
+      if (activeSelectionRef.current) {
+        window.getSelection()?.removeAllRanges();
+        clearActiveSelection(performance.now());
+      }
+      const nextState: RightPanelState = {
+        ...prev,
+        activeTab: tab,
+        detailEditing: "none",
+      };
+      rightPanelRef.current = nextState;
+      setRightPanel(nextState);
+    },
+    [clearActiveSelection],
+  );
 
   const handleChangeDetailEditing = useCallback(
     (target: DetailEditTarget) => {
@@ -8956,6 +9014,9 @@ export function SpatialApp({
           ? extractRangeTextWithoutSup(range)
           : sel.toString().trim();
       if (text.length === 0) {
+        if (activeSelectionRef.current) {
+          clearActiveSelection();
+        }
         return;
       }
 
@@ -8966,6 +9027,9 @@ export function SpatialApp({
       const bodyEl = containerEl?.closest<HTMLElement>("[data-card-body-id]");
       const sourceNodeId = bodyEl?.dataset.cardBodyId;
       if (!bodyEl || !sourceNodeId) {
+        if (activeSelectionRef.current) {
+          clearActiveSelection();
+        }
         return;
       }
 
@@ -9024,6 +9088,9 @@ export function SpatialApp({
           )
         : null;
       if (noteContentOffset > 0 && resolvedSelection === null) {
+        if (activeSelectionRef.current) {
+          clearActiveSelection();
+        }
         return;
       }
       const startOffset =
@@ -9263,6 +9330,12 @@ export function SpatialApp({
         }
         if (editingAtlasSummaryIdRef.current !== null) {
           handleCommitAtlasSummaryEdit();
+          return;
+        }
+        if (draftWorkspaceRef.current !== null) {
+          e.preventDefault();
+          const val = draftEditorHandleRef.current?.flush() ?? draftWorkspaceRef.current.title;
+          handleCommitDraftWorkspaceRef.current?.(val);
           return;
         }
         if (canvasEditingNodeIdRef.current !== null) {
@@ -14183,41 +14256,42 @@ export function SpatialApp({
   useMobileBackNavigation({
     enabled: !(isProbingSameOriginGate || showBlockingAuthGate),
     state: {
+      mobileActionSheetOpen: panelMobileMenuOpen || modelRowMenuOpen,
       settingsOpen: settingsTab !== null,
       searchOpen,
+      syncPopoverOpen,
       authGateDialogOpen: showDialogAuthGate,
       dockMenuOpen,
-      mobileActionSheetOpen: panelMobileMenuOpen,
-      atlasEditSheetOpen: mobileAtlasEditSheetOpen,
       connectingActive: connectingFrom !== null || edgeConnectActive,
       longPressActionOpen: longPressActionTarget !== null,
       activeSelectionOpen: activeSelection !== null,
       selectedEdgeActive,
+      atlasEditSheetOpen: mobileAtlasEditSheetOpen,
       detailEditingActive: rightPanel.detailEditing !== "none",
       canvasEditingActive: canvasEditingNodeId !== null,
       atlasSummaryEditingActive: !isMobileViewport && editingAtlasSummaryId !== null,
       draftWorkspaceOpen: !isMobileViewport && draftWorkspace !== null,
-      rightPanelOpen: rightPanel.nodeId !== null,
       leftSidebarOpen: isMobileViewport ? leftSidebarOpen : leftSidebarOpen && !leftSidebarPinned,
+      rightPanelOpen: rightPanel.nodeId !== null,
       inWorkspace: uiMode === "workspace" || uiMode === "entering",
     },
     handlers: {
+      onCloseMobileActionSheet: () => {
+        if (modelRowMenuOpenRef.current) {
+          setModelRowMenuCloseSignal((seq) => seq + 1);
+        } else {
+          setPanelMobileMenuCloseSignal((seq) => seq + 1);
+        }
+      },
       onCloseSettings: closeSettingsModal,
       onCloseSearch: () => {
         searchOpenRef.current = false;
         setSearchOpen(false);
         setSearchCloseSignal((seq) => seq + 1);
       },
+      onCloseSyncPopover: () => setSyncPopoverCloseSignal((seq) => seq + 1),
       onCloseAuthGate: () => setAuthGateDialogOpen(false),
       onCloseDockMenu: () => setDockMenuOpen(false),
-      onCloseMobileActionSheet: () => setPanelMobileMenuCloseSignal((seq) => seq + 1),
-      onCloseAtlasEditSheet: () => {
-        if (draftWorkspaceRef.current) {
-          handleDiscardDraftWorkspace();
-        } else {
-          handleCancelAtlasSummaryEdit();
-        }
-      },
       onCancelConnect: () => {
         clearTouchConnectMode();
         cancelActiveEdgeLink();
@@ -14225,12 +14299,21 @@ export function SpatialApp({
       onCloseLongPressAction: clearLongPressActionTarget,
       onClearActiveSelection: () => clearActiveSelection(performance.now()),
       onClearSelectedEdge: clearHoveredEdgeOverlay,
+      onCloseAtlasEditSheet: () => {
+        if (draftWorkspaceRef.current) {
+          const val = draftEditorHandleRef.current?.flush() ?? draftWorkspaceRef.current.title;
+          handleCommitDraftWorkspace(val);
+        } else {
+          const val = atlasEditorHandleRef.current?.flush() ?? atlasSummaryDraftRef.current;
+          handleCommitAtlasSummaryEdit(val);
+        }
+      },
       onExitDetailEdit: () => handleChangeDetailEditing("none"),
       onExitCanvasEdit: exitEditingNode,
       onExitAtlasSummaryEdit: () => handleCommitAtlasSummaryEdit(),
       onDiscardDraftWorkspace: handleDiscardDraftWorkspace,
-      onCloseRightPanel: closeRightPanel,
       onCloseLeftSidebar: () => setLeftSidebarVisibility(false),
+      onCloseRightPanel: closeRightPanel,
       onExitWorkspace: exitWorkspace,
     },
   });
@@ -14337,6 +14420,9 @@ export function SpatialApp({
   const suppressFloatingSelBar =
     activeSelection !== null &&
     rightPanelVisible &&
+    rightPanel.activeTab === "detail" &&
+    rightPanel.detailEditing === "none" &&
+    activeSelection.sourceNodeId === rightPanel.nodeId &&
     (isMobileViewport || lastInputTypeRef.current === "touch");
 
   const mobileUndoLabel = undoAction
@@ -15042,13 +15128,15 @@ export function SpatialApp({
             pendingOutboxCount={cloudRuntime.pendingOutboxCount}
             localTrialDismissed={localTrialDismissed}
             inspectorOpen={false}
-            readingPanelOpen={rightPanelVisible}
+            readingPanelOpen={false}
             mobileCompact={true}
             inert={authGateVisible}
             sessionExpiresAt={cloudRuntime.sessionExpiresAt}
             onOpenAuthGate={() => setAuthGateDialogOpen(true)}
             onOpenSyncSettings={() => openSettingsModal("sync")}
             onRetrySync={cloudRuntime.handleSyncNow}
+            onPopoverOpenChange={setSyncPopoverOpen}
+            popoverCloseSignal={syncPopoverCloseSignal}
           />
         </header>
       ) : (
@@ -15319,6 +15407,8 @@ export function SpatialApp({
           onOpenAuthGate={() => setAuthGateDialogOpen(true)}
           onOpenSyncSettings={() => openSettingsModal("sync")}
           onRetrySync={cloudRuntime.handleSyncNow}
+          onPopoverOpenChange={setSyncPopoverOpen}
+          popoverCloseSignal={syncPopoverCloseSignal}
         />
       ) : null}
 
@@ -15557,6 +15647,8 @@ export function SpatialApp({
         onMigrateLegacyVaultSecrets={cloudRuntime.migrateLegacyVaultSecrets}
         onDismissLegacyVaultMigration={cloudRuntime.dismissLegacyVaultMigration}
         onConnectOpenRouter={cloudRuntime.connectOpenRouter}
+        onMobileRowMenuOpenChange={setModelRowMenuOpen}
+        mobileRowMenuCloseSignal={modelRowMenuCloseSignal}
         authStatus={cloudRuntime.authStatus}
         syncSnapshot={cloudRuntime.syncSnapshot}
         pendingOutboxCount={cloudRuntime.pendingOutboxCount}

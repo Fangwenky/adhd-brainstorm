@@ -70,6 +70,8 @@ export interface SettingsModalProps {
     readonly name: string;
     readonly defaultModel: string;
   }) => Promise<{ ok: boolean; error?: string }>;
+  readonly onMobileRowMenuOpenChange?: (open: boolean) => void;
+  readonly mobileRowMenuCloseSignal?: number;
 
   // Tab 2: Sync & Security
   readonly authStatus: CloudAuthStatus;
@@ -266,6 +268,8 @@ export const SettingsModal = memo(function SettingsModal({
   onMigrateLegacyVaultSecrets,
   onDismissLegacyVaultMigration,
   onConnectOpenRouter,
+  onMobileRowMenuOpenChange,
+  mobileRowMenuCloseSignal = 0,
   authStatus,
   syncSnapshot,
   pendingOutboxCount,
@@ -449,6 +453,8 @@ export const SettingsModal = memo(function SettingsModal({
                 onMigrateLegacyVaultSecrets={onMigrateLegacyVaultSecrets}
                 onDismissLegacyVaultMigration={onDismissLegacyVaultMigration}
                 onConnectOpenRouter={onConnectOpenRouter}
+                onMobileRowMenuOpenChange={onMobileRowMenuOpenChange}
+                mobileRowMenuCloseSignal={mobileRowMenuCloseSignal}
               />
             ) : null}
 

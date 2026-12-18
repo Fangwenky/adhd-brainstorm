@@ -8,6 +8,7 @@ import {
   type Workspace,
 } from "@adhd-brainstorm/shared";
 import { memo, type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { CardKindGlyph } from "./CardKindGlyph.js";
 
 export interface SearchBarProps {
@@ -103,11 +104,29 @@ export const SearchBar = memo(function SearchBar({
   const wrapRef = useRef<HTMLDivElement | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
   const clickInterceptorCleanupRef = useRef<(() => void) | null>(null);
+  const openRef = useRef(open);
+  openRef.current = open;
+  const onOpenChangeRef = useRef(onOpenChange);
+  onOpenChangeRef.current = onOpenChange;
+  const prevMobileModeRef = useRef(mobileMode);
+
+  useEffect(() => {
+    if (prevMobileModeRef.current !== mobileMode) {
+      prevMobileModeRef.current = mobileMode;
+      if (openRef.current) {
+        setOpen(false);
+        onOpenChangeRef.current?.(false);
+      }
+    }
+  }, [mobileMode]);
 
   useEffect(() => {
     return () => {
       clickInterceptorCleanupRef.current?.();
       clickInterceptorCleanupRef.current = null;
+      if (openRef.current) {
+        onOpenChangeRef.current?.(false);
+      }
     };
   }, []);
 
@@ -450,114 +469,121 @@ export const SearchBar = memo(function SearchBar({
           </svg>
         </button>
 
-        {open ? (
-          <div
-            ref={wrapRef}
-            className="search-bar search-bar--mobile-overlay is-open"
-            role="dialog"
-            aria-modal="true"
-            aria-label="搜索画布与卡片"
-            data-search-bar
-            data-mobile-search-overlay="true"
-            data-ui-overlay="true"
-            onPointerDown={(e) => e.stopPropagation()}
-          >
-            <div className="search-bar__mobile-head">
-              <div className="search-bar__field search-bar__field--mobile">
-                <svg
-                  className="search-bar__icon"
-                  viewBox="0 0 16 16"
-                  width="16"
-                  height="16"
-                  aria-hidden="true"
-                >
-                  <circle
-                    cx="7"
-                    cy="7"
-                    r="4.5"
-                    fill="none"
-                    stroke="currentColor"
-                    strokeWidth="1.5"
-                  />
-                  <path
-                    d="M10.5 10.5L14 14"
-                    fill="none"
-                    stroke="currentColor"
-                    strokeWidth="1.5"
-                    strokeLinecap="round"
-                  />
-                </svg>
-                <input
-                  ref={inputRef}
-                  type="search"
-                  className="search-bar__input"
+        {open
+          ? (() => {
+              const overlay = (
+                <div
+                  ref={wrapRef}
+                  className="search-bar search-bar--mobile-overlay is-open"
+                  role="dialog"
+                  aria-modal="true"
                   aria-label="搜索画布与卡片"
-                  placeholder="搜索画布与卡片…"
-                  autoComplete="off"
-                  value={query}
-                  onChange={(e) => {
-                    if (disabled) return;
-                    setQuery(e.target.value);
-                    setActiveIndex(0);
-                  }}
-                  onKeyDown={(e) => {
-                    if (isImeComposingEvent(e)) {
-                      return;
-                    }
-                    if (e.key === "Escape") {
-                      e.preventDefault();
-                      e.stopPropagation();
-                      closeSearch(true);
-                      return;
-                    }
-                    if (e.key === "ArrowDown" && flatHits.length > 0) {
-                      e.preventDefault();
-                      setActiveIndex((prev) => Math.min(prev + 1, flatHits.length - 1));
-                      return;
-                    }
-                    if (e.key === "ArrowUp" && flatHits.length > 0) {
-                      e.preventDefault();
-                      setActiveIndex((prev) => Math.max(prev - 1, 0));
-                      return;
-                    }
-                    if (e.key === "Enter" && clampedActiveIndex >= 0) {
-                      const targetHit = flatHits[clampedActiveIndex];
-                      if (targetHit) {
-                        e.preventDefault();
-                        e.stopPropagation();
-                        commitHit(targetHit);
-                      }
-                    }
-                  }}
-                />
-                {trimmedQuery.length > 0 ? (
-                  <button
-                    type="button"
-                    className="search-bar__clear"
-                    aria-label="清空搜索"
-                    onMouseDown={(e) => e.preventDefault()}
-                    onClick={() => {
-                      setQuery("");
-                      setActiveIndex(0);
-                      inputRef.current?.focus();
-                    }}
-                  >
-                    ×
-                  </button>
-                ) : null}
-              </div>
-              <button
-                type="button"
-                className="search-bar__cancel-btn"
-                data-mobile-search-cancel="true"
-                onClick={() => closeSearch(true)}
-              >
-                取消
-              </button>
-            </div>
-            {resultsContent}
-          </div>
-        ) : null}
+                  data-search-bar
+                  data-mobile-search-overlay="true"
+                  data-ui-overlay="true"
+                  onPointerDown={(e) => e.stopPropagation()}
+                >
+                  <div className="search-bar__mobile-head">
+                    <div className="search-bar__field search-bar__field--mobile">
+                      <svg
+                        className="search-bar__icon"
+                        viewBox="0 0 16 16"
+                        width="16"
+                        height="16"
+                        aria-hidden="true"
+                      >
+                        <circle
+                          cx="7"
+                          cy="7"
+                          r="4.5"
+                          fill="none"
+                          stroke="currentColor"
+                          strokeWidth="1.5"
+                        />
+                        <path
+                          d="M10.5 10.5L14 14"
+                          fill="none"
+                          stroke="currentColor"
+                          strokeWidth="1.5"
+                          strokeLinecap="round"
+                        />
+                      </svg>
+                      <input
+                        ref={inputRef}
+                        type="search"
+                        className="search-bar__input"
+                        aria-label="搜索画布与卡片"
+                        placeholder="搜索画布与卡片…"
+                        autoComplete="off"
+                        value={query}
+                        onChange={(e) => {
+                          if (disabled) return;
+                          setQuery(e.target.value);
+                          setActiveIndex(0);
+                        }}
+                        onKeyDown={(e) => {
+                          if (isImeComposingEvent(e)) {
+                            return;
+                          }
+                          if (e.key === "Escape") {
+                            e.preventDefault();
+                            e.stopPropagation();
+                            closeSearch(true);
+                            return;
+                          }
+                          if (e.key === "ArrowDown" && flatHits.length > 0) {
+                            e.preventDefault();
+                            setActiveIndex((prev) => Math.min(prev + 1, flatHits.length - 1));
+                            return;
+                          }
+                          if (e.key === "ArrowUp" && flatHits.length > 0) {
+                            e.preventDefault();
+                            setActiveIndex((prev) => Math.max(prev - 1, 0));
+                            return;
+                          }
+                          if (e.key === "Enter" && clampedActiveIndex >= 0) {
+                            const targetHit = flatHits[clampedActiveIndex];
+                            if (targetHit) {
+                              e.preventDefault();
+                              e.stopPropagation();
+                              commitHit(targetHit);
+                            }
+                          }
+                        }}
+                      />
+                      {trimmedQuery.length > 0 ? (
+                        <button
+                          type="button"
+                          className="search-bar__clear"
+                          aria-label="清空搜索"
+                          onMouseDown={(e) => e.preventDefault()}
+                          onClick={() => {
+                            setQuery("");
+                            setActiveIndex(0);
+                            inputRef.current?.focus();
+                          }}
+                        >
+                          ×
+                        </button>
+                      ) : null}
+                    </div>
+                    <button
+                      type="button"
+                      className="search-bar__cancel-btn"
+                      data-mobile-search-cancel="true"
+                      onClick={() => closeSearch(true)}
+                    >
+                      取消
+                    </button>
+                  </div>
+                  {resultsContent}
+                </div>
+              );
+              return typeof document !== "undefined"
+                ? createPortal(overlay, document.body)
+                : overlay;
+            })()
+          : null}
       </>
     );
   }

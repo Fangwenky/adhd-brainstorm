@@ -188,7 +188,7 @@ export const LeftGroupSidebar = memo(function LeftGroupSidebar({
 
   const handleDrawerPointerDown = (e: ReactPointerEvent<HTMLElement>) => {
     e.stopPropagation();
-    if (!isMobile || !open || e.button > 0) {
+    if (!isMobile || !open || e.button > 0 || drawerDragRef.current) {
       return;
     }
     const now = e.timeStamp > 0 ? e.timeStamp : performance.now();
@@ -561,7 +561,10 @@ export const LeftGroupSidebar = memo(function LeftGroupSidebar({
                               className="left-sidebar__node-focus"
                               onMouseEnter={() => onHoverGroup([node.id])}
                               onMouseLeave={() => onHoverGroup(null)}
-                              onClick={() => onFocusNode(node.id)}
+                              onClick={() => {
+                                onFocusNode(node.id);
+                                if (isMobile) onClose?.();
+                              }}
                             >
                               <CardKindGlyph
                                 kind={node.kind}

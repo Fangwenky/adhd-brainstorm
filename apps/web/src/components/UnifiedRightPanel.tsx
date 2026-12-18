@@ -30,6 +30,7 @@ import {
   useRef,
   useState,
 } from "react";
+import { createPortal } from "react-dom";
 import { formatClockLabel, generateStorageId } from "../adapters/storage.js";
 import { exportDocumentToMarkdown } from "../export/markdownExport.js";
 import { useIsMobileViewport } from "../hooks/useIsMobileViewport.js";
@@ -43,6 +44,7 @@ import {
   type MobileSheetSnap,
   resolveSheetRelease,
   type SheetVelocitySample,
+  shouldAnimateSheetSnap,
 } from "./mobileSheetGestures.js";
 import { getAskAiShortcutLabel } from "./NoteCard.js";
 import { SafeMarkdown } from "./SafeMarkdown.js";
@@ -344,7 +346,7 @@ export const UnifiedRightPanel = memo(function UnifiedRightPanel({
   mobileSheetSnap,
   onMobileSheetSnapChange,
   onStartConnect,
-  touchInlineSelection = null,
+  touchInlineSelection,
   onSelectionBarAction,
   onMobileMenuOpenChange,
   mobileMenuCloseSignal = 0,
@@ -820,10 +822,11 @@ export const UnifiedRightPanel = memo(function UnifiedRightPanel({
         range.commonAncestorContainer.nodeType === Node.ELEMENT_NODE
           ? (range.commonAncestorContainer as HTMLElement)
           : range.commonAncestorContainer.parentElement;
+      const cardBodyEl = containerEl?.closest<HTMLElement>("[data-card-body-id]");
       const inPanelProse = Boolean(
-        containerEl &&
-          bodyRef.current?.contains(containerEl) &&
-          containerEl.closest("[data-panel-prose], [data-reading-body], [data-card-body-id]"),
+        cardBodyEl &&
+          bodyRef.current?.contains(cardBodyEl) &&
+          cardBodyEl.dataset.cardBodyId === nodeId,
       );
       setLocalTouchSelectionActive(inPanelProse);
     };
@@ -880,9 +883,11 @@ export const UnifiedRightPanel = memo(function UnifiedRightPanel({
     (nextTab: RightPanelTab) => {
       if (nextTab === effectiveTab) return;
       flushAllDrafts();
+      setLocalTouchSelectionActive(false);
+      onClearSelection?.();
       onSelectTab(nextTab);
     },
-    [effectiveTab, flushAllDrafts, onSelectTab],
+    [effectiveTab, flushAllDrafts, onClearSelection, onSelectTab],
   );
 
   const handleClosePanel = useCallback(() => {
@@ -940,6 +945,14 @@ export const UnifiedRightPanel = memo(function UnifiedRightPanel({
         }
         drag.dragging = true;
         panelEl.classList.add("is-sheet-dragging");
+        if (
+          dy > 0 &&
+          typeof document !== "undefined" &&
+          document.documentElement.dataset.kbOpen === "true" &&
+          document.activeElement instanceof HTMLElement
+        ) {
+          document.activeElement.blur();
+        }
       }
 
       if (e.cancelable) {
@@ -993,10 +1006,36 @@ export const UnifiedRightPanel = memo(function UnifiedRightPanel({
 
     const onPointerUp = (e: globalThis.PointerEvent) => finishDrag(e, false);
     const onPointerCancel = (e: globalThis.PointerEvent) => finishDrag(e, true);
+    const onWindowBlur = () => {
+      const drag = sheetDragRef.current;
+      if (!drag) return;
+      sheetDragRef.current = null;
+      if (panelRef.current) {
+        panelRef.current.classList.remove("is-sheet-dragging");
+        panelRef.current.style.height = "";
+      }
+    };
+    const bodyEl = bodyRef.current;
+    const onBodyTouchMove = (e: TouchEvent) => {
+      const drag = sheetDragRef.current;
+      const scrollBody = bodyRef.current;
+      if (drag?.source !== "body" || !scrollBody || scrollBody.scrollTop > 0) {
+        return;
+      }
+      const touch = e.touches[0];
+      if (!touch) return;
+      const dy = touch.clientY - drag.startY;
+      const dx = touch.clientX - drag.startX;
+      if (dy > 0 && Math.abs(dy) > Math.abs(dx) && e.cancelable) {
+        e.preventDefault();
+      }
+    };
 
     window.addEventListener("pointermove", onPointerMove, { passive: false });
     window.addEventListener("pointerup", onPointerUp);
     window.addEventListener("pointercancel", onPointerCancel);
+    window.addEventListener("blur", onWindowBlur);
+    bodyEl?.addEventListener("touchmove", onBodyTouchMove, { passive: false });
     return () => {
       sheetDragRef.current = null;
       if (panelRef.current) {
@@ -1006,6 +1045,8 @@ export const UnifiedRightPanel = memo(function UnifiedRightPanel({
       window.removeEventListener("pointermove", onPointerMove);
       window.removeEventListener("pointerup", onPointerUp);
       window.removeEventListener("pointercancel", onPointerCancel);
+      window.removeEventListener("blur", onWindowBlur);
+      bodyEl?.removeEventListener("touchmove", onBodyTouchMove);
     };
   }, [isMobile, nodeId, readMobileSafeAreaTop, readMobileViewportHeight]);
 
@@ -1025,7 +1066,7 @@ export const UnifiedRightPanel = memo(function UnifiedRightPanel({
         if (detailEditing !== "none") return;
         if (
           targetEl?.closest(
-            "input, textarea, select, button, a, .cm-content, [contenteditable='true']",
+            "input, textarea, select, button, a, .cm-content, .cm-editor, [contenteditable='true'], table, pre, .unified-panel__table-wrap",
           )
         ) {
           return;
@@ -1207,7 +1248,8 @@ export const UnifiedRightPanel = memo(function UnifiedRightPanel({
           event.clientY - prosePointerDownRef.current.y,
         );
         prosePointerDownRef.current = null;
-        if (dist > 4) {
+        const tapSlopPx = isMobile ? 8 : 4;
+        if (dist > tapSlopPx) {
           cancelPendingClickEdit();
           return;
         }
@@ -1221,9 +1263,10 @@ export const UnifiedRightPanel = memo(function UnifiedRightPanel({
       if (caretOffset !== null && target === "user" && !nodeHasAi && clickHit?.inBody) {
         caretOffset += userBodyOffset;
       }
-      // Synthetic fireEvent.click (detail === 0) enters edit immediately; pointer click (detail === 1)
-      // uses a brief 180ms window so double-clicking a word cleanly opens SelectionFloatingBar instead.
-      if (event.detail === 0) {
+      // Synthetic fireEvent.click (detail === 0) or mobile touch tap enters edit immediately;
+      // desktop pointer click (detail === 1) uses a brief 180ms window so double-clicking a word
+      // cleanly opens SelectionFloatingBar instead.
+      if (event.detail === 0 || isMobile) {
         cancelPendingClickEdit();
         handleEnterDetailEdit(target, caretOffset);
         return;
@@ -1237,7 +1280,15 @@ export const UnifiedRightPanel = memo(function UnifiedRightPanel({
         handleEnterDetailEdit(target, caretOffset);
       }, 180);
     },
-    [cancelPendingClickEdit, handleEnterDetailEdit, isStreaming, node, nodeHasAi, userBodyOffset],
+    [
+      cancelPendingClickEdit,
+      handleEnterDetailEdit,
+      isMobile,
+      isStreaming,
+      node,
+      nodeHasAi,
+      userBodyOffset,
+    ],
   );
 
   const handlePanelAskAi = useCallback(
@@ -1389,9 +1440,11 @@ export const UnifiedRightPanel = memo(function UnifiedRightPanel({
       if (moved === undefined) return;
       list.splice(toIdx, 0, moved);
       schedulePointsCommit(list);
-      focusPointRow(toIdx);
+      if (!isMobile) {
+        focusPointRow(toIdx);
+      }
     },
-    [focusPointRow, schedulePointsCommit],
+    [focusPointRow, isMobile, schedulePointsCommit],
   );
 
   // --- Table & Timeline Detail/Settings helpers ---
@@ -1679,11 +1732,25 @@ export const UnifiedRightPanel = memo(function UnifiedRightPanel({
   const askButtonLabel = nodeHasAi ? "重新回答" : "问 AI";
   const showMobileEditFooter =
     isMobile && effectiveTab === "detail" && detailEditing !== "none" && !canvasEditingThisNode;
+  const hasControlledSelection = touchInlineSelection !== undefined;
+  const selectionMatchesNode = hasControlledSelection
+    ? touchInlineSelection !== null && touchInlineSelection.sourceNodeId === node.id
+    : isMobile && localTouchSelectionActive;
   const showMobileSelectionBar =
     effectiveTab === "detail" &&
     detailEditing === "none" &&
     !canvasEditingThisNode &&
-    (touchInlineSelection !== null || (isMobile && localTouchSelectionActive));
+    selectionMatchesNode;
+
+  const reducedMotionActive =
+    typeof document !== "undefined" &&
+    (document.documentElement.classList.contains("reduced-motion") ||
+      document.documentElement.dataset.motion === "reduced" ||
+      document.documentElement.dataset.reducedMotion === "true" ||
+      (typeof window !== "undefined" &&
+        typeof window.matchMedia === "function" &&
+        window.matchMedia("(prefers-reduced-motion: reduce)").matches));
+  const animateSheetSnap = shouldAnimateSheetSnap(reducedMotionActive);
 
   return (
     <aside
@@ -1693,6 +1760,7 @@ export const UnifiedRightPanel = memo(function UnifiedRightPanel({
       data-unified-panel="true"
       data-mobile-sheet={isMobile ? "true" : undefined}
       data-sheet-snap={isMobile ? effectiveSheetSnap : undefined}
+      data-sheet-animate={isMobile ? (animateSheetSnap ? "true" : "false") : undefined}
       data-panel-node-id={node.id}
       data-panel-tab={effectiveTab}
       data-detail-editing={detailEditing}
@@ -3173,88 +3241,95 @@ export const UnifiedRightPanel = memo(function UnifiedRightPanel({
         </div>
       ) : null}
 
-      {/* Mobile Bottom Action Sheet for Panel ··· Menu */}
-      {isMobile && menuOpen ? (
-        <div
-          className="mobile-action-sheet-layer"
-          data-mobile-action-sheet="panel-menu"
-          data-ui-overlay="true"
-          onPointerDown={(e) => e.stopPropagation()}
-        >
-          <button
-            type="button"
-            className="mobile-action-sheet__scrim"
-            aria-label="关闭菜单"
-            tabIndex={-1}
-            onClick={() => setMenuOpen(false)}
-          />
-          <div className="mobile-action-sheet" role="menu" aria-label="卡片操作菜单">
-            <button
-              type="button"
-              role="menuitem"
-              className="mobile-action-sheet__item"
-              onClick={() => {
-                setMenuOpen(false);
-                onLocateCard(node.id);
-              }}
-            >
-              定位原卡片
-            </button>
-            {onStartConnect ? (
-              <button
-                type="button"
-                role="menuitem"
-                className="mobile-action-sheet__item"
-                onClick={() => {
-                  setMenuOpen(false);
-                  flushAllDrafts();
-                  onStartConnect(node.id);
-                }}
+      {/* Mobile Bottom Action Sheet for Panel ··· Menu (portaled to document.body to escape aside stacking context) */}
+      {isMobile && menuOpen
+        ? (() => {
+            const actionSheet = (
+              <div
+                className="mobile-action-sheet-layer"
+                data-mobile-action-sheet="panel-menu"
+                data-ui-overlay="true"
+                onPointerDown={(e) => e.stopPropagation()}
               >
-                连线到其他卡片
-              </button>
-            ) : null}
-            <button
-              type="button"
-              role="menuitem"
-              className="mobile-action-sheet__item"
-              onClick={() => {
-                setMenuOpen(false);
-                onToggleRoot(node.id);
-              }}
-            >
-              {node.isRoot ? "取消根节点" : "设为根节点"}
-            </button>
-            <button
-              type="button"
-              role="menuitem"
-              className="mobile-action-sheet__item"
-              onClick={() => void handleCopyMarkdown()}
-            >
-              {copied ? "已复制" : "复制 Markdown"}
-            </button>
-            <button
-              type="button"
-              role="menuitem"
-              className="mobile-action-sheet__item"
-              onClick={() => {
-                setMenuOpen(false);
-                onDeleteNode(node.id);
-              }}
-            >
-              删除卡片
-            </button>
-            <div className="mobile-action-sheet__gap" aria-hidden="true" />
-            <button
-              type="button"
-              className="mobile-action-sheet__cancel"
-              onClick={() => setMenuOpen(false)}
-            >
-              取消
-            </button>
-          </div>
-        </div>
-      ) : null}
+                <button
+                  type="button"
+                  className="mobile-action-sheet__scrim"
+                  aria-label="关闭菜单"
+                  tabIndex={-1}
+                  onClick={() => setMenuOpen(false)}
+                />
+                <div className="mobile-action-sheet" role="menu" aria-label="卡片操作菜单">
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className="mobile-action-sheet__item"
+                    onClick={() => {
+                      setMenuOpen(false);
+                      onLocateCard(node.id);
+                    }}
+                  >
+                    定位原卡片
+                  </button>
+                  {onStartConnect ? (
+                    <button
+                      type="button"
+                      role="menuitem"
+                      className="mobile-action-sheet__item"
+                      onClick={() => {
+                        setMenuOpen(false);
+                        flushAllDrafts();
+                        onStartConnect(node.id);
+                      }}
+                    >
+                      连线到其他卡片
+                    </button>
+                  ) : null}
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className="mobile-action-sheet__item"
+                    onClick={() => {
+                      setMenuOpen(false);
+                      onToggleRoot(node.id);
+                    }}
+                  >
+                    {node.isRoot ? "取消根节点" : "设为根节点"}
+                  </button>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className="mobile-action-sheet__item"
+                    onClick={() => void handleCopyMarkdown()}
+                  >
+                    {copied ? "已复制" : "复制 Markdown"}
+                  </button>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className="mobile-action-sheet__item"
+                    onClick={() => {
+                      setMenuOpen(false);
+                      onDeleteNode(node.id);
+                    }}
+                  >
+                    删除卡片
+                  </button>
+                  <div className="mobile-action-sheet__gap" aria-hidden="true" />
+                  <button
+                    type="button"
+                    className="mobile-action-sheet__cancel"
+                    onClick={() => setMenuOpen(false)}
+                  >
+                    取消
+                  </button>
+                </div>
+              </div>
+            );
+            return typeof document !== "undefined"
+              ? createPortal(actionSheet, document.body)
+              : actionSheet;
+          })()
+        : null}
     </aside>
   );
 });

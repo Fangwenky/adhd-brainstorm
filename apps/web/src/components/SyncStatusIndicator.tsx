@@ -1,4 +1,5 @@
 import { memo, useEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import type { SyncNowResult } from "../hooks/useCloudAndModelRuntime.js";
 import type { CloudAuthStatus } from "../sync/authClient.js";
 import type { SyncEngineSnapshot } from "../sync/syncEngine.js";
@@ -17,6 +18,8 @@ export interface SyncStatusIndicatorProps {
   readonly onOpenAuthGate: () => void;
   readonly onOpenSyncSettings: () => void;
   readonly onRetrySync: () => Promise<SyncNowResult>;
+  readonly onPopoverOpenChange?: (open: boolean) => void;
+  readonly popoverCloseSignal?: number;
 }
 
 export type SyncVisualKind =
@@ -135,13 +138,33 @@ export const SyncStatusIndicator = memo(function SyncStatusIndicator({
   onOpenAuthGate,
   onOpenSyncSettings,
   onRetrySync,
+  onPopoverOpenChange,
+  popoverCloseSignal = 0,
 }: SyncStatusIndicatorProps) {
   const [popoverOpen, setPopoverOpen] = useState(false);
   const [syncingLabelVisible, setSyncingLabelVisible] = useState(false);
   const [retrying, setRetrying] = useState(false);
   const retryingRef = useRef(false);
   const wrapRef = useRef<HTMLDivElement | null>(null);
+  const popoverRef = useRef<HTMLDivElement | null>(null);
   const clickInterceptorCleanupRef = useRef<(() => void) | null>(null);
+  const lastPopoverCloseSignalRef = useRef<number>(popoverCloseSignal);
+
+  useEffect(() => {
+    onPopoverOpenChange?.(popoverOpen);
+    return () => {
+      onPopoverOpenChange?.(false);
+    };
+  }, [onPopoverOpenChange, popoverOpen]);
+
+  useEffect(() => {
+    if (popoverCloseSignal !== lastPopoverCloseSignalRef.current) {
+      lastPopoverCloseSignalRef.current = popoverCloseSignal;
+      if (popoverOpen) {
+        setPopoverOpen(false);
+      }
+    }
+  }, [popoverCloseSignal, popoverOpen]);
 
   useEffect(() => {
     return () => {
@@ -180,7 +203,10 @@ export const SyncStatusIndicator = memo(function SyncStatusIndicator({
       return;
     }
     const handleOutside = (ev: globalThis.PointerEvent) => {
-      if (wrapRef.current && !wrapRef.current.contains(ev.target as Node)) {
+      const target = ev.target as Node | null;
+      const insideTrigger = Boolean(target && wrapRef.current?.contains(target));
+      const insidePopover = Boolean(target && popoverRef.current?.contains(target));
+      if (!insideTrigger && !insidePopover) {
         ev.preventDefault();
         ev.stopPropagation();
         clickInterceptorCleanupRef.current?.();
@@ -367,63 +393,72 @@ export const SyncStatusIndicator = memo(function SyncStatusIndicator({
         )}
       </button>
 
-      {popoverOpen ? (
-        <div
-          className="sync-popover"
-          role="dialog"
-          aria-label="同步状态详情"
-          data-sync-popover="true"
-          onPointerDown={(e) => e.stopPropagation()}
-          onDoubleClick={(e) => e.stopPropagation()}
-        >
-          <div className="sync-popover__head">
-            <div className="sync-popover__user">{authStatus.username || "未设置账号"}</div>
-            <div className="sync-popover__status">{popoverStatusLine}</div>
-          </div>
-
-          <div className="sync-popover__rows">
-            {visualKind === "error" ? (
-              <button
-                type="button"
-                className="sync-popover__row sync-popover__row--action"
-                disabled={retrying}
-                onClick={() => {
-                  triggerRetry();
-                }}
+      {popoverOpen
+        ? (() => {
+            const popoverEl = (
+              <div
+                ref={popoverRef}
+                className={`sync-popover ${mobileCompact ? "is-mobile-compact" : ""}`.trim()}
+                role="dialog"
+                aria-label="同步状态详情"
+                data-sync-popover="true"
+                data-ui-overlay="true"
+                onPointerDown={(e) => e.stopPropagation()}
+                onDoubleClick={(e) => e.stopPropagation()}
               >
-                <span>{retrying ? "正在重试…" : "重试"}</span>
-                <span className="sync-popover__arrow" aria-hidden="true">
-                  ↻
-                </span>
-              </button>
-            ) : null}
+                <div className="sync-popover__head">
+                  <div className="sync-popover__user">{authStatus.username || "未设置账号"}</div>
+                  <div className="sync-popover__status">{popoverStatusLine}</div>
+                </div>
 
-            <div className="sync-popover__row">
-              <span>待同步</span>
-              <strong>{pending} 项</strong>
-            </div>
+                <div className="sync-popover__rows">
+                  {visualKind === "error" ? (
+                    <button
+                      type="button"
+                      className="sync-popover__row sync-popover__row--action"
+                      disabled={retrying}
+                      onClick={() => {
+                        triggerRetry();
+                      }}
+                    >
+                      <span>{retrying ? "正在重试…" : "重试"}</span>
+                      <span className="sync-popover__arrow" aria-hidden="true">
+                        ↻
+                      </span>
+                    </button>
+                  ) : null}
 
-            <div className="sync-popover__row">
-              <span>本设备登录至</span>
-              <strong>{formatSessionExpiryDate(sessionExpiresAt)}</strong>
-            </div>
+                  <div className="sync-popover__row">
+                    <span>待同步</span>
+                    <strong>{pending} 项</strong>
+                  </div>
 
-            <button
-              type="button"
-              className="sync-popover__row sync-popover__row--action"
-              onClick={() => {
-                setPopoverOpen(false);
-                onOpenSyncSettings();
-              }}
-            >
-              <span>同步设置</span>
-              <span className="sync-popover__arrow" aria-hidden="true">
-                ›
-              </span>
-            </button>
-          </div>
-        </div>
-      ) : null}
+                  <div className="sync-popover__row">
+                    <span>本设备登录至</span>
+                    <strong>{formatSessionExpiryDate(sessionExpiresAt)}</strong>
+                  </div>
+
+                  <button
+                    type="button"
+                    className="sync-popover__row sync-popover__row--action"
+                    onClick={() => {
+                      setPopoverOpen(false);
+                      onOpenSyncSettings();
+                    }}
+                  >
+                    <span>同步设置</span>
+                    <span className="sync-popover__arrow" aria-hidden="true">
+                      ›
+                    </span>
+                  </button>
+                </div>
+              </div>
+            );
+            return mobileCompact && typeof document !== "undefined"
+              ? createPortal(popoverEl, document.body)
+              : popoverEl;
+          })()
+        : null}
     </div>
   );
 });

@@ -4,65 +4,68 @@ export const BACK_NAV_GUARD_KEY = "__abGuard" as const;
 
 export interface BackNavLayerState {
   /** Tier 1: Top overlays */
+  readonly mobileActionSheetOpen?: boolean;
   readonly settingsOpen: boolean;
   readonly searchOpen: boolean;
+  readonly syncPopoverOpen?: boolean;
   readonly authGateDialogOpen: boolean;
   readonly dockMenuOpen?: boolean;
-  readonly mobileActionSheetOpen?: boolean;
-  readonly atlasEditSheetOpen?: boolean;
   /** Tier 2: Transient modes */
   readonly connectingActive: boolean;
   readonly longPressActionOpen: boolean;
   readonly activeSelectionOpen?: boolean;
   readonly selectedEdgeActive: boolean;
   /** Tier 3: Active editing */
+  readonly atlasEditSheetOpen?: boolean;
   readonly detailEditingActive: boolean;
   readonly canvasEditingActive: boolean;
   readonly atlasSummaryEditingActive: boolean;
   readonly draftWorkspaceOpen?: boolean;
   /** Tier 4: Panels / sidebars */
-  readonly rightPanelOpen: boolean;
   readonly leftSidebarOpen: boolean;
+  readonly rightPanelOpen: boolean;
   /** Tier 5: Workspace view (tier 6 is Atlas root with depth 0) */
   readonly inWorkspace: boolean;
 }
 
 export type BackNavAction =
+  | "close_mobile_action_sheet"
   | "close_settings"
   | "close_search"
+  | "close_sync_popover"
   | "close_auth_gate"
   | "close_dock_menu"
-  | "close_mobile_action_sheet"
-  | "close_atlas_edit_sheet"
   | "cancel_connect"
   | "close_long_press_action"
   | "clear_active_selection"
   | "clear_selected_edge"
+  | "close_atlas_edit_sheet"
   | "exit_detail_edit"
   | "exit_canvas_edit"
   | "exit_atlas_summary_edit"
   | "discard_draft_workspace"
-  | "close_right_panel"
   | "close_left_sidebar"
+  | "close_right_panel"
   | "exit_workspace";
 
 export interface BackNavHandlers {
+  readonly onCloseMobileActionSheet?: () => void;
   readonly onCloseSettings: () => void;
   readonly onCloseSearch: () => void;
+  readonly onCloseSyncPopover?: () => void;
   readonly onCloseAuthGate: () => void;
   readonly onCloseDockMenu?: () => void;
-  readonly onCloseMobileActionSheet?: () => void;
-  readonly onCloseAtlasEditSheet?: () => void;
   readonly onCancelConnect: () => void;
   readonly onCloseLongPressAction: () => void;
   readonly onClearActiveSelection?: () => void;
   readonly onClearSelectedEdge: () => void;
+  readonly onCloseAtlasEditSheet?: () => void;
   readonly onExitDetailEdit: () => void;
   readonly onExitCanvasEdit: () => void;
   readonly onExitAtlasSummaryEdit: () => void;
   readonly onDiscardDraftWorkspace?: () => void;
-  readonly onCloseRightPanel: () => void;
   readonly onCloseLeftSidebar: () => void;
+  readonly onCloseRightPanel: () => void;
   readonly onExitWorkspace: () => void;
 }
 
@@ -85,55 +88,57 @@ export function isBackNavGuardState(state: unknown): boolean {
  */
 export function countActiveBackLayers(state: BackNavLayerState): number {
   let count = 0;
+  if (state.mobileActionSheetOpen) count += 1;
   if (state.settingsOpen) count += 1;
   if (state.searchOpen) count += 1;
+  if (state.syncPopoverOpen) count += 1;
   if (state.authGateDialogOpen) count += 1;
   if (state.dockMenuOpen) count += 1;
-  if (state.mobileActionSheetOpen) count += 1;
-  if (state.atlasEditSheetOpen) count += 1;
   if (state.connectingActive) count += 1;
   if (state.longPressActionOpen) count += 1;
   if (state.activeSelectionOpen) count += 1;
   if (state.selectedEdgeActive) count += 1;
+  if (state.atlasEditSheetOpen) count += 1;
   if (state.detailEditingActive) count += 1;
   if (state.canvasEditingActive) count += 1;
   if (state.atlasSummaryEditingActive) count += 1;
   if (state.draftWorkspaceOpen) count += 1;
-  if (state.rightPanelOpen) count += 1;
   if (state.leftSidebarOpen) count += 1;
+  if (state.rightPanelOpen) count += 1;
   if (state.inWorkspace) count += 1;
   return count;
 }
 
 /**
  * Exact 6-tier LIFO priority resolver for Android hardware/gesture back button (Designer §6.3):
- * 1. Top overlays: SettingsModal / SearchBar / AuthGateModal dialog / DockMenu
+ * 1. Top overlays: MobileActionSheet (z65) / SettingsModal (z60) / SearchBar (z55) / SyncPopover (z55) / AuthGateModal dialog / DockMenu
  * 2. Transient modes: connectingFromNodeId / longPressActionTarget / activeSelection / selected touch edge
- * 3. Active editing: detailEditing / canvasEditingNodeId / editingAtlasSummaryId / draftWorkspace
- * 4. Panels / sidebars: UnifiedRightPanel / LeftGroupSidebar
+ * 3. Active editing: atlasEditSheet / detailEditing / canvasEditingNodeId / editingAtlasSummaryId / draftWorkspace
+ * 4. Panels / sidebars: LeftGroupSidebar (z48) before UnifiedRightPanel (z40)
  * 5. Workspace view -> exit to Atlas
  * 6. Atlas root (depth 0) -> returns `null` (let OS exit/background naturally)
  */
 export function resolveTopBackLayer(state: BackNavLayerState): BackNavAction | null {
+  if (state.mobileActionSheetOpen) return "close_mobile_action_sheet";
   if (state.settingsOpen) return "close_settings";
   if (state.searchOpen) return "close_search";
+  if (state.syncPopoverOpen) return "close_sync_popover";
   if (state.authGateDialogOpen) return "close_auth_gate";
-  if (state.mobileActionSheetOpen) return "close_mobile_action_sheet";
   if (state.dockMenuOpen) return "close_dock_menu";
-  if (state.atlasEditSheetOpen) return "close_atlas_edit_sheet";
 
   if (state.connectingActive) return "cancel_connect";
   if (state.longPressActionOpen) return "close_long_press_action";
   if (state.activeSelectionOpen) return "clear_active_selection";
   if (state.selectedEdgeActive) return "clear_selected_edge";
 
+  if (state.atlasEditSheetOpen) return "close_atlas_edit_sheet";
   if (state.detailEditingActive) return "exit_detail_edit";
   if (state.canvasEditingActive) return "exit_canvas_edit";
   if (state.atlasSummaryEditingActive) return "exit_atlas_summary_edit";
   if (state.draftWorkspaceOpen) return "discard_draft_workspace";
 
-  if (state.rightPanelOpen) return "close_right_panel";
   if (state.leftSidebarOpen) return "close_left_sidebar";
+  if (state.rightPanelOpen) return "close_right_panel";
 
   if (state.inWorkspace) return "exit_workspace";
   return null;
@@ -148,18 +153,18 @@ export function simulateCloseTopLayer(
   action: BackNavAction,
 ): BackNavLayerState {
   switch (action) {
+    case "close_mobile_action_sheet":
+      return { ...state, mobileActionSheetOpen: false };
     case "close_settings":
       return { ...state, settingsOpen: false };
     case "close_search":
       return { ...state, searchOpen: false };
+    case "close_sync_popover":
+      return { ...state, syncPopoverOpen: false };
     case "close_auth_gate":
       return { ...state, authGateDialogOpen: false };
     case "close_dock_menu":
       return { ...state, dockMenuOpen: false };
-    case "close_mobile_action_sheet":
-      return { ...state, mobileActionSheetOpen: false };
-    case "close_atlas_edit_sheet":
-      return { ...state, atlasEditSheetOpen: false };
     case "cancel_connect":
       return { ...state, connectingActive: false };
     case "close_long_press_action":
@@ -168,6 +173,8 @@ export function simulateCloseTopLayer(
       return { ...state, activeSelectionOpen: false };
     case "clear_selected_edge":
       return { ...state, selectedEdgeActive: false };
+    case "close_atlas_edit_sheet":
+      return { ...state, atlasEditSheetOpen: false };
     case "exit_detail_edit":
       return { ...state, detailEditingActive: false };
     case "exit_canvas_edit":
@@ -176,15 +183,16 @@ export function simulateCloseTopLayer(
       return { ...state, atlasSummaryEditingActive: false };
     case "discard_draft_workspace":
       return { ...state, draftWorkspaceOpen: false };
-    case "close_right_panel":
-      return { ...state, rightPanelOpen: false, detailEditingActive: false };
     case "close_left_sidebar":
       return { ...state, leftSidebarOpen: false };
+    case "close_right_panel":
+      return { ...state, rightPanelOpen: false, detailEditingActive: false };
     case "exit_workspace":
       return {
         ...state,
         inWorkspace: false,
         dockMenuOpen: false,
+        syncPopoverOpen: false,
         rightPanelOpen: false,
         detailEditingActive: false,
         canvasEditingActive: false,
@@ -233,6 +241,9 @@ function dispatchBackAction(action: BackNavAction, handlers: BackNavHandlers): v
       return;
     case "close_search":
       handlers.onCloseSearch();
+      return;
+    case "close_sync_popover":
+      handlers.onCloseSyncPopover?.();
       return;
     case "close_auth_gate":
       handlers.onCloseAuthGate();

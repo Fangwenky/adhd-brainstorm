@@ -1,5 +1,6 @@
 import type { AdapterKind, ProviderProfile } from "@adhd-brainstorm/shared";
 import { type FormEvent, useCallback, useEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import {
   DEFAULT_ANTHROPIC_BASE_URL,
   DEFAULT_GEMINI_BASE_URL,
@@ -67,6 +68,8 @@ export interface ModelSettingsContentProps {
     readonly name: string;
     readonly defaultModel: string;
   }) => Promise<{ ok: boolean; error?: string }>;
+  readonly onMobileRowMenuOpenChange?: (open: boolean) => void;
+  readonly mobileRowMenuCloseSignal?: number;
 }
 
 type InlineTestState =
@@ -313,6 +316,8 @@ export function ModelSettingsContent({
   onMigrateLegacyVaultSecrets,
   onDismissLegacyVaultMigration,
   onConnectOpenRouter,
+  onMobileRowMenuOpenChange,
+  mobileRowMenuCloseSignal = 0,
 }: ModelSettingsContentProps) {
   const detectedMobile = useIsMobileViewport();
   const isMobile = isMobileViewportProp ?? detectedMobile;
@@ -347,6 +352,24 @@ export function ModelSettingsContent({
   const rowTestGensRef = useRef<Map<string, number>>(new Map());
   const rowSettleTimersRef = useRef<Map<string, number>>(new Map());
   const openMenuWrapRef = useRef<HTMLDivElement | null>(null);
+  const lastMobileRowMenuCloseSignalRef = useRef<number>(mobileRowMenuCloseSignal);
+
+  // Report mobile model-row action sheet open state to parent (for Android back-nav Tier 1 LIFO)
+  useEffect(() => {
+    onMobileRowMenuOpenChange?.(isMobile && active && openRowMenuId !== null);
+    return () => {
+      onMobileRowMenuOpenChange?.(false);
+    };
+  }, [active, isMobile, onMobileRowMenuOpenChange, openRowMenuId]);
+
+  useEffect(() => {
+    if (mobileRowMenuCloseSignal !== lastMobileRowMenuCloseSignalRef.current) {
+      lastMobileRowMenuCloseSignalRef.current = mobileRowMenuCloseSignal;
+      if (openRowMenuId !== null) {
+        setOpenRowMenuId(null);
+      }
+    }
+  }, [mobileRowMenuCloseSignal, openRowMenuId]);
 
   const abortFormTest = useCallback((clearResult: boolean) => {
     formTestGenRef.current += 1;
@@ -469,6 +492,9 @@ export function ModelSettingsContent({
       return;
     }
     const handleOutside = (ev: globalThis.PointerEvent) => {
+      if (isMobile) {
+        return;
+      }
       if (openMenuWrapRef.current && !openMenuWrapRef.current.contains(ev.target as Node)) {
         setOpenRowMenuId(null);
       }
@@ -486,7 +512,7 @@ export function ModelSettingsContent({
       document.removeEventListener("pointerdown", handleOutside, true);
       window.removeEventListener("keydown", handleKey, true);
     };
-  }, [openRowMenuId]);
+  }, [isMobile, openRowMenuId]);
 
   const runProbe = useCallback(
     (input: TestProviderProfileInput): Promise<ModelConnectionTestResult> => {
@@ -1018,57 +1044,64 @@ export function ModelSettingsContent({
                             </button>
                           </div>
                         ) : null}
-                        {isRowMenuOpen && isMobile ? (
-                          <div
-                            className="mobile-action-sheet-layer"
-                            data-mobile-action-sheet="model-row-menu"
-                            data-ui-overlay="true"
-                            onPointerDown={(e) => e.stopPropagation()}
-                          >
-                            <button
-                              type="button"
-                              className="mobile-action-sheet__scrim"
-                              aria-label="关闭菜单"
-                              tabIndex={-1}
-                              onClick={() => setOpenRowMenuId(null)}
-                            />
-                            <div
-                              className="mobile-action-sheet"
-                              role="menu"
-                              aria-label={`${profile.name} 操作菜单`}
-                            >
-                              {!isDefault && hasLocalKey ? (
-                                <button
-                                  type="button"
-                                  role="menuitem"
-                                  className="mobile-action-sheet__item"
-                                  onClick={() => {
-                                    setOpenRowMenuId(null);
-                                    onSetDefaultProfile(profile.id);
-                                  }}
+                        {isRowMenuOpen && isMobile
+                          ? (() => {
+                              const rowActionSheet = (
+                                <div
+                                  className="mobile-action-sheet-layer"
+                                  data-mobile-action-sheet="model-row-menu"
+                                  data-ui-overlay="true"
+                                  onPointerDown={(e) => e.stopPropagation()}
                                 >
-                                  设为默认
-                                </button>
-                              ) : null}
-                              <button
-                                type="button"
-                                role="menuitem"
-                                className="mobile-action-sheet__item"
-                                onClick={() => void handleDeleteProfileClick(profile.id)}
-                              >
-                                删除
-                              </button>
-                              <div className="mobile-action-sheet__gap" aria-hidden="true" />
-                              <button
-                                type="button"
-                                className="mobile-action-sheet__cancel"
-                                onClick={() => setOpenRowMenuId(null)}
-                              >
-                                取消
-                              </button>
-                            </div>
-                          </div>
-                        ) : null}
+                                  <button
+                                    type="button"
+                                    className="mobile-action-sheet__scrim"
+                                    aria-label="关闭菜单"
+                                    tabIndex={-1}
+                                    onClick={() => setOpenRowMenuId(null)}
+                                  />
+                                  <div
+                                    className="mobile-action-sheet"
+                                    role="menu"
+                                    aria-label={`${profile.name} 操作菜单`}
+                                  >
+                                    {!isDefault && hasLocalKey ? (
+                                      <button
+                                        type="button"
+                                        role="menuitem"
+                                        className="mobile-action-sheet__item"
+                                        onClick={() => {
+                                          setOpenRowMenuId(null);
+                                          onSetDefaultProfile(profile.id);
+                                        }}
+                                      >
+                                        设为默认
+                                      </button>
+                                    ) : null}
+                                    <button
+                                      type="button"
+                                      role="menuitem"
+                                      className="mobile-action-sheet__item"
+                                      onClick={() => void handleDeleteProfileClick(profile.id)}
+                                    >
+                                      删除
+                                    </button>
+                                    <div className="mobile-action-sheet__gap" aria-hidden="true" />
+                                    <button
+                                      type="button"
+                                      className="mobile-action-sheet__cancel"
+                                      onClick={() => setOpenRowMenuId(null)}
+                                    >
+                                      取消
+                                    </button>
+                                  </div>
+                                </div>
+                              );
+                              return typeof document !== "undefined"
+                                ? createPortal(rowActionSheet, document.body)
+                                : rowActionSheet;
+                            })()
+                          : null}
                       </div>
                     </div>
                   </div>
@@ -1204,6 +1237,17 @@ export function ModelSettingsContent({
                   <TestResultInline state={formTestState} variant="form" scopeId="form" />
                 </div>
 
+                {formError ? (
+                  <div className="drawer__error" role="alert">
+                    {formError}
+                  </div>
+                ) : null}
+                {formSuccess ? (
+                  <div className="drawer__notice" role="status">
+                    {formSuccess}
+                  </div>
+                ) : null}
+
                 <div className="drawer__mobile-submit-bar" data-settings-mobile-save-bar="true">
                   {editingId ? (
                     <button
@@ -1270,15 +1314,19 @@ export function ModelSettingsContent({
           </div>
         )}
 
-        {formError ? (
-          <div className="drawer__error" role="alert">
-            {formError}
-          </div>
-        ) : null}
-        {formSuccess ? (
-          <div className="drawer__notice" role="status">
-            {formSuccess}
-          </div>
+        {!isMobile || adapterKind === "openrouter_oauth" ? (
+          <>
+            {formError ? (
+              <div className="drawer__error" role="alert">
+                {formError}
+              </div>
+            ) : null}
+            {formSuccess ? (
+              <div className="drawer__notice" role="status">
+                {formSuccess}
+              </div>
+            ) : null}
+          </>
         ) : null}
       </form>
     </div>
