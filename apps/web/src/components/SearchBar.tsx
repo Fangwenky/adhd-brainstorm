@@ -16,6 +16,7 @@ export interface SearchBarProps {
   readonly mode: "atlas" | "workspace";
   readonly activeWorkspaceId: string | null;
   readonly disabled?: boolean;
+  readonly closeSignal?: number;
   readonly onSelectHit: (hit: SearchDocumentHit) => void;
   readonly onOpenChange?: (open: boolean) => void;
 }
@@ -89,6 +90,7 @@ export const SearchBar = memo(function SearchBar({
   mode,
   activeWorkspaceId,
   disabled = false,
+  closeSignal = 0,
   onSelectHit,
   onOpenChange,
 }: SearchBarProps) {
@@ -140,6 +142,17 @@ export const SearchBar = memo(function SearchBar({
     },
     [onOpenChange],
   );
+
+  // Programmatic close trigger (e.g. Android hardware/gesture back button)
+  const lastCloseSignalRef = useRef<number>(closeSignal);
+  useEffect(() => {
+    if (closeSignal !== lastCloseSignalRef.current) {
+      lastCloseSignalRef.current = closeSignal;
+      if (open) {
+        closeSearch(false);
+      }
+    }
+  }, [closeSearch, closeSignal, open]);
 
   // P1-8: Auto-close SearchBar whenever disabled becomes true (e.g., Cmd/Ctrl+, opens SettingsModal)
   // so the document-level outside-click capture listener is torn down and never eats the first click.

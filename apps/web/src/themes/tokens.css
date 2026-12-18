@@ -107,6 +107,21 @@
   --dive-return-cap: 1.4;
   --drift-amp: 1.5px;
   --drift-freeze: 160px;
+
+  /* v0.5-M1 safe-area, visualViewport & touch gesture geometry tokens */
+  --sat: env(safe-area-inset-top, 0px);
+  --sab: env(safe-area-inset-bottom, 0px);
+  --sal: env(safe-area-inset-left, 0px);
+  --sar: env(safe-area-inset-right, 0px);
+  --vvh: 100dvh;
+  --vv-top: 0px;
+  --kb-inset: 0px;
+  --touch-slop: 8px;
+  --long-press-ms: 300;
+  --hit-min: 44px;
+  --line-hit-touch: 18px;
+  --x-size-touch: 32px;
+  --x-halo-touch: 3px;
 }
 
 [data-theme="paper"] {

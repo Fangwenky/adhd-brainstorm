@@ -49,6 +49,7 @@ body,
   margin: 0;
   height: 100%;
   overflow: hidden;
+  overscroll-behavior: none;
   background: var(--surface-canvas);
   color: var(--ink-1);
   font: 15px / 1.7 var(--font-ui);
@@ -297,6 +298,102 @@ body.is-edge-linking * {
   transform: translate(-50%, -50%) scale(1.1);
 }
 
+/* v0.5-M1 Touch Tap-to-Disconnect: 32px pure B&W visual circle inside 44×44px transparent hit target */
+.edge-disconnect-btn.is-touch-mode {
+  width: var(--hit-min);
+  height: var(--hit-min);
+  margin: calc(var(--hit-min) / -2) 0 0 calc(var(--hit-min) / -2);
+}
+
+.edge-disconnect-btn.is-touch-mode .edge-disconnect-btn__circle {
+  width: var(--x-size-touch);
+  height: var(--x-size-touch);
+  box-shadow: 0 0 0 var(--x-halo-touch) var(--surface-canvas);
+}
+
+.edge-disconnect-btn.is-touch-mode .edge-disconnect-btn__circle::before,
+.edge-disconnect-btn.is-touch-mode .edge-disconnect-btn__circle::after {
+  left: 9px;
+  top: 15px;
+  width: 14px;
+  height: 2px;
+}
+
+/* v0.5-M1 Tap-to-Connect Banner & Long-Press Action Bar (Pure B&W) */
+.touch-connect-banner {
+  position: fixed;
+  top: calc(var(--sat) + 12px);
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 45;
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 44px;
+  padding: 0 16px;
+  border-radius: var(--r-pill);
+  background: var(--ink-1);
+  color: var(--on-ink);
+  font-size: 14px;
+  font-weight: 500;
+  box-shadow: var(--shadow-selbar);
+  white-space: nowrap;
+}
+
+.touch-connect-banner__cancel {
+  appearance: none;
+  border: 0;
+  background: transparent;
+  color: var(--on-ink);
+  font: inherit;
+  font-weight: 600;
+  min-height: 44px;
+  padding: 0 4px;
+  cursor: pointer;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.touch-action-bar {
+  position: fixed;
+  top: max(calc(var(--sat, env(safe-area-inset-top, 0px)) + 68px), var(--touch-action-y, 76px));
+  transform: translate(-50%, calc(-100% - 12px));
+  z-index: 46;
+  display: inline-flex;
+  align-items: center;
+  height: 44px;
+  padding: 0 6px;
+  border-radius: var(--r-pill);
+  background: var(--ink-1);
+  color: var(--on-ink);
+  box-shadow: var(--shadow-selbar);
+}
+
+.touch-action-bar__btn {
+  appearance: none;
+  border: 0;
+  background: transparent;
+  color: var(--on-ink);
+  font-family: var(--font-ui);
+  font-size: 14px;
+  font-weight: 500;
+  min-width: 48px;
+  height: 44px;
+  padding: 0 12px;
+  border-radius: var(--r-pill);
+  cursor: pointer;
+}
+
+.touch-action-bar__btn:active {
+  background: var(--selbar-hover);
+}
+
+.touch-action-bar__sep {
+  width: 1px;
+  height: 16px;
+  background: var(--selbar-hover);
+}
+
 .edge-disconnect-btn:focus-visible {
   outline: 2px solid var(--ink-1);
   outline-offset: 2px;
@@ -537,6 +634,12 @@ body.is-edge-linking .card > .card-quick-delete,
   z-index: 5;
 }
 
+/* v0.5-M1 Touch Long-Press Callout Suppression */
+.card:not(.is-editing),
+.doc-card:not(.is-editing) {
+  -webkit-touch-callout: none;
+}
+
 .card.has-menu-open {
   z-index: 40;
 }
@@ -559,6 +662,25 @@ body.is-edge-linking .card > .card-quick-delete,
 
 .card.is-reading {
   box-shadow: inset 0 0 0 1.5px var(--line-6);
+}
+
+/* v0.5-M1 Touch Lift & Tap-to-Connect Source (after .is-selected / .is-dragging / .is-reading) */
+.card.is-touch-lifted,
+.card[data-touch-lifted="true"],
+.doc-card.is-touch-lifted,
+.doc-card[data-touch-lifted="true"] {
+  transform: scale(1.03);
+  box-shadow: var(--shadow-lift);
+  z-index: 35;
+}
+
+.card.is-connect-source,
+.card[data-connect-source="true"],
+.doc-card.is-connect-source,
+.doc-card[data-connect-source="true"] {
+  box-shadow:
+    0 0 0 2.5px var(--ink-1),
+    var(--shadow-lift);
 }
 
 .card__full,
