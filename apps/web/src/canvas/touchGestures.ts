@@ -289,6 +289,10 @@ export class TouchGestureController {
     readonly timeMs: number;
     readonly cardId: string | null;
   }): TouchGestureEvent {
+    if (this.pointers.has(input.pointerId)) {
+      return { type: "noop" };
+    }
+
     const sample: TouchPointerSample = {
       id: input.pointerId,
       x: input.x,
@@ -298,14 +302,10 @@ export class TouchGestureController {
       startTimeMs: input.timeMs,
     };
 
-    const wasDuplicate = this.pointers.has(input.pointerId);
     this.pointers.set(input.pointerId, sample);
     const activeCount = this.pointers.size;
 
     if (activeCount === 1) {
-      if (wasDuplicate && this.phase !== "idle") {
-        return { type: "noop" };
-      }
       this.panMovedBeyondSlop = false;
       this.promotedFromCard = false;
       this.panHistory = [{ x: input.x, y: input.y, timeMs: input.timeMs }];
@@ -325,7 +325,7 @@ export class TouchGestureController {
       return { type: "pan_start" };
     }
 
-    if (activeCount === 2 && !wasDuplicate) {
+    if (activeCount === 2) {
       const rollbackCardId =
         this.phase === "card_longpress_lifted" || this.phase === "card_longpress_drag"
           ? this.targetCardId
@@ -343,7 +343,7 @@ export class TouchGestureController {
       };
     }
 
-    // 3rd+ finger or duplicate pointerId during active pinch does not disrupt the primary pair.
+    // 3rd+ finger does not disrupt the primary pair.
     return { type: "noop" };
   }
 

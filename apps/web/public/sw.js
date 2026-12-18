@@ -114,7 +114,20 @@ self.addEventListener("fetch", (event) => {
   } catch {
     return;
   }
-  const normalizedPath = decodedPath.replace(/\/{2,}/g, "/").toLowerCase();
+  // Block dot-segment traversal (e.g. /assets/%2e%2e/api/sync, /assets/..%2fapi/sync)
+  if (/(^|[\\/])\.\.($|[\\/])/.test(url.pathname) || /(^|[\\/])\.\.($|[\\/])/.test(decodedPath)) {
+    return;
+  }
+  let resolvedPath;
+  try {
+    resolvedPath = new URL(
+      decodedPath.replace(/\\/g, "/").replace(/\/{2,}/g, "/"),
+      self.location.origin,
+    ).pathname;
+  } catch {
+    return;
+  }
+  const normalizedPath = resolvedPath.replace(/\/{2,}/g, "/").toLowerCase();
   if (normalizedPath === "/api" || normalizedPath.startsWith("/api/")) {
     return;
   }

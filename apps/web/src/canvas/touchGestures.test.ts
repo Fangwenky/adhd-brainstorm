@@ -378,4 +378,63 @@ describe("touchGestures pure multi-touch state machine", () => {
       targetCardId: "note-1",
     });
   });
+
+  it("[Round3 P2-1] preserves original startX/startY when a duplicate pointerId arrives during card_longpress_drag or active pan", () => {
+    // 1. Active card_longpress_drag: duplicate pointerId must NOT overwrite startX/startY or make card jump
+    const dragCtrl = new TouchGestureController();
+    dragCtrl.pointerDown({ pointerId: 11, x: 100, y: 200, timeMs: 0, cardId: "card-drag" });
+    expect(dragCtrl.triggerLongPress()).toEqual({ type: "card_lifted", cardId: "card-drag" });
+    expect(dragCtrl.pointerMove({ pointerId: 11, x: 150, y: 240, timeMs: 320 })).toEqual({
+      type: "card_drag_start",
+      cardId: "card-drag",
+      dx: 50,
+      dy: 40,
+      clientX: 150,
+      clientY: 240,
+    });
+
+    // Duplicate pointerDown with SAME pointerId at current/other coords -> ignored cleanly
+    expect(
+      dragCtrl.pointerDown({ pointerId: 11, x: 150, y: 240, timeMs: 330, cardId: "card-drag" }),
+    ).toEqual({ type: "noop" });
+
+    // Subsequent drag delta MUST remain relative to original start (100, 200), NOT reset to (150, 240)!
+    expect(dragCtrl.pointerMove({ pointerId: 11, x: 165, y: 260, timeMs: 345 })).toEqual({
+      type: "card_drag_move",
+      cardId: "card-drag",
+      dx: 65,
+      dy: 60,
+      clientX: 165,
+      clientY: 260,
+    });
+    expect(dragCtrl.pointerUp({ pointerId: 11, x: 165, y: 260, timeMs: 360 })).toEqual({
+      type: "card_drag_commit",
+      cardId: "card-drag",
+      dx: 65,
+      dy: 60,
+      clientX: 165,
+      clientY: 260,
+    });
+
+    // 2. Active single_pan: duplicate pointerId must NOT overwrite last x/y or cause a camera jump
+    const panCtrl = new TouchGestureController();
+    panCtrl.pointerDown({ pointerId: 21, x: 100, y: 100, timeMs: 0, cardId: null });
+    expect(panCtrl.pointerMove({ pointerId: 21, x: 130, y: 120, timeMs: 16 })).toEqual({
+      type: "pan_move",
+      dx: 30,
+      dy: 20,
+      cancelLongPress: false,
+      promotedFromCard: false,
+    });
+    expect(
+      panCtrl.pointerDown({ pointerId: 21, x: 500, y: 500, timeMs: 20, cardId: null }),
+    ).toEqual({ type: "noop" });
+    expect(panCtrl.pointerMove({ pointerId: 21, x: 140, y: 125, timeMs: 32 })).toEqual({
+      type: "pan_move",
+      dx: 10,
+      dy: 5,
+      cancelLongPress: false,
+      promotedFromCard: false,
+    });
+  });
 });

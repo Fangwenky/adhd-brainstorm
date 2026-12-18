@@ -634,28 +634,10 @@ body.is-edge-linking .card > .card-quick-delete,
   z-index: 5;
 }
 
-/* v0.5-M1 Touch Long-Press Callout Suppression, Lift & Tap-to-Connect Source (after .is-selected / .is-dragging) */
+/* v0.5-M1 Touch Long-Press Callout Suppression */
 .card:not(.is-editing),
 .doc-card:not(.is-editing) {
   -webkit-touch-callout: none;
-}
-
-.card.is-touch-lifted,
-.card[data-touch-lifted="true"],
-.doc-card.is-touch-lifted,
-.doc-card[data-touch-lifted="true"] {
-  transform: scale(1.03);
-  box-shadow: var(--shadow-lift);
-  z-index: 35;
-}
-
-.card.is-connect-source,
-.card[data-connect-source="true"],
-.doc-card.is-connect-source,
-.doc-card[data-connect-source="true"] {
-  box-shadow:
-    0 0 0 2.5px var(--ink-1),
-    var(--shadow-lift);
 }
 
 .card.has-menu-open {
@@ -680,6 +662,25 @@ body.is-edge-linking .card > .card-quick-delete,
 
 .card.is-reading {
   box-shadow: inset 0 0 0 1.5px var(--line-6);
+}
+
+/* v0.5-M1 Touch Lift & Tap-to-Connect Source (after .is-selected / .is-dragging / .is-reading) */
+.card.is-touch-lifted,
+.card[data-touch-lifted="true"],
+.doc-card.is-touch-lifted,
+.doc-card[data-touch-lifted="true"] {
+  transform: scale(1.03);
+  box-shadow: var(--shadow-lift);
+  z-index: 35;
+}
+
+.card.is-connect-source,
+.card[data-connect-source="true"],
+.doc-card.is-connect-source,
+.doc-card[data-connect-source="true"] {
+  box-shadow:
+    0 0 0 2.5px var(--ink-1),
+    var(--shadow-lift);
 }
 
 .card__full,

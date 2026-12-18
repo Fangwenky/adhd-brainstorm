@@ -1321,7 +1321,7 @@ export function SpatialApp({
     readonly board: "atlas" | "workspace";
     readonly cardId: string;
   } | null>(null);
-  const suppressNextDblClickUntilMsRef = useRef<number>(0);
+  const suppressNextDblClickUntilMsRef = useRef<number>(-1);
   const touchLongPressTimerRef = useRef<number | null>(null);
   const touchLiftedCardRef = useRef<{
     readonly board: "atlas" | "workspace";
@@ -6361,8 +6361,10 @@ export function SpatialApp({
             ? (cardEl?.getAttribute("data-workspace-id") ?? null)
             : (cardEl?.getAttribute("data-node-id") ?? null);
         if (targetId && targetId !== activeConnect.id) {
-          completeMagneticLink(activeConnect.board, activeConnect.id, targetId);
-          navigator.vibrate?.(10);
+          const created = completeMagneticLink(activeConnect.board, activeConnect.id, targetId);
+          if (created) {
+            navigator.vibrate?.(10);
+          }
         }
         clearTouchConnectMode();
         return;
@@ -6666,6 +6668,21 @@ export function SpatialApp({
       }
     };
 
+    const onDocumentDblClickCapture = (e: MouseEvent) => {
+      const suppressUntil = suppressNextDblClickUntilMsRef.current;
+      if (suppressUntil < 0 || performance.now() > suppressUntil) {
+        return;
+      }
+      const targetEl = e.target instanceof Element ? e.target : null;
+      if (
+        targetEl?.closest(".stage") &&
+        !targetEl.closest(".hud, .drawer, .popover-menu, [data-ui-overlay]")
+      ) {
+        e.preventDefault();
+        e.stopPropagation();
+      }
+    };
+
     const onContextMenu = (e: MouseEvent) => {
       if (touchCtrlRef.current.isActive()) {
         e.preventDefault();
@@ -6681,6 +6698,7 @@ export function SpatialApp({
     document.addEventListener("pointerup", onPointerUp, true);
     document.addEventListener("pointercancel", onPointerCancel, true);
     document.addEventListener("click", onDocumentClickCapture, true);
+    document.addEventListener("dblclick", onDocumentDblClickCapture, true);
     document.addEventListener("contextmenu", onContextMenu);
 
     return () => {
@@ -6689,6 +6707,7 @@ export function SpatialApp({
       document.removeEventListener("pointerup", onPointerUp, true);
       document.removeEventListener("pointercancel", onPointerCancel, true);
       document.removeEventListener("click", onDocumentClickCapture, true);
+      document.removeEventListener("dblclick", onDocumentDblClickCapture, true);
       document.removeEventListener("contextmenu", onContextMenu);
       clearEdgeHighlightClasses();
     };
@@ -7080,7 +7099,10 @@ export function SpatialApp({
 
   const handleAtlasLayerDoubleClick = useCallback(
     (e: MouseEvent) => {
-      if (performance.now() <= suppressNextDblClickUntilMsRef.current) {
+      if (
+        suppressNextDblClickUntilMsRef.current >= 0 &&
+        performance.now() <= suppressNextDblClickUntilMsRef.current
+      ) {
         return;
       }
       const target = e.target as HTMLElement | null;
@@ -8024,7 +8046,10 @@ export function SpatialApp({
 
   const handleWorkspaceDoubleClick = useCallback(
     (e: MouseEvent) => {
-      if (performance.now() <= suppressNextDblClickUntilMsRef.current) {
+      if (
+        suppressNextDblClickUntilMsRef.current >= 0 &&
+        performance.now() <= suppressNextDblClickUntilMsRef.current
+      ) {
         return;
       }
       const target = e.target as HTMLElement | null;
@@ -13482,6 +13507,9 @@ export function SpatialApp({
           y: result.y,
           expiresAtMs: now + 350,
         };
+        if (result.isDoubleTap) {
+          suppressNextDblClickUntilMsRef.current = now + 350;
+        }
 
         // P2-3: Resolve tap-to-connect target on card_tap so users can pan & pinch-zoom freely while connecting
         const activeConnect = connectingFromRef.current;
@@ -13534,6 +13562,7 @@ export function SpatialApp({
           clearTouchConnectMode();
         }
         touchCardDragRef.current = null;
+        void cloudRuntimeControlsRef.current?.flushDeferredHydration().catch(() => {});
         touchBoardRef.current = null;
         suppressTrailingTouchClick(result.x, result.y, now, true);
         if (board === "workspace") {
@@ -13966,11 +13995,11 @@ export function SpatialApp({
   // P2-1: Disable back-nav interception when fullscreen blocking AuthGateModal is visible so
   // users are never trapped on the login gate; include dockMenu, activeSelection, and draftWorkspace.
   useMobileBackNavigation({
-    enabled: !(authGateVisible && !authGateDialogOpen),
+    enabled: !(isProbingSameOriginGate || showBlockingAuthGate),
     state: {
       settingsOpen: settingsTab !== null,
       searchOpen,
-      authGateDialogOpen,
+      authGateDialogOpen: showDialogAuthGate,
       dockMenuOpen,
       connectingActive: connectingFrom !== null || edgeConnectActive,
       longPressActionOpen: longPressActionTarget !== null,
@@ -14041,14 +14070,21 @@ export function SpatialApp({
     showBlockingAuthGate,
   ]);
 
-  // P1-9: Clear localTrialDismissed whenever authentication succeeds (same tab or via BroadcastChannel)
-  // so future logouts or 401 session expirations properly show the fullscreen AuthGateModal again.
+  // P1-9: Clear localTrialDismissed & stale authGateDialogOpen whenever authentication succeeds
+  // (same tab or via BroadcastChannel) so future logouts or 401 session expirations properly show
+  // the fullscreen AuthGateModal again and no ghost auth-gate back-navigation layer remains.
   useEffect(() => {
-    if (cloudRuntime.authStatus.authenticated && localTrialDismissed) {
+    if (!cloudRuntime.authStatus.authenticated) {
+      return;
+    }
+    if (localTrialDismissed) {
       writeLocalTrialPreference(false);
       setLocalTrialDismissed(false);
     }
-  }, [cloudRuntime.authStatus.authenticated, localTrialDismissed]);
+    if (authGateDialogOpen) {
+      setAuthGateDialogOpen(false);
+    }
+  }, [authGateDialogOpen, cloudRuntime.authStatus.authenticated, localTrialDismissed]);
 
   const handleAuthGateSetupPassword = useCallback(
     async (password: string, username?: string) => {
@@ -14056,6 +14092,7 @@ export function SpatialApp({
       if (res.ok) {
         writeLocalTrialPreference(false);
         setLocalTrialDismissed(false);
+        setAuthGateDialogOpen(false);
       }
       return res;
     },
@@ -14068,6 +14105,7 @@ export function SpatialApp({
       if (res.ok) {
         writeLocalTrialPreference(false);
         setLocalTrialDismissed(false);
+        setAuthGateDialogOpen(false);
       }
       return res;
     },

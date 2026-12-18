@@ -504,6 +504,21 @@ describe("PWA registration, theme-color sync, SW safety rules & static assets", 
         url: "https://brainstorm.example/%E0%A4%A",
         headers: new Headers(),
       },
+      {
+        label: "[Round3 P2-5] Dot-segment traversal /assets/%2e%2e/api/workspace",
+        url: "https://brainstorm.example/assets/%2e%2e/api/workspace",
+        headers: new Headers(),
+      },
+      {
+        label: "[Round3 P2-5] Encoded slash dot-segment /assets/..%2fapi/sync",
+        url: "https://brainstorm.example/assets/..%2fapi/sync",
+        headers: new Headers(),
+      },
+      {
+        label: "[Round3 P2-5] Dot-segment traversal /icons/%2e%2e/api/auth",
+        url: "https://brainstorm.example/icons/%2e%2e/api/auth",
+        headers: new Headers(),
+      },
     ];
     for (const c of bypassCases) {
       const respondWith = vi.fn();
@@ -513,6 +528,7 @@ describe("PWA registration, theme-color sync, SW safety rules & static assets", 
       });
       expect(respondWith, `Expected bypass for ${c.label}`).not.toHaveBeenCalled();
     }
+    expect(cacheMap.size).toBe(0);
 
     // [P1-1] Pre-seed valid "/" shell cache, then navigate to OAuth PKCE & non-HTML responses
     const store = new Map<string, MockResponse>([

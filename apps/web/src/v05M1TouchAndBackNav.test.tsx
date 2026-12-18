@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { App } from "./App.js";
 import { MemoryStorage } from "./adapters/memoryStorage.js";
 import { LOCAL_TRIAL_STORAGE_KEY } from "./components/AuthGateModal.js";
+import { isBackNavGuardState } from "./hooks/useMobileBackNavigation.js";
 import { THEME_COLORS } from "./themes/pwaThemeColors.js";
 
 function dispatchTouchPointer(
@@ -525,15 +526,19 @@ describe("v0.5-M1 end-to-end touch gestures, tap-to-connect, back navigation & t
     const css = readFileSync(resolve(process.cwd(), "src/styles.css"), "utf8");
     const draggingIdx = css.indexOf(".card.is-dragging {");
     const selectedIdx = css.indexOf(".card.is-selected,");
+    const readingIdx = css.indexOf(".card.is-reading {");
     const liftedIdx = css.indexOf(".card.is-touch-lifted,");
     const connectIdx = css.indexOf(".card.is-connect-source,");
 
     expect(draggingIdx).toBeGreaterThan(-1);
     expect(selectedIdx).toBeGreaterThan(-1);
+    expect(readingIdx).toBeGreaterThan(-1);
     expect(liftedIdx).toBeGreaterThan(draggingIdx);
     expect(liftedIdx).toBeGreaterThan(selectedIdx);
+    expect(liftedIdx).toBeGreaterThan(readingIdx);
     expect(connectIdx).toBeGreaterThan(draggingIdx);
     expect(connectIdx).toBeGreaterThan(selectedIdx);
+    expect(connectIdx).toBeGreaterThan(readingIdx);
 
     expect(css).toContain("-webkit-touch-callout: none;");
     expect(css).toMatch(
@@ -654,5 +659,150 @@ describe("v0.5-M1 end-to-end touch gestures, tap-to-connect, back navigation & t
     });
     expect(disconnectBtn?.style.display).toBe("none");
     expect(disconnectBtn?.classList.contains("is-touch-mode")).toBe(false);
+  });
+
+  it("[Round3 P1-1] intercepts trailing synthetic dblclick on note card in capture phase after touch double-tap so sidebar editing stays active and inline canvas editing does not activate", () => {
+    const storage = new MemoryStorage();
+    render(<App initialWorkspaceId="ws-hub-0" storage={storage} />);
+
+    const noteCard = document.querySelector<HTMLElement>('.card[data-node-id="A"]') as HTMLElement;
+    expect(noteCard).not.toBeNull();
+
+    // Perform touch double-tap on note card -> opens UnifiedRightPanel in user edit mode
+    act(() => {
+      dispatchTouchPointer(noteCard, "pointerdown", { pointerId: 121, clientX: 140, clientY: 140 });
+      dispatchTouchPointer(noteCard, "pointerup", { pointerId: 121, clientX: 141, clientY: 141 });
+      dispatchTouchPointer(noteCard, "pointerdown", { pointerId: 122, clientX: 142, clientY: 142 });
+      dispatchTouchPointer(noteCard, "pointerup", { pointerId: 122, clientX: 142, clientY: 142 });
+    });
+
+    // Immediately fire trailing synthetic dblclick on the note card
+    fireEvent.doubleClick(noteCard, { clientX: 142, clientY: 142 });
+
+    const panel = document.querySelector<HTMLElement>("[data-unified-panel]");
+    expect(panel).not.toBeNull();
+    expect(panel?.getAttribute("data-detail-editing")).toBe("user");
+    expect(panel?.querySelector('[data-panel-edit-box="user"]')).not.toBeNull();
+
+    // Note card MUST NOT switch into inline canvas editing
+    expect(noteCard.classList.contains("is-editing")).toBe(false);
+    expect(noteCard.querySelector("textarea")).toBeNull();
+  });
+
+  it("[Round3 P2-3] disables back-nav sentinel during blocking auth gate and clears stale authGateDialogOpen after login so no ghost back layer remains", async () => {
+    let authenticated = false;
+    const mockFetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith("/api/auth/status")) {
+        return new Response(
+          JSON.stringify({
+            initialized: true,
+            authenticated,
+            hasEnvPassword: false,
+            hasUsername: false,
+            username: null,
+            vaultSalt: null,
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (url.endsWith("/api/auth/login") && init?.method === "POST") {
+        authenticated = true;
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            expiresAt: Date.now() + 3600_000,
+            hasUsername: false,
+            username: null,
+            vaultSalt: null,
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (url.includes("/api/sync/pull")) {
+        return new Response(
+          JSON.stringify({
+            headSeq: 0,
+            nextCursor: 0,
+            hasMore: false,
+            changes: {
+              workspaces: [],
+              workspace_links: [],
+              nodes: [],
+              edges: [],
+              provider_profiles: [],
+              user_settings: [],
+            },
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      return new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    });
+
+    vi.spyOn(window.history, "back").mockImplementation(() => {
+      window.history.replaceState({}, "", window.location.href);
+      window.dispatchEvent(new PopStateEvent("popstate", { state: {} }));
+    });
+
+    // 1. Blocking fullscreen AuthGate (localTrialDismissed = false) -> back-nav disabled even with workspace mounted underneath
+    window.localStorage.removeItem(LOCAL_TRIAL_STORAGE_KEY);
+    const blockingView = render(
+      <App
+        initialWorkspaceId="ws-hub-0"
+        storage={new MemoryStorage()}
+        fetchImpl={mockFetch}
+        syncConfig={{ pollIntervalMs: 60_000, debounceMs: 5000 }}
+      />,
+    );
+    await waitFor(() => {
+      expect(document.querySelector(".auth-gate--fullscreen")).not.toBeNull();
+    });
+    expect(isBackNavGuardState(window.history.state)).toBe(false);
+    blockingView.unmount();
+
+    // 2. Local trial on Atlas root -> open on-demand AuthGate dialog -> log in -> no ghost back-nav guard left behind!
+    window.history.replaceState({}, "", "/");
+    window.localStorage.setItem(LOCAL_TRIAL_STORAGE_KEY, "1");
+    render(
+      <App
+        storage={new MemoryStorage()}
+        fetchImpl={mockFetch}
+        syncConfig={{ pollIntervalMs: 60_000, debounceMs: 5000 }}
+      />,
+    );
+
+    // Wait for auth probe to settle so SyncStatusIndicator renders the clickable auth_required pill
+    const syncBtn = await waitFor(() => {
+      const btn = document.querySelector<HTMLButtonElement>(
+        '[data-sync-indicator="auth_required"] button.sync-pill',
+      );
+      expect(btn).not.toBeNull();
+      return btn as HTMLButtonElement;
+    });
+
+    // At Atlas root with no overlays, no guard sentinel is pushed
+    expect(isBackNavGuardState(window.history.state)).toBe(false);
+
+    // Click sync pill -> opens AuthGateModal dialog -> sentinel is pushed for showDialogAuthGate
+    fireEvent.click(syncBtn);
+    await waitFor(() => {
+      expect(document.querySelector(".auth-gate--dialog")).not.toBeNull();
+    });
+    expect(isBackNavGuardState(window.history.state)).toBe(true);
+
+    // Submit login inside AuthGateModal dialog
+    const pwInput = screen.getByLabelText("密码");
+    fireEvent.change(pwInput, { target: { value: "correct-password-123" } });
+    fireEvent.submit(pwInput.closest("form") as HTMLFormElement);
+
+    // Once authenticated, dialog closes AND authGateDialogOpen is cleared -> sentinel MUST be gone (no ghost layer!)
+    await waitFor(() => {
+      expect(document.querySelector(".auth-gate--dialog")).toBeNull();
+      expect(isBackNavGuardState(window.history.state)).toBe(false);
+    });
   });
 });
