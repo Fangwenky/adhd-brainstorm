@@ -409,6 +409,9 @@ export function UnifiedMarkdownEditor({
       const el = textareaRef.current;
       if (el) {
         el.focus();
+        if (typeof el.scrollIntoView === "function") {
+          el.scrollIntoView({ block: "nearest" });
+        }
         let caretPos: number;
         if (initialCaretOffset !== null && initialCaretOffset !== undefined) {
           caretPos = Math.max(0, Math.min(el.value.length, initialCaretOffset));

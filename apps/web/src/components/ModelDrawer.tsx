@@ -1,5 +1,6 @@
 import type { AdapterKind, ProviderProfile } from "@adhd-brainstorm/shared";
 import { type FormEvent, useCallback, useEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import {
   DEFAULT_ANTHROPIC_BASE_URL,
   DEFAULT_GEMINI_BASE_URL,
@@ -11,6 +12,7 @@ import {
   testModelConnection,
 } from "../adapters/model/index.js";
 import type { LegacyVaultMigrationResult } from "../hooks/useCloudAndModelRuntime.js";
+import { useIsMobileViewport } from "../hooks/useIsMobileViewport.js";
 
 export type ConfigurableAdapterKind = Exclude<AdapterKind, "local_cli">;
 
@@ -39,6 +41,7 @@ export interface TestProviderProfileInput {
 
 export interface ModelSettingsContentProps {
   readonly active: boolean;
+  readonly isMobileViewport?: boolean;
   readonly profiles: readonly ProviderProfile[];
   readonly defaultProfileId: string | null;
   readonly localSecretProfileIds: ReadonlySet<string>;
@@ -65,6 +68,8 @@ export interface ModelSettingsContentProps {
     readonly name: string;
     readonly defaultModel: string;
   }) => Promise<{ ok: boolean; error?: string }>;
+  readonly onMobileRowMenuOpenChange?: (open: boolean) => void;
+  readonly mobileRowMenuCloseSignal?: number;
 }
 
 type InlineTestState =
@@ -294,6 +299,7 @@ function TestResultInline({
 
 export function ModelSettingsContent({
   active,
+  isMobileViewport: isMobileViewportProp,
   profiles,
   defaultProfileId,
   localSecretProfileIds,
@@ -310,7 +316,12 @@ export function ModelSettingsContent({
   onMigrateLegacyVaultSecrets,
   onDismissLegacyVaultMigration,
   onConnectOpenRouter,
+  onMobileRowMenuOpenChange,
+  mobileRowMenuCloseSignal = 0,
 }: ModelSettingsContentProps) {
+  const detectedMobile = useIsMobileViewport();
+  const isMobile = isMobileViewportProp ?? detectedMobile;
+
   const [editingId, setEditingId] = useState<string | null>(null);
   const [adapterKind, setAdapterKind] = useState<ConfigurableAdapterKind>("openai_compat");
   const [name, setName] = useState("OpenAI");
@@ -341,6 +352,24 @@ export function ModelSettingsContent({
   const rowTestGensRef = useRef<Map<string, number>>(new Map());
   const rowSettleTimersRef = useRef<Map<string, number>>(new Map());
   const openMenuWrapRef = useRef<HTMLDivElement | null>(null);
+  const lastMobileRowMenuCloseSignalRef = useRef<number>(mobileRowMenuCloseSignal);
+
+  // Report mobile model-row action sheet open state to parent (for Android back-nav Tier 1 LIFO)
+  useEffect(() => {
+    onMobileRowMenuOpenChange?.(isMobile && active && openRowMenuId !== null);
+    return () => {
+      onMobileRowMenuOpenChange?.(false);
+    };
+  }, [active, isMobile, onMobileRowMenuOpenChange, openRowMenuId]);
+
+  useEffect(() => {
+    if (mobileRowMenuCloseSignal !== lastMobileRowMenuCloseSignalRef.current) {
+      lastMobileRowMenuCloseSignalRef.current = mobileRowMenuCloseSignal;
+      if (openRowMenuId !== null) {
+        setOpenRowMenuId(null);
+      }
+    }
+  }, [mobileRowMenuCloseSignal, openRowMenuId]);
 
   const abortFormTest = useCallback((clearResult: boolean) => {
     formTestGenRef.current += 1;
@@ -463,6 +492,9 @@ export function ModelSettingsContent({
       return;
     }
     const handleOutside = (ev: globalThis.PointerEvent) => {
+      if (isMobile) {
+        return;
+      }
       if (openMenuWrapRef.current && !openMenuWrapRef.current.contains(ev.target as Node)) {
         setOpenRowMenuId(null);
       }
@@ -480,7 +512,7 @@ export function ModelSettingsContent({
       document.removeEventListener("pointerdown", handleOutside, true);
       window.removeEventListener("keydown", handleKey, true);
     };
-  }, [openRowMenuId]);
+  }, [isMobile, openRowMenuId]);
 
   const runProbe = useCallback(
     (input: TestProviderProfileInput): Promise<ModelConnectionTestResult> => {
@@ -983,7 +1015,7 @@ export function ModelSettingsContent({
                         >
                           ···
                         </button>
-                        {isRowMenuOpen ? (
+                        {isRowMenuOpen && !isMobile ? (
                           <div
                             className="popover-menu drawer__item-menu"
                             role="menu"
@@ -1012,6 +1044,64 @@ export function ModelSettingsContent({
                             </button>
                           </div>
                         ) : null}
+                        {isRowMenuOpen && isMobile
+                          ? (() => {
+                              const rowActionSheet = (
+                                <div
+                                  className="mobile-action-sheet-layer"
+                                  data-mobile-action-sheet="model-row-menu"
+                                  data-ui-overlay="true"
+                                  onPointerDown={(e) => e.stopPropagation()}
+                                >
+                                  <button
+                                    type="button"
+                                    className="mobile-action-sheet__scrim"
+                                    aria-label="关闭菜单"
+                                    tabIndex={-1}
+                                    onClick={() => setOpenRowMenuId(null)}
+                                  />
+                                  <div
+                                    className="mobile-action-sheet"
+                                    role="menu"
+                                    aria-label={`${profile.name} 操作菜单`}
+                                  >
+                                    {!isDefault && hasLocalKey ? (
+                                      <button
+                                        type="button"
+                                        role="menuitem"
+                                        className="mobile-action-sheet__item"
+                                        onClick={() => {
+                                          setOpenRowMenuId(null);
+                                          onSetDefaultProfile(profile.id);
+                                        }}
+                                      >
+                                        设为默认
+                                      </button>
+                                    ) : null}
+                                    <button
+                                      type="button"
+                                      role="menuitem"
+                                      className="mobile-action-sheet__item"
+                                      onClick={() => void handleDeleteProfileClick(profile.id)}
+                                    >
+                                      删除
+                                    </button>
+                                    <div className="mobile-action-sheet__gap" aria-hidden="true" />
+                                    <button
+                                      type="button"
+                                      className="mobile-action-sheet__cancel"
+                                      onClick={() => setOpenRowMenuId(null)}
+                                    >
+                                      取消
+                                    </button>
+                                  </div>
+                                </div>
+                              );
+                              return typeof document !== "undefined"
+                                ? createPortal(rowActionSheet, document.body)
+                                : rowActionSheet;
+                            })()
+                          : null}
                       </div>
                     </div>
                   </div>
@@ -1132,32 +1222,81 @@ export function ModelSettingsContent({
               127.0.0.1）自动直连。
             </p>
 
-            <div className="drawer__form-footer">
-              <button
-                type="button"
-                className="drawer__btn-secondary"
-                data-model-form-test-btn="true"
-                disabled={isFormTesting || submitting || defaultModel.trim().length === 0}
-                onClick={() => void handleTestFormConnection()}
-              >
-                {isFormTesting ? "测试中…" : "测试连接"}
-              </button>
+            {isMobile ? (
+              <>
+                <div className="drawer__mobile-test-wrap">
+                  <button
+                    type="button"
+                    className="drawer__btn-secondary drawer__btn-full-mobile"
+                    data-model-form-test-btn="true"
+                    disabled={isFormTesting || submitting || defaultModel.trim().length === 0}
+                    onClick={() => void handleTestFormConnection()}
+                  >
+                    {isFormTesting ? "测试中…" : "测试连接"}
+                  </button>
+                  <TestResultInline state={formTestState} variant="form" scopeId="form" />
+                </div>
 
-              <div className="drawer__form-footer-right">
-                <button
-                  type="button"
-                  className="drawer__btn-ghost"
-                  onClick={() => resetForm("openai_compat")}
-                >
-                  取消
-                </button>
-                <button type="submit" className="drawer__btn-primary" disabled={submitting}>
-                  {submitting ? "保存中…" : "保存"}
-                </button>
-              </div>
-            </div>
+                {formError ? (
+                  <div className="drawer__error" role="alert">
+                    {formError}
+                  </div>
+                ) : null}
+                {formSuccess ? (
+                  <div className="drawer__notice" role="status">
+                    {formSuccess}
+                  </div>
+                ) : null}
 
-            <TestResultInline state={formTestState} variant="form" scopeId="form" />
+                <div className="drawer__mobile-submit-bar" data-settings-mobile-save-bar="true">
+                  {editingId ? (
+                    <button
+                      type="button"
+                      className="drawer__btn-ghost"
+                      onClick={() => resetForm("openai_compat")}
+                    >
+                      取消
+                    </button>
+                  ) : null}
+                  <button
+                    type="submit"
+                    className="drawer__btn-primary drawer__btn-save-mobile"
+                    disabled={submitting}
+                  >
+                    {submitting ? "保存中…" : editingId ? "更新配置" : "保存"}
+                  </button>
+                </div>
+              </>
+            ) : (
+              <>
+                <div className="drawer__form-footer">
+                  <button
+                    type="button"
+                    className="drawer__btn-secondary"
+                    data-model-form-test-btn="true"
+                    disabled={isFormTesting || submitting || defaultModel.trim().length === 0}
+                    onClick={() => void handleTestFormConnection()}
+                  >
+                    {isFormTesting ? "测试中…" : "测试连接"}
+                  </button>
+
+                  <div className="drawer__form-footer-right">
+                    <button
+                      type="button"
+                      className="drawer__btn-ghost"
+                      onClick={() => resetForm("openai_compat")}
+                    >
+                      取消
+                    </button>
+                    <button type="submit" className="drawer__btn-primary" disabled={submitting}>
+                      {submitting ? "保存中…" : "保存"}
+                    </button>
+                  </div>
+                </div>
+
+                <TestResultInline state={formTestState} variant="form" scopeId="form" />
+              </>
+            )}
           </>
         ) : (
           <div className="drawer__oauth-box">
@@ -1175,15 +1314,19 @@ export function ModelSettingsContent({
           </div>
         )}
 
-        {formError ? (
-          <div className="drawer__error" role="alert">
-            {formError}
-          </div>
-        ) : null}
-        {formSuccess ? (
-          <div className="drawer__notice" role="status">
-            {formSuccess}
-          </div>
+        {!isMobile || adapterKind === "openrouter_oauth" ? (
+          <>
+            {formError ? (
+              <div className="drawer__error" role="alert">
+                {formError}
+              </div>
+            ) : null}
+            {formSuccess ? (
+              <div className="drawer__notice" role="status">
+                {formSuccess}
+              </div>
+            ) : null}
+          </>
         ) : null}
       </form>
     </div>

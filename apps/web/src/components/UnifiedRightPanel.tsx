@@ -22,6 +22,7 @@ import {
   type MutableRefObject,
   memo,
   type MouseEvent as ReactMouseEvent,
+  type PointerEvent as ReactPointerEvent,
   useCallback,
   useEffect,
   useLayoutEffect,
@@ -29,13 +30,25 @@ import {
   useRef,
   useState,
 } from "react";
+import { createPortal } from "react-dom";
 import { formatClockLabel, generateStorageId } from "../adapters/storage.js";
 import { exportDocumentToMarkdown } from "../export/markdownExport.js";
+import { useIsMobileViewport } from "../hooks/useIsMobileViewport.js";
 import type { AnchorLinkTarget, AvailableModelOption } from "./AiBranchCard.js";
 import { CARD_KIND_META, CardKindGlyph, ORDERED_CARD_KINDS } from "./CardKindGlyph.js";
 import type { Cm6AnchorSpan } from "./cm6EditorLoader.js";
+import {
+  clampSheetDragHeightPx,
+  computeSheetSnapHeightPx,
+  computeSheetVelocityPxPerSec,
+  type MobileSheetSnap,
+  resolveSheetRelease,
+  type SheetVelocitySample,
+  shouldAnimateSheetSnap,
+} from "./mobileSheetGestures.js";
 import { getAskAiShortcutLabel } from "./NoteCard.js";
 import { SafeMarkdown } from "./SafeMarkdown.js";
+import type { ActiveTextSelection, SelectionBarAction } from "./SelectionFloatingBar.js";
 import type { TimelineTaskEditPatch } from "./TimelineTaskCard.js";
 import {
   UnifiedMarkdownEditor,
@@ -87,6 +100,15 @@ export interface UnifiedRightPanelProps {
   readonly inert?: boolean;
   readonly sessionResetSeq?: number;
   readonly panelHandleRef?: MutableRefObject<UnifiedRightPanelHandle | null>;
+  /** v0.5-M2 mobile `< 768px` bottom-sheet mode (auto-detected via `useIsMobileViewport` when omitted). */
+  readonly isMobileViewport?: boolean;
+  readonly mobileSheetSnap?: MobileSheetSnap;
+  readonly onMobileSheetSnapChange?: (snap: MobileSheetSnap) => void;
+  readonly onStartConnect?: (nodeId: string) => void;
+  readonly touchInlineSelection?: ActiveTextSelection | null;
+  readonly onSelectionBarAction?: (action: SelectionBarAction) => void;
+  readonly onMobileMenuOpenChange?: (open: boolean) => void;
+  readonly mobileMenuCloseSignal?: number;
 
   readonly onSelectTab: (tab: RightPanelTab) => void;
   readonly onChangeDetailEditing: (target: DetailEditTarget) => void;
@@ -320,6 +342,14 @@ export const UnifiedRightPanel = memo(function UnifiedRightPanel({
   inert = false,
   sessionResetSeq = 0,
   panelHandleRef,
+  isMobileViewport: isMobileViewportProp,
+  mobileSheetSnap,
+  onMobileSheetSnapChange,
+  onStartConnect,
+  touchInlineSelection,
+  onSelectionBarAction,
+  onMobileMenuOpenChange,
+  mobileMenuCloseSignal = 0,
   onSelectTab,
   onChangeDetailEditing,
   onSwitchFromCanvasToPanelEdit,
@@ -359,8 +389,12 @@ export const UnifiedRightPanel = memo(function UnifiedRightPanel({
   onOpenModelSettings,
   onDeleteNode,
 }: UnifiedRightPanelProps) {
+  const detectedMobileViewport = useIsMobileViewport();
+  const isMobile = isMobileViewportProp ?? detectedMobileViewport;
+
   const [menuOpen, setMenuOpen] = useState(false);
   const [thinkingExpanded, setThinkingExpanded] = useState(false);
+  const [contextExpanded, setContextExpanded] = useState(false);
   const [copied, setCopied] = useState(false);
   const [followUpText, setFollowUpText] = useState("");
   const [emptyHintVisible, setEmptyHintVisible] = useState(false);
@@ -372,6 +406,38 @@ export const UnifiedRightPanel = memo(function UnifiedRightPanel({
   const [timelineTaskDraft, setTimelineTaskDraft] = useState("");
   const [laneDraft, setLaneDraft] = useState("");
   const [tableBoundsNotice, setTableBoundsNotice] = useState<string | null>(null);
+  const [internalSheetSnap, setInternalSheetSnap] = useState<MobileSheetSnap>("half");
+  const [localTouchSelectionActive, setLocalTouchSelectionActive] = useState(false);
+
+  const effectiveSheetSnap: MobileSheetSnap = mobileSheetSnap ?? internalSheetSnap;
+  const effectiveSheetSnapRef = useRef<MobileSheetSnap>(effectiveSheetSnap);
+  effectiveSheetSnapRef.current = effectiveSheetSnap;
+
+  const setSheetSnap = useCallback(
+    (nextSnap: MobileSheetSnap) => {
+      effectiveSheetSnapRef.current = nextSnap;
+      if (mobileSheetSnap === undefined) {
+        setInternalSheetSnap(nextSnap);
+      }
+      onMobileSheetSnapChange?.(nextSnap);
+    },
+    [mobileSheetSnap, onMobileSheetSnapChange],
+  );
+  const setSheetSnapRef = useRef(setSheetSnap);
+  setSheetSnapRef.current = setSheetSnap;
+
+  const sheetDragRef = useRef<{
+    readonly pointerId: number;
+    readonly startX: number;
+    readonly startY: number;
+    readonly startHeight: number;
+    readonly startSnap: MobileSheetSnap;
+    readonly source: "handle" | "body";
+    dragging: boolean;
+    samples: SheetVelocitySample[];
+  } | null>(null);
+  const selectionDebounceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const lastMobileMenuCloseSignalRef = useRef<number>(mobileMenuCloseSignal);
 
   const panelRef = useRef<HTMLElement | null>(null);
   const bodyRef = useRef<HTMLDivElement | null>(null);
@@ -551,11 +617,13 @@ export const UnifiedRightPanel = memo(function UnifiedRightPanel({
     cancelPendingClickEdit();
     setMenuOpen(false);
     setThinkingExpanded(false);
+    setContextExpanded(false);
     setCopied(false);
     setInitialCaretOffset(null);
     setTableAiOpen(false);
     setTimelineTaskDraft("");
     setTableBoundsNotice(null);
+    setLocalTouchSelectionActive(false);
 
     const savedFollowUp = nodeId ? (followUpDraftByNodeIdRef.current.get(nodeId) ?? "") : "";
     followUpTextRef.current = savedFollowUp;
@@ -661,10 +729,11 @@ export const UnifiedRightPanel = memo(function UnifiedRightPanel({
     };
   }, [nodeId]);
 
-  // Close header overflow menu on outside pointerdown or Escape
+  // Close header overflow menu on outside pointerdown (desktop popover) or Escape (desktop & mobile)
   useEffect(() => {
-    if (!menuOpen) return;
+    if (!menuOpen || inert) return;
     const handleOutside = (ev: globalThis.PointerEvent) => {
+      if (isMobile) return;
       if (menuWrapRef.current && !menuWrapRef.current.contains(ev.target as Node)) {
         setMenuOpen(false);
       }
@@ -682,13 +751,120 @@ export const UnifiedRightPanel = memo(function UnifiedRightPanel({
       document.removeEventListener("pointerdown", handleOutside, true);
       window.removeEventListener("keydown", handleKey, true);
     };
-  }, [menuOpen]);
+  }, [inert, isMobile, menuOpen]);
+
+  // Close overflow menu / portaled mobile action sheet whenever panel becomes inert (e.g. blocking AuthGateModal)
+  useEffect(() => {
+    if (inert) {
+      setMenuOpen(false);
+    }
+  }, [inert]);
+
+  // Report mobile ··· action sheet open state to parent (for Android back-nav Tier 1 LIFO)
+  useEffect(() => {
+    onMobileMenuOpenChange?.(isMobile && menuOpen && !inert && nodeId !== null);
+    return () => {
+      onMobileMenuOpenChange?.(false);
+    };
+  }, [inert, isMobile, menuOpen, nodeId, onMobileMenuOpenChange]);
+
+  // Programmatic close trigger for mobile ··· action sheet (Android back button)
+  useEffect(() => {
+    if (mobileMenuCloseSignal !== lastMobileMenuCloseSignalRef.current) {
+      lastMobileMenuCloseSignalRef.current = mobileMenuCloseSignal;
+      if (menuOpen) {
+        setMenuOpen(false);
+      }
+    }
+  }, [menuOpen, mobileMenuCloseSignal]);
+
+  // Auto-promote mobile bottom sheet from half -> full whenever soft keyboard opens (`data-kb-open="true"`).
+  useEffect(() => {
+    if (!isMobile || !nodeId || typeof document === "undefined") {
+      return;
+    }
+    const root = document.documentElement;
+    let prevKbOpen = root.dataset.kbOpen === "true";
+    if (prevKbOpen && effectiveSheetSnapRef.current === "half") {
+      setSheetSnapRef.current("full");
+    }
+    if (typeof MutationObserver === "undefined") {
+      return;
+    }
+    const observer = new MutationObserver(() => {
+      const nextKbOpen = root.dataset.kbOpen === "true";
+      if (nextKbOpen && !prevKbOpen && effectiveSheetSnapRef.current === "half") {
+        setSheetSnapRef.current("full");
+      }
+      prevKbOpen = nextKbOpen;
+    });
+    observer.observe(root, { attributes: true, attributeFilter: ["data-kb-open"] });
+    return () => {
+      observer.disconnect();
+    };
+  }, [isMobile, nodeId]);
+
+  // Reset mobile touch selection bar when entering edit or switching tabs
+  useEffect(() => {
+    if (detailEditing !== "none" || effectiveTab !== "detail" || !nodeId) {
+      setLocalTouchSelectionActive(false);
+    }
+  }, [detailEditing, effectiveTab, nodeId]);
+
+  // 150ms debounced selectionchange listener inside detail prose on mobile (anti-Android toolbar overlap)
+  useEffect(() => {
+    if (!isMobile || !nodeId || effectiveTab !== "detail" || detailEditing !== "none") {
+      return;
+    }
+    if (typeof document === "undefined") {
+      return;
+    }
+    const checkSelection = () => {
+      const sel = window.getSelection();
+      if (!sel || sel.rangeCount === 0 || sel.isCollapsed || sel.toString().trim().length === 0) {
+        setLocalTouchSelectionActive(false);
+        return;
+      }
+      const range = sel.getRangeAt(0);
+      const containerEl =
+        range.commonAncestorContainer.nodeType === Node.ELEMENT_NODE
+          ? (range.commonAncestorContainer as HTMLElement)
+          : range.commonAncestorContainer.parentElement;
+      const cardBodyEl = containerEl?.closest<HTMLElement>("[data-card-body-id]");
+      const inPanelProse = Boolean(
+        cardBodyEl &&
+          bodyRef.current?.contains(cardBodyEl) &&
+          cardBodyEl.dataset.cardBodyId === nodeId,
+      );
+      setLocalTouchSelectionActive(inPanelProse);
+    };
+    const onSelectionChange = () => {
+      if (selectionDebounceTimerRef.current !== null) {
+        clearTimeout(selectionDebounceTimerRef.current);
+      }
+      selectionDebounceTimerRef.current = setTimeout(() => {
+        selectionDebounceTimerRef.current = null;
+        if (mountedRef.current) {
+          checkSelection();
+        }
+      }, 150);
+    };
+    document.addEventListener("selectionchange", onSelectionChange);
+    return () => {
+      document.removeEventListener("selectionchange", onSelectionChange);
+      if (selectionDebounceTimerRef.current !== null) {
+        clearTimeout(selectionDebounceTimerRef.current);
+        selectionDebounceTimerRef.current = null;
+      }
+    };
+  }, [detailEditing, effectiveTab, isMobile, nodeId]);
 
   const handleBodyScroll = useCallback(() => {
     const bodyEl = bodyRef.current;
     if (!bodyEl) return;
     const distFromBottom = bodyEl.scrollHeight - bodyEl.scrollTop - bodyEl.clientHeight;
     pinnedToBottomRef.current = distFromBottom <= 24;
+    setLocalTouchSelectionActive(false);
     onClearSelection?.();
   }, [onClearSelection]);
 
@@ -715,15 +891,220 @@ export const UnifiedRightPanel = memo(function UnifiedRightPanel({
     (nextTab: RightPanelTab) => {
       if (nextTab === effectiveTab) return;
       flushAllDrafts();
+      setLocalTouchSelectionActive(false);
+      onClearSelection?.();
       onSelectTab(nextTab);
     },
-    [effectiveTab, flushAllDrafts, onSelectTab],
+    [effectiveTab, flushAllDrafts, onClearSelection, onSelectTab],
   );
 
   const handleClosePanel = useCallback(() => {
     flushAllDrafts();
     onClose();
   }, [flushAllDrafts, onClose]);
+  const handleClosePanelRef = useRef(handleClosePanel);
+  handleClosePanelRef.current = handleClosePanel;
+
+  const readMobileViewportHeight = useCallback((): number => {
+    if (typeof window === "undefined") return 800;
+    const vvH = window.visualViewport?.height;
+    if (typeof vvH === "number" && Number.isFinite(vvH) && vvH > 0) {
+      return vvH;
+    }
+    return window.innerHeight > 0 ? window.innerHeight : 800;
+  }, []);
+
+  const readMobileSafeAreaTop = useCallback((): number => {
+    if (typeof window === "undefined" || typeof document === "undefined") return 0;
+    const raw = window.getComputedStyle(document.documentElement).getPropertyValue("--sat");
+    const parsed = Number.parseFloat(raw);
+    return Number.isFinite(parsed) && parsed > 0 ? parsed : 0;
+  }, []);
+
+  // 60fps zero-per-frame-setState bottom-sheet drag listener (grabber/header + body scrollTop <= 0 pull-down)
+  useEffect(() => {
+    if (!isMobile || !nodeId || typeof window === "undefined") {
+      return;
+    }
+    const onPointerMove = (e: globalThis.PointerEvent) => {
+      const drag = sheetDragRef.current;
+      const panelEl = panelRef.current;
+      if (!drag || !panelEl || drag.pointerId !== e.pointerId) {
+        return;
+      }
+      const dy = e.clientY - drag.startY;
+      const dx = e.clientX - drag.startX;
+
+      if (!drag.dragging) {
+        if (drag.source === "body") {
+          if (
+            dy < -4 ||
+            (bodyRef.current && bodyRef.current.scrollTop > 0) ||
+            Math.abs(dx) > Math.abs(dy) + 6
+          ) {
+            sheetDragRef.current = null;
+            return;
+          }
+          if (dy <= 8 || Math.abs(dy) <= Math.abs(dx)) {
+            return;
+          }
+        } else if (Math.abs(dy) <= 4) {
+          return;
+        }
+        drag.dragging = true;
+        panelEl.classList.add("is-sheet-dragging");
+        if (
+          dy > 0 &&
+          typeof document !== "undefined" &&
+          document.documentElement.dataset.kbOpen === "true" &&
+          document.activeElement instanceof HTMLElement
+        ) {
+          document.activeElement.blur();
+        }
+      }
+
+      if (e.cancelable) {
+        e.preventDefault();
+      }
+      const now = e.timeStamp > 0 ? e.timeStamp : performance.now();
+      drag.samples.push({ y: e.clientY, t: now });
+      if (drag.samples.length > 8) {
+        drag.samples.shift();
+      }
+      const vh = readMobileViewportHeight();
+      const sat = readMobileSafeAreaTop();
+      const nextHeight = clampSheetDragHeightPx(drag.startHeight - dy, vh, sat);
+      panelEl.style.height = `${nextHeight}px`;
+    };
+
+    const finishDrag = (e: globalThis.PointerEvent, cancelled: boolean) => {
+      const drag = sheetDragRef.current;
+      const panelEl = panelRef.current;
+      if (!drag || drag.pointerId !== e.pointerId) {
+        return;
+      }
+      sheetDragRef.current = null;
+      if (panelEl) {
+        panelEl.classList.remove("is-sheet-dragging");
+        panelEl.style.height = "";
+      }
+      if (!drag.dragging || cancelled) {
+        return;
+      }
+      const now = e.timeStamp > 0 ? e.timeStamp : performance.now();
+      drag.samples.push({ y: e.clientY, t: now });
+      const vh = readMobileViewportHeight();
+      const sat = readMobileSafeAreaTop();
+      const dy = e.clientY - drag.startY;
+      const currentHeightPx = clampSheetDragHeightPx(drag.startHeight - dy, vh, sat);
+      const velocityYPxPerSec = computeSheetVelocityPxPerSec(drag.samples, now);
+      const outcome = resolveSheetRelease({
+        startSnap: drag.startSnap,
+        currentHeightPx,
+        viewportHeight: vh,
+        velocityYPxPerSec,
+        safeAreaTopPx: sat,
+      });
+      if (outcome === "close") {
+        handleClosePanelRef.current();
+      } else {
+        setSheetSnapRef.current(outcome);
+      }
+    };
+
+    const onPointerUp = (e: globalThis.PointerEvent) => finishDrag(e, false);
+    const onPointerCancel = (e: globalThis.PointerEvent) => finishDrag(e, true);
+    const onWindowBlur = () => {
+      const drag = sheetDragRef.current;
+      if (!drag) return;
+      sheetDragRef.current = null;
+      if (panelRef.current) {
+        panelRef.current.classList.remove("is-sheet-dragging");
+        panelRef.current.style.height = "";
+      }
+    };
+    const bodyEl = bodyRef.current;
+    const onBodyTouchMove = (e: TouchEvent) => {
+      const drag = sheetDragRef.current;
+      const scrollBody = bodyRef.current;
+      if (drag?.source !== "body" || !scrollBody || scrollBody.scrollTop > 0) {
+        return;
+      }
+      const touch = e.touches[0];
+      if (!touch) return;
+      const dy = touch.clientY - drag.startY;
+      const dx = touch.clientX - drag.startX;
+      if (dy > 0 && Math.abs(dy) > Math.abs(dx) && e.cancelable) {
+        e.preventDefault();
+      }
+    };
+
+    window.addEventListener("pointermove", onPointerMove, { passive: false });
+    window.addEventListener("pointerup", onPointerUp);
+    window.addEventListener("pointercancel", onPointerCancel);
+    window.addEventListener("blur", onWindowBlur);
+    bodyEl?.addEventListener("touchmove", onBodyTouchMove, { passive: false });
+    return () => {
+      sheetDragRef.current = null;
+      if (panelRef.current) {
+        panelRef.current.classList.remove("is-sheet-dragging");
+        panelRef.current.style.height = "";
+      }
+      window.removeEventListener("pointermove", onPointerMove);
+      window.removeEventListener("pointerup", onPointerUp);
+      window.removeEventListener("pointercancel", onPointerCancel);
+      window.removeEventListener("blur", onWindowBlur);
+      bodyEl?.removeEventListener("touchmove", onBodyTouchMove);
+    };
+  }, [isMobile, nodeId, readMobileSafeAreaTop, readMobileViewportHeight]);
+
+  const startSheetDrag = useCallback(
+    (e: ReactPointerEvent<HTMLElement>, source: "handle" | "body") => {
+      if (!isMobile || e.button > 0) return;
+      const targetEl = e.target as HTMLElement | null;
+      if (
+        source === "handle" &&
+        targetEl?.closest(
+          "button, a, input, select, textarea, [role='menu'], [data-mobile-action-sheet]",
+        )
+      ) {
+        return;
+      }
+      if (source === "body") {
+        if (detailEditing !== "none") return;
+        if (
+          targetEl?.closest(
+            "input, textarea, select, button, a, .cm-content, .cm-editor, [contenteditable='true'], table, pre, .unified-panel__table-wrap",
+          )
+        ) {
+          return;
+        }
+        if ((bodyRef.current?.scrollTop ?? 0) > 0) {
+          return;
+        }
+      }
+      const panelEl = panelRef.current;
+      const vh = readMobileViewportHeight();
+      const sat = readMobileSafeAreaTop();
+      const measuredHeight = panelEl?.getBoundingClientRect().height ?? 0;
+      const startHeight =
+        measuredHeight > 0
+          ? measuredHeight
+          : computeSheetSnapHeightPx(effectiveSheetSnapRef.current, vh, sat);
+      const now = e.timeStamp > 0 ? e.timeStamp : performance.now();
+      sheetDragRef.current = {
+        pointerId: e.pointerId,
+        startX: e.clientX,
+        startY: e.clientY,
+        startHeight,
+        startSnap: effectiveSheetSnapRef.current,
+        source,
+        dragging: false,
+        samples: [{ y: e.clientY, t: now }],
+      };
+    },
+    [detailEditing, isMobile, readMobileSafeAreaTop, readMobileViewportHeight],
+  );
 
   // --- Detail Tab: User Content & AI Answer edit handlers ---
   const composedUserDoc = useMemo(() => {
@@ -832,6 +1213,9 @@ export const UnifiedRightPanel = memo(function UnifiedRightPanel({
     (target: "user" | "answer", caretOffset: number | null) => {
       if (!node) return;
       if (target === "answer" && isStreaming) return;
+      if (isMobile && effectiveSheetSnapRef.current === "half") {
+        setSheetSnap("full");
+      }
       setInitialCaretOffset(caretOffset);
       if (canvasEditingThisNode) {
         onSwitchFromCanvasToPanelEdit(node.id, target);
@@ -841,10 +1225,12 @@ export const UnifiedRightPanel = memo(function UnifiedRightPanel({
     },
     [
       canvasEditingThisNode,
+      isMobile,
       isStreaming,
       node,
       onChangeDetailEditing,
       onSwitchFromCanvasToPanelEdit,
+      setSheetSnap,
     ],
   );
 
@@ -870,7 +1256,8 @@ export const UnifiedRightPanel = memo(function UnifiedRightPanel({
           event.clientY - prosePointerDownRef.current.y,
         );
         prosePointerDownRef.current = null;
-        if (dist > 4) {
+        const tapSlopPx = isMobile ? 8 : 4;
+        if (dist > tapSlopPx) {
           cancelPendingClickEdit();
           return;
         }
@@ -884,9 +1271,10 @@ export const UnifiedRightPanel = memo(function UnifiedRightPanel({
       if (caretOffset !== null && target === "user" && !nodeHasAi && clickHit?.inBody) {
         caretOffset += userBodyOffset;
       }
-      // Synthetic fireEvent.click (detail === 0) enters edit immediately; pointer click (detail === 1)
-      // uses a brief 180ms window so double-clicking a word cleanly opens SelectionFloatingBar instead.
-      if (event.detail === 0) {
+      // Synthetic fireEvent.click (detail === 0) or mobile touch tap enters edit immediately;
+      // desktop pointer click (detail === 1) uses a brief 180ms window so double-clicking a word
+      // cleanly opens SelectionFloatingBar instead.
+      if (event.detail === 0 || isMobile) {
         cancelPendingClickEdit();
         handleEnterDetailEdit(target, caretOffset);
         return;
@@ -900,7 +1288,15 @@ export const UnifiedRightPanel = memo(function UnifiedRightPanel({
         handleEnterDetailEdit(target, caretOffset);
       }, 180);
     },
-    [cancelPendingClickEdit, handleEnterDetailEdit, isStreaming, node, nodeHasAi, userBodyOffset],
+    [
+      cancelPendingClickEdit,
+      handleEnterDetailEdit,
+      isMobile,
+      isStreaming,
+      node,
+      nodeHasAi,
+      userBodyOffset,
+    ],
   );
 
   const handlePanelAskAi = useCallback(
@@ -1034,11 +1430,11 @@ export const UnifiedRightPanel = memo(function UnifiedRightPanel({
     (idx: number) => {
       const next = pointsDraftRef.current.filter((_, i) => i !== idx);
       schedulePointsCommit(next);
-      if (next.length > 0) {
+      if (next.length > 0 && !isMobile) {
         focusPointRow(Math.max(0, idx - 1));
       }
     },
-    [focusPointRow, schedulePointsCommit],
+    [focusPointRow, isMobile, schedulePointsCommit],
   );
 
   const handleMovePointRow = useCallback(
@@ -1052,9 +1448,11 @@ export const UnifiedRightPanel = memo(function UnifiedRightPanel({
       if (moved === undefined) return;
       list.splice(toIdx, 0, moved);
       schedulePointsCommit(list);
-      focusPointRow(toIdx);
+      if (!isMobile) {
+        focusPointRow(toIdx);
+      }
     },
-    [focusPointRow, schedulePointsCommit],
+    [focusPointRow, isMobile, schedulePointsCommit],
   );
 
   // --- Table & Timeline Detail/Settings helpers ---
@@ -1340,13 +1738,37 @@ export const UnifiedRightPanel = memo(function UnifiedRightPanel({
   const userHasContent = composedUserDoc.trim().length > 0;
   const askButtonVariant = !userHasContent ? "is-empty" : nodeHasAi ? "is-outlined" : "is-solid";
   const askButtonLabel = nodeHasAi ? "重新回答" : "问 AI";
+  const showMobileEditFooter =
+    isMobile && effectiveTab === "detail" && detailEditing !== "none" && !canvasEditingThisNode;
+  const hasControlledSelection = touchInlineSelection !== undefined;
+  const selectionMatchesNode = hasControlledSelection
+    ? touchInlineSelection !== null && touchInlineSelection.sourceNodeId === node.id
+    : isMobile && localTouchSelectionActive;
+  const showMobileSelectionBar =
+    effectiveTab === "detail" &&
+    detailEditing === "none" &&
+    !canvasEditingThisNode &&
+    selectionMatchesNode;
+
+  const reducedMotionActive =
+    typeof document !== "undefined" &&
+    (document.documentElement.classList.contains("reduced-motion") ||
+      document.documentElement.dataset.motion === "reduced" ||
+      document.documentElement.dataset.reducedMotion === "true" ||
+      (typeof window !== "undefined" &&
+        typeof window.matchMedia === "function" &&
+        window.matchMedia("(prefers-reduced-motion: reduce)").matches));
+  const animateSheetSnap = shouldAnimateSheetSnap(reducedMotionActive);
 
   return (
     <aside
       ref={panelRef}
-      className="unified-panel"
+      className={`unified-panel ${isMobile ? "is-mobile-sheet" : ""}`.trim()}
       aria-label="融合右侧栏"
       data-unified-panel="true"
+      data-mobile-sheet={isMobile ? "true" : undefined}
+      data-sheet-snap={isMobile ? effectiveSheetSnap : undefined}
+      data-sheet-animate={isMobile ? (animateSheetSnap ? "true" : "false") : undefined}
       data-panel-node-id={node.id}
       data-panel-tab={effectiveTab}
       data-detail-editing={detailEditing}
@@ -1372,8 +1794,23 @@ export const UnifiedRightPanel = memo(function UnifiedRightPanel({
         }
       }}
     >
-      {/* Header (52px) */}
-      <div className="unified-panel__head">
+      {/* Mobile Bottom Sheet Grabber (20px height, 36×4px pill) */}
+      {isMobile ? (
+        <div
+          className="unified-panel__grabber"
+          data-sheet-grabber="true"
+          aria-hidden="true"
+          onPointerDown={(e) => startSheetDrag(e, "handle")}
+        >
+          <span className="unified-panel__grabber-pill" />
+        </div>
+      ) : null}
+
+      {/* Header (52px desktop / 44px mobile) */}
+      <div
+        className="unified-panel__head"
+        onPointerDown={isMobile ? (e) => startSheetDrag(e, "handle") : undefined}
+      >
         <div className="unified-panel__title-wrap">
           <CardKindGlyph
             kind={node.kind}
@@ -1387,14 +1824,16 @@ export const UnifiedRightPanel = memo(function UnifiedRightPanel({
         </div>
 
         <div className="unified-panel__head-actions">
-          <button
-            type="button"
-            className="unified-panel__head-btn"
-            aria-label="定位原卡片"
-            onClick={() => onLocateCard(node.id)}
-          >
-            定位
-          </button>
+          {!isMobile ? (
+            <button
+              type="button"
+              className="unified-panel__head-btn"
+              aria-label="定位原卡片"
+              onClick={() => onLocateCard(node.id)}
+            >
+              定位
+            </button>
+          ) : null}
 
           <div ref={menuWrapRef} className="unified-panel__menu-wrap">
             <button
@@ -1402,13 +1841,16 @@ export const UnifiedRightPanel = memo(function UnifiedRightPanel({
               className="unified-panel__head-btn"
               aria-label="侧栏更多操作"
               aria-haspopup="menu"
-              aria-expanded={menuOpen}
-              onClick={() => setMenuOpen((prev) => !prev)}
+              aria-expanded={menuOpen && !inert}
+              onClick={() => {
+                if (inert) return;
+                setMenuOpen((prev) => !prev);
+              }}
             >
               ···
             </button>
 
-            {menuOpen ? (
+            {menuOpen && !isMobile && !inert ? (
               <div
                 className="popover-menu unified-panel__menu"
                 role="menu"
@@ -1500,9 +1942,10 @@ export const UnifiedRightPanel = memo(function UnifiedRightPanel({
       {/* Scrollable Body */}
       <div
         ref={bodyRef}
-        className="unified-panel__body"
+        className="unified-panel__body sheet__body"
         data-panel-scroll-body="true"
         data-reading-scroll-body="true"
+        onPointerDown={isMobile ? (e) => startSheetDrag(e, "body") : undefined}
         onScroll={handleBodyScroll}
       >
         <div key={`${node.id}-${effectiveTab}`} className="unified-panel__content">
@@ -1512,15 +1955,33 @@ export const UnifiedRightPanel = memo(function UnifiedRightPanel({
               <div className="unified-panel__meta-row">
                 <span className="unified-panel__meta">{metaParts.join(" · ")}</span>
                 {isNoteLike && contextCrossLinkNodes.length > 0 ? (
-                  <span
+                  <button
+                    type="button"
                     className="unified-panel__context-badge"
                     data-context-badge="true"
+                    aria-expanded={contextExpanded}
                     title={contextTooltip}
+                    onClick={() => setContextExpanded((prev) => !prev)}
                   >
                     上下文：本卡 + {contextCrossLinkNodes.length} 张相连卡片
-                  </span>
+                  </button>
                 ) : null}
               </div>
+
+              {isNoteLike && contextExpanded && contextCrossLinkNodes.length > 0 ? (
+                <div className="unified-panel__context-list" data-context-list="true">
+                  {contextCrossLinkNodes.map((item) => (
+                    <button
+                      key={item.id}
+                      type="button"
+                      className="unified-panel__context-item"
+                      onClick={() => onJumpToNode(item.id)}
+                    >
+                      {item.title}
+                    </button>
+                  ))}
+                </div>
+              ) : null}
 
               {node.sourceSelection && node.sourceSelection.quote.trim().length > 0 ? (
                 <button
@@ -1585,50 +2046,59 @@ export const UnifiedRightPanel = memo(function UnifiedRightPanel({
                             if (nextFocusEl && userEditBoxRef.current?.contains(nextFocusEl)) {
                               return;
                             }
+                            if (
+                              isMobile &&
+                              nextFocusEl &&
+                              panelRef.current?.contains(nextFocusEl)
+                            ) {
+                              return;
+                            }
                             onChangeDetailEditing("none");
                           }}
                         />
-                        <div className="unified-panel__edit-foot">
-                          <span className="note__edit-hint">Esc 完成</span>
-                          <div className="note__ask-wrap">
-                            {emptyHintVisible ? (
-                              <div
-                                className="note__ask-toast"
-                                role="status"
-                                data-ask-empty-hint="true"
-                              >
-                                先写点内容
-                              </div>
-                            ) : demoHintVisible ? (
-                              <div
-                                className="note__ask-toast"
-                                role="status"
-                                data-ask-demo-hint="true"
-                              >
-                                <span>正在用演示模型 · </span>
-                                <button
-                                  type="button"
-                                  className="note__ask-toast-link"
-                                  onMouseDown={(e) => e.preventDefault()}
-                                  onClick={() => onOpenModelSettings?.()}
+                        {!isMobile ? (
+                          <div className="unified-panel__edit-foot">
+                            <span className="note__edit-hint">Esc 完成</span>
+                            <div className="note__ask-wrap">
+                              {emptyHintVisible ? (
+                                <div
+                                  className="note__ask-toast"
+                                  role="status"
+                                  data-ask-empty-hint="true"
                                 >
-                                  去设置
-                                </button>
-                              </div>
-                            ) : null}
-                            <button
-                              type="button"
-                              className={`ask-ai-btn ${askButtonVariant}`}
-                              data-panel-ask-ai-btn={node.id}
-                              onPointerDown={(e) => e.preventDefault()}
-                              onMouseDown={(e) => e.preventDefault()}
-                              onClick={() => handlePanelAskAi()}
-                            >
-                              <span>{askButtonLabel}</span>
-                              <kbd className="ask-ai-btn__kbd">{shortcutLabel}</kbd>
-                            </button>
+                                  先写点内容
+                                </div>
+                              ) : demoHintVisible ? (
+                                <div
+                                  className="note__ask-toast"
+                                  role="status"
+                                  data-ask-demo-hint="true"
+                                >
+                                  <span>正在用演示模型 · </span>
+                                  <button
+                                    type="button"
+                                    className="note__ask-toast-link"
+                                    onMouseDown={(e) => e.preventDefault()}
+                                    onClick={() => onOpenModelSettings?.()}
+                                  >
+                                    去设置
+                                  </button>
+                                </div>
+                              ) : null}
+                              <button
+                                type="button"
+                                className={`ask-ai-btn ${askButtonVariant}`}
+                                data-panel-ask-ai-btn={node.id}
+                                onPointerDown={(e) => e.preventDefault()}
+                                onMouseDown={(e) => e.preventDefault()}
+                                onClick={() => handlePanelAskAi()}
+                              >
+                                <span>{askButtonLabel}</span>
+                                <kbd className="ask-ai-btn__kbd">{shortcutLabel}</kbd>
+                              </button>
+                            </div>
                           </div>
-                        </div>
+                        ) : null}
                       </div>
                     ) : (
                       // biome-ignore lint/a11y/noStaticElementInteractions: Click-to-edit selectable Markdown prose container with Enter-to-edit support and nested links/anchors.
@@ -1731,7 +2201,20 @@ export const UnifiedRightPanel = memo(function UnifiedRightPanel({
                             onSaveAndExit={() => {
                               onChangeDetailEditing("none");
                             }}
-                            onBlurDoc={() => {
+                            onBlurDoc={(_finalDoc, _mappedAnchors, relatedTarget) => {
+                              const nextFocusEl =
+                                relatedTarget instanceof Node
+                                  ? relatedTarget
+                                  : typeof document !== "undefined"
+                                    ? document.activeElement
+                                    : null;
+                              if (
+                                isMobile &&
+                                nextFocusEl &&
+                                panelRef.current?.contains(nextFocusEl)
+                              ) {
+                                return;
+                              }
                               onChangeDetailEditing("none");
                             }}
                           />
@@ -2577,6 +3060,23 @@ export const UnifiedRightPanel = memo(function UnifiedRightPanel({
                 </>
               ) : null}
 
+              {isMobile && onStartConnect ? (
+                <div className="right-inspector__row right-inspector__row--action-mobile">
+                  <button
+                    type="button"
+                    className="right-inspector__connect-btn"
+                    data-panel-connect-btn="true"
+                    onClick={() => {
+                      flushAllDrafts();
+                      onStartConnect(node.id);
+                    }}
+                  >
+                    <span>连线到其他卡片</span>
+                    <span aria-hidden="true">›</span>
+                  </button>
+                </div>
+              ) : null}
+
               <div className="unified-panel__settings-foot">
                 <button
                   type="button"
@@ -2592,57 +3092,255 @@ export const UnifiedRightPanel = memo(function UnifiedRightPanel({
         </div>
       </div>
 
-      {/* Bottom 64px Follow-Up Composer (ONLY on Detail Tab) */}
+      {/* Bottom Sticky Bar (ONLY on Detail Tab): Mobile Edit Bar / Touch Selection Inline Bar / Follow-Up Composer */}
       {effectiveTab === "detail" ? (
         <div className="unified-panel__foot">
-          <div className="unified-panel__composer">
-            <textarea
-              ref={followUpInputRef}
-              className="unified-panel__input"
-              aria-label="追问输入框"
-              data-followup-input="true"
-              rows={1}
-              placeholder="追问，生成一张子卡片…"
-              value={followUpText}
-              onChange={(e) => handleFollowUpChange(e.target.value)}
-              onKeyDown={(e) => {
-                if (isImeComposingEvent(e)) return;
-                // Designer §3.3: ⌘J / Ctrl+J is explicitly disabled inside the follow-up composer!
-                if (
-                  (e.metaKey || e.ctrlKey) &&
-                  !e.altKey &&
-                  !e.shiftKey &&
-                  e.key.toLowerCase() === "j"
-                ) {
-                  e.preventDefault();
-                  e.stopPropagation();
-                  return;
-                }
-                if (e.repeat) return;
-                if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
-                  e.preventDefault();
-                  e.stopPropagation();
-                  handleSubmitFollowUp();
-                  return;
-                }
-                if (e.key === "Escape") {
-                  e.stopPropagation();
-                  e.currentTarget.blur();
-                }
-              }}
-            />
-            <button
-              type="button"
-              className="unified-panel__send-btn"
-              data-followup-send-btn="true"
-              disabled={isStreaming || followUpText.trim().length === 0}
-              onClick={handleSubmitFollowUp}
+          {showMobileEditFooter ? (
+            <div className="unified-panel__mobile-edit-foot" data-mobile-edit-footer="true">
+              <button
+                type="button"
+                className="unified-panel__mobile-done-btn"
+                data-mobile-edit-done="true"
+                onPointerDown={(e) => e.preventDefault()}
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={() => {
+                  flushAllDrafts();
+                  onChangeDetailEditing("none");
+                }}
+              >
+                完成
+              </button>
+
+              {detailEditing === "user" ? (
+                <div className="note__ask-wrap unified-panel__mobile-ask-wrap">
+                  {emptyHintVisible ? (
+                    <div className="note__ask-toast" role="status" data-ask-empty-hint="true">
+                      先写点内容
+                    </div>
+                  ) : demoHintVisible ? (
+                    <div className="note__ask-toast" role="status" data-ask-demo-hint="true">
+                      <span>正在用演示模型 · </span>
+                      <button
+                        type="button"
+                        className="note__ask-toast-link"
+                        onPointerDown={(e) => e.preventDefault()}
+                        onMouseDown={(e) => e.preventDefault()}
+                        onClick={() => onOpenModelSettings?.()}
+                      >
+                        去设置
+                      </button>
+                    </div>
+                  ) : null}
+                  <button
+                    type="button"
+                    className={`ask-ai-btn unified-panel__mobile-ask-btn ${askButtonVariant}`}
+                    data-panel-ask-ai-btn={node.id}
+                    onPointerDown={(e) => e.preventDefault()}
+                    onMouseDown={(e) => e.preventDefault()}
+                    onClick={() => handlePanelAskAi()}
+                  >
+                    <span>{askButtonLabel}</span>
+                  </button>
+                </div>
+              ) : null}
+            </div>
+          ) : showMobileSelectionBar ? (
+            <div
+              className="unified-panel__mobile-selbar"
+              role="toolbar"
+              aria-label="划词操作"
+              data-mobile-selection-bar="true"
+              onPointerDown={(e) => e.preventDefault()}
+              onMouseDown={(e) => e.preventDefault()}
             >
-              {isStreaming ? "生成中…" : "发送 ⌘↵"}
-            </button>
-          </div>
+              <button
+                type="button"
+                className="unified-panel__mobile-selbar-btn"
+                onPointerDown={(e) => e.preventDefault()}
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={() => {
+                  setLocalTouchSelectionActive(false);
+                  onSelectionBarAction?.("branch");
+                }}
+              >
+                追问分支
+              </button>
+              <button
+                type="button"
+                className="unified-panel__mobile-selbar-btn"
+                onPointerDown={(e) => e.preventDefault()}
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={() => {
+                  setLocalTouchSelectionActive(false);
+                  onSelectionBarAction?.("new");
+                }}
+              >
+                另开问题
+              </button>
+              <button
+                type="button"
+                className="unified-panel__mobile-selbar-btn"
+                onPointerDown={(e) => e.preventDefault()}
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={() => {
+                  setLocalTouchSelectionActive(false);
+                  onSelectionBarAction?.("todo");
+                }}
+              >
+                转待办
+              </button>
+            </div>
+          ) : (
+            <div className="unified-panel__composer">
+              <textarea
+                ref={followUpInputRef}
+                className="unified-panel__input"
+                aria-label="追问输入框"
+                data-followup-input="true"
+                rows={1}
+                placeholder={isMobile ? "追问…" : "追问，生成一张子卡片…"}
+                value={followUpText}
+                onFocus={(e) => {
+                  if (isMobile) {
+                    if (effectiveSheetSnapRef.current === "half") {
+                      setSheetSnap("full");
+                    }
+                    if (typeof e.currentTarget.scrollIntoView === "function") {
+                      e.currentTarget.scrollIntoView({ block: "nearest" });
+                    }
+                  }
+                }}
+                onChange={(e) => handleFollowUpChange(e.target.value)}
+                onKeyDown={(e) => {
+                  if (isImeComposingEvent(e)) return;
+                  // Designer §3.3: ⌘J / Ctrl+J is explicitly disabled inside the follow-up composer!
+                  if (
+                    (e.metaKey || e.ctrlKey) &&
+                    !e.altKey &&
+                    !e.shiftKey &&
+                    e.key.toLowerCase() === "j"
+                  ) {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    return;
+                  }
+                  if (e.repeat) return;
+                  if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    handleSubmitFollowUp();
+                    return;
+                  }
+                  if (e.key === "Escape") {
+                    e.stopPropagation();
+                    e.currentTarget.blur();
+                  }
+                }}
+              />
+              <button
+                type="button"
+                className="unified-panel__send-btn"
+                data-followup-send-btn="true"
+                aria-label={isMobile ? (isStreaming ? "生成中" : "发送追问") : undefined}
+                disabled={isStreaming || followUpText.trim().length === 0}
+                onClick={handleSubmitFollowUp}
+              >
+                {isMobile ? (isStreaming ? "…" : "↑") : isStreaming ? "生成中…" : "发送 ⌘↵"}
+              </button>
+            </div>
+          )}
         </div>
       ) : null}
+
+      {/* Mobile Bottom Action Sheet for Panel ··· Menu (portaled to document.body to escape aside stacking context) */}
+      {isMobile && menuOpen && !inert
+        ? (() => {
+            const actionSheet = (
+              <div
+                className="mobile-action-sheet-layer"
+                data-mobile-action-sheet="panel-menu"
+                data-ui-overlay="true"
+                onPointerDown={(e) => e.stopPropagation()}
+              >
+                <button
+                  type="button"
+                  className="mobile-action-sheet__scrim"
+                  aria-label="关闭菜单"
+                  tabIndex={-1}
+                  onClick={() => setMenuOpen(false)}
+                />
+                <div className="mobile-action-sheet" role="menu" aria-label="卡片操作菜单">
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className="mobile-action-sheet__item"
+                    onClick={() => {
+                      setMenuOpen(false);
+                      onLocateCard(node.id);
+                    }}
+                  >
+                    定位原卡片
+                  </button>
+                  {onStartConnect ? (
+                    <button
+                      type="button"
+                      role="menuitem"
+                      className="mobile-action-sheet__item"
+                      onClick={() => {
+                        setMenuOpen(false);
+                        flushAllDrafts();
+                        onStartConnect(node.id);
+                      }}
+                    >
+                      连线到其他卡片
+                    </button>
+                  ) : null}
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className="mobile-action-sheet__item"
+                    onClick={() => {
+                      setMenuOpen(false);
+                      onToggleRoot(node.id);
+                    }}
+                  >
+                    {node.isRoot ? "取消根节点" : "设为根节点"}
+                  </button>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className="mobile-action-sheet__item"
+                    onClick={() => void handleCopyMarkdown()}
+                  >
+                    {copied ? "已复制" : "复制 Markdown"}
+                  </button>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className="mobile-action-sheet__item"
+                    onClick={() => {
+                      setMenuOpen(false);
+                      onDeleteNode(node.id);
+                    }}
+                  >
+                    删除卡片
+                  </button>
+                  <div className="mobile-action-sheet__gap" aria-hidden="true" />
+                  <button
+                    type="button"
+                    className="mobile-action-sheet__cancel"
+                    onClick={() => setMenuOpen(false)}
+                  >
+                    取消
+                  </button>
+                </div>
+              </div>
+            );
+            return typeof document !== "undefined"
+              ? createPortal(actionSheet, document.body)
+              : actionSheet;
+          })()
+        : null}
     </aside>
   );
 });

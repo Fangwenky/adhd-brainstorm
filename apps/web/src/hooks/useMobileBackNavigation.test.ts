@@ -198,14 +198,14 @@ describe("useMobileBackNavigation single-sentinel 6-tier LIFO back stack", () =>
         leftSidebarOpen: true,
         inWorkspace: true,
       }),
-    ).toBe("close_right_panel");
+    ).toBe("close_left_sidebar");
     expect(
       resolveTopBackLayer({
         ...EMPTY_LAYERS,
-        leftSidebarOpen: true,
+        rightPanelOpen: true,
         inWorkspace: true,
       }),
-    ).toBe("close_left_sidebar");
+    ).toBe("close_right_panel");
     expect(resolveTopBackLayer({ ...EMPTY_LAYERS, inWorkspace: true })).toBe("exit_workspace");
   });
 
@@ -458,5 +458,110 @@ describe("useMobileBackNavigation single-sentinel 6-tier LIFO back stack", () =>
       window.dispatchEvent(new PopStateEvent("popstate", { state: {} }));
     });
     expect(onExitWorkspace).not.toHaveBeenCalled();
+  });
+
+  it("[PR26 R2 P1-4/P1-6/P1-7/P2-2] orders mobileActionSheet before settings, syncPopover at Tier 1, atlasEditSheet at Tier 3, and leftSidebar before rightPanel", () => {
+    // P1-6: ModelDrawer row mobile action sheet closes BEFORE SettingsModal
+    expect(
+      resolveTopBackLayer({
+        ...EMPTY_LAYERS,
+        mobileActionSheetOpen: true,
+        settingsOpen: true,
+        inWorkspace: true,
+      }),
+    ).toBe("close_mobile_action_sheet");
+
+    // P2-2: SyncStatusIndicator popover closes at Tier 1 (above Tier 2/3/4)
+    expect(
+      resolveTopBackLayer({
+        ...EMPTY_LAYERS,
+        syncPopoverOpen: true,
+        connectingActive: true,
+        rightPanelOpen: true,
+        inWorkspace: true,
+      }),
+    ).toBe("close_sync_popover");
+
+    // P1-4: Atlas fullscreen edit sheet sits at Tier 3 (below Tier 1 overlays and Tier 2 transient modes, above Tier 4 panels)
+    expect(
+      resolveTopBackLayer({
+        ...EMPTY_LAYERS,
+        searchOpen: true,
+        atlasEditSheetOpen: true,
+      }),
+    ).toBe("close_search");
+    expect(
+      resolveTopBackLayer({
+        ...EMPTY_LAYERS,
+        longPressActionOpen: true,
+        atlasEditSheetOpen: true,
+      }),
+    ).toBe("close_long_press_action");
+    expect(
+      resolveTopBackLayer({
+        ...EMPTY_LAYERS,
+        atlasEditSheetOpen: true,
+        leftSidebarOpen: true,
+      }),
+    ).toBe("close_atlas_edit_sheet");
+
+    // P1-7: LeftGroupSidebar (z48) closes BEFORE UnifiedRightPanel (z40)
+    expect(
+      resolveTopBackLayer({
+        ...EMPTY_LAYERS,
+        leftSidebarOpen: true,
+        rightPanelOpen: true,
+        inWorkspace: true,
+      }),
+    ).toBe("close_left_sidebar");
+
+    // Verify popstate dispatches onCloseSyncPopover when syncPopoverOpen is active
+    const onCloseSyncPopover = vi.fn();
+    const onCloseSettings = vi.fn();
+    const onCloseMobileActionSheet = vi.fn();
+    const handlers: BackNavHandlers = {
+      onCloseMobileActionSheet,
+      onCloseSettings,
+      onCloseSearch: vi.fn(),
+      onCloseSyncPopover,
+      onCloseAuthGate: vi.fn(),
+      onCancelConnect: vi.fn(),
+      onCloseLongPressAction: vi.fn(),
+      onClearSelectedEdge: vi.fn(),
+      onExitDetailEdit: vi.fn(),
+      onExitCanvasEdit: vi.fn(),
+      onExitAtlasSummaryEdit: vi.fn(),
+      onCloseRightPanel: vi.fn(),
+      onCloseLeftSidebar: vi.fn(),
+      onExitWorkspace: vi.fn(),
+    };
+
+    render(
+      createElement(Harness, {
+        state: {
+          ...EMPTY_LAYERS,
+          mobileActionSheetOpen: true,
+          settingsOpen: true,
+          syncPopoverOpen: true,
+        },
+        handlers,
+      }),
+    );
+
+    act(() => {
+      window.dispatchEvent(new PopStateEvent("popstate", { state: {} }));
+    });
+    expect(onCloseMobileActionSheet).toHaveBeenCalledTimes(1);
+    expect(onCloseSettings).not.toHaveBeenCalled();
+
+    act(() => {
+      window.dispatchEvent(new PopStateEvent("popstate", { state: {} }));
+    });
+    expect(onCloseSettings).toHaveBeenCalledTimes(1);
+
+    act(() => {
+      window.dispatchEvent(new PopStateEvent("popstate", { state: {} }));
+    });
+    expect(onCloseSyncPopover).toHaveBeenCalledTimes(1);
   });
 });

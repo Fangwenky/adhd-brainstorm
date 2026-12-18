@@ -1,4 +1,5 @@
 import { memo, useEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import type { SyncNowResult } from "../hooks/useCloudAndModelRuntime.js";
 import type { CloudAuthStatus } from "../sync/authClient.js";
 import type { SyncEngineSnapshot } from "../sync/syncEngine.js";
@@ -10,12 +11,15 @@ export interface SyncStatusIndicatorProps {
   readonly localTrialDismissed?: boolean;
   readonly inspectorOpen?: boolean;
   readonly readingPanelOpen?: boolean;
+  readonly mobileCompact?: boolean;
   readonly inert?: boolean;
   readonly sessionExpiresAt: number | null;
   readonly labelDelayMs?: number;
   readonly onOpenAuthGate: () => void;
   readonly onOpenSyncSettings: () => void;
   readonly onRetrySync: () => Promise<SyncNowResult>;
+  readonly onPopoverOpenChange?: (open: boolean) => void;
+  readonly popoverCloseSignal?: number;
 }
 
 export type SyncVisualKind =
@@ -127,19 +131,49 @@ export const SyncStatusIndicator = memo(function SyncStatusIndicator({
   localTrialDismissed = false,
   inspectorOpen = false,
   readingPanelOpen = false,
+  mobileCompact = false,
   inert = false,
   sessionExpiresAt,
   labelDelayMs = 800,
   onOpenAuthGate,
   onOpenSyncSettings,
   onRetrySync,
+  onPopoverOpenChange,
+  popoverCloseSignal = 0,
 }: SyncStatusIndicatorProps) {
   const [popoverOpen, setPopoverOpen] = useState(false);
   const [syncingLabelVisible, setSyncingLabelVisible] = useState(false);
   const [retrying, setRetrying] = useState(false);
   const retryingRef = useRef(false);
   const wrapRef = useRef<HTMLDivElement | null>(null);
+  const popoverRef = useRef<HTMLDivElement | null>(null);
   const clickInterceptorCleanupRef = useRef<(() => void) | null>(null);
+  const lastPopoverCloseSignalRef = useRef<number>(popoverCloseSignal);
+
+  useEffect(() => {
+    onPopoverOpenChange?.(popoverOpen && !inert);
+    return () => {
+      onPopoverOpenChange?.(false);
+    };
+  }, [inert, onPopoverOpenChange, popoverOpen]);
+
+  useEffect(() => {
+    if (!inert) {
+      return;
+    }
+    clickInterceptorCleanupRef.current?.();
+    clickInterceptorCleanupRef.current = null;
+    setPopoverOpen(false);
+  }, [inert]);
+
+  useEffect(() => {
+    if (popoverCloseSignal !== lastPopoverCloseSignalRef.current) {
+      lastPopoverCloseSignalRef.current = popoverCloseSignal;
+      if (popoverOpen) {
+        setPopoverOpen(false);
+      }
+    }
+  }, [popoverCloseSignal, popoverOpen]);
 
   useEffect(() => {
     return () => {
@@ -174,11 +208,14 @@ export const SyncStatusIndicator = memo(function SyncStatusIndicator({
   // P1-10: Close popover on outside click and consume BOTH pointerdown and the trailing capture-phase
   // click so outside clicks NEVER leak through to trigger Atlas dive or card selection/drag underneath.
   useEffect(() => {
-    if (!popoverOpen) {
+    if (!popoverOpen || inert) {
       return;
     }
     const handleOutside = (ev: globalThis.PointerEvent) => {
-      if (wrapRef.current && !wrapRef.current.contains(ev.target as Node)) {
+      const target = ev.target as Node | null;
+      const insideTrigger = Boolean(target && wrapRef.current?.contains(target));
+      const insidePopover = Boolean(target && popoverRef.current?.contains(target));
+      if (!insideTrigger && !insidePopover) {
         ev.preventDefault();
         ev.stopPropagation();
         clickInterceptorCleanupRef.current?.();
@@ -219,7 +256,7 @@ export const SyncStatusIndicator = memo(function SyncStatusIndicator({
       window.removeEventListener("pointerdown", handleOutside, true);
       window.removeEventListener("keydown", handleKey, true);
     };
-  }, [popoverOpen]);
+  }, [inert, popoverOpen]);
 
   // Close popover if status transitions to local_only or auth_required
   useEffect(() => {
@@ -243,14 +280,18 @@ export const SyncStatusIndicator = memo(function SyncStatusIndicator({
   if (visualKind === "local_only") {
     return (
       <div
-        className={`hud hud--sync ${inspectorOpen ? "is-inspector-open" : ""} ${readingPanelOpen ? "is-reading-open" : ""}`.trim()}
+        className={`hud hud--sync ${inspectorOpen ? "is-inspector-open" : ""} ${readingPanelOpen ? "is-reading-open" : ""} ${mobileCompact ? "is-mobile-compact" : ""}`.trim()}
         data-sync-indicator="local_only"
+        data-mobile-compact={mobileCompact ? "true" : undefined}
         data-ui-overlay="true"
         title="仅保存在本机"
         inert={inert}
         aria-hidden={inert || undefined}
       >
-        <span className="sync-pill sync-pill--static" title="仅保存在本机">
+        <span
+          className={`sync-pill sync-pill--static ${mobileCompact ? "is-mobile-compact" : ""}`.trim()}
+          title="仅保存在本机"
+        >
           <i className="sync-dot sync-dot--hollow" aria-hidden="true" />
         </span>
       </div>
@@ -258,6 +299,9 @@ export const SyncStatusIndicator = memo(function SyncStatusIndicator({
   }
 
   const handlePillClick = () => {
+    if (inert) {
+      return;
+    }
     if (visualKind === "auth_required") {
       onOpenAuthGate();
       return;
@@ -283,33 +327,33 @@ export const SyncStatusIndicator = memo(function SyncStatusIndicator({
     case "syncing":
       tooltip = "同步中…";
       dotClass = "sync-dot sync-dot--breathing";
-      pillText = syncingLabelVisible ? "同步中…" : null;
+      pillText = mobileCompact ? null : syncingLabelVisible ? "同步中…" : null;
       break;
     case "pending":
       tooltip = `待同步 ${pending}`;
       dotClass = "sync-dot sync-dot--solid";
-      pillText = `待同步 ${pending}`;
+      pillText = mobileCompact ? null : `待同步 ${pending}`;
       break;
     case "offline":
-      pillText =
-        pending > 0 ? `离线，恢复后自动同步 · ${pending} 项待同步` : "离线，恢复后自动同步";
-      tooltip = pillText;
+      tooltip = pending > 0 ? `离线，恢复后自动同步 · ${pending} 项待同步` : "离线，恢复后自动同步";
+      pillText = mobileCompact ? "离线" : tooltip;
       dotClass = "sync-dot sync-dot--hollow";
+      isBordered = mobileCompact;
       break;
     case "backoff":
-      pillText = "重新连接中…";
-      tooltip = pillText;
+      tooltip = "重新连接中…";
+      pillText = mobileCompact ? null : tooltip;
       dotClass = "sync-dot sync-dot--breathing";
       break;
     case "auth_required":
-      pillText = "未登录 · 点击登录";
-      tooltip = pillText;
+      tooltip = "未登录 · 点击登录";
+      pillText = mobileCompact ? "登录" : tooltip;
       dotClass = "sync-dot sync-dot--hollow";
       isBordered = true;
       break;
     case "error":
-      pillText = "同步出错 · 点击重试";
-      tooltip = syncSnapshot?.lastError ?? pillText;
+      tooltip = syncSnapshot?.lastError ?? "同步出错 · 点击重试";
+      pillText = mobileCompact ? "出错" : "同步出错 · 点击重试";
       dotClass = "sync-dot sync-dot--dashed";
       isBordered = true;
       break;
@@ -331,15 +375,16 @@ export const SyncStatusIndicator = memo(function SyncStatusIndicator({
   return (
     <div
       ref={wrapRef}
-      className={`hud hud--sync ${inspectorOpen ? "is-inspector-open" : ""} ${readingPanelOpen ? "is-reading-open" : ""}`.trim()}
+      className={`hud hud--sync ${inspectorOpen ? "is-inspector-open" : ""} ${readingPanelOpen ? "is-reading-open" : ""} ${mobileCompact ? "is-mobile-compact" : ""}`.trim()}
       data-sync-indicator={visualKind}
+      data-mobile-compact={mobileCompact ? "true" : undefined}
       data-ui-overlay="true"
       inert={inert}
       aria-hidden={inert || undefined}
     >
       <button
         type="button"
-        className={`sync-pill ${isBordered ? "is-bordered" : ""} ${pillText ? "has-label" : ""}`}
+        className={`sync-pill ${isBordered ? "is-bordered" : ""} ${pillText ? "has-label" : ""} ${mobileCompact ? "is-mobile-compact" : ""}`.trim()}
         aria-label={pillText ?? tooltip}
         title={tooltip}
         aria-haspopup={visualKind === "auth_required" ? "dialog" : "true"}
@@ -348,67 +393,84 @@ export const SyncStatusIndicator = memo(function SyncStatusIndicator({
         onDoubleClick={(e) => e.stopPropagation()}
         onClick={handlePillClick}
       >
-        <i className={dotClass} aria-hidden="true" />
-        {pillText ? <span className="sync-pill__label">{pillText}</span> : null}
+        {mobileCompact && pillText ? (
+          <span className="sync-pill__compact-badge" data-sync-compact-pill="true">
+            {pillText}
+          </span>
+        ) : (
+          <>
+            <i className={dotClass} aria-hidden="true" />
+            {pillText ? <span className="sync-pill__label">{pillText}</span> : null}
+          </>
+        )}
       </button>
 
-      {popoverOpen ? (
-        <div
-          className="sync-popover"
-          role="dialog"
-          aria-label="同步状态详情"
-          data-sync-popover="true"
-          onPointerDown={(e) => e.stopPropagation()}
-          onDoubleClick={(e) => e.stopPropagation()}
-        >
-          <div className="sync-popover__head">
-            <div className="sync-popover__user">{authStatus.username || "未设置账号"}</div>
-            <div className="sync-popover__status">{popoverStatusLine}</div>
-          </div>
-
-          <div className="sync-popover__rows">
-            {visualKind === "error" ? (
-              <button
-                type="button"
-                className="sync-popover__row sync-popover__row--action"
-                disabled={retrying}
-                onClick={() => {
-                  triggerRetry();
-                }}
+      {popoverOpen && !inert
+        ? (() => {
+            const popoverEl = (
+              <div
+                ref={popoverRef}
+                className={`sync-popover ${mobileCompact ? "is-mobile-compact" : ""}`.trim()}
+                role="dialog"
+                aria-label="同步状态详情"
+                data-sync-popover="true"
+                data-ui-overlay="true"
+                onPointerDown={(e) => e.stopPropagation()}
+                onDoubleClick={(e) => e.stopPropagation()}
               >
-                <span>{retrying ? "正在重试…" : "重试"}</span>
-                <span className="sync-popover__arrow" aria-hidden="true">
-                  ↻
-                </span>
-              </button>
-            ) : null}
+                <div className="sync-popover__head">
+                  <div className="sync-popover__user">{authStatus.username || "未设置账号"}</div>
+                  <div className="sync-popover__status">{popoverStatusLine}</div>
+                </div>
 
-            <div className="sync-popover__row">
-              <span>待同步</span>
-              <strong>{pending} 项</strong>
-            </div>
+                <div className="sync-popover__rows">
+                  {visualKind === "error" ? (
+                    <button
+                      type="button"
+                      className="sync-popover__row sync-popover__row--action"
+                      disabled={retrying}
+                      onClick={() => {
+                        triggerRetry();
+                      }}
+                    >
+                      <span>{retrying ? "正在重试…" : "重试"}</span>
+                      <span className="sync-popover__arrow" aria-hidden="true">
+                        ↻
+                      </span>
+                    </button>
+                  ) : null}
 
-            <div className="sync-popover__row">
-              <span>本设备登录至</span>
-              <strong>{formatSessionExpiryDate(sessionExpiresAt)}</strong>
-            </div>
+                  <div className="sync-popover__row">
+                    <span>待同步</span>
+                    <strong>{pending} 项</strong>
+                  </div>
 
-            <button
-              type="button"
-              className="sync-popover__row sync-popover__row--action"
-              onClick={() => {
-                setPopoverOpen(false);
-                onOpenSyncSettings();
-              }}
-            >
-              <span>同步设置</span>
-              <span className="sync-popover__arrow" aria-hidden="true">
-                ›
-              </span>
-            </button>
-          </div>
-        </div>
-      ) : null}
+                  <div className="sync-popover__row">
+                    <span>本设备登录至</span>
+                    <strong>{formatSessionExpiryDate(sessionExpiresAt)}</strong>
+                  </div>
+
+                  <button
+                    type="button"
+                    className="sync-popover__row sync-popover__row--action"
+                    onClick={() => {
+                      setPopoverOpen(false);
+                      onOpenSyncSettings();
+                    }}
+                  >
+                    <span>同步设置</span>
+                    <span className="sync-popover__arrow" aria-hidden="true">
+                      ›
+                    </span>
+                  </button>
+                </div>
+              </div>
+            );
+            return mobileCompact && typeof document !== "undefined"
+              ? createPortal(popoverEl, document.body)
+              : popoverEl;
+          })()
+        : null}
     </div>
   );
 });

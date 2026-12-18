@@ -28,18 +28,37 @@ export function SelectionFloatingBar({ selection, onAction }: SelectionFloatingB
         left: `${selection.x}px`,
         top: `${selection.y}px`,
       }}
+      onPointerDown={(e) => {
+        // Keep touch/pen/mouse text selection intact before button click runs.
+        e.preventDefault();
+      }}
       onMouseDown={(e) => {
         // Keep the user's text selection intact while clicking toolbar actions.
         e.preventDefault();
       }}
     >
-      <button type="button" className="selection-bar__btn" onClick={() => onAction("branch")}>
+      <button
+        type="button"
+        className="selection-bar__btn"
+        onPointerDown={(e) => e.preventDefault()}
+        onClick={() => onAction("branch")}
+      >
         追问分支<kbd>1</kbd>
       </button>
-      <button type="button" className="selection-bar__btn" onClick={() => onAction("new")}>
+      <button
+        type="button"
+        className="selection-bar__btn"
+        onPointerDown={(e) => e.preventDefault()}
+        onClick={() => onAction("new")}
+      >
         另开问题<kbd>2</kbd>
       </button>
-      <button type="button" className="selection-bar__btn" onClick={() => onAction("todo")}>
+      <button
+        type="button"
+        className="selection-bar__btn"
+        onPointerDown={(e) => e.preventDefault()}
+        onClick={() => onAction("todo")}
+      >
         转待办<kbd>3</kbd>
       </button>
     </div>

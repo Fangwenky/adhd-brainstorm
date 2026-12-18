@@ -97,6 +97,49 @@ export function AuthGateModal({
   const usernameInputRef = useRef<HTMLInputElement | null>(null);
   const passwordInputRef = useRef<HTMLInputElement | null>(null);
   const confirmInputRef = useRef<HTMLInputElement | null>(null);
+  const deferredScrollCleanupRef = useRef<(() => void) | null>(null);
+
+  useEffect(() => {
+    return () => {
+      deferredScrollCleanupRef.current?.();
+      deferredScrollCleanupRef.current = null;
+    };
+  }, []);
+
+  const scheduleInputScrollIntoView = (el: HTMLInputElement | null) => {
+    deferredScrollCleanupRef.current?.();
+    deferredScrollCleanupRef.current = null;
+    if (!el || typeof el.scrollIntoView !== "function") {
+      return;
+    }
+    let settled = false;
+    const runScroll = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      if (document.activeElement === el || el.isConnected) {
+        el.scrollIntoView({ block: "nearest" });
+      }
+    };
+    const vv = typeof window !== "undefined" ? window.visualViewport : null;
+    const onVvResize = () => {
+      if (typeof window !== "undefined" && typeof window.requestAnimationFrame === "function") {
+        window.requestAnimationFrame(runScroll);
+      } else {
+        runScroll();
+      }
+    };
+    const timer = window.setTimeout(runScroll, 180);
+    const cleanup = () => {
+      window.clearTimeout(timer);
+      vv?.removeEventListener("resize", onVvResize);
+      if (deferredScrollCleanupRef.current === cleanup) {
+        deferredScrollCleanupRef.current = null;
+      }
+    };
+    vv?.addEventListener("resize", onVvResize, { once: true });
+    deferredScrollCleanupRef.current = cleanup;
+  };
 
   const shouldProbeGate =
     isSameOrigin && !authProbeSettled && !localTrialDismissed && !forceOpenDialog;
@@ -417,6 +460,9 @@ export function AuthGateModal({
                 aria-label="账号"
                 aria-invalid={errorField === "username"}
                 value={username}
+                onFocus={(e) => {
+                  scheduleInputScrollIntoView(e.currentTarget);
+                }}
                 onChange={(e) => {
                   setUsername(e.target.value);
                   if (errorField === "username") {
@@ -443,6 +489,9 @@ export function AuthGateModal({
                 aria-label="密码"
                 aria-invalid={errorField === "password"}
                 value={password}
+                onFocus={(e) => {
+                  scheduleInputScrollIntoView(e.currentTarget);
+                }}
                 onChange={(e) => {
                   setPassword(e.target.value);
                   if (errorField === "password") {
@@ -488,6 +537,9 @@ export function AuthGateModal({
                   aria-label="确认密码"
                   aria-invalid={errorField === "confirm"}
                   value={confirmPassword}
+                  onFocus={(e) => {
+                    scheduleInputScrollIntoView(e.currentTarget);
+                  }}
                   onChange={(e) => {
                     setConfirmPassword(e.target.value);
                     if (errorField === "confirm") {

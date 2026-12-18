@@ -7,10 +7,11 @@ import {
   type ThemeId,
   type Workspace,
 } from "@adhd-brainstorm/shared";
-import { type CSSProperties, memo, useEffect, useState } from "react";
+import { type CSSProperties, memo, useEffect, useRef, useState } from "react";
 import type { ModelConnectionTestResult } from "../adapters/model/index.js";
 import { ATLAS_LOD_METRICS, clampWorkspaceSummary } from "../canvas/atlasLod.js";
 import type { LegacyVaultMigrationResult } from "../hooks/useCloudAndModelRuntime.js";
+import { useIsMobileViewport } from "../hooks/useIsMobileViewport.js";
 import type { MotionPreference } from "../persistence/localPreferences.js";
 import type { AuthActionResult, CloudAuthStatus } from "../sync/authClient.js";
 import type { SyncEngineSnapshot } from "../sync/syncEngine.js";
@@ -34,6 +35,7 @@ export interface WorkspaceMetadataPatch {
 export interface SettingsModalProps {
   readonly open: boolean;
   readonly activeTab: SettingsTabId;
+  readonly isMobileViewport?: boolean;
   readonly onSelectTab: (tab: SettingsTabId) => void;
   readonly onClose: () => void;
 
@@ -68,6 +70,8 @@ export interface SettingsModalProps {
     readonly name: string;
     readonly defaultModel: string;
   }) => Promise<{ ok: boolean; error?: string }>;
+  readonly onMobileRowMenuOpenChange?: (open: boolean) => void;
+  readonly mobileRowMenuCloseSignal?: number;
 
   // Tab 2: Sync & Security
   readonly authStatus: CloudAuthStatus;
@@ -243,6 +247,7 @@ const WorkspaceEditRow = memo(function WorkspaceEditRow({
 export const SettingsModal = memo(function SettingsModal({
   open,
   activeTab,
+  isMobileViewport: isMobileViewportProp,
   onSelectTab,
   onClose,
   mode,
@@ -263,6 +268,8 @@ export const SettingsModal = memo(function SettingsModal({
   onMigrateLegacyVaultSecrets,
   onDismissLegacyVaultMigration,
   onConnectOpenRouter,
+  onMobileRowMenuOpenChange,
+  mobileRowMenuCloseSignal = 0,
   authStatus,
   syncSnapshot,
   pendingOutboxCount,
@@ -292,6 +299,20 @@ export const SettingsModal = memo(function SettingsModal({
   onCreateBlankWorkspace,
   onResetDemoDataset,
 }: SettingsModalProps) {
+  const detectedMobile = useIsMobileViewport();
+  const isMobile = isMobileViewportProp ?? detectedMobile;
+  const tabButtonRefs = useRef<Partial<Record<SettingsTabId, HTMLButtonElement | null>>>({});
+
+  useEffect(() => {
+    if (!open || !isMobile) {
+      return;
+    }
+    const activeBtn = tabButtonRefs.current[activeTab];
+    if (activeBtn && typeof activeBtn.scrollIntoView === "function") {
+      activeBtn.scrollIntoView({ inline: "nearest", block: "nearest" });
+    }
+  }, [activeTab, isMobile, open]);
+
   if (!open) {
     return null;
   }
@@ -302,7 +323,10 @@ export const SettingsModal = memo(function SettingsModal({
     motionPreference === "reduced" ? true : motionPreference === "full" ? false : reducedMotion;
 
   return (
-    <div className="settings-scrim" data-ui-overlay="true">
+    <div
+      className={`settings-scrim ${isMobile ? "is-mobile-fullscreen" : ""}`.trim()}
+      data-ui-overlay="true"
+    >
       <button
         type="button"
         className="settings-scrim__backdrop"
@@ -321,11 +345,12 @@ export const SettingsModal = memo(function SettingsModal({
         onDoubleClick={(e) => e.stopPropagation()}
       />
       <div
-        className="settings-modal"
+        className={`settings-modal ${isMobile ? "is-mobile-fullscreen" : ""}`.trim()}
         role="dialog"
         aria-modal="true"
         aria-label="设置"
         data-settings-modal="true"
+        data-mobile-settings={isMobile ? "true" : undefined}
         data-ui-overlay="true"
         onPointerDown={(e) => e.stopPropagation()}
         onDoubleClick={(e) => e.stopPropagation()}
@@ -340,21 +365,44 @@ export const SettingsModal = memo(function SettingsModal({
       >
         <nav className="settings-modal__rail" aria-label="设置分类">
           <div className="settings-modal__rail-head">
+            {isMobile ? (
+              <button
+                type="button"
+                className="settings-modal__back-btn"
+                data-settings-mobile-back="true"
+                aria-label="关闭设置"
+                onClick={onClose}
+              >
+                ‹
+              </button>
+            ) : null}
             <h2 className="settings-modal__title">设置</h2>
-            <kbd className="settings-modal__kbd">⌘,</kbd>
+            {!isMobile ? <kbd className="settings-modal__kbd">⌘,</kbd> : null}
           </div>
-          <div className="settings-modal__tabs" role="tablist" aria-orientation="vertical">
+          <div
+            className="settings-modal__tabs"
+            role="tablist"
+            aria-orientation={isMobile ? "horizontal" : "vertical"}
+          >
             {SETTINGS_TABS.map((tab) => {
               const selected = activeTab === tab.id;
               return (
                 <button
                   key={tab.id}
+                  ref={(el) => {
+                    tabButtonRefs.current[tab.id] = el;
+                  }}
                   type="button"
                   role="tab"
                   aria-selected={selected}
                   data-settings-tab={tab.id}
                   className={`settings-modal__tab ${selected ? "is-active" : ""}`}
-                  onClick={() => onSelectTab(tab.id)}
+                  onClick={(e) => {
+                    onSelectTab(tab.id);
+                    if (isMobile && typeof e.currentTarget.scrollIntoView === "function") {
+                      e.currentTarget.scrollIntoView({ inline: "nearest", block: "nearest" });
+                    }
+                  }}
                 >
                   {tab.label}
                 </button>
@@ -368,19 +416,27 @@ export const SettingsModal = memo(function SettingsModal({
           role="tabpanel"
           aria-label={SETTINGS_TABS.find((t) => t.id === activeTab)?.label ?? "设置"}
         >
-          <div className="settings-modal__pane-head">
-            <h3 className="settings-modal__pane-title">
-              {SETTINGS_TABS.find((t) => t.id === activeTab)?.label}
-            </h3>
-            <button type="button" className="drawer__close" aria-label="关闭设置" onClick={onClose}>
-              关闭
-            </button>
-          </div>
+          {!isMobile ? (
+            <div className="settings-modal__pane-head">
+              <h3 className="settings-modal__pane-title">
+                {SETTINGS_TABS.find((t) => t.id === activeTab)?.label}
+              </h3>
+              <button
+                type="button"
+                className="drawer__close"
+                aria-label="关闭设置"
+                onClick={onClose}
+              >
+                关闭
+              </button>
+            </div>
+          ) : null}
 
           <div className="settings-modal__pane-body settings__body">
             {activeTab === "models" ? (
               <ModelSettingsContent
                 active={open && activeTab === "models"}
+                isMobileViewport={isMobile}
                 profiles={profiles}
                 defaultProfileId={defaultProfileId}
                 localSecretProfileIds={localSecretProfileIds}
@@ -397,6 +453,8 @@ export const SettingsModal = memo(function SettingsModal({
                 onMigrateLegacyVaultSecrets={onMigrateLegacyVaultSecrets}
                 onDismissLegacyVaultMigration={onDismissLegacyVaultMigration}
                 onConnectOpenRouter={onConnectOpenRouter}
+                onMobileRowMenuOpenChange={onMobileRowMenuOpenChange}
+                mobileRowMenuCloseSignal={mobileRowMenuCloseSignal}
               />
             ) : null}
 
