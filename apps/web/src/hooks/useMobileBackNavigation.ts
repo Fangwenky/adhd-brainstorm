@@ -7,14 +7,17 @@ export interface BackNavLayerState {
   readonly settingsOpen: boolean;
   readonly searchOpen: boolean;
   readonly authGateDialogOpen: boolean;
+  readonly dockMenuOpen?: boolean;
   /** Tier 2: Transient modes */
   readonly connectingActive: boolean;
   readonly longPressActionOpen: boolean;
+  readonly activeSelectionOpen?: boolean;
   readonly selectedEdgeActive: boolean;
   /** Tier 3: Active editing */
   readonly detailEditingActive: boolean;
   readonly canvasEditingActive: boolean;
   readonly atlasSummaryEditingActive: boolean;
+  readonly draftWorkspaceOpen?: boolean;
   /** Tier 4: Panels / sidebars */
   readonly rightPanelOpen: boolean;
   readonly leftSidebarOpen: boolean;
@@ -26,12 +29,15 @@ export type BackNavAction =
   | "close_settings"
   | "close_search"
   | "close_auth_gate"
+  | "close_dock_menu"
   | "cancel_connect"
   | "close_long_press_action"
+  | "clear_active_selection"
   | "clear_selected_edge"
   | "exit_detail_edit"
   | "exit_canvas_edit"
   | "exit_atlas_summary_edit"
+  | "discard_draft_workspace"
   | "close_right_panel"
   | "close_left_sidebar"
   | "exit_workspace";
@@ -40,12 +46,15 @@ export interface BackNavHandlers {
   readonly onCloseSettings: () => void;
   readonly onCloseSearch: () => void;
   readonly onCloseAuthGate: () => void;
+  readonly onCloseDockMenu?: () => void;
   readonly onCancelConnect: () => void;
   readonly onCloseLongPressAction: () => void;
+  readonly onClearActiveSelection?: () => void;
   readonly onClearSelectedEdge: () => void;
   readonly onExitDetailEdit: () => void;
   readonly onExitCanvasEdit: () => void;
   readonly onExitAtlasSummaryEdit: () => void;
+  readonly onDiscardDraftWorkspace?: () => void;
   readonly onCloseRightPanel: () => void;
   readonly onCloseLeftSidebar: () => void;
   readonly onExitWorkspace: () => void;
@@ -73,12 +82,15 @@ export function countActiveBackLayers(state: BackNavLayerState): number {
   if (state.settingsOpen) count += 1;
   if (state.searchOpen) count += 1;
   if (state.authGateDialogOpen) count += 1;
+  if (state.dockMenuOpen) count += 1;
   if (state.connectingActive) count += 1;
   if (state.longPressActionOpen) count += 1;
+  if (state.activeSelectionOpen) count += 1;
   if (state.selectedEdgeActive) count += 1;
   if (state.detailEditingActive) count += 1;
   if (state.canvasEditingActive) count += 1;
   if (state.atlasSummaryEditingActive) count += 1;
+  if (state.draftWorkspaceOpen) count += 1;
   if (state.rightPanelOpen) count += 1;
   if (state.leftSidebarOpen) count += 1;
   if (state.inWorkspace) count += 1;
@@ -87,9 +99,9 @@ export function countActiveBackLayers(state: BackNavLayerState): number {
 
 /**
  * Exact 6-tier LIFO priority resolver for Android hardware/gesture back button (Designer §6.3):
- * 1. Top overlays: SettingsModal / SearchBar / AuthGateModal dialog
- * 2. Transient modes: connectingFromNodeId / longPressActionTarget / selected touch edge
- * 3. Active editing: detailEditing / canvasEditingNodeId / editingAtlasSummaryId
+ * 1. Top overlays: SettingsModal / SearchBar / AuthGateModal dialog / DockMenu
+ * 2. Transient modes: connectingFromNodeId / longPressActionTarget / activeSelection / selected touch edge
+ * 3. Active editing: detailEditing / canvasEditingNodeId / editingAtlasSummaryId / draftWorkspace
  * 4. Panels / sidebars: UnifiedRightPanel / LeftGroupSidebar
  * 5. Workspace view -> exit to Atlas
  * 6. Atlas root (depth 0) -> returns `null` (let OS exit/background naturally)
@@ -98,14 +110,17 @@ export function resolveTopBackLayer(state: BackNavLayerState): BackNavAction | n
   if (state.settingsOpen) return "close_settings";
   if (state.searchOpen) return "close_search";
   if (state.authGateDialogOpen) return "close_auth_gate";
+  if (state.dockMenuOpen) return "close_dock_menu";
 
   if (state.connectingActive) return "cancel_connect";
   if (state.longPressActionOpen) return "close_long_press_action";
+  if (state.activeSelectionOpen) return "clear_active_selection";
   if (state.selectedEdgeActive) return "clear_selected_edge";
 
   if (state.detailEditingActive) return "exit_detail_edit";
   if (state.canvasEditingActive) return "exit_canvas_edit";
   if (state.atlasSummaryEditingActive) return "exit_atlas_summary_edit";
+  if (state.draftWorkspaceOpen) return "discard_draft_workspace";
 
   if (state.rightPanelOpen) return "close_right_panel";
   if (state.leftSidebarOpen) return "close_left_sidebar";
@@ -129,10 +144,14 @@ export function simulateCloseTopLayer(
       return { ...state, searchOpen: false };
     case "close_auth_gate":
       return { ...state, authGateDialogOpen: false };
+    case "close_dock_menu":
+      return { ...state, dockMenuOpen: false };
     case "cancel_connect":
       return { ...state, connectingActive: false };
     case "close_long_press_action":
       return { ...state, longPressActionOpen: false };
+    case "clear_active_selection":
+      return { ...state, activeSelectionOpen: false };
     case "clear_selected_edge":
       return { ...state, selectedEdgeActive: false };
     case "exit_detail_edit":
@@ -141,6 +160,8 @@ export function simulateCloseTopLayer(
       return { ...state, canvasEditingActive: false };
     case "exit_atlas_summary_edit":
       return { ...state, atlasSummaryEditingActive: false };
+    case "discard_draft_workspace":
+      return { ...state, draftWorkspaceOpen: false };
     case "close_right_panel":
       return { ...state, rightPanelOpen: false, detailEditingActive: false };
     case "close_left_sidebar":
@@ -149,14 +170,34 @@ export function simulateCloseTopLayer(
       return {
         ...state,
         inWorkspace: false,
+        dockMenuOpen: false,
         rightPanelOpen: false,
         detailEditingActive: false,
         canvasEditingActive: false,
         connectingActive: false,
         longPressActionOpen: false,
+        activeSelectionOpen: false,
         selectedEdgeActive: false,
       };
   }
+}
+
+function stripGuardFromHistoryState(): void {
+  if (typeof window === "undefined" || !window.history) {
+    return;
+  }
+  if (!isBackNavGuardState(window.history.state)) {
+    return;
+  }
+  const existing = window.history.state as Record<string, unknown>;
+  const cleaned: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(existing)) {
+    if (key !== BACK_NAV_GUARD_KEY) {
+      cleaned[key] = value;
+    }
+  }
+  // Omit the 3rd URL argument so location.pathname and query (?code=...) are NEVER modified.
+  window.history.replaceState(cleaned, "");
 }
 
 function pushGuardSentinel(): void {
@@ -182,11 +223,17 @@ function dispatchBackAction(action: BackNavAction, handlers: BackNavHandlers): v
     case "close_auth_gate":
       handlers.onCloseAuthGate();
       return;
+    case "close_dock_menu":
+      handlers.onCloseDockMenu?.();
+      return;
     case "cancel_connect":
       handlers.onCancelConnect();
       return;
     case "close_long_press_action":
       handlers.onCloseLongPressAction();
+      return;
+    case "clear_active_selection":
+      handlers.onClearActiveSelection?.();
       return;
     case "clear_selected_edge":
       handlers.onClearSelectedEdge();
@@ -199,6 +246,9 @@ function dispatchBackAction(action: BackNavAction, handlers: BackNavHandlers): v
       return;
     case "exit_atlas_summary_edit":
       handlers.onExitAtlasSummaryEdit();
+      return;
+    case "discard_draft_workspace":
+      handlers.onDiscardDraftWorkspace?.();
       return;
     case "close_right_panel":
       handlers.onCloseRightPanel();
@@ -214,9 +264,10 @@ function dispatchBackAction(action: BackNavAction, handlers: BackNavHandlers): v
 
 /**
  * Android hardware / gesture back button single-sentinel history navigation stack.
- * - Maintains AT MOST ONE `{ __abGuard: true }` sentinel entry in `window.history`.
- * - Never modifies `location.pathname` or query parameters (OAuth PKCE safe).
- * - Uses `suppressPopRef` so cleaning up the sentinel via `history.back()` never loops.
+ * - Maintains AT MOST ONE `{ __abGuard: true }` sentinel entry owned by this session in `window.history`.
+ * - Strips stale `{ __abGuard: true }` left over from page reloads on mount without touching URL/query.
+ * - Tracks `sentinelOwnedRef` + `pendingBackCountRef` so async `history.back()` races (`1 -> 0 -> 1` and
+ *   `1 -> 0 -> 1 -> 0`) never lose sentinel protection or double-pop history.
  */
 export function useMobileBackNavigation({
   state,
@@ -229,46 +280,80 @@ export function useMobileBackNavigation({
   const handlersRef = useRef<BackNavHandlers>(handlers);
   handlersRef.current = handlers;
 
-  const suppressPopRef = useRef<boolean>(false);
-  const prevDepthRef = useRef<number>(0);
+  const enabledRef = useRef<boolean>(enabled);
+  enabledRef.current = enabled;
+
+  const sentinelOwnedRef = useRef<boolean>(false);
+  const pendingBackCountRef = useRef<number>(0);
 
   const depth = countActiveBackLayers(state);
 
-  // Sync single sentinel on depth transitions (0 -> >0 pushes sentinel; >0 -> 0 cleans up via history.back())
+  // Sync single sentinel on depth/enabled transitions (handles stale reload __abGuard + async history.back races)
   useEffect(() => {
-    if (!enabled || typeof window === "undefined" || !window.history) {
-      prevDepthRef.current = depth;
+    if (typeof window === "undefined" || !window.history) {
       return;
     }
 
-    const prevDepth = prevDepthRef.current;
-    prevDepthRef.current = depth;
-
-    if (depth > 0) {
-      if (!isBackNavGuardState(window.history.state)) {
-        pushGuardSentinel();
+    if (!enabled) {
+      if (sentinelOwnedRef.current) {
+        sentinelOwnedRef.current = false;
+        pendingBackCountRef.current += 1;
+        window.history.back();
       }
       return;
     }
 
-    // depth === 0: if UI closed all layers programmatically while sentinel is active, clean it up cleanly.
-    if (prevDepth > 0 && isBackNavGuardState(window.history.state)) {
-      suppressPopRef.current = true;
+    if (depth > 0) {
+      // If an async history.back() is still in flight, let its popstate handler re-push cleanly.
+      if (pendingBackCountRef.current > 0) {
+        return;
+      }
+      if (!sentinelOwnedRef.current) {
+        if (isBackNavGuardState(window.history.state)) {
+          stripGuardFromHistoryState();
+        }
+        pushGuardSentinel();
+        sentinelOwnedRef.current = true;
+      }
+      return;
+    }
+
+    // depth === 0: pop owned sentinel via history.back(), or strip stale reload __abGuard via replaceState
+    if (sentinelOwnedRef.current) {
+      sentinelOwnedRef.current = false;
+      pendingBackCountRef.current += 1;
       window.history.back();
+    } else if (pendingBackCountRef.current === 0 && isBackNavGuardState(window.history.state)) {
+      stripGuardFromHistoryState();
     }
   }, [depth, enabled]);
 
-  // Listen to browser/Android back-button popstate events
+  // Listen to browser/Android back-button popstate events (mounted once so in-flight pending backs settle cleanly)
   useEffect(() => {
-    if (!enabled || typeof window === "undefined") {
+    if (typeof window === "undefined") {
       return;
     }
 
     const onPopState = () => {
-      if (suppressPopRef.current) {
-        suppressPopRef.current = false;
+      if (pendingBackCountRef.current > 0) {
+        pendingBackCountRef.current -= 1;
+        if (
+          pendingBackCountRef.current === 0 &&
+          enabledRef.current &&
+          countActiveBackLayers(stateRef.current) > 0 &&
+          !sentinelOwnedRef.current
+        ) {
+          pushGuardSentinel();
+          sentinelOwnedRef.current = true;
+        }
         return;
       }
+
+      if (!enabledRef.current) {
+        return;
+      }
+
+      sentinelOwnedRef.current = false;
 
       const current = stateRef.current;
       const action = resolveTopBackLayer(current);
@@ -283,8 +368,9 @@ export function useMobileBackNavigation({
       dispatchBackAction(action, handlersRef.current);
 
       const remainingDepth = countActiveBackLayers(nextState);
-      if (remainingDepth > 0 && !isBackNavGuardState(window.history.state)) {
+      if (remainingDepth > 0) {
         pushGuardSentinel();
+        sentinelOwnedRef.current = true;
       }
     };
 
@@ -292,5 +378,5 @@ export function useMobileBackNavigation({
     return () => {
       window.removeEventListener("popstate", onPopState);
     };
-  }, [enabled]);
+  }, []);
 }

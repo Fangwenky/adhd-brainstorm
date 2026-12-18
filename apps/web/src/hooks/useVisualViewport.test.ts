@@ -68,6 +68,20 @@ describe("useVisualViewport & useIsMobileViewport", () => {
       kbInsetPx: 0,
       kbOpen: false,
     });
+
+    // [P2-2] Browser pinch-zoom (scale > 1.05) MUST NOT falsely report soft keyboard open!
+    expect(computeVisualViewportMetrics(844, { height: 422, offsetTop: 0, scale: 2.0 })).toEqual({
+      vvhPx: 422,
+      vvTopPx: 0,
+      kbInsetPx: 0,
+      kbOpen: false,
+    });
+    expect(computeVisualViewportMetrics(844, { height: 520, offsetTop: 0, scale: 1.04 })).toEqual({
+      vvhPx: 520,
+      vvTopPx: 0,
+      kbInsetPx: 324,
+      kbOpen: true,
+    });
   });
 
   it("writes --vvh, --vv-top, --kb-inset, and data-kb-open via RAF and cleans up listeners/RAF on unmount", () => {
@@ -133,6 +147,11 @@ describe("useVisualViewport & useIsMobileViewport", () => {
     expect(cancelSpy).toHaveBeenCalledTimes(1);
     expect(mockVv.removeEventListener).toHaveBeenCalledWith("resize", expect.any(Function));
     expect(mockVv.removeEventListener).toHaveBeenCalledWith("scroll", expect.any(Function));
+    // [P2-2] Inline CSS variables and data-kb-open are cleanly removed on unmount
+    expect(document.documentElement.style.getPropertyValue("--vvh")).toBe("");
+    expect(document.documentElement.style.getPropertyValue("--vv-top")).toBe("");
+    expect(document.documentElement.style.getPropertyValue("--kb-inset")).toBe("");
+    expect(document.documentElement.dataset.kbOpen).toBeUndefined();
   });
 
   it("falls back cleanly when visualViewport is missing and tracks matchMedia changes in useIsMobileViewport", () => {
@@ -163,5 +182,11 @@ describe("useVisualViewport & useIsMobileViewport", () => {
 
     unmount();
     expect(removeListenerSpy).toHaveBeenCalledWith("change", expect.any(Function));
+  });
+
+  it("[P2-7] useIsMobileViewport handles nullish matchMedia result without throwing", () => {
+    window.matchMedia = vi.fn().mockReturnValue(undefined as unknown as MediaQueryList);
+    const { getByTestId } = render(createElement(ViewportProbe));
+    expect(getByTestId("mobile-flag").textContent).toBe("desktop");
   });
 });

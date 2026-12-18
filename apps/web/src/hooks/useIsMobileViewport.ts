@@ -7,7 +7,7 @@ function readInitialMatches(): boolean {
     return false;
   }
   try {
-    return window.matchMedia(MOBILE_VIEWPORT_MEDIA_QUERY).matches;
+    return Boolean(window.matchMedia(MOBILE_VIEWPORT_MEDIA_QUERY)?.matches);
   } catch {
     return false;
   }
@@ -24,10 +24,13 @@ export function useIsMobileViewport(): boolean {
     if (typeof window === "undefined" || typeof window.matchMedia !== "function") {
       return;
     }
-    let mql: MediaQueryList;
+    let mql: MediaQueryList | null | undefined;
     try {
       mql = window.matchMedia(MOBILE_VIEWPORT_MEDIA_QUERY);
     } catch {
+      return;
+    }
+    if (!mql) {
       return;
     }
 

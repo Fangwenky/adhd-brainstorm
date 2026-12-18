@@ -8,6 +8,7 @@ export const KEYBOARD_INSET_THRESHOLD_PX = 80;
 export interface VisualViewportSnapshot {
   readonly height: number;
   readonly offsetTop: number;
+  readonly scale?: number;
 }
 
 export interface VisualViewportMetrics {
@@ -20,6 +21,7 @@ export interface VisualViewportMetrics {
 /**
  * Computes root CSS viewport metrics from `window.innerHeight` and `window.visualViewport`.
  * Falls back cleanly to `innerHeight` with zero keyboard inset when `visualViewport` is absent.
+ * Guards against browser pinch-zoom (`scale > 1.05`) so zooming never falsely reports a keyboard.
  */
 export function computeVisualViewportMetrics(
   innerHeight: number,
@@ -28,10 +30,12 @@ export function computeVisualViewportMetrics(
   const safeInnerHeight = Number.isFinite(innerHeight) && innerHeight > 0 ? innerHeight : 0;
   const height = vv && Number.isFinite(vv.height) && vv.height > 0 ? vv.height : safeInnerHeight;
   const offsetTop = vv && Number.isFinite(vv.offsetTop) ? vv.offsetTop : 0;
+  const scale = vv && typeof vv.scale === "number" && Number.isFinite(vv.scale) ? vv.scale : 1;
 
   const vvhPx = Math.round(height);
   const vvTopPx = Math.round(offsetTop);
-  const rawKb = vv ? Math.max(0, Math.round(safeInnerHeight - height - offsetTop)) : 0;
+  const rawKb =
+    vv && scale <= 1.05 ? Math.max(0, Math.round(safeInnerHeight - height - offsetTop)) : 0;
   const kbOpen = rawKb >= KEYBOARD_INSET_THRESHOLD_PX;
   const kbInsetPx = kbOpen ? rawKb : 0;
 
@@ -111,6 +115,10 @@ export function useVisualViewport(): void {
         window.cancelAnimationFrame(rafId);
         rafId = null;
       }
+      root.style.removeProperty("--vvh");
+      root.style.removeProperty("--vv-top");
+      root.style.removeProperty("--kb-inset");
+      delete root.dataset.kbOpen;
     };
   }, []);
 }

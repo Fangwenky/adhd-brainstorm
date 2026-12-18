@@ -319,25 +319,7 @@ body.is-edge-linking * {
   height: 2px;
 }
 
-/* v0.5-M1 Touch Long-Press Lift, Tap-to-Connect Banner & Long-Press Action Bar (Pure B&W) */
-.card.is-touch-lifted,
-.card[data-touch-lifted="true"],
-.doc-card.is-touch-lifted,
-.doc-card[data-touch-lifted="true"] {
-  transform: scale(1.03);
-  box-shadow: var(--shadow-lift);
-  z-index: 35;
-}
-
-.card.is-connect-source,
-.card[data-connect-source="true"],
-.doc-card.is-connect-source,
-.doc-card[data-connect-source="true"] {
-  box-shadow:
-    0 0 0 2.5px var(--ink-1),
-    var(--shadow-lift);
-}
-
+/* v0.5-M1 Tap-to-Connect Banner & Long-Press Action Bar (Pure B&W) */
 .touch-connect-banner {
   position: fixed;
   top: calc(var(--sat) + 12px);
@@ -374,6 +356,7 @@ body.is-edge-linking * {
 
 .touch-action-bar {
   position: fixed;
+  top: max(calc(var(--sat, env(safe-area-inset-top, 0px)) + 68px), var(--touch-action-y, 76px));
   transform: translate(-50%, calc(-100% - 12px));
   z-index: 46;
   display: inline-flex;
@@ -649,6 +632,30 @@ body.is-edge-linking .card > .card-quick-delete,
     inset 0 0 0 1px var(--line-4);
   cursor: grabbing;
   z-index: 5;
+}
+
+/* v0.5-M1 Touch Long-Press Callout Suppression, Lift & Tap-to-Connect Source (after .is-selected / .is-dragging) */
+.card:not(.is-editing),
+.doc-card:not(.is-editing) {
+  -webkit-touch-callout: none;
+}
+
+.card.is-touch-lifted,
+.card[data-touch-lifted="true"],
+.doc-card.is-touch-lifted,
+.doc-card[data-touch-lifted="true"] {
+  transform: scale(1.03);
+  box-shadow: var(--shadow-lift);
+  z-index: 35;
+}
+
+.card.is-connect-source,
+.card[data-connect-source="true"],
+.doc-card.is-connect-source,
+.doc-card[data-connect-source="true"] {
+  box-shadow:
+    0 0 0 2.5px var(--ink-1),
+    var(--shadow-lift);
 }
 
 .card.has-menu-open {

@@ -7,11 +7,21 @@ export interface RegisterServiceWorkerOptions {
   readonly isTauri?: boolean;
 }
 
-export function isTauriRuntime(): boolean {
-  if (typeof window === "undefined") {
+export function isTauriRuntime(
+  win: Window | undefined = typeof window !== "undefined" ? window : undefined,
+): boolean {
+  if (!win) {
     return false;
   }
-  return "__TAURI__" in window || "__TAURI_INTERNALS__" in window;
+  const record = win as unknown as Record<string, unknown>;
+  if (record.__TAURI__ || record.__TAURI_INTERNALS__) {
+    return true;
+  }
+  const protocol = win.location?.protocol?.toLowerCase() ?? "";
+  const hostname = win.location?.hostname?.toLowerCase() ?? "";
+  return (
+    protocol === "tauri:" || hostname === "tauri.localhost" || hostname.endsWith(".tauri.localhost")
+  );
 }
 
 /**

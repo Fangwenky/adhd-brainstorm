@@ -51,6 +51,7 @@ import {
   wouldCreateCycle,
 } from "@adhd-brainstorm/shared";
 import {
+  type CSSProperties as ReactCSSProperties,
   type MouseEvent as ReactMouseEvent,
   type PointerEvent as ReactPointerEvent,
   useCallback,
@@ -1303,6 +1304,7 @@ export function SpatialApp({
     edgeId: string;
   } | null>(null);
   const selectedEdgeTouchModeRef = useRef<boolean>(false);
+  const touchSelectedEdgeTimerRef = useRef<number | null>(null);
   const connectingFromRef = useRef<{
     readonly board: "atlas" | "workspace";
     readonly id: string;
@@ -1315,6 +1317,11 @@ export function SpatialApp({
   } | null>(null);
   const touchCtrlRef = useRef<TouchGestureController>(new TouchGestureController());
   const touchBoardRef = useRef<"atlas" | "workspace" | null>(null);
+  const touchStartCardRef = useRef<{
+    readonly board: "atlas" | "workspace";
+    readonly cardId: string;
+  } | null>(null);
+  const suppressNextDblClickUntilMsRef = useRef<number>(0);
   const touchLongPressTimerRef = useRef<number | null>(null);
   const touchLiftedCardRef = useRef<{
     readonly board: "atlas" | "workspace";
@@ -1327,6 +1334,9 @@ export function SpatialApp({
     startWorldY: number;
     currentWorldX: number;
     currentWorldY: number;
+    currentDx: number;
+    currentDy: number;
+    moved: boolean;
     startedPhysics: boolean;
   } | null>(null);
 
@@ -1378,10 +1388,10 @@ export function SpatialApp({
     readonly nodeId: string;
     readonly expiresAtMs: number;
   } | null>(null);
-  const armSuppressNextCardClick = useCallback((nodeId: string) => {
+  const armSuppressNextCardClick = useCallback((nodeId: string, durationMs = 250) => {
     suppressNextCardClickRef.current = {
       nodeId,
-      expiresAtMs: performance.now() + 250,
+      expiresAtMs: performance.now() + durationMs,
     };
   }, []);
   const fontScaleRef = useRef<FontScaleId>(fontScale);
@@ -1470,6 +1480,14 @@ export function SpatialApp({
       if (bannerTimerRef.current !== null) {
         window.clearTimeout(bannerTimerRef.current);
         bannerTimerRef.current = null;
+      }
+      if (touchSelectedEdgeTimerRef.current !== null) {
+        window.clearTimeout(touchSelectedEdgeTimerRef.current);
+        touchSelectedEdgeTimerRef.current = null;
+      }
+      if (touchLongPressTimerRef.current !== null) {
+        window.clearTimeout(touchLongPressTimerRef.current);
+        touchLongPressTimerRef.current = null;
       }
       suppressNextCardClickRef.current = null;
     };
@@ -1584,6 +1602,10 @@ export function SpatialApp({
   }, [clearEdgeHighlightClasses]);
 
   const clearHoveredEdgeOverlay = useCallback(() => {
+    if (touchSelectedEdgeTimerRef.current !== null) {
+      window.clearTimeout(touchSelectedEdgeTimerRef.current);
+      touchSelectedEdgeTimerRef.current = null;
+    }
     hoveredEdgeRef.current = null;
     selectedEdgeRef.current = null;
     selectedEdgeTouchModeRef.current = false;
@@ -1647,6 +1669,66 @@ export function SpatialApp({
     },
     [cancelActiveEdgeLink, clearHoveredEdgeOverlay, clearLongPressActionTarget],
   );
+
+  const clearTouchLongPressTimer = useCallback(() => {
+    if (touchLongPressTimerRef.current !== null) {
+      window.clearTimeout(touchLongPressTimerRef.current);
+      touchLongPressTimerRef.current = null;
+    }
+  }, []);
+
+  const clearTouchLiftedVisual = useCallback(() => {
+    const lifted = touchLiftedCardRef.current;
+    if (!lifted) return;
+    touchLiftedCardRef.current = null;
+    const map = lifted.board === "atlas" ? docCardElementsRef.current : cardElementsRef.current;
+    const el = map.get(lifted.cardId);
+    if (el) {
+      el.classList.remove("is-touch-lifted");
+      delete el.dataset.touchLifted;
+    }
+  }, []);
+
+  const rollbackTouchDrag = useCallback(() => {
+    const drag = touchCardDragRef.current;
+    touchCardDragRef.current = null;
+    clearTouchLiftedVisual();
+    if (!drag) return;
+    if (drag.board === "workspace") {
+      const el = cardElementsRef.current.get(drag.cardId);
+      el?.classList.remove("is-dragging", "is-touch-lifted");
+      if (drag.startedPhysics) {
+        wsPhysicsRef.current.endDrag(false);
+      }
+      if (el) {
+        el.style.transform = "";
+        el.style.left = `${drag.startWorldX}px`;
+        el.style.top = `${drag.startWorldY}px`;
+      }
+    } else {
+      const el = docCardElementsRef.current.get(drag.cardId);
+      if (el) {
+        el.classList.remove("is-dragging", "is-touch-lifted");
+        el.style.transform = "";
+        el.style.left = `${drag.startWorldX}px`;
+        el.style.top = `${drag.startWorldY}px`;
+      }
+    }
+    void cloudRuntimeControlsRef.current?.flushDeferredHydration().catch(() => {});
+  }, [clearTouchLiftedVisual]);
+
+  const cancelAllTouches = useCallback(() => {
+    clearTouchLongPressTimer();
+    const res = touchCtrlRef.current.cancelAll();
+    if (res.type === "cancelled" && res.rollbackCardId !== null) {
+      rollbackTouchDrag();
+    } else {
+      clearTouchLiftedVisual();
+      touchCardDragRef.current = null;
+    }
+    touchBoardRef.current = null;
+    touchStartCardRef.current = null;
+  }, [clearTouchLiftedVisual, clearTouchLongPressTimer, rollbackTouchDrag]);
 
   const cancelAtlasPendingClick = useCallback(() => {
     if (atlasClickTimerRef.current !== null) {
@@ -1812,6 +1894,7 @@ export function SpatialApp({
       unifiedPanelHandleRef.current?.flush();
     }
     cancelAtlasPendingClick();
+    cancelAllTouches();
     finishCardDragRef.current?.(false);
     flushActiveNodeEditor();
     cleanupOrPromoteTransientNode(activeWorkspaceIdRef.current);
@@ -1832,6 +1915,8 @@ export function SpatialApp({
     selectedNodeIdRef.current = null;
     setSelectedNodeId(null);
     cancelActiveEdgeLink();
+    clearTouchConnectMode();
+    clearLongPressActionTarget();
     clearHoveredEdgeOverlay();
     hideUndoToast();
     highlightedGroupMemberIdsRef.current = null;
@@ -1869,9 +1954,12 @@ export function SpatialApp({
     setUiMode("atlas");
   }, [
     cancelActiveEdgeLink,
+    cancelAllTouches,
     cancelAtlasPendingClick,
     cleanupOrPromoteTransientNode,
     clearHoveredEdgeOverlay,
+    clearLongPressActionTarget,
+    clearTouchConnectMode,
     flushActiveNodeEditor,
     hideUndoToast,
   ]);
@@ -1927,6 +2015,9 @@ export function SpatialApp({
       }
       if (atlasDragRef.current?.moved && atlasDragRef.current.workspaceId) {
         protectedIds.add(atlasDragRef.current.workspaceId);
+      }
+      if (touchCardDragRef.current?.cardId) {
+        protectedIds.add(touchCardDragRef.current.cardId);
       }
       const activeTransientId = transientNewNodeIdRef.current;
       if (activeTransientId) {
@@ -2485,6 +2576,9 @@ export function SpatialApp({
     if (atlasDragRef.current?.moved && atlasDragRef.current.workspaceId) {
       busy.add(atlasDragRef.current.workspaceId);
     }
+    if (touchCardDragRef.current?.cardId) {
+      busy.add(touchCardDragRef.current.cardId);
+    }
     if (transientNewNodeIdRef.current) {
       busy.add(transientNewNodeIdRef.current);
     }
@@ -2530,8 +2624,11 @@ export function SpatialApp({
     setPreviousAiVersionByNodeId({});
     clearUndoStack();
     cancelAtlasPendingClick();
+    cancelAllTouches();
     finishCardDragRef.current?.(false);
     cancelActiveEdgeLink();
+    clearTouchConnectMode();
+    clearLongPressActionTarget();
     clearHoveredEdgeOverlay();
     activeSelectionRef.current = null;
     setActiveSelection(null);
@@ -2564,7 +2661,15 @@ export function SpatialApp({
     reloadSeqRef.current += 1;
     localMutationSeqRef.current += 1;
     await persistQueueRef.current;
-  }, [cancelActiveEdgeLink, cancelAtlasPendingClick, clearHoveredEdgeOverlay, clearUndoStack]);
+  }, [
+    cancelActiveEdgeLink,
+    cancelAllTouches,
+    cancelAtlasPendingClick,
+    clearHoveredEdgeOverlay,
+    clearLongPressActionTarget,
+    clearTouchConnectMode,
+    clearUndoStack,
+  ]);
 
   const handleLocalDataCleared = useCallback(() => {
     // P0-3: Explicitly reset all React UI & canvas state after logout-with-clear,
@@ -2833,10 +2938,24 @@ export function SpatialApp({
       const baseH = size?.height ?? estimateDocCardHeight(ws.summary);
       const glide = docCardGlideRef.current.get(ws.id);
       const drag = atlasDragRef.current;
-      const wx =
-        drag?.moved && drag.workspaceId === ws.id ? drag.currentWorldX : glide ? glide.x : ws.x;
-      const wy =
-        drag?.moved && drag.workspaceId === ws.id ? drag.currentWorldY : glide ? glide.y : ws.y;
+      const touchDrag = touchCardDragRef.current;
+      const isMouseDragging = drag?.moved && drag.workspaceId === ws.id;
+      const isTouchDragging =
+        touchDrag?.board === "atlas" && touchDrag.moved && touchDrag.cardId === ws.id;
+      const wx = isMouseDragging
+        ? drag.currentWorldX
+        : isTouchDragging
+          ? touchDrag.currentWorldX
+          : glide
+            ? glide.x
+            : ws.x;
+      const wy = isMouseDragging
+        ? drag.currentWorldY
+        : isTouchDragging
+          ? touchDrag.currentWorldY
+          : glide
+            ? glide.y
+            : ws.y;
       const driftY = includeDrift ? (docCardDriftYRef.current.get(ws.id) ?? 0) : 0;
       const morph = computeAtlasCardMorph({
         id: ws.id,
@@ -2866,12 +2985,20 @@ export function SpatialApp({
     const rects: RectBox[] = [];
     for (const node of bundle.nodes) {
       const pNode = wsPhysicsRef.current.getNode(node.id);
+      const touchDrag = touchCardDragRef.current;
+      const isTouchDragging =
+        touchDrag?.board === "workspace" && touchDrag.moved && touchDrag.cardId === node.id;
       const followLivePhysics =
-        pNode !== undefined && (pNode.avoiding || cardDragRef.current?.nodeId === node.id);
+        pNode !== undefined &&
+        (pNode.avoiding || cardDragRef.current?.nodeId === node.id || isTouchDragging);
       const offsetX = pNode && !followLivePhysics ? pNode.px - pNode.baseX : 0;
       const offsetY = pNode && !followLivePhysics ? pNode.py - pNode.baseY : 0;
-      const worldX = (followLivePhysics ? pNode.px : node.x) + offsetX * u;
-      const worldY = (followLivePhysics ? pNode.py : node.y) + offsetY * u;
+      const worldX =
+        (followLivePhysics ? pNode.px : isTouchDragging ? touchDrag.currentWorldX : node.x) +
+        offsetX * u;
+      const worldY =
+        (followLivePhysics ? pNode.py : isTouchDragging ? touchDrag.currentWorldY : node.y) +
+        offsetY * u;
       const screen = worldToScreen(cam, worldX, worldY);
       const h = (cardHeightsRef.current.get(node.id) ?? node.height ?? 210) * z;
       const w = node.width * z;
@@ -2912,12 +3039,21 @@ export function SpatialApp({
   );
 
   const completeMagneticLink = useCallback(
-    (board: "atlas" | "workspace", sourceId: string, targetId: string) => {
+    (board: "atlas" | "workspace", sourceId: string, targetId: string): boolean => {
       if (sourceId === targetId || isBoardPairConnected(board, sourceId, targetId)) {
-        return;
+        return false;
       }
       const nowPerf = performance.now();
       if (board === "atlas") {
+        const sourceExists = workspacesRef.current.some(
+          (w) => w.id === sourceId && w.deletedAt === null,
+        );
+        const targetExists = workspacesRef.current.some(
+          (w) => w.id === targetId && w.deletedAt === null,
+        );
+        if (!sourceExists || !targetExists) {
+          return false;
+        }
         const newLink = createWorkspaceLink({
           id: generateStorageId("wlink"),
           sourceWorkspaceId: sourceId,
@@ -2930,13 +3066,19 @@ export function SpatialApp({
         setWorkspaceLinks((prev) => [...prev, newLink]);
         workspaceLinksRef.current = [...workspaceLinksRef.current, newLink];
         void persistWorkspaceLinkToStorage(newLink);
-        return;
+        return true;
       }
 
       const wsId = activeWorkspaceIdRef.current;
-      if (!wsId) return;
+      if (!wsId) return false;
       const bundle = workspaceContentRef.current[wsId];
-      if (!bundle) return;
+      if (!bundle) return false;
+
+      const sourceExists = bundle.nodes.some((n) => n.id === sourceId && n.deletedAt === null);
+      const targetExists = bundle.nodes.some((n) => n.id === targetId && n.deletedAt === null);
+      if (!sourceExists || !targetExists) {
+        return false;
+      }
 
       // P0-3: If either endpoint is an unpersisted transient blank card, promote & persist that
       // card FIRST (`skipOutbox: false`) BEFORE persisting the new edge so D1 never sees an orphan!
@@ -2999,6 +3141,7 @@ export function SpatialApp({
       } else {
         void persistEdgeToStorage(newEdge);
       }
+      return true;
     },
     [
       enqueuePersist,
@@ -4632,6 +4775,7 @@ export function SpatialApp({
     (wsId: string, options?: { readonly zoomed?: boolean }) => {
       const now = performance.now();
       cancelAtlasPendingClick();
+      cancelAllTouches();
       finishCardDragRef.current?.(false);
       flushActiveNodeEditor();
       cleanupOrPromoteTransientNode(activeWorkspaceIdRef.current);
@@ -4704,6 +4848,7 @@ export function SpatialApp({
     },
     [
       cancelActiveEdgeLink,
+      cancelAllTouches,
       cancelAtlasPendingClick,
       cleanupOrPromoteTransientNode,
       clearActiveSelection,
@@ -4725,6 +4870,7 @@ export function SpatialApp({
       unifiedPanelHandleRef.current?.flush();
     }
     const now = performance.now();
+    cancelAllTouches();
     finishCardDragRef.current?.(false);
     cameraFlyRef.current = null;
     pendingSearchJumpRef.current = null;
@@ -4781,6 +4927,7 @@ export function SpatialApp({
     setUiMode(portalRef.current.getMode());
   }, [
     cancelActiveEdgeLink,
+    cancelAllTouches,
     cleanupOrPromoteTransientNode,
     clearActiveSelection,
     clearHoveredEdgeOverlay,
@@ -5335,7 +5482,15 @@ export function SpatialApp({
           docCardDriftYRef.current.set(ws.id, nextDrift);
 
           const isPressed = atlasPressedIdRef.current === ws.id;
-          if (isPressed) {
+          const activeAtlasTouchDrag =
+            touchCardDragRef.current?.board === "atlas" &&
+            touchCardDragRef.current.moved &&
+            touchCardDragRef.current.cardId === ws.id
+              ? touchCardDragRef.current
+              : null;
+          if (activeAtlasTouchDrag) {
+            el.style.transform = `translate3d(${activeAtlasTouchDrag.currentDx.toFixed(2)}px, ${activeAtlasTouchDrag.currentDy.toFixed(2)}px, 0) scale(1.03)`;
+          } else if (isPressed) {
             el.style.transform =
               nextDrift !== 0
                 ? `translateY(${nextDrift.toFixed(2)}px) scale(${ATLAS_LOD_METRICS.pressScaleFeedback})`
@@ -5348,8 +5503,8 @@ export function SpatialApp({
           const morph = computeAtlasCardMorph({
             id: ws.id,
             title: ws.title,
-            worldX: ws.x,
-            worldY: ws.y + nextDrift,
+            worldX: activeAtlasTouchDrag ? activeAtlasTouchDrag.currentWorldX : ws.x,
+            worldY: (activeAtlasTouchDrag ? activeAtlasTouchDrag.currentWorldY : ws.y) + nextDrift,
             baseWidth: baseW,
             baseHeight: baseH,
             camera: atlasCamRef.current,
@@ -5477,7 +5632,11 @@ export function SpatialApp({
           baseCardsById: atlasBaseCardsById,
           edges: atlasEdgeInputs,
           previousSides: previousEdgeSidesRef.current,
-          draggingCardId: atlasDragRef.current?.moved ? atlasDragRef.current.workspaceId : null,
+          draggingCardId: atlasDragRef.current?.moved
+            ? atlasDragRef.current.workspaceId
+            : touchCardDragRef.current?.board === "atlas" && touchCardDragRef.current.moved
+              ? touchCardDragRef.current.cardId
+              : null,
           preserveSidesHysteresis: atlasZooming,
           cache: atlasRoutingCacheRef.current,
           cornerMarginPx: isDotModeInteractive ? 0 : 8,
@@ -5685,14 +5844,22 @@ export function SpatialApp({
         if (bundle) {
           const z = sanitizeZoom(wsCamRef.current.zoom, 1);
           const wsCardsById = new Map<string, RectBox>();
+          const activeTouchDrag =
+            touchCardDragRef.current?.board === "workspace" && touchCardDragRef.current.moved
+              ? touchCardDragRef.current
+              : null;
           for (const node of bundle.nodes) {
             const el = cardElementsRef.current.get(node.id);
             const pNode = wsPhysicsRef.current.getNode(node.id);
             const activeDrag = cardDragRef.current;
+            const isTouchDraggingNode =
+              activeTouchDrag !== null && activeTouchDrag.cardId === node.id;
             if (el && activeDrag?.moved && activeDrag.nodeId === node.id) {
               // Exclusively update active card drag via RAF translate3d (ZERO per-frame setState, ZERO layout reads!)
               el.style.transform = `translate3d(${activeDrag.currentDx.toFixed(2)}px, ${activeDrag.currentDy.toFixed(2)}px, 0) scale(1.02)`;
-            } else if (el && pNode && !activeDrag && pNode.avoiding) {
+            } else if (el && isTouchDraggingNode) {
+              el.style.transform = `translate3d(${activeTouchDrag.currentDx.toFixed(2)}px, ${activeTouchDrag.currentDy.toFixed(2)}px, 0) scale(1.03)`;
+            } else if (el && pNode && !activeDrag && !activeTouchDrag && pNode.avoiding) {
               el.style.left = `${pNode.px}px`;
               el.style.top = `${pNode.py}px`;
             }
@@ -5700,9 +5867,18 @@ export function SpatialApp({
             const cachedH = cardHeightsRef.current.get(node.id) ?? node.height ?? 210;
             const anchorOffsetYByTargetId = cardAnchorsRef.current.get(node.id);
             const followLivePhysics =
-              pNode !== undefined && (pNode.avoiding || cardDragRef.current?.nodeId === node.id);
-            const renderX = followLivePhysics ? pNode.px : node.x;
-            const renderY = followLivePhysics ? pNode.py : node.y;
+              pNode !== undefined &&
+              (pNode.avoiding || cardDragRef.current?.nodeId === node.id || isTouchDraggingNode);
+            const renderX = followLivePhysics
+              ? pNode.px
+              : isTouchDraggingNode
+                ? activeTouchDrag.currentWorldX
+                : node.x;
+            const renderY = followLivePhysics
+              ? pNode.py
+              : isTouchDraggingNode
+                ? activeTouchDrag.currentWorldY
+                : node.y;
             const offsetX = pNode && !followLivePhysics ? pNode.px - pNode.baseX : 0;
             const offsetY = pNode && !followLivePhysics ? pNode.py - pNode.baseY : 0;
 
@@ -5768,7 +5944,11 @@ export function SpatialApp({
             cardsById: wsCardsById,
             edges: wsEdgeInputs,
             previousSides: previousEdgeSidesRef.current,
-            draggingCardId: cardDragRef.current?.moved ? cardDragRef.current.nodeId : null,
+            draggingCardId: cardDragRef.current?.moved
+              ? cardDragRef.current.nodeId
+              : activeTouchDrag
+                ? activeTouchDrag.cardId
+                : null,
             preserveSidesHysteresis: wsZooming,
             cache: wsRoutingCacheRef.current,
           });
@@ -5941,7 +6121,9 @@ export function SpatialApp({
               board: activeBoard,
               edgeId: selRouted.id,
               mid: selRouted.mid,
-              lastSeenMs: nowMs,
+              lastSeenMs: selectedEdgeTouchModeRef.current
+                ? (hoveredEdgeRef.current?.lastSeenMs ?? nowMs)
+                : nowMs,
             };
             edgeDisconnectBtnRef.current.style.display = "block";
             edgeDisconnectBtnRef.current.style.left = `${selRouted.mid[0]}px`;
@@ -6485,6 +6667,9 @@ export function SpatialApp({
     };
 
     const onContextMenu = (e: MouseEvent) => {
+      if (touchCtrlRef.current.isActive()) {
+        e.preventDefault();
+      }
       if (edgeLinkRef.current) {
         e.preventDefault();
         cancelActiveEdgeLink();
@@ -6861,22 +7046,14 @@ export function SpatialApp({
   );
   handleCommitAtlasSummaryEditRef.current = handleCommitAtlasSummaryEdit;
 
-  const handleAtlasLayerDoubleClick = useCallback(
-    (e: MouseEvent) => {
+  const spawnAtlasDraftAtScreenPoint = useCallback(
+    (clientX: number, clientY: number) => {
       cancelAtlasPendingClick();
       if (
         portalRef.current.getMode() !== "atlas" ||
         edgeLinkRef.current ||
         settingsTabRef.current !== null ||
         authGateVisibleRef.current
-      ) {
-        return;
-      }
-      const target = e.target as HTMLElement | null;
-      if (
-        target?.closest(
-          ".doc-card, .hud, .search-bar, .popover-menu, .drawer, .edge-disconnect-btn, .edge-undo-pill, [data-ui-overlay]",
-        )
       ) {
         return;
       }
@@ -6888,7 +7065,7 @@ export function SpatialApp({
       if (performance.now() - floatingSidebarDismissedAtRef.current < 500) {
         return;
       }
-      const worldPos = screenToWorld(atlasCamRef.current, e.clientX, e.clientY);
+      const worldPos = screenToWorld(atlasCamRef.current, clientX, clientY);
       const nextDraft = {
         x: worldPos.x - INTERACTION_METRICS.blankSpawnOffsetX,
         y: worldPos.y - INTERACTION_METRICS.blankSpawnOffsetY,
@@ -6899,6 +7076,24 @@ export function SpatialApp({
       setDraftWorkspace(nextDraft);
     },
     [cancelAtlasPendingClick, setLeftSidebarVisibility],
+  );
+
+  const handleAtlasLayerDoubleClick = useCallback(
+    (e: MouseEvent) => {
+      if (performance.now() <= suppressNextDblClickUntilMsRef.current) {
+        return;
+      }
+      const target = e.target as HTMLElement | null;
+      if (
+        target?.closest(
+          ".doc-card, .hud, .search-bar, .popover-menu, .drawer, .edge-disconnect-btn, .edge-undo-pill, [data-ui-overlay]",
+        )
+      ) {
+        return;
+      }
+      spawnAtlasDraftAtScreenPoint(e.clientX, e.clientY);
+    },
+    [spawnAtlasDraftAtScreenPoint],
   );
 
   const handleAtlasLayerPointerCancel = useCallback(() => {
@@ -7686,21 +7881,13 @@ export function SpatialApp({
     ],
   );
 
-  const handleWorkspaceDoubleClick = useCallback(
-    (e: MouseEvent) => {
+  const spawnWorkspaceCardAtScreenPoint = useCallback(
+    (clientX: number, clientY: number) => {
       if (
         portalRef.current.getMode() !== "workspace" ||
         edgeLinkRef.current ||
         settingsTabRef.current !== null ||
         authGateVisibleRef.current
-      ) {
-        return;
-      }
-      const target = e.target as HTMLElement | null;
-      if (
-        target?.closest(
-          ".card, .hud, .search-bar, .selection-bar, .popover-menu, .drawer, .edge-disconnect-btn, .edge-undo-pill, [data-ui-overlay]",
-        )
       ) {
         return;
       }
@@ -7726,7 +7913,7 @@ export function SpatialApp({
         exitEditingNode();
       }
 
-      const worldPos = screenToWorld(wsCamRef.current, e.clientX, e.clientY);
+      const worldPos = screenToWorld(wsCamRef.current, clientX, clientY);
       const defaultKind: UserVisibleNodeKind = normalizeVisibleNodeKind(
         ws.defaultCardKind ?? "note",
       );
@@ -7833,6 +8020,24 @@ export function SpatialApp({
       enterEditingNode(newNode.id);
     },
     [enterEditingNode, exitEditingNode, setLeftSidebarVisibility],
+  );
+
+  const handleWorkspaceDoubleClick = useCallback(
+    (e: MouseEvent) => {
+      if (performance.now() <= suppressNextDblClickUntilMsRef.current) {
+        return;
+      }
+      const target = e.target as HTMLElement | null;
+      if (
+        target?.closest(
+          ".card, .hud, .search-bar, .selection-bar, .popover-menu, .drawer, .edge-disconnect-btn, .edge-undo-pill, [data-ui-overlay]",
+        )
+      ) {
+        return;
+      }
+      spawnWorkspaceCardAtScreenPoint(e.clientX, e.clientY);
+    },
+    [spawnWorkspaceCardAtScreenPoint],
   );
 
   // Native blank-canvas dblclick listeners on Atlas & Workspace layers (keeps static stage divs clean for a11y)
@@ -11460,6 +11665,24 @@ export function SpatialApp({
       ) {
         cancelActiveEdgeLink();
       }
+      if (
+        connectingFromRef.current?.board === "workspace" &&
+        connectingFromRef.current.id === nodeId
+      ) {
+        clearTouchConnectMode();
+      }
+      if (
+        longPressActionTargetRef.current?.board === "workspace" &&
+        longPressActionTargetRef.current.id === nodeId
+      ) {
+        clearLongPressActionTarget();
+      }
+      if (
+        touchCardDragRef.current?.board === "workspace" &&
+        touchCardDragRef.current.cardId === nodeId
+      ) {
+        cancelAllTouches();
+      }
 
       // P1-5: Deleting an unpersisted transient card silently removes it in memory ONLY
       // (NO tombstone written, NO undo stack entry, NO D1 outbox push!)
@@ -11511,9 +11734,12 @@ export function SpatialApp({
     },
     [
       cancelActiveEdgeLink,
+      cancelAllTouches,
       clearActiveSelection,
+      clearLongPressActionTarget,
       clearPreviousAiVersion,
       clearThinkingForNode,
+      clearTouchConnectMode,
       cloudRuntime.streamCoordinatorRef,
       enqueuePersist,
       handleHoverGroup,
@@ -11543,6 +11769,18 @@ export function SpatialApp({
       clearHoveredEdgeOverlay();
       if (edgeLinkRef.current?.board === "atlas" && edgeLinkRef.current.sourceCardId === wsId) {
         cancelActiveEdgeLink();
+      }
+      if (connectingFromRef.current?.board === "atlas" && connectingFromRef.current.id === wsId) {
+        clearTouchConnectMode();
+      }
+      if (
+        longPressActionTargetRef.current?.board === "atlas" &&
+        longPressActionTargetRef.current.id === wsId
+      ) {
+        clearLongPressActionTarget();
+      }
+      if (touchCardDragRef.current?.board === "atlas" && touchCardDragRef.current.cardId === wsId) {
+        cancelAllTouches();
       }
 
       const targetWs = workspacesRef.current.find((w) => w.id === wsId && w.deletedAt === null);
@@ -11683,11 +11921,14 @@ export function SpatialApp({
     },
     [
       cancelActiveEdgeLink,
+      cancelAllTouches,
       cancelAtlasPendingClick,
       clearEdgeHighlightClasses,
       clearHoveredEdgeOverlay,
+      clearLongPressActionTarget,
       clearPreviousAiVersion,
       clearThinkingForNode,
+      clearTouchConnectMode,
       cloudRuntime.streamCoordinatorRef,
       enqueuePersist,
       markTableNodeStreaming,
@@ -12752,54 +12993,30 @@ export function SpatialApp({
   // ===== v0.5-M1 Multi-Touch Gesture Engine (STRICT pointerType === "touch" Isolation) =====
   // Desktop mouse, pen, and trackpad wheel NEVER enter this pipeline.
   useEffect(() => {
-    const clearLongPressTimer = () => {
-      if (touchLongPressTimerRef.current !== null) {
-        window.clearTimeout(touchLongPressTimerRef.current);
-        touchLongPressTimerRef.current = null;
+    const suppressTrailingTouchClick = (
+      x: number,
+      y: number,
+      now: number,
+      clearStartCard: boolean,
+    ) => {
+      suppressNextClickRef.current = {
+        x,
+        y,
+        expiresAtMs: now + 350,
+      };
+      const startCard = touchStartCardRef.current;
+      if (startCard?.board === "workspace") {
+        armSuppressNextCardClick(startCard.cardId, 350);
       }
-    };
-
-    const clearLiftedVisual = () => {
-      const lifted = touchLiftedCardRef.current;
-      if (!lifted) return;
-      touchLiftedCardRef.current = null;
-      const map = lifted.board === "atlas" ? docCardElementsRef.current : cardElementsRef.current;
-      const el = map.get(lifted.cardId);
-      if (el) {
-        el.classList.remove("is-touch-lifted");
-        delete el.dataset.touchLifted;
-      }
-    };
-
-    const rollbackTouchDrag = () => {
-      const drag = touchCardDragRef.current;
-      touchCardDragRef.current = null;
-      clearLiftedVisual();
-      if (!drag) return;
-      if (drag.board === "workspace") {
-        const el = cardElementsRef.current.get(drag.cardId);
-        el?.classList.remove("is-dragging", "is-touch-lifted");
-        if (drag.startedPhysics) {
-          wsPhysicsRef.current.endDrag(false);
-        }
-        if (el) {
-          el.style.left = `${drag.startWorldX}px`;
-          el.style.top = `${drag.startWorldY}px`;
-        }
-      } else {
-        const el = docCardElementsRef.current.get(drag.cardId);
-        if (el) {
-          el.classList.remove("is-dragging", "is-touch-lifted");
-          el.style.left = `${drag.startWorldX}px`;
-          el.style.top = `${drag.startWorldY}px`;
-        }
+      if (clearStartCard) {
+        touchStartCardRef.current = null;
       }
     };
 
     const commitTouchDrag = () => {
       const drag = touchCardDragRef.current;
       touchCardDragRef.current = null;
-      clearLiftedVisual();
+      clearTouchLiftedVisual();
       if (!drag) return;
 
       if (drag.board === "workspace") {
@@ -12809,6 +13026,9 @@ export function SpatialApp({
           ? wsPhysicsRef.current.endDrag(true)
           : { x: drag.currentWorldX, y: drag.currentWorldY };
         const wsId = activeWorkspaceIdRef.current;
+        if (el) {
+          el.style.transform = "";
+        }
         if (committed && wsId) {
           if (el) {
             el.style.left = `${committed.x}px`;
@@ -12861,9 +13081,15 @@ export function SpatialApp({
 
       // Atlas doc card commit with collision-free slot resolution
       const el = docCardElementsRef.current.get(drag.cardId);
-      el?.classList.remove("is-dragging", "is-touch-lifted");
+      if (el) {
+        el.classList.remove("is-dragging", "is-touch-lifted");
+        el.style.transform = "";
+      }
       const targetWs = workspacesRef.current.find((ws) => ws.id === drag.cardId);
-      if (!targetWs) return;
+      if (!targetWs) {
+        void cloudRuntimeControlsRef.current?.flushDeferredHydration().catch(() => {});
+        return;
+      }
       const { minWidth: fallbackDocWidth } = computeAtlasDocWidthBounds(fontScaleRef.current);
       const size = docCardSizesRef.current.get(targetWs.id);
       const w = size?.width ?? fallbackDocWidth;
@@ -12887,6 +13113,10 @@ export function SpatialApp({
         targetWs.id,
         ATLAS_MIN_CARD_GAP_PX,
       );
+      if (el) {
+        el.style.left = `${resolvedPos.x}px`;
+        el.style.top = `${resolvedPos.y}px`;
+      }
       if (
         !reducedMotionRef.current &&
         Math.hypot(resolvedPos.x - drag.currentWorldX, resolvedPos.y - drag.currentWorldY) > 1
@@ -12917,24 +13147,20 @@ export function SpatialApp({
       void cloudRuntimeControlsRef.current?.flushDeferredHydration().catch(() => {});
     };
 
-    const cancelAllTouches = () => {
-      clearLongPressTimer();
-      const res = touchCtrlRef.current.cancelAll();
-      if (res.type === "cancelled" && res.rollbackCardId !== null) {
-        rollbackTouchDrag();
-      } else {
-        clearLiftedVisual();
-        touchCardDragRef.current = null;
-      }
-      touchBoardRef.current = null;
-    };
-
     const onTouchPointerDown = (e: globalThis.PointerEvent) => {
       if (e.pointerType !== "touch") {
         return;
       }
 
       const targetEl = e.target instanceof Element ? e.target : null;
+
+      // P2-4: Dismiss floating touch action bar when tapping outside it (including HUD buttons/overlays)
+      if (
+        longPressActionTargetRef.current !== null &&
+        !targetEl?.closest("[data-touch-action-bar]")
+      ) {
+        clearLongPressActionTarget();
+      }
 
       // Let interactive overlays, HUD buttons, drawers, modals, disconnect ×, and touch bars handle their own taps
       if (
@@ -12953,10 +13179,6 @@ export function SpatialApp({
         setDockMenuOpen(false);
       }
 
-      if (longPressActionTargetRef.current !== null) {
-        clearLongPressActionTarget();
-      }
-
       const mode = portalRef.current.getMode();
       const board: "atlas" | "workspace" | null =
         mode === "atlas" ? "atlas" : mode === "workspace" ? "workspace" : null;
@@ -12964,32 +13186,9 @@ export function SpatialApp({
         return;
       }
 
-      const activeConnect = connectingFromRef.current;
-      if (activeConnect && activeConnect.board === board) {
-        e.preventDefault();
-        e.stopPropagation();
-        suppressNextClickRef.current = {
-          x: e.clientX,
-          y: e.clientY,
-          expiresAtMs: performance.now() + 300,
-        };
-        const cardEl =
-          board === "atlas"
-            ? targetEl?.closest<HTMLElement>(".doc-card[data-workspace-id]")
-            : targetEl?.closest<HTMLElement>(".card[data-node-id]");
-        const targetCardId =
-          board === "atlas"
-            ? (cardEl?.getAttribute("data-workspace-id") ?? null)
-            : (cardEl?.getAttribute("data-node-id") ?? null);
-        if (targetCardId && targetCardId !== activeConnect.id) {
-          if (board === "workspace") {
-            armSuppressNextCardClick(targetCardId);
-          }
-          completeMagneticLink(board, activeConnect.id, targetCardId);
-          navigator.vibrate?.(10);
-        }
-        clearTouchConnectMode();
-        return;
+      // P2-5: Recover cleanly from any missed pointerup/pointercancel when a fresh primary touch begins
+      if (e.isPrimary && touchCtrlRef.current.isActive()) {
+        cancelAllTouches();
       }
 
       const activeCountBefore = touchCtrlRef.current.getSnapshot().activePointerCount;
@@ -13007,7 +13206,7 @@ export function SpatialApp({
           return;
         }
 
-        // Let native buttons / quick-delete / active editing inputs on cards work untouched on 1st finger
+        // Let native buttons / quick-delete / active editing inputs & CM6 editors work untouched on 1st finger
         const cardEl =
           board === "atlas"
             ? targetEl?.closest<HTMLElement>(".doc-card[data-workspace-id]")
@@ -13023,7 +13222,9 @@ export function SpatialApp({
             : canvasEditingNodeIdRef.current === cardId);
 
         if (
-          targetEl?.closest(".card-quick-delete, [data-card-quick-delete]") ||
+          targetEl?.closest(
+            ".card-quick-delete, [data-card-quick-delete], .doc-card.is-creating, .doc-card.is-editing, .cm-editor",
+          ) ||
           isEditingThisCard ||
           isNonDraggableControlTarget(targetEl, isEditingThisCard)
         ) {
@@ -13031,6 +13232,7 @@ export function SpatialApp({
         }
 
         touchBoardRef.current = board;
+        touchStartCardRef.current = cardId ? { board, cardId } : null;
         cameraFlyRef.current = null;
         pendingSearchJumpRef.current = null;
         pendingAtlasJumpRef.current = null;
@@ -13051,7 +13253,7 @@ export function SpatialApp({
           cam.vx = 0;
           cam.vy = 0;
         } else if (result.type === "card_pending") {
-          clearLongPressTimer();
+          clearTouchLongPressTimer();
           const pendingBoard = board;
           const pendingCardId = result.cardId;
           touchLongPressTimerRef.current = window.setTimeout(() => {
@@ -13084,6 +13286,9 @@ export function SpatialApp({
                   startWorldY: node.y,
                   currentWorldX: node.x,
                   currentWorldY: node.y,
+                  currentDx: 0,
+                  currentDy: 0,
+                  moved: false,
                   startedPhysics: false,
                 };
               }
@@ -13098,6 +13303,9 @@ export function SpatialApp({
                   startWorldY: ws.y,
                   currentWorldX: ws.x,
                   currentWorldY: ws.y,
+                  currentDx: 0,
+                  currentDy: 0,
+                  moved: false,
                   startedPhysics: false,
                 };
               }
@@ -13121,13 +13329,14 @@ export function SpatialApp({
       });
 
       if (result.type === "pinch_start") {
+        clearHoveredEdgeOverlay();
         if (result.cancelLongPress) {
-          clearLongPressTimer();
+          clearTouchLongPressTimer();
         }
         if (result.rollbackCardId !== null) {
           rollbackTouchDrag();
         } else {
-          clearLiftedVisual();
+          clearTouchLiftedVisual();
         }
         const cam = activeBoard === "atlas" ? atlasCamRef.current : wsCamRef.current;
         cam.vx = 0;
@@ -13154,7 +13363,7 @@ export function SpatialApp({
 
       if (result.type === "pan_move") {
         if (result.cancelLongPress) {
-          clearLongPressTimer();
+          clearTouchLongPressTimer();
         }
         const cam = board === "atlas" ? atlasCamRef.current : wsCamRef.current;
         cam.x += result.dx;
@@ -13201,26 +13410,40 @@ export function SpatialApp({
         if (!drag || drag.cardId !== result.cardId) {
           return;
         }
+        if (result.type === "card_drag_start") {
+          clearHoveredEdgeOverlay();
+          if (connectingFromRef.current) {
+            clearTouchConnectMode();
+          }
+        }
         const cam = board === "atlas" ? atlasCamRef.current : wsCamRef.current;
         const z = sanitizeZoom(cam.zoom, 1);
-        const nextX = drag.startWorldX + result.dx / z;
-        const nextY = drag.startWorldY + result.dy / z;
+        const dxWorld = result.dx / z;
+        const dyWorld = result.dy / z;
+        const nextX = drag.startWorldX + dxWorld;
+        const nextY = drag.startWorldY + dyWorld;
         drag.currentWorldX = nextX;
         drag.currentWorldY = nextY;
+        drag.currentDx = dxWorld;
+        drag.currentDy = dyWorld;
+        drag.moved = true;
 
         if (board === "workspace") {
+          const el = cardElementsRef.current.get(drag.cardId);
           if (result.type === "card_drag_start" && !drag.startedPhysics) {
             wsPhysicsRef.current.beginDrag(drag.cardId);
             drag.startedPhysics = true;
-            cardElementsRef.current.get(drag.cardId)?.classList.add("is-dragging");
+            el?.classList.add("is-dragging");
           }
           wsPhysicsRef.current.moveDrag(drag.cardId, nextX, nextY);
+          if (el) {
+            el.style.transform = `translate3d(${dxWorld.toFixed(2)}px, ${dyWorld.toFixed(2)}px, 0) scale(1.03)`;
+          }
         } else {
           const el = docCardElementsRef.current.get(drag.cardId);
           if (el) {
-            el.style.left = `${nextX}px`;
-            el.style.top = `${nextY}px`;
             el.classList.add("is-dragging");
+            el.style.transform = `translate3d(${dxWorld.toFixed(2)}px, ${dyWorld.toFixed(2)}px, 0) scale(1.03)`;
           }
         }
       }
@@ -13245,17 +13468,37 @@ export function SpatialApp({
           cam.vx = 0;
           cam.vy = 0;
         }
+        suppressTrailingTouchClick(e.clientX, e.clientY, now, false);
         return;
       }
 
       if (result.type === "card_tap") {
-        clearLongPressTimer();
+        clearTouchLongPressTimer();
+        clearHoveredEdgeOverlay();
         touchBoardRef.current = null;
+        touchStartCardRef.current = null;
         suppressNextClickRef.current = {
           x: result.x,
           y: result.y,
-          expiresAtMs: now + 300,
+          expiresAtMs: now + 350,
         };
+
+        // P2-3: Resolve tap-to-connect target on card_tap so users can pan & pinch-zoom freely while connecting
+        const activeConnect = connectingFromRef.current;
+        if (activeConnect && board && activeConnect.board === board) {
+          if (board === "workspace") {
+            armSuppressNextCardClick(result.cardId, 350);
+          }
+          if (result.cardId !== activeConnect.id) {
+            const created = completeMagneticLink(board, activeConnect.id, result.cardId);
+            if (created) {
+              navigator.vibrate?.(10);
+            }
+          }
+          clearTouchConnectMode();
+          return;
+        }
+
         if (board === "atlas") {
           // 0ms immediate portal dive on touch tap (bypasses desktop 220ms delay!)
           cancelAtlasPendingClick();
@@ -13263,22 +13506,39 @@ export function SpatialApp({
             enterWorkspace(result.cardId);
           }
         } else if (board === "workspace") {
-          // 0ms immediate select & open/switch UnifiedRightPanel
-          armSuppressNextCardClick(result.cardId);
-          openRightPanelForNode(result.cardId);
+          // 0ms immediate select & open/switch UnifiedRightPanel (double-tap enters edit for note-like cards)
+          armSuppressNextCardClick(result.cardId, 350);
+          if (result.isDoubleTap) {
+            suppressNextDblClickUntilMsRef.current = now + 350;
+            openRightPanelForNode(result.cardId, { forceTab: "detail" });
+            const wsId = activeWorkspaceIdRef.current;
+            const tappedNode = wsId
+              ? workspaceContentRef.current[wsId]?.nodes.find(
+                  (n) => n.id === result.cardId && n.deletedAt === null,
+                )
+              : undefined;
+            if (tappedNode && isNoteLikeKind(tappedNode.kind)) {
+              handleChangeDetailEditing("user");
+            }
+          } else {
+            openRightPanelForNode(result.cardId);
+          }
         }
         return;
       }
 
       if (result.type === "card_longpress_action") {
-        clearLiftedVisual();
+        clearTouchLiftedVisual();
+        clearHoveredEdgeOverlay();
+        if (connectingFromRef.current) {
+          clearTouchConnectMode();
+        }
         touchCardDragRef.current = null;
         touchBoardRef.current = null;
-        suppressNextClickRef.current = {
-          x: result.x,
-          y: result.y,
-          expiresAtMs: now + 300,
-        };
+        suppressTrailingTouchClick(result.x, result.y, now, true);
+        if (board === "workspace") {
+          armSuppressNextCardClick(result.cardId, 350);
+        }
         if (board) {
           const target = { board, id: result.cardId, x: result.x, y: result.y } as const;
           longPressActionTargetRef.current = target;
@@ -13289,13 +13549,9 @@ export function SpatialApp({
 
       if (result.type === "card_drag_commit") {
         touchBoardRef.current = null;
-        suppressNextClickRef.current = {
-          x: result.clientX,
-          y: result.clientY,
-          expiresAtMs: now + 300,
-        };
+        suppressTrailingTouchClick(result.clientX, result.clientY, now, true);
         if (board === "workspace") {
-          armSuppressNextCardClick(result.cardId);
+          armSuppressNextCardClick(result.cardId, 350);
         }
         commitTouchDrag();
         return;
@@ -13303,6 +13559,7 @@ export function SpatialApp({
 
       if (result.type === "pan_end") {
         touchBoardRef.current = null;
+        suppressTrailingTouchClick(e.clientX, e.clientY, now, true);
         if (board) {
           const vel = computeReleaseVelocity(result.history, now, reducedMotionRef.current);
           const cam = board === "atlas" ? atlasCamRef.current : wsCamRef.current;
@@ -13317,7 +13574,15 @@ export function SpatialApp({
 
       if (result.type === "blank_tap") {
         touchBoardRef.current = null;
+        touchStartCardRef.current = null;
         if (!board) return;
+
+        // P2-3: Blank tap cancels active tap-to-connect mode cleanly
+        if (connectingFromRef.current && connectingFromRef.current.board === board) {
+          clearTouchConnectMode();
+          return;
+        }
+
         const routedList =
           board === "atlas" ? routedAtlasEdgesRef.current : routedWsEdgesRef.current;
         const edgeHit = hitTestTouchEdge(
@@ -13343,10 +13608,31 @@ export function SpatialApp({
             edgeDisconnectBtnRef.current.classList.add("is-touch-mode");
             edgeDisconnectBtnRef.current.classList.remove("is-hovered");
           }
+          if (touchSelectedEdgeTimerRef.current !== null) {
+            window.clearTimeout(touchSelectedEdgeTimerRef.current);
+          }
+          touchSelectedEdgeTimerRef.current = window.setTimeout(() => {
+            touchSelectedEdgeTimerRef.current = null;
+            if (selectedEdgeTouchModeRef.current) {
+              clearHoveredEdgeOverlay();
+            }
+          }, 4_000);
           return;
         }
 
         clearHoveredEdgeOverlay();
+
+        // P1-6: Double-tap blank canvas spawns a new workspace card or Atlas workspace draft
+        if (result.isDoubleTap) {
+          suppressNextDblClickUntilMsRef.current = now + 350;
+          if (board === "workspace") {
+            spawnWorkspaceCardAtScreenPoint(result.x, result.y);
+          } else {
+            spawnAtlasDraftAtScreenPoint(result.x, result.y);
+          }
+          return;
+        }
+
         if (board === "workspace") {
           if (canvasEditingNodeIdRef.current !== null) {
             exitEditingNode();
@@ -13363,6 +13649,7 @@ export function SpatialApp({
 
       if (result.type === "idle") {
         touchBoardRef.current = null;
+        suppressTrailingTouchClick(e.clientX, e.clientY, now, true);
       }
     };
 
@@ -13393,7 +13680,7 @@ export function SpatialApp({
     document.addEventListener("visibilitychange", onVisibilityChange);
 
     return () => {
-      clearLongPressTimer();
+      cancelAllTouches();
       document.removeEventListener("pointerdown", onTouchPointerDown, true);
       document.removeEventListener("pointermove", onTouchPointerMove, true);
       document.removeEventListener("pointerup", onTouchPointerUp, true);
@@ -13403,58 +13690,30 @@ export function SpatialApp({
     };
   }, [
     armSuppressNextCardClick,
+    cancelAllTouches,
     cancelAtlasPendingClick,
     clearActiveSelection,
     clearHoveredEdgeOverlay,
     clearLongPressActionTarget,
     clearTouchConnectMode,
+    clearTouchLiftedVisual,
+    clearTouchLongPressTimer,
     closeRightPanel,
     completeMagneticLink,
     enterWorkspace,
     exitEditingNode,
     getAtlasCardRects,
+    handleChangeDetailEditing,
     isNodeActivelyStreaming,
     openRightPanelForNode,
     persistNodeToStorage,
     persistWorkspaceToStorage,
+    rollbackTouchDrag,
     setLeftSidebarVisibility,
+    spawnAtlasDraftAtScreenPoint,
+    spawnWorkspaceCardAtScreenPoint,
     syncVisibleNodeIds,
   ]);
-
-  // ===== v0.5-M1 Android Hardware / Gesture Back Button Single-Sentinel Navigation Stack =====
-  useMobileBackNavigation({
-    state: {
-      settingsOpen: settingsTab !== null,
-      searchOpen,
-      authGateDialogOpen,
-      connectingActive: connectingFrom !== null || edgeConnectActive,
-      longPressActionOpen: longPressActionTarget !== null,
-      selectedEdgeActive,
-      detailEditingActive: rightPanel.detailEditing !== "none",
-      canvasEditingActive: canvasEditingNodeId !== null,
-      atlasSummaryEditingActive: editingAtlasSummaryId !== null,
-      rightPanelOpen: rightPanel.nodeId !== null,
-      leftSidebarOpen: leftSidebarOpen && !leftSidebarPinned,
-      inWorkspace: uiMode !== "atlas",
-    },
-    handlers: {
-      onCloseSettings: closeSettingsModal,
-      onCloseSearch: () => setSearchCloseSignal((seq) => seq + 1),
-      onCloseAuthGate: () => setAuthGateDialogOpen(false),
-      onCancelConnect: () => {
-        clearTouchConnectMode();
-        cancelActiveEdgeLink();
-      },
-      onCloseLongPressAction: clearLongPressActionTarget,
-      onClearSelectedEdge: clearHoveredEdgeOverlay,
-      onExitDetailEdit: () => handleChangeDetailEditing("none"),
-      onExitCanvasEdit: exitEditingNode,
-      onExitAtlasSummaryEdit: () => handleCommitAtlasSummaryEdit(),
-      onCloseRightPanel: closeRightPanel,
-      onCloseLeftSidebar: () => setLeftSidebarVisibility(false),
-      onExitWorkspace: exitWorkspace,
-    },
-  });
 
   const cacheDocCardChildren = useCallback((wsId: string, element: HTMLDivElement) => {
     docCardChildElsRef.current.set(wsId, {
@@ -13703,6 +13962,54 @@ export function SpatialApp({
   const authGateVisible = isProbingSameOriginGate || showBlockingAuthGate || showDialogAuthGate;
   authGateVisibleRef.current = authGateVisible;
 
+  // ===== v0.5-M1 Android Hardware / Gesture Back Button Single-Sentinel Navigation Stack =====
+  // P2-1: Disable back-nav interception when fullscreen blocking AuthGateModal is visible so
+  // users are never trapped on the login gate; include dockMenu, activeSelection, and draftWorkspace.
+  useMobileBackNavigation({
+    enabled: !(authGateVisible && !authGateDialogOpen),
+    state: {
+      settingsOpen: settingsTab !== null,
+      searchOpen,
+      authGateDialogOpen,
+      dockMenuOpen,
+      connectingActive: connectingFrom !== null || edgeConnectActive,
+      longPressActionOpen: longPressActionTarget !== null,
+      activeSelectionOpen: activeSelection !== null,
+      selectedEdgeActive,
+      detailEditingActive: rightPanel.detailEditing !== "none",
+      canvasEditingActive: canvasEditingNodeId !== null,
+      atlasSummaryEditingActive: editingAtlasSummaryId !== null,
+      draftWorkspaceOpen: draftWorkspace !== null,
+      rightPanelOpen: rightPanel.nodeId !== null,
+      leftSidebarOpen: leftSidebarOpen && !leftSidebarPinned,
+      inWorkspace: uiMode === "workspace" || uiMode === "entering",
+    },
+    handlers: {
+      onCloseSettings: closeSettingsModal,
+      onCloseSearch: () => {
+        searchOpenRef.current = false;
+        setSearchOpen(false);
+        setSearchCloseSignal((seq) => seq + 1);
+      },
+      onCloseAuthGate: () => setAuthGateDialogOpen(false),
+      onCloseDockMenu: () => setDockMenuOpen(false),
+      onCancelConnect: () => {
+        clearTouchConnectMode();
+        cancelActiveEdgeLink();
+      },
+      onCloseLongPressAction: clearLongPressActionTarget,
+      onClearActiveSelection: () => clearActiveSelection(performance.now()),
+      onClearSelectedEdge: clearHoveredEdgeOverlay,
+      onExitDetailEdit: () => handleChangeDetailEditing("none"),
+      onExitCanvasEdit: exitEditingNode,
+      onExitAtlasSummaryEdit: () => handleCommitAtlasSummaryEdit(),
+      onDiscardDraftWorkspace: handleDiscardDraftWorkspace,
+      onCloseRightPanel: closeRightPanel,
+      onCloseLeftSidebar: () => setLeftSidebarVisibility(false),
+      onExitWorkspace: exitWorkspace,
+    },
+  });
+
   // P1-7 & P0-1: Immediately close SettingsModal (on fullscreen gate) and cancel any pending Atlas
   // 220ms dive timer, active drag, edge-connect, or text selection whenever AuthGateModal becomes visible.
   useEffect(() => {
@@ -13714,16 +14021,22 @@ export function SpatialApp({
       setSettingsTab(null);
     }
     cancelAtlasPendingClick();
+    cancelAllTouches();
     handleAtlasLayerPointerCancel();
     finishCardDragRef.current?.(false);
     wsPanRef.current = null;
     cancelActiveEdgeLink();
+    clearTouchConnectMode();
+    clearLongPressActionTarget();
     clearActiveSelection(performance.now());
   }, [
     authGateVisible,
     cancelActiveEdgeLink,
+    cancelAllTouches,
     cancelAtlasPendingClick,
     clearActiveSelection,
+    clearLongPressActionTarget,
+    clearTouchConnectMode,
     handleAtlasLayerPointerCancel,
     showBlockingAuthGate,
   ]);
@@ -13797,7 +14110,16 @@ export function SpatialApp({
       data-version={APP_METADATA.version}
       data-view-mode={uiMode}
     >
-      <div className="stage" inert={authGateVisible} aria-hidden={authGateVisible || undefined}>
+      <div
+        className="stage"
+        inert={authGateVisible}
+        aria-hidden={authGateVisible || undefined}
+        onContextMenu={(e) => {
+          if (touchCtrlRef.current.isActive()) {
+            e.preventDefault();
+          }
+        }}
+      >
         {/* Layer 1: Home Atlas Plan B (Canvas 2D background + binary edges + DOM floating document cards) */}
         <div
           ref={atlasLayerRef}
@@ -14321,10 +14643,12 @@ export function SpatialApp({
           aria-label="卡片操作"
           inert={authGateVisible}
           aria-hidden={authGateVisible || undefined}
-          style={{
-            left: `${clamp(longPressActionTarget.x, 110, Math.max(110, viewportSizeRef.current.width - 110))}px`,
-            top: `${clamp(longPressActionTarget.y, 76, Math.max(76, viewportSizeRef.current.height - 24))}px`,
-          }}
+          style={
+            {
+              left: `${clamp(longPressActionTarget.x, 110, Math.max(110, viewportSizeRef.current.width - 110))}px`,
+              "--touch-action-y": `${clamp(longPressActionTarget.y, 76, Math.max(76, viewportSizeRef.current.height - 24))}px`,
+            } as ReactCSSProperties
+          }
           onPointerDown={(e) => e.stopPropagation()}
         >
           <button
@@ -14335,7 +14659,15 @@ export function SpatialApp({
               clearLongPressActionTarget();
               if (target.board === "workspace") {
                 openRightPanelForNode(target.id, { forceTab: "detail" });
-                handleChangeDetailEditing("user");
+                const wsId = activeWorkspaceIdRef.current;
+                const node = wsId
+                  ? workspaceContentRef.current[wsId]?.nodes.find(
+                      (n) => n.id === target.id && n.deletedAt === null,
+                    )
+                  : undefined;
+                if (node && isNoteLikeKind(node.kind)) {
+                  handleChangeDetailEditing("user");
+                }
               } else {
                 const ws = workspacesRef.current.find((w) => w.id === target.id);
                 if (ws) {

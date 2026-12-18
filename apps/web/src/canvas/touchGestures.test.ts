@@ -357,4 +357,25 @@ describe("touchGestures pure multi-touch state machine", () => {
     // Between edgeA (y=100) and edgeB (y=130) at y=120 -> closer to edgeB (10px vs 20px)
     expect(hitTestTouchEdge([edgeA, edgeB], 100, 120)?.id).toBe("edge-b");
   });
+
+  it("[P2-5] ignores duplicate pointerId on pointerDown instead of entering a broken 1-finger pinch", () => {
+    const ctrl = new TouchGestureController();
+    expect(ctrl.pointerDown({ pointerId: 7, x: 100, y: 100, timeMs: 0, cardId: "note-1" })).toEqual(
+      {
+        type: "card_pending",
+        cardId: "note-1",
+        scheduleLongPressMs: 300,
+      },
+    );
+
+    // Duplicate pointerDown with the SAME pointerId must NOT enter pinch_zoom!
+    expect(
+      ctrl.pointerDown({ pointerId: 7, x: 102, y: 101, timeMs: 10, cardId: "note-1" }),
+    ).toEqual({ type: "noop" });
+    expect(ctrl.getSnapshot()).toEqual({
+      phase: "card_pending",
+      activePointerCount: 1,
+      targetCardId: "note-1",
+    });
+  });
 });
