@@ -365,10 +365,14 @@ describe("ADHD-Brainstorm v0.6.1 — Wheel-to-Zoom, Compact Cards, Title-Only Mi
     expect(timelineMid?.querySelector(".card__skeleton-line")).toBeNull();
     timelineRender.unmount();
 
-    // 4. CSS guarantees normal-flow title-only Mid LOD with zero ghosting and editing exemption
+    // 4. CSS guarantees normal-flow title-only Mid LOD with zero ghosting, quick-delete title clearance & editing exemption
     const stylesCss = readFileSync(resolve(process.cwd(), "src/styles.css"), "utf8");
     expect(stylesCss).toMatch(
-      /\.card__mid\s*\{[^}]*position:\s*relative;[^}]*padding:\s*10px\s+14px;/s,
+      /\.card__mid\s*\{[^}]*position:\s*relative;[^}]*padding:\s*10px\s+24px\s+10px\s+14px;/s,
+    );
+    expect(stylesCss).toMatch(/\.note__face-title\s*\{[^}]*padding-right:\s*16px;/s);
+    expect(stylesCss).toMatch(
+      /\.note__streaming-placeholder\s*\{[^}]*-webkit-line-clamp:\s*6;[^}]*word-break:\s*break-word;[^}]*overflow-wrap:\s*anywhere;/s,
     );
     expect(stylesCss).toMatch(
       /\[data-lod="full"\]\s+\.card__mid,\s*\[data-lod="mid"\]\s+\.card__full\s*\{[^}]*display:\s*none;/s,
@@ -454,5 +458,420 @@ describe("ADHD-Brainstorm v0.6.1 — Wheel-to-Zoom, Compact Cards, Title-Only Mi
         l1Ids.has(op.parentId),
     );
     expect(l2Nodes).toHaveLength(4);
+  });
+
+  it("[R2 P0-1] organizing workspace layout while in data-lod='mid' uses Full-LOD heights so returning to data-lod='full' has zero overlap", async () => {
+    const storage = new MemoryStorage({ clientId: "v061-r2-p0-1-organize-mid" });
+    render(
+      <App initialWorkspaceId="ws-hub-0" storage={storage} fetchImpl={createOfflineFetch()} />,
+    );
+
+    const worldEl = await waitFor(() => {
+      const el = document.querySelector<HTMLElement>(".workspace-layer .world-container");
+      expect(el?.dataset.lod).toBe("full");
+      return el as HTMLElement;
+    });
+    const wsLayer = document.querySelector<HTMLElement>(".workspace-layer") as HTMLElement;
+
+    // Simulate realistic Full-LOD (280px) vs title-only Mid-LOD (56px) card DOM heights.
+    // Cycle mid -> full -> mid so `syncLiveCardHeightsForLod("full")` records real 280px Full-LOD
+    // baselines into `fullLodCardHeightsRef` before settling in Mid LOD (`cardHeightsRef = 56px`).
+    const cards = Array.from(document.querySelectorAll<HTMLElement>(".workspace-layer .card"));
+    expect(cards.length).toBeGreaterThanOrEqual(3);
+    for (const card of cards) {
+      Object.defineProperty(card, "offsetHeight", {
+        configurable: true,
+        get: () => (worldEl.dataset.lod === "mid" ? 56 : 280),
+      });
+    }
+
+    for (let i = 0; i < 8; i += 1) {
+      fireEvent.wheel(wsLayer, { deltaY: 100, ctrlKey: false, clientX: 500, clientY: 360 });
+    }
+    await waitFor(() => {
+      expect(worldEl.dataset.lod).toBe("mid");
+    });
+    for (let i = 0; i < 10; i += 1) {
+      fireEvent.wheel(wsLayer, { deltaY: -100, ctrlKey: false, clientX: 500, clientY: 360 });
+    }
+    await waitFor(() => {
+      expect(worldEl.dataset.lod).toBe("full");
+    });
+
+    // Zoom out into data-lod="mid" so live cardHeightsRef holds tiny 56px Mid-LOD heights
+    for (let i = 0; i < 10; i += 1) {
+      fireEvent.wheel(wsLayer, { deltaY: 100, ctrlKey: false, clientX: 500, clientY: 360 });
+    }
+    await waitFor(() => {
+      expect(worldEl.dataset.lod).toBe("mid");
+    });
+
+    // Open chat panel and trigger 「一键整理布局」 while still in data-lod="mid"
+    fireEvent.click(screen.getByRole("button", { name: /对话/ }));
+    const moreBtn = await waitFor(() => screen.getByRole("button", { name: "侧栏更多操作" }));
+    fireEvent.click(moreBtn);
+    const organizeBtn = await waitFor(() => {
+      const el = document.querySelector<HTMLElement>('[data-chat-organize-layout="true"]');
+      expect(el).toBeTruthy();
+      return el as HTMLElement;
+    });
+    fireEvent.click(organizeBtn);
+
+    // Zoom back in to data-lod="full"
+    for (let i = 0; i < 10; i += 1) {
+      fireEvent.wheel(wsLayer, { deltaY: -100, ctrlKey: false, clientX: 500, clientY: 360 });
+    }
+    await waitFor(() => {
+      expect(worldEl.dataset.lod).toBe("full");
+    });
+
+    // Assert zero overlap across ALL active cards using Full-LOD heights (>= 280px or estimateNodeSize)
+    const afterNodes = await storage.listEntities("nodes");
+    const activeNodes = afterNodes.filter(
+      (n) => n.workspace_id === "ws-hub-0" && n.deleted_at === null,
+    );
+    expect(activeNodes.length).toBeGreaterThanOrEqual(3);
+    const rects = activeNodes.map((n) => {
+      const fullH = Math.max(
+        280,
+        estimateNodeSize(
+          createNoteNode({
+            id: n.id,
+            workspaceId: n.workspace_id,
+            x: n.x,
+            y: n.y,
+            width: n.width,
+            title: n.title,
+            content: n.content,
+          }),
+        ).height,
+      );
+      return { id: n.id, x: n.x, y: n.y, w: n.width, h: fullH };
+    });
+
+    for (let i = 0; i < rects.length; i += 1) {
+      const a = rects[i];
+      if (!a) continue;
+      for (let j = i + 1; j < rects.length; j += 1) {
+        const b = rects[j];
+        if (!b) continue;
+        const overlapX = a.x < b.x + b.w && a.x + a.w > b.x;
+        const overlapY = a.y < b.y + b.h && a.y + a.h > b.y;
+        expect(
+          overlapX && overlapY,
+          `Cards ${a.id} (${a.x},${a.y},${a.w}x${a.h}) and ${b.id} (${b.x},${b.y},${b.w}x${b.h}) overlap at Full LOD`,
+        ).toBe(false);
+      }
+    }
+  });
+
+  it("[R2 P1-1 & P1-2] creating cards in data-lod='mid' uses Full-LOD heights for zero overlap on zoom-in, and steady-state RAF performs zero offsetHeight reads", async () => {
+    const storage = new MemoryStorage({ clientId: "v061-r2-p1-1-create-mid" });
+    render(
+      <App initialWorkspaceId="ws-hub-0" storage={storage} fetchImpl={createOfflineFetch()} />,
+    );
+
+    const worldEl = await waitFor(() => {
+      const el = document.querySelector<HTMLElement>(".workspace-layer .world-container");
+      expect(el?.dataset.lod).toBe("full");
+      return el as HTMLElement;
+    });
+    const wsLayer = document.querySelector<HTMLElement>(".workspace-layer") as HTMLElement;
+
+    let offsetHeightReads = 0;
+    const initialCards = Array.from(
+      document.querySelectorAll<HTMLElement>(".workspace-layer .card"),
+    );
+    for (const card of initialCards) {
+      Object.defineProperty(card, "offsetHeight", {
+        configurable: true,
+        get: () => {
+          offsetHeightReads += 1;
+          return worldEl.dataset.lod === "mid" ? 56 : 320;
+        },
+      });
+    }
+
+    // Cycle mid -> full -> mid so `fullLodCardHeightsRef` captures real 320px Full-LOD heights
+    // while `cardHeightsRef` is subsequently updated to 56px in Mid LOD.
+    for (let i = 0; i < 8; i += 1) {
+      fireEvent.wheel(wsLayer, { deltaY: 100, ctrlKey: false, clientX: 500, clientY: 360 });
+    }
+    await waitFor(() => {
+      expect(worldEl.dataset.lod).toBe("mid");
+    });
+    for (let i = 0; i < 10; i += 1) {
+      fireEvent.wheel(wsLayer, { deltaY: -100, ctrlKey: false, clientX: 500, clientY: 360 });
+    }
+    await waitFor(() => {
+      expect(worldEl.dataset.lod).toBe("full");
+    });
+    for (let i = 0; i < 10; i += 1) {
+      fireEvent.wheel(wsLayer, { deltaY: 100, ctrlKey: false, clientX: 500, clientY: 360 });
+    }
+    await waitFor(() => {
+      expect(worldEl.dataset.lod).toBe("mid");
+    });
+
+    // Wait a moment for steady-state RAF frames in Mid LOD and assert ZERO per-frame offsetHeight reads
+    const readsAfterLodSettle = offsetHeightReads;
+    await new Promise((r) => setTimeout(r, 80));
+    expect(offsetHeightReads).toBe(readsAfterLodSettle);
+
+    // Create a new card via the dock create button while zoomed out in Mid LOD
+    const createBtn = document.querySelector<HTMLElement>("[data-dock-create-default]");
+    expect(createBtn).toBeTruthy();
+    fireEvent.click(createBtn as HTMLElement);
+
+    const allNodes = await waitFor(async () => {
+      const rows = (await storage.listEntities("nodes")).filter(
+        (n) => n.workspace_id === "ws-hub-0" && n.deleted_at === null,
+      );
+      expect(rows.length).toBeGreaterThan(initialCards.length);
+      return rows;
+    });
+
+    const initialIds = new Set(initialCards.map((c) => c.dataset.nodeId ?? ""));
+    const createdRow = allNodes.find((n) => !initialIds.has(n.id));
+    expect(createdRow).toBeDefined();
+    if (!createdRow) return;
+    const createdRect = {
+      x: createdRow.x,
+      y: createdRow.y,
+      w: createdRow.width,
+      h: 200,
+    };
+
+    // Must NOT overlap ANY pre-existing card when those cards expand back to 320px Full-LOD height!
+    for (const row of allNodes) {
+      if (row.id === createdRow.id) continue;
+      const existingRect = { x: row.x, y: row.y, w: row.width, h: 320 };
+      const overlapX =
+        createdRect.x < existingRect.x + existingRect.w &&
+        createdRect.x + createdRect.w > existingRect.x;
+      const overlapY =
+        createdRect.y < existingRect.y + existingRect.h &&
+        createdRect.y + createdRect.h > existingRect.y;
+      expect(overlapX && overlapY).toBe(false);
+    }
+  });
+
+  it("[R2 P1-3 & P2-3] noop horizontal wheel has zero side effects (no preventDefault, no zoom) and ctrl-pinch over scrollable panel still prevents browser zoom", async () => {
+    const storage = new MemoryStorage({ clientId: "v061-r2-p1-3-wheel" });
+    render(
+      <App initialWorkspaceId="ws-hub-0" storage={storage} fetchImpl={createOfflineFetch()} />,
+    );
+
+    const worldEl = await waitFor(() => {
+      const el = document.querySelector<HTMLElement>(".workspace-layer .world-container");
+      expect(el?.style.transform).toContain("scale(");
+      return el as HTMLElement;
+    });
+    const wsLayer = document.querySelector<HTMLElement>(".workspace-layer") as HTMLElement;
+    const before = parseWorldTransform(worldEl);
+
+    // Horizontal-dominant non-pinch trackpad swipe -> noop with defaultPrevented === false & unchanged zoom
+    const noopEvent = new WheelEvent("wheel", {
+      bubbles: true,
+      cancelable: true,
+      deltaX: 60,
+      deltaY: 10,
+      ctrlKey: false,
+      metaKey: false,
+      clientX: 400,
+      clientY: 300,
+    });
+    wsLayer.dispatchEvent(noopEvent);
+    expect(noopEvent.defaultPrevented).toBe(false);
+    await new Promise((r) => setTimeout(r, 30));
+    expect(parseWorldTransform(worldEl).zoom).toBeCloseTo(before.zoom, 4);
+
+    // P2-3: Trackpad pinch (ctrlKey: true) over a scrollable/editing card inside workspace-layer
+    // STILL calls preventDefault() so browser page zoom never triggers, while canvas zoom stays unchanged
+    const noteCard = document.querySelector<HTMLElement>('[data-node-id="D"]') as HTMLElement;
+    expect(noteCard).toBeTruthy();
+    fireEvent.doubleClick(noteCard);
+    await waitFor(() => {
+      expect(noteCard.classList.contains("is-editing")).toBe(true);
+    });
+    const pinchEditingEvent = new WheelEvent("wheel", {
+      bubbles: true,
+      cancelable: true,
+      deltaY: -20,
+      ctrlKey: true,
+      clientX: 300,
+      clientY: 260,
+    });
+    noteCard.dispatchEvent(pinchEditingEvent);
+    expect(pinchEditingEvent.defaultPrevented).toBe(true);
+    await new Promise((r) => setTimeout(r, 30));
+    expect(parseWorldTransform(worldEl).zoom).toBeCloseTo(before.zoom, 4);
+  });
+
+  it("[R2 P1-4] Space long-press does not flicker panel, Space+left-drag and middle-drag starting on a card pan without clicking/selecting card, and quick Space tap toggles panel", async () => {
+    const storage = new MemoryStorage({ clientId: "v061-r2-p1-4-space-pan" });
+    render(
+      <App initialWorkspaceId="ws-hub-0" storage={storage} fetchImpl={createOfflineFetch()} />,
+    );
+
+    const worldEl = await waitFor(() => {
+      const el = document.querySelector<HTMLElement>(".workspace-layer .world-container");
+      expect(el?.style.transform).toContain("scale(");
+      return el as HTMLElement;
+    });
+    const wsLayer = document.querySelector<HTMLElement>(".workspace-layer") as HTMLElement;
+    const cardA = document.querySelector<HTMLElement>('[data-node-id="A"]') as HTMLElement;
+    const cardD = document.querySelector<HTMLElement>('[data-node-id="D"]') as HTMLElement;
+    expect(cardA).toBeTruthy();
+    expect(cardD).toBeTruthy();
+
+    // Select card A so quick-tap Space has a selected card (and right panel opens for A)
+    fireEvent.pointerDown(cardA, { button: 0, pointerType: "mouse", pointerId: 1 });
+    fireEvent.pointerUp(cardA, { button: 0, pointerType: "mouse", pointerId: 1 });
+    fireEvent.click(cardA);
+    await waitFor(() => {
+      expect(
+        document
+          .querySelector<HTMLElement>('[data-unified-panel="true"]')
+          ?.getAttribute("data-panel-node-id"),
+      ).toBe("A");
+    });
+
+    // 1. Holding Space with repeated keydown events must NOT flicker or close the right panel
+    fireEvent.keyDown(window, { key: " ", code: "Space", repeat: false });
+    fireEvent.keyDown(window, { key: " ", code: "Space", repeat: true });
+    fireEvent.keyDown(window, { key: " ", code: "Space", repeat: true });
+    expect(
+      document
+        .querySelector<HTMLElement>('[data-unified-panel="true"]')
+        ?.getAttribute("data-panel-node-id"),
+    ).toBe("A");
+
+    // 2. Space + left-drag starting directly on card D pans the canvas without selecting/clicking card D
+    const beforeSpacePan = parseWorldTransform(worldEl);
+    fireEvent.pointerDown(cardD, {
+      pointerId: 2,
+      button: 0,
+      pointerType: "mouse",
+      clientX: 300,
+      clientY: 260,
+    });
+    fireEvent.pointerMove(wsLayer, {
+      pointerId: 2,
+      button: 0,
+      pointerType: "mouse",
+      clientX: 430,
+      clientY: 340,
+    });
+    fireEvent.pointerUp(wsLayer, {
+      pointerId: 2,
+      button: 0,
+      pointerType: "mouse",
+      clientX: 430,
+      clientY: 340,
+    });
+    fireEvent.click(cardD);
+    fireEvent.keyUp(window, { key: " ", code: "Space" });
+
+    await waitFor(() => {
+      const afterSpacePan = parseWorldTransform(worldEl);
+      expect(afterSpacePan.x).toBeGreaterThan(beforeSpacePan.x + 100);
+      expect(afterSpacePan.y).toBeGreaterThan(beforeSpacePan.y + 60);
+    });
+    // Panel stayed on card A (did NOT toggle closed on Space keyup, did NOT switch to card D!)
+    expect(
+      document
+        .querySelector<HTMLElement>('[data-unified-panel="true"]')
+        ?.getAttribute("data-panel-node-id"),
+    ).toBe("A");
+
+    // 3. Middle-click drag starting directly on card D pans the canvas without selecting/clicking card D
+    const beforeMidPan = parseWorldTransform(worldEl);
+    fireEvent.pointerDown(cardD, {
+      pointerId: 3,
+      button: 1,
+      pointerType: "mouse",
+      clientX: 350,
+      clientY: 300,
+    });
+    fireEvent.pointerMove(wsLayer, {
+      pointerId: 3,
+      button: 1,
+      pointerType: "mouse",
+      clientX: 220,
+      clientY: 220,
+    });
+    fireEvent.pointerUp(wsLayer, {
+      pointerId: 3,
+      button: 1,
+      pointerType: "mouse",
+      clientX: 220,
+      clientY: 220,
+    });
+    fireEvent.click(cardD);
+    await waitFor(() => {
+      const afterMidPan = parseWorldTransform(worldEl);
+      expect(afterMidPan.x).toBeLessThan(beforeMidPan.x - 100);
+      expect(afterMidPan.y).toBeLessThan(beforeMidPan.y - 60);
+    });
+    expect(
+      document
+        .querySelector<HTMLElement>('[data-unified-panel="true"]')
+        ?.getAttribute("data-panel-node-id"),
+    ).toBe("A");
+
+    // 4. Quick tap Space (keydown + keyup without drag) still toggles the right panel for selected card A
+    fireEvent.keyDown(window, { key: " ", code: "Space", repeat: false });
+    fireEvent.keyUp(window, { key: " ", code: "Space" });
+    await waitFor(() => {
+      expect(document.querySelector('[data-unified-panel="true"]')).toBeNull();
+    });
+
+    fireEvent.keyDown(window, { key: " ", code: "Space", repeat: false });
+    fireEvent.keyUp(window, { key: " ", code: "Space" });
+    await waitFor(() => {
+      expect(
+        document
+          .querySelector<HTMLElement>('[data-unified-panel="true"]')
+          ?.getAttribute("data-panel-node-id"),
+      ).toBe("A");
+    });
+  });
+
+  it("[R2 P2-4] keeps streaming placeholder caret inline inside clamped text container", () => {
+    const noop = vi.fn();
+    const streamingNote = createNoteNode({
+      id: "stream-note",
+      workspaceId: "ws-1",
+      title: "实时生成卡片",
+      content: "正在逐字输出的超长文本内容".repeat(20),
+      aiMeta: {
+        providerId: "demo",
+        model: "demo",
+        status: "streaming",
+        timestampLabel: "",
+        keyPoints: [],
+      },
+    });
+    const rendered = render(
+      <NoteCard
+        node={streamingNote}
+        selected={false}
+        dragging={false}
+        onSelect={noop}
+        onHoverChange={noop}
+        onFocusChange={noop}
+        onDragStart={noop}
+        onUpdateNote={noop}
+        onRegisterElement={noop}
+      />,
+    );
+    const placeholder = rendered.container.querySelector(".note__streaming-placeholder");
+    const inlineText = placeholder?.querySelector(".note__streaming-text");
+    const caret = inlineText?.querySelector(".card__caret");
+    expect(placeholder).toBeTruthy();
+    expect(inlineText).toBeTruthy();
+    expect(caret).toBeTruthy();
+    rendered.unmount();
   });
 });

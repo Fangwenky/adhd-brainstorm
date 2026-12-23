@@ -710,7 +710,7 @@ body.is-edge-linking .card > .card-quick-delete,
 
 .card__mid {
   position: relative;
-  padding: 10px 14px;
+  padding: 10px 24px 10px 14px;
   pointer-events: none;
   overflow: hidden;
 }
@@ -5387,6 +5387,7 @@ body.is-edge-linking .card > .card-quick-delete,
   align-items: center;
   gap: 6px;
   margin: 0;
+  padding-right: 16px;
   font: var(--title-weight) var(--fs-title) / 1.38 var(--font-reading);
   color: var(--ink-1);
   word-break: break-word;
@@ -5442,11 +5443,18 @@ body.is-edge-linking .card > .card-quick-delete,
 }
 
 .note__streaming-placeholder {
-  display: flex;
-  align-items: center;
-  gap: 4px;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 6;
+  overflow: hidden;
+  word-break: break-word;
+  overflow-wrap: anywhere;
   font: 400 var(--fs-points) / 1.6 var(--font-reading);
   color: var(--ink-3);
+}
+
+.note__streaming-text {
+  display: inline;
 }
 
 .note__stream-foot {
