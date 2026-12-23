@@ -1,0 +1,1287 @@
+import {
+  type CanvasEdge,
+  type CanvasNode,
+  type CanvasNodeKind,
+  DEFAULT_CARD_WIDTHS,
+} from "../schema/domain.js";
+import { deriveWorkspaceGroups } from "./groups.js";
+
+/** Default horizontal column gap (px) between parent and child columns. */
+export const AUTO_LAYOUT_COLUMN_GAP_PX = 80;
+
+/** Default minimum clearance (px) enforced between cards on both axes. */
+export const AUTO_LAYOUT_MIN_GAP_PX = 24;
+
+/** Default vertical gap (px) separating distinct workspace groups. */
+export const AUTO_LAYOUT_GROUP_GAP_PX = 96;
+
+/** Maximum iterations for bounded local 2-hop collision relaxation. */
+export const AUTO_LAYOUT_DEFAULT_RELAX_ITERATIONS = 8;
+
+/** Maximum downward/upward travel (px) within a column before shifting to the next column. */
+export const AUTO_LAYOUT_MAX_VERTICAL_TRAVEL_PX = 1400;
+
+/** Conservative fallback heights (px) by card kind when DOM dimensions are unavailable. */
+export const AUTO_LAYOUT_CONSERVATIVE_HEIGHTS: Readonly<Record<CanvasNodeKind, number>> = {
+  ai_branch: 260,
+  note: 200,
+  table: 240,
+  timeline_task: 240,
+};
+
+export interface LayoutPoint {
+  readonly x: number;
+  readonly y: number;
+}
+
+export interface NodeSizeInput {
+  readonly width: number;
+  readonly height: number;
+}
+
+export interface LayoutRect {
+  readonly id?: string;
+  readonly x: number;
+  readonly y: number;
+  readonly width: number;
+  readonly height: number;
+}
+
+export interface PlaceNewBrainstormNodeOptions {
+  readonly parentId: string | null;
+  readonly newNodeKind?: CanvasNodeKind;
+  readonly newNodeSize?: Partial<NodeSizeInput>;
+  readonly nodes: readonly CanvasNode[];
+  readonly edges: readonly CanvasEdge[];
+  readonly nodeSizes?: ReadonlyMap<string, NodeSizeInput>;
+  readonly pinnedNodeIds?: ReadonlySet<string>;
+  readonly viewportAnchor?: Readonly<LayoutPoint> | null;
+  readonly columnGap?: number;
+  readonly minGap?: number;
+  readonly groupGap?: number;
+  readonly maxVerticalTravel?: number;
+}
+
+export interface LayoutReparentedSubtreeOptions {
+  readonly nodeId: string;
+  readonly newParentId: string | null;
+  readonly nodes: readonly CanvasNode[];
+  readonly edges: readonly CanvasEdge[];
+  readonly nodeSizes?: ReadonlyMap<string, NodeSizeInput>;
+  readonly pinnedNodeIds?: ReadonlySet<string>;
+  readonly columnGap?: number;
+  readonly minGap?: number;
+  readonly groupGap?: number;
+  readonly maxRelaxIterations?: number;
+  readonly maxVerticalTravel?: number;
+}
+
+export interface LayoutDeltaResult {
+  readonly positions: ReadonlyMap<string, LayoutPoint>;
+  readonly previousPositions: ReadonlyMap<string, LayoutPoint>;
+  readonly movedNodeIds: readonly string[];
+}
+
+export interface OrganizeWorkspaceLayoutOptions {
+  readonly nodes: readonly CanvasNode[];
+  readonly edges: readonly CanvasEdge[];
+  readonly nodeSizes?: ReadonlyMap<string, NodeSizeInput>;
+  readonly pinnedNodeIds?: ReadonlySet<string>;
+  /** When true (default), pinned nodes stay at their exact (x, y) and unpinned nodes route around them. */
+  readonly respectPinned?: boolean;
+  readonly scope?: "workspace" | "group";
+  readonly rootNodeId?: string;
+  readonly columnGap?: number;
+  readonly siblingGap?: number;
+  readonly groupGap?: number;
+}
+
+function finiteOr(value: number | undefined | null, fallback: number): number {
+  return value !== undefined && value !== null && Number.isFinite(value) ? value : fallback;
+}
+
+function positiveFiniteOr(value: number | undefined | null, fallback: number): number {
+  return value !== undefined && value !== null && Number.isFinite(value) && value > 0
+    ? value
+    : fallback;
+}
+
+function compareNodesDeterministic(a: CanvasNode, b: CanvasNode): number {
+  if (a.createdAt !== b.createdAt) {
+    return a.createdAt - b.createdAt;
+  }
+  if (a.id < b.id) {
+    return -1;
+  }
+  if (a.id > b.id) {
+    return 1;
+  }
+  return 0;
+}
+
+/**
+ * Resolves effective width and height (px) for a node, preferring measured/cached `nodeSizes`,
+ * then persisted node dimensions, then conservative kind-based defaults.
+ */
+export function resolveLayoutNodeSize(
+  node: CanvasNode,
+  nodeSizes?: ReadonlyMap<string, NodeSizeInput>,
+): NodeSizeInput {
+  const override = nodeSizes?.get(node.id);
+  const defaultWidth = DEFAULT_CARD_WIDTHS[node.kind];
+  const defaultHeight = AUTO_LAYOUT_CONSERVATIVE_HEIGHTS[node.kind];
+  const width = positiveFiniteOr(override?.width, positiveFiniteOr(node.width, defaultWidth));
+  const height = positiveFiniteOr(override?.height, positiveFiniteOr(node.height, defaultHeight));
+  return { width, height };
+}
+
+/**
+ * Returns true if two axis-aligned rectangles overlap or come strictly closer than `minGap` px.
+ */
+export function layoutRectsCollide(
+  a: Readonly<LayoutRect>,
+  b: Readonly<LayoutRect>,
+  minGap = AUTO_LAYOUT_MIN_GAP_PX,
+): boolean {
+  const gap = Math.max(0, finiteOr(minGap, AUTO_LAYOUT_MIN_GAP_PX));
+  return (
+    a.x < b.x + b.width + gap &&
+    a.x + a.width + gap > b.x &&
+    a.y < b.y + b.height + gap &&
+    a.y + a.height + gap > b.y
+  );
+}
+
+/**
+ * Computes the Chebyshev separation gap between two rectangles.
+ * Negative values indicate overlap; values >= `minGap` indicate safe clearance.
+ */
+export function computeRectAxisGap(a: Readonly<LayoutRect>, b: Readonly<LayoutRect>): number {
+  const gapX = Math.max(b.x - (a.x + a.width), a.x - (b.x + b.width));
+  const gapY = Math.max(b.y - (a.y + a.height), a.y - (b.y + b.height));
+  return Math.max(gapX, gapY);
+}
+
+function collectActiveNodeRects(
+  nodes: readonly CanvasNode[],
+  nodeSizes?: ReadonlyMap<string, NodeSizeInput>,
+  excludeIds?: ReadonlySet<string>,
+): LayoutRect[] {
+  const rects: LayoutRect[] = [];
+  for (const node of nodes) {
+    if (node.deletedAt !== null) {
+      continue;
+    }
+    if (excludeIds?.has(node.id)) {
+      continue;
+    }
+    const size = resolveLayoutNodeSize(node, nodeSizes);
+    rects.push({
+      id: node.id,
+      x: finiteOr(node.x, 0),
+      y: finiteOr(node.y, 0),
+      width: size.width,
+      height: size.height,
+    });
+  }
+  return rects;
+}
+
+function findColumnFreeDown(
+  colX: number,
+  startY: number,
+  size: NodeSizeInput,
+  obstacles: readonly LayoutRect[],
+  minGap: number,
+  maxTravel: number,
+): number | null {
+  let y = startY;
+  for (let step = 0; step <= obstacles.length; step += 1) {
+    const candidate: LayoutRect = { x: colX, y, width: size.width, height: size.height };
+    let maxCollidingBottom = -Infinity;
+    for (const obs of obstacles) {
+      if (layoutRectsCollide(candidate, obs, minGap)) {
+        const bottom = obs.y + obs.height;
+        if (bottom > maxCollidingBottom) {
+          maxCollidingBottom = bottom;
+        }
+      }
+    }
+    if (maxCollidingBottom === -Infinity) {
+      return y;
+    }
+    const nextY = Math.ceil(maxCollidingBottom + minGap);
+    const steppedY = nextY > y ? nextY : y + 1;
+    if (steppedY - startY > maxTravel) {
+      return null;
+    }
+    y = steppedY;
+  }
+  return null;
+}
+
+function findColumnFreeUp(
+  colX: number,
+  startY: number,
+  size: NodeSizeInput,
+  obstacles: readonly LayoutRect[],
+  minGap: number,
+  maxTravel: number,
+): number | null {
+  let y = startY;
+  for (let step = 0; step <= obstacles.length; step += 1) {
+    const candidate: LayoutRect = { x: colX, y, width: size.width, height: size.height };
+    let minCollidingTop = Infinity;
+    for (const obs of obstacles) {
+      if (layoutRectsCollide(candidate, obs, minGap)) {
+        if (obs.y < minCollidingTop) {
+          minCollidingTop = obs.y;
+        }
+      }
+    }
+    if (minCollidingTop === Infinity) {
+      return y;
+    }
+    const nextY = Math.floor(minCollidingTop - minGap - size.height);
+    const steppedY = nextY < y ? nextY : y - 1;
+    if (startY - steppedY > maxTravel) {
+      return null;
+    }
+    y = steppedY;
+  }
+  return null;
+}
+
+function findBidirectionalCollisionFreePosition(
+  anchor: Readonly<LayoutPoint>,
+  size: NodeSizeInput,
+  obstacles: readonly LayoutRect[],
+  options: {
+    readonly minGap: number;
+    readonly columnGap: number;
+    readonly maxVerticalTravel: number;
+    readonly preferDirection: 1 | -1;
+    readonly allowUpward?: boolean;
+  },
+): LayoutPoint {
+  const startX = Math.round(finiteOr(anchor.x, 0));
+  const startY = Math.round(finiteOr(anchor.y, 0));
+  const minGap = Math.max(0, options.minGap);
+  const columnGap = Math.max(minGap, options.columnGap);
+  const maxTravel = Math.max(size.height + minGap, options.maxVerticalTravel);
+  const allowUpward = options.allowUpward ?? true;
+  const colStep = Math.ceil(size.width + columnGap);
+  const maxCols = Math.max(16, obstacles.length + 2);
+
+  for (let col = 0; col < maxCols; col += 1) {
+    const colX = startX + col * colStep;
+    const downY = findColumnFreeDown(colX, startY, size, obstacles, minGap, maxTravel);
+    const upY = allowUpward
+      ? findColumnFreeUp(colX, startY, size, obstacles, minGap, maxTravel)
+      : null;
+
+    if (downY !== null && upY !== null) {
+      const downDist = Math.abs(downY - startY);
+      const upDist = Math.abs(upY - startY);
+      if (downDist < upDist) {
+        return { x: colX, y: downY };
+      }
+      if (upDist < downDist) {
+        return { x: colX, y: upY };
+      }
+      return { x: colX, y: options.preferDirection >= 0 ? downY : upY };
+    }
+    if (downY !== null) {
+      return { x: colX, y: downY };
+    }
+    if (upY !== null) {
+      return { x: colX, y: upY };
+    }
+  }
+
+  let maxRight = startX;
+  for (const obs of obstacles) {
+    const right = obs.x + obs.width;
+    if (right > maxRight) {
+      maxRight = right;
+    }
+  }
+  return {
+    x: Math.ceil(Math.max(startX, maxRight + columnGap)),
+    y: startY,
+  };
+}
+
+function getActiveBranchChildIds(
+  parentId: string,
+  nodes: readonly CanvasNode[],
+  edges: readonly CanvasEdge[],
+  excludeNodeId?: string,
+): string[] {
+  const activeIds = new Set<string>();
+  for (const n of nodes) {
+    if (n.deletedAt === null) {
+      activeIds.add(n.id);
+    }
+  }
+  const childSet = new Set<string>();
+  for (const edge of edges) {
+    if (
+      edge.deletedAt === null &&
+      edge.kind === "branch" &&
+      edge.sourceNodeId === parentId &&
+      edge.targetNodeId !== parentId &&
+      edge.targetNodeId !== excludeNodeId &&
+      activeIds.has(edge.targetNodeId)
+    ) {
+      childSet.add(edge.targetNodeId);
+    }
+  }
+  for (const node of nodes) {
+    if (
+      node.deletedAt === null &&
+      node.parentId === parentId &&
+      node.id !== parentId &&
+      node.id !== excludeNodeId
+    ) {
+      childSet.add(node.id);
+    }
+  }
+  return Array.from(childSet);
+}
+
+/**
+ * Stable-anchor incremental placement for a newly added Brainstorm node.
+ *
+ * Invariants:
+ * - Existing nodes and `pinnedNodeIds` are NEVER moved (displacement strictly `0`).
+ * - With `parentId`: places in the column `columnGap` (80px) to the right of parent, fanning
+ *   vertically symmetrically around the parent's vertical center (`parent.y + parentHeight / 2`),
+ *   then resolves collisions with `minGap >= 24px` clearance.
+ * - Without `parentId`: places at `(0, 0)` (or `viewportAnchor`) when the workspace is empty,
+ *   or left-aligned `groupGap` (96px) below the existing bounding box with `>= 24px` clearance.
+ */
+export function placeNewBrainstormNode(options: PlaceNewBrainstormNodeOptions): LayoutPoint {
+  const kind: CanvasNodeKind = options.newNodeKind ?? "note";
+  const newSize: NodeSizeInput = {
+    width: positiveFiniteOr(options.newNodeSize?.width, DEFAULT_CARD_WIDTHS[kind]),
+    height: positiveFiniteOr(options.newNodeSize?.height, AUTO_LAYOUT_CONSERVATIVE_HEIGHTS[kind]),
+  };
+  const columnGap = Math.max(0, finiteOr(options.columnGap, AUTO_LAYOUT_COLUMN_GAP_PX));
+  const minGap = Math.max(0, finiteOr(options.minGap, AUTO_LAYOUT_MIN_GAP_PX));
+  const groupGap = Math.max(minGap, finiteOr(options.groupGap, AUTO_LAYOUT_GROUP_GAP_PX));
+  const maxVerticalTravel = Math.max(
+    newSize.height + minGap,
+    finiteOr(options.maxVerticalTravel, AUTO_LAYOUT_MAX_VERTICAL_TRAVEL_PX),
+  );
+
+  const obstacles = collectActiveNodeRects(options.nodes, options.nodeSizes);
+
+  // Parented branch placement
+  if (options.parentId !== null) {
+    const parent = options.nodes.find((n) => n.id === options.parentId && n.deletedAt === null);
+    if (parent) {
+      const parentSize = resolveLayoutNodeSize(parent, options.nodeSizes);
+      const parentX = finiteOr(parent.x, 0);
+      const parentY = finiteOr(parent.y, 0);
+      const parentCenterY = parentY + parentSize.height / 2;
+
+      const existingSiblings = getActiveBranchChildIds(parent.id, options.nodes, options.edges);
+      const siblingIndex = existingSiblings.length;
+      const ring = Math.ceil(siblingIndex / 2);
+      const preferDirection: 1 | -1 = siblingIndex % 2 === 1 ? 1 : -1;
+      const verticalStep = newSize.height + minGap;
+      const idealY =
+        siblingIndex === 0
+          ? Math.round(parentCenterY - newSize.height / 2)
+          : Math.round(parentCenterY - newSize.height / 2 + preferDirection * ring * verticalStep);
+      const idealX = Math.round(parentX + parentSize.width + columnGap);
+
+      return findBidirectionalCollisionFreePosition({ x: idealX, y: idealY }, newSize, obstacles, {
+        minGap,
+        columnGap,
+        maxVerticalTravel,
+        preferDirection,
+        allowUpward: true,
+      });
+    }
+  }
+
+  // Root / parentless placement
+  if (obstacles.length === 0) {
+    if (
+      options.viewportAnchor &&
+      Number.isFinite(options.viewportAnchor.x) &&
+      Number.isFinite(options.viewportAnchor.y)
+    ) {
+      return {
+        x: Math.round(options.viewportAnchor.x),
+        y: Math.round(options.viewportAnchor.y),
+      };
+    }
+    return { x: 0, y: 0 };
+  }
+
+  let minX = Infinity;
+  let maxBottom = -Infinity;
+  for (const obs of obstacles) {
+    if (obs.x < minX) {
+      minX = obs.x;
+    }
+    const bottom = obs.y + obs.height;
+    if (bottom > maxBottom) {
+      maxBottom = bottom;
+    }
+  }
+
+  const rootAnchor: LayoutPoint = {
+    x: Math.round(minX),
+    y: Math.ceil(maxBottom + groupGap),
+  };
+
+  return findBidirectionalCollisionFreePosition(rootAnchor, newSize, obstacles, {
+    minGap,
+    columnGap,
+    maxVerticalTravel,
+    preferDirection: 1,
+    allowUpward: false,
+  });
+}
+
+function collectBranchSubtreeNodeIds(
+  rootId: string,
+  nodes: readonly CanvasNode[],
+  edges: readonly CanvasEdge[],
+): string[] {
+  const activeById = new Map<string, CanvasNode>();
+  for (const node of nodes) {
+    if (node.deletedAt === null) {
+      activeById.set(node.id, node);
+    }
+  }
+  if (!activeById.has(rootId)) {
+    return [];
+  }
+
+  const childrenByParent = new Map<string, Set<string>>();
+  for (const edge of edges) {
+    if (
+      edge.deletedAt === null &&
+      edge.kind === "branch" &&
+      activeById.has(edge.sourceNodeId) &&
+      activeById.has(edge.targetNodeId)
+    ) {
+      let set = childrenByParent.get(edge.sourceNodeId);
+      if (!set) {
+        set = new Set<string>();
+        childrenByParent.set(edge.sourceNodeId, set);
+      }
+      set.add(edge.targetNodeId);
+    }
+  }
+  for (const node of activeById.values()) {
+    if (node.parentId !== null && activeById.has(node.parentId)) {
+      let set = childrenByParent.get(node.parentId);
+      if (!set) {
+        set = new Set<string>();
+        childrenByParent.set(node.parentId, set);
+      }
+      set.add(node.id);
+    }
+  }
+
+  const visited = new Set<string>([rootId]);
+  const ordered: string[] = [rootId];
+  let head = 0;
+  while (head < ordered.length) {
+    const currentId = ordered[head];
+    head += 1;
+    if (!currentId) {
+      break;
+    }
+    const children = childrenByParent.get(currentId);
+    if (!children) {
+      continue;
+    }
+    const sortedChildren = Array.from(children)
+      .map((id) => activeById.get(id))
+      .filter((n): n is CanvasNode => n !== undefined)
+      .sort(compareNodesDeterministic);
+    for (const child of sortedChildren) {
+      if (!visited.has(child.id)) {
+        visited.add(child.id);
+        ordered.push(child.id);
+      }
+    }
+  }
+  return ordered;
+}
+
+interface SubtreeMemberRel {
+  readonly id: string;
+  readonly relX: number;
+  readonly relY: number;
+  readonly width: number;
+  readonly height: number;
+  readonly origX: number;
+  readonly origY: number;
+}
+
+function subtreeCollidesWithObstacles(
+  rootX: number,
+  rootY: number,
+  members: readonly SubtreeMemberRel[],
+  obstacles: readonly LayoutRect[],
+  minGap: number,
+): boolean {
+  for (const member of members) {
+    const rect: LayoutRect = {
+      id: member.id,
+      x: Math.round(rootX + member.relX),
+      y: Math.round(rootY + member.relY),
+      width: member.width,
+      height: member.height,
+    };
+    for (const obs of obstacles) {
+      if (layoutRectsCollide(rect, obs, minGap)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function findRigidSubtreeAnchor(
+  anchor: Readonly<LayoutPoint>,
+  members: readonly SubtreeMemberRel[],
+  obstacles: readonly LayoutRect[],
+  options: {
+    readonly minGap: number;
+    readonly columnGap: number;
+    readonly maxVerticalTravel: number;
+    readonly preferDirection: 1 | -1;
+    readonly allowUpward: boolean;
+  },
+): LayoutPoint {
+  let relMinX = Infinity;
+  let relMaxX = -Infinity;
+  let relMinY = Infinity;
+  let relMaxY = -Infinity;
+  for (const m of members) {
+    relMinX = Math.min(relMinX, m.relX);
+    relMaxX = Math.max(relMaxX, m.relX + m.width);
+    relMinY = Math.min(relMinY, m.relY);
+    relMaxY = Math.max(relMaxY, m.relY + m.height);
+  }
+  const boxWidth = Math.max(1, relMaxX - relMinX);
+  const boxHeight = Math.max(1, relMaxY - relMinY);
+  const startX = Math.round(anchor.x);
+  const startY = Math.round(anchor.y);
+  const minGap = Math.max(0, options.minGap);
+  const columnGap = Math.max(minGap, options.columnGap);
+  const colStep = Math.ceil(boxWidth + columnGap);
+  const maxTravel = Math.max(boxHeight + minGap, options.maxVerticalTravel);
+  const maxCols = Math.max(16, obstacles.length + 2);
+
+  const scanDown = (colX: number, colObstacles: readonly LayoutRect[]): number | null => {
+    let y = startY;
+    const maxSteps = colObstacles.length * Math.max(1, members.length);
+    for (let step = 0; step <= maxSteps; step += 1) {
+      let maxPush = 0;
+      for (const m of members) {
+        const rx = Math.round(colX + m.relX);
+        const ry = Math.round(y + m.relY);
+        const rect: LayoutRect = {
+          x: rx,
+          y: ry,
+          width: m.width,
+          height: m.height,
+        };
+        for (const obs of colObstacles) {
+          if (layoutRectsCollide(rect, obs, minGap)) {
+            const needed = Math.ceil(obs.y + obs.height + minGap - ry);
+            if (needed > maxPush) {
+              maxPush = needed;
+            }
+          }
+        }
+      }
+      if (maxPush === 0) {
+        return y;
+      }
+      const nextY = y + Math.max(1, maxPush);
+      if (nextY - startY > maxTravel) {
+        return null;
+      }
+      y = nextY;
+    }
+    return null;
+  };
+
+  const scanUp = (colX: number, colObstacles: readonly LayoutRect[]): number | null => {
+    let y = startY;
+    const maxSteps = colObstacles.length * Math.max(1, members.length);
+    for (let step = 0; step <= maxSteps; step += 1) {
+      let maxPull = 0;
+      for (const m of members) {
+        const rx = Math.round(colX + m.relX);
+        const ry = Math.round(y + m.relY);
+        const rect: LayoutRect = {
+          x: rx,
+          y: ry,
+          width: m.width,
+          height: m.height,
+        };
+        for (const obs of colObstacles) {
+          if (layoutRectsCollide(rect, obs, minGap)) {
+            const needed = Math.ceil(ry + m.height + minGap - obs.y);
+            if (needed > maxPull) {
+              maxPull = needed;
+            }
+          }
+        }
+      }
+      if (maxPull === 0) {
+        return y;
+      }
+      const nextY = y - Math.max(1, maxPull);
+      if (startY - nextY > maxTravel) {
+        return null;
+      }
+      y = nextY;
+    }
+    return null;
+  };
+
+  for (let col = 0; col < maxCols; col += 1) {
+    const colX = startX + col * colStep;
+    const colMinX = Math.floor(colX + relMinX);
+    const colMaxX = Math.ceil(colX + relMaxX);
+    const colObstacles = obstacles.filter(
+      (obs) => obs.x < colMaxX + minGap && obs.x + obs.width + minGap > colMinX,
+    );
+    if (
+      colObstacles.length === 0 ||
+      !subtreeCollidesWithObstacles(colX, startY, members, colObstacles, minGap)
+    ) {
+      return { x: colX, y: startY };
+    }
+    const downY = scanDown(colX, colObstacles);
+    const upY = options.allowUpward ? scanUp(colX, colObstacles) : null;
+    if (downY !== null && upY !== null) {
+      const dDown = Math.abs(downY - startY);
+      const dUp = Math.abs(upY - startY);
+      if (dDown < dUp) {
+        return { x: colX, y: downY };
+      }
+      if (dUp < dDown) {
+        return { x: colX, y: upY };
+      }
+      return { x: colX, y: options.preferDirection >= 0 ? downY : upY };
+    }
+    if (downY !== null) {
+      return { x: colX, y: downY };
+    }
+    if (upY !== null) {
+      return { x: colX, y: upY };
+    }
+  }
+
+  let maxRight = startX;
+  for (const obs of obstacles) {
+    maxRight = Math.max(maxRight, obs.x + obs.width);
+  }
+  return {
+    x: Math.ceil(Math.max(startX, maxRight + columnGap - relMinX)),
+    y: startY,
+  };
+}
+
+/**
+ * Relocates a reparented subtree anchored at `nodeId` cleanly to the right of `newParentId`
+ * (or to a new root slot when `newParentId === null`).
+ *
+ * Invariants:
+ * - Preserves internal relative `(dx, dy)` geometry of the moved subtree.
+ * - Stationary unrelated nodes and `pinnedNodeIds` have strictly `0` displacement.
+ * - Enforces `>= minGap` (24px) separation with bounded local 2-hop relaxation (`<= 8` iterations).
+ * - Returns exact `positions` and `previousPositions` maps for animation and atomic undo snapshots.
+ */
+export function layoutReparentedSubtree(
+  options: LayoutReparentedSubtreeOptions,
+): LayoutDeltaResult {
+  const emptyResult: LayoutDeltaResult = {
+    positions: new Map(),
+    previousPositions: new Map(),
+    movedNodeIds: [],
+  };
+
+  const pinned = options.pinnedNodeIds ?? new Set<string>();
+  if (pinned.has(options.nodeId)) {
+    return emptyResult;
+  }
+
+  const activeById = new Map<string, CanvasNode>();
+  for (const node of options.nodes) {
+    if (node.deletedAt === null) {
+      activeById.set(node.id, node);
+    }
+  }
+  const rootNode = activeById.get(options.nodeId);
+  if (!rootNode) {
+    return emptyResult;
+  }
+
+  const rawSubtreeIds = collectBranchSubtreeNodeIds(options.nodeId, options.nodes, options.edges);
+  const rawSubtreeSet = new Set(rawSubtreeIds);
+  const newParent = options.newParentId !== null ? activeById.get(options.newParentId) : undefined;
+  if (options.newParentId !== null && (!newParent || rawSubtreeSet.has(newParent.id))) {
+    return emptyResult;
+  }
+
+  const movableIds = rawSubtreeIds.filter((id) => !pinned.has(id));
+  if (movableIds.length === 0) {
+    return emptyResult;
+  }
+
+  const movableSet = new Set(movableIds);
+  const columnGap = Math.max(0, finiteOr(options.columnGap, AUTO_LAYOUT_COLUMN_GAP_PX));
+  const minGap = Math.max(0, finiteOr(options.minGap, AUTO_LAYOUT_MIN_GAP_PX));
+  const groupGap = Math.max(minGap, finiteOr(options.groupGap, AUTO_LAYOUT_GROUP_GAP_PX));
+  const maxRelaxIterations = Math.max(
+    0,
+    Math.floor(finiteOr(options.maxRelaxIterations, AUTO_LAYOUT_DEFAULT_RELAX_ITERATIONS)),
+  );
+
+  const rootOrigX = finiteOr(rootNode.x, 0);
+  const rootOrigY = finiteOr(rootNode.y, 0);
+  const rootSize = resolveLayoutNodeSize(rootNode, options.nodeSizes);
+
+  const members: SubtreeMemberRel[] = [];
+  let relMinX = Infinity;
+  let relMinY = Infinity;
+  for (const id of movableIds) {
+    const node = activeById.get(id);
+    if (!node) {
+      continue;
+    }
+    const size = resolveLayoutNodeSize(node, options.nodeSizes);
+    const ox = finiteOr(node.x, 0);
+    const oy = finiteOr(node.y, 0);
+    const relX = ox - rootOrigX;
+    const relY = oy - rootOrigY;
+    relMinX = Math.min(relMinX, relX);
+    relMinY = Math.min(relMinY, relY);
+    members.push({
+      id,
+      relX,
+      relY,
+      width: size.width,
+      height: size.height,
+      origX: ox,
+      origY: oy,
+    });
+  }
+
+  const stationaryObstacles = collectActiveNodeRects(options.nodes, options.nodeSizes, movableSet);
+
+  let desiredRootAnchor: LayoutPoint;
+  let preferDirection: 1 | -1 = 1;
+  let allowUpward = true;
+
+  if (newParent) {
+    const parentSize = resolveLayoutNodeSize(newParent, options.nodeSizes);
+    const parentX = finiteOr(newParent.x, 0);
+    const parentY = finiteOr(newParent.y, 0);
+    const parentCenterY = parentY + parentSize.height / 2;
+
+    const existingSiblings = getActiveBranchChildIds(
+      newParent.id,
+      options.nodes,
+      options.edges,
+      options.nodeId,
+    );
+    const siblingIndex = existingSiblings.length;
+    const ring = Math.ceil(siblingIndex / 2);
+    preferDirection = siblingIndex % 2 === 1 ? 1 : -1;
+    const step = rootSize.height + minGap;
+
+    const idealX = Math.round(parentX + parentSize.width + columnGap - Math.min(0, relMinX));
+    const idealY =
+      siblingIndex === 0
+        ? Math.round(parentCenterY - rootSize.height / 2)
+        : Math.round(parentCenterY - rootSize.height / 2 + preferDirection * ring * step);
+    desiredRootAnchor = { x: idealX, y: idealY };
+  } else {
+    allowUpward = false;
+    if (stationaryObstacles.length === 0) {
+      desiredRootAnchor = { x: Math.round(-relMinX), y: Math.round(-relMinY) };
+    } else {
+      let minX = Infinity;
+      let maxBottom = -Infinity;
+      for (const obs of stationaryObstacles) {
+        minX = Math.min(minX, obs.x);
+        maxBottom = Math.max(maxBottom, obs.y + obs.height);
+      }
+      desiredRootAnchor = {
+        x: Math.round(minX - relMinX),
+        y: Math.ceil(maxBottom + groupGap - relMinY),
+      };
+    }
+  }
+
+  const maxVerticalTravel = Math.max(
+    rootSize.height + minGap,
+    finiteOr(options.maxVerticalTravel, AUTO_LAYOUT_MAX_VERTICAL_TRAVEL_PX),
+  );
+
+  const placedAnchor = findRigidSubtreeAnchor(desiredRootAnchor, members, stationaryObstacles, {
+    minGap,
+    columnGap,
+    maxVerticalTravel,
+    preferDirection,
+    allowUpward,
+  });
+
+  // Working coordinates for movable subtree nodes (initialized by exact rigid translation).
+  const working = members.map((m) => ({
+    id: m.id,
+    x: Math.round(placedAnchor.x + m.relX),
+    y: Math.round(placedAnchor.y + m.relY),
+    width: m.width,
+    height: m.height,
+    origX: m.origX,
+    origY: m.origY,
+  }));
+
+  // Re-verify rounded coordinates against stationary obstacles so sub-pixel rounding never intrudes into minGap.
+  const verifyAgainstStationaryObstacles = (): void => {
+    const placedInSubtree: LayoutRect[] = [];
+    for (const item of working) {
+      const combinedObstacles = [...stationaryObstacles, ...placedInSubtree];
+      const collides = combinedObstacles.some((obs) => layoutRectsCollide(item, obs, minGap));
+      if (collides) {
+        const safePos = findBidirectionalCollisionFreePosition(
+          { x: item.x, y: item.y },
+          { width: item.width, height: item.height },
+          combinedObstacles,
+          {
+            minGap,
+            columnGap,
+            maxVerticalTravel,
+            preferDirection: 1,
+            allowUpward: false,
+          },
+        );
+        item.x = safePos.x;
+        item.y = safePos.y;
+      }
+      placedInSubtree.push({
+        id: item.id,
+        x: item.x,
+        y: item.y,
+        width: item.width,
+        height: item.height,
+      });
+    }
+  };
+
+  // Bounded local 2-hop collision relaxation ONLY among movable subtree nodes (never touching stationary/pinned nodes).
+  for (let iter = 0; iter < maxRelaxIterations; iter += 1) {
+    let anyAdjusted = false;
+    for (let i = 0; i < working.length; i += 1) {
+      const a = working[i];
+      if (!a) continue;
+      for (let j = i + 1; j < working.length; j += 1) {
+        const b = working[j];
+        if (!b) continue;
+        if (!layoutRectsCollide(a, b, minGap)) {
+          continue;
+        }
+        const pushDown = Math.ceil(a.y + a.height + minGap - b.y);
+        const pushRight = Math.ceil(a.x + a.width + minGap - b.x);
+        if (pushDown <= pushRight && pushDown > 0) {
+          b.y += pushDown;
+        } else if (pushRight > 0) {
+          b.x += pushRight;
+        } else {
+          b.y = Math.ceil(a.y + a.height + minGap);
+        }
+        anyAdjusted = true;
+      }
+    }
+
+    // Re-verify each relaxed movable node against stationary obstacles so zero overlap is ever introduced.
+    if (anyAdjusted) {
+      verifyAgainstStationaryObstacles();
+    } else {
+      break;
+    }
+  }
+
+  // Final post-rounding safety check against stationary obstacles even when internal relaxation did not run.
+  if (
+    working.some((item) => stationaryObstacles.some((obs) => layoutRectsCollide(item, obs, minGap)))
+  ) {
+    verifyAgainstStationaryObstacles();
+  }
+
+  const positions = new Map<string, LayoutPoint>();
+  const previousPositions = new Map<string, LayoutPoint>();
+  const movedNodeIds: string[] = [];
+
+  for (const item of working) {
+    if (item.x !== item.origX || item.y !== item.origY) {
+      positions.set(item.id, { x: item.x, y: item.y });
+      previousPositions.set(item.id, { x: item.origX, y: item.origY });
+      movedNodeIds.push(item.id);
+    }
+  }
+
+  return { positions, previousPositions, movedNodeIds };
+}
+
+interface TreeLayoutNode {
+  readonly id: string;
+  readonly node: CanvasNode;
+  readonly width: number;
+  readonly height: number;
+  readonly depth: number;
+  readonly children: TreeLayoutNode[];
+  subtreeHeight: number;
+  idealX: number;
+  idealY: number;
+}
+
+/**
+ * Computes a clean left-to-right layered tree layout per group (via `deriveWorkspaceGroups`),
+ * respecting `pinnedNodeIds` (default `respectPinned = true`), `columnGap = 80px`,
+ * `siblingGap = 24px`, and `groupGap = 96px`.
+ *
+ * Returns `{ positions, previousPositions, movedNodeIds }` so a single atomic `⌘Z` restores
+ * 100% of moved nodes to their exact prior coordinates.
+ */
+export function organizeWorkspaceLayout(
+  options: OrganizeWorkspaceLayoutOptions,
+): LayoutDeltaResult {
+  const columnGap = Math.max(0, finiteOr(options.columnGap, AUTO_LAYOUT_COLUMN_GAP_PX));
+  const siblingGap = Math.max(0, finiteOr(options.siblingGap, AUTO_LAYOUT_MIN_GAP_PX));
+  const groupGap = Math.max(siblingGap, finiteOr(options.groupGap, AUTO_LAYOUT_GROUP_GAP_PX));
+  const respectPinned = options.respectPinned ?? true;
+  const pinned = respectPinned ? (options.pinnedNodeIds ?? new Set<string>()) : new Set<string>();
+  const scope = options.scope ?? "workspace";
+
+  const activeNodes = options.nodes.filter((n) => n.deletedAt === null);
+  if (activeNodes.length === 0) {
+    return { positions: new Map(), previousPositions: new Map(), movedNodeIds: [] };
+  }
+
+  const activeById = new Map<string, CanvasNode>();
+  for (const node of activeNodes) {
+    activeById.set(node.id, node);
+  }
+
+  const derived = deriveWorkspaceGroups({ nodes: options.nodes, edges: options.edges });
+  let targetGroups = derived.groups;
+  if (scope === "group") {
+    const trimmedRootId = options.rootNodeId?.trim();
+    if (!trimmedRootId || !activeById.has(trimmedRootId)) {
+      return { positions: new Map(), previousPositions: new Map(), movedNodeIds: [] };
+    }
+    const key = derived.groupKeyByNodeId.get(trimmedRootId);
+    targetGroups = key !== undefined ? derived.groups.filter((g) => g.groupKey === key) : [];
+  }
+
+  if (targetGroups.length === 0) {
+    return { positions: new Map(), previousPositions: new Map(), movedNodeIds: [] };
+  }
+
+  const targetMemberIds = new Set<string>();
+  for (const group of targetGroups) {
+    for (const memberId of group.memberIds) {
+      targetMemberIds.add(memberId);
+    }
+  }
+
+  // Stationary rects: all active nodes NOT being organized + all pinned nodes inside target groups.
+  const placedRects: LayoutRect[] = [];
+  for (const node of activeNodes) {
+    if (!targetMemberIds.has(node.id) || pinned.has(node.id)) {
+      const size = resolveLayoutNodeSize(node, options.nodeSizes);
+      placedRects.push({
+        id: node.id,
+        x: finiteOr(node.x, 0),
+        y: finiteOr(node.y, 0),
+        width: size.width,
+        height: size.height,
+      });
+    }
+  }
+
+  // Build active branch adjacency once.
+  const branchChildren = new Map<string, string[]>();
+  const undirectedNeighbors = new Map<string, string[]>();
+  for (const node of activeNodes) {
+    branchChildren.set(node.id, []);
+    undirectedNeighbors.set(node.id, []);
+  }
+  for (const edge of options.edges) {
+    if (
+      edge.deletedAt !== null ||
+      !activeById.has(edge.sourceNodeId) ||
+      !activeById.has(edge.targetNodeId) ||
+      edge.sourceNodeId === edge.targetNodeId
+    ) {
+      continue;
+    }
+    if (edge.kind === "branch") {
+      branchChildren.get(edge.sourceNodeId)?.push(edge.targetNodeId);
+    }
+    undirectedNeighbors.get(edge.sourceNodeId)?.push(edge.targetNodeId);
+    undirectedNeighbors.get(edge.targetNodeId)?.push(edge.sourceNodeId);
+  }
+  for (const node of activeNodes) {
+    if (node.parentId !== null && activeById.has(node.parentId) && node.parentId !== node.id) {
+      const list = branchChildren.get(node.parentId);
+      if (list && !list.includes(node.id)) {
+        list.push(node.id);
+      }
+    }
+  }
+
+  // Determine layout origin X/Y cleanly.
+  let originX = 0;
+  let nextGroupTopY = 0;
+  if (scope === "group" && targetGroups.length === 1) {
+    const anchor = activeById.get(targetGroups[0]?.anchorNodeId ?? "");
+    originX = Math.round(finiteOr(anchor?.x, 0));
+    nextGroupTopY = Math.round(finiteOr(anchor?.y, 0));
+  }
+
+  const finalCoords = new Map<string, LayoutPoint>();
+
+  for (const group of targetGroups) {
+    const memberSet = new Set(group.memberIds);
+    const anchorNode = activeById.get(group.anchorNodeId);
+    if (!anchorNode) {
+      continue;
+    }
+
+    // Build deterministic spanning tree rooted at anchorNode using directed branch edges first.
+    const childrenMap = new Map<string, string[]>();
+    for (const id of group.memberIds) {
+      childrenMap.set(id, []);
+    }
+    const visited = new Set<string>([anchorNode.id]);
+    const bfsQueue: string[] = [anchorNode.id];
+    let head = 0;
+
+    while (head < bfsQueue.length) {
+      const currentId = bfsQueue[head];
+      head += 1;
+      if (!currentId) break;
+      const rawChildren = (branchChildren.get(currentId) ?? [])
+        .filter((cid) => memberSet.has(cid) && !visited.has(cid))
+        .map((cid) => activeById.get(cid))
+        .filter((n): n is CanvasNode => n !== undefined)
+        .sort(compareNodesDeterministic);
+      for (const child of rawChildren) {
+        if (!visited.has(child.id)) {
+          visited.add(child.id);
+          childrenMap.get(currentId)?.push(child.id);
+          bfsQueue.push(child.id);
+        }
+      }
+    }
+
+    // Attach any remaining group members (connected via cross_link or reverse branch) deterministically.
+    const unvisited = group.memberIds
+      .filter((id) => !visited.has(id))
+      .map((id) => activeById.get(id))
+      .filter((n): n is CanvasNode => n !== undefined)
+      .sort(compareNodesDeterministic);
+
+    for (const orphan of unvisited) {
+      if (visited.has(orphan.id)) continue;
+      const neighbors = (undirectedNeighbors.get(orphan.id) ?? []).filter((nid) =>
+        visited.has(nid),
+      );
+      const attachParent = neighbors[0] ?? anchorNode.id;
+      visited.add(orphan.id);
+      childrenMap.get(attachParent)?.push(orphan.id);
+      // Also pull any directed branch descendants of this orphan under it.
+      const subQueue: string[] = [orphan.id];
+      let subHead = 0;
+      while (subHead < subQueue.length) {
+        const cur = subQueue[subHead];
+        subHead += 1;
+        if (!cur) break;
+        const subChildren = (branchChildren.get(cur) ?? [])
+          .filter((cid) => memberSet.has(cid) && !visited.has(cid))
+          .map((cid) => activeById.get(cid))
+          .filter((n): n is CanvasNode => n !== undefined)
+          .sort(compareNodesDeterministic);
+        for (const sc of subChildren) {
+          if (!visited.has(sc.id)) {
+            visited.add(sc.id);
+            childrenMap.get(cur)?.push(sc.id);
+            subQueue.push(sc.id);
+          }
+        }
+      }
+    }
+
+    // Construct TreeLayoutNode hierarchy & compute max column widths per depth.
+    const colMaxWidth = new Map<number, number>();
+    const allTreeNodes: TreeLayoutNode[] = [];
+
+    const buildTree = (id: string, depth: number): TreeLayoutNode => {
+      const node = activeById.get(id) as CanvasNode;
+      const size = resolveLayoutNodeSize(node, options.nodeSizes);
+      colMaxWidth.set(depth, Math.max(colMaxWidth.get(depth) ?? 0, size.width));
+      const childIds = childrenMap.get(id) ?? [];
+      const children = childIds.map((cid) => buildTree(cid, depth + 1));
+      const tNode: TreeLayoutNode = {
+        id,
+        node,
+        width: size.width,
+        height: size.height,
+        depth,
+        children,
+        subtreeHeight: size.height,
+        idealX: 0,
+        idealY: 0,
+      };
+      allTreeNodes.push(tNode);
+      return tNode;
+    };
+
+    const rootTree = buildTree(anchorNode.id, 0);
+
+    // Compute X offset for each depth column.
+    const maxDepth = Math.max(0, ...colMaxWidth.keys());
+    const colX = new Map<number, number>();
+    let runningX = originX;
+    for (let d = 0; d <= maxDepth; d += 1) {
+      colX.set(d, Math.round(runningX));
+      runningX += (colMaxWidth.get(d) ?? 0) + columnGap;
+    }
+
+    // Bottom-up subtree height calculation.
+    const computeHeights = (tNode: TreeLayoutNode): number => {
+      if (tNode.children.length === 0) {
+        tNode.subtreeHeight = tNode.height;
+        return tNode.subtreeHeight;
+      }
+      let childrenTotal = 0;
+      for (let i = 0; i < tNode.children.length; i += 1) {
+        const child = tNode.children[i];
+        if (!child) continue;
+        childrenTotal += computeHeights(child);
+        if (i > 0) {
+          childrenTotal += siblingGap;
+        }
+      }
+      tNode.subtreeHeight = Math.max(tNode.height, childrenTotal);
+      return tNode.subtreeHeight;
+    };
+    computeHeights(rootTree);
+
+    // Top-down Y assignment centered within subtree spans.
+    const assignIdealPositions = (tNode: TreeLayoutNode, spanTop: number): void => {
+      tNode.idealX = colX.get(tNode.depth) ?? originX;
+      tNode.idealY = Math.round(spanTop + (tNode.subtreeHeight - tNode.height) / 2);
+
+      if (tNode.children.length === 0) {
+        return;
+      }
+      let childrenTotal = 0;
+      for (let i = 0; i < tNode.children.length; i += 1) {
+        const child = tNode.children[i];
+        if (!child) continue;
+        childrenTotal += child.subtreeHeight;
+        if (i > 0) {
+          childrenTotal += siblingGap;
+        }
+      }
+      let cursorY = spanTop + (tNode.subtreeHeight - childrenTotal) / 2;
+      for (const child of tNode.children) {
+        assignIdealPositions(child, cursorY);
+        cursorY += child.subtreeHeight + siblingGap;
+      }
+    };
+    const groupSpanTop =
+      scope === "group" && targetGroups.length === 1
+        ? Math.round(finiteOr(anchorNode.y, 0)) - (rootTree.subtreeHeight - rootTree.height) / 2
+        : nextGroupTopY;
+    assignIdealPositions(rootTree, groupSpanTop);
+
+    // Place unpinned nodes in deterministic (depth ASC, idealY ASC, id ASC) order, routing around pinned & placed rects.
+    const placementOrder = [...allTreeNodes].sort(
+      (a, b) =>
+        a.depth - b.depth || a.idealY - b.idealY || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0),
+    );
+
+    let groupMaxBottom = groupSpanTop + rootTree.subtreeHeight;
+
+    for (const item of placementOrder) {
+      if (pinned.has(item.id)) {
+        const py = finiteOr(item.node.y, 0);
+        groupMaxBottom = Math.max(groupMaxBottom, py + item.height);
+        continue;
+      }
+      const candidate: LayoutRect = {
+        id: item.id,
+        x: item.idealX,
+        y: item.idealY,
+        width: item.width,
+        height: item.height,
+      };
+      const collides = placedRects.some((obs) => layoutRectsCollide(candidate, obs, siblingGap));
+      let chosen: LayoutPoint = { x: item.idealX, y: item.idealY };
+      if (collides) {
+        chosen = findBidirectionalCollisionFreePosition(
+          chosen,
+          { width: item.width, height: item.height },
+          placedRects,
+          {
+            minGap: siblingGap,
+            columnGap,
+            maxVerticalTravel: AUTO_LAYOUT_MAX_VERTICAL_TRAVEL_PX,
+            preferDirection: 1,
+            allowUpward: false,
+          },
+        );
+      }
+      finalCoords.set(item.id, chosen);
+      placedRects.push({
+        id: item.id,
+        x: chosen.x,
+        y: chosen.y,
+        width: item.width,
+        height: item.height,
+      });
+      groupMaxBottom = Math.max(groupMaxBottom, chosen.y + item.height);
+    }
+
+    nextGroupTopY = Math.ceil(groupMaxBottom + groupGap);
+  }
+
+  const positions = new Map<string, LayoutPoint>();
+  const previousPositions = new Map<string, LayoutPoint>();
+  const movedNodeIds: string[] = [];
+
+  for (const [id, nextPos] of finalCoords.entries()) {
+    const node = activeById.get(id);
+    if (!node) continue;
+    const origX = finiteOr(node.x, 0);
+    const origY = finiteOr(node.y, 0);
+    if (nextPos.x !== origX || nextPos.y !== origY) {
+      positions.set(id, nextPos);
+      previousPositions.set(id, { x: origX, y: origY });
+      movedNodeIds.push(id);
+    }
+  }
+
+  return { positions, previousPositions, movedNodeIds };
+}

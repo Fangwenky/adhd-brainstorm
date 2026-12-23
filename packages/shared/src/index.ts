@@ -5,6 +5,27 @@ export {
   SYNC_PROTOCOL_VERSION,
 } from "./constants.js";
 export {
+  AUTO_LAYOUT_COLUMN_GAP_PX,
+  AUTO_LAYOUT_CONSERVATIVE_HEIGHTS,
+  AUTO_LAYOUT_DEFAULT_RELAX_ITERATIONS,
+  AUTO_LAYOUT_GROUP_GAP_PX,
+  AUTO_LAYOUT_MAX_VERTICAL_TRAVEL_PX,
+  AUTO_LAYOUT_MIN_GAP_PX,
+  computeRectAxisGap,
+  type LayoutDeltaResult,
+  type LayoutPoint,
+  type LayoutRect,
+  type LayoutReparentedSubtreeOptions,
+  layoutRectsCollide,
+  layoutReparentedSubtree,
+  type NodeSizeInput,
+  type OrganizeWorkspaceLayoutOptions,
+  organizeWorkspaceLayout,
+  type PlaceNewBrainstormNodeOptions,
+  placeNewBrainstormNode,
+  resolveLayoutNodeSize,
+} from "./graph/autoLayout.js";
+export {
   type BranchEdgeLike,
   type BuildPromptMessagesResult,
   type BuildPromptOptions,

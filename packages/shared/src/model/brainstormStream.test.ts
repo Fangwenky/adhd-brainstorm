@@ -581,4 +581,42 @@ describe("Brainstorm cross-model single-stream protocol & parser", () => {
       { id: "row-1", cells: { "col-1": "JWT", "col-2": "无状态令牌" } },
     ]);
   });
+
+  it("[v0.6-M2 R2 P1-9] rejects organize_layout with scope 'group' when rootNodeId is missing or blank", () => {
+    const missing = validateAndNormalizeGraphOp({ op: "organize_layout", scope: "group" });
+    expect(missing.ok).toBe(false);
+    if (!missing.ok) {
+      expect(missing.detail).toContain("rootNodeId");
+    }
+
+    const blank = validateAndNormalizeGraphOp({
+      op: "organize_layout",
+      scope: "group",
+      rootNodeId: "   ",
+    });
+    expect(blank.ok).toBe(false);
+
+    const validGroup = validateAndNormalizeGraphOp({
+      op: "organize_layout",
+      scope: "group",
+      rootNodeId: "N1",
+    });
+    expect(validGroup).toEqual({
+      ok: true,
+      op: { op: "organize_layout", scope: "group", rootNodeId: "N1" },
+    });
+
+    const streamSnap = parseBrainstormStream(
+      [
+        BRAINSTORM_CHAT_MARKER,
+        "整理局部组。",
+        BRAINSTORM_OPS_MARKER,
+        '{"op":"organize_layout","scope":"group"}',
+        BRAINSTORM_END_OPS_MARKER,
+      ].join("\n"),
+    );
+    expect(streamSnap.ops).toHaveLength(0);
+    expect(streamSnap.skippedOps).toHaveLength(1);
+    expect(streamSnap.skippedOps[0]?.reason).toBe("invalid_schema");
+  });
 });

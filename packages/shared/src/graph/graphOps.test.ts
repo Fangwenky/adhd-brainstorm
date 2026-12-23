@@ -1366,4 +1366,15 @@ describe("Pure-function Graph Ops executor & tombstone-safe atomic undo/redo", (
       "uuid-alt-parent",
     );
   });
+
+  it("[v0.6-M2 R2 P1-9] skips organize_layout with scope 'group' and missing rootNodeId as invalid_op", () => {
+    const initial = makeInitialState();
+    const gens = makeDeterministicGenerators(230_000);
+    const res = executeGraphOps(initial, [{ op: "organize_layout", scope: "group" }], gens);
+
+    expect(res.summary.layoutRequest).toBeUndefined();
+    expect(res.summary.skippedOps).toBe(1);
+    expect(res.summary.skipped[0]?.reason).toBe("invalid_op");
+    expect(res.summary.skipped[0]?.detail).toContain("rootNodeId");
+  });
 });

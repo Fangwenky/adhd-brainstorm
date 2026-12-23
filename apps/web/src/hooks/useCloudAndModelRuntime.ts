@@ -1088,27 +1088,65 @@ export function useCloudAndModelRuntime({
     ],
   );
 
+  const getProxyUrl = useCallback((): string | undefined => {
+    const currentBaseUrl = apiBaseUrlRef.current.trim();
+    if (currentBaseUrl.length > 0) {
+      return `${currentBaseUrl}${DEFAULT_WORKER_PROXY_PATH}`;
+    }
+    if (
+      typeof window === "undefined" ||
+      window.location?.protocol === "http:" ||
+      window.location?.protocol === "https:"
+    ) {
+      return DEFAULT_WORKER_PROXY_PATH;
+    }
+    return undefined;
+  }, []);
+
+  const getAuthToken = useCallback((): string | null => {
+    return getCrossOriginAuthToken(apiBaseUrlRef.current);
+  }, []);
+
+  const resolveProfileSecret = useCallback(
+    async (profileId: string): Promise<string | null> => {
+      const local = await storage.getLocalSecret(profileId);
+      if (local && local.trim().length > 0) {
+        return local;
+      }
+      const rec = await storage.getEntity("provider_profiles", profileId);
+      if (
+        rec &&
+        rec.deleted_at === null &&
+        rec.encrypted_secret &&
+        getEncryptedSecretVersion(rec.encrypted_secret) === 2 &&
+        masterKeyRef.current
+      ) {
+        try {
+          const plaintext = await decryptSecretWithMasterKey(
+            rec.encrypted_secret,
+            masterKeyRef.current,
+            authStatusRef.current.vaultSalt ?? undefined,
+          );
+          await storage.setLocalSecret(profileId, plaintext);
+          return plaintext;
+        } catch {
+          return null;
+        }
+      }
+      return local;
+    },
+    [storage],
+  );
+
   // Lifecycle-managed StreamCoordinator (cleanly disposed on unmount or storage/fetchImpl change).
   // Resolves proxy URL and cross-origin auth token lazily at dispatch time so auth transitions,
   // password changes, URL updates, or background 401s NEVER tear down active AI streams.
   useEffect(() => {
     const coordinator = new StreamCoordinator({
       storage,
-      getProxyUrl: () => {
-        const currentBaseUrl = apiBaseUrlRef.current.trim();
-        if (currentBaseUrl.length > 0) {
-          return `${currentBaseUrl}${DEFAULT_WORKER_PROXY_PATH}`;
-        }
-        if (
-          typeof window === "undefined" ||
-          window.location?.protocol === "http:" ||
-          window.location?.protocol === "https:"
-        ) {
-          return DEFAULT_WORKER_PROXY_PATH;
-        }
-        return undefined;
-      },
-      getAuthToken: () => getCrossOriginAuthToken(apiBaseUrlRef.current),
+      resolveSecret: resolveProfileSecret,
+      getProxyUrl,
+      getAuthToken,
       getEnablePromptCache: () =>
         getEnablePromptCacheRef.current ? getEnablePromptCacheRef.current() : true,
       ...(fetchImpl ? { fetchImpl } : {}),
@@ -1135,7 +1173,7 @@ export function useCloudAndModelRuntime({
         streamCoordinatorRef.current = null;
       }
     };
-  }, [fetchImpl, storage]);
+  }, [fetchImpl, getAuthToken, getProxyUrl, resolveProfileSecret, storage]);
 
   // Silent cloud auth probe on mount / apiBaseUrl change
   const probeAndMaybeStartSync = useCallback(
@@ -2361,6 +2399,9 @@ export function useCloudAndModelRuntime({
     markEntityBusy,
     releaseEntityBusy,
     flushDeferredHydration,
+    getProxyUrl,
+    getAuthToken,
+    resolveProfileSecret,
     syncSnapshot,
     pendingOutboxCount,
     providerProfiles,

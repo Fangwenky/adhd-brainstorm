@@ -1,0 +1,1444 @@
+import {
+  type AdapterRuntimeContext,
+  BRAINSTORM_CHAT_MARKER,
+  BRAINSTORM_END_OPS_MARKER,
+  BRAINSTORM_OPS_MARKER,
+  type CanvasNode,
+  CHAT_MESSAGE_BOUNDS,
+  createCanvasEdge,
+  createNoteNode,
+  isValidChatMessageSyncPayload,
+  type ModelAdapter,
+  type ProviderProfile,
+  type StreamChunk,
+  type StreamRequest,
+} from "@adhd-brainstorm/shared";
+import { describe, expect, it, vi } from "vitest";
+import { MemoryStorage } from "../adapters/memoryStorage.js";
+import { chatMessageToSyncInput } from "../adapters/storage.js";
+import { canvasNodeToSyncInput } from "../persistence/spatialPersistence.js";
+import {
+  BrainstormController,
+  type BrainstormControllerEvent,
+  clampChatMessageToBounds,
+  type WorkspaceGraphData,
+} from "./brainstormController.js";
+
+function makeProfile(): ProviderProfile {
+  return {
+    id: "prof-test",
+    name: "Test Provider",
+    adapterKind: "openai_compat",
+    baseUrl: "https://example.invalid/v1",
+    defaultModel: "test-model",
+    config: {},
+    encryptedSecret: null,
+    syncScope: "local_only",
+    createdAt: 1_000,
+    updatedAt: 1_000,
+    deletedAt: null,
+  };
+}
+
+function makeScriptedAdapter(
+  chunks: readonly string[],
+  hooks?: {
+    onBeforeChunk?: (index: number, req: StreamRequest) => Promise<void> | void;
+  },
+): ModelAdapter {
+  return {
+    kind: "openai_compat",
+    requiresDesktop: false,
+    async *stream(req: StreamRequest, _runtime: AdapterRuntimeContext): AsyncIterable<StreamChunk> {
+      yield { type: "start", model: req.model, startedAt: Date.now() };
+      for (let i = 0; i < chunks.length; i += 1) {
+        if (req.signal.aborted) {
+          yield { type: "done", finishReason: "aborted" };
+          return;
+        }
+        await hooks?.onBeforeChunk?.(i, req);
+        if (req.signal.aborted) {
+          yield { type: "done", finishReason: "aborted" };
+          return;
+        }
+        yield { type: "delta", text: chunks[i] ?? "" };
+      }
+      yield { type: "done", finishReason: "stop" };
+    },
+  };
+}
+
+describe("BrainstormController — concurrency, isolation, persistence & atomic undo/redo", () => {
+  it("skips a node present in live busyIds without modifying it and records busy skip reason in receipt", async () => {
+    const storage = new MemoryStorage();
+    const busyNode = createNoteNode({
+      id: "node-busy",
+      workspaceId: "ws-1",
+      title: "User Editing Node",
+      content: "Original user text",
+      x: 0,
+      y: 0,
+      createdAt: 1_000,
+      updatedAt: 1_000,
+    });
+    const freeNode = createNoteNode({
+      id: "node-free",
+      workspaceId: "ws-1",
+      title: "Free Node",
+      content: "Free text",
+      x: 400,
+      y: 0,
+      createdAt: 1_001,
+      updatedAt: 1_001,
+    });
+    const workspaces = new Map<string, WorkspaceGraphData>([
+      ["ws-1", { nodes: [busyNode, freeNode], edges: [] }],
+    ]);
+
+    const payload = [
+      BRAINSTORM_CHAT_MARKER,
+      "尝试更新两个节点。",
+      BRAINSTORM_OPS_MARKER,
+      JSON.stringify({ op: "update_node", nodeId: "N1", title: "AI Overwrite Attempt" }),
+      JSON.stringify({ op: "update_node", nodeId: "N2", title: "AI Updated Free Node" }),
+      BRAINSTORM_END_OPS_MARKER,
+    ].join("\n");
+
+    const adapter = makeScriptedAdapter([payload]);
+    const controller = new BrainstormController({
+      storage,
+      adapters: new Map([["openai_compat", adapter]]),
+      getWorkspaceGraph: (wsId) => workspaces.get(wsId),
+      applyWorkspaceGraph: (wsId, next) => {
+        workspaces.set(wsId, { nodes: [...next.nodes], edges: [...next.edges] });
+      },
+      getBusyNodeIds: () => new Set(["node-busy"]),
+    });
+
+    const result = await controller.startTurn({
+      workspaceId: "ws-1",
+      userMessage: "更新全部节点",
+      profile: makeProfile(),
+    }).done;
+
+    expect(result.status).toBe("completed");
+    const finalNodes = workspaces.get("ws-1")?.nodes ?? [];
+    expect(finalNodes.find((n) => n.id === "node-busy")?.title).toBe("User Editing Node");
+    expect(finalNodes.find((n) => n.id === "node-busy")?.content).toBe("Original user text");
+    expect(finalNodes.find((n) => n.id === "node-free")?.title).toBe("AI Updated Free Node");
+
+    expect(result.summary.skippedOps).toBe(1);
+    expect(result.summary.skipped[0]?.reason).toBe("busy");
+    expect(result.summary.skipped[0]?.targetId).toBe("node-busy");
+  });
+
+  it("mid-stream AbortController stop keeps already-applied ops consistent, discards partial tail, and triggers sync push exactly once", async () => {
+    const storage = new MemoryStorage();
+    const workspaces = new Map<string, WorkspaceGraphData>([
+      ["ws-abort", { nodes: [], edges: [] }],
+    ]);
+    const syncPushSpy = vi.fn();
+    let putCountDuringStream = 0;
+    const origPut = storage.putEntity.bind(storage);
+    storage.putEntity = async (...args) => {
+      if (controller.isStreaming("ws-abort") && !abortedTriggered) {
+        putCountDuringStream += 1;
+      }
+      return origPut(...args);
+    };
+
+    const chunks = [
+      `${BRAINSTORM_CHAT_MARKER}\n先生成主干。\n${BRAINSTORM_OPS_MARKER}\n`,
+      `${JSON.stringify({ op: "create_node", tempId: "t1", title: "Root Node", isRoot: true })}\n`,
+      `${JSON.stringify({ op: "create_node", tempId: "t2", parentId: "t1", title: "Child 1" })}\n`,
+      // Partial broken tail op arriving right before abort:
+      '{"op":"create_node","tempId":"t3","parentId":"t1","title":"Truncated',
+      ' Should Never Apply"}\n',
+    ];
+
+    let abortedTriggered = false;
+    let handleRef: ReturnType<BrainstormController["startTurn"]> | null = null;
+    const adapter = makeScriptedAdapter(chunks, {
+      onBeforeChunk: (index) => {
+        if (index === 4) {
+          abortedTriggered = true;
+          handleRef?.stop();
+        }
+      },
+    });
+
+    const controller = new BrainstormController({
+      storage,
+      adapters: new Map([["openai_compat", adapter]]),
+      onRequestSyncPush: syncPushSpy,
+      getWorkspaceGraph: (wsId) => workspaces.get(wsId),
+      applyWorkspaceGraph: (wsId, next) => {
+        workspaces.set(wsId, { nodes: [...next.nodes], edges: [...next.edges] });
+      },
+    });
+
+    handleRef = controller.startTurn({
+      workspaceId: "ws-abort",
+      userMessage: "生成导图",
+      profile: makeProfile(),
+    });
+
+    // Rejects concurrent second turn on same workspace
+    expect(() =>
+      controller.startTurn({
+        workspaceId: "ws-abort",
+        userMessage: "并发第二轮",
+        profile: makeProfile(),
+      }),
+    ).toThrow(/already active/i);
+
+    const result = await handleRef.done;
+
+    expect(result.status).toBe("aborted");
+    expect(putCountDuringStream).toBe(0);
+    expect(syncPushSpy).toHaveBeenCalledTimes(1);
+
+    const activeNodes = workspaces.get("ws-abort")?.nodes.filter((n) => n.deletedAt === null) ?? [];
+    const activeEdges = workspaces.get("ws-abort")?.edges.filter((e) => e.deletedAt === null) ?? [];
+    expect(activeNodes).toHaveLength(2);
+    expect(activeEdges).toHaveLength(1);
+    expect(activeNodes.some((n) => n.title.includes("Truncated"))).toBe(false);
+
+    // Persisted cleanly in storage
+    const storedNodes = await storage.listEntities("nodes", { workspaceId: "ws-abort" });
+    const storedEdges = await storage.listEntities("edges", { workspaceId: "ws-abort" });
+    const storedChat = await storage.listChatMessages("ws-abort");
+    expect(storedNodes).toHaveLength(2);
+    expect(storedEdges).toHaveLength(1);
+    expect(storedChat).toHaveLength(2);
+  });
+
+  it("isolates writes 100% to targetWorkspaceId when active UI workspace switches mid-stream", async () => {
+    const storage = new MemoryStorage();
+    const workspaces = new Map<string, WorkspaceGraphData>([
+      ["ws-A", { nodes: [], edges: [] }],
+      [
+        "ws-B",
+        {
+          nodes: [
+            createNoteNode({
+              id: "b-node",
+              workspaceId: "ws-B",
+              title: "Untouched B",
+              x: 50,
+              y: 50,
+              createdAt: 1_000,
+              updatedAt: 1_000,
+            }),
+          ],
+          edges: [],
+        },
+      ],
+    ]);
+
+    let activeUiWorkspace = "ws-A";
+    const chunks = [
+      `${BRAINSTORM_CHAT_MARKER}\n生成到 A。\n${BRAINSTORM_OPS_MARKER}\n`,
+      `${JSON.stringify({ op: "create_node", tempId: "t1", title: "A Root", isRoot: true })}\n`,
+      `${JSON.stringify({ op: "create_node", tempId: "t2", parentId: "t1", title: "A Child" })}\n`,
+      `${BRAINSTORM_END_OPS_MARKER}\n`,
+    ];
+
+    const adapter = makeScriptedAdapter(chunks, {
+      onBeforeChunk: (index) => {
+        if (index === 1) {
+          // Simulate user navigating to ws-B mid-stream!
+          activeUiWorkspace = "ws-B";
+        }
+      },
+    });
+
+    const controller = new BrainstormController({
+      storage,
+      adapters: new Map([["openai_compat", adapter]]),
+      getWorkspaceGraph: (wsId) => workspaces.get(wsId),
+      applyWorkspaceGraph: (wsId, next) => {
+        workspaces.set(wsId, { nodes: [...next.nodes], edges: [...next.edges] });
+      },
+    });
+
+    const result = await controller.startTurn({
+      workspaceId: "ws-A",
+      userMessage: "构建 A 主题",
+      profile: makeProfile(),
+    }).done;
+
+    expect(activeUiWorkspace).toBe("ws-B");
+    expect(result.workspaceId).toBe("ws-A");
+    expect(workspaces.get("ws-A")?.nodes.filter((n) => n.deletedAt === null)).toHaveLength(2);
+    expect(workspaces.get("ws-B")?.nodes).toHaveLength(1);
+    expect(workspaces.get("ws-B")?.nodes[0]?.id).toBe("b-node");
+    expect(await storage.listChatMessages("ws-A")).toHaveLength(2);
+    expect(await storage.listChatMessages("ws-B")).toHaveLength(0);
+  });
+
+  it("handles T1 -> T2 -> undo T2 -> undo T1 -> redo T1 -> redo T2 with tombstone-safe UUID remapping & skipExternallyModified", async () => {
+    const storage = new MemoryStorage();
+    const seed = createNoteNode({
+      id: "seed-1",
+      workspaceId: "ws-chain",
+      title: "Seed Root",
+      x: 0,
+      y: 0,
+      isRoot: true,
+      createdAt: 1_000,
+      updatedAt: 1_000,
+    });
+    const workspaces = new Map<string, WorkspaceGraphData>([
+      ["ws-chain", { nodes: [seed], edges: [] }],
+    ]);
+    await storage.putEntity("nodes", {
+      id: seed.id,
+      workspace_id: seed.workspaceId,
+      parent_id: null,
+      kind: "note",
+      x: 0,
+      y: 0,
+      width: seed.width,
+      height: seed.height,
+      title: seed.title,
+      content: "",
+      summary: seed.summary,
+      prompt: "",
+      source_selection_json: null,
+      ai_meta_json: null,
+      table_json: null,
+      timeline_json: null,
+      is_root: 1,
+      collapsed: 1,
+      created_at: 1_000,
+      updated_at: 1_000,
+      deleted_at: null,
+    });
+
+    let tick = 5_000;
+    let seq = 0;
+    let turnNumber = 0;
+
+    const adapter: ModelAdapter = {
+      kind: "openai_compat",
+      requiresDesktop: false,
+      async *stream(req: StreamRequest): AsyncIterable<StreamChunk> {
+        turnNumber += 1;
+        yield { type: "start", model: req.model, startedAt: tick };
+        if (turnNumber === 1) {
+          // T1: create child N2 under N1 (seed-1), update N1
+          const t1 = [
+            BRAINSTORM_CHAT_MARKER,
+            "第一轮新增分支。",
+            BRAINSTORM_OPS_MARKER,
+            JSON.stringify({ op: "create_node", tempId: "t1", parentId: "N1", title: "Branch A" }),
+            JSON.stringify({ op: "update_node", nodeId: "N1", title: "Seed Root v1" }),
+            BRAINSTORM_END_OPS_MARKER,
+          ].join("\n");
+          yield { type: "delta", text: t1 };
+        } else {
+          // T2: delete Branch A (N2) and create Branch B under N1
+          const t2 = [
+            BRAINSTORM_CHAT_MARKER,
+            "第二轮替换分支。",
+            BRAINSTORM_OPS_MARKER,
+            JSON.stringify({ op: "delete_node", nodeId: "N2" }),
+            JSON.stringify({ op: "create_node", tempId: "t2", parentId: "N1", title: "Branch B" }),
+            BRAINSTORM_END_OPS_MARKER,
+          ].join("\n");
+          yield { type: "delta", text: t2 };
+        }
+        yield { type: "done", finishReason: "stop" };
+      },
+    };
+
+    const controller = new BrainstormController({
+      storage,
+      adapters: new Map([["openai_compat", adapter]]),
+      getWorkspaceGraph: (wsId) => workspaces.get(wsId),
+      applyWorkspaceGraph: (wsId, next) => {
+        workspaces.set(wsId, { nodes: [...next.nodes], edges: [...next.edges] });
+      },
+      now: () => {
+        tick += 50;
+        return tick;
+      },
+      generateId: (prefix) => {
+        seq += 1;
+        return `${prefix}_chain_${seq}`;
+      },
+    });
+
+    const t1Res = await controller.startTurn({
+      workspaceId: "ws-chain",
+      userMessage: "Turn 1",
+      profile: makeProfile(),
+    }).done;
+    const branchAOriginalId = t1Res.undoEntry?.createdNodeIds[0];
+    expect(branchAOriginalId).toBeDefined();
+
+    const t2Res = await controller.startTurn({
+      workspaceId: "ws-chain",
+      userMessage: "Turn 2",
+      profile: makeProfile(),
+    }).done;
+    expect(t2Res.summary.deletedNodes).toBe(1);
+    expect(t2Res.summary.createdNodes).toBe(1);
+
+    // Undo T2: deletes Branch B, restores Branch A with a FRESH UUID (never resurrects tombstoned ID!)
+    const undo2 = await controller.undoTurn("ws-chain");
+    expect(undo2).not.toBeNull();
+    const activeAfterUndo2 =
+      workspaces.get("ws-chain")?.nodes.filter((n) => n.deletedAt === null) ?? [];
+    const restoredBranchA = activeAfterUndo2.find((n) => n.title === "Branch A");
+    expect(restoredBranchA).toBeDefined();
+    expect(restoredBranchA?.id).not.toBe(branchAOriginalId);
+
+    // Verify assistant chat message marked undone: true
+    const t2ChatAfterUndo = await storage.getEntity("chat_messages", t2Res.assistantMessage.id);
+    expect(JSON.parse(t2ChatAfterUndo?.applied_summary_json ?? "{}").undone).toBe(true);
+
+    // Undo T1: MUST cleanly delete the remapped restored Branch A & revert Seed Root title!
+    const undo1 = await controller.undoTurn("ws-chain");
+    expect(undo1).not.toBeNull();
+    const activeAfterUndo1 =
+      workspaces.get("ws-chain")?.nodes.filter((n) => n.deletedAt === null) ?? [];
+    expect(activeAfterUndo1).toHaveLength(1);
+    expect(activeAfterUndo1[0]?.id).toBe("seed-1");
+    expect(activeAfterUndo1[0]?.title).toBe("Seed Root");
+
+    // Redo T1 -> Branch A recreated with fresh UUID & Seed Root v1 restored
+    const redo1 = await controller.redoTurn("ws-chain");
+    expect(redo1).not.toBeNull();
+    const activeAfterRedo1 =
+      workspaces.get("ws-chain")?.nodes.filter((n) => n.deletedAt === null) ?? [];
+    expect(activeAfterRedo1).toHaveLength(2);
+    expect(activeAfterRedo1.find((n) => n.id === "seed-1")?.title).toBe("Seed Root v1");
+
+    // Redo T2 -> Branch A deleted again, Branch B recreated with fresh UUID
+    const redo2 = await controller.redoTurn("ws-chain");
+    expect(redo2).not.toBeNull();
+    const activeAfterRedo2 =
+      workspaces.get("ws-chain")?.nodes.filter((n) => n.deletedAt === null) ?? [];
+    expect(activeAfterRedo2).toHaveLength(2);
+    expect(activeAfterRedo2.some((n) => n.title === "Branch B")).toBe(true);
+    expect(activeAfterRedo2.some((n) => n.title === "Branch A")).toBe(false);
+
+    // Verify assistant chat message marked undone: false after redo
+    const t2ChatAfterRedo = await storage.getEntity("chat_messages", t2Res.assistantMessage.id);
+    expect(JSON.parse(t2ChatAfterRedo?.applied_summary_json ?? "{}").undone).toBe(false);
+
+    // Now simulate user manually editing Branch B after Redo T2 -> skipExternallyModified protects it on Undo T2!
+    const currentWs = workspaces.get("ws-chain");
+    if (!currentWs) throw new Error("Missing workspace");
+    const branchB = currentWs.nodes.find((n) => n.deletedAt === null && n.title === "Branch B");
+    if (!branchB) throw new Error("Missing Branch B");
+    tick += 500;
+    const editedNodes: CanvasNode[] = currentWs.nodes.map((n) =>
+      n.id === branchB.id ? { ...n, title: "User Hand-Edited B", updatedAt: tick } : n,
+    );
+    workspaces.set("ws-chain", { nodes: editedNodes, edges: currentWs.edges });
+
+    const partialUndo = await controller.undoTurn("ws-chain");
+    expect(partialUndo?.partial).toBe(true);
+    expect(partialUndo?.skippedModifiedNodeIds).toContain(branchB.id);
+    const activeAfterPartial =
+      workspaces.get("ws-chain")?.nodes.filter((n) => n.deletedAt === null) ?? [];
+    expect(activeAfterPartial.find((n) => n.id === branchB.id)?.title).toBe("User Hand-Edited B");
+  });
+
+  it("exposes streaming assistantMessageId and touched nodeIds in getProtectedSyncIds until terminal flush completes", async () => {
+    const storage = new MemoryStorage();
+    const workspaces = new Map<string, WorkspaceGraphData>([["ws-sync", { nodes: [], edges: [] }]]);
+
+    const observedProtectedDuringOp: string[][] = [];
+    const observedProtectedDuringFlush: string[][] = [];
+    const events: BrainstormControllerEvent[] = [];
+
+    const origSaveChat = storage.saveChatMessage.bind(storage);
+    storage.saveChatMessage = async (...args) => {
+      observedProtectedDuringFlush.push(Array.from(controller.getProtectedSyncIds("ws-sync")));
+      return origSaveChat(...args);
+    };
+
+    const chunks = [
+      `${BRAINSTORM_CHAT_MARKER}\n开始。\n${BRAINSTORM_OPS_MARKER}\n`,
+      `${JSON.stringify({ op: "create_node", tempId: "t1", title: "Protected Node", isRoot: true })}\n`,
+      `${BRAINSTORM_END_OPS_MARKER}\n`,
+    ];
+
+    const controller = new BrainstormController({
+      storage,
+      adapters: new Map([["openai_compat", makeScriptedAdapter(chunks)]]),
+      getWorkspaceGraph: (wsId) => workspaces.get(wsId),
+      applyWorkspaceGraph: (wsId, next) => {
+        workspaces.set(wsId, { nodes: [...next.nodes], edges: [...next.edges] });
+      },
+    });
+
+    controller.subscribe((evt) => {
+      events.push(evt);
+      if (evt.type === "op_applied") {
+        observedProtectedDuringOp.push(Array.from(controller.getProtectedSyncIds("ws-sync")));
+      }
+    });
+
+    const handle = controller.startTurn({
+      workspaceId: "ws-sync",
+      userMessage: "创建节点",
+      profile: makeProfile(),
+    });
+
+    // Immediately after startTurn, assistantMessageId is protected
+    expect(controller.getProtectedSyncIds("ws-sync").has(handle.assistantMessageId)).toBe(true);
+    expect(controller.getProtectedSyncIds().has(handle.assistantMessageId)).toBe(true);
+
+    const res = await handle.done;
+    const createdId = res.undoEntry?.createdNodeIds[0];
+    expect(createdId).toBeDefined();
+
+    // During op_applied and during terminal flush, BOTH assistantMessageId and created nodeId were protected
+    expect(observedProtectedDuringOp[0]).toContain(handle.assistantMessageId);
+    expect(observedProtectedDuringOp[0]).toContain(createdId);
+    expect(observedProtectedDuringFlush[0]).toContain(handle.assistantMessageId);
+    expect(observedProtectedDuringFlush[0]).toContain(createdId);
+
+    // After terminal flush completes, protected set is cleanly released
+    expect(controller.getProtectedSyncIds("ws-sync").size).toBe(0);
+    expect(controller.getProtectedSyncIds().size).toBe(0);
+    expect(events.some((e) => e.type === "turn_completed")).toBe(true);
+  });
+
+  it("[R2 P0-1] skips persisting stale AI node edited mid-stream by user AND preserves AI baseline so undoTurn skips rolling it back", async () => {
+    const storage = new MemoryStorage();
+    let tick = 10_000;
+    const nextNow = () => {
+      tick += 10;
+      return tick;
+    };
+
+    const existing = createNoteNode({
+      id: "node-existing",
+      workspaceId: "ws-p01",
+      title: "Original Title",
+      content: "Original Content",
+      x: 0,
+      y: 0,
+      createdAt: 1_000,
+      updatedAt: 1_000,
+    });
+    await storage.putEntity("nodes", canvasNodeToSyncInput(existing), {
+      skipOutbox: true,
+      now: existing.updatedAt,
+    });
+
+    const workspaces = new Map<string, WorkspaceGraphData>([
+      ["ws-p01", { nodes: [existing], edges: [] }],
+    ]);
+
+    let createdId = "";
+    const chunks = [
+      `${BRAINSTORM_CHAT_MARKER}\n更新并新增节点。\n${BRAINSTORM_OPS_MARKER}\n`,
+      `${JSON.stringify({ op: "update_node", nodeId: "N1", title: "AI Title", content: "AI Content" })}\n`,
+      `${JSON.stringify({ op: "create_node", tempId: "t1", title: "AI Created", content: "AI Body", parentId: "N1" })}\n`,
+      `${JSON.stringify({ op: "create_node", tempId: "t2", title: "AI Untouched", parentId: "N1" })}\n`,
+      `${BRAINSTORM_END_OPS_MARKER}\n`,
+    ];
+
+    const adapter = makeScriptedAdapter(chunks, {
+      onBeforeChunk: async (index) => {
+        // Right after chunk 2 (create_node t1) and before chunk 3 (create_node t2) runs,
+        // simulate user manually editing BOTH node-existing AND the newly created t1 node and saving to storage!
+        if (index === 3) {
+          const cur = workspaces.get("ws-p01");
+          if (!cur) return;
+          const userTs = tick + 5_000;
+          const updatedNodes = cur.nodes.map((n) => {
+            if (n.id === "node-existing") {
+              return { ...n, title: "User Mid-Stream Edit", updatedAt: userTs };
+            }
+            if (n.title === "AI Created") {
+              createdId = n.id;
+              return { ...n, title: "User Edited Created Card", updatedAt: userTs };
+            }
+            return n;
+          });
+          workspaces.set("ws-p01", { nodes: updatedNodes, edges: cur.edges });
+          for (const n of updatedNodes) {
+            if (n.id === "node-existing" || n.id === createdId) {
+              await storage.putEntity("nodes", canvasNodeToSyncInput(n), {
+                skipOutbox: true,
+                now: n.updatedAt,
+              });
+            }
+          }
+        }
+      },
+    });
+
+    const controller = new BrainstormController({
+      storage,
+      adapters: new Map([["openai_compat", adapter]]),
+      getWorkspaceGraph: (wsId) => workspaces.get(wsId),
+      applyWorkspaceGraph: (wsId, next) => {
+        workspaces.set(wsId, { nodes: [...next.nodes], edges: [...next.edges] });
+      },
+      now: nextNow,
+    });
+
+    const result = await controller.startTurn({
+      workspaceId: "ws-p01",
+      userMessage: "更新并新建",
+      profile: makeProfile(),
+    }).done;
+
+    expect(result.status).toBe("completed");
+    expect(createdId).toBeTruthy();
+
+    // 1. Live state AND storage must retain user's mid-stream edits (stale AI writes were SKIPPED!)
+    const storedExisting = await storage.getEntity("nodes", "node-existing");
+    expect(storedExisting?.title).toBe("User Mid-Stream Edit");
+    const storedCreated = await storage.getEntity("nodes", createdId);
+    expect(storedCreated?.title).toBe("User Edited Created Card");
+
+    // 2. UndoEntry MUST preserve AI's earlier updatedAt baseline (strictly < userTs)
+    const liveExisting = workspaces.get("ws-p01")?.nodes.find((n) => n.id === "node-existing");
+    const liveCreated = workspaces.get("ws-p01")?.nodes.find((n) => n.id === createdId);
+    expect(result.undoEntry?.afterNodes["node-existing"]?.updatedAt).toBeLessThan(
+      liveExisting?.updatedAt ?? 0,
+    );
+    expect(result.undoEntry?.createdNodesSnapshot[createdId]?.updatedAt).toBeLessThan(
+      liveCreated?.updatedAt ?? 0,
+    );
+
+    // 3. Subsequent undoTurn MUST skip rolling back both user-edited nodes while rolling back the untouched node!
+    const undoOutcome = await controller.undoTurn("ws-p01");
+    expect(undoOutcome?.partial).toBe(true);
+    expect(undoOutcome?.skippedModifiedNodeIds).toContain("node-existing");
+    expect(undoOutcome?.skippedModifiedNodeIds).toContain(createdId);
+
+    const activeAfterUndo =
+      workspaces.get("ws-p01")?.nodes.filter((n) => n.deletedAt === null) ?? [];
+    expect(activeAfterUndo.find((n) => n.id === "node-existing")?.title).toBe(
+      "User Mid-Stream Edit",
+    );
+    expect(activeAfterUndo.find((n) => n.id === createdId)?.title).toBe("User Edited Created Card");
+    expect(activeAfterUndo.find((n) => n.title === "AI Untouched")).toBeUndefined();
+  });
+
+  it("[R2 P0-2] cleans up activeTurns & protectedSyncIds when loadWorkspaceHistory or turn_started listener throws, allowing subsequent turns", async () => {
+    const storage = new MemoryStorage();
+    const workspaces = new Map<string, WorkspaceGraphData>([["ws-p02", { nodes: [], edges: [] }]]);
+
+    const origListChat = storage.listChatMessages.bind(storage);
+    let failHistory = true;
+    storage.listChatMessages = async (...args) => {
+      if (failHistory) {
+        throw new Error("Simulated IDB failure in loadWorkspaceHistory");
+      }
+      return origListChat(...args);
+    };
+
+    const payload = [
+      BRAINSTORM_CHAT_MARKER,
+      "成功创建。",
+      BRAINSTORM_OPS_MARKER,
+      JSON.stringify({ op: "create_node", tempId: "t1", title: "Recovered Node", isRoot: true }),
+      BRAINSTORM_END_OPS_MARKER,
+    ].join("\n");
+
+    const controller = new BrainstormController({
+      storage,
+      adapters: new Map([["openai_compat", makeScriptedAdapter([payload])]]),
+      getWorkspaceGraph: (wsId) => workspaces.get(wsId),
+      applyWorkspaceGraph: (wsId, next) => {
+        workspaces.set(wsId, { nodes: [...next.nodes], edges: [...next.edges] });
+      },
+    });
+
+    // Case A: loadWorkspaceHistory throws asynchronously
+    await expect(
+      controller.startTurn({
+        workspaceId: "ws-p02",
+        userMessage: "第一次尝试",
+        profile: makeProfile(),
+      }).done,
+    ).rejects.toThrow("Simulated IDB failure");
+
+    expect(controller.isStreaming("ws-p02")).toBe(false);
+    expect(controller.getProtectedSyncIds("ws-p02").size).toBe(0);
+
+    // Case B: turn_started listener throws synchronously
+    failHistory = false;
+    const unsubThrow = controller.subscribe((evt) => {
+      if (evt.type === "turn_started") {
+        throw new Error("Listener sync failure");
+      }
+    });
+    await expect(
+      controller.startTurn({
+        workspaceId: "ws-p02",
+        userMessage: "第二次尝试",
+        profile: makeProfile(),
+      }).done,
+    ).rejects.toThrow("Listener sync failure");
+
+    expect(controller.isStreaming("ws-p02")).toBe(false);
+    expect(controller.getProtectedSyncIds("ws-p02").size).toBe(0);
+    unsubThrow();
+
+    // Subsequent turn on the exact same workspace succeeds cleanly!
+    const recovered = await controller.startTurn({
+      workspaceId: "ws-p02",
+      userMessage: "第三次恢复",
+      profile: makeProfile(),
+    }).done;
+    expect(recovered.status).toBe("completed");
+    expect(recovered.summary.createdNodes).toBe(1);
+  });
+
+  it("[R2 P0-3] abortAndDiscard & abortAllAndClear suppress all writes/events and clear undo/redo stacks cleanly", async () => {
+    const storage = new MemoryStorage();
+    const workspaces = new Map<string, WorkspaceGraphData>([
+      ["ws-a", { nodes: [], edges: [] }],
+      ["ws-b", { nodes: [], edges: [] }],
+    ]);
+
+    // First complete a turn on ws-a and ws-b so both have undo entries
+    const fastPayload = [
+      BRAINSTORM_CHAT_MARKER,
+      "完成。",
+      BRAINSTORM_OPS_MARKER,
+      JSON.stringify({ op: "create_node", tempId: "t1", title: "Seed", isRoot: true }),
+      BRAINSTORM_END_OPS_MARKER,
+    ].join("\n");
+
+    let releasePausedStream!: () => void;
+    let streamStarted!: () => void;
+    const startedPromise = new Promise<void>((resolve) => {
+      streamStarted = resolve;
+    });
+    const pausePromise = new Promise<void>((resolve) => {
+      releasePausedStream = resolve;
+    });
+
+    let slowMode = false;
+    const adapter: ModelAdapter = {
+      kind: "openai_compat",
+      requiresDesktop: false,
+      async *stream(req: StreamRequest): AsyncIterable<StreamChunk> {
+        yield { type: "start", model: req.model, startedAt: Date.now() };
+        if (!slowMode) {
+          yield { type: "delta", text: fastPayload };
+          yield { type: "done", finishReason: "stop" };
+          return;
+        }
+        yield {
+          type: "delta",
+          text: `${BRAINSTORM_CHAT_MARKER}\n流式中...\n${BRAINSTORM_OPS_MARKER}\n${JSON.stringify({ op: "create_node", tempId: "t_mid", title: "Should Discard" })}\n`,
+        };
+        streamStarted();
+        await pausePromise;
+        if (req.signal.aborted) {
+          yield { type: "done", finishReason: "aborted" };
+          return;
+        }
+        yield { type: "delta", text: `${BRAINSTORM_END_OPS_MARKER}\n` };
+        yield { type: "done", finishReason: "stop" };
+      },
+    };
+
+    const controller = new BrainstormController({
+      storage,
+      adapters: new Map([["openai_compat", adapter]]),
+      getWorkspaceGraph: (wsId) => workspaces.get(wsId),
+      applyWorkspaceGraph: (wsId, next) => {
+        workspaces.set(wsId, { nodes: [...next.nodes], edges: [...next.edges] });
+      },
+    });
+
+    await controller.startTurn({ workspaceId: "ws-a", userMessage: "A1", profile: makeProfile() })
+      .done;
+    await controller.startTurn({ workspaceId: "ws-b", userMessage: "B1", profile: makeProfile() })
+      .done;
+    expect(controller.canUndo("ws-a")).toBe(true);
+    expect(controller.canUndo("ws-b")).toBe(true);
+
+    const outboxCountBefore = (await storage.listOutbox(200)).length;
+    const eventsAfterDiscard: BrainstormControllerEvent[] = [];
+
+    slowMode = true;
+    const handleA = controller.startTurn({
+      workspaceId: "ws-a",
+      userMessage: "A2 mid-stream",
+      profile: makeProfile(),
+    });
+    await startedPromise;
+
+    const unsub = controller.subscribe((evt) => {
+      eventsAfterDiscard.push(evt);
+    });
+
+    const discardPromise = controller.abortAndDiscard("ws-a");
+    releasePausedStream();
+    await discardPromise;
+    await handleA.done;
+    unsub();
+
+    // Zero new storage/outbox writes, zero terminal events emitted, ws-a stack cleared, ws-b untouched!
+    expect((await storage.listOutbox(200)).length).toBe(outboxCountBefore);
+    expect(eventsAfterDiscard).toEqual([]);
+    expect(controller.canUndo("ws-a")).toBe(false);
+    expect(controller.canUndo("ws-b")).toBe(true);
+    expect(await storage.listEntities("nodes", { workspaceId: "ws-a" })).toHaveLength(1);
+
+    // Now test abortAllAndClear clears ALL remaining workspaces
+    await controller.abortAllAndClear();
+    expect(controller.canUndo("ws-b")).toBe(false);
+  });
+
+  it("[R2 P1-1] strictly clamps oversized ChatMessage fields to CHAT_MESSAGE_BOUNDS UTF-8 caps without throwing StorageSecurityError", async () => {
+    const storage = new MemoryStorage();
+    const workspaces = new Map<string, WorkspaceGraphData>([["ws-p11", { nodes: [], edges: [] }]]);
+
+    const hugeChat = "中".repeat(30_000); // 90 KiB UTF-8 (> 64 KiB cap)
+    const hugeContent = "x".repeat(40_000);
+    const opsLines = [
+      JSON.stringify({ op: "create_node", tempId: "t1", title: "Big 1", content: hugeContent }),
+      JSON.stringify({ op: "create_node", tempId: "t2", title: "Big 2", content: hugeContent }),
+    ];
+    const payload = [
+      BRAINSTORM_CHAT_MARKER,
+      hugeChat,
+      BRAINSTORM_OPS_MARKER,
+      ...opsLines,
+      BRAINSTORM_END_OPS_MARKER,
+    ].join("\n");
+
+    const hugeRefIds = Array.from({ length: 1_000 }, (_, i) => `node_ref_${"0".repeat(20)}_${i}`);
+    const hugeModel = "m".repeat(400);
+
+    const controller = new BrainstormController({
+      storage,
+      adapters: new Map([["openai_compat", makeScriptedAdapter([payload])]]),
+      getWorkspaceGraph: (wsId) => workspaces.get(wsId),
+      applyWorkspaceGraph: (wsId, next) => {
+        workspaces.set(wsId, { nodes: [...next.nodes], edges: [...next.edges] });
+      },
+    });
+
+    const result = await controller.startTurn({
+      workspaceId: "ws-p11",
+      userMessage: "用".repeat(30_000), // 90 KiB UTF-8
+      referencedNodeIds: hugeRefIds,
+      model: hugeModel,
+      profile: makeProfile(),
+    }).done;
+
+    expect(result.status).toBe("completed");
+    const encoder = new TextEncoder();
+    const storedChats = await storage.listChatMessages("ws-p11");
+    expect(storedChats).toHaveLength(2);
+    for (const rec of storedChats) {
+      expect(isValidChatMessageSyncPayload(rec, false)).toBe(true);
+      expect(encoder.encode(rec.content).byteLength).toBeLessThanOrEqual(
+        CHAT_MESSAGE_BOUNDS.maxContentBytes,
+      );
+      expect(rec.model.length).toBeLessThanOrEqual(CHAT_MESSAGE_BOUNDS.maxModelChars);
+      if (rec.ops_json !== null) {
+        expect(encoder.encode(rec.ops_json).byteLength).toBeLessThanOrEqual(
+          CHAT_MESSAGE_BOUNDS.maxOpsJsonBytes,
+        );
+        expect(Array.isArray(JSON.parse(rec.ops_json))).toBe(true);
+      }
+      if (rec.applied_summary_json !== null) {
+        expect(encoder.encode(rec.applied_summary_json).byteLength).toBeLessThanOrEqual(
+          CHAT_MESSAGE_BOUNDS.maxAppliedSummaryJsonBytes,
+        );
+      }
+      expect(encoder.encode(rec.referenced_node_ids_json ?? "[]").byteLength).toBeLessThanOrEqual(
+        CHAT_MESSAGE_BOUNDS.maxReferencedNodeIdsJsonBytes,
+      );
+    }
+
+    // Also verify clampChatMessageToBounds directly on an oversized appliedSummaryJson (> 32 KiB)
+    const oversizedSummaryMsg = clampChatMessageToBounds({
+      ...result.assistantMessage,
+      appliedSummaryJson: JSON.stringify({
+        createdNodes: 2,
+        updatedNodes: 0,
+        deletedNodes: 0,
+        createdEdges: 0,
+        deletedEdges: 0,
+        skippedOps: 0,
+        entries: Array.from({ length: 500 }, (_, i) => ({
+          symbol: "+",
+          description: `超长描述_${"啊".repeat(60)}_${i}`,
+          nodeId: `n_${i}`,
+        })),
+        affectedNodeIds: Array.from({ length: 500 }, (_, i) => `n_${i}`),
+        skipped: [],
+        undone: true,
+      }),
+    });
+    expect(
+      encoder.encode(oversizedSummaryMsg.appliedSummaryJson ?? "").byteLength,
+    ).toBeLessThanOrEqual(CHAT_MESSAGE_BOUNDS.maxAppliedSummaryJsonBytes);
+    expect(isValidChatMessageSyncPayload(chatMessageToSyncInput(oversizedSummaryMsg), false)).toBe(
+      true,
+    );
+    expect(JSON.parse(oversizedSummaryMsg.appliedSummaryJson ?? "{}")).toMatchObject({
+      createdNodes: 2,
+      undone: true,
+    });
+  });
+
+  it("[R2 P1-2] serializes concurrent double undoTurn calls AND rolls back cleanly when storage persistence rejects", async () => {
+    const storage = new MemoryStorage();
+    const workspaces = new Map<string, WorkspaceGraphData>([["ws-p12", { nodes: [], edges: [] }]]);
+
+    let turnIdx = 0;
+    const adapter: ModelAdapter = {
+      kind: "openai_compat",
+      requiresDesktop: false,
+      async *stream(req: StreamRequest): AsyncIterable<StreamChunk> {
+        turnIdx += 1;
+        yield { type: "start", model: req.model, startedAt: Date.now() };
+        yield {
+          type: "delta",
+          text: [
+            BRAINSTORM_CHAT_MARKER,
+            `第 ${turnIdx} 轮。`,
+            BRAINSTORM_OPS_MARKER,
+            JSON.stringify({ op: "create_node", tempId: `t${turnIdx}`, title: `Card ${turnIdx}` }),
+            BRAINSTORM_END_OPS_MARKER,
+          ].join("\n"),
+        };
+        yield { type: "done", finishReason: "stop" };
+      },
+    };
+
+    const controller = new BrainstormController({
+      storage,
+      adapters: new Map([["openai_compat", adapter]]),
+      getWorkspaceGraph: (wsId) => workspaces.get(wsId),
+      applyWorkspaceGraph: (wsId, next) => {
+        workspaces.set(wsId, { nodes: [...next.nodes], edges: [...next.edges] });
+      },
+    });
+
+    await controller.startTurn({ workspaceId: "ws-p12", userMessage: "T1", profile: makeProfile() })
+      .done;
+    await controller.startTurn({ workspaceId: "ws-p12", userMessage: "T2", profile: makeProfile() })
+      .done;
+    expect(controller.getUndoStack("ws-p12")).toHaveLength(2);
+
+    // 1. Storage failure during undoTurn must leave memory & stacks 100% intact!
+    const origSaveChat = storage.saveChatMessage.bind(storage);
+    let failSaveChat = true;
+    storage.saveChatMessage = async (...args) => {
+      if (failSaveChat) {
+        throw new Error("Simulated IDB write failure");
+      }
+      return origSaveChat(...args);
+    };
+
+    await expect(controller.undoTurn("ws-p12")).rejects.toThrow("Simulated IDB write failure");
+    expect(controller.getUndoStack("ws-p12")).toHaveLength(2);
+    expect(controller.getRedoStack("ws-p12")).toHaveLength(0);
+    expect(workspaces.get("ws-p12")?.nodes.filter((n) => n.deletedAt === null)).toHaveLength(2);
+
+    // 2. Concurrent double undoTurn serializes cleanly without corrupting stacks or IDB!
+    failSaveChat = false;
+    const [u1, u2] = await Promise.all([
+      controller.undoTurn("ws-p12"),
+      controller.undoTurn("ws-p12"),
+    ]);
+    expect(u1).not.toBeNull();
+    expect(u2).not.toBeNull();
+    expect(u1?.turnId).not.toBe(u2?.turnId);
+    expect(controller.getUndoStack("ws-p12")).toHaveLength(0);
+    expect(controller.getRedoStack("ws-p12")).toHaveLength(2);
+    expect(workspaces.get("ws-p12")?.nodes.filter((n) => n.deletedAt === null)).toHaveLength(0);
+    expect(await storage.listEntities("nodes", { workspaceId: "ws-p12" })).toHaveLength(0);
+  });
+
+  it("[R2 P1-3] preserves pre-layout original (x, y) when same turn runs organize_layout then update_node or delete_node", async () => {
+    const storage = new MemoryStorage();
+    let tick = 30_000;
+    const nextNow = () => {
+      tick += 10;
+      return tick;
+    };
+
+    const root = createNoteNode({
+      id: "n-root",
+      workspaceId: "ws-p13",
+      title: "Root",
+      x: 500,
+      y: 600,
+      isRoot: true,
+      createdAt: 1_000,
+      updatedAt: 1_000,
+    });
+    const nodeUpdate = createNoteNode({
+      id: "n-upd",
+      workspaceId: "ws-p13",
+      parentId: "n-root",
+      title: "Update Target",
+      x: 10,
+      y: 20,
+      createdAt: 1_001,
+      updatedAt: 1_001,
+    });
+    const nodeDelete = createNoteNode({
+      id: "n-del",
+      workspaceId: "ws-p13",
+      parentId: "n-root",
+      title: "Delete Target",
+      x: 33,
+      y: 44,
+      createdAt: 1_002,
+      updatedAt: 1_002,
+    });
+    const edges = [
+      createCanvasEdge({
+        id: "e-1",
+        workspaceId: "ws-p13",
+        sourceNodeId: "n-root",
+        targetNodeId: "n-upd",
+        kind: "branch",
+        createdAt: 1_001,
+        updatedAt: 1_001,
+      }),
+      createCanvasEdge({
+        id: "e-2",
+        workspaceId: "ws-p13",
+        sourceNodeId: "n-root",
+        targetNodeId: "n-del",
+        kind: "branch",
+        createdAt: 1_002,
+        updatedAt: 1_002,
+      }),
+    ];
+
+    const workspaces = new Map<string, WorkspaceGraphData>([
+      ["ws-p13", { nodes: [root, nodeUpdate, nodeDelete], edges }],
+    ]);
+
+    // Turn first runs organize_layout (moving n-upd from (10,20) and n-del from (33,44)),
+    // then updates n-upd AND deletes n-del in the SAME turn!
+    const payload = [
+      BRAINSTORM_CHAT_MARKER,
+      "整理并更新/删除节点。",
+      BRAINSTORM_OPS_MARKER,
+      JSON.stringify({ op: "organize_layout", scope: "workspace" }),
+      JSON.stringify({ op: "update_node", nodeId: "N2", title: "Renamed After Layout" }),
+      JSON.stringify({ op: "delete_node", nodeId: "N3" }),
+      BRAINSTORM_END_OPS_MARKER,
+    ].join("\n");
+
+    const controller = new BrainstormController({
+      storage,
+      adapters: new Map([["openai_compat", makeScriptedAdapter([payload])]]),
+      getWorkspaceGraph: (wsId) => workspaces.get(wsId),
+      applyWorkspaceGraph: (wsId, next) => {
+        workspaces.set(wsId, { nodes: [...next.nodes], edges: [...next.edges] });
+      },
+      now: nextNow,
+    });
+
+    const res = await controller.startTurn({
+      workspaceId: "ws-p13",
+      userMessage: "整理并修改",
+      profile: makeProfile(),
+    }).done;
+    expect(res.status).toBe("completed");
+
+    // Verify organize_layout actually moved n-upd away from (10, 20)
+    const movedUpd = workspaces.get("ws-p13")?.nodes.find((n) => n.id === "n-upd");
+    expect(movedUpd?.x).not.toBe(10);
+    expect(movedUpd?.title).toBe("Renamed After Layout");
+
+    // Undo MUST restore n-upd back to (10, 20) + original title, AND restored n-del back to (33, 44)!
+    const undo = await controller.undoTurn("ws-p13");
+    expect(undo).not.toBeNull();
+    const afterUndoNodes =
+      workspaces.get("ws-p13")?.nodes.filter((n) => n.deletedAt === null) ?? [];
+    const restoredUpd = afterUndoNodes.find((n) => n.id === "n-upd");
+    expect(restoredUpd).toMatchObject({ title: "Update Target", x: 10, y: 20 });
+
+    const restoredDelId = undo?.nodeIdMap["n-del"] ?? "";
+    const restoredDel = afterUndoNodes.find((n) => n.id === restoredDelId);
+    expect(restoredDel).toMatchObject({ title: "Delete Target", x: 33, y: 44 });
+  });
+
+  it("[R2 P1-5 & P2-8] wires fallbackProxyUrl/proxyUrl/authToken cleanly and short-circuits pre-aborted turns", async () => {
+    const storage = new MemoryStorage();
+    const workspaces = new Map<string, WorkspaceGraphData>([["ws-p15", { nodes: [], edges: [] }]]);
+
+    const observedRuntimes: AdapterRuntimeContext[] = [];
+    const streamSpy = vi.fn();
+    const adapter: ModelAdapter = {
+      kind: "openai_compat",
+      requiresDesktop: false,
+      async *stream(
+        req: StreamRequest,
+        runtime: AdapterRuntimeContext,
+      ): AsyncIterable<StreamChunk> {
+        streamSpy();
+        observedRuntimes.push(runtime);
+        yield { type: "start", model: req.model, startedAt: Date.now() };
+        yield { type: "delta", text: `${BRAINSTORM_CHAT_MARKER}\n完成。` };
+        yield { type: "done", finishReason: "stop" };
+      },
+    };
+
+    const listChatSpy = vi.spyOn(storage, "listChatMessages");
+    const controller = new BrainstormController({
+      storage,
+      adapters: new Map([["openai_compat", adapter]]),
+      getWorkspaceGraph: (wsId) => workspaces.get(wsId),
+      applyWorkspaceGraph: (wsId, next) => {
+        workspaces.set(wsId, { nodes: [...next.nodes], edges: [...next.edges] });
+      },
+      getProxyUrl: () => "https://worker.example.dev/api/proxy",
+      getAuthToken: () => "tok-cloud-123",
+    });
+
+    // P2-8: Pre-aborted signal must NOT call loadWorkspaceHistory or adapter.stream!
+    const preAborted = new AbortController();
+    preAborted.abort();
+    const abortedRes = await controller.startTurn({
+      workspaceId: "ws-p15",
+      userMessage: "取消前",
+      profile: makeProfile(),
+      signal: preAborted.signal,
+    }).done;
+    expect(abortedRes.status).toBe("aborted");
+    expect(listChatSpy).not.toHaveBeenCalled();
+    expect(streamSpy).not.toHaveBeenCalled();
+
+    // P1-5: Direct profile (`useProxy` unset) gets `fallbackProxyUrl` (NOT `proxyUrl`) + `authToken`
+    await controller.startTurn({
+      workspaceId: "ws-p15",
+      userMessage: "直连回退代理",
+      profile: makeProfile(),
+    }).done;
+    expect(observedRuntimes[0]?.proxyUrl).toBeUndefined();
+    expect(observedRuntimes[0]?.fallbackProxyUrl).toBe("https://worker.example.dev/api/proxy");
+    expect(observedRuntimes[0]?.authToken).toBe("tok-cloud-123");
+
+    // P1-5: Explicit `useProxy: true` gets `proxyUrl` (NOT `fallbackProxyUrl`)
+    await controller.startTurn({
+      workspaceId: "ws-p15",
+      userMessage: "显式代理",
+      profile: { ...makeProfile(), config: { useProxy: true } },
+    }).done;
+    expect(observedRuntimes[1]?.proxyUrl).toBe("https://worker.example.dev/api/proxy");
+    expect(observedRuntimes[1]?.fallbackProxyUrl).toBeUndefined();
+  });
+
+  it("[R3 P1-1] never persists or revives (via undo+redo) AI-created nodes/edges manually deleted by user mid-stream while preserving AI soft deletes", async () => {
+    const storage = new MemoryStorage();
+    let tick = 50_000;
+    const nextNow = () => {
+      tick += 10;
+      return tick;
+    };
+
+    const root = createNoteNode({
+      id: "n-root-r3",
+      workspaceId: "ws-r3-p11",
+      title: "Root",
+      x: 0,
+      y: 0,
+      isRoot: true,
+      createdAt: 1_000,
+      updatedAt: 1_000,
+    });
+    const toBeAiDeleted = createNoteNode({
+      id: "n-ai-del-r3",
+      workspaceId: "ws-r3-p11",
+      title: "Obsolete Card",
+      x: 320,
+      y: 0,
+      createdAt: 1_001,
+      updatedAt: 1_001,
+    });
+    await storage.putEntity("nodes", canvasNodeToSyncInput(root), { skipOutbox: true });
+    await storage.putEntity("nodes", canvasNodeToSyncInput(toBeAiDeleted), { skipOutbox: true });
+
+    const workspaces = new Map<string, WorkspaceGraphData>([
+      ["ws-r3-p11", { nodes: [root, toBeAiDeleted], edges: [] }],
+    ]);
+
+    const chunk1 = [
+      BRAINSTORM_CHAT_MARKER,
+      "正在生成节点和连线。",
+      BRAINSTORM_OPS_MARKER,
+      JSON.stringify({
+        op: "create_node",
+        tempId: "tKeep",
+        parentId: "N1",
+        title: "Keep Me",
+      }),
+      JSON.stringify({
+        op: "create_node",
+        tempId: "tDel",
+        parentId: "N1",
+        title: "User Deleted Mid-Stream",
+      }),
+      JSON.stringify({
+        op: "create_edge",
+        sourceNodeId: "N1",
+        targetNodeId: "tDel",
+        label: "依赖",
+      }),
+      JSON.stringify({
+        op: "delete_node",
+        nodeId: "N2",
+      }),
+    ].join("\n");
+    const chunk2 = `\n${BRAINSTORM_END_OPS_MARKER}`;
+
+    let userDeletedNodeId = "";
+    let userDeletedEdgeIds: string[] = [];
+    let survivingCreatedNodeId = "";
+
+    const adapter = makeScriptedAdapter([chunk1, chunk2], {
+      onBeforeChunk(index) {
+        if (index === 1) {
+          // Simulate the user manually removing the AI-created node `tDel` & its incident edges
+          // from live workspace state BEFORE the stream finishes!
+          const cur = workspaces.get("ws-r3-p11");
+          if (!cur) return;
+          const keepNode = cur.nodes.find((n) => n.title === "Keep Me");
+          const targetNode = cur.nodes.find((n) => n.title === "User Deleted Mid-Stream");
+          survivingCreatedNodeId = keepNode?.id ?? "";
+          userDeletedNodeId = targetNode?.id ?? "";
+          const incidentEdges = cur.edges.filter(
+            (e) => e.sourceNodeId === userDeletedNodeId || e.targetNodeId === userDeletedNodeId,
+          );
+          userDeletedEdgeIds = incidentEdges.map((e) => e.id);
+          const delEdgeSet = new Set(userDeletedEdgeIds);
+          workspaces.set("ws-r3-p11", {
+            nodes: cur.nodes.filter((n) => n.id !== userDeletedNodeId),
+            edges: cur.edges.filter((e) => !delEdgeSet.has(e.id)),
+          });
+        }
+      },
+    });
+
+    const controller = new BrainstormController({
+      storage,
+      adapters: new Map([["openai_compat", adapter]]),
+      getWorkspaceGraph: (wsId) => workspaces.get(wsId),
+      applyWorkspaceGraph: (wsId, next) => {
+        workspaces.set(wsId, { nodes: [...next.nodes], edges: [...next.edges] });
+      },
+      now: nextNow,
+    });
+
+    const result = await controller.startTurn({
+      workspaceId: "ws-r3-p11",
+      userMessage: "生成并清理",
+      profile: makeProfile(),
+    }).done;
+
+    expect(result.status).toBe("completed");
+    expect(userDeletedNodeId).toBeTruthy();
+    expect(userDeletedEdgeIds.length).toBeGreaterThanOrEqual(1);
+    expect(survivingCreatedNodeId).toBeTruthy();
+
+    // 1. User-deleted AI-created node & edges MUST NOT be persisted to storage (not even as tombstones)!
+    expect(await storage.getEntity("nodes", userDeletedNodeId)).toBeNull();
+    for (const eid of userDeletedEdgeIds) {
+      expect(await storage.getEntity("edges", eid)).toBeNull();
+    }
+
+    // 2. Surviving AI-created node IS persisted AND AI-initiated soft-delete of n-ai-del-r3 IS persisted!
+    const keptStored = await storage.getEntity("nodes", survivingCreatedNodeId);
+    expect(keptStored).not.toBeNull();
+    expect(keptStored?.deleted_at).toBeNull();
+    const aiDeletedStored = await storage.getEntity("nodes", "n-ai-del-r3");
+    expect(aiDeletedStored?.deleted_at).not.toBeNull();
+
+    // 3. UndoEntry MUST have stripped the manually deleted node & edges cleanly!
+    expect(result.undoEntry).not.toBeNull();
+    expect(result.undoEntry?.createdNodeIds).not.toContain(userDeletedNodeId);
+    expect(Object.hasOwn(result.undoEntry?.createdNodesSnapshot ?? {}, userDeletedNodeId)).toBe(
+      false,
+    );
+    expect(Object.hasOwn(result.undoEntry?.afterNodes ?? {}, userDeletedNodeId)).toBe(false);
+    for (const eid of userDeletedEdgeIds) {
+      expect(result.undoEntry?.createdEdgeIds).not.toContain(eid);
+      expect(Object.hasOwn(result.undoEntry?.createdEdgesSnapshot ?? {}, eid)).toBe(false);
+      expect(Object.hasOwn(result.undoEntry?.afterEdges ?? {}, eid)).toBe(false);
+    }
+
+    // 4. Subsequent undoTurn() + redoTurn() MUST NEVER revive the manually deleted node or edges!
+    const undoOut = await controller.undoTurn("ws-r3-p11");
+    expect(undoOut).not.toBeNull();
+    const activeAfterUndo =
+      workspaces.get("ws-r3-p11")?.nodes.filter((n) => n.deletedAt === null) ?? [];
+    expect(activeAfterUndo.some((n) => n.title === "User Deleted Mid-Stream")).toBe(false);
+    expect(activeAfterUndo.some((n) => n.title === "Keep Me")).toBe(false);
+    expect(activeAfterUndo.some((n) => n.title === "Obsolete Card")).toBe(true);
+
+    const redoOut = await controller.redoTurn("ws-r3-p11");
+    expect(redoOut).not.toBeNull();
+    const activeAfterRedo =
+      workspaces.get("ws-r3-p11")?.nodes.filter((n) => n.deletedAt === null) ?? [];
+    const activeEdgesAfterRedo =
+      workspaces.get("ws-r3-p11")?.edges.filter((e) => e.deletedAt === null) ?? [];
+    expect(activeAfterRedo.some((n) => n.title === "User Deleted Mid-Stream")).toBe(false);
+    expect(activeAfterRedo.some((n) => n.title === "Keep Me")).toBe(true);
+    expect(activeAfterRedo.some((n) => n.title === "Obsolete Card")).toBe(false);
+    expect(activeEdgesAfterRedo.some((e) => e.label === "依赖")).toBe(false);
+
+    const storedNodesAfterRedo = await storage.listEntities("nodes", {
+      workspaceId: "ws-r3-p11",
+    });
+    expect(storedNodesAfterRedo.some((n) => n.title === "User Deleted Mid-Stream")).toBe(false);
+    const storedEdgesAfterRedo = await storage.listEntities("edges", {
+      workspaceId: "ws-r3-p11",
+    });
+    expect(storedEdgesAfterRedo.some((e) => e.label === "依赖")).toBe(false);
+  });
+
+  it("[R3 P2-1] releases activeTurns & protected sync IDs BEFORE emitting turn_aborted on BOTH pre-aborted early-return paths", async () => {
+    const storage = new MemoryStorage();
+    const workspaces = new Map<string, WorkspaceGraphData>([
+      ["ws-r3-p21", { nodes: [], edges: [] }],
+    ]);
+
+    const controller = new BrainstormController({
+      storage,
+      adapters: new Map([
+        [
+          "openai_compat",
+          makeScriptedAdapter([
+            [
+              BRAINSTORM_CHAT_MARKER,
+              "后续回合完成。",
+              BRAINSTORM_OPS_MARKER,
+              JSON.stringify({ op: "create_node", tempId: "tNext", title: "Follow Up" }),
+              BRAINSTORM_END_OPS_MARKER,
+            ].join("\n"),
+          ]),
+        ],
+      ]),
+      getWorkspaceGraph: (wsId) => workspaces.get(wsId),
+      applyWorkspaceGraph: (wsId, next) => {
+        workspaces.set(wsId, { nodes: [...next.nodes], edges: [...next.edges] });
+      },
+    });
+
+    // Path 1: Signal already aborted before startTurn() -> turn_aborted listener MUST see unlocked state
+    // AND be able to start a brand-new turn synchronously inside the callback!
+    let path1ObservedStreaming: boolean | null = null;
+    let path1ObservedProtectedCount = -1;
+    const followUpBox1: { current: ReturnType<BrainstormController["startTurn"]> | null } = {
+      current: null,
+    };
+    const unsub1 = controller.subscribe((evt) => {
+      if (evt.type === "turn_aborted" && path1ObservedStreaming === null) {
+        path1ObservedStreaming = controller.isStreaming("ws-r3-p21");
+        path1ObservedProtectedCount = controller.getProtectedSyncIds("ws-r3-p21").size;
+        followUpBox1.current = controller.startTurn({
+          workspaceId: "ws-r3-p21",
+          userMessage: "回调中发起的新回合1",
+          profile: makeProfile(),
+        });
+      }
+    });
+
+    const preAborted = new AbortController();
+    preAborted.abort();
+    const res1 = await controller.startTurn({
+      workspaceId: "ws-r3-p21",
+      userMessage: "路径1预取消",
+      profile: makeProfile(),
+      signal: preAborted.signal,
+    }).done;
+    unsub1();
+
+    expect(res1.status).toBe("aborted");
+    expect(path1ObservedStreaming).toBe(false);
+    expect(path1ObservedProtectedCount).toBe(0);
+    expect(followUpBox1.current).not.toBeNull();
+    if (!followUpBox1.current) {
+      throw new Error("Expected follow-up turn handle 1");
+    }
+    const followUpRes1 = await followUpBox1.current.done;
+    expect(followUpRes1.status).toBe("completed");
+    expect(controller.canUndo("ws-r3-p21")).toBe(true);
+
+    // Path 2: Aborted while waiting on waitForWorkspaceQueue (e.g., an in-flight undoTurn holding queue)
+    let releaseQueue!: () => void;
+    let enteredQueue!: () => void;
+    const enteredQueuePromise = new Promise<void>((resolve) => {
+      enteredQueue = resolve;
+    });
+    const releaseQueuePromise = new Promise<void>((resolve) => {
+      releaseQueue = resolve;
+    });
+    const origDeleteEntity = storage.deleteEntity.bind(storage);
+    let pauseNextDelete = true;
+    storage.deleteEntity = async (entity, id, opts) => {
+      if (pauseNextDelete && entity === "nodes") {
+        pauseNextDelete = false;
+        enteredQueue();
+        await releaseQueuePromise;
+      }
+      return origDeleteEntity(entity, id, opts);
+    };
+
+    const pendingUndo = controller.undoTurn("ws-r3-p21");
+    await enteredQueuePromise;
+
+    let path2ObservedStreaming: boolean | null = null;
+    let path2ObservedProtectedCount = -1;
+    const followUpBox2: { current: ReturnType<BrainstormController["startTurn"]> | null } = {
+      current: null,
+    };
+    const unsub2 = controller.subscribe((evt) => {
+      if (evt.type === "turn_aborted" && path2ObservedStreaming === null) {
+        path2ObservedStreaming = controller.isStreaming("ws-r3-p21");
+        path2ObservedProtectedCount = controller.getProtectedSyncIds("ws-r3-p21").size;
+        followUpBox2.current = controller.startTurn({
+          workspaceId: "ws-r3-p21",
+          userMessage: "回调中发起的新回合2",
+          profile: makeProfile(),
+        });
+      }
+    });
+
+    const queuedTurn = controller.startTurn({
+      workspaceId: "ws-r3-p21",
+      userMessage: "路径2队列中取消",
+      profile: makeProfile(),
+    });
+    // Let startTurn advance past resolveAdapterAndProfile into waitForWorkspaceQueue, then stop it!
+    await Promise.resolve();
+    await Promise.resolve();
+    controller.stop("ws-r3-p21");
+    releaseQueue();
+
+    await pendingUndo;
+    const res2 = await queuedTurn.done;
+    unsub2();
+
+    expect(res2.status).toBe("aborted");
+    expect(path2ObservedStreaming).toBe(false);
+    expect(path2ObservedProtectedCount).toBe(0);
+    expect(followUpBox2.current).not.toBeNull();
+    if (!followUpBox2.current) {
+      throw new Error("Expected follow-up turn handle 2");
+    }
+    const followUpRes2 = await followUpBox2.current.done;
+    expect(followUpRes2.status).toBe("completed");
+  });
+});

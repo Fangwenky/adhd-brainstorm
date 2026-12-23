@@ -6,9 +6,11 @@ import {
   type CanvasEdge,
   type CanvasNode,
   type CanvasNodeKind,
+  type ChatMessage,
   composeMarkdownDoc,
   convertNodeKind,
   createCanvasEdge,
+  createChatMessage,
   createNoteNode,
   createSourceSelection,
   createTableNode,
@@ -32,6 +34,7 @@ import {
   isTableData,
   isValidTableJson,
   MOTION_TOKENS,
+  type NodeSizeInput,
   type NoteNode,
   normalizeVisibleNodeKind,
   parseMarkdownDoc,
@@ -62,11 +65,13 @@ import {
   useState,
 } from "react";
 import {
+  chatMessageToSyncInput,
   formatClockLabel,
   generateStorageId,
   parseStoredAiNodeMeta,
   type StorageAdapter,
   type StoredAiNodeMeta,
+  syncChatMessageRecordToDomain,
 } from "../adapters/storage.js";
 import {
   ATLAS_LOD_METRICS,
@@ -95,6 +100,8 @@ import {
 import {
   Canvas2DRenderer,
   type CanvasRenderer,
+  computeEdgeDisconnectButtonPos,
+  EDGE_LABEL_FADE_IN_MS,
   type FadingEdgeGhost,
   type RubberBandRenderState,
   type WorkspaceNodeGeometry,
@@ -200,6 +207,10 @@ import {
   workspaceToSyncInput,
 } from "../persistence/spatialPersistence.js";
 import { syncThemeColorMeta } from "../pwa/registerServiceWorker.js";
+import {
+  BrainstormController,
+  type BrainstormControllerEvent,
+} from "../stream/brainstormController.js";
 import { MockStreamEngine } from "../stream/mockStreamEngine.js";
 import type { StreamCoordinatorEvent } from "../stream/streamCoordinator.js";
 import { isCrossOriginApiBaseUrl } from "../sync/authClient.js";
@@ -690,6 +701,8 @@ export interface SpatialAppProps {
   readonly syncConfig?: SyncRuntimeConfig;
   /** Optional navigation callback (used for OpenRouter OAuth redirect in tests). */
   readonly onNavigate?: (url: string) => void;
+  /** Optional headless callback receiving the mounted BrainstormController instance (used by tests & M3). */
+  readonly onBrainstormControllerReady?: (controller: BrainstormController | null) => void;
 }
 
 const LEFT_SIDEBAR_RESERVED_PX = 288;
@@ -782,6 +795,7 @@ type PendingUndoAction =
       readonly type: "edge";
       readonly board: "atlas" | "workspace";
       readonly workspaceId: string | null;
+      readonly edgeId?: string;
       readonly sourceId: string;
       readonly targetId: string;
       readonly kind?: "branch" | "cross_link";
@@ -807,6 +821,7 @@ type PendingUndoAction =
       readonly edges: readonly CanvasEdge[];
       readonly incidentLinks: readonly WorkspaceLink[];
       readonly thinkingByNodeId: Readonly<Record<string, string>>;
+      readonly chatMessagesReady?: Promise<readonly ChatMessage[]>;
       readonly x: number;
       readonly y: number;
       readonly expiresAt: number;
@@ -838,6 +853,14 @@ type PendingUndoAction =
       readonly workspaceId: string;
       readonly previousTitle: string;
       readonly previousSummary: string;
+      readonly x: number;
+      readonly y: number;
+      readonly expiresAt: number;
+    }
+  | {
+      readonly type: "brainstorm_turn";
+      readonly workspaceId: string;
+      readonly turnId: string;
       readonly x: number;
       readonly y: number;
       readonly expiresAt: number;
@@ -925,6 +948,11 @@ function remapUndoStackIds(
           ...entry,
           workspaceId: mapWs(entry.workspaceId),
         };
+      case "brainstorm_turn":
+        return {
+          ...entry,
+          workspaceId: mapWs(entry.workspaceId),
+        };
       case "workspace":
         return {
           ...entry,
@@ -947,6 +975,7 @@ export function SpatialApp({
   fetchImpl,
   syncConfig,
   onNavigate,
+  onBrainstormControllerReady,
 }: SpatialAppProps = {}) {
   const ownedStorageRef = useRef<boolean>(injectedStorage === undefined);
   const storageRef = useRef<StorageAdapter | null>(null);
@@ -1244,6 +1273,9 @@ export function SpatialApp({
     releaseEntityBusy: (id: string) => void;
     flushDeferredHydration: () => Promise<boolean>;
     updateSyncedSettings: (patch: Partial<SyncedUserSettings>) => Promise<void>;
+    getProxyUrl: () => string | undefined;
+    getAuthToken: () => string | null;
+    resolveProfileSecret: (profileId: string) => Promise<string | null>;
   } | null>(null);
   const atlasInteractionModeRef = useRef<AtlasInteractionMode>("card");
   const searchOpenRef = useRef<boolean>(false);
@@ -1321,6 +1353,7 @@ export function SpatialApp({
     board: "atlas" | "workspace";
     edgeId: string;
     mid: readonly [number, number];
+    buttonPos: readonly [number, number];
     lastSeenMs: number;
   } | null>(null);
   const selectedEdgeRef = useRef<{
@@ -1483,6 +1516,39 @@ export function SpatialApp({
   const streamCoordinatorLookupRef = useRef<{
     current: { getNodeStatus(nodeId: string): string | null } | null;
   } | null>(null);
+  const brainstormControllerRef = useRef<BrainstormController | null>(null);
+  const pinnedNodeIdsRef = useRef<Map<string, Set<string>>>(new Map());
+  const pendingBrainstormGrowthOriginsRef = useRef<
+    Map<
+      string,
+      {
+        readonly originX: number;
+        readonly originY: number;
+        readonly targetX: number;
+        readonly targetY: number;
+      }
+    >
+  >(new Map());
+  const pendingBrainstormMovesRef = useRef<
+    Map<
+      string,
+      {
+        readonly prevX: number;
+        readonly prevY: number;
+        readonly targetX: number;
+        readonly targetY: number;
+      }
+    >
+  >(new Map());
+
+  const markNodePinned = useCallback((workspaceId: string, nodeId: string) => {
+    let set = pinnedNodeIdsRef.current.get(workspaceId);
+    if (!set) {
+      set = new Set<string>();
+      pinnedNodeIdsRef.current.set(workspaceId, set);
+    }
+    set.add(nodeId);
+  }, []);
   const bannerTimerRef = useRef<number | null>(null);
 
   const showCanvasBanner = useCallback((text: string, warning = false, autoDismissMs = 4000) => {
@@ -1643,6 +1709,31 @@ export function SpatialApp({
       edgeDisconnectBtnRef.current.classList.remove("is-hovered", "is-touch-mode");
     }
   }, []);
+
+  const resolveEdgeDisconnectBtnPos = useCallback(
+    (
+      boardKind: "atlas" | "workspace",
+      edgeId: string,
+      mid: readonly [number, number],
+      touchMode = false,
+    ): readonly [number, number] => {
+      if (boardKind !== "workspace") {
+        return mid;
+      }
+      const wsId = activeWorkspaceIdRef.current;
+      const edgeMeta = wsId
+        ? workspaceContentRef.current[wsId]?.edges.find((e) => e.id === edgeId)
+        : undefined;
+      const pos = computeEdgeDisconnectButtonPos(
+        mid[0],
+        mid[1],
+        edgeMeta?.label,
+        touchMode ? { buttonRadiusPx: 16 } : undefined,
+      );
+      return [pos.x, pos.y];
+    },
+    [],
+  );
 
   const clearLongPressActionTarget = useCallback(() => {
     longPressActionTargetRef.current = null;
@@ -2075,6 +2166,12 @@ export function SpatialApp({
       if (activeTransientId) {
         protectedIds.add(activeTransientId);
       }
+      const brainstormProtected = brainstormControllerRef.current?.getProtectedSyncIds();
+      if (brainstormProtected) {
+        for (const id of brainstormProtected) {
+          protectedIds.add(id);
+        }
+      }
 
       const coordinator = streamCoordinatorLookupRef.current?.current ?? null;
       const isNodeProtected = (nodeId: string, prevNode?: CanvasNode): boolean => {
@@ -2115,23 +2212,66 @@ export function SpatialApp({
           for (const prevNode of prevBundle.nodes) {
             prevById.set(prevNode.id, prevNode);
           }
-          const nextNodes = incomingBundle.nodes.map((incomingNode) => {
+          const nextNodes: CanvasNode[] = [];
+          const emittedNodeIds = new Set<string>();
+          for (const incomingNode of incomingBundle.nodes) {
             const prevNode = prevById.get(incomingNode.id);
             if (prevNode && isNodeProtected(incomingNode.id, prevNode)) {
-              return prevNode;
+              nextNodes.push(prevNode);
+              emittedNodeIds.add(prevNode.id);
+              continue;
             }
-            return incomingNode;
-          });
-          // P1-5: Preserve any active in-memory transient new card so background sync pulls NEVER wipe it!
-          if (activeTransientId) {
-            const transientPrevNode = prevById.get(activeTransientId);
-            if (transientPrevNode && !nextNodes.some((n) => n.id === activeTransientId)) {
-              nextNodes.push(transientPrevNode);
+            // P1-4: Do not resurrect a node soft-deleted in-memory mid-stream by Brainstorm.
+            if (brainstormProtected?.has(incomingNode.id) && !prevNode) {
+              continue;
+            }
+            nextNodes.push(incomingNode);
+            emittedNodeIds.add(incomingNode.id);
+          }
+          // P1-5 & P1-4: Preserve active in-memory transient card AND in-flight Brainstorm created nodes!
+          for (const prevNode of prevBundle.nodes) {
+            if (emittedNodeIds.has(prevNode.id)) {
+              continue;
+            }
+            if (prevNode.id === activeTransientId || brainstormProtected?.has(prevNode.id)) {
+              nextNodes.push(prevNode);
+              emittedNodeIds.add(prevNode.id);
             }
           }
+
+          // P1-4: Protect in-flight Brainstorm streaming created/updated/deleted edges during hydration!
+          let nextEdges = incomingBundle.edges;
+          if (brainstormProtected && brainstormProtected.size > 0) {
+            const prevEdgeById = new Map<string, CanvasEdge>();
+            for (const prevEdge of prevBundle.edges) {
+              prevEdgeById.set(prevEdge.id, prevEdge);
+            }
+            const mergedEdges: CanvasEdge[] = [];
+            const emittedEdgeIds = new Set<string>();
+            for (const incomingEdge of incomingBundle.edges) {
+              const prevEdge = prevEdgeById.get(incomingEdge.id);
+              if (brainstormProtected.has(incomingEdge.id)) {
+                if (prevEdge) {
+                  mergedEdges.push(prevEdge);
+                  emittedEdgeIds.add(prevEdge.id);
+                }
+                continue;
+              }
+              mergedEdges.push(incomingEdge);
+              emittedEdgeIds.add(incomingEdge.id);
+            }
+            for (const prevEdge of prevBundle.edges) {
+              if (!emittedEdgeIds.has(prevEdge.id) && brainstormProtected.has(prevEdge.id)) {
+                mergedEdges.push(prevEdge);
+                emittedEdgeIds.add(prevEdge.id);
+              }
+            }
+            nextEdges = mergedEdges;
+          }
+
           merged[wsId] = {
             nodes: nextNodes,
-            edges: incomingBundle.edges,
+            edges: nextEdges,
           };
         }
         return merged;
@@ -2607,7 +2747,7 @@ export function SpatialApp({
     [clearThinkingForNode, enqueuePersist, markTableNodeStreaming, storage],
   );
 
-  const getActiveBusyEntityIds = useCallback((): ReadonlySet<string> => {
+  const getUserBusyEntityIds = useCallback((): ReadonlySet<string> => {
     const busy = new Set<string>();
     if (canvasEditingNodeIdRef.current) {
       busy.add(canvasEditingNodeIdRef.current);
@@ -2637,6 +2777,17 @@ export function SpatialApp({
     return busy;
   }, []);
 
+  const getActiveBusyEntityIds = useCallback((): ReadonlySet<string> => {
+    const busy = new Set<string>(getUserBusyEntityIds());
+    const brainstormProtected = brainstormControllerRef.current?.getProtectedSyncIds();
+    if (brainstormProtected) {
+      for (const id of brainstormProtected) {
+        busy.add(id);
+      }
+    }
+    return busy;
+  }, [getUserBusyEntityIds]);
+
   const handleSyncedSettingsApplied = useCallback((settings: SyncedUserSettings) => {
     setLocalPrefs((prev) => {
       if (
@@ -2661,8 +2812,12 @@ export function SpatialApp({
   }, []);
 
   const handleBeforeClearLocalData = useCallback(async () => {
-    // P1-5: Immediately block any editor unmount flush() / blur write-back before React unmounts editors!
+    // P1-5 & P0-3: Immediately block editor/brainstorm write-backs and abort+discard all active Brainstorm turns BEFORE clearing storage!
     clearingLocalDataRef.current = true;
+    await brainstormControllerRef.current?.abortAllAndClear();
+    pinnedNodeIdsRef.current.clear();
+    pendingBrainstormGrowthOriginsRef.current.clear();
+    pendingBrainstormMovesRef.current.clear();
     workspacesRef.current = [];
     workspaceLinksRef.current = [];
     workspaceContentRef.current = {};
@@ -2741,6 +2896,10 @@ export function SpatialApp({
       setCardMenuCloseSeq((s) => s + 1);
     }
     seededStreamWorkspacesRef.current.clear();
+    brainstormControllerRef.current?.stopAll();
+    pinnedNodeIdsRef.current.clear();
+    pendingBrainstormGrowthOriginsRef.current.clear();
+    pendingBrainstormMovesRef.current.clear();
     workspacesRef.current = [];
     workspaceLinksRef.current = [];
     workspaceContentRef.current = {};
@@ -2774,6 +2933,9 @@ export function SpatialApp({
     releaseEntityBusy: cloudRuntime.releaseEntityBusy,
     flushDeferredHydration: cloudRuntime.flushDeferredHydration,
     updateSyncedSettings: cloudRuntime.updateSyncedSettings,
+    getProxyUrl: cloudRuntime.getProxyUrl,
+    getAuthToken: cloudRuntime.getAuthToken,
+    resolveProfileSecret: cloudRuntime.resolveProfileSecret,
   };
 
   const activeProfileRef = useRef(cloudRuntime.activeProfile);
@@ -3274,6 +3436,7 @@ export function SpatialApp({
         type: "edge",
         board: "workspace",
         workspaceId: wsId,
+        edgeId,
         sourceId: existing.sourceNodeId,
         targetId: existing.targetNodeId,
         kind: existing.kind,
@@ -3296,8 +3459,32 @@ export function SpatialApp({
     hideUndoToast();
 
     while (undoStackRef.current.length > 0) {
+      const top = undoStackRef.current[undoStackRef.current.length - 1];
+      if (!top) return;
+
+      // P1-6: Never pop a brainstorm_turn entry while a Brainstorm stream is active on its workspace.
+      if (top.type === "brainstorm_turn") {
+        const ctrl = brainstormControllerRef.current;
+        if (ctrl?.isStreaming(top.workspaceId)) {
+          return;
+        }
+        const popped = undoStackRef.current.pop();
+        if (popped?.type !== "brainstorm_turn") {
+          continue;
+        }
+        // If this brainstorm_turn entry is stale/no-longer-present in BrainstormController, keep scanning!
+        if (!ctrl?.hasUndoTurn(popped.workspaceId, popped.turnId)) {
+          continue;
+        }
+        void ctrl.undoTurn(popped.workspaceId, popped.turnId);
+        return;
+      }
+
       const pending = undoStackRef.current.pop();
       if (!pending) return;
+      if (pending.type === "brainstorm_turn") {
+        continue;
+      }
 
       const nowMs = Date.now();
       const nowPerf = performance.now();
@@ -3492,6 +3679,7 @@ export function SpatialApp({
           triggerPulseWorkspaceRef.current?.(newWsId);
         }
 
+        const savedChatMessagesReady = pending.chatMessagesReady;
         void enqueuePersist(async () => {
           const baseNow = Date.now();
           await storage.putEntity("workspaces", workspaceToSyncInput(restoredWs), { now: baseNow });
@@ -3513,6 +3701,30 @@ export function SpatialApp({
             await storage.putEntity("workspace_links", workspaceLinkToSyncInput(link), {
               now: baseNow + 3,
             });
+          }
+          // P1-7: Losslessly restore workspace chat_messages with fresh UUIDs, new workspaceId & remapped referencedNodeIds.
+          if (savedChatMessagesReady) {
+            const savedChatMessages = await savedChatMessagesReady.catch(() => []);
+            for (let i = 0; i < savedChatMessages.length; i += 1) {
+              const oldMsg = savedChatMessages[i];
+              if (!oldMsg) continue;
+              const restoredMsg = createChatMessage({
+                id: generateStorageId("msg"),
+                workspaceId: newWsId,
+                role: oldMsg.role,
+                content: oldMsg.content,
+                opsJson: oldMsg.opsJson,
+                referencedNodeIds: oldMsg.referencedNodeIds.map((nid) => nodeIdMap.get(nid) ?? nid),
+                appliedSummaryJson: oldMsg.appliedSummaryJson,
+                model: oldMsg.model,
+                createdAt: oldMsg.createdAt,
+                updatedAt: baseNow + 4 + i,
+                deletedAt: null,
+              });
+              await storage.saveChatMessage(chatMessageToSyncInput(restoredMsg), {
+                now: restoredMsg.updatedAt,
+              });
+            }
           }
           await notifyLocalMutationRef.current();
         });
@@ -3850,6 +4062,7 @@ export function SpatialApp({
 
         const restoredEdges: CanvasEdge[] = [];
         const candidateEdges = [...bundle.edges];
+        const restoredEdgeIdMap: Record<string, string> = {};
         for (const oldEdge of pending.incidentEdges) {
           const nextSourceId =
             oldEdge.sourceNodeId === oldNodeId ? newNodeId : oldEdge.sourceNodeId;
@@ -3889,6 +4102,7 @@ export function SpatialApp({
           });
           restoredEdges.push(newEdge);
           candidateEdges.push(newEdge);
+          restoredEdgeIdMap[oldEdge.id] = newEdge.id;
           bornEdgesRef.current.set(newEdge.id, nowPerf);
         }
 
@@ -3898,6 +4112,11 @@ export function SpatialApp({
           new Map(),
           new Map([[oldNodeId, newNodeId]]),
         );
+        const wsPinned = pinnedNodeIdsRef.current.get(wsId);
+        if (wsPinned?.has(oldNodeId)) {
+          wsPinned.delete(oldNodeId);
+          wsPinned.add(newNodeId);
+        }
         if (pending.thinking && pending.thinking.length > 0) {
           thinkingByNodeIdRef.current = {
             ...thinkingByNodeIdRef.current,
@@ -3905,13 +4124,22 @@ export function SpatialApp({
           };
           setThinkingByNodeId((prev) => ({ ...prev, [newNodeId]: pending.thinking ?? "" }));
         }
+        const nextWsNodes = [...nextSurvivingNodes, restoredNode];
+        const nextWsEdges = [...bundle.edges, ...restoredEdges];
         workspaceContentRef.current = {
           ...workspaceContentRef.current,
           [wsId]: {
-            nodes: [...nextSurvivingNodes, restoredNode],
-            edges: [...bundle.edges, ...restoredEdges],
+            nodes: nextWsNodes,
+            edges: nextWsEdges,
           },
         };
+        // P1-6: Keep BrainstormController undo/redo stacks 100% consistent with fresh UUIDs!
+        brainstormControllerRef.current?.remapWorkspaceUndoRedoStacks(
+          wsId,
+          { [oldNodeId]: newNodeId },
+          restoredEdgeIdMap,
+          { workspaceId: wsId, nodes: nextWsNodes, edges: nextWsEdges },
+        );
         sessionCreatedNodeIdsRef.current.add(restoredNode.id);
         setWorkspaceContent((prev) => {
           const cur = prev[wsId];
@@ -4033,13 +4261,22 @@ export function SpatialApp({
       });
       bornEdgesRef.current.set(restoredEdge.id, nowPerf);
       localMutationSeqRef.current += 1;
+      const nextWsEdges = [...bundle.edges, restoredEdge];
       workspaceContentRef.current = {
         ...workspaceContentRef.current,
         [wsId]: {
           ...bundle,
-          edges: [...bundle.edges, restoredEdge],
+          edges: nextWsEdges,
         },
       };
+      if (pending.edgeId) {
+        brainstormControllerRef.current?.remapWorkspaceUndoRedoStacks(
+          wsId,
+          {},
+          { [pending.edgeId]: restoredEdge.id },
+          { workspaceId: wsId, nodes: bundle.nodes, edges: nextWsEdges },
+        );
+      }
       setWorkspaceContent((prev) => {
         const cur = prev[wsId];
         if (!cur) return prev;
@@ -4724,6 +4961,207 @@ export function SpatialApp({
     });
   }, [labParams]);
 
+  // Headless v0.6-M2 BrainstormController lifecycle (ZERO M3 UI; cleans up active streams on unmount)
+  useEffect(() => {
+    const controller = new BrainstormController({
+      storage,
+      onRequestSyncPush: async () => {
+        await notifyLocalMutationRef.current();
+      },
+      getWorkspaceGraph: (wsId) => workspaceContentRef.current[wsId],
+      applyWorkspaceGraph: (wsId, next) => {
+        // P0-3: Never write back to wiped storage or a deleted workspace.
+        if (clearingLocalDataRef.current) {
+          return;
+        }
+        const isWorkspaceAlive = workspacesRef.current.some(
+          (w) => w.id === wsId && w.deletedAt === null,
+        );
+        if (!isWorkspaceAlive) {
+          return;
+        }
+        const activeNodes = next.nodes.filter((n) => n.deletedAt === null);
+        const activeEdges = next.edges.filter((e) => e.deletedAt === null);
+        localMutationSeqRef.current += 1;
+        workspaceContentRef.current = {
+          ...workspaceContentRef.current,
+          [wsId]: { nodes: activeNodes, edges: activeEdges },
+        };
+        setWorkspaceContent((prev) => ({
+          ...prev,
+          [wsId]: { nodes: activeNodes, edges: activeEdges },
+        }));
+      },
+      getNodeSizes: (wsId) => {
+        const bundle = workspaceContentRef.current[wsId];
+        if (!bundle) {
+          return undefined;
+        }
+        const sizes = new Map<string, NodeSizeInput>();
+        for (const node of bundle.nodes) {
+          if (node.deletedAt !== null) {
+            continue;
+          }
+          const measuredH = cardHeightsRef.current.get(node.id);
+          const height = measuredH ?? node.height;
+          if (height !== null && Number.isFinite(height) && height > 0) {
+            sizes.set(node.id, { width: node.width, height });
+          }
+        }
+        return sizes;
+      },
+      getPinnedNodeIds: (wsId) => pinnedNodeIdsRef.current.get(wsId),
+      getBusyNodeIds: () => getUserBusyEntityIds(),
+      getViewportAnchor: (wsId) => {
+        const { width, height } = viewportSizeRef.current;
+        const cam =
+          wsId === activeWorkspaceIdRef.current
+            ? wsCamRef.current
+            : (savedCamerasRef.current.get(wsId) ?? null);
+        if (!cam) {
+          return null;
+        }
+        return screenToWorld(cam, width / 2, height / 2);
+      },
+      resolveSecret: (profileId) =>
+        cloudRuntimeControlsRef.current?.resolveProfileSecret(profileId) ??
+        storage.getLocalSecret(profileId),
+      getProxyUrl: () => cloudRuntimeControlsRef.current?.getProxyUrl(),
+      getAuthToken: () => cloudRuntimeControlsRef.current?.getAuthToken() ?? null,
+      getEnablePromptCache: () => enablePromptCacheRef.current,
+      fetchImpl,
+    });
+
+    const applyBrainstormIdRemap = (
+      workspaceId: string,
+      nodeIdMapRec: Readonly<Record<string, string>>,
+    ) => {
+      const entries = Object.entries(nodeIdMapRec);
+      if (entries.length === 0) {
+        return;
+      }
+      const nodeMap = new Map<string, string>(entries);
+      undoStackRef.current = remapUndoStackIds(undoStackRef.current, new Map(), nodeMap);
+      const wsPinned = pinnedNodeIdsRef.current.get(workspaceId);
+      if (wsPinned && wsPinned.size > 0) {
+        const nextPinned = new Set<string>();
+        for (const id of wsPinned) {
+          nextPinned.add(nodeMap.get(id) ?? id);
+        }
+        pinnedNodeIdsRef.current.set(workspaceId, nextPinned);
+      }
+    };
+
+    const handleBrainstormEvent = (event: BrainstormControllerEvent) => {
+      if (event.type === "op_applied") {
+        if (event.workspaceId !== activeWorkspaceIdRef.current) {
+          return;
+        }
+        const nowPerf = performance.now();
+        for (const edgeId of event.result.createdEdgeIds) {
+          bornEdgesRef.current.set(edgeId, nowPerf);
+        }
+        if (!reducedMotionRef.current) {
+          // P1-10: Queue layout moves so wsPhysicsRef.loadGraph() initializes px/py to prevPos before gliding!
+          for (const [nodeId, targetPos] of event.layoutMovedPositions.entries()) {
+            const prevPos = event.layoutPreviousPositions.get(nodeId);
+            if (prevPos) {
+              const existingPending = pendingBrainstormMovesRef.current.get(nodeId);
+              pendingBrainstormMovesRef.current.set(nodeId, {
+                prevX: existingPending ? existingPending.prevX : prevPos.x,
+                prevY: existingPending ? existingPending.prevY : prevPos.y,
+                targetX: targetPos.x,
+                targetY: targetPos.y,
+              });
+            }
+          }
+          for (const [nodeId, origin] of event.createdNodeOrigins.entries()) {
+            const createdNode = event.result.state.nodes.find((n) => n.id === nodeId);
+            if (createdNode) {
+              pendingBrainstormGrowthOriginsRef.current.set(nodeId, {
+                originX: origin.x,
+                originY: origin.y,
+                targetX: createdNode.x,
+                targetY: createdNode.y,
+              });
+            }
+          }
+        }
+        return;
+      }
+
+      if (
+        event.type === "turn_completed" ||
+        event.type === "turn_aborted" ||
+        event.type === "turn_error"
+      ) {
+        if (event.result.undoEntry !== null) {
+          const nextEntry: PendingUndoAction = {
+            type: "brainstorm_turn",
+            workspaceId: event.workspaceId,
+            turnId: event.turnId,
+            x: 0,
+            y: 0,
+            expiresAt: 0,
+          };
+          const nextStack = [...undoStackRef.current, nextEntry];
+          if (nextStack.length > MAX_UNDO_STACK_DEPTH) {
+            nextStack.splice(0, nextStack.length - MAX_UNDO_STACK_DEPTH);
+          }
+          undoStackRef.current = nextStack;
+        }
+        // P1-4: Immediately reconcile any remote Sync Pull deferred while Brainstorm was streaming!
+        void cloudRuntimeControlsRef.current?.flushDeferredHydration().catch(() => {});
+        return;
+      }
+
+      if (event.type === "turn_undone") {
+        undoStackRef.current = undoStackRef.current.filter(
+          (entry) => !(entry.type === "brainstorm_turn" && entry.turnId === event.turnId),
+        );
+        applyBrainstormIdRemap(event.workspaceId, event.undoResult.restoredNodeIdMap);
+        return;
+      }
+
+      if (event.type === "turn_redone") {
+        applyBrainstormIdRemap(event.workspaceId, event.redoResult.redoNodeIdMap);
+        const alreadyQueued = undoStackRef.current.some(
+          (entry) => entry.type === "brainstorm_turn" && entry.turnId === event.turnId,
+        );
+        if (!alreadyQueued) {
+          const nextStack: PendingUndoAction[] = [
+            ...undoStackRef.current,
+            {
+              type: "brainstorm_turn",
+              workspaceId: event.workspaceId,
+              turnId: event.turnId,
+              x: 0,
+              y: 0,
+              expiresAt: 0,
+            },
+          ];
+          if (nextStack.length > MAX_UNDO_STACK_DEPTH) {
+            nextStack.splice(0, nextStack.length - MAX_UNDO_STACK_DEPTH);
+          }
+          undoStackRef.current = nextStack;
+        }
+      }
+    };
+
+    const unsubscribe = controller.subscribe(handleBrainstormEvent);
+    brainstormControllerRef.current = controller;
+    onBrainstormControllerReady?.(controller);
+
+    return () => {
+      unsubscribe();
+      controller.dispose();
+      if (brainstormControllerRef.current === controller) {
+        brainstormControllerRef.current = null;
+      }
+      onBrainstormControllerReady?.(null);
+    };
+  }, [fetchImpl, getUserBusyEntityIds, onBrainstormControllerReady, storage]);
+
   // Sync active workspace nodes into Workspace PhysicsEngine & visible node set
   useEffect(() => {
     if (!activeWorkspaceId) {
@@ -4748,6 +5186,36 @@ export function SpatialApp({
         weight: edge.kind === "branch" ? 1 : MOTION_TOKENS.network.weakWeight,
       })),
     );
+    if (pendingBrainstormGrowthOriginsRef.current.size > 0) {
+      if (!reducedMotionRef.current) {
+        for (const [nodeId, origin] of pendingBrainstormGrowthOriginsRef.current.entries()) {
+          const pNode = wsPhysicsRef.current.getNode(nodeId);
+          if (pNode) {
+            pNode.px = origin.originX;
+            pNode.py = origin.originY;
+            pNode.vx = 0;
+            pNode.vy = 0;
+            wsPhysicsRef.current.startAvoidance(nodeId, origin.targetX, origin.targetY);
+          }
+        }
+      }
+      pendingBrainstormGrowthOriginsRef.current.clear();
+    }
+    if (pendingBrainstormMovesRef.current.size > 0) {
+      if (!reducedMotionRef.current) {
+        for (const [nodeId, move] of pendingBrainstormMovesRef.current.entries()) {
+          const pNode = wsPhysicsRef.current.getNode(nodeId);
+          if (pNode) {
+            pNode.px = move.prevX;
+            pNode.py = move.prevY;
+            pNode.vx = 0;
+            pNode.vy = 0;
+            wsPhysicsRef.current.startAvoidance(nodeId, move.targetX, move.targetY);
+          }
+        }
+      }
+      pendingBrainstormMovesRef.current.clear();
+    }
     syncVisibleNodeIds();
   }, [activeWorkspaceId, workspaceContent, syncVisibleNodeIds]);
 
@@ -5314,7 +5782,7 @@ export function SpatialApp({
         );
       }
       for (const [id, bornAt] of bornEdgesRef.current.entries()) {
-        if (nowMs - bornAt > EDGE_CONNECT_METRICS.drawInMs + 50) {
+        if (nowMs - bornAt > EDGE_CONNECT_METRICS.drawInMs + EDGE_LABEL_FADE_IN_MS + 50) {
           bornEdgesRef.current.delete(id);
         }
       }
@@ -6138,12 +6606,26 @@ export function SpatialApp({
         const visibleXMid =
           visibleXRouted?.mid ??
           (hoveredEdgeRef.current?.board === activeBoard ? hoveredEdgeRef.current.mid : null);
+        const visibleXTouchMode =
+          visibleXEdgeId !== null &&
+          selectedEdgeRef.current?.board === activeBoard &&
+          selectedEdgeRef.current.edgeId === visibleXEdgeId &&
+          selectedEdgeTouchModeRef.current;
+        const visibleXBtnPos =
+          visibleXEdgeId !== null && visibleXMid !== null
+            ? resolveEdgeDisconnectBtnPos(
+                activeBoard,
+                visibleXEdgeId,
+                visibleXMid,
+                visibleXTouchMode,
+              )
+            : null;
         const pointerInVisibleX =
-          visibleXMid !== null &&
+          visibleXBtnPos !== null &&
           !hotspotSuppressed &&
           ptr.inside &&
           ptr.buttons === 0 &&
-          Math.hypot(ptr.x - visibleXMid[0], ptr.y - visibleXMid[1]) <=
+          Math.hypot(ptr.x - visibleXBtnPos[0], ptr.y - visibleXBtnPos[1]) <=
             EDGE_CONNECT_METRICS.xKeepPx;
 
         const boardRects = activeBoard === "atlas" ? getAtlasCardRects() : getWorkspaceCardRects();
@@ -6203,47 +6685,70 @@ export function SpatialApp({
           }
         }
 
-        // Edge hover & × midpoint disconnect button (suppressed while hotspot or drag is active)
+        // Edge hover & × midpoint disconnect button (suppressed while hotspot, drag, or touch-selected mode is active)
         const activeHotspot = Boolean(edgeHotRef.current?.active);
         const canHoverEdge =
-          !hotspotSuppressed && !activeHotspot && ptr.buttons === 0 && ptr.inside;
+          !hotspotSuppressed &&
+          !activeHotspot &&
+          !selectedEdgeTouchModeRef.current &&
+          ptr.buttons === 0 &&
+          ptr.inside;
+        const currentHover =
+          hoveredEdgeRef.current?.board === activeBoard ? hoveredEdgeRef.current : null;
         const edgeHit = canHoverEdge
           ? hitTestRoutedEdge(
               routedList,
               ptr.x,
               ptr.y,
-              hoveredEdgeRef.current?.board === activeBoard ? hoveredEdgeRef.current.edgeId : null,
+              currentHover?.edgeId ?? null,
+              currentHover?.buttonPos ?? null,
             )
           : null;
 
         if (edgeHit) {
+          const btnPos = resolveEdgeDisconnectBtnPos(
+            activeBoard,
+            edgeHit.edge.id,
+            edgeHit.edge.mid,
+            false,
+          );
           hoveredEdgeRef.current = {
             board: activeBoard,
             edgeId: edgeHit.edge.id,
             mid: edgeHit.edge.mid,
+            buttonPos: btnPos,
             lastSeenMs: nowMs,
           };
           if (edgeDisconnectBtnRef.current) {
             edgeDisconnectBtnRef.current.style.display = "block";
-            edgeDisconnectBtnRef.current.style.left = `${edgeHit.edge.mid[0]}px`;
-            edgeDisconnectBtnRef.current.style.top = `${edgeHit.edge.mid[1]}px`;
+            edgeDisconnectBtnRef.current.style.left = `${btnPos[0]}px`;
+            edgeDisconnectBtnRef.current.style.top = `${btnPos[1]}px`;
             edgeDisconnectBtnRef.current.classList.remove("is-touch-mode");
-            edgeDisconnectBtnRef.current.classList.toggle("is-hovered", edgeHit.withinXButton);
+            const withinX =
+              Math.hypot(ptr.x - btnPos[0], ptr.y - btnPos[1]) <= EDGE_CONNECT_METRICS.xHitPx;
+            edgeDisconnectBtnRef.current.classList.toggle("is-hovered", withinX);
           }
         } else if (selectedEdgeRef.current?.board === activeBoard) {
           const selRouted = routedList.find((r) => r.id === selectedEdgeRef.current?.edgeId);
           if (selRouted && edgeDisconnectBtnRef.current) {
+            const btnPos = resolveEdgeDisconnectBtnPos(
+              activeBoard,
+              selRouted.id,
+              selRouted.mid,
+              selectedEdgeTouchModeRef.current,
+            );
             hoveredEdgeRef.current = {
               board: activeBoard,
               edgeId: selRouted.id,
               mid: selRouted.mid,
+              buttonPos: btnPos,
               lastSeenMs: selectedEdgeTouchModeRef.current
                 ? (hoveredEdgeRef.current?.lastSeenMs ?? nowMs)
                 : nowMs,
             };
             edgeDisconnectBtnRef.current.style.display = "block";
-            edgeDisconnectBtnRef.current.style.left = `${selRouted.mid[0]}px`;
-            edgeDisconnectBtnRef.current.style.top = `${selRouted.mid[1]}px`;
+            edgeDisconnectBtnRef.current.style.left = `${btnPos[0]}px`;
+            edgeDisconnectBtnRef.current.style.top = `${btnPos[1]}px`;
             edgeDisconnectBtnRef.current.classList.toggle(
               "is-touch-mode",
               selectedEdgeTouchModeRef.current,
@@ -6251,8 +6756,7 @@ export function SpatialApp({
             edgeDisconnectBtnRef.current.classList.toggle(
               "is-hovered",
               !selectedEdgeTouchModeRef.current &&
-                Math.hypot(ptr.x - selRouted.mid[0], ptr.y - selRouted.mid[1]) <=
-                  EDGE_CONNECT_METRICS.xHitPx,
+                Math.hypot(ptr.x - btnPos[0], ptr.y - btnPos[1]) <= EDGE_CONNECT_METRICS.xHitPx,
             );
           } else {
             clearHoveredEdgeOverlay();
@@ -6293,6 +6797,7 @@ export function SpatialApp({
     getWorkspaceCardRects,
     isNodeActivelyStreaming,
     persistNodeToStorage,
+    resolveEdgeDisconnectBtnPos,
     syncFrozenCards,
     syncVisibleNodeIds,
   ]);
@@ -6395,10 +6900,19 @@ export function SpatialApp({
       const visibleXMid =
         visibleXRouted?.mid ??
         (hoveredEdgeRef.current?.board === board ? hoveredEdgeRef.current.mid : null);
+      const visibleXTouchMode =
+        visibleXEdgeId !== null &&
+        selectedEdgeRef.current?.board === board &&
+        selectedEdgeRef.current.edgeId === visibleXEdgeId &&
+        selectedEdgeTouchModeRef.current;
+      const visibleXBtnPos =
+        visibleXEdgeId !== null && visibleXMid !== null
+          ? resolveEdgeDisconnectBtnPos(board, visibleXEdgeId, visibleXMid, visibleXTouchMode)
+          : null;
       const pointerInVisibleX =
-        visibleXMid !== null &&
+        visibleXBtnPos !== null &&
         !suppressed &&
-        Math.hypot(e.clientX - visibleXMid[0], e.clientY - visibleXMid[1]) <=
+        Math.hypot(e.clientX - visibleXBtnPos[0], e.clientY - visibleXBtnPos[1]) <=
           EDGE_CONNECT_METRICS.xKeepPx;
 
       const boardRects = board === "atlas" ? getAtlasCardRects() : getWorkspaceCardRects();
@@ -6566,24 +7080,57 @@ export function SpatialApp({
         mode === "atlas" ? "atlas" : mode === "workspace" ? "workspace" : null;
       if (!board) return;
 
-      // P1-1 Priority 1b: If pointer is inside a currently visible × button's 14px hit radius,
+      // P1-1 Priority 1b: If pointer is inside a currently visible × button's hit radius,
       // prioritize × over nearby card edge hotspots even on synthetic/overlay pointerdowns.
+      // Always hit-test against the resolved offset buttonPos (never raw mid on labeled edges).
       const visibleXTarget =
         hoveredEdgeRef.current?.board === board
-          ? hoveredEdgeRef.current
+          ? (() => {
+              const isTouch =
+                selectedEdgeTouchModeRef.current &&
+                selectedEdgeRef.current?.board === board &&
+                selectedEdgeRef.current.edgeId === hoveredEdgeRef.current.edgeId;
+              return {
+                board,
+                edgeId: hoveredEdgeRef.current.edgeId,
+                mid: hoveredEdgeRef.current.mid,
+                buttonPos: resolveEdgeDisconnectBtnPos(
+                  board,
+                  hoveredEdgeRef.current.edgeId,
+                  hoveredEdgeRef.current.mid,
+                  isTouch,
+                ),
+                touchMode: isTouch,
+              };
+            })()
           : selectedEdgeRef.current?.board === board
             ? (() => {
                 const list =
                   board === "atlas" ? routedAtlasEdgesRef.current : routedWsEdgesRef.current;
                 const found = list.find((r) => r.id === selectedEdgeRef.current?.edgeId);
-                return found ? { board, edgeId: found.id, mid: found.mid } : null;
+                if (!found) {
+                  return null;
+                }
+                const isTouch = selectedEdgeTouchModeRef.current;
+                return {
+                  board,
+                  edgeId: found.id,
+                  mid: found.mid,
+                  buttonPos: resolveEdgeDisconnectBtnPos(board, found.id, found.mid, isTouch),
+                  touchMode: isTouch,
+                };
               })()
             : null;
+      const visibleXHitRadius = visibleXTarget?.touchMode
+        ? Math.max(EDGE_CONNECT_METRICS.xHitPx, 22)
+        : EDGE_CONNECT_METRICS.xHitPx;
       if (
         visibleXTarget &&
         e.button === 0 &&
-        Math.hypot(e.clientX - visibleXTarget.mid[0], e.clientY - visibleXTarget.mid[1]) <=
-          EDGE_CONNECT_METRICS.xHitPx
+        Math.hypot(
+          e.clientX - visibleXTarget.buttonPos[0],
+          e.clientY - visibleXTarget.buttonPos[1],
+        ) <= visibleXHitRadius
       ) {
         e.preventDefault();
         e.stopPropagation();
@@ -6673,16 +7220,23 @@ export function SpatialApp({
           selectedEdgeRef.current = { board, edgeId: edgeHit.edge.id };
           selectedEdgeTouchModeRef.current = false;
           setSelectedEdgeActive(true);
+          const btnPos = resolveEdgeDisconnectBtnPos(
+            board,
+            edgeHit.edge.id,
+            edgeHit.edge.mid,
+            false,
+          );
           hoveredEdgeRef.current = {
             board,
             edgeId: edgeHit.edge.id,
             mid: edgeHit.edge.mid,
+            buttonPos: btnPos,
             lastSeenMs: performance.now(),
           };
           if (edgeDisconnectBtnRef.current) {
             edgeDisconnectBtnRef.current.style.display = "block";
-            edgeDisconnectBtnRef.current.style.left = `${edgeHit.edge.mid[0]}px`;
-            edgeDisconnectBtnRef.current.style.top = `${edgeHit.edge.mid[1]}px`;
+            edgeDisconnectBtnRef.current.style.left = `${btnPos[0]}px`;
+            edgeDisconnectBtnRef.current.style.top = `${btnPos[1]}px`;
             edgeDisconnectBtnRef.current.classList.remove("is-touch-mode");
           }
           return;
@@ -6839,6 +7393,7 @@ export function SpatialApp({
     getAtlasCardRects,
     getWorkspaceCardRects,
     isBoardPairConnected,
+    resolveEdgeDisconnectBtnPos,
   ]);
 
   // Focus inline draft canvas editor when opened (avoids a11y autoFocus attribute)
@@ -7554,6 +8109,7 @@ export function SpatialApp({
         const bundle = workspaceContentRef.current[wsId];
         const targetNode = bundle?.nodes.find((node) => node.id === drag.nodeId);
         if (bundle && targetNode) {
+          markNodePinned(wsId, drag.nodeId);
           const movedStamp = Date.now();
           const movedNode: CanvasNode = {
             ...targetNode,
@@ -7600,7 +8156,7 @@ export function SpatialApp({
       }
       void cloudRuntimeControlsRef.current?.flushDeferredHydration().catch(() => {});
     },
-    [armSuppressNextCardClick, isNodeActivelyStreaming, persistNodeToStorage],
+    [armSuppressNextCardClick, isNodeActivelyStreaming, markNodePinned, persistNodeToStorage],
   );
   finishCardDragRef.current = finishCardDrag;
 
@@ -9404,6 +9960,28 @@ export function SpatialApp({
         }
       }
 
+      // P1-6: Global ⇧⌘Z / Ctrl+Shift+Z Brainstorm redo shortcut (strictly respecting editable focus exemption)
+      if (
+        (e.metaKey || e.ctrlKey) &&
+        e.shiftKey &&
+        !e.altKey &&
+        e.key.toLowerCase() === "z" &&
+        !isEditableActiveElement
+      ) {
+        const wsId = activeWorkspaceIdRef.current;
+        if (
+          wsId &&
+          portalRef.current.getMode() === "workspace" &&
+          brainstormControllerRef.current &&
+          !brainstormControllerRef.current.isStreaming(wsId) &&
+          brainstormControllerRef.current.canRedo(wsId)
+        ) {
+          e.preventDefault();
+          void brainstormControllerRef.current.redoTurn(wsId);
+          return;
+        }
+      }
+
       // Keyboard edge-connect navigation (Spec §4.7: L -> Tab/Shift+Tab -> Enter / Esc)
       if (edgeLinkRef.current?.keyboardMode) {
         const link = edgeLinkRef.current;
@@ -9606,6 +10184,7 @@ export function SpatialApp({
               cardEl.style.left = `${nextX}px`;
               cardEl.style.top = `${nextY}px`;
             }
+            markNodePinned(wsId, nodeId);
             localMutationSeqRef.current += 1;
             workspaceContentRef.current = {
               ...workspaceContentRef.current,
@@ -9744,6 +10323,7 @@ export function SpatialApp({
     handleUndoAction,
     isBoardPairConnected,
     isNodeActivelyStreaming,
+    markNodePinned,
     openSettingsModal,
     persistNodeToStorage,
     setLeftSidebarVisibility,
@@ -12072,6 +12652,20 @@ export function SpatialApp({
       const bundle = workspaceContentRef.current[wsId];
       const activeNodes = (bundle?.nodes ?? []).filter((n) => n.deletedAt === null);
       const activeEdges = (bundle?.edges ?? []).filter((e) => e.deletedAt === null);
+      const discardBrainstormPromise = brainstormControllerRef.current?.abortAndDiscard(wsId);
+      pinnedNodeIdsRef.current.delete(wsId);
+      if (activeWorkspaceIdRef.current === wsId) {
+        pendingBrainstormGrowthOriginsRef.current.clear();
+        pendingBrainstormMovesRef.current.clear();
+      } else {
+        for (const node of activeNodes) {
+          pendingBrainstormGrowthOriginsRef.current.delete(node.id);
+          pendingBrainstormMovesRef.current.delete(node.id);
+        }
+      }
+      undoStackRef.current = undoStackRef.current.filter(
+        (entry) => !(entry.type === "brainstorm_turn" && entry.workspaceId === wsId),
+      );
       const incidentLinks = workspaceLinksRef.current.filter(
         (l) =>
           l.deletedAt === null && (l.sourceWorkspaceId === wsId || l.targetWorkspaceId === wsId),
@@ -12163,6 +12757,11 @@ export function SpatialApp({
         return copy;
       });
 
+      let resolveChatMessagesSnapshot!: (messages: readonly ChatMessage[]) => void;
+      const chatMessagesReady = new Promise<readonly ChatMessage[]>((resolve) => {
+        resolveChatMessagesSnapshot = resolve;
+      });
+
       scheduleUndoAction({
         type: "workspace",
         workspace: targetWs,
@@ -12170,34 +12769,65 @@ export function SpatialApp({
         edges: activeEdges,
         incidentLinks,
         thinkingByNodeId: savedThinkingByNodeId,
+        chatMessagesReady,
         x: pillX,
         y: pillY,
         expiresAt: deleteNowMs + UNDO_TOAST_HIDE_MS,
       });
 
       void enqueuePersist(async () => {
-        const persistNow = Date.now();
-        await storage.deleteEntity("workspaces", wsId, { now: persistNow });
-        for (const link of incidentLinks) {
-          await storage.deleteEntity("workspace_links", link.id, { now: persistNow });
+        let resolvedChatSnapshot = false;
+        try {
+          if (discardBrainstormPromise) {
+            await discardBrainstormPromise.catch(() => {});
+          }
+          const persistNow = Date.now();
+          await storage.deleteEntity("workspaces", wsId, { now: persistNow });
+          for (const link of incidentLinks) {
+            await storage.deleteEntity("workspace_links", link.id, { now: persistNow });
+          }
+          const storedNodes = await storage.listEntities("nodes", { workspaceId: wsId });
+          const nodeIdsToDelete = new Set<string>([
+            ...activeNodes.map((n) => n.id),
+            ...storedNodes.filter((n) => n.deleted_at === null).map((n) => n.id),
+          ]);
+          for (const nid of nodeIdsToDelete) {
+            await storage.deleteEntity("nodes", nid, { now: persistNow });
+          }
+          const storedEdges = await storage.listEntities("edges", { workspaceId: wsId });
+          const edgeIdsToDelete = new Set<string>([
+            ...activeEdges.map((e) => e.id),
+            ...storedEdges.filter((e) => e.deleted_at === null).map((e) => e.id),
+          ]);
+          for (const eid of edgeIdsToDelete) {
+            await storage.deleteEntity("edges", eid, { now: persistNow });
+          }
+          const storedChatMessages = await storage.listChatMessages(wsId);
+          const activeChatSnapshots = storedChatMessages
+            .filter((msg) => msg.deleted_at === null)
+            .sort((a, b) =>
+              a.created_at !== b.created_at
+                ? a.created_at - b.created_at
+                : a.id < b.id
+                  ? -1
+                  : a.id > b.id
+                    ? 1
+                    : 0,
+            )
+            .map(syncChatMessageRecordToDomain);
+          resolvedChatSnapshot = true;
+          resolveChatMessagesSnapshot(activeChatSnapshots);
+          for (const msg of storedChatMessages) {
+            if (msg.deleted_at === null) {
+              await storage.deleteChatMessage(msg.id, { now: persistNow });
+            }
+          }
+          await notifyLocalMutationRef.current();
+        } finally {
+          if (!resolvedChatSnapshot) {
+            resolveChatMessagesSnapshot([]);
+          }
         }
-        const storedNodes = await storage.listEntities("nodes", { workspaceId: wsId });
-        const nodeIdsToDelete = new Set<string>([
-          ...activeNodes.map((n) => n.id),
-          ...storedNodes.filter((n) => n.deleted_at === null).map((n) => n.id),
-        ]);
-        for (const nid of nodeIdsToDelete) {
-          await storage.deleteEntity("nodes", nid, { now: persistNow });
-        }
-        const storedEdges = await storage.listEntities("edges", { workspaceId: wsId });
-        const edgeIdsToDelete = new Set<string>([
-          ...activeEdges.map((e) => e.id),
-          ...storedEdges.filter((e) => e.deleted_at === null).map((e) => e.id),
-        ]);
-        for (const eid of edgeIdsToDelete) {
-          await storage.deleteEntity("edges", eid, { now: persistNow });
-        }
-        await notifyLocalMutationRef.current();
       });
     },
     [
@@ -12321,6 +12951,10 @@ export function SpatialApp({
     if (coordinator) {
       await coordinator.abortAllAndWait();
     }
+    await brainstormControllerRef.current?.abortAllAndClear();
+    pinnedNodeIdsRef.current.clear();
+    pendingBrainstormGrowthOriginsRef.current.clear();
+    pendingBrainstormMovesRef.current.clear();
     pendingDeferredBranchEdgesRef.current.clear();
     pendingInvalidatedAnchorChildrenRef.current.clear();
     reloadSeqRef.current += 1;
@@ -13318,6 +13952,7 @@ export function SpatialApp({
           const bundle = workspaceContentRef.current[wsId];
           const targetNode = bundle?.nodes.find((node) => node.id === drag.cardId);
           if (bundle && targetNode) {
+            markNodePinned(wsId, drag.cardId);
             const movedStamp = Date.now();
             const movedNode: CanvasNode = {
               ...targetNode,
@@ -13870,6 +14505,27 @@ export function SpatialApp({
 
         const routedList =
           board === "atlas" ? routedAtlasEdgesRef.current : routedWsEdgesRef.current;
+
+        // R3 P2-2: If a touch-selected edge's × button is currently visible, hit-test its
+        // offset 32px touch position (44×44px target = 22px radius) BEFORE curve selection so
+        // tapping the offset touch × disconnects while tapping the label pill at mid never does.
+        if (selectedEdgeRef.current?.board === board && selectedEdgeTouchModeRef.current) {
+          const selId = selectedEdgeRef.current.edgeId;
+          const selRouted = routedList.find((r) => r.id === selId);
+          const selMid =
+            selRouted?.mid ??
+            (hoveredEdgeRef.current?.board === board && hoveredEdgeRef.current.edgeId === selId
+              ? hoveredEdgeRef.current.mid
+              : null);
+          if (selMid) {
+            const touchBtnPos = resolveEdgeDisconnectBtnPos(board, selId, selMid, true);
+            if (Math.hypot(result.x - touchBtnPos[0], result.y - touchBtnPos[1]) <= 22) {
+              disconnectEdge(board, selId, selMid);
+              return;
+            }
+          }
+        }
+
         const edgeHit = hitTestTouchEdge(
           routedList,
           result.x,
@@ -13880,16 +14536,18 @@ export function SpatialApp({
           selectedEdgeRef.current = { board, edgeId: edgeHit.id };
           selectedEdgeTouchModeRef.current = true;
           setSelectedEdgeActive(true);
+          const btnPos = resolveEdgeDisconnectBtnPos(board, edgeHit.id, edgeHit.mid, true);
           hoveredEdgeRef.current = {
             board,
             edgeId: edgeHit.id,
             mid: edgeHit.mid,
+            buttonPos: btnPos,
             lastSeenMs: now,
           };
           if (edgeDisconnectBtnRef.current) {
             edgeDisconnectBtnRef.current.style.display = "block";
-            edgeDisconnectBtnRef.current.style.left = `${edgeHit.mid[0]}px`;
-            edgeDisconnectBtnRef.current.style.top = `${edgeHit.mid[1]}px`;
+            edgeDisconnectBtnRef.current.style.left = `${btnPos[0]}px`;
+            edgeDisconnectBtnRef.current.style.top = `${btnPos[1]}px`;
             edgeDisconnectBtnRef.current.classList.add("is-touch-mode");
             edgeDisconnectBtnRef.current.classList.remove("is-hovered");
           }
@@ -13985,14 +14643,17 @@ export function SpatialApp({
     clearTouchLongPressTimer,
     closeRightPanel,
     completeMagneticLink,
+    disconnectEdge,
     enterWorkspace,
     exitEditingNode,
     getAtlasCardRects,
     handleChangeDetailEditing,
     isNodeActivelyStreaming,
+    markNodePinned,
     openRightPanelForNode,
     persistNodeToStorage,
     persistWorkspaceToStorage,
+    resolveEdgeDisconnectBtnPos,
     rollbackTouchDrag,
     setLeftSidebarVisibility,
     spawnAtlasDraftAtScreenPoint,

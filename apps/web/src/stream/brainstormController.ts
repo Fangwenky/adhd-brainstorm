@@ -1,0 +1,2140 @@
+import {
+  type AdapterKind,
+  type AdapterRuntimeContext,
+  type ApplySingleOpResult,
+  type BrainstormAppliedSummary,
+  type BrainstormHistoryTurn,
+  type BrainstormTurnUndoEntry,
+  buildBrainstormPromptMessages,
+  type CanvasEdge,
+  type CanvasNode,
+  CHAT_MESSAGE_BOUNDS,
+  type ChatMessage,
+  clampUtf16Safe,
+  createBrainstormStreamParser,
+  createBrainstormTurnExecutor,
+  createChatMessage,
+  type GraphOp,
+  type GraphOpSkippedEntry,
+  type GraphOpsState,
+  isValidChatMessageSyncPayload,
+  type LayoutPoint,
+  layoutReparentedSubtree,
+  type ModelAdapter,
+  type NodeSizeInput,
+  nextMonotonicTimestamp,
+  organizeWorkspaceLayout,
+  type ProviderProfile,
+  placeNewBrainstormNode,
+  type RedoBrainstormTurnResult,
+  redoBrainstormTurn,
+  remapBrainstormTurnUndoEntry,
+  type StreamErrorCode,
+  type StreamRequest,
+  serializeWorkspaceGraphForAi,
+  type UndoBrainstormTurnResult,
+  undoBrainstormTurn,
+} from "@adhd-brainstorm/shared";
+import { createDefaultWebModelAdapters } from "../adapters/model/index.js";
+import {
+  chatMessageToSyncInput,
+  generateStorageId,
+  type StorageAdapter,
+  syncChatMessageRecordToDomain,
+} from "../adapters/storage.js";
+import { canvasEdgeToSyncInput, canvasNodeToSyncInput } from "../persistence/spatialPersistence.js";
+import type { SyncEngine } from "../sync/syncEngine.js";
+import {
+  createDemoBrainstormAdapter,
+  DEMO_BRAINSTORM_MODEL_ID,
+  DEMO_BRAINSTORM_PROFILE_ID,
+} from "./demoBrainstormEngine.js";
+
+export interface WorkspaceGraphData {
+  readonly nodes: readonly CanvasNode[];
+  readonly edges: readonly CanvasEdge[];
+}
+
+export interface BrainstormControllerOptions {
+  readonly storage: StorageAdapter;
+  readonly adapters?: ReadonlyMap<AdapterKind, ModelAdapter>;
+  readonly demoAdapter?: ModelAdapter;
+  readonly syncEngine?: Pick<SyncEngine, "flushNow">;
+  readonly onRequestSyncPush?: () => Promise<void> | void;
+  /** Reads the live in-memory graph for `workspaceId`. */
+  readonly getWorkspaceGraph: (workspaceId: string) => WorkspaceGraphData | undefined;
+  /** Commits an incremental or terminal in-memory graph snapshot exclusively to `workspaceId`. */
+  readonly applyWorkspaceGraph: (workspaceId: string, next: WorkspaceGraphData) => void;
+  readonly getNodeSizes?: (workspaceId: string) => ReadonlyMap<string, NodeSizeInput> | undefined;
+  readonly getPinnedNodeIds?: (workspaceId: string) => ReadonlySet<string> | undefined;
+  /** Live busy node IDs (currently dragged or edited by user) that AI must NEVER mutate/delete. */
+  readonly getBusyNodeIds?: (workspaceId: string) => ReadonlySet<string>;
+  readonly getViewportAnchor?: (workspaceId: string) => LayoutPoint | null;
+  readonly resolveSecret?: (profileId: string) => Promise<string | null>;
+  readonly getProxyUrl?: () => string | undefined;
+  readonly getAuthToken?: () => string | null;
+  readonly getEnablePromptCache?: () => boolean;
+  readonly fetchImpl?: typeof fetch;
+  readonly now?: () => number;
+  readonly generateId?: (prefix: "node" | "edge" | "item" | "msg" | "turn") => string;
+}
+
+export interface StartBrainstormTurnInput {
+  readonly workspaceId: string;
+  readonly userMessage: string;
+  readonly referencedNodeIds?: readonly string[];
+  readonly selectedNodeId?: string | null;
+  readonly profile?: ProviderProfile | null;
+  readonly model?: string;
+  readonly history?: readonly BrainstormHistoryTurn[];
+  readonly temperature?: number;
+  readonly maxTokens?: number;
+  readonly signal?: AbortSignal;
+}
+
+export interface BrainstormTurnResult {
+  readonly turnId: string;
+  readonly workspaceId: string;
+  readonly status: "completed" | "aborted" | "error";
+  readonly model: string;
+  readonly isDemo: boolean;
+  readonly userMessage: ChatMessage;
+  readonly assistantMessage: ChatMessage;
+  readonly chatText: string;
+  readonly appliedOps: readonly GraphOp[];
+  readonly summary: BrainstormAppliedSummary;
+  readonly undoEntry: BrainstormTurnUndoEntry | null;
+  readonly errorCode?: StreamErrorCode;
+  readonly errorMessage?: string;
+}
+
+export interface BrainstormTurnHandle {
+  readonly turnId: string;
+  readonly workspaceId: string;
+  readonly userMessageId: string;
+  readonly assistantMessageId: string;
+  readonly done: Promise<BrainstormTurnResult>;
+  stop(): boolean;
+}
+
+export type BrainstormControllerEvent =
+  | {
+      readonly type: "turn_started";
+      readonly workspaceId: string;
+      readonly turnId: string;
+      readonly userMessageId: string;
+      readonly assistantMessageId: string;
+      readonly model: string;
+      readonly isDemo: boolean;
+    }
+  | {
+      readonly type: "chat_delta";
+      readonly workspaceId: string;
+      readonly turnId: string;
+      readonly assistantMessageId: string;
+      readonly delta: string;
+      readonly chatText: string;
+    }
+  | {
+      readonly type: "op_applied";
+      readonly workspaceId: string;
+      readonly turnId: string;
+      readonly op: GraphOp;
+      readonly result: ApplySingleOpResult;
+      readonly layoutMovedPositions: ReadonlyMap<string, LayoutPoint>;
+      readonly layoutPreviousPositions: ReadonlyMap<string, LayoutPoint>;
+      readonly createdNodeOrigins: ReadonlyMap<string, LayoutPoint>;
+      readonly summary: BrainstormAppliedSummary;
+    }
+  | {
+      readonly type: "op_skipped";
+      readonly workspaceId: string;
+      readonly turnId: string;
+      readonly skipped: GraphOpSkippedEntry;
+      readonly summary: BrainstormAppliedSummary;
+    }
+  | {
+      readonly type: "turn_completed";
+      readonly workspaceId: string;
+      readonly turnId: string;
+      readonly result: BrainstormTurnResult;
+    }
+  | {
+      readonly type: "turn_aborted";
+      readonly workspaceId: string;
+      readonly turnId: string;
+      readonly result: BrainstormTurnResult;
+    }
+  | {
+      readonly type: "turn_error";
+      readonly workspaceId: string;
+      readonly turnId: string;
+      readonly errorCode?: StreamErrorCode;
+      readonly errorMessage: string;
+      readonly result: BrainstormTurnResult;
+    }
+  | {
+      readonly type: "turn_undone";
+      readonly workspaceId: string;
+      readonly turnId: string;
+      readonly chatMessageId?: string;
+      readonly undoResult: UndoBrainstormTurnResult;
+    }
+  | {
+      readonly type: "turn_redone";
+      readonly workspaceId: string;
+      readonly turnId: string;
+      readonly chatMessageId?: string;
+      readonly redoResult: RedoBrainstormTurnResult;
+    };
+
+export type BrainstormControllerListener = (event: BrainstormControllerEvent) => void;
+
+export interface BrainstormUndoRedoOutcome {
+  readonly workspaceId: string;
+  readonly turnId: string;
+  readonly chatMessageId?: string;
+  readonly partial: boolean;
+  readonly skippedModifiedNodeIds: readonly string[];
+  readonly nodeIdMap: Readonly<Record<string, string>>;
+  readonly edgeIdMap: Readonly<Record<string, string>>;
+}
+
+interface ActiveTurnState {
+  readonly turnId: string;
+  readonly targetWorkspaceId: string;
+  readonly userMessageId: string;
+  readonly assistantMessageId: string;
+  readonly controller: AbortController;
+  readonly protectedIds: Set<string>;
+  discarded: boolean;
+  done?: Promise<BrainstormTurnResult>;
+}
+
+const UTF8_ENCODER = new TextEncoder();
+
+function utf8ByteLength(value: string): number {
+  return UTF8_ENCODER.encode(value).byteLength;
+}
+
+function clampStringToUtf8Bytes(value: string, maxBytes: number): string {
+  if (maxBytes <= 0 || value.length === 0) {
+    return "";
+  }
+  if (value.length * 3 <= maxBytes || utf8ByteLength(value) <= maxBytes) {
+    return value;
+  }
+  let lo = 0;
+  let hi = value.length;
+  while (lo < hi) {
+    const mid = (lo + hi + 1) >> 1;
+    const candidate = clampUtf16Safe(value, mid);
+    if (utf8ByteLength(candidate) <= maxBytes) {
+      lo = mid;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  return clampUtf16Safe(value, lo);
+}
+
+function clampReferencedNodeIdsToBytes(ids: readonly string[], maxBytes: number): string[] {
+  const cleaned = ids.filter((id) => typeof id === "string" && id.length > 0);
+  if (cleaned.length === 0) {
+    return [];
+  }
+  if (utf8ByteLength(JSON.stringify(cleaned)) <= maxBytes) {
+    return cleaned;
+  }
+  let lo = 0;
+  let hi = cleaned.length;
+  while (lo < hi) {
+    const mid = (lo + hi + 1) >> 1;
+    if (utf8ByteLength(JSON.stringify(cleaned.slice(0, mid))) <= maxBytes) {
+      lo = mid;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  return cleaned.slice(0, lo);
+}
+
+function compactOpForStorage(op: unknown): unknown {
+  if (typeof op !== "object" || op === null || Array.isArray(op)) {
+    return op;
+  }
+  const rec = op as Record<string, unknown>;
+  const compact: Record<string, unknown> = {};
+  for (const [key, val] of Object.entries(rec)) {
+    if (key === "table") {
+      continue;
+    }
+    if (key === "content" && typeof val === "string" && utf8ByteLength(val) > 512) {
+      compact[key] = clampStringToUtf8Bytes(val, 512);
+    } else if (key === "title" && typeof val === "string" && utf8ByteLength(val) > 256) {
+      compact[key] = clampStringToUtf8Bytes(val, 256);
+    } else {
+      compact[key] = val;
+    }
+  }
+  return compact;
+}
+
+function clampOpsJsonToBytes(opsJson: string | null, maxBytes: number): string | null {
+  if (opsJson === null) {
+    return null;
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(opsJson);
+  } catch {
+    return "[]";
+  }
+  if (!Array.isArray(parsed)) {
+    return "[]";
+  }
+  if (utf8ByteLength(opsJson) <= maxBytes) {
+    return opsJson;
+  }
+
+  // First try compacting heavy op fields (e.g. large table payloads or long content) while preserving op history.
+  const compacted = parsed.map((item) => compactOpForStorage(item));
+  const compactedStr = JSON.stringify(compacted);
+  if (utf8ByteLength(compactedStr) <= maxBytes) {
+    return compactedStr;
+  }
+
+  // Next drop oldest ops from the front until serialized JSON fits within maxBytes.
+  const kept = [...compacted];
+  while (kept.length > 0) {
+    kept.shift();
+    const candidate = JSON.stringify(kept);
+    if (utf8ByteLength(candidate) <= maxBytes) {
+      return candidate;
+    }
+  }
+  return "[]";
+}
+
+function clampAppliedSummaryJsonToBytes(
+  summaryJson: string | null,
+  maxBytes: number,
+): string | null {
+  if (summaryJson === null) {
+    return null;
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(summaryJson);
+  } catch {
+    return "{}";
+  }
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+    return "{}";
+  }
+  if (utf8ByteLength(summaryJson) <= maxBytes) {
+    return summaryJson;
+  }
+
+  const base = { ...(parsed as Record<string, unknown>) };
+
+  // 1. Compact skipped entries (drop heavy embedded op payloads first, then trim array).
+  if (Array.isArray(base.skipped)) {
+    base.skipped = base.skipped.map((entry) => {
+      if (typeof entry !== "object" || entry === null || Array.isArray(entry)) {
+        return entry;
+      }
+      const rec = entry as Record<string, unknown>;
+      return {
+        reason: rec.reason,
+        ...(typeof rec.targetId === "string"
+          ? { targetId: clampStringToUtf8Bytes(rec.targetId, 128) }
+          : {}),
+        ...(typeof rec.detail === "string"
+          ? { detail: clampStringToUtf8Bytes(rec.detail, 256) }
+          : {}),
+      };
+    });
+    const str1 = JSON.stringify(base);
+    if (utf8ByteLength(str1) <= maxBytes) {
+      return str1;
+    }
+    base.skipped = [];
+    const str2 = JSON.stringify(base);
+    if (utf8ByteLength(str2) <= maxBytes) {
+      return str2;
+    }
+  }
+
+  // 2. Trim diff entries progressively while preserving counts & undone status.
+  if (Array.isArray(base.entries)) {
+    const entries = base.entries.map((entry) => {
+      if (typeof entry !== "object" || entry === null || Array.isArray(entry)) {
+        return entry;
+      }
+      const rec = entry as Record<string, unknown>;
+      return {
+        ...rec,
+        ...(typeof rec.description === "string"
+          ? { description: clampStringToUtf8Bytes(rec.description, 160) }
+          : {}),
+      };
+    });
+    let lo = 0;
+    let hi = entries.length;
+    while (lo < hi) {
+      const mid = (lo + hi + 1) >> 1;
+      const candidate = JSON.stringify({ ...base, entries: entries.slice(0, mid) });
+      if (utf8ByteLength(candidate) <= maxBytes) {
+        lo = mid;
+      } else {
+        hi = mid - 1;
+      }
+    }
+    base.entries = entries.slice(0, lo);
+    const str3 = JSON.stringify(base);
+    if (utf8ByteLength(str3) <= maxBytes) {
+      return str3;
+    }
+    base.entries = [];
+  }
+
+  // 3. Trim affectedNodeIds if still oversized.
+  if (Array.isArray(base.affectedNodeIds)) {
+    const ids = base.affectedNodeIds.filter((id): id is string => typeof id === "string");
+    let lo = 0;
+    let hi = ids.length;
+    while (lo < hi) {
+      const mid = (lo + hi + 1) >> 1;
+      const candidate = JSON.stringify({ ...base, affectedNodeIds: ids.slice(0, mid) });
+      if (utf8ByteLength(candidate) <= maxBytes) {
+        lo = mid;
+      } else {
+        hi = mid - 1;
+      }
+    }
+    base.affectedNodeIds = ids.slice(0, lo);
+    const str4 = JSON.stringify(base);
+    if (utf8ByteLength(str4) <= maxBytes) {
+      return str4;
+    }
+  }
+
+  // 4. Final guaranteed-compact scalar fallback preserving counts and undone flags.
+  const minimal: Record<string, unknown> = {
+    createdNodes: typeof base.createdNodes === "number" ? base.createdNodes : 0,
+    updatedNodes: typeof base.updatedNodes === "number" ? base.updatedNodes : 0,
+    deletedNodes: typeof base.deletedNodes === "number" ? base.deletedNodes : 0,
+    createdEdges: typeof base.createdEdges === "number" ? base.createdEdges : 0,
+    deletedEdges: typeof base.deletedEdges === "number" ? base.deletedEdges : 0,
+    skippedOps: typeof base.skippedOps === "number" ? base.skippedOps : 0,
+    entries: [],
+    affectedNodeIds: [],
+    skipped: [],
+  };
+  if (typeof base.undone === "boolean") {
+    minimal.undone = base.undone;
+  }
+  if (typeof base.partialUndoSkippedCount === "number") {
+    minimal.partialUndoSkippedCount = base.partialUndoSkippedCount;
+  }
+  const minimalStr = JSON.stringify(minimal);
+  return utf8ByteLength(minimalStr) <= maxBytes ? minimalStr : "{}";
+}
+
+export function clampChatMessageToBounds(msg: ChatMessage): ChatMessage {
+  let clamped: ChatMessage = {
+    ...msg,
+    content: clampStringToUtf8Bytes(msg.content, CHAT_MESSAGE_BOUNDS.maxContentBytes),
+    opsJson: clampOpsJsonToBytes(msg.opsJson, CHAT_MESSAGE_BOUNDS.maxOpsJsonBytes),
+    referencedNodeIds: clampReferencedNodeIdsToBytes(
+      msg.referencedNodeIds,
+      CHAT_MESSAGE_BOUNDS.maxReferencedNodeIdsJsonBytes,
+    ),
+    appliedSummaryJson: clampAppliedSummaryJsonToBytes(
+      msg.appliedSummaryJson,
+      CHAT_MESSAGE_BOUNDS.maxAppliedSummaryJsonBytes,
+    ),
+    model: clampUtf16Safe(msg.model, CHAT_MESSAGE_BOUNDS.maxModelChars),
+  };
+
+  // Final defense-in-depth check against full sync payload validator (e.g., forbidden keys or secret-shaped fields in AI ops).
+  if (!isValidChatMessageSyncPayload(chatMessageToSyncInput(clamped), clamped.deletedAt !== null)) {
+    const withEmptyOps: ChatMessage = {
+      ...clamped,
+      opsJson: clamped.opsJson !== null ? "[]" : null,
+    };
+    if (
+      isValidChatMessageSyncPayload(
+        chatMessageToSyncInput(withEmptyOps),
+        withEmptyOps.deletedAt !== null,
+      )
+    ) {
+      clamped = withEmptyOps;
+    } else {
+      clamped = {
+        ...withEmptyOps,
+        appliedSummaryJson: withEmptyOps.appliedSummaryJson !== null ? "{}" : null,
+      };
+    }
+  }
+
+  return clamped;
+}
+
+const DEMO_FALLBACK_PROFILE: ProviderProfile = {
+  id: DEMO_BRAINSTORM_PROFILE_ID,
+  name: "Demo Brainstorm",
+  adapterKind: "openai_compat",
+  baseUrl: "",
+  defaultModel: DEMO_BRAINSTORM_MODEL_ID,
+  config: {},
+  encryptedSecret: null,
+  syncScope: "local_only",
+  createdAt: 0,
+  updatedAt: 0,
+  deletedAt: null,
+};
+
+function cloneNode(node: CanvasNode): CanvasNode {
+  return structuredClone(node);
+}
+
+function summarizeForHistory(summaryJson: string | null): string | null {
+  if (!summaryJson) {
+    return null;
+  }
+  try {
+    const parsed = JSON.parse(summaryJson) as Partial<BrainstormAppliedSummary>;
+    if (parsed.undone === true) {
+      return "已撤回";
+    }
+    const parts: string[] = [];
+    if (typeof parsed.createdNodes === "number" && parsed.createdNodes > 0) {
+      parts.push(`+${parsed.createdNodes}节点`);
+    }
+    if (typeof parsed.updatedNodes === "number" && parsed.updatedNodes > 0) {
+      parts.push(`~${parsed.updatedNodes}更新`);
+    }
+    if (typeof parsed.deletedNodes === "number" && parsed.deletedNodes > 0) {
+      parts.push(`-${parsed.deletedNodes}节点`);
+    }
+    if (typeof parsed.createdEdges === "number" && parsed.createdEdges > 0) {
+      parts.push(`+${parsed.createdEdges}连线`);
+    }
+    return parts.length > 0 ? parts.join(" ") : null;
+  } catch {
+    return null;
+  }
+}
+
+function hasGraphMutations(entry: BrainstormTurnUndoEntry): boolean {
+  return (
+    entry.createdNodeIds.length > 0 ||
+    entry.createdEdgeIds.length > 0 ||
+    Object.keys(entry.previousNodes).length > 0 ||
+    Object.keys(entry.previousEdges).length > 0 ||
+    entry.deletedNodes.length > 0 ||
+    entry.deletedEdges.length > 0
+  );
+}
+
+function diffGraphEntities(
+  before: WorkspaceGraphData,
+  after: WorkspaceGraphData,
+): { changedNodes: CanvasNode[]; changedEdges: CanvasEdge[] } {
+  const beforeNodes = new Map(before.nodes.map((n) => [n.id, n]));
+  const changedNodes: CanvasNode[] = [];
+  for (const node of after.nodes) {
+    const prev = beforeNodes.get(node.id);
+    if (!prev || prev.updatedAt !== node.updatedAt || prev.deletedAt !== node.deletedAt) {
+      changedNodes.push(node);
+    }
+  }
+
+  const beforeEdges = new Map(before.edges.map((e) => [e.id, e]));
+  const changedEdges: CanvasEdge[] = [];
+  for (const edge of after.edges) {
+    const prev = beforeEdges.get(edge.id);
+    if (!prev || prev.updatedAt !== edge.updatedAt || prev.deletedAt !== edge.deletedAt) {
+      changedEdges.push(edge);
+    }
+  }
+
+  return { changedNodes, changedEdges };
+}
+
+/**
+ * Brainstorm Session Controller orchestrating:
+ * - Single active stream per workspace + instant `AbortController` stop
+ * - Immutable `targetWorkspaceId` isolation across workspace switches
+ * - Streaming incremental `BrainstormStreamParser` -> `createBrainstormTurnExecutor` -> `autoLayout`
+ * - Zero mid-stream D1/Outbox writes; single atomic terminal flush + at most 1 Outbox sync push
+ * - Live `busyIds` protection & `getProtectedSyncIds` sync-pull guard
+ * - Per-workspace atomic Undo/Redo stacks with tombstone-safe UUID remapping
+ */
+export class BrainstormController {
+  private readonly storage: StorageAdapter;
+  private readonly adapters: ReadonlyMap<AdapterKind, ModelAdapter>;
+  private readonly demoAdapter: ModelAdapter;
+  private readonly syncEngine?: Pick<SyncEngine, "flushNow">;
+  private readonly onRequestSyncPush?: () => Promise<void> | void;
+  private readonly getWorkspaceGraph: (workspaceId: string) => WorkspaceGraphData | undefined;
+  private readonly applyWorkspaceGraph: (workspaceId: string, next: WorkspaceGraphData) => void;
+  private readonly getNodeSizes?: (
+    workspaceId: string,
+  ) => ReadonlyMap<string, NodeSizeInput> | undefined;
+  private readonly getPinnedNodeIds?: (workspaceId: string) => ReadonlySet<string> | undefined;
+  private readonly getBusyNodeIds?: (workspaceId: string) => ReadonlySet<string>;
+  private readonly getViewportAnchor?: (workspaceId: string) => LayoutPoint | null;
+  private readonly resolveSecret?: (profileId: string) => Promise<string | null>;
+  private readonly getProxyUrl?: () => string | undefined;
+  private readonly getAuthToken?: () => string | null;
+  private readonly getEnablePromptCache?: () => boolean;
+  private readonly fetchImpl?: typeof fetch;
+  private readonly now: () => number;
+  private readonly generateId: (prefix: "node" | "edge" | "item" | "msg" | "turn") => string;
+
+  private readonly activeTurns = new Map<string, ActiveTurnState>();
+  private readonly undoStacks = new Map<string, BrainstormTurnUndoEntry[]>();
+  private readonly redoStacks = new Map<string, BrainstormTurnUndoEntry[]>();
+  private readonly workspaceQueues = new Map<string, Promise<void>>();
+  private readonly listeners = new Set<BrainstormControllerListener>();
+
+  constructor(options: BrainstormControllerOptions) {
+    this.storage = options.storage;
+    this.adapters = options.adapters ?? createDefaultWebModelAdapters();
+    this.demoAdapter = options.demoAdapter ?? createDemoBrainstormAdapter();
+    this.syncEngine = options.syncEngine;
+    this.onRequestSyncPush = options.onRequestSyncPush;
+    this.getWorkspaceGraph = options.getWorkspaceGraph;
+    this.applyWorkspaceGraph = options.applyWorkspaceGraph;
+    this.getNodeSizes = options.getNodeSizes;
+    this.getPinnedNodeIds = options.getPinnedNodeIds;
+    this.getBusyNodeIds = options.getBusyNodeIds;
+    this.getViewportAnchor = options.getViewportAnchor;
+    this.resolveSecret = options.resolveSecret;
+    this.getProxyUrl = options.getProxyUrl;
+    this.getAuthToken = options.getAuthToken;
+    this.getEnablePromptCache = options.getEnablePromptCache;
+    this.fetchImpl = options.fetchImpl;
+    this.now = options.now ?? (() => Date.now());
+    this.generateId = options.generateId ?? ((prefix) => generateStorageId(prefix));
+  }
+
+  subscribe(listener: BrainstormControllerListener): () => void {
+    this.listeners.add(listener);
+    return () => {
+      this.listeners.delete(listener);
+    };
+  }
+
+  private emit(event: BrainstormControllerEvent): void {
+    for (const listener of this.listeners) {
+      listener(event);
+    }
+  }
+
+  isStreaming(workspaceId: string): boolean {
+    return this.activeTurns.has(workspaceId);
+  }
+
+  stop(workspaceId: string): boolean {
+    const active = this.activeTurns.get(workspaceId);
+    if (!active) {
+      return false;
+    }
+    if (!active.controller.signal.aborted) {
+      active.controller.abort();
+    }
+    return true;
+  }
+
+  stopAll(): void {
+    for (const active of this.activeTurns.values()) {
+      if (!active.controller.signal.aborted) {
+        active.controller.abort();
+      }
+    }
+  }
+
+  /**
+   * Aborts any active turn for `workspaceId`, marks it discarded so zero graph/storage/stack/event
+   * side effects escape, awaits its settlement, and clears its undo/redo stacks.
+   */
+  async abortAndDiscard(workspaceId: string): Promise<void> {
+    this.undoStacks.delete(workspaceId);
+    this.redoStacks.delete(workspaceId);
+    const active = this.activeTurns.get(workspaceId);
+    if (active) {
+      active.discarded = true;
+      if (!active.controller.signal.aborted) {
+        active.controller.abort();
+      }
+      if (active.done) {
+        await active.done.catch(() => {});
+      }
+    }
+    await this.runSerializedForWorkspace(workspaceId, async () => {
+      this.undoStacks.delete(workspaceId);
+      this.redoStacks.delete(workspaceId);
+    });
+  }
+
+  /**
+   * Aborts all active turns across all workspaces, marks them discarded, awaits settlement of
+   * every active turn and serialized workspace queue, and clears ALL undo/redo stacks.
+   */
+  async abortAllAndClear(): Promise<void> {
+    const actives = Array.from(this.activeTurns.values());
+    this.undoStacks.clear();
+    this.redoStacks.clear();
+    for (const active of actives) {
+      active.discarded = true;
+      if (!active.controller.signal.aborted) {
+        active.controller.abort();
+      }
+    }
+    await Promise.allSettled(
+      actives
+        .map((active) => active.done)
+        .filter((p): p is Promise<BrainstormTurnResult> => p !== undefined),
+    );
+    await Promise.allSettled(Array.from(this.workspaceQueues.values()));
+    this.undoStacks.clear();
+    this.redoStacks.clear();
+  }
+
+  dispose(): void {
+    for (const active of this.activeTurns.values()) {
+      active.discarded = true;
+      if (!active.controller.signal.aborted) {
+        active.controller.abort();
+      }
+    }
+    this.listeners.clear();
+  }
+
+  /**
+   * Returns all entity IDs protected from remote Sync Pull clobbering during an active turn
+   * (touched node IDs, touched edge IDs, and streaming user/assistant `chat_message.id`s).
+   * When `workspaceId` is omitted, returns the union across all currently active turns.
+   */
+  getProtectedSyncIds(workspaceId?: string): ReadonlySet<string> {
+    if (workspaceId !== undefined) {
+      const active = this.activeTurns.get(workspaceId);
+      return active ? new Set(active.protectedIds) : new Set();
+    }
+    const union = new Set<string>();
+    for (const active of this.activeTurns.values()) {
+      for (const id of active.protectedIds) {
+        union.add(id);
+      }
+    }
+    return union;
+  }
+
+  canUndo(workspaceId: string): boolean {
+    return (this.undoStacks.get(workspaceId)?.length ?? 0) > 0;
+  }
+
+  hasUndoTurn(workspaceId: string, turnId: string): boolean {
+    return (this.undoStacks.get(workspaceId) ?? []).some((entry) => entry.turnId === turnId);
+  }
+
+  canRedo(workspaceId: string): boolean {
+    return (this.redoStacks.get(workspaceId)?.length ?? 0) > 0;
+  }
+
+  getUndoStack(workspaceId: string): readonly BrainstormTurnUndoEntry[] {
+    return [...(this.undoStacks.get(workspaceId) ?? [])];
+  }
+
+  getRedoStack(workspaceId: string): readonly BrainstormTurnUndoEntry[] {
+    return [...(this.redoStacks.get(workspaceId) ?? [])];
+  }
+
+  clearWorkspaceHistory(workspaceId: string): void {
+    this.undoStacks.delete(workspaceId);
+    this.redoStacks.delete(workspaceId);
+  }
+
+  /**
+   * Publicly remaps Brainstorm undo/redo stack entries for `workspaceId` when external manual
+   * undo operations (e.g. card/edge delete undo in `SpatialApp`) allocate fresh tombstone-safe UUIDs.
+   */
+  remapWorkspaceUndoRedoStacks(
+    workspaceId: string,
+    nodeIdMap: Readonly<Record<string, string>>,
+    edgeIdMap: Readonly<Record<string, string>>,
+    postState?: GraphOpsState,
+  ): void {
+    if (
+      Object.keys(nodeIdMap).length === 0 &&
+      Object.keys(edgeIdMap).length === 0 &&
+      postState === undefined
+    ) {
+      return;
+    }
+    const opts = postState ? { postState } : undefined;
+    const undoStack = this.undoStacks.get(workspaceId);
+    if (undoStack && undoStack.length > 0) {
+      this.undoStacks.set(
+        workspaceId,
+        undoStack.map((entry) => remapBrainstormTurnUndoEntry(entry, nodeIdMap, edgeIdMap, opts)),
+      );
+    }
+    const redoStack = this.redoStacks.get(workspaceId);
+    if (redoStack && redoStack.length > 0) {
+      this.redoStacks.set(
+        workspaceId,
+        redoStack.map((entry) => remapBrainstormTurnUndoEntry(entry, nodeIdMap, edgeIdMap, opts)),
+      );
+    }
+  }
+
+  private runSerializedForWorkspace<T>(workspaceId: string, task: () => Promise<T>): Promise<T> {
+    const prev = this.workspaceQueues.get(workspaceId) ?? Promise.resolve();
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const nextChain = prev.catch(() => {}).then(() => gate);
+    this.workspaceQueues.set(workspaceId, nextChain);
+    return prev
+      .catch(() => {})
+      .then(() => task())
+      .finally(() => {
+        release();
+        if (this.workspaceQueues.get(workspaceId) === nextChain) {
+          this.workspaceQueues.delete(workspaceId);
+        }
+      });
+  }
+
+  private async waitForWorkspaceQueue(workspaceId: string): Promise<void> {
+    const pending = this.workspaceQueues.get(workspaceId);
+    if (pending) {
+      await pending.catch(() => {});
+    }
+  }
+
+  /**
+   * Starts a streaming Brainstorm turn scoped strictly to `input.workspaceId`.
+   * Rejects synchronously (throws) if a turn is already active for `input.workspaceId`.
+   */
+  startTurn(input: StartBrainstormTurnInput): BrainstormTurnHandle {
+    const targetWorkspaceId = input.workspaceId;
+    if (this.activeTurns.has(targetWorkspaceId)) {
+      throw new Error(
+        `A Brainstorm turn is already active for workspace '${targetWorkspaceId}'. Stop it before starting a new turn.`,
+      );
+    }
+
+    const turnId = this.generateId("turn");
+    const userMessageId = this.generateId("msg");
+    const assistantMessageId = this.generateId("msg");
+    const abortController = new AbortController();
+
+    let unlinkExternalSignal: (() => void) | undefined;
+    if (input.signal) {
+      if (input.signal.aborted) {
+        abortController.abort();
+      } else {
+        const onExternalAbort = () => {
+          abortController.abort();
+        };
+        input.signal.addEventListener("abort", onExternalAbort, { once: true });
+        unlinkExternalSignal = () => {
+          input.signal?.removeEventListener("abort", onExternalAbort);
+        };
+      }
+    }
+
+    const activeState: ActiveTurnState = {
+      turnId,
+      targetWorkspaceId,
+      userMessageId,
+      assistantMessageId,
+      controller: abortController,
+      protectedIds: new Set<string>([userMessageId, assistantMessageId]),
+      discarded: false,
+    };
+    this.activeTurns.set(targetWorkspaceId, activeState);
+
+    const done = this.executeTurn(input, activeState).finally(() => {
+      unlinkExternalSignal?.();
+    });
+    activeState.done = done;
+
+    return {
+      turnId,
+      workspaceId: targetWorkspaceId,
+      userMessageId,
+      assistantMessageId,
+      done,
+      stop: () => this.stop(targetWorkspaceId),
+    };
+  }
+
+  private async triggerSingleSyncPush(): Promise<void> {
+    if (this.syncEngine) {
+      await this.syncEngine.flushNow();
+    } else if (this.onRequestSyncPush) {
+      await this.onRequestSyncPush();
+    }
+  }
+
+  private async persistGraphDeltaAndChat(
+    nodesToPersist: readonly CanvasNode[],
+    edgesToPersist: readonly CanvasEdge[],
+    chatMessagesToPersist: readonly ChatMessage[],
+  ): Promise<void> {
+    for (const node of nodesToPersist) {
+      if (node.deletedAt !== null) {
+        await this.storage.deleteEntity("nodes", node.id, { now: node.deletedAt });
+      } else {
+        await this.storage.putEntity("nodes", canvasNodeToSyncInput(node), {
+          now: node.updatedAt,
+        });
+      }
+    }
+
+    for (const edge of edgesToPersist) {
+      if (edge.deletedAt !== null) {
+        await this.storage.deleteEntity("edges", edge.id, { now: edge.deletedAt });
+      } else {
+        await this.storage.putEntity("edges", canvasEdgeToSyncInput(edge), {
+          now: edge.updatedAt,
+        });
+      }
+    }
+
+    for (const msg of chatMessagesToPersist) {
+      const safeMsg = clampChatMessageToBounds(msg);
+      await this.storage.saveChatMessage(chatMessageToSyncInput(safeMsg), {
+        now: safeMsg.updatedAt,
+      });
+    }
+
+    await this.triggerSingleSyncPush();
+  }
+
+  private async loadWorkspaceHistory(workspaceId: string): Promise<BrainstormHistoryTurn[]> {
+    const records = await this.storage.listChatMessages(workspaceId);
+    const sorted = [...records].sort((a, b) =>
+      a.created_at !== b.created_at
+        ? a.created_at - b.created_at
+        : a.id < b.id
+          ? -1
+          : a.id > b.id
+            ? 1
+            : 0,
+    );
+    return sorted.map((rec) => {
+      const domain = syncChatMessageRecordToDomain(rec);
+      return {
+        role: domain.role,
+        content: domain.content,
+        changeSummaryText:
+          domain.role === "assistant" ? summarizeForHistory(domain.appliedSummaryJson) : null,
+      };
+    });
+  }
+
+  private async resolveAdapterAndProfile(
+    input: StartBrainstormTurnInput,
+  ): Promise<{ adapter: ModelAdapter; profile: ProviderProfile; model: string; isDemo: boolean }> {
+    const profile = input.profile ?? null;
+    if (profile && profile.deletedAt === null) {
+      const adapter = this.adapters.get(profile.adapterKind);
+      if (adapter) {
+        const model = input.model?.trim() || profile.defaultModel.trim();
+        if (model.length > 0) {
+          return { adapter, profile, model, isDemo: false };
+        }
+      }
+    }
+    return {
+      adapter: this.demoAdapter,
+      profile: DEMO_FALLBACK_PROFILE,
+      model: input.model?.trim() || DEMO_BRAINSTORM_MODEL_ID,
+      isDemo: true,
+    };
+  }
+
+  private async executeTurn(
+    input: StartBrainstormTurnInput,
+    active: ActiveTurnState,
+  ): Promise<BrainstormTurnResult> {
+    const targetWorkspaceId = active.targetWorkspaceId;
+    const { turnId, userMessageId, assistantMessageId, controller } = active;
+
+    const emitIfNotDiscarded = (event: BrainstormControllerEvent): void => {
+      if (!active.discarded) {
+        this.emit(event);
+      }
+    };
+
+    const releaseActiveTurn = (): void => {
+      active.protectedIds.clear();
+      const currentActive = this.activeTurns.get(targetWorkspaceId);
+      if (currentActive?.turnId === turnId) {
+        this.activeTurns.delete(targetWorkspaceId);
+      }
+    };
+
+    try {
+      const startedAt = this.now();
+      const trimmedUserMessage = input.userMessage.trim();
+      const referencedNodeIds = [...(input.referencedNodeIds ?? [])];
+
+      const userChatMessage = clampChatMessageToBounds(
+        createChatMessage({
+          id: userMessageId,
+          workspaceId: targetWorkspaceId,
+          role: "user",
+          content: trimmedUserMessage,
+          referencedNodeIds,
+          createdAt: startedAt,
+          updatedAt: startedAt,
+        }),
+      );
+
+      const { adapter, profile, model, isDemo } = await this.resolveAdapterAndProfile(input);
+
+      // P2-8: Short-circuit immediately if already aborted/discarded before loading history or streaming.
+      if (controller.signal.aborted || active.discarded) {
+        const finishedAt = Math.max(startedAt + 1, this.now());
+        const emptySummary: BrainstormAppliedSummary = {
+          createdNodes: 0,
+          updatedNodes: 0,
+          deletedNodes: 0,
+          createdEdges: 0,
+          deletedEdges: 0,
+          skippedOps: 0,
+          entries: [],
+          affectedNodeIds: [],
+          skipped: [],
+        };
+        const abortedAssistant = clampChatMessageToBounds(
+          createChatMessage({
+            id: assistantMessageId,
+            workspaceId: targetWorkspaceId,
+            role: "assistant",
+            content: "",
+            opsJson: null,
+            referencedNodeIds,
+            appliedSummaryJson: JSON.stringify(emptySummary),
+            model,
+            createdAt: finishedAt,
+            updatedAt: finishedAt,
+          }),
+        );
+        const abortedResult: BrainstormTurnResult = {
+          turnId,
+          workspaceId: targetWorkspaceId,
+          status: "aborted",
+          model,
+          isDemo,
+          userMessage: userChatMessage,
+          assistantMessage: abortedAssistant,
+          chatText: "",
+          appliedOps: [],
+          summary: emptySummary,
+          undoEntry: null,
+        };
+        if (!active.discarded) {
+          await this.runSerializedForWorkspace(targetWorkspaceId, async () => {
+            if (active.discarded) {
+              return;
+            }
+            await this.persistGraphDeltaAndChat([], [], [userChatMessage, abortedAssistant]);
+          });
+          releaseActiveTurn();
+          emitIfNotDiscarded({
+            type: "turn_aborted",
+            workspaceId: targetWorkspaceId,
+            turnId,
+            result: abortedResult,
+          });
+        } else {
+          releaseActiveTurn();
+        }
+        return abortedResult;
+      }
+
+      // Wait for any prior serialized undo/redo on this workspace to finish before snapshotting graph/history.
+      await this.waitForWorkspaceQueue(targetWorkspaceId);
+
+      if (controller.signal.aborted || active.discarded) {
+        const finishedAt = Math.max(startedAt + 1, this.now());
+        const emptySummary: BrainstormAppliedSummary = {
+          createdNodes: 0,
+          updatedNodes: 0,
+          deletedNodes: 0,
+          createdEdges: 0,
+          deletedEdges: 0,
+          skippedOps: 0,
+          entries: [],
+          affectedNodeIds: [],
+          skipped: [],
+        };
+        const abortedAssistant = clampChatMessageToBounds(
+          createChatMessage({
+            id: assistantMessageId,
+            workspaceId: targetWorkspaceId,
+            role: "assistant",
+            content: "",
+            opsJson: null,
+            referencedNodeIds,
+            appliedSummaryJson: JSON.stringify(emptySummary),
+            model,
+            createdAt: finishedAt,
+            updatedAt: finishedAt,
+          }),
+        );
+        const abortedResult: BrainstormTurnResult = {
+          turnId,
+          workspaceId: targetWorkspaceId,
+          status: "aborted",
+          model,
+          isDemo,
+          userMessage: userChatMessage,
+          assistantMessage: abortedAssistant,
+          chatText: "",
+          appliedOps: [],
+          summary: emptySummary,
+          undoEntry: null,
+        };
+        if (!active.discarded) {
+          await this.runSerializedForWorkspace(targetWorkspaceId, async () => {
+            if (active.discarded) {
+              return;
+            }
+            await this.persistGraphDeltaAndChat([], [], [userChatMessage, abortedAssistant]);
+          });
+          releaseActiveTurn();
+          emitIfNotDiscarded({
+            type: "turn_aborted",
+            workspaceId: targetWorkspaceId,
+            turnId,
+            result: abortedResult,
+          });
+        } else {
+          releaseActiveTurn();
+        }
+        return abortedResult;
+      }
+
+      emitIfNotDiscarded({
+        type: "turn_started",
+        workspaceId: targetWorkspaceId,
+        turnId,
+        userMessageId,
+        assistantMessageId,
+        model,
+        isDemo,
+      });
+
+      const initialGraph = this.getWorkspaceGraph(targetWorkspaceId) ?? { nodes: [], edges: [] };
+      let currentState: GraphOpsState = {
+        workspaceId: targetWorkspaceId,
+        nodes: initialGraph.nodes.map(cloneNode),
+        edges: initialGraph.edges.map((e) => ({ ...e })),
+      };
+
+      const snapshot = serializeWorkspaceGraphForAi(currentState.nodes, currentState.edges, {
+        referencedNodeIds,
+        selectedNodeId: input.selectedNodeId ?? null,
+      });
+
+      // Live busy set refreshed right before every single op so concurrent user edits/drags are protected.
+      const liveBusyIds = new Set<string>();
+      const refreshLiveBusyIds = (): void => {
+        liveBusyIds.clear();
+        const currentBusy = this.getBusyNodeIds?.(targetWorkspaceId);
+        if (currentBusy) {
+          for (const id of currentBusy) {
+            liveBusyIds.add(id);
+          }
+        }
+      };
+
+      const executor = createBrainstormTurnExecutor(targetWorkspaceId, {
+        turnId,
+        chatMessageId: assistantMessageId,
+        aliasToRealId: snapshot.aliasToRealId,
+        busyIds: liveBusyIds,
+        now: this.now,
+        generateId: (prefix) => this.generateId(prefix),
+        defaultModel: model,
+        defaultProviderId: profile.id,
+      });
+
+      // Track pre-move snapshots for nodes shifted purely by autoLayout (reparent descendants / organize_layout)
+      const layoutPreMoveNodes = new Map<string, CanvasNode>();
+      const layoutTouchedNodeIds = new Set<string>();
+      const createdInThisTurn = new Set<string>();
+      // Preserve tombstones produced during this turn even if caller's getWorkspaceGraph only keeps active items
+      const deletedNodesInTurn = new Map<string, CanvasNode>();
+      const deletedEdgesInTurn = new Map<string, CanvasEdge>();
+      // P0-1: Track exact AI-written timestamps & snapshots so concurrent user edits are never overwritten
+      // and skipExternallyModified baselines never absorb a user's newer live.updatedAt!
+      const aiWrittenNodeUpdatedAt = new Map<string, number>();
+      const aiWrittenEdgeUpdatedAt = new Map<string, number>();
+      const aiWrittenNodeSnapshots = new Map<string, CanvasNode>();
+      const aiWrittenEdgeSnapshots = new Map<string, CanvasEdge>();
+      const appliedOps: GraphOp[] = [];
+
+      const parser = createBrainstormStreamParser();
+
+      const applyParsedOp = (op: GraphOp): void => {
+        if (active.discarded) {
+          return;
+        }
+        // Refresh latest graph in case user performed a non-conflicting manual edit between chunks
+        const latestGraph = this.getWorkspaceGraph(targetWorkspaceId);
+        if (latestGraph) {
+          const mergedNodes = latestGraph.nodes.map(cloneNode);
+          const presentNodeIds = new Set(mergedNodes.map((n) => n.id));
+          for (const [delId, delNode] of deletedNodesInTurn.entries()) {
+            if (!presentNodeIds.has(delId)) {
+              mergedNodes.push(cloneNode(delNode));
+            }
+          }
+          const mergedEdges = latestGraph.edges.map((e) => ({ ...e }));
+          const presentEdgeIds = new Set(mergedEdges.map((e) => e.id));
+          for (const [delId, delEdge] of deletedEdgesInTurn.entries()) {
+            if (!presentEdgeIds.has(delId)) {
+              mergedEdges.push({ ...delEdge });
+            }
+          }
+          currentState = {
+            workspaceId: targetWorkspaceId,
+            nodes: mergedNodes,
+            edges: mergedEdges,
+          };
+        }
+
+        refreshLiveBusyIds();
+        const preOpNodes = currentState.nodes;
+        const preOpEdges = currentState.edges;
+        const preOpNodeById = new Map(preOpNodes.map((n) => [n.id, n]));
+        const preOpEdgeById = new Map(preOpEdges.map((e) => [e.id, e]));
+        const step = executor.apply(currentState, op);
+
+        if (!step.applied) {
+          if (step.skipped) {
+            emitIfNotDiscarded({
+              type: "op_skipped",
+              workspaceId: targetWorkspaceId,
+              turnId,
+              skipped: step.skipped,
+              summary: executor.getSummary(),
+            });
+          }
+          return;
+        }
+
+        appliedOps.push(op);
+        for (const nid of step.createdNodeIds) {
+          createdInThisTurn.add(nid);
+          active.protectedIds.add(nid);
+        }
+        for (const nid of step.updatedNodeIds) {
+          active.protectedIds.add(nid);
+        }
+        for (const nid of step.deletedNodeIds) {
+          active.protectedIds.add(nid);
+          const delNode = step.state.nodes.find((n) => n.id === nid);
+          if (delNode) {
+            deletedNodesInTurn.set(nid, cloneNode(delNode));
+          }
+        }
+        for (const eid of step.createdEdgeIds) {
+          active.protectedIds.add(eid);
+        }
+        for (const eid of step.deletedEdgeIds) {
+          active.protectedIds.add(eid);
+          const delEdge = step.state.edges.find((e) => e.id === eid);
+          if (delEdge) {
+            deletedEdgesInTurn.set(eid, { ...delEdge });
+          }
+        }
+
+        let nextNodes = step.state.nodes.map(cloneNode);
+        const nextEdges = step.state.edges.map((e) => ({ ...e }));
+
+        const nodeSizes = this.getNodeSizes?.(targetWorkspaceId);
+        const basePinned = this.getPinnedNodeIds?.(targetWorkspaceId);
+        const effectivePinned = new Set<string>(basePinned ?? []);
+        for (const busyId of liveBusyIds) {
+          effectivePinned.add(busyId);
+        }
+
+        const layoutMovedPositions = new Map<string, LayoutPoint>();
+        const layoutPreviousPositions = new Map<string, LayoutPoint>();
+        const createdNodeOrigins = new Map<string, LayoutPoint>();
+
+        // Incremental auto-layout integration
+        if (op.op === "create_node" && step.createdNodeIds.length > 0) {
+          const createdId = step.createdNodeIds[0];
+          const createdIdx = nextNodes.findIndex((n) => n.id === createdId);
+          const createdNode = createdIdx >= 0 ? nextNodes[createdIdx] : undefined;
+          if (createdNode) {
+            const placed = placeNewBrainstormNode({
+              parentId: createdNode.parentId,
+              newNodeKind: createdNode.kind,
+              newNodeSize: {
+                width: createdNode.width,
+                ...(createdNode.height !== null ? { height: createdNode.height } : {}),
+              },
+              nodes: preOpNodes,
+              edges: preOpEdges,
+              nodeSizes,
+              pinnedNodeIds: effectivePinned,
+              viewportAnchor: this.getViewportAnchor?.(targetWorkspaceId) ?? null,
+            });
+            nextNodes[createdIdx] = {
+              ...createdNode,
+              x: placed.x,
+              y: placed.y,
+            };
+            if (createdNode.parentId !== null) {
+              const parentNode = preOpNodes.find(
+                (n) => n.id === createdNode.parentId && n.deletedAt === null,
+              );
+              if (parentNode) {
+                createdNodeOrigins.set(createdNode.id, { x: parentNode.x, y: parentNode.y });
+              }
+            }
+          }
+        } else if (op.op === "reparent_node" && step.updatedNodeIds.length > 0) {
+          const targetId = step.updatedNodeIds[0];
+          const targetNode = nextNodes.find((n) => n.id === targetId && n.deletedAt === null);
+          if (targetNode) {
+            const delta = layoutReparentedSubtree({
+              nodeId: targetNode.id,
+              newParentId: targetNode.parentId,
+              nodes: nextNodes,
+              edges: nextEdges,
+              nodeSizes,
+              pinnedNodeIds: effectivePinned,
+            });
+            if (delta.movedNodeIds.length > 0) {
+              const moveTs = this.now();
+              nextNodes = nextNodes.map((node) => {
+                const targetPos = delta.positions.get(node.id);
+                if (!targetPos) {
+                  return node;
+                }
+                if (!createdInThisTurn.has(node.id) && !layoutPreMoveNodes.has(node.id)) {
+                  layoutPreMoveNodes.set(node.id, cloneNode(node));
+                }
+                layoutTouchedNodeIds.add(node.id);
+                active.protectedIds.add(node.id);
+                layoutMovedPositions.set(node.id, targetPos);
+                const prevPos = delta.previousPositions.get(node.id);
+                if (prevPos) {
+                  layoutPreviousPositions.set(node.id, prevPos);
+                }
+                return {
+                  ...node,
+                  x: targetPos.x,
+                  y: targetPos.y,
+                  updatedAt: nextMonotonicTimestamp(moveTs, node.updatedAt),
+                };
+              });
+            }
+          }
+        } else if (op.op === "organize_layout") {
+          const req = executor.getSummary().layoutRequest;
+          const delta = organizeWorkspaceLayout({
+            nodes: nextNodes,
+            edges: nextEdges,
+            nodeSizes,
+            pinnedNodeIds: effectivePinned,
+            respectPinned: true,
+            scope: req?.scope ?? op.scope ?? "workspace",
+            ...(req?.rootNodeId !== undefined ? { rootNodeId: req.rootNodeId } : {}),
+          });
+          if (delta.movedNodeIds.length > 0) {
+            const moveTs = this.now();
+            nextNodes = nextNodes.map((node) => {
+              const targetPos = delta.positions.get(node.id);
+              if (!targetPos) {
+                return node;
+              }
+              if (!createdInThisTurn.has(node.id) && !layoutPreMoveNodes.has(node.id)) {
+                layoutPreMoveNodes.set(node.id, cloneNode(node));
+              }
+              layoutTouchedNodeIds.add(node.id);
+              active.protectedIds.add(node.id);
+              layoutMovedPositions.set(node.id, targetPos);
+              const prevPos = delta.previousPositions.get(node.id);
+              if (prevPos) {
+                layoutPreviousPositions.set(node.id, prevPos);
+              }
+              return {
+                ...node,
+                x: targetPos.x,
+                y: targetPos.y,
+                updatedAt: nextMonotonicTimestamp(moveTs, node.updatedAt),
+              };
+            });
+          }
+        }
+
+        // P0-1: Record exact AI-written timestamps & snapshots for every node/edge mutated by this op.
+        const opMutatedNodeIds = new Set<string>([
+          ...step.createdNodeIds,
+          ...step.updatedNodeIds,
+          ...step.deletedNodeIds,
+          ...layoutMovedPositions.keys(),
+        ]);
+        for (const node of nextNodes) {
+          const pre = preOpNodeById.get(node.id);
+          if (
+            opMutatedNodeIds.has(node.id) ||
+            !pre ||
+            pre.updatedAt !== node.updatedAt ||
+            pre.deletedAt !== node.deletedAt
+          ) {
+            aiWrittenNodeUpdatedAt.set(node.id, node.updatedAt);
+            aiWrittenNodeSnapshots.set(node.id, cloneNode(node));
+            active.protectedIds.add(node.id);
+          }
+        }
+        const opMutatedEdgeIds = new Set<string>([...step.createdEdgeIds, ...step.deletedEdgeIds]);
+        for (const edge of nextEdges) {
+          const pre = preOpEdgeById.get(edge.id);
+          if (
+            opMutatedEdgeIds.has(edge.id) ||
+            !pre ||
+            pre.updatedAt !== edge.updatedAt ||
+            pre.deletedAt !== edge.deletedAt
+          ) {
+            aiWrittenEdgeUpdatedAt.set(edge.id, edge.updatedAt);
+            aiWrittenEdgeSnapshots.set(edge.id, { ...edge });
+            active.protectedIds.add(edge.id);
+          }
+        }
+
+        currentState = {
+          workspaceId: targetWorkspaceId,
+          nodes: nextNodes,
+          edges: nextEdges,
+        };
+
+        if (active.discarded) {
+          return;
+        }
+
+        // Update in-memory workspace state ONLY (zero mid-stream D1/Outbox writes!)
+        this.applyWorkspaceGraph(targetWorkspaceId, {
+          nodes: currentState.nodes,
+          edges: currentState.edges,
+        });
+
+        emitIfNotDiscarded({
+          type: "op_applied",
+          workspaceId: targetWorkspaceId,
+          turnId,
+          op,
+          result: { ...step, state: currentState },
+          layoutMovedPositions,
+          layoutPreviousPositions,
+          createdNodeOrigins,
+          summary: executor.getSummary(),
+        });
+      };
+
+      let terminalStatus: "completed" | "aborted" | "error" = "completed";
+      let errorCode: StreamErrorCode | undefined;
+      let errorMessage: string | undefined;
+
+      // P2-8: If a turn_started listener or concurrent stop() aborted before history/stream, skip both!
+      if (controller.signal.aborted || active.discarded) {
+        terminalStatus = "aborted";
+      } else {
+        const history = input.history ?? (await this.loadWorkspaceHistory(targetWorkspaceId));
+        if (controller.signal.aborted || active.discarded) {
+          terminalStatus = "aborted";
+        } else {
+          const messages = buildBrainstormPromptMessages({
+            history,
+            canvasStatePrompt: snapshot.promptText,
+            userMessage: trimmedUserMessage,
+          });
+
+          const streamRequest: StreamRequest = {
+            requestId: turnId,
+            nodeId: assistantMessageId,
+            profileId: profile.id,
+            model,
+            messages,
+            ...(input.temperature !== undefined ? { temperature: input.temperature } : {}),
+            ...(input.maxTokens !== undefined ? { maxTokens: input.maxTokens } : {}),
+            enablePromptCache: this.getEnablePromptCache?.() ?? true,
+            signal: controller.signal,
+          };
+
+          const rawProxyUrl = this.getProxyUrl?.()?.trim();
+          const resolvedProxyUrl = rawProxyUrl && rawProxyUrl.length > 0 ? rawProxyUrl : undefined;
+          const proxyUrl = profile.config.useProxy === true ? resolvedProxyUrl : undefined;
+          const fallbackProxyUrl = profile.config.useProxy !== true ? resolvedProxyUrl : undefined;
+          const rawAuthToken = this.getAuthToken?.()?.trim();
+          const authToken = rawAuthToken && rawAuthToken.length > 0 ? rawAuthToken : undefined;
+
+          const runtime: AdapterRuntimeContext = {
+            profile,
+            ...(this.resolveSecret ? { resolveSecret: this.resolveSecret } : {}),
+            ...(proxyUrl !== undefined ? { proxyUrl } : {}),
+            ...(fallbackProxyUrl !== undefined ? { fallbackProxyUrl } : {}),
+            ...(authToken !== undefined ? { authToken } : {}),
+            ...(this.fetchImpl ? { fetchImpl: this.fetchImpl } : {}),
+          };
+
+          try {
+            for await (const chunk of adapter.stream(streamRequest, runtime)) {
+              if (controller.signal.aborted || active.discarded) {
+                terminalStatus = "aborted";
+                break;
+              }
+              if (chunk.type === "delta" && chunk.text.length > 0) {
+                const parsed = parser.push(chunk.text);
+                if (parsed.chatDelta.length > 0) {
+                  emitIfNotDiscarded({
+                    type: "chat_delta",
+                    workspaceId: targetWorkspaceId,
+                    turnId,
+                    assistantMessageId,
+                    delta: parsed.chatDelta,
+                    chatText: parsed.chatText,
+                  });
+                }
+                for (const op of parsed.newOps) {
+                  if (controller.signal.aborted || active.discarded) {
+                    terminalStatus = "aborted";
+                    break;
+                  }
+                  applyParsedOp(op);
+                }
+                if (terminalStatus === "aborted") {
+                  break;
+                }
+              } else if (chunk.type === "error") {
+                terminalStatus = chunk.code === "ABORTED" ? "aborted" : "error";
+                errorCode = chunk.code;
+                errorMessage = chunk.message;
+                break;
+              } else if (chunk.type === "done") {
+                if (chunk.finishReason === "aborted" || controller.signal.aborted) {
+                  terminalStatus = "aborted";
+                }
+                break;
+              }
+            }
+
+            if (controller.signal.aborted || active.discarded) {
+              terminalStatus = "aborted";
+            }
+
+            // Only flush & attempt trailing brace repair on clean completion; on abort/error, discard broken partial tail ops!
+            if (terminalStatus === "completed" && !active.discarded) {
+              const finalParsed = parser.finish();
+              if (finalParsed.chatDelta.length > 0) {
+                emitIfNotDiscarded({
+                  type: "chat_delta",
+                  workspaceId: targetWorkspaceId,
+                  turnId,
+                  assistantMessageId,
+                  delta: finalParsed.chatDelta,
+                  chatText: finalParsed.chatText,
+                });
+              }
+              for (const op of finalParsed.newOps) {
+                if (controller.signal.aborted || active.discarded) {
+                  terminalStatus = "aborted";
+                  break;
+                }
+                applyParsedOp(op);
+              }
+            }
+          } catch (err) {
+            if (controller.signal.aborted || active.discarded) {
+              terminalStatus = "aborted";
+            } else {
+              terminalStatus = "error";
+              errorCode = "PROVIDER_ERROR";
+              errorMessage = err instanceof Error ? err.message : String(err);
+            }
+          }
+        }
+      }
+
+      // Finalize turn state & merge layout-moved pre-existing nodes into the atomic BrainstormTurnUndoEntry.
+      const finalized = executor.finalize(currentState);
+      const finalNodeById = new Map(currentState.nodes.map((n) => [n.id, n]));
+      const finalEdgeById = new Map(currentState.edges.map((e) => [e.id, e]));
+
+      const deletedNodeIdSet = new Set(finalized.undoEntry.deletedNodes.map((n) => n.id));
+      const createdNodeIdSet = new Set(finalized.undoEntry.createdNodeIds);
+
+      const mergedPreviousNodes: Record<string, CanvasNode> = {};
+      for (const [nodeId, prevSnap] of Object.entries(finalized.undoEntry.previousNodes)) {
+        mergedPreviousNodes[nodeId] = cloneNode(prevSnap);
+      }
+      const mergedAfterNodes: Record<string, CanvasNode> = {};
+      for (const [nodeId, afterSnap] of Object.entries(finalized.undoEntry.afterNodes)) {
+        // P0-1: Always preserve AI's written baseline in afterNodes (never absorb user's newer live.updatedAt).
+        const aiSnap = aiWrittenNodeSnapshots.get(nodeId);
+        mergedAfterNodes[nodeId] = cloneNode(aiSnap ?? afterSnap);
+      }
+
+      // P1-3: Preserve earliest pre-layout coordinates when same turn moves a node AND updates/deletes it.
+      for (const [nodeId, preMoveSnap] of layoutPreMoveNodes.entries()) {
+        if (createdNodeIdSet.has(nodeId)) {
+          continue;
+        }
+        if (deletedNodeIdSet.has(nodeId)) {
+          continue;
+        }
+        if (Object.hasOwn(mergedPreviousNodes, nodeId)) {
+          const existingPrev = mergedPreviousNodes[nodeId];
+          if (existingPrev) {
+            mergedPreviousNodes[nodeId] = {
+              ...existingPrev,
+              x: preMoveSnap.x,
+              y: preMoveSnap.y,
+            };
+          }
+        } else {
+          mergedPreviousNodes[nodeId] = cloneNode(preMoveSnap);
+        }
+        const aiPostNode = aiWrittenNodeSnapshots.get(nodeId) ?? finalNodeById.get(nodeId);
+        if (aiPostNode) {
+          mergedAfterNodes[nodeId] = cloneNode(aiPostNode);
+        }
+      }
+
+      const mergedDeletedNodes: CanvasNode[] = finalized.undoEntry.deletedNodes.map((delNode) => {
+        const preMoveSnap = layoutPreMoveNodes.get(delNode.id);
+        if (preMoveSnap) {
+          return {
+            ...cloneNode(delNode),
+            x: preMoveSnap.x,
+            y: preMoveSnap.y,
+          };
+        }
+        return cloneNode(delNode);
+      });
+
+      const mergedCreatedNodesSnapshot: Record<string, CanvasNode> = {};
+      for (const [nodeId, snap] of Object.entries(finalized.undoEntry.createdNodesSnapshot)) {
+        const aiSnap = aiWrittenNodeSnapshots.get(nodeId);
+        mergedCreatedNodesSnapshot[nodeId] = cloneNode(aiSnap ?? snap);
+      }
+
+      const mergedAfterEdges: Record<string, CanvasEdge> = {};
+      for (const [edgeId, afterSnap] of Object.entries(finalized.undoEntry.afterEdges)) {
+        const aiSnap = aiWrittenEdgeSnapshots.get(edgeId);
+        mergedAfterEdges[edgeId] = { ...(aiSnap ?? afterSnap) };
+      }
+
+      const mergedCreatedEdgesSnapshot: Record<string, CanvasEdge> = {};
+      for (const [edgeId, snap] of Object.entries(finalized.undoEntry.createdEdgesSnapshot)) {
+        const aiSnap = aiWrittenEdgeSnapshots.get(edgeId);
+        mergedCreatedEdgesSnapshot[edgeId] = { ...(aiSnap ?? snap) };
+      }
+
+      const fullUndoEntry: BrainstormTurnUndoEntry = {
+        ...finalized.undoEntry,
+        createdNodesSnapshot: mergedCreatedNodesSnapshot,
+        createdEdgesSnapshot: mergedCreatedEdgesSnapshot,
+        previousNodes: mergedPreviousNodes,
+        afterNodes: mergedAfterNodes,
+        afterEdges: mergedAfterEdges,
+        deletedNodes: mergedDeletedNodes,
+      };
+
+      const allTouchedNodeIds = new Set<string>([
+        ...finalized.touchedNodeIds,
+        ...layoutTouchedNodeIds,
+      ]);
+      const allTouchedEdgeIds = new Set<string>(finalized.touchedEdgeIds);
+
+      const finalChatText = parser.getSnapshot().chatText.trim();
+      const finishedAt = Math.max(startedAt + 1, this.now());
+      const assistantChatMessage = clampChatMessageToBounds(
+        createChatMessage({
+          id: assistantMessageId,
+          workspaceId: targetWorkspaceId,
+          role: "assistant",
+          content: finalChatText,
+          opsJson: appliedOps.length > 0 ? JSON.stringify(appliedOps) : null,
+          referencedNodeIds,
+          appliedSummaryJson: JSON.stringify(finalized.summary),
+          model,
+          createdAt: finishedAt,
+          updatedAt: finishedAt,
+        }),
+      );
+
+      // P0-3: If discarded (workspace deleted / clear-local-data / reset-demo), skip ALL persistence,
+      // stack writes, and outgoing events cleanly.
+      if (active.discarded) {
+        return {
+          turnId,
+          workspaceId: targetWorkspaceId,
+          status: "aborted",
+          model,
+          isDemo,
+          userMessage: userChatMessage,
+          assistantMessage: assistantChatMessage,
+          chatText: finalChatText,
+          appliedOps,
+          summary: finalized.summary,
+          undoEntry: null,
+        };
+      }
+
+      let persistedUndoEntry: BrainstormTurnUndoEntry | null = null;
+      await this.runSerializedForWorkspace(targetWorkspaceId, async () => {
+        if (active.discarded) {
+          return;
+        }
+        // P0-1 & R3 P1-1: Re-read live graph right before terminal persistence:
+        // - Never revive nodes/edges (created or modified) that the user manually deleted mid-stream;
+        //   keep AI-initiated soft deletes (deletedAt !== null) persisting normally.
+        // - Skip persisting any node or edge whose live.updatedAt > aiWrittenUpdatedAt (user edited/dragged mid-stream).
+        const liveGraph = this.getWorkspaceGraph(targetWorkspaceId);
+        const liveNodeById = new Map((liveGraph?.nodes ?? []).map((n) => [n.id, n]));
+        const liveEdgeById = new Map((liveGraph?.edges ?? []).map((e) => [e.id, e]));
+
+        const manuallyDeletedNodeIds = new Set<string>();
+        const nodesToPersist: CanvasNode[] = [];
+        for (const nid of allTouchedNodeIds) {
+          const node = aiWrittenNodeSnapshots.get(nid) ?? finalNodeById.get(nid);
+          if (!node) {
+            continue;
+          }
+          const liveNode = liveNodeById.get(nid);
+          if (
+            node.deletedAt === null &&
+            liveGraph !== undefined &&
+            (!liveNode || liveNode.deletedAt !== null)
+          ) {
+            manuallyDeletedNodeIds.add(nid);
+            continue;
+          }
+          const aiUpdatedAt = aiWrittenNodeUpdatedAt.get(nid);
+          if (liveNode && aiUpdatedAt !== undefined && liveNode.updatedAt > aiUpdatedAt) {
+            continue;
+          }
+          nodesToPersist.push(node);
+        }
+
+        const manuallyDeletedEdgeIds = new Set<string>();
+        const edgesToPersist: CanvasEdge[] = [];
+        for (const eid of allTouchedEdgeIds) {
+          const edge = aiWrittenEdgeSnapshots.get(eid) ?? finalEdgeById.get(eid);
+          if (!edge) {
+            continue;
+          }
+          const liveEdge = liveEdgeById.get(eid);
+          if (
+            edge.deletedAt === null &&
+            liveGraph !== undefined &&
+            (!liveEdge || liveEdge.deletedAt !== null)
+          ) {
+            manuallyDeletedEdgeIds.add(eid);
+            continue;
+          }
+          const aiUpdatedAt = aiWrittenEdgeUpdatedAt.get(eid);
+          if (liveEdge && aiUpdatedAt !== undefined && liveEdge.updatedAt > aiUpdatedAt) {
+            continue;
+          }
+          edgesToPersist.push(edge);
+        }
+
+        if (liveGraph !== undefined) {
+          for (const createdNid of fullUndoEntry.createdNodeIds) {
+            const liveNode = liveNodeById.get(createdNid);
+            if (!liveNode || liveNode.deletedAt !== null) {
+              manuallyDeletedNodeIds.add(createdNid);
+            }
+          }
+          for (const createdEid of fullUndoEntry.createdEdgeIds) {
+            const liveEdge = liveEdgeById.get(createdEid);
+            if (!liveEdge || liveEdge.deletedAt !== null) {
+              manuallyDeletedEdgeIds.add(createdEid);
+            }
+          }
+        }
+
+        const sanitizedUndoEntry: BrainstormTurnUndoEntry =
+          manuallyDeletedNodeIds.size === 0 && manuallyDeletedEdgeIds.size === 0
+            ? fullUndoEntry
+            : (() => {
+                const nextCreatedNodeIds = fullUndoEntry.createdNodeIds.filter(
+                  (id) => !manuallyDeletedNodeIds.has(id),
+                );
+                const nextCreatedEdgeIds = fullUndoEntry.createdEdgeIds.filter(
+                  (id) => !manuallyDeletedEdgeIds.has(id),
+                );
+                const nextCreatedNodesSnapshot: Record<string, CanvasNode> = {};
+                for (const [id, snap] of Object.entries(fullUndoEntry.createdNodesSnapshot)) {
+                  if (!manuallyDeletedNodeIds.has(id)) {
+                    nextCreatedNodesSnapshot[id] = snap;
+                  }
+                }
+                const nextCreatedEdgesSnapshot: Record<string, CanvasEdge> = {};
+                for (const [id, snap] of Object.entries(fullUndoEntry.createdEdgesSnapshot)) {
+                  if (!manuallyDeletedEdgeIds.has(id)) {
+                    nextCreatedEdgesSnapshot[id] = snap;
+                  }
+                }
+                const nextPreviousNodes: Record<string, CanvasNode> = {};
+                for (const [id, snap] of Object.entries(fullUndoEntry.previousNodes)) {
+                  if (!manuallyDeletedNodeIds.has(id)) {
+                    nextPreviousNodes[id] = snap;
+                  }
+                }
+                const nextAfterNodes: Record<string, CanvasNode> = {};
+                for (const [id, snap] of Object.entries(fullUndoEntry.afterNodes)) {
+                  if (!manuallyDeletedNodeIds.has(id)) {
+                    nextAfterNodes[id] = snap;
+                  }
+                }
+                const nextPreviousEdges: Record<string, CanvasEdge> = {};
+                for (const [id, snap] of Object.entries(fullUndoEntry.previousEdges)) {
+                  if (!manuallyDeletedEdgeIds.has(id)) {
+                    nextPreviousEdges[id] = snap;
+                  }
+                }
+                const nextAfterEdges: Record<string, CanvasEdge> = {};
+                for (const [id, snap] of Object.entries(fullUndoEntry.afterEdges)) {
+                  if (!manuallyDeletedEdgeIds.has(id)) {
+                    nextAfterEdges[id] = snap;
+                  }
+                }
+                return {
+                  ...fullUndoEntry,
+                  createdNodeIds: nextCreatedNodeIds,
+                  createdEdgeIds: nextCreatedEdgeIds,
+                  createdNodesSnapshot: nextCreatedNodesSnapshot,
+                  createdEdgesSnapshot: nextCreatedEdgesSnapshot,
+                  previousNodes: nextPreviousNodes,
+                  afterNodes: nextAfterNodes,
+                  previousEdges: nextPreviousEdges,
+                  afterEdges: nextAfterEdges,
+                };
+              })();
+
+        // Single atomic terminal batch persistence + at most 1 Outbox sync push!
+        await this.persistGraphDeltaAndChat(nodesToPersist, edgesToPersist, [
+          userChatMessage,
+          assistantChatMessage,
+        ]);
+
+        if (!active.discarded && hasGraphMutations(sanitizedUndoEntry)) {
+          const stack = this.undoStacks.get(targetWorkspaceId) ?? [];
+          stack.push(sanitizedUndoEntry);
+          this.undoStacks.set(targetWorkspaceId, stack);
+          this.redoStacks.delete(targetWorkspaceId);
+          persistedUndoEntry = sanitizedUndoEntry;
+        }
+      });
+
+      // Release active turn BEFORE emitting terminal event so listeners (like flushDeferredHydration)
+      // immediately see empty getProtectedSyncIds() and non-streaming state!
+      releaseActiveTurn();
+
+      const result: BrainstormTurnResult = {
+        turnId,
+        workspaceId: targetWorkspaceId,
+        status: active.discarded ? "aborted" : terminalStatus,
+        model,
+        isDemo,
+        userMessage: userChatMessage,
+        assistantMessage: assistantChatMessage,
+        chatText: finalChatText,
+        appliedOps,
+        summary: finalized.summary,
+        undoEntry: persistedUndoEntry,
+        ...(errorCode !== undefined ? { errorCode } : {}),
+        ...(errorMessage !== undefined ? { errorMessage } : {}),
+      };
+
+      if (!active.discarded) {
+        if (terminalStatus === "completed") {
+          emitIfNotDiscarded({
+            type: "turn_completed",
+            workspaceId: targetWorkspaceId,
+            turnId,
+            result,
+          });
+        } else if (terminalStatus === "aborted") {
+          emitIfNotDiscarded({
+            type: "turn_aborted",
+            workspaceId: targetWorkspaceId,
+            turnId,
+            result,
+          });
+        } else {
+          emitIfNotDiscarded({
+            type: "turn_error",
+            workspaceId: targetWorkspaceId,
+            turnId,
+            ...(errorCode !== undefined ? { errorCode } : {}),
+            errorMessage: errorMessage ?? "Brainstorm stream failed",
+            result,
+          });
+        }
+      }
+
+      return result;
+    } finally {
+      // P0-2: Guarantee activeTurns & protectedSyncIds cleanup on EVERY exception path!
+      releaseActiveTurn();
+    }
+  }
+
+  private async updateChatMessageUndoneFlag(
+    chatMessageId: string | undefined,
+    undone: boolean,
+    partialSkippedCount?: number,
+  ): Promise<ChatMessage | null> {
+    if (!chatMessageId) {
+      return null;
+    }
+    const existing = await this.storage.getEntity("chat_messages", chatMessageId);
+    if (!existing || existing.deleted_at !== null) {
+      return null;
+    }
+    const domain = syncChatMessageRecordToDomain(existing);
+    let summaryObj: Record<string, unknown> = {};
+    if (domain.appliedSummaryJson) {
+      try {
+        const parsed = JSON.parse(domain.appliedSummaryJson);
+        if (typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)) {
+          summaryObj = { ...(parsed as Record<string, unknown>) };
+        }
+      } catch {
+        summaryObj = {};
+      }
+    }
+    summaryObj.undone = undone;
+    if (undone && partialSkippedCount !== undefined && partialSkippedCount > 0) {
+      summaryObj.partialUndoSkippedCount = partialSkippedCount;
+    } else if (!undone) {
+      delete summaryObj.partialUndoSkippedCount;
+    }
+    const updatedAt = nextMonotonicTimestamp(this.now(), domain.updatedAt);
+    return clampChatMessageToBounds({
+      ...domain,
+      appliedSummaryJson: JSON.stringify(summaryObj),
+      updatedAt,
+    });
+  }
+
+  private remapStacksForWorkspace(
+    workspaceId: string,
+    nodeIdMap: Readonly<Record<string, string>>,
+    edgeIdMap: Readonly<Record<string, string>>,
+    postState: GraphOpsState,
+  ): void {
+    this.remapWorkspaceUndoRedoStacks(workspaceId, nodeIdMap, edgeIdMap, postState);
+  }
+
+  /**
+   * Atomically undoes the latest (or specified `turnId`) Brainstorm turn for `workspaceId`,
+   * enforcing `skipExternallyModified: true`, tombstone-safe fresh UUID allocation, stack-wide
+   * ID/timestamp remapping, `applied_summary_json.undone = true`, and 1 atomic sync push.
+   */
+  async undoTurn(workspaceId: string, turnId?: string): Promise<BrainstormUndoRedoOutcome | null> {
+    return this.runSerializedForWorkspace(workspaceId, async () => {
+      if (this.activeTurns.has(workspaceId)) {
+        return null;
+      }
+      const stack = this.undoStacks.get(workspaceId);
+      if (!stack || stack.length === 0) {
+        return null;
+      }
+
+      const idx =
+        turnId !== undefined ? stack.findIndex((e) => e.turnId === turnId) : stack.length - 1;
+      if (idx < 0) {
+        return null;
+      }
+      const entry = stack[idx];
+      if (!entry) {
+        return null;
+      }
+
+      const beforeGraph = this.getWorkspaceGraph(workspaceId) ?? { nodes: [], edges: [] };
+      const beforeState: GraphOpsState = {
+        workspaceId,
+        nodes: beforeGraph.nodes,
+        edges: beforeGraph.edges,
+      };
+
+      const undoResult = undoBrainstormTurn(beforeState, entry, {
+        now: this.now,
+        generateId: (prefix) => this.generateId(prefix),
+        skipExternallyModified: true,
+      });
+
+      const { changedNodes, changedEdges } = diffGraphEntities(beforeGraph, {
+        nodes: undoResult.state.nodes,
+        edges: undoResult.state.edges,
+      });
+      const updatedChatMsg = await this.updateChatMessageUndoneFlag(
+        entry.chatMessageId,
+        true,
+        undoResult.skippedModifiedNodeIds.length,
+      );
+
+      // P1-2: Persist BEFORE mutating in-memory graph & stacks so storage failure leaves zero half-mutated state!
+      await this.persistGraphDeltaAndChat(
+        changedNodes,
+        changedEdges,
+        updatedChatMsg ? [updatedChatMsg] : [],
+      );
+
+      stack.splice(idx, 1);
+
+      // Remap all remaining entries on BOTH undoStack and redoStack before pushing new redoEntry
+      this.remapStacksForWorkspace(
+        workspaceId,
+        undoResult.restoredNodeIdMap,
+        undoResult.restoredEdgeIdMap,
+        undoResult.state,
+      );
+
+      const redoStack = this.redoStacks.get(workspaceId) ?? [];
+      redoStack.push(undoResult.redoEntry);
+      this.redoStacks.set(workspaceId, redoStack);
+
+      this.applyWorkspaceGraph(workspaceId, {
+        nodes: undoResult.state.nodes,
+        edges: undoResult.state.edges,
+      });
+
+      this.emit({
+        type: "turn_undone",
+        workspaceId,
+        turnId: entry.turnId,
+        ...(entry.chatMessageId !== undefined ? { chatMessageId: entry.chatMessageId } : {}),
+        undoResult,
+      });
+
+      return {
+        workspaceId,
+        turnId: entry.turnId,
+        ...(entry.chatMessageId !== undefined ? { chatMessageId: entry.chatMessageId } : {}),
+        partial: undoResult.partial,
+        skippedModifiedNodeIds: undoResult.skippedModifiedNodeIds,
+        nodeIdMap: undoResult.restoredNodeIdMap,
+        edgeIdMap: undoResult.restoredEdgeIdMap,
+      };
+    });
+  }
+
+  /**
+   * Atomically redoes the latest (or specified `turnId`) undone Brainstorm turn for `workspaceId`,
+   * enforcing `skipExternallyModified: true`, tombstone-safe fresh UUID allocation, stack-wide
+   * ID/timestamp remapping, `applied_summary_json.undone = false`, and 1 atomic sync push.
+   */
+  async redoTurn(workspaceId: string, turnId?: string): Promise<BrainstormUndoRedoOutcome | null> {
+    return this.runSerializedForWorkspace(workspaceId, async () => {
+      if (this.activeTurns.has(workspaceId)) {
+        return null;
+      }
+      const redoStack = this.redoStacks.get(workspaceId);
+      if (!redoStack || redoStack.length === 0) {
+        return null;
+      }
+
+      const idx =
+        turnId !== undefined
+          ? redoStack.findIndex((e) => e.turnId === turnId)
+          : redoStack.length - 1;
+      if (idx < 0) {
+        return null;
+      }
+      const redoEntry = redoStack[idx];
+      if (!redoEntry) {
+        return null;
+      }
+
+      const beforeGraph = this.getWorkspaceGraph(workspaceId) ?? { nodes: [], edges: [] };
+      const beforeState: GraphOpsState = {
+        workspaceId,
+        nodes: beforeGraph.nodes,
+        edges: beforeGraph.edges,
+      };
+
+      const redoResult = redoBrainstormTurn(beforeState, redoEntry, {
+        now: this.now,
+        generateId: (prefix) => this.generateId(prefix),
+        skipExternallyModified: true,
+      });
+
+      const { changedNodes, changedEdges } = diffGraphEntities(beforeGraph, {
+        nodes: redoResult.state.nodes,
+        edges: redoResult.state.edges,
+      });
+      const updatedChatMsg = await this.updateChatMessageUndoneFlag(redoEntry.chatMessageId, false);
+
+      // P1-2: Persist BEFORE mutating in-memory graph & stacks so storage failure leaves zero half-mutated state!
+      await this.persistGraphDeltaAndChat(
+        changedNodes,
+        changedEdges,
+        updatedChatMsg ? [updatedChatMsg] : [],
+      );
+
+      redoStack.splice(idx, 1);
+
+      this.remapStacksForWorkspace(
+        workspaceId,
+        redoResult.redoNodeIdMap,
+        redoResult.redoEdgeIdMap,
+        redoResult.state,
+      );
+
+      const undoStack = this.undoStacks.get(workspaceId) ?? [];
+      undoStack.push(redoResult.undoEntry);
+      this.undoStacks.set(workspaceId, undoStack);
+
+      this.applyWorkspaceGraph(workspaceId, {
+        nodes: redoResult.state.nodes,
+        edges: redoResult.state.edges,
+      });
+
+      this.emit({
+        type: "turn_redone",
+        workspaceId,
+        turnId: redoEntry.turnId,
+        ...(redoEntry.chatMessageId !== undefined
+          ? { chatMessageId: redoEntry.chatMessageId }
+          : {}),
+        redoResult,
+      });
+
+      return {
+        workspaceId,
+        turnId: redoEntry.turnId,
+        ...(redoEntry.chatMessageId !== undefined
+          ? { chatMessageId: redoEntry.chatMessageId }
+          : {}),
+        partial: redoResult.partial,
+        skippedModifiedNodeIds: redoResult.skippedModifiedNodeIds,
+        nodeIdMap: redoResult.redoNodeIdMap,
+        edgeIdMap: redoResult.redoEdgeIdMap,
+      };
+    });
+  }
+}
