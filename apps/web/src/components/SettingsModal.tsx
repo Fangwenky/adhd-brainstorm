@@ -548,6 +548,13 @@ export const SettingsModal = memo(function SettingsModal({
                 </section>
 
                 <section className="drawer__section">
+                  <div className="settings-section-title">画布交互</div>
+                  <p className="drawer__desc" data-canvas-interaction-hint="true">
+                    滚轮缩放 · 拖动画布平移 · 双击空白处新建卡片
+                  </p>
+                </section>
+
+                <section className="drawer__section">
                   <div className="settings-section-title">全部画布 ({activeWorkspaces.length})</div>
                   <div className="settings-ws-list">
                     {activeWorkspaces.map((ws) => (

@@ -126,7 +126,11 @@ import {
   routeEdgesBatch,
   type SidePair,
 } from "../canvas/edgeRouting.js";
-import { classifySafariGesture, classifyWheelGesture } from "../canvas/gestures.js";
+import {
+  classifySafariGesture,
+  classifyWheelGesture,
+  shouldAllowNativeWheelScroll,
+} from "../canvas/gestures.js";
 import {
   findWordBoundsAtOffset,
   getDragThresholdPx,
@@ -3448,6 +3452,7 @@ export function SpatialApp({
     history: PointerSample[];
   } | null>(null);
   const safariGestureRef = useRef<{ scale: number; rotation: number } | null>(null);
+  const spacePanHeldRef = useRef(false);
   const selectionTimerRef = useRef<number | null>(null);
 
   // Compute screen-space RectBox arrays without any DOM layout reads (strictly cached sizes + continuous Atlas LOD)
@@ -8202,12 +8207,15 @@ export function SpatialApp({
         return;
       }
       const target = e.target as HTMLElement;
-      if (
-        target.closest(".doc-card") ||
-        target.closest(".hud") ||
-        target.closest("[data-ui-overlay]")
-      ) {
+      const isPanOverride = e.button === 1 || spacePanHeldRef.current;
+      if (target.closest(".hud") || target.closest("[data-ui-overlay]")) {
         return;
+      }
+      if (!isPanOverride && target.closest(".doc-card")) {
+        return;
+      }
+      if (isPanOverride) {
+        e.preventDefault();
       }
       discardingDraftWorkspaceRef.current = false;
       const mode = portalRef.current.getMode();
@@ -8241,7 +8249,7 @@ export function SpatialApp({
     (ws: Workspace, e: ReactPointerEvent<HTMLDivElement>) => {
       if (e.pointerType === "touch") return;
       if (edgeLinkRef.current || authGateVisibleRef.current) return;
-      if (e.button !== 0) return;
+      if (e.button !== 0 || spacePanHeldRef.current) return;
       const targetEl = e.target as HTMLElement | null;
       if (
         targetEl?.closest(
@@ -8596,12 +8604,10 @@ export function SpatialApp({
     }
 
     const onAtlasWheel = (e: WheelEvent) => {
-      if (
-        settingsTabRef.current !== null ||
-        authGateVisibleRef.current ||
-        (e.target instanceof Element &&
-          e.target.closest("[data-ui-overlay], .popover-menu, .drawer, .lab-panel, .search-bar"))
-      ) {
+      if (settingsTabRef.current !== null || authGateVisibleRef.current) {
+        return;
+      }
+      if (shouldAllowNativeWheelScroll(e.target)) {
         return;
       }
       e.preventDefault();
@@ -8624,9 +8630,6 @@ export function SpatialApp({
         if (result.committedCardId) {
           enterWorkspace(result.committedCardId, { zoomed: true });
         }
-      } else {
-        atlasCamRef.current.x += action.dx;
-        atlasCamRef.current.y += action.dy;
       }
     };
 
@@ -8676,21 +8679,14 @@ export function SpatialApp({
       if (settingsTabRef.current !== null || authGateVisibleRef.current) {
         return;
       }
-      if (e.target instanceof Element) {
-        if (e.target.closest(".unified-panel")) {
-          if (e.ctrlKey || e.metaKey) {
-            e.preventDefault();
-          }
-          return;
+      if (e.target instanceof Element && e.target.closest(".unified-panel")) {
+        if (e.ctrlKey || e.metaKey) {
+          e.preventDefault();
         }
-        if (!(e.ctrlKey || e.metaKey) && e.target.closest(".card__scroll")) {
-          return;
-        }
-        if (
-          e.target.closest("[data-ui-overlay], .popover-menu, .drawer, .lab-panel, .search-bar")
-        ) {
-          return;
-        }
+        return;
+      }
+      if (shouldAllowNativeWheelScroll(e.target)) {
+        return;
       }
       e.preventDefault();
       cameraFlyRef.current = null;
@@ -8737,9 +8733,6 @@ export function SpatialApp({
           MOTION_TOKENS.lod.wsMinZoom,
           MOTION_TOKENS.lod.wsMaxZoom,
         );
-      } else {
-        wsCamRef.current.x += action.dx;
-        wsCamRef.current.y += action.dy;
       }
     };
 
@@ -9744,11 +9737,28 @@ export function SpatialApp({
         return;
       }
       const target = e.target as HTMLElement;
-      if (
-        target.closest(".card") ||
-        target.closest(".selection-bar") ||
-        target.closest("[data-ui-overlay]")
-      ) {
+      const isPanOverride = e.button === 1 || spacePanHeldRef.current;
+      if (target.closest(".selection-bar") || target.closest("[data-ui-overlay]")) {
+        return;
+      }
+      if (isPanOverride) {
+        e.preventDefault();
+        cameraFlyRef.current = null;
+        pendingSearchJumpRef.current = null;
+        lastUserCanvasInteractionAtRef.current = Date.now();
+        e.currentTarget.setPointerCapture?.(e.pointerId);
+        wsCamRef.current.vx = 0;
+        wsCamRef.current.vy = 0;
+        wsPanRef.current = {
+          startX: e.clientX,
+          startY: e.clientY,
+          camX: wsCamRef.current.x,
+          camY: wsCamRef.current.y,
+          history: [{ x: e.clientX, y: e.clientY, timeMs: performance.now() }],
+        };
+        return;
+      }
+      if (target.closest(".card")) {
         return;
       }
       if (leftSidebarOpenRef.current && !leftSidebarPinnedRef.current) {
@@ -9892,7 +9902,7 @@ export function SpatialApp({
     (nodeId: string, event: ReactPointerEvent<HTMLElement>) => {
       if (event.pointerType === "touch") return;
       if (edgeLinkRef.current) return;
-      if (event.button !== 0) return;
+      if (event.button !== 0 || spacePanHeldRef.current) return;
       const targetEl = event.target as Element | null;
       const isEditingThisCard = canvasEditingNodeIdRef.current === nodeId;
       const isDragHandle = Boolean(targetEl?.closest("[data-card-drag-handle='true']"));
@@ -10979,6 +10989,22 @@ export function SpatialApp({
         }
       }
 
+      // Track Space held for Space + drag canvas panning when not toggling a selected card's panel
+      if (
+        (e.key === " " || e.code === "Space") &&
+        canvasEditingNodeIdRef.current === null &&
+        !e.metaKey &&
+        !e.ctrlKey &&
+        !e.altKey
+      ) {
+        const targetEl = e.target instanceof Element ? e.target : null;
+        if (
+          !targetEl?.closest('input, textarea, [contenteditable="true"], .cm-editor, button, a')
+        ) {
+          spacePanHeldRef.current = true;
+        }
+      }
+
       // P1-6 (Design Spec §3.3): Selected card Enter enters editing; Arrow nudges 8px (Shift+Arrow 40px)
       if (
         portalRef.current.getMode() === "workspace" &&
@@ -11160,8 +11186,23 @@ export function SpatialApp({
       }
     };
 
+    const handleKeyUp = (e: KeyboardEvent) => {
+      if (e.key === " " || e.code === "Space") {
+        spacePanHeldRef.current = false;
+      }
+    };
+    const handleWindowBlur = () => {
+      spacePanHeldRef.current = false;
+    };
+
     window.addEventListener("keydown", handleKeyDown);
-    return () => window.removeEventListener("keydown", handleKeyDown);
+    window.addEventListener("keyup", handleKeyUp);
+    window.addEventListener("blur", handleWindowBlur);
+    return () => {
+      window.removeEventListener("keydown", handleKeyDown);
+      window.removeEventListener("keyup", handleKeyUp);
+      window.removeEventListener("blur", handleWindowBlur);
+    };
   }, [
     cancelActiveEdgeLink,
     clearActiveSelection,
@@ -18453,7 +18494,7 @@ export function SpatialApp({
         inert={authGateVisible}
         aria-hidden={authGateVisible || undefined}
       >
-        继续捏合 · 松开返回总图谱
+        继续缩小 · 返回总图谱
       </div>
 
       {/* Floating Selection Bar & Lab Controls (inert while AuthGateModal is open) */}

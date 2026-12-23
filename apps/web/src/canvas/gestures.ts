@@ -1,3 +1,5 @@
+import { clamp } from "./math.js";
+
 export interface WheelGestureInput {
   readonly deltaX: number;
   readonly deltaY: number;
@@ -13,9 +15,7 @@ export type WheelGestureAction =
       readonly discrete: boolean;
     }
   | {
-      readonly kind: "pan";
-      readonly dx: number;
-      readonly dy: number;
+      readonly kind: "noop";
     };
 
 export interface PointerGestureInput {
@@ -34,31 +34,128 @@ export interface SafariGestureDelta {
 }
 
 export const DEFAULT_PINCH_ZOOM_SENSITIVITY = 0.01;
+/** Calibrated so a 100px mouse-wheel notch produces ~10.5% zoom (`exp(0.1) ≈ 1.105`). */
+export const DEFAULT_WHEEL_ZOOM_SENSITIVITY = 0.001;
+export const WHEEL_DELTA_LINE_PX = 16;
+export const WHEEL_DELTA_PAGE_PX = 400;
+/** Per-event delta clamps prevent a fast wheel flick from snapping straight to min/max zoom. */
+export const MAX_ABS_WHEEL_DELTA_PX = 240;
+export const MAX_ABS_PINCH_DELTA_PX = 60;
 
 /**
- * Classifies trackpad/mouse wheel input following Figma & tldraw conventions:
- * - Two-finger scroll => canvas pan
- * - Two-finger pinch (ctrlKey) or Cmd/Ctrl + wheel => cursor-anchored zoom
+ * Normalizes `WheelEvent.deltaY` to CSS pixels across `DOM_DELTA_PIXEL`, `DOM_DELTA_LINE`,
+ * and `DOM_DELTA_PAGE`.
+ */
+export function normalizeWheelDeltaY(
+  input: Pick<WheelGestureInput, "deltaY" | "deltaMode">,
+): number {
+  if (!Number.isFinite(input.deltaY)) {
+    return 0;
+  }
+  if (input.deltaMode === 1) {
+    return input.deltaY * WHEEL_DELTA_LINE_PX;
+  }
+  if (input.deltaMode === 2) {
+    return input.deltaY * WHEEL_DELTA_PAGE_PX;
+  }
+  return input.deltaY;
+}
+
+/**
+ * Classifies trackpad/mouse wheel input (v0.6.1 unified desktop zoom):
+ * - ALL canvas wheel events (plain mouse wheel, trackpad scroll, or Ctrl/Meta pinch) smoothly zoom
+ *   centered on the mouse cursor position; panning uses canvas drag (left/middle/Space+drag).
+ * - Pure horizontal noise / zero vertical delta (`|normalizedDeltaY| < 0.01`) is ignored cleanly.
  */
 export function classifyWheelGesture(
   input: WheelGestureInput,
-  zoomSensitivity = DEFAULT_PINCH_ZOOM_SENSITIVITY,
+  zoomSensitivity?: number,
 ): WheelGestureAction {
-  if (input.ctrlKey || input.metaKey) {
-    const normalizedDeltaY = input.deltaMode === 1 ? input.deltaY * 16 : input.deltaY;
-    const discrete = input.deltaMode === 1 || Math.abs(normalizedDeltaY) >= 40;
-    return {
-      kind: "pinch_zoom",
-      scaleFactor: Math.exp(-normalizedDeltaY * zoomSensitivity),
-      discrete,
-    };
+  const normalizedDeltaY = normalizeWheelDeltaY(input);
+  if (Math.abs(normalizedDeltaY) < 0.01) {
+    return { kind: "noop" };
   }
 
+  const isPinch = Boolean(input.ctrlKey || input.metaKey);
+  const sensitivity =
+    zoomSensitivity ??
+    (isPinch ? DEFAULT_PINCH_ZOOM_SENSITIVITY : DEFAULT_WHEEL_ZOOM_SENSITIVITY);
+  const maxAbsDelta = isPinch ? MAX_ABS_PINCH_DELTA_PX : MAX_ABS_WHEEL_DELTA_PX;
+  const clampedDeltaY = clamp(normalizedDeltaY, -maxAbsDelta, maxAbsDelta);
+  const discrete =
+    input.deltaMode === 1 || input.deltaMode === 2 || Math.abs(normalizedDeltaY) >= 40;
+
   return {
-    kind: "pan",
-    dx: -input.deltaX,
-    dy: -input.deltaY,
+    kind: "pinch_zoom",
+    scaleFactor: Math.exp(-clampedDeltaY * sensitivity),
+    discrete,
   };
+}
+
+const UI_WHEEL_EXCLUSION_SELECTOR = [
+  ".unified-panel",
+  ".brainstorm-chat",
+  ".left-sidebar",
+  ".settings-modal",
+  ".settings-scrim",
+  ".search-bar",
+  ".auth-gate",
+  ".popover-menu",
+  ".mobile-action-sheet-layer",
+  ".drawer",
+  ".lab-panel",
+  "[data-ui-overlay]",
+].join(", ");
+
+const EDITING_WHEEL_EXCLUSION_SELECTOR = [
+  ".card.is-editing",
+  ".doc-card.is-editing",
+  ".cm-editor",
+  "textarea",
+  "input",
+  ".card__scroll",
+].join(", ");
+
+const SCROLLABLE_CARD_INNER_SELECTOR =
+  ".table-card__scroll, .table-card__scroll-wrap, .md__code-pre, pre";
+
+/**
+ * Returns true when a wheel event originates inside a UI panel/modal/overlay, an editing card/input,
+ * or a vertically scrollable inner card container so native scrolling runs untouched and NEVER
+ * zooms the spatial canvas.
+ */
+export function shouldAllowNativeWheelScroll(target: EventTarget | null): boolean {
+  if (!(target instanceof Element)) {
+    return false;
+  }
+  if (target.closest(UI_WHEEL_EXCLUSION_SELECTOR)) {
+    return true;
+  }
+  if (target.closest(EDITING_WHEEL_EXCLUSION_SELECTOR)) {
+    return true;
+  }
+
+  const cardEl = target.closest(".card");
+  if (cardEl) {
+    let cur: Element | null = target;
+    while (cur && cur !== cardEl) {
+      const canScrollY = cur.scrollHeight > cur.clientHeight + 1;
+      if (canScrollY) {
+        if (cur.matches(SCROLLABLE_CARD_INNER_SELECTOR)) {
+          return true;
+        }
+        if (typeof getComputedStyle === "function") {
+          const ovY = getComputedStyle(cur).overflowY;
+          if (ovY === "auto" || ovY === "scroll") {
+            return true;
+          }
+        }
+      }
+      cur = cur.parentElement;
+    }
+  }
+
+  return false;
 }
 
 /**

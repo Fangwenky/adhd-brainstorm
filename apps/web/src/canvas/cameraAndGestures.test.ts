@@ -60,14 +60,80 @@ describe("Camera transforms & Gesture classifier", () => {
     expect(cam.vy).toBe(0);
   });
 
-  it("classifies two-finger scroll as pan and ctrlKey/metaKey wheel as pinch zoom", () => {
-    const pan = classifyWheelGesture({
-      deltaX: 18,
-      deltaY: -24,
+  it("classifies both plain mouse wheel and ctrlKey/metaKey pinch as smoothly damped cursor zoom, normalizing deltaMode and ignoring zero/horizontal noise", () => {
+    // Standard 100px mouse-wheel notch (no ctrl/meta) -> crisp ~8-12% zoom step
+    const wheelIn = classifyWheelGesture({
+      deltaX: 0,
+      deltaY: -100,
       ctrlKey: false,
       metaKey: false,
     });
-    expect(pan).toEqual({ kind: "pan", dx: -18, dy: 24 });
+    expect(wheelIn.kind).toBe("pinch_zoom");
+    if (wheelIn.kind === "pinch_zoom") {
+      expect(wheelIn.scaleFactor).toBeGreaterThanOrEqual(1.08);
+      expect(wheelIn.scaleFactor).toBeLessThanOrEqual(1.13);
+      expect(wheelIn.discrete).toBe(true);
+    }
+
+    const wheelOut = classifyWheelGesture({
+      deltaX: 0,
+      deltaY: 100,
+      ctrlKey: false,
+      metaKey: false,
+    });
+    expect(wheelOut.kind).toBe("pinch_zoom");
+    if (wheelOut.kind === "pinch_zoom") {
+      expect(wheelOut.scaleFactor).toBeGreaterThanOrEqual(0.88);
+      expect(wheelOut.scaleFactor).toBeLessThanOrEqual(0.92);
+    }
+
+    // Fast flick is cleanly clamped so it never snaps instantaneously to min/max
+    const fastFlick = classifyWheelGesture({
+      deltaX: 0,
+      deltaY: -2000,
+      ctrlKey: false,
+      metaKey: false,
+    });
+    expect(fastFlick.kind).toBe("pinch_zoom");
+    if (fastFlick.kind === "pinch_zoom") {
+      expect(fastFlick.scaleFactor).toBeLessThan(1.35);
+      expect(fastFlick.scaleFactor).toBeGreaterThan(1.2);
+    }
+
+    // DOM_DELTA_LINE (1 -> *16) & DOM_DELTA_PAGE (2 -> *400) normalization
+    const lineWheel = classifyWheelGesture({
+      deltaX: 0,
+      deltaY: -6,
+      deltaMode: 1,
+      ctrlKey: false,
+      metaKey: false,
+    });
+    expect(lineWheel.kind).toBe("pinch_zoom");
+    if (lineWheel.kind === "pinch_zoom") {
+      expect(lineWheel.scaleFactor).toBeCloseTo(Math.exp(96 * 0.001), 6);
+    }
+
+    const pageWheel = classifyWheelGesture({
+      deltaX: 0,
+      deltaY: 1,
+      deltaMode: 2,
+      ctrlKey: false,
+      metaKey: false,
+    });
+    expect(pageWheel.kind).toBe("pinch_zoom");
+    if (pageWheel.kind === "pinch_zoom") {
+      expect(pageWheel.scaleFactor).toBeLessThan(1);
+    }
+
+    // Pure horizontal trackpad micro-noise / zero deltaY -> noop
+    expect(
+      classifyWheelGesture({
+        deltaX: 42,
+        deltaY: 0,
+        ctrlKey: false,
+        metaKey: false,
+      }),
+    ).toEqual({ kind: "noop" });
 
     const pinchIn = classifyWheelGesture({
       deltaX: 0,
