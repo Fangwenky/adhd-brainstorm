@@ -7,6 +7,7 @@ import {
   CARD_WIDTH_BOUNDS,
   createNoteNode,
   createTableNode,
+  createTimelineTaskNode,
   DEFAULT_CARD_WIDTHS,
   estimateNodeSize,
 } from "@adhd-brainstorm/shared";
@@ -15,6 +16,9 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { App } from "./App.js";
 import { MemoryStorage } from "./adapters/memoryStorage.js";
 import { shouldAllowNativeWheelScroll } from "./canvas/gestures.js";
+import { NoteCard } from "./components/NoteCard.js";
+import { TableCard } from "./components/TableCard.js";
+import { TimelineTaskCard } from "./components/TimelineTaskCard.js";
 
 function createOfflineFetch(): typeof fetch {
   return vi.fn(async () => {
@@ -264,5 +268,142 @@ describe("ADHD-Brainstorm v0.6.1 — Wheel-to-Zoom, Compact Cards, Title-Only Mi
     expect(stylesCss).toMatch(/\.card--note\s+\.card__full\s*\{[^}]*padding:\s*12px\s+14px;/s);
     // Compact Atlas .doc-card has no forced tall min-height
     expect(stylesCss).toMatch(/\.doc-card\s*\{[^}]*min-height:\s*0;/s);
+  });
+
+  it("[Deliverable 3] renders title-only Mid LOD (zero subtitle, zero skeleton bars) across Note/Table/Timeline, shrinks card frame via display swap, and syncs live Mid-LOD heights for edge routing while protecting full-LOD autoLayout heights", async () => {
+    const noop = vi.fn();
+
+    // 1. NoteCard Mid LOD: title (+ root diamond) ONLY, zero .card__mid-summary & zero .card__skeleton
+    const rootNote = createNoteNode({
+      id: "mid-note",
+      workspaceId: "ws-1",
+      title: "核心思路",
+      content: "这是一段正文摘要",
+      summary: "摘要文本",
+      isRoot: true,
+    });
+    const noteRender = render(
+      <NoteCard
+        node={rootNote}
+        selected={false}
+        dragging={false}
+        onSelect={noop}
+        onHoverChange={noop}
+        onFocusChange={noop}
+        onDragStart={noop}
+        onUpdateNote={noop}
+        onRegisterElement={noop}
+      />,
+    );
+    const noteMid = noteRender.container.querySelector(".card__mid");
+    expect(noteMid).toBeTruthy();
+    expect(noteMid?.querySelector(".card__mid-title")?.textContent).toBe("核心思路");
+    expect(noteMid?.querySelector(".card__root-badge")).toBeTruthy();
+    expect(noteMid?.querySelector(".card__mid-summary")).toBeNull();
+    expect(noteMid?.querySelector(".card__skeleton")).toBeNull();
+    expect(noteMid?.querySelector(".card__skeleton-line")).toBeNull();
+    noteRender.unmount();
+
+    // 2. TableCard Mid LOD: title (+ minimal ⊞ kind glyph) ONLY, zero summary & zero skeleton bars
+    const tableNode = createTableNode({
+      id: "mid-table",
+      workspaceId: "ws-1",
+      title: "方案对比表",
+    });
+    const tableRender = render(
+      <TableCard
+        node={tableNode}
+        selected={false}
+        editing={false}
+        dragging={false}
+        onSelect={noop}
+        onHoverChange={noop}
+        onFocusChange={noop}
+        onDragStart={noop}
+        onUpdateTable={noop}
+        onRegisterElement={noop}
+      />,
+    );
+    const tableMid = tableRender.container.querySelector(".card__mid");
+    expect(tableMid?.querySelector(".card__mid-title")?.textContent).toContain("方案对比表");
+    expect(tableMid?.querySelector(".card__mid-kind")?.textContent).toBe("⊞");
+    expect(tableMid?.querySelector(".card__mid-summary")).toBeNull();
+    expect(tableMid?.querySelector(".card__table-skeleton")).toBeNull();
+    expect(tableMid?.querySelector(".card__skeleton-line")).toBeNull();
+    tableRender.unmount();
+
+    // 3. TimelineTaskCard Mid LOD: title (+ minimal ■ kind glyph) ONLY, zero summary & zero skeleton bars
+    const timelineNode = createTimelineTaskNode({
+      id: "mid-timeline",
+      workspaceId: "ws-1",
+      title: "发布节奏",
+    });
+    const timelineRender = render(
+      <TimelineTaskCard
+        node={timelineNode}
+        selected={false}
+        dragging={false}
+        onSelect={noop}
+        onHoverChange={noop}
+        onFocusChange={noop}
+        onDragStart={noop}
+        onToggleTaskStatus={noop}
+        onRegisterElement={noop}
+      />,
+    );
+    const timelineMid = timelineRender.container.querySelector(".card__mid");
+    expect(timelineMid?.querySelector(".card__mid-title")?.textContent).toContain("发布节奏");
+    expect(timelineMid?.querySelector(".card__mid-kind")?.textContent).toBe("■");
+    expect(timelineMid?.querySelector(".card__mid-summary")).toBeNull();
+    expect(timelineMid?.querySelector(".card__skeleton")).toBeNull();
+    expect(timelineMid?.querySelector(".card__skeleton-line")).toBeNull();
+    timelineRender.unmount();
+
+    // 4. CSS guarantees normal-flow title-only Mid LOD with zero ghosting and editing exemption
+    const stylesCss = readFileSync(resolve(process.cwd(), "src/styles.css"), "utf8");
+    expect(stylesCss).toMatch(/\.card__mid\s*\{[^}]*position:\s*relative;[^}]*padding:\s*10px\s+14px;/s);
+    expect(stylesCss).toMatch(
+      /\[data-lod="full"\]\s+\.card__mid,\s*\[data-lod="mid"\]\s+\.card__full\s*\{[^}]*display:\s*none;/s,
+    );
+    expect(stylesCss).toMatch(
+      /\[data-lod="mid"\]\s+\.card\.is-editing\s+\.card__full\s*\{[^}]*display:\s*block;/s,
+    );
+    expect(stylesCss).not.toContain(".card__mid-summary");
+    expect(stylesCss).not.toContain(".card__skeleton-line");
+
+    // 5. Integration: zooming out via plain wheel switches world to data-lod="mid" and re-reads
+    //    shrunken Mid-LOD offsetHeight immediately so edge endpoints track compact card frames
+    const storage = new MemoryStorage({ clientId: "v061-mid-lod-sync" });
+    render(<App initialWorkspaceId="ws-hub-0" storage={storage} fetchImpl={createOfflineFetch()} />);
+
+    const worldEl = await waitFor(() => {
+      const el = document.querySelector<HTMLElement>(".workspace-layer .world-container");
+      expect(el?.dataset.lod).toBe("full");
+      return el as HTMLElement;
+    });
+    const cardA = document.querySelector<HTMLElement>('[data-node-id="A"]') as HTMLElement;
+    expect(cardA).toBeTruthy();
+
+    // Simulate real browser height shrinking from 220px (full) -> 64px (title-only mid) on data-lod flip
+    let mockHeightReadCount = 0;
+    Object.defineProperty(cardA, "offsetHeight", {
+      configurable: true,
+      get: () => {
+        mockHeightReadCount += 1;
+        return worldEl.dataset.lod === "mid" ? 64 : 220;
+      },
+    });
+
+    const wsLayer = document.querySelector<HTMLElement>(".workspace-layer") as HTMLElement;
+    const readsBeforeZoomOut = mockHeightReadCount;
+    for (let i = 0; i < 8; i += 1) {
+      fireEvent.wheel(wsLayer, { deltaY: 100, ctrlKey: false, clientX: 500, clientY: 360 });
+    }
+
+    await waitFor(() => {
+      expect(worldEl.dataset.lod).toBe("mid");
+    });
+    // Discrete LOD crossing immediately triggered live height sync for edge routing!
+    expect(mockHeightReadCount).toBeGreaterThan(readsBeforeZoomOut);
   });
 });

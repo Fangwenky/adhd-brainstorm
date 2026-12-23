@@ -24,6 +24,7 @@ import {
   deriveSummary,
   deriveWorkspaceGroups,
   ensureValidTableData,
+  estimateNodeSize,
   extractFallbackKeyPoints,
   FONT_SCALE_FACTORS,
   type FontScaleId,
@@ -1476,6 +1477,7 @@ export function SpatialApp({
 
   const cardElementsRef = useRef<Map<string, HTMLDivElement>>(new Map());
   const cardHeightsRef = useRef<Map<string, number>>(new Map());
+  const fullLodCardHeightsRef = useRef<Map<string, number>>(new Map());
   const cardAnchorsRef = useRef<Map<string, Map<string, number>>>(new Map());
   const resizeObserverRef = useRef<ResizeObserver | null>(null);
 
@@ -3529,7 +3531,17 @@ export function SpatialApp({
         (followLivePhysics ? pNode.py : isTouchDragging ? touchDrag.currentWorldY : node.y) +
         offsetY * u;
       const screen = worldToScreen(cam, worldX, worldY);
-      const h = (cardHeightsRef.current.get(node.id) ?? node.height ?? 210) * z;
+      const el = cardElementsRef.current.get(node.id);
+      const liveDomH = el && el.offsetHeight > 0 ? el.offsetHeight : undefined;
+      if (liveDomH !== undefined) {
+        cardHeightsRef.current.set(node.id, liveDomH);
+        if (wsLodStateRef.current === "full" || canvasEditingNodeIdRef.current === node.id) {
+          fullLodCardHeightsRef.current.set(node.id, liveDomH);
+        }
+      }
+      const h =
+        (liveDomH ?? cardHeightsRef.current.get(node.id) ?? node.height ?? estimateNodeSize(node).height) *
+        z;
       const w = node.width * z;
       const baseRadius = node.kind === "note" ? 4 : 12;
       rects.push({
@@ -4777,6 +4789,24 @@ export function SpatialApp({
   }, []);
 
   /**
+   * Synchronizes live rendered card heights immediately upon a discrete `data-lod` flip
+   * (`"full" ↔ "mid"`) so Bezier edges attach flush to shrunken title-only Mid-LOD cards on the
+   * very first frame while preserving full-LOD baseline heights in `fullLodCardHeightsRef`.
+   */
+  const syncLiveCardHeightsForLod = useCallback((lod: WorkspaceLodState) => {
+    for (const [nodeId, el] of cardElementsRef.current.entries()) {
+      const h = el.offsetHeight;
+      if (h > 0) {
+        cardHeightsRef.current.set(nodeId, h);
+        wsPhysicsRef.current.updateNodeHeight(nodeId, h);
+        if (lod === "full" || canvasEditingNodeIdRef.current === nodeId) {
+          fullLodCardHeightsRef.current.set(nodeId, h);
+        }
+      }
+    }
+  }, []);
+
+  /**
    * Measures card height & anchor offsets outside the RAF write loop (zero layout thrashing)
    * and triggers 500ms-throttled downward-only avoidance when a streaming card grows taller.
    */
@@ -4786,8 +4816,13 @@ export function SpatialApp({
       const prevH = cardHeightsRef.current.get(nodeId) ?? 0;
       cardHeightsRef.current.set(nodeId, h);
       wsPhysicsRef.current.updateNodeHeight(nodeId, h);
+      const isFullForNode =
+        wsLodStateRef.current === "full" || canvasEditingNodeIdRef.current === nodeId;
+      if (isFullForNode) {
+        fullLodCardHeightsRef.current.set(nodeId, h);
+      }
 
-      if (prevH > 0 && h > prevH + 1) {
+      if (isFullForNode && prevH > 0 && h > prevH + 1) {
         const wsId = activeWorkspaceIdRef.current;
         const node = wsId
           ? workspaceContentRef.current[wsId]?.nodes.find((n) => n.id === nodeId)
@@ -5009,6 +5044,7 @@ export function SpatialApp({
       );
       wsLodStateRef.current = nextLod;
       worldEl.dataset.lod = nextLod;
+      syncLiveCardHeightsForLod(nextLod);
     }
 
     const prevScale = prevFontScaleRef.current;
@@ -5036,9 +5072,14 @@ export function SpatialApp({
       for (const [nodeId, el] of cardElementsRef.current.entries()) {
         if (el.offsetHeight > 0) {
           cardHeightsRef.current.set(nodeId, el.offsetHeight);
+          if (wsLodStateRef.current === "full" || canvasEditingNodeIdRef.current === nodeId) {
+            fullLodCardHeightsRef.current.set(nodeId, el.offsetHeight);
+          }
         }
       }
-      const movedYById = computeDownwardOverlapAvoidance(bundle.nodes, cardHeightsRef.current, 24);
+      const layoutHeights =
+        wsLodStateRef.current === "full" ? cardHeightsRef.current : fullLodCardHeightsRef.current;
+      const movedYById = computeDownwardOverlapAvoidance(bundle.nodes, layoutHeights, 24);
       if (movedYById.size === 0) {
         return;
       }
@@ -5391,6 +5432,7 @@ export function SpatialApp({
           return undefined;
         }
         const isActiveWs = wsId === activeWorkspaceIdRef.current;
+        const isFullLod = wsLodStateRef.current === "full";
         const sizes = new Map<string, NodeSizeInput>();
         for (const node of bundle.nodes) {
           if (node.deletedAt !== null) {
@@ -5400,10 +5442,19 @@ export function SpatialApp({
           const domH = el && el.offsetHeight > 0 ? el.offsetHeight : undefined;
           if (domH !== undefined) {
             cardHeightsRef.current.set(node.id, domH);
+            if (isFullLod || canvasEditingNodeIdRef.current === node.id) {
+              fullLodCardHeightsRef.current.set(node.id, domH);
+            }
           }
-          const measuredH = domH ?? cardHeightsRef.current.get(node.id);
-          const height = measuredH ?? node.height;
-          if (height !== null && Number.isFinite(height) && height > 0) {
+          // Protect autoLayout from tiny Mid-LOD DOM heights by always lower-bounding with full-LOD
+          // measurements and content-aware `estimateNodeSize(node).height`.
+          const measuredFullH =
+            (isFullLod ? domH : undefined) ??
+            fullLodCardHeightsRef.current.get(node.id) ??
+            (isFullLod ? cardHeightsRef.current.get(node.id) : undefined);
+          const estimatedH = estimateNodeSize(node).height;
+          const height = Math.max(measuredFullH ?? node.height ?? 0, estimatedH);
+          if (Number.isFinite(height) && height > 0) {
             sizes.set(node.id, { width: node.width, height });
           }
         }
@@ -7194,6 +7245,9 @@ export function SpatialApp({
           if (nextLod !== wsLodStateRef.current || worldEl.dataset.lod !== nextLod) {
             wsLodStateRef.current = nextLod;
             worldEl.dataset.lod = nextLod;
+            // Discrete hysteresis crossing ONLY (never steady-state per-frame!): snap live card heights
+            // immediately so edge routing attaches flush to compact title-only Mid-LOD cards on frame 1.
+            syncLiveCardHeightsForLod(nextLod);
           }
           if (Math.abs(camZoom - lastWorldZoomRef.current) > 1e-4) {
             lastWorldZoomRef.current = camZoom;
@@ -7229,7 +7283,8 @@ export function SpatialApp({
               el.style.top = `${pNode.py}px`;
             }
 
-            const cachedH = cardHeightsRef.current.get(node.id) ?? node.height ?? 210;
+            const cachedH =
+              cardHeightsRef.current.get(node.id) ?? node.height ?? estimateNodeSize(node).height;
             const anchorOffsetYByTargetId = cardAnchorsRef.current.get(node.id);
             const followLivePhysics =
               pNode !== undefined &&

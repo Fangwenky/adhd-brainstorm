@@ -709,15 +709,15 @@ body.is-edge-linking .card > .card-quick-delete,
 }
 
 .card__mid {
-  position: absolute;
-  inset: 0;
-  padding: 16px 18px;
+  position: relative;
+  padding: 10px 14px;
   pointer-events: none;
   overflow: hidden;
 }
 
 [data-lod="full"] .card__full,
 [data-lod="mid"] .card__mid {
+  display: block;
   opacity: 1;
   visibility: visible;
   transition:
@@ -727,6 +727,7 @@ body.is-edge-linking .card > .card-quick-delete,
 
 [data-lod="full"] .card__mid,
 [data-lod="mid"] .card__full {
+  display: none;
   opacity: 0;
   visibility: hidden;
 }
@@ -741,38 +742,22 @@ body.is-edge-linking .card > .card-quick-delete,
   line-height: 1.25;
   letter-spacing: -0.01em;
   display: -webkit-box;
-  -webkit-line-clamp: 2;
+  -webkit-line-clamp: 3;
   -webkit-box-orient: vertical;
   overflow: hidden;
+  word-break: break-word;
 }
 
-.card__mid-summary {
-  font-size: calc(
-    clamp(
-      calc(15px * var(--font-scale, 1)),
-      calc(15px * var(--font-scale, 1) / var(--world-zoom, 1)),
-      44px
-    ) *
-    0.62
-  );
-  color: var(--ink-3);
-  margin-top: 0.5em;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
+.card__mid-title .card__root-badge {
+  margin-right: 0.36em;
+  vertical-align: middle;
 }
 
-.card__skeleton {
-  margin-top: 1.1em;
-  display: grid;
-  gap: 10px;
-}
-
-.card__skeleton-line {
-  display: block;
-  height: 7px;
-  border-radius: 4px;
-  background: var(--tint-2);
+.card__mid-kind {
+  display: inline-block;
+  margin-right: 0.28em;
+  opacity: 0.65;
+  font-weight: 500;
 }
 
 /* ===== AI Branch Card ===== */
@@ -3140,13 +3125,6 @@ body.is-edge-linking .card > .card-quick-delete,
   width: 72%;
   border-radius: 4px;
   background: var(--tint-2);
-}
-
-.card__table-skeleton {
-  margin-top: 1.1em;
-  display: grid;
-  grid-template-columns: repeat(3, 1fr);
-  gap: 8px;
 }
 
 @keyframes card-pulse {
@@ -6141,12 +6119,14 @@ body.is-edge-linking .card > .card-quick-delete,
 
 /* Exempt actively edited cards from mid-LOD hiding so editors stay visible and focusable */
 [data-lod="mid"] .card.is-editing .card__full {
+  display: block;
   opacity: 1;
   visibility: visible;
   transition: none;
 }
 
 [data-lod="mid"] .card.is-editing .card__mid {
+  display: none;
   opacity: 0;
   visibility: hidden;
   transition: none;
