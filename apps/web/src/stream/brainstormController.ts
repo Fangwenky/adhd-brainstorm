@@ -4,21 +4,33 @@ import {
   type ApplySingleOpResult,
   type BrainstormAppliedSummary,
   type BrainstormHistoryTurn,
+  type BrainstormIntentKind,
+  type BrainstormRemainingTarget,
   type BrainstormStepSummary,
   type BrainstormTurnUndoEntry,
   buildBrainstormPromptMessages,
+  buildHonestTurnFactSummary,
+  buildStepObservation,
+  buildStepSummaryRecord,
   type CanvasEdge,
   type CanvasNode,
   CHAT_MESSAGE_BOUNDS,
   type ChatMessage,
   clampUtf16Safe,
+  classifyBrainstormIntent,
   createBrainstormStreamParser,
   createBrainstormTurnExecutor,
   createChatMessage,
+  decideNextHarnessAction,
+  deriveSuggestedNextActions,
+  detectIntentDrift,
   estimateNodeSize,
+  formatTargetRangeLabel,
   type GraphOp,
   type GraphOpSkippedEntry,
   type GraphOpsState,
+  type HarnessStepOutcome,
+  type HarnessStopReason,
   isValidChatMessageSyncPayload,
   type LayoutPoint,
   layoutReparentedSubtree,
@@ -26,14 +38,19 @@ import {
   type NodeSizeInput,
   nextMonotonicTimestamp,
   organizeWorkspaceLayout,
+  type PlannedBrainstormStep,
   type ProviderProfile,
   placeNewBrainstormNode,
+  planBrainstormSteps,
   type RedoBrainstormTurnResult,
   redoBrainstormTurn,
   relaxAfterNodeResize,
   remapBrainstormTurnUndoEntry,
+  type StepObservationCreatedNode,
+  type StepObservationTarget,
   type StreamErrorCode,
   type StreamRequest,
+  sanitizeModelSupplement,
   serializeWorkspaceGraphForAi,
   type UndoBrainstormTurnResult,
   undoBrainstormTurn,
@@ -98,7 +115,21 @@ export interface StartBrainstormTurnInput {
   readonly signal?: AbortSignal;
   /** Optional minimum timestamp floor for created messages (prevents thread cutoff hiding on clock skew / same-ms turns). */
   readonly minCreatedAt?: number;
+  /** Optional explicit target node IDs (e.g. from `continueRemainingTargets` or `retryTurn`). */
+  readonly targetNodeIds?: readonly string[];
+  /** Optional explicit step cap ONLY when caller/test supplies one; defaults to unlimited (`Infinity`). */
+  readonly maxSteps?: number;
+  /** Optional explicit batch size override for multi-step planning (default adaptive 2–3). */
+  readonly batchSize?: number;
 }
+
+export interface ContinueRemainingTargetsInput
+  extends Omit<StartBrainstormTurnInput, "userMessage" | "targetNodeIds"> {
+  readonly remainingTargets: readonly BrainstormRemainingTarget[];
+  readonly userMessage?: string;
+}
+
+export interface RetryBrainstormTurnInput extends StartBrainstormTurnInput {}
 
 export interface BrainstormTurnResult {
   readonly turnId: string;
@@ -135,6 +166,38 @@ export type BrainstormControllerEvent =
       readonly assistantMessageId: string;
       readonly model: string;
       readonly isDemo: boolean;
+    }
+  | {
+      readonly type: "turn_plan_updated";
+      readonly workspaceId: string;
+      readonly turnId: string;
+      readonly stepsPlanned: number;
+      readonly steps: readonly PlannedBrainstormStep[];
+    }
+  | {
+      readonly type: "step_started";
+      readonly workspaceId: string;
+      readonly turnId: string;
+      readonly step: number;
+      readonly totalSteps: number;
+      readonly goal: string;
+      readonly targetNodeIds: readonly string[];
+    }
+  | {
+      readonly type: "step_updated";
+      readonly workspaceId: string;
+      readonly turnId: string;
+      readonly step: number;
+      readonly createdNodes: number;
+      readonly updatedNodes: number;
+      readonly createdEdges: number;
+      readonly skippedOps: number;
+    }
+  | {
+      readonly type: "step_completed";
+      readonly workspaceId: string;
+      readonly turnId: string;
+      readonly summary: BrainstormStepSummary;
     }
   | {
       readonly type: "chat_delta";
@@ -429,7 +492,46 @@ function clampAppliedSummaryJsonToBytes(
     base.skipped = [];
   }
 
-  // 1b. Clamp factSummary, stepSummaries, and remainingTargets (v0.7 optional fields).
+  // 1b. Clamp honestSupplement, suggestedNextActions, factSummary, stepSummaries, and remainingTargets (v0.7 optional fields).
+  if (typeof base.honestSupplement === "string" && utf8ByteLength(base.honestSupplement) > 384) {
+    base.honestSupplement = clampStringToUtf8Bytes(base.honestSupplement, 384);
+    const strSupp = JSON.stringify(base);
+    if (utf8ByteLength(strSupp) <= maxBytes) {
+      return strSupp;
+    }
+  }
+  if (Array.isArray(base.suggestedNextActions)) {
+    const compactActions = base.suggestedNextActions.slice(0, 2).map((entry) => {
+      if (typeof entry !== "object" || entry === null || Array.isArray(entry)) {
+        return entry;
+      }
+      const rec = entry as Record<string, unknown>;
+      return {
+        ...rec,
+        ...(typeof rec.label === "string" ? { label: clampStringToUtf8Bytes(rec.label, 96) } : {}),
+        ...(typeof rec.prompt === "string"
+          ? { prompt: clampStringToUtf8Bytes(rec.prompt, 256) }
+          : {}),
+      };
+    });
+    base.suggestedNextActions = compactActions;
+    const strActions = JSON.stringify(base);
+    if (utf8ByteLength(strActions) <= maxBytes) {
+      return strActions;
+    }
+    delete base.suggestedNextActions;
+    const strNoActions = JSON.stringify(base);
+    if (utf8ByteLength(strNoActions) <= maxBytes) {
+      return strNoActions;
+    }
+  }
+  if (typeof base.honestSupplement === "string") {
+    delete base.honestSupplement;
+    const strNoSupp = JSON.stringify(base);
+    if (utf8ByteLength(strNoSupp) <= maxBytes) {
+      return strNoSupp;
+    }
+  }
   if (typeof base.factSummary === "string" && utf8ByteLength(base.factSummary) > 512) {
     base.factSummary = clampStringToUtf8Bytes(base.factSummary, 512);
     const strFact = JSON.stringify(base);
@@ -1110,6 +1212,80 @@ export class BrainstormController {
     };
   }
 
+  /**
+   * Starts a focused follow-up turn targeting persisted `remainingTargets` (works seamlessly even
+   * after page reload or cross-device sync since `remainingTargets` lives in `applied_summary_json`).
+   */
+  continueRemainingTargets(input: ContinueRemainingTargetsInput): BrainstormTurnHandle {
+    const targets = input.remainingTargets.filter((t) => t.nodeId.trim().length > 0);
+    const rangeLabel = formatTargetRangeLabel(targets.map((t) => t.title));
+    const titleList = targets
+      .slice(0, 12)
+      .map((t) => t.title.trim())
+      .filter((t) => t.length > 0)
+      .join("、");
+    const defaultPrompt =
+      targets.length > 0
+        ? `继续展开 ${rangeLabel || `剩余 ${targets.length} 个模块`}：请为以下模块使用 create_node 并指定 parentId 生成深入子节点与正文（${titleList}）。`
+        : "继续展开剩余未展开的模块。";
+    return this.startTurn({
+      ...input,
+      userMessage: input.userMessage?.trim() || defaultPrompt,
+      targetNodeIds: targets.map((t) => t.nodeId),
+    });
+  }
+
+  /**
+   * Retries a failed, partial, or drifted turn cleanly with optional explicit target node IDs.
+   */
+  retryTurn(input: RetryBrainstormTurnInput): BrainstormTurnHandle {
+    return this.startTurn({
+      ...input,
+      userMessage: input.userMessage.trim(),
+    });
+  }
+
+  /**
+   * Loads persisted `remainingTargets` from the latest assistant `chat_messages` row in storage
+   * so "Continue expanding remaining N modules" works seamlessly after page refresh or device switch.
+   */
+  async loadLatestRemainingTargets(
+    workspaceId: string,
+  ): Promise<readonly BrainstormRemainingTarget[]> {
+    const records = await this.storage.listChatMessages(workspaceId);
+    const sorted = [...records].sort((a, b) =>
+      a.created_at !== b.created_at
+        ? b.created_at - a.created_at
+        : a.id > b.id
+          ? -1
+          : a.id < b.id
+            ? 1
+            : 0,
+    );
+    for (const rec of sorted) {
+      if (rec.deleted_at !== null || rec.role !== "assistant" || !rec.applied_summary_json) {
+        continue;
+      }
+      try {
+        const parsed = JSON.parse(rec.applied_summary_json) as Partial<BrainstormAppliedSummary>;
+        if (Array.isArray(parsed.remainingTargets)) {
+          return parsed.remainingTargets.filter(
+            (t): t is BrainstormRemainingTarget =>
+              typeof t === "object" &&
+              t !== null &&
+              typeof t.nodeId === "string" &&
+              t.nodeId.trim().length > 0 &&
+              typeof t.title === "string",
+          );
+        }
+        return [];
+      } catch {
+        return [];
+      }
+    }
+    return [];
+  }
+
   private async triggerSingleSyncPush(): Promise<void> {
     if (this.syncEngine) {
       await this.syncEngine.flushNow();
@@ -1386,12 +1562,86 @@ export class BrainstormController {
         edges: initialGraph.edges.map((e) => ({ ...e })),
       };
 
-      const snapshot = serializeWorkspaceGraphForAi(currentState.nodes, currentState.edges, {
+      const buildActiveTitleMap = (nodes: readonly CanvasNode[]): Map<string, string> => {
+        const map = new Map<string, string>();
+        for (const n of nodes) {
+          if (n.deletedAt === null) {
+            map.set(n.id, n.title);
+          }
+        }
+        return map;
+      };
+
+      const initialNodeTitleById = buildActiveTitleMap(currentState.nodes);
+      const initialSnapshot = serializeWorkspaceGraphForAi(currentState.nodes, currentState.edges, {
         referencedNodeIds,
+        ...(input.targetNodeIds && input.targetNodeIds.length > 0
+          ? { focusTargetNodeIds: input.targetNodeIds }
+          : {}),
         selectedNodeId: input.selectedNodeId ?? null,
       });
 
-      // Live busy set refreshed right before every single op so concurrent user edits/drags are protected.
+      const intent: BrainstormIntentKind = classifyBrainstormIntent(
+        trimmedUserMessage,
+        initialSnapshot,
+        {
+          referencedNodeIds,
+          ...(input.targetNodeIds && input.targetNodeIds.length > 0
+            ? { explicitTargetNodeIds: input.targetNodeIds }
+            : {}),
+        },
+      );
+
+      const initialPlanSteps = planBrainstormSteps(intent, initialSnapshot, {
+        userPrompt: trimmedUserMessage,
+        ...(input.targetNodeIds && input.targetNodeIds.length > 0
+          ? { explicitTargetNodeIds: input.targetNodeIds }
+          : {}),
+        nodeTitleById: initialNodeTitleById,
+        ...(input.batchSize !== undefined ? { batchSize: input.batchSize } : {}),
+        ...(input.maxSteps !== undefined ? { maxSteps: input.maxSteps } : {}),
+      });
+      const planSteps: PlannedBrainstormStep[] = initialPlanSteps.map((s) => ({ ...s }));
+
+      // Track planned target queue & pre-turn baselines so completion is measured accurately per step.
+      const plannedTargetIds: string[] = [];
+      const plannedTargetTitleById = new Map<string, string>();
+      for (const s of planSteps) {
+        for (let idx = 0; idx < s.targetNodeIds.length; idx += 1) {
+          const tid = s.targetNodeIds[idx];
+          if (tid && !plannedTargetTitleById.has(tid)) {
+            plannedTargetIds.push(tid);
+            plannedTargetTitleById.set(
+              tid,
+              s.targetTitles[idx] ?? initialNodeTitleById.get(tid) ?? tid,
+            );
+          }
+        }
+      }
+      const initialChildCountByNodeId = new Map<string, number>();
+      const initialBodyCharsByNodeId = new Map<string, number>();
+      for (const n of currentState.nodes) {
+        if (n.deletedAt !== null) {
+          continue;
+        }
+        initialBodyCharsByNodeId.set(n.id, n.content.trim().length);
+        if (n.parentId !== null) {
+          initialChildCountByNodeId.set(
+            n.parentId,
+            (initialChildCountByNodeId.get(n.parentId) ?? 0) + 1,
+          );
+        }
+      }
+
+      emitIfNotDiscarded({
+        type: "turn_plan_updated",
+        workspaceId: targetWorkspaceId,
+        turnId,
+        stepsPlanned: planSteps.length,
+        steps: planSteps.map((s) => ({ ...s })),
+      });
+
+      // Live busy set refreshed right before every single op and step so concurrent user edits/drags are protected.
       const liveBusyIds = new Set<string>();
       const refreshLiveBusyIds = (): void => {
         liveBusyIds.clear();
@@ -1406,7 +1656,7 @@ export class BrainstormController {
       const executor = createBrainstormTurnExecutor(targetWorkspaceId, {
         turnId,
         chatMessageId: assistantMessageId,
-        aliasToRealId: snapshot.aliasToRealId,
+        aliasToRealId: initialSnapshot.aliasToRealId,
         busyIds: liveBusyIds,
         now: this.now,
         generateId: (prefix) => this.generateId(prefix),
@@ -1429,36 +1679,49 @@ export class BrainstormController {
       const aiWrittenNodeSnapshots = new Map<string, CanvasNode>();
       const aiWrittenEdgeSnapshots = new Map<string, CanvasEdge>();
       const appliedOps: GraphOp[] = [];
+      const allParserSkippedEntries: GraphOpSkippedEntry[] = [];
 
-      const parser = createBrainstormStreamParser();
+      const syncCurrentStateFromLiveGraph = (): void => {
+        const latestGraph = this.getWorkspaceGraph(targetWorkspaceId);
+        if (!latestGraph) {
+          return;
+        }
+        const mergedNodes = latestGraph.nodes.map(cloneNode);
+        const presentNodeIds = new Set(mergedNodes.map((n) => n.id));
+        for (const [delId, delNode] of deletedNodesInTurn.entries()) {
+          if (!presentNodeIds.has(delId)) {
+            mergedNodes.push(cloneNode(delNode));
+          }
+        }
+        const mergedEdges = latestGraph.edges.map((e) => ({ ...e }));
+        const presentEdgeIds = new Set(mergedEdges.map((e) => e.id));
+        for (const [delId, delEdge] of deletedEdgesInTurn.entries()) {
+          if (!presentEdgeIds.has(delId)) {
+            mergedEdges.push({ ...delEdge });
+          }
+        }
+        currentState = {
+          workspaceId: targetWorkspaceId,
+          nodes: mergedNodes,
+          edges: mergedEdges,
+        };
+      };
+
+      // Per-step counters updated by applyParsedOp
+      let activeStepNumber = 1;
+      let activeStepCreatedNodes = 0;
+      let activeStepUpdatedNodes = 0;
+      let activeStepCreatedEdges = 0;
+      let activeStepDeletedNodes = 0;
+      let activeStepCreatedNodeIds: string[] = [];
+      let activeStepSkippedEntries: GraphOpSkippedEntry[] = [];
 
       const applyParsedOp = (op: GraphOp): void => {
         if (active.discarded) {
           return;
         }
-        // Refresh latest graph in case user performed a non-conflicting manual edit between chunks
-        const latestGraph = this.getWorkspaceGraph(targetWorkspaceId);
-        if (latestGraph) {
-          const mergedNodes = latestGraph.nodes.map(cloneNode);
-          const presentNodeIds = new Set(mergedNodes.map((n) => n.id));
-          for (const [delId, delNode] of deletedNodesInTurn.entries()) {
-            if (!presentNodeIds.has(delId)) {
-              mergedNodes.push(cloneNode(delNode));
-            }
-          }
-          const mergedEdges = latestGraph.edges.map((e) => ({ ...e }));
-          const presentEdgeIds = new Set(mergedEdges.map((e) => e.id));
-          for (const [delId, delEdge] of deletedEdgesInTurn.entries()) {
-            if (!presentEdgeIds.has(delId)) {
-              mergedEdges.push({ ...delEdge });
-            }
-          }
-          currentState = {
-            workspaceId: targetWorkspaceId,
-            nodes: mergedNodes,
-            edges: mergedEdges,
-          };
-        }
+        // Refresh latest graph in case user performed a non-conflicting manual edit/delete between chunks
+        syncCurrentStateFromLiveGraph();
 
         refreshLiveBusyIds();
         const preOpNodes = currentState.nodes;
@@ -1469,6 +1732,7 @@ export class BrainstormController {
 
         if (!step.applied) {
           if (step.skipped) {
+            activeStepSkippedEntries.push(step.skipped);
             emitIfNotDiscarded({
               type: "op_skipped",
               workspaceId: targetWorkspaceId,
@@ -1476,12 +1740,27 @@ export class BrainstormController {
               skipped: step.skipped,
               summary: executor.getSummary(),
             });
+            emitIfNotDiscarded({
+              type: "step_updated",
+              workspaceId: targetWorkspaceId,
+              turnId,
+              step: activeStepNumber,
+              createdNodes: activeStepCreatedNodes,
+              updatedNodes: activeStepUpdatedNodes,
+              createdEdges: activeStepCreatedEdges,
+              skippedOps: activeStepSkippedEntries.length,
+            });
           }
           return;
         }
 
         appliedOps.push(op);
+        activeStepCreatedNodes += step.createdNodeIds.length;
+        activeStepUpdatedNodes += step.updatedNodeIds.length;
+        activeStepCreatedEdges += step.createdEdgeIds.length;
+        activeStepDeletedNodes += step.deletedNodeIds.length;
         for (const nid of step.createdNodeIds) {
+          activeStepCreatedNodeIds.push(nid);
           createdInThisTurn.add(nid);
           active.protectedIds.add(nid);
         }
@@ -1761,48 +2040,96 @@ export class BrainstormController {
           createdNodeOrigins,
           summary: executor.getSummary(),
         });
+
+        emitIfNotDiscarded({
+          type: "step_updated",
+          workspaceId: targetWorkspaceId,
+          turnId,
+          step: activeStepNumber,
+          createdNodes: activeStepCreatedNodes,
+          updatedNodes: activeStepUpdatedNodes,
+          createdEdges: activeStepCreatedEdges,
+          skippedOps: activeStepSkippedEntries.length,
+        });
+      };
+
+      const computeUnfinishedTargetIds = (state: GraphOpsState): string[] => {
+        if (plannedTargetIds.length === 0) {
+          return [];
+        }
+        const activeNodesById = new Map<string, CanvasNode>();
+        const childCountByParent = new Map<string, number>();
+        for (const n of state.nodes) {
+          if (n.deletedAt !== null) {
+            continue;
+          }
+          activeNodesById.set(n.id, n);
+          if (n.parentId !== null) {
+            childCountByParent.set(n.parentId, (childCountByParent.get(n.parentId) ?? 0) + 1);
+          }
+        }
+        for (const e of state.edges) {
+          if (e.deletedAt === null && e.kind === "branch" && activeNodesById.has(e.targetNodeId)) {
+            const tgt = activeNodesById.get(e.targetNodeId);
+            if (tgt && tgt.parentId !== e.sourceNodeId) {
+              childCountByParent.set(
+                e.sourceNodeId,
+                (childCountByParent.get(e.sourceNodeId) ?? 0) + 1,
+              );
+            }
+          }
+        }
+
+        const unfinished: string[] = [];
+        for (const tid of plannedTargetIds) {
+          const node = activeNodesById.get(tid);
+          if (!node) {
+            continue;
+          }
+          if (intent === "enrich_content") {
+            const prevChars = initialBodyCharsByNodeId.get(tid) ?? 0;
+            if (node.content.trim().length <= prevChars) {
+              unfinished.push(tid);
+            }
+          } else {
+            const prevChildren = initialChildCountByNodeId.get(tid) ?? 0;
+            const nowChildren = childCountByParent.get(tid) ?? 0;
+            if (nowChildren <= prevChildren) {
+              unfinished.push(tid);
+            }
+          }
+        }
+        return unfinished;
       };
 
       let terminalStatus: "completed" | "aborted" | "error" = "completed";
       let finishReason: "stop" | "length" | "aborted" | undefined;
-      let streamStarted = false;
+      let finalStopReason: HarnessStopReason = "completed";
       let errorCode: StreamErrorCode | undefined;
       let errorMessage: string | undefined;
+      let anyTruncated = false;
+      let anyIntentDriftDetected = false;
+      let latestNonEmptyRawChatText = "";
+      const completedStepSummaries: BrainstormStepSummary[] = [];
 
       // P2-8: If a turn_started listener or concurrent stop() aborted before history/stream, skip both!
       if (controller.signal.aborted || active.discarded) {
         terminalStatus = "aborted";
         finishReason = "aborted";
+        finalStopReason = "aborted";
       } else {
         const history = input.history ?? (await this.loadWorkspaceHistory(targetWorkspaceId));
         if (controller.signal.aborted || active.discarded) {
           terminalStatus = "aborted";
           finishReason = "aborted";
+          finalStopReason = "aborted";
         } else {
-          const messages = buildBrainstormPromptMessages({
-            history,
-            canvasStatePrompt: snapshot.promptText,
-            userMessage: trimmedUserMessage,
-          });
-
           const inputMaxTokens = normalizePositiveMaxTokens(input.maxTokens);
           const profileMaxTokens = normalizePositiveMaxTokens(profile.config.maxTokens);
           const resolvedMaxTokens =
             inputMaxTokens ??
             profileMaxTokens ??
             (profile.adapterKind === "anthropic" ? DEFAULT_BRAINSTORM_MAX_TOKENS : undefined);
-
-          const streamRequest: StreamRequest = {
-            requestId: turnId,
-            nodeId: assistantMessageId,
-            profileId: profile.id,
-            model,
-            messages,
-            ...(input.temperature !== undefined ? { temperature: input.temperature } : {}),
-            ...(resolvedMaxTokens !== undefined ? { maxTokens: resolvedMaxTokens } : {}),
-            enablePromptCache: this.getEnablePromptCache?.() ?? true,
-            signal: controller.signal,
-          };
 
           const rawProxyUrl = this.getProxyUrl?.()?.trim();
           const resolvedProxyUrl = rawProxyUrl && rawProxyUrl.length > 0 ? rawProxyUrl : undefined;
@@ -1820,105 +2147,547 @@ export class BrainstormController {
             ...(this.fetchImpl ? { fetchImpl: this.fetchImpl } : {}),
           };
 
-          try {
-            for await (const chunk of adapter.stream(streamRequest, runtime)) {
+          const targetAttemptCounts = new Map<string, number>();
+          const busySkippedTargetIds = new Set<string>();
+          let consecutiveZeroProgressSteps = 0;
+          let driftRepairCountOnBatch = 0;
+          let truncationRetryCountOnBatch = 0;
+          let nextBatchTargetIds: string[] = [...(planSteps[0]?.targetNodeIds ?? [])];
+          let stepObservation: string | null = null;
+
+          // Multi-step Plan -> Act -> Observe -> Verify -> Converge loop (UNLIMITED on healthy progress!)
+          let stepIndex = 0;
+          while (true) {
+            stepIndex += 1;
+            activeStepNumber = stepIndex;
+            activeStepCreatedNodes = 0;
+            activeStepUpdatedNodes = 0;
+            activeStepCreatedEdges = 0;
+            activeStepDeletedNodes = 0;
+            activeStepCreatedNodeIds = [];
+            activeStepSkippedEntries = [];
+
+            if (controller.signal.aborted || active.discarded) {
+              terminalStatus = "aborted";
+              finishReason = "aborted";
+              finalStopReason = "aborted";
+              break;
+            }
+
+            syncCurrentStateFromLiveGraph();
+            refreshLiveBusyIds();
+
+            const activeNodeByIdBeforeStep = new Map(
+              currentState.nodes.filter((n) => n.deletedAt === null).map((n) => [n.id, n]),
+            );
+            const currentBatchTargetIds = nextBatchTargetIds.filter((id) =>
+              activeNodeByIdBeforeStep.has(id),
+            );
+
+            const stepSnapshot = serializeWorkspaceGraphForAi(
+              currentState.nodes,
+              currentState.edges,
+              {
+                referencedNodeIds,
+                ...(currentBatchTargetIds.length > 0
+                  ? { focusTargetNodeIds: currentBatchTargetIds }
+                  : {}),
+                selectedNodeId: input.selectedNodeId ?? null,
+              },
+            );
+
+            // Refresh executor alias map (and reset step-scoped tempIds for step >= 2)
+            executor.updateAliasMap(stepSnapshot.aliasToRealId, {
+              resetTempIds: stepIndex > 1,
+            });
+
+            // Ensure planSteps has an entry for this step
+            const currentBatchTitles = currentBatchTargetIds.map(
+              (id) =>
+                activeNodeByIdBeforeStep.get(id)?.title ??
+                plannedTargetTitleById.get(id) ??
+                stepSnapshot.realIdToAlias[id] ??
+                id,
+            );
+            const existingPlanEntry = planSteps[stepIndex - 1];
+            const stepGoal =
+              existingPlanEntry?.goal ??
+              (currentBatchTitles.length > 0
+                ? `${intent === "enrich_content" ? "补正文" : "展开"} ${formatTargetRangeLabel(currentBatchTitles)}`
+                : clampUtf16Safe(trimmedUserMessage, 24));
+            const stepPlanEntry: PlannedBrainstormStep = {
+              step: stepIndex,
+              id: existingPlanEntry?.id ?? `step-${stepIndex}`,
+              goal: stepGoal,
+              targetNodeIds: currentBatchTargetIds,
+              targetTitles: currentBatchTitles,
+              status: "running",
+            };
+            if (stepIndex - 1 < planSteps.length) {
+              planSteps[stepIndex - 1] = stepPlanEntry;
+            } else {
+              planSteps.push(stepPlanEntry);
+            }
+
+            emitIfNotDiscarded({
+              type: "turn_plan_updated",
+              workspaceId: targetWorkspaceId,
+              turnId,
+              stepsPlanned: planSteps.length,
+              steps: planSteps.map((s) => ({ ...s })),
+            });
+            emitIfNotDiscarded({
+              type: "step_started",
+              workspaceId: targetWorkspaceId,
+              turnId,
+              step: stepIndex,
+              totalSteps: planSteps.length,
+              goal: stepPlanEntry.goal,
+              targetNodeIds: currentBatchTargetIds,
+            });
+
+            // On Step 1 of a multi-step plan, provide the initial batch focus directive so the model
+            // focuses cleanly on the first 2-3 modules while seeing the remaining queue.
+            let effectiveStepObservation = stepObservation;
+            if (stepIndex === 1 && planSteps.length > 1 && currentBatchTargetIds.length > 0) {
+              const nextBatchTargets: StepObservationTarget[] = currentBatchTargetIds.map((id) => ({
+                nodeId: id,
+                alias: stepSnapshot.realIdToAlias[id] ?? id,
+                title:
+                  activeNodeByIdBeforeStep.get(id)?.title ?? plannedTargetTitleById.get(id) ?? id,
+              }));
+              const remainingAfterFirst: StepObservationTarget[] = plannedTargetIds
+                .filter(
+                  (id) => !currentBatchTargetIds.includes(id) && activeNodeByIdBeforeStep.has(id),
+                )
+                .map((id) => ({
+                  nodeId: id,
+                  alias: stepSnapshot.realIdToAlias[id] ?? id,
+                  title:
+                    activeNodeByIdBeforeStep.get(id)?.title ?? plannedTargetTitleById.get(id) ?? id,
+                }));
+              effectiveStepObservation = buildStepObservation({
+                step: 0,
+                totalPlannedSteps: planSteps.length,
+                finishReason: "stop",
+                outcome: {
+                  createdNodes: 0,
+                  updatedNodes: 0,
+                  createdEdges: 0,
+                  deletedNodes: 0,
+                  skippedOps: 0,
+                  finishReason: "stop",
+                },
+                remainingTargets: remainingAfterFirst,
+                nextBatchTargets,
+                intent,
+              });
+            }
+
+            const messages = buildBrainstormPromptMessages({
+              history,
+              canvasStatePrompt: stepSnapshot.promptText,
+              userMessage: trimmedUserMessage,
+              ...(effectiveStepObservation !== null
+                ? { stepObservation: effectiveStepObservation }
+                : {}),
+            });
+
+            const streamRequest: StreamRequest = {
+              requestId: stepIndex === 1 ? turnId : `${turnId}-s${stepIndex}`,
+              nodeId: assistantMessageId,
+              profileId: profile.id,
+              model,
+              messages,
+              ...(input.temperature !== undefined ? { temperature: input.temperature } : {}),
+              ...(resolvedMaxTokens !== undefined ? { maxTokens: resolvedMaxTokens } : {}),
+              enablePromptCache: this.getEnablePromptCache?.() ?? true,
+              signal: controller.signal,
+            };
+
+            const stepParser = createBrainstormStreamParser();
+            let stepStreamStarted = false;
+            let stepFinishReason: "stop" | "length" | "aborted" | undefined;
+            let stepStatus: "completed" | "aborted" | "error" = "completed";
+
+            try {
+              for await (const chunk of adapter.stream(streamRequest, runtime)) {
+                if (controller.signal.aborted || active.discarded) {
+                  stepStatus = "aborted";
+                  stepFinishReason = "aborted";
+                  break;
+                }
+                if (
+                  chunk.type === "start" ||
+                  chunk.type === "delta" ||
+                  chunk.type === "thinking" ||
+                  chunk.type === "usage" ||
+                  chunk.type === "done"
+                ) {
+                  stepStreamStarted = true;
+                }
+                if (chunk.type === "delta" && chunk.text.length > 0) {
+                  const parsed = stepParser.push(chunk.text);
+                  if (parsed.chatDelta.length > 0) {
+                    emitIfNotDiscarded({
+                      type: "chat_delta",
+                      workspaceId: targetWorkspaceId,
+                      turnId,
+                      assistantMessageId,
+                      delta: parsed.chatDelta,
+                      chatText: parsed.chatText,
+                    });
+                  }
+                  for (const op of parsed.newOps) {
+                    if (controller.signal.aborted || active.discarded) {
+                      stepStatus = "aborted";
+                      stepFinishReason = "aborted";
+                      break;
+                    }
+                    applyParsedOp(op);
+                  }
+                  if (stepStatus === "aborted") {
+                    break;
+                  }
+                } else if (chunk.type === "error") {
+                  stepStatus = chunk.code === "ABORTED" ? "aborted" : "error";
+                  stepFinishReason = stepStatus === "aborted" ? "aborted" : undefined;
+                  errorCode = chunk.code;
+                  errorMessage = chunk.message;
+                  break;
+                } else if (chunk.type === "done") {
+                  stepFinishReason = controller.signal.aborted ? "aborted" : chunk.finishReason;
+                  if (stepFinishReason === "aborted") {
+                    stepStatus = "aborted";
+                  }
+                  break;
+                }
+              }
+
               if (controller.signal.aborted || active.discarded) {
-                terminalStatus = "aborted";
-                finishReason = "aborted";
-                break;
+                stepStatus = "aborted";
+                stepFinishReason = "aborted";
               }
-              if (
-                chunk.type === "start" ||
-                chunk.type === "delta" ||
-                chunk.type === "thinking" ||
-                chunk.type === "usage" ||
-                chunk.type === "done"
-              ) {
-                streamStarted = true;
-              }
-              if (chunk.type === "delta" && chunk.text.length > 0) {
-                const parsed = parser.push(chunk.text);
-                if (parsed.chatDelta.length > 0) {
+
+              // Only flush & attempt trailing brace repair on clean step completion; on abort/error, discard partial tail ops!
+              if (stepStatus === "completed" && !active.discarded) {
+                if (stepFinishReason === undefined) {
+                  stepFinishReason = "stop";
+                }
+                const finalParsed = stepParser.finish();
+                if (finalParsed.chatDelta.length > 0) {
                   emitIfNotDiscarded({
                     type: "chat_delta",
                     workspaceId: targetWorkspaceId,
                     turnId,
                     assistantMessageId,
-                    delta: parsed.chatDelta,
-                    chatText: parsed.chatText,
+                    delta: finalParsed.chatDelta,
+                    chatText: finalParsed.chatText,
                   });
                 }
-                for (const op of parsed.newOps) {
+                for (const op of finalParsed.newOps) {
                   if (controller.signal.aborted || active.discarded) {
-                    terminalStatus = "aborted";
-                    finishReason = "aborted";
+                    stepStatus = "aborted";
+                    stepFinishReason = "aborted";
                     break;
                   }
                   applyParsedOp(op);
                 }
-                if (terminalStatus === "aborted") {
-                  break;
-                }
-              } else if (chunk.type === "error") {
-                terminalStatus = chunk.code === "ABORTED" ? "aborted" : "error";
-                finishReason = terminalStatus === "aborted" ? "aborted" : undefined;
-                errorCode = chunk.code;
-                errorMessage = chunk.message;
-                break;
-              } else if (chunk.type === "done") {
-                finishReason = controller.signal.aborted ? "aborted" : chunk.finishReason;
-                if (finishReason === "aborted") {
-                  terminalStatus = "aborted";
-                }
-                break;
+              }
+            } catch (err) {
+              if (controller.signal.aborted || active.discarded) {
+                stepStatus = "aborted";
+                stepFinishReason = "aborted";
+              } else {
+                stepStatus = "error";
+                stepFinishReason = undefined;
+                errorCode = "PROVIDER_ERROR";
+                errorMessage = err instanceof Error ? err.message : String(err);
               }
             }
 
-            if (controller.signal.aborted || active.discarded) {
-              terminalStatus = "aborted";
-              finishReason = "aborted";
+            const stepParserSnap = stepParser.getSnapshot();
+            if (stepParserSnap.chatText.trim().length > 0) {
+              latestNonEmptyRawChatText = stepParserSnap.chatText.trim();
+            }
+            const stepParserSkipped: GraphOpSkippedEntry[] = stepParserSnap.skippedOps.map(
+              (diag) => ({
+                reason: diag.reason,
+                ...(diag.detail !== undefined
+                  ? { detail: redactPlaintextSecrets(diag.detail) }
+                  : {}),
+                ...(diag.rawLine.length > 0
+                  ? { rawLine: clampStringToUtf8Bytes(redactPlaintextSecrets(diag.rawLine), 256) }
+                  : {}),
+              }),
+            );
+            for (const entry of stepParserSkipped) {
+              activeStepSkippedEntries.push(entry);
+              allParserSkippedEntries.push(entry);
             }
 
-            // Only flush & attempt trailing brace repair on clean completion; on abort/error, discard broken partial tail ops!
-            if (terminalStatus === "completed" && !active.discarded) {
-              if (finishReason === undefined) {
-                finishReason = "stop";
-              }
-              const finalParsed = parser.finish();
-              if (finalParsed.chatDelta.length > 0) {
-                emitIfNotDiscarded({
-                  type: "chat_delta",
-                  workspaceId: targetWorkspaceId,
-                  turnId,
-                  assistantMessageId,
-                  delta: finalParsed.chatDelta,
-                  chatText: finalParsed.chatText,
-                });
-              }
-              for (const op of finalParsed.newOps) {
-                if (controller.signal.aborted || active.discarded) {
-                  terminalStatus = "aborted";
-                  finishReason = "aborted";
-                  break;
-                }
-                applyParsedOp(op);
-              }
-            }
-          } catch (err) {
-            if (controller.signal.aborted || active.discarded) {
-              terminalStatus = "aborted";
-              finishReason = "aborted";
-            } else {
+            if (stepStatus === "error") {
               terminalStatus = "error";
               finishReason = undefined;
-              errorCode = "PROVIDER_ERROR";
-              errorMessage = err instanceof Error ? err.message : String(err);
+              finalStopReason = "error";
+              if (stepIndex > 1) {
+                const errSummary = buildStepSummaryRecord({
+                  step: stepIndex,
+                  id: stepPlanEntry.id,
+                  goal: stepPlanEntry.goal,
+                  targetNodeIds: currentBatchTargetIds,
+                  outcome: {
+                    createdNodes: activeStepCreatedNodes,
+                    updatedNodes: activeStepUpdatedNodes,
+                    createdEdges: activeStepCreatedEdges,
+                    deletedNodes: activeStepDeletedNodes,
+                    skippedOps: activeStepSkippedEntries.length,
+                    finishReason: "aborted",
+                  },
+                  errorText: errorMessage ?? "执行出错",
+                });
+                completedStepSummaries.push(errSummary);
+                planSteps[stepIndex - 1] = {
+                  ...stepPlanEntry,
+                  status: errSummary.status ?? "skipped",
+                };
+                emitIfNotDiscarded({
+                  type: "step_completed",
+                  workspaceId: targetWorkspaceId,
+                  turnId,
+                  summary: errSummary,
+                });
+              }
+              break;
             }
+
+            if (stepStatus === "aborted") {
+              terminalStatus = "aborted";
+              finishReason = "aborted";
+              finalStopReason = "aborted";
+              if (stepStreamStarted) {
+                const abortStepSummary = buildStepSummaryRecord({
+                  step: stepIndex,
+                  id: stepPlanEntry.id,
+                  goal: stepPlanEntry.goal,
+                  targetNodeIds: currentBatchTargetIds,
+                  outcome: {
+                    createdNodes: activeStepCreatedNodes,
+                    updatedNodes: activeStepUpdatedNodes,
+                    createdEdges: activeStepCreatedEdges,
+                    deletedNodes: activeStepDeletedNodes,
+                    skippedOps: activeStepSkippedEntries.length,
+                    finishReason: "aborted",
+                  },
+                  aborted: true,
+                });
+                completedStepSummaries.push(abortStepSummary);
+                planSteps[stepIndex - 1] = {
+                  ...stepPlanEntry,
+                  status: abortStepSummary.status ?? "partial",
+                };
+                emitIfNotDiscarded({
+                  type: "step_completed",
+                  workspaceId: targetWorkspaceId,
+                  turnId,
+                  summary: abortStepSummary,
+                });
+              }
+              break;
+            }
+
+            const resolvedStepFinishReason: "stop" | "length" | "aborted" =
+              stepFinishReason ?? "stop";
+            finishReason = resolvedStepFinishReason;
+            if (resolvedStepFinishReason === "length") {
+              anyTruncated = true;
+            }
+
+            const stepOutcome: HarnessStepOutcome = {
+              createdNodes: activeStepCreatedNodes,
+              updatedNodes: activeStepUpdatedNodes,
+              createdEdges: activeStepCreatedEdges,
+              deletedNodes: activeStepDeletedNodes,
+              skippedOps: activeStepSkippedEntries.length,
+              finishReason: resolvedStepFinishReason,
+            };
+
+            const driftResult = detectIntentDrift(intent, stepOutcome);
+            if (driftResult.drifted) {
+              anyIntentDriftDetected = true;
+            }
+
+            // Record busy-skipped targets & per-target attempt counts to avoid stuck-target loops
+            for (const skipped of activeStepSkippedEntries) {
+              if (skipped.reason === "busy" && skipped.targetId) {
+                busySkippedTargetIds.add(skipped.targetId);
+              }
+            }
+            for (const tid of currentBatchTargetIds) {
+              if (liveBusyIds.has(tid)) {
+                busySkippedTargetIds.add(tid);
+              }
+              targetAttemptCounts.set(tid, (targetAttemptCounts.get(tid) ?? 0) + 1);
+            }
+
+            const busySkippedOnly =
+              activeStepCreatedNodes === 0 &&
+              activeStepUpdatedNodes === 0 &&
+              activeStepCreatedEdges === 0 &&
+              activeStepDeletedNodes === 0 &&
+              activeStepSkippedEntries.length > 0 &&
+              activeStepSkippedEntries.every((s) => s.reason === "busy");
+
+            const stepSummary = buildStepSummaryRecord({
+              step: stepIndex,
+              id: stepPlanEntry.id,
+              goal: stepPlanEntry.goal,
+              targetNodeIds: currentBatchTargetIds,
+              outcome: stepOutcome,
+              intentDrift: driftResult,
+              busySkippedOnly,
+            });
+            completedStepSummaries.push(stepSummary);
+            planSteps[stepIndex - 1] = {
+              ...stepPlanEntry,
+              status: stepSummary.status ?? "done",
+            };
+            emitIfNotDiscarded({
+              type: "step_completed",
+              workspaceId: targetWorkspaceId,
+              turnId,
+              summary: stepSummary,
+            });
+
+            // Sync with live graph before observing post-step remaining targets
+            syncCurrentStateFromLiveGraph();
+            const allUnfinishedTargetIds = computeUnfinishedTargetIds(currentState);
+            const dispatchableRemainingTargetIds = allUnfinishedTargetIds.filter(
+              (tid) => !busySkippedTargetIds.has(tid) && (targetAttemptCounts.get(tid) ?? 0) < 2,
+            );
+            const unresolvedCurrentBatchIds = currentBatchTargetIds.filter((tid) =>
+              dispatchableRemainingTargetIds.includes(tid),
+            );
+
+            const decision = decideNextHarnessAction({
+              step: stepIndex,
+              intent,
+              outcome: stepOutcome,
+              stepStatus: stepParserSnap.stepStatus,
+              intentDrift: driftResult,
+              currentBatchTargetIds,
+              unresolvedCurrentBatchTargetIds: unresolvedCurrentBatchIds,
+              remainingTargetIds: dispatchableRemainingTargetIds,
+              consecutiveZeroProgressSteps,
+              driftRepairCountOnBatch,
+              truncationRetryCountOnBatch,
+              aborted: controller.signal.aborted || active.discarded,
+              fatalError: false,
+              ...(input.maxSteps !== undefined ? { maxSteps: input.maxSteps } : {}),
+            });
+
+            consecutiveZeroProgressSteps = decision.nextZeroProgressCount;
+
+            if (decision.action === "converge") {
+              finalStopReason = decision.stopReason;
+              break;
+            }
+
+            const rawStepProgress =
+              stepOutcome.createdNodes > 0 ||
+              stepOutcome.updatedNodes > 0 ||
+              stepOutcome.createdEdges > 0 ||
+              stepOutcome.deletedNodes > 0;
+
+            if (decision.action === "repair_step") {
+              driftRepairCountOnBatch += 1;
+            } else if (decision.action === "continue_step" && decision.reason === "truncated") {
+              truncationRetryCountOnBatch = rawStepProgress ? 0 : truncationRetryCountOnBatch + 1;
+            } else {
+              driftRepairCountOnBatch = 0;
+              truncationRetryCountOnBatch = 0;
+            }
+
+            // Build fresh post-step snapshot to populate fresh N* aliases inside <step_observation>
+            const postStepSnap = serializeWorkspaceGraphForAi(
+              currentState.nodes,
+              currentState.edges,
+              {
+                referencedNodeIds,
+                ...(decision.targetNodeIds.length > 0
+                  ? { focusTargetNodeIds: decision.targetNodeIds }
+                  : {}),
+                selectedNodeId: input.selectedNodeId ?? null,
+              },
+            );
+            const postStepActiveById = new Map(
+              currentState.nodes.filter((n) => n.deletedAt === null).map((n) => [n.id, n]),
+            );
+            const createdObsNodes: StepObservationCreatedNode[] = [];
+            for (const cid of activeStepCreatedNodeIds) {
+              const node = postStepActiveById.get(cid);
+              if (node) {
+                createdObsNodes.push({
+                  alias: postStepSnap.realIdToAlias[cid] ?? cid,
+                  title: node.title,
+                });
+              }
+            }
+            const remainingObsTargets: StepObservationTarget[] = dispatchableRemainingTargetIds
+              .filter((id) => postStepActiveById.has(id))
+              .map((id) => ({
+                nodeId: id,
+                alias: postStepSnap.realIdToAlias[id] ?? id,
+                title: postStepActiveById.get(id)?.title ?? plannedTargetTitleById.get(id) ?? id,
+              }));
+            const nextBatchObsTargets: StepObservationTarget[] = decision.targetNodeIds
+              .filter((id) => postStepActiveById.has(id))
+              .map((id) => ({
+                nodeId: id,
+                alias: postStepSnap.realIdToAlias[id] ?? id,
+                title: postStepActiveById.get(id)?.title ?? plannedTargetTitleById.get(id) ?? id,
+              }));
+            const availableAliasesHint = postStepSnap.leafNodeIds
+              .slice(0, 10)
+              .map((id) => postStepSnap.realIdToAlias[id] ?? id);
+
+            let directive: string | undefined;
+            if (decision.action === "repair_step") {
+              const targetsStr = nextBatchObsTargets
+                .map((t) => `${t.alias}(${t.title})`)
+                .join(", ");
+              directive = `纠偏指令：上一步仅执行了 update_node 而未创建新子节点！本步必须使用 create_node 并指定 parentId 为 [${targetsStr}] 各创建 2-3 个包含 keyPoints 和 80-180 字 content 的子节点，禁止仅用 update_node 敷衍。`;
+            } else if (decision.action === "continue_step" && decision.reason === "truncated") {
+              const targetsStr = nextBatchObsTargets
+                .map((t) => `${t.alias}(${t.title})`)
+                .join(", ");
+              directive =
+                targetsStr.length > 0
+                  ? `续跑指令：上一步输出被截断（finish_reason=length），请直接接力展开剩余目标 [${targetsStr}]，不要重复创建已完成节点。`
+                  : "续跑指令：上一步输出被截断（finish_reason=length），请精简单步输出继续完成未写完的节点与连线。";
+            }
+
+            stepObservation = buildStepObservation({
+              step: stepIndex,
+              totalPlannedSteps: Math.max(planSteps.length, stepIndex + 1),
+              finishReason: resolvedStepFinishReason,
+              outcome: stepOutcome,
+              createdNodes: createdObsNodes,
+              skippedEntries: activeStepSkippedEntries,
+              intentDrift: driftResult,
+              remainingTargets: remainingObsTargets,
+              nextBatchTargets: nextBatchObsTargets,
+              availableAliasesHint,
+              ...(directive !== undefined ? { directive } : {}),
+              intent,
+            });
+
+            nextBatchTargetIds = [...decision.targetNodeIds];
           }
         }
       }
 
-      // Finalize turn state & merge layout-moved pre-existing nodes into the atomic BrainstormTurnUndoEntry.
+      // Finalize turn state & merge layout-moved pre-existing nodes into the SINGLE atomic BrainstormTurnUndoEntry.
       const finalized = executor.finalize(currentState);
       const finalNodeById = new Map(currentState.nodes.map((n) => [n.id, n]));
       const finalEdgeById = new Map(currentState.edges.map((e) => [e.id, e]));
@@ -2017,47 +2786,99 @@ export class BrainstormController {
         finishReason = "stop";
       }
 
-      const finalParserSnap = parser.getSnapshot();
-      const parserSkippedEntries: GraphOpSkippedEntry[] = finalParserSnap.skippedOps.map(
-        (diag) => ({
-          reason: diag.reason,
-          ...(diag.detail !== undefined ? { detail: redactPlaintextSecrets(diag.detail) } : {}),
-          ...(diag.rawLine.length > 0
-            ? { rawLine: clampStringToUtf8Bytes(redactPlaintextSecrets(diag.rawLine), 256) }
-            : {}),
-        }),
-      );
       const mergedSkipped: GraphOpSkippedEntry[] = [
         ...finalized.summary.skipped,
-        ...parserSkippedEntries,
+        ...allParserSkippedEntries,
       ];
-      const didExecuteStep =
-        terminalStatus === "completed" || (terminalStatus === "aborted" && streamStarted);
-      const stepSummaries: readonly BrainstormStepSummary[] | undefined =
-        didExecuteStep && finishReason !== undefined
-          ? [
-              {
-                step: 1,
-                goal: clampUtf16Safe(trimmedUserMessage, 80),
-                createdNodes: finalized.summary.createdNodes,
-                updatedNodes: finalized.summary.updatedNodes,
-                createdEdges: finalized.summary.createdEdges,
-                skippedOps: mergedSkipped.length,
-                finishReason,
-              },
-            ]
-          : undefined;
-      const finalSummary: BrainstormAppliedSummary = {
+
+      // Post-turn remaining targets & coverage for honest reporting & suggested next actions
+      syncCurrentStateFromLiveGraph();
+      const postTurnSnapshot = serializeWorkspaceGraphForAi(
+        currentState.nodes,
+        currentState.edges,
+        {
+          referencedNodeIds,
+          selectedNodeId: input.selectedNodeId ?? null,
+        },
+      );
+      const postActiveById = new Map(
+        currentState.nodes.filter((n) => n.deletedAt === null).map((n) => [n.id, n]),
+      );
+      const finalUnfinishedIds = computeUnfinishedTargetIds(currentState);
+      const remainingTargets: BrainstormRemainingTarget[] = finalUnfinishedIds
+        .filter((id) => postActiveById.has(id))
+        .map((id) => ({
+          nodeId: id,
+          title: postActiveById.get(id)?.title ?? plannedTargetTitleById.get(id) ?? id,
+        }));
+
+      const crossLinkCount = currentState.edges.filter(
+        (e) => e.deletedAt === null && e.kind === "cross_link",
+      ).length;
+
+      const stepsCompletedCount = completedStepSummaries.length;
+      const stepsPlannedCount = Math.max(planSteps.length, stepsCompletedCount, 1);
+
+      const summaryBaseForHonesty: BrainstormAppliedSummary = {
         ...finalized.summary,
         skippedOps: mergedSkipped.length,
         skipped: mergedSkipped,
-        stepsCompleted: didExecuteStep ? 1 : 0,
-        stepsPlanned: 1,
-        truncated: finishReason === "length",
-        ...(stepSummaries !== undefined ? { stepSummaries } : {}),
+        stepsCompleted: stepsCompletedCount,
+        stepsPlanned: stepsPlannedCount,
+        truncated: anyTruncated,
+        ...(anyIntentDriftDetected ? { intentDriftDetected: true } : {}),
+        ...(remainingTargets.length > 0 ? { remainingTargets } : {}),
+        ...(completedStepSummaries.length > 0 ? { stepSummaries: completedStepSummaries } : {}),
       };
 
-      const finalChatText = finalParserSnap.chatText.trim();
+      const factSummary = buildHonestTurnFactSummary(summaryBaseForHonesty, {
+        intent,
+        status: terminalStatus,
+        stopReason: finalStopReason,
+        ...(errorMessage !== undefined ? { errorMessage } : {}),
+      });
+
+      const isPureQa =
+        terminalStatus === "completed" &&
+        intent === "fast_path" &&
+        appliedOps.length === 0 &&
+        mergedSkipped.length === 0 &&
+        !anyTruncated &&
+        !anyIntentDriftDetected &&
+        remainingTargets.length === 0;
+
+      const honestSupplement = sanitizeModelSupplement(
+        latestNonEmptyRawChatText,
+        summaryBaseForHonesty,
+        {
+          isPureQa,
+          ...(factSummary.length > 0 && factSummary.length < 56
+            ? { maxChars: Math.max(24, 80 - factSummary.length - 1) }
+            : {}),
+        },
+      );
+
+      const suggestedNextActions =
+        terminalStatus === "completed" || terminalStatus === "aborted"
+          ? deriveSuggestedNextActions(summaryBaseForHonesty, postTurnSnapshot, {
+              crossLinkCount,
+              intent,
+            })
+          : [];
+
+      const finalSummary: BrainstormAppliedSummary = {
+        ...summaryBaseForHonesty,
+        ...(factSummary.length > 0 ? { factSummary } : {}),
+        ...(honestSupplement.length > 0 ? { honestSupplement } : {}),
+        ...(suggestedNextActions.length > 0 ? { suggestedNextActions } : {}),
+      };
+
+      const finalChatText = isPureQa
+        ? latestNonEmptyRawChatText
+        : factSummary.length > 0 && honestSupplement.length > 0
+          ? `${factSummary}\n${honestSupplement}`
+          : factSummary || honestSupplement;
+
       const finishedAt = Math.max(startedAt + 1, this.now());
       const assistantChatMessage = clampChatMessageToBounds(
         createChatMessage({
