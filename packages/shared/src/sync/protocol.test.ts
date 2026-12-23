@@ -687,5 +687,50 @@ describe("sync protocol deterministic LWW & contracts", () => {
         applied_summary_json: JSON.stringify(deepNested),
       }),
     ).toBe(false);
+
+    // [v0.6 R3 P1-1] Security bypass regressions:
+    // 1. Malformed table column with nested secret object inside ops_json MUST be rejected
+    expect(
+      isValidChatMessageSyncPayload({
+        workspace_id: "ws-1",
+        role: "assistant",
+        ops_json: JSON.stringify([
+          {
+            op: "create_node",
+            kind: "table",
+            title: "Bypass",
+            table: {
+              columns: [{ label: { apiKey: "sk-proj-secret1234567890" } }],
+              rows: [],
+            },
+          },
+        ]),
+      }),
+    ).toBe(false);
+    // 2. Top-level `table` on chat_messages record (outside ops_json/applied_summary_json) is rejected
+    expect(
+      isValidChatMessageSyncPayload({
+        workspace_id: "ws-1",
+        role: "assistant",
+        table: oauthTable,
+      }),
+    ).toBe(false);
+    // 3. provider_profiles.config_json / config containing a `table` with secret-like keys MUST be rejected
+    expect(
+      isCloudSafeProviderProfilePayload({
+        name: "Table Bypass",
+        adapter_kind: "openai_compat",
+        sync_scope: "cloud",
+        config_json: JSON.stringify({ table: oauthTable }),
+      }),
+    ).toBe(false);
+    expect(
+      isCloudSafeProviderProfilePayload({
+        name: "Table Bypass Obj",
+        adapter_kind: "openai_compat",
+        sync_scope: "cloud",
+        config: { table: oauthTable },
+      }),
+    ).toBe(false);
   });
 });

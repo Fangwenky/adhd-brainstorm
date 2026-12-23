@@ -29,8 +29,10 @@ function compareByCreatedAtAndId(
   a: { readonly createdAt: number; readonly id: string },
   b: { readonly createdAt: number; readonly id: string },
 ): number {
-  if (a.createdAt !== b.createdAt) {
-    return a.createdAt - b.createdAt;
+  const aCreatedAt = Number.isFinite(a.createdAt) ? a.createdAt : Number.MAX_SAFE_INTEGER;
+  const bCreatedAt = Number.isFinite(b.createdAt) ? b.createdAt : Number.MAX_SAFE_INTEGER;
+  if (aCreatedAt !== bCreatedAt) {
+    return aCreatedAt - bCreatedAt;
   }
   if (a.id < b.id) {
     return -1;

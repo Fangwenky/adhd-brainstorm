@@ -323,8 +323,10 @@ export function sanitizeAiTableData(raw: unknown): TableData | null {
     const nextId = `col-${idx + 1}`;
     colIdMap.set(col.id, nextId);
     return {
-      ...col,
       id: nextId,
+      label: col.label,
+      ...(col.align ? { align: col.align } : {}),
+      ...(col.width !== undefined ? { width: col.width } : {}),
     };
   });
 

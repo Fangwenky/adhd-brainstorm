@@ -41,6 +41,7 @@ export {
   type GraphOpsState,
   type RedoBrainstormTurnOptions,
   type RedoBrainstormTurnResult,
+  type RemapBrainstormTurnUndoEntryOptions,
   redoBrainstormTurn,
   remapBrainstormTurnUndoEntry,
   type UndoBrainstormTurnOptions,
@@ -103,6 +104,7 @@ export {
   type BrainstormStreamSnapshot,
   type BuildBrainstormPromptOptions,
   buildBrainstormPromptMessages,
+  type ContainsPlaintextSecretFieldOptions,
   type ContextMessage,
   type CreateNodeTimelineItemInput,
   containsPlaintextSecretField,
@@ -253,6 +255,7 @@ export {
 } from "./search/searchIndex.js";
 export {
   compareLwwStamp,
+  containsPlaintextSecretInChatMessageRecord,
   DEFAULT_SYNC_PULL_LIMIT,
   isCloudSafeProviderProfilePayload,
   isIncomingLwwWinner,

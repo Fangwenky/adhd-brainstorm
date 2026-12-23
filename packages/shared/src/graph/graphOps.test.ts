@@ -893,11 +893,12 @@ describe("Pure-function Graph Ops executor & tombstone-safe atomic undo/redo", (
     expect(undoT2.state.nodes.find((n) => n.id === nodeAId)?.deletedAt).not.toBeNull();
     expect(undoT2.state.nodes.find((n) => n.id === nodeAPrimeId)?.deletedAt).toBeNull();
 
-    // Propagate fresh UUID A' onto Turn 1's undoEntry -> Undo Turn 1 cleanly soft-deletes A'!
+    // Propagate fresh UUID A' & post-undo baseline onto Turn 1's undoEntry -> Undo Turn 1 cleanly soft-deletes A'!
     const remappedTurn1Undo = remapBrainstormTurnUndoEntry(
       turn1.undoEntry,
       undoT2.restoredNodeIdMap,
       undoT2.restoredEdgeIdMap,
+      { postState: undoT2.state },
     );
     const undoT1 = undoBrainstormTurn(undoT2.state, remappedTurn1Undo, { now, generateId });
     expect(undoT1.partial).toBe(false);
@@ -920,6 +921,7 @@ describe("Pure-function Graph Ops executor & tombstone-safe atomic undo/redo", (
       undoT2.redoEntry,
       redoT1.redoNodeIdMap,
       redoT1.redoEdgeIdMap,
+      { postState: redoT1.state },
     );
     const redoT2 = redoBrainstormTurn(redoT1.state, remappedTurn2Redo, { now, generateId });
     expect(redoT2.partial).toBe(false);
@@ -935,6 +937,7 @@ describe("Pure-function Graph Ops executor & tombstone-safe atomic undo/redo", (
       redoT1.undoEntry,
       undoT2Again.restoredNodeIdMap,
       undoT2Again.restoredEdgeIdMap,
+      { postState: undoT2Again.state },
     );
     const undoT1Again = undoBrainstormTurn(undoT2Again.state, remappedTurn1UndoAgain, {
       now,
@@ -1085,6 +1088,282 @@ describe("Pure-function Graph Ops executor & tombstone-safe atomic undo/redo", (
     const undoneEdgeSkip = undoBrainstormTurn(edgeExternallyEditedState, polishRes.undoEntry, g4);
     expect(undoneEdgeSkip.state.edges.find((e) => e.id === "edge-root-redis")?.label).toBe(
       "用户手动改的标签",
+    );
+  });
+
+  it("[v0.6 R3 P1-2] syncs multi-turn baseline timestamps on no-delete edits while strictly protecting manual edits after tombstone restore", () => {
+    // 1. No-delete multi-turn modification chain:
+    //    Turn 1 edits root -> Turn 2 edits root -> Undo Turn 2 -> sync Turn 1 entry with postState
+    //    -> Undo Turn 1 with skipExternallyModified: true restores root cleanly to pre-T1 state!
+    const initial1 = makeInitialState();
+    const g1 = makeDeterministicGenerators(200_000);
+
+    const turn1Edit = executeGraphOps(
+      initial1,
+      [{ op: "update_node", nodeId: "uuid-root", title: "Root T1", content: "Content T1" }],
+      g1,
+    );
+    const turn2Edit = executeGraphOps(
+      turn1Edit.state,
+      [{ op: "update_node", nodeId: "uuid-root", title: "Root T2", content: "Content T2" }],
+      g1,
+    );
+
+    const undoT2Edit = undoBrainstormTurn(turn2Edit.state, turn2Edit.undoEntry, g1);
+    expect(undoT2Edit.partial).toBe(false);
+    expect(undoT2Edit.state.nodes.find((n) => n.id === "uuid-root")?.title).toBe("Root T1");
+
+    const syncedTurn1Undo = remapBrainstormTurnUndoEntry(
+      turn1Edit.undoEntry,
+      undoT2Edit.restoredNodeIdMap,
+      undoT2Edit.restoredEdgeIdMap,
+      { postState: undoT2Edit.state },
+    );
+    const undoT1Edit = undoBrainstormTurn(undoT2Edit.state, syncedTurn1Undo, {
+      ...g1,
+      skipExternallyModified: true,
+    });
+    expect(undoT1Edit.partial).toBe(false);
+    expect(undoT1Edit.skippedModifiedNodeIds).toEqual([]);
+    expect(undoT1Edit.state.nodes.find((n) => n.id === "uuid-root")?.title).toBe("分布式锁选型");
+    expect(undoT1Edit.state.nodes.find((n) => n.id === "uuid-root")?.content).toBe(
+      "核心诉求：互斥与高可用。",
+    );
+
+    // 2. Manual edit protection after tombstone restore (NO blanket remappedNodeIds exemption!):
+    //    Turn 1 creates A -> Turn 2 deletes A -> Undo Turn 2 restores A as A' -> sync Turn 1 entry
+    //    -> User manually edits A' (bumping A'.updatedAt) -> Undo Turn 1 with skipExternallyModified: true
+    //    MUST still skip deleting user-edited A'!
+    const initial2 = makeInitialState();
+    const g2 = makeDeterministicGenerators(210_000);
+
+    const turn1Create = executeGraphOps(
+      initial2,
+      [{ op: "create_node", tempId: "tA", parentId: "uuid-root", title: "AI Card A" }],
+      g2,
+    );
+    const nodeAId = turn1Create.tempIdToRealId.tA ?? "";
+    expect(nodeAId).toBeTruthy();
+
+    const turn2Delete = executeGraphOps(
+      turn1Create.state,
+      [{ op: "delete_node", nodeId: nodeAId }],
+      g2,
+    );
+    const undoT2Restore = undoBrainstormTurn(turn2Delete.state, turn2Delete.undoEntry, g2);
+    const nodeAPrimeId = undoT2Restore.restoredNodeIdMap[nodeAId] ?? "";
+    expect(nodeAPrimeId).toBeTruthy();
+    expect(nodeAPrimeId).not.toBe(nodeAId);
+
+    const syncedTurn1Create = remapBrainstormTurnUndoEntry(
+      turn1Create.undoEntry,
+      undoT2Restore.restoredNodeIdMap,
+      undoT2Restore.restoredEdgeIdMap,
+      { postState: undoT2Restore.state },
+    );
+
+    // User manually edits restored A' before Undoing Turn 1
+    const userEditedState: GraphOpsState = {
+      ...undoT2Restore.state,
+      nodes: undoT2Restore.state.nodes.map((n) =>
+        n.id === nodeAPrimeId
+          ? {
+              ...n,
+              title: "User Manually Edited A'",
+              content: "Important human notes",
+              updatedAt: n.updatedAt + 5_000,
+            }
+          : n,
+      ),
+    };
+
+    const undoT1Protected = undoBrainstormTurn(userEditedState, syncedTurn1Create, {
+      ...g2,
+      skipExternallyModified: true,
+    });
+    expect(undoT1Protected.partial).toBe(true);
+    expect(undoT1Protected.skippedModifiedNodeIds).toEqual([nodeAPrimeId]);
+    const survivingAPrime = undoT1Protected.state.nodes.find((n) => n.id === nodeAPrimeId);
+    expect(survivingAPrime?.deletedAt).toBeNull();
+    expect(survivingAPrime?.title).toBe("User Manually Edited A'");
+    expect(survivingAPrime?.content).toBe("Important human notes");
+  });
+
+  it("[v0.6 R3 P1-3] redoBrainstormTurn Step 3b records detached surviving children so re-undoing restores U.parentId === A''", () => {
+    const initial = makeInitialState();
+    const { now, generateId } = makeDeterministicGenerators(220_000);
+
+    // Turn 1 deletes uuid-child (node A)
+    const turn1 = executeGraphOps(initial, [{ op: "delete_node", nodeId: "uuid-child" }], {
+      now,
+      generateId,
+    });
+    expect(turn1.state.nodes.find((n) => n.id === "uuid-child")?.deletedAt).not.toBeNull();
+
+    // Undo Turn 1 -> restores A as fresh UUID A'
+    const undoT1 = undoBrainstormTurn(turn1.state, turn1.undoEntry, { now, generateId });
+    const nodeAPrimeId = undoT1.restoredNodeIdMap["uuid-child"] ?? "";
+    expect(nodeAPrimeId).toBeTruthy();
+
+    // User manually adds child U under restored A' with branch edge A' -> U
+    const userChildU = createNoteNode({
+      id: "uuid-user-u",
+      workspaceId: "ws-1",
+      parentId: nodeAPrimeId,
+      title: "User Child U",
+      content: "Added under A'",
+      createdAt: now(),
+      updatedAt: now(),
+    });
+    const userBranchEdge = createCanvasEdge({
+      id: "edge-aprime-u",
+      workspaceId: "ws-1",
+      sourceNodeId: nodeAPrimeId,
+      targetNodeId: userChildU.id,
+      kind: "branch",
+      label: "手动子节点",
+      createdAt: now(),
+      updatedAt: now(),
+    });
+    const stateWithUserChild: GraphOpsState = {
+      ...undoT1.state,
+      nodes: [...undoT1.state.nodes, userChildU],
+      edges: [...undoT1.state.edges, userBranchEdge],
+    };
+
+    // Redo Turn 1 -> re-deletes A' (detaching U so U.parentId becomes null and edge A' -> U is soft-deleted)
+    const redoT1 = redoBrainstormTurn(stateWithUserChild, undoT1.redoEntry, { now, generateId });
+    expect(redoT1.state.nodes.find((n) => n.id === nodeAPrimeId)?.deletedAt).not.toBeNull();
+    expect(redoT1.state.nodes.find((n) => n.id === userChildU.id)?.parentId).toBeNull();
+    expect(redoT1.state.edges.find((e) => e.id === userBranchEdge.id)?.deletedAt).not.toBeNull();
+    expect(redoT1.undoEntry.previousNodes[userChildU.id]?.parentId).toBe(nodeAPrimeId);
+    expect(redoT1.undoEntry.afterNodes[userChildU.id]?.parentId).toBeNull();
+
+    // Undo Turn 1 again -> restores A'' AND branch edge A'' -> U AND U.parentId === A''!
+    const undoT1Again = undoBrainstormTurn(redoT1.state, redoT1.undoEntry, { now, generateId });
+    const nodeADoublePrimeId = undoT1Again.restoredNodeIdMap[nodeAPrimeId] ?? "";
+    expect(nodeADoublePrimeId).toBeTruthy();
+    expect(nodeADoublePrimeId).not.toBe(nodeAPrimeId);
+
+    const restoredEdgeToU = undoT1Again.state.edges.find(
+      (e) =>
+        e.deletedAt === null &&
+        e.kind === "branch" &&
+        e.sourceNodeId === nodeADoublePrimeId &&
+        e.targetNodeId === userChildU.id,
+    );
+    expect(restoredEdgeToU).toBeDefined();
+    expect(undoT1Again.state.nodes.find((n) => n.id === userChildU.id)?.parentId).toBe(
+      nodeADoublePrimeId,
+    );
+  });
+
+  it("[v0.6 R3 P2-3] aligns target node.parentId with existing active incoming branch edge when skipExternallyModified: false skips restoring a conflicting branch edge", () => {
+    const initial = makeInitialState();
+    const altParent = createNoteNode({
+      id: "uuid-alt-parent",
+      workspaceId: "ws-1",
+      parentId: null,
+      title: "External Parent",
+      createdAt: 1_400,
+      updatedAt: 1_400,
+    });
+    const baseState: GraphOpsState = {
+      ...initial,
+      nodes: [...initial.nodes, altParent],
+    };
+    const { now, generateId } = makeDeterministicGenerators(230_000);
+
+    // Turn 1 reparents uuid-child from uuid-redis to uuid-root
+    const turn1 = executeGraphOps(
+      baseState,
+      [{ op: "reparent_node", nodeId: "uuid-child", newParentId: "uuid-root" }],
+      { now, generateId },
+    );
+    expect(turn1.state.nodes.find((n) => n.id === "uuid-child")?.parentId).toBe("uuid-root");
+
+    // External reparent moves uuid-child to uuid-alt-parent (deletes Turn 1's branch edge and adds alt -> child)
+    const externalEdge = createCanvasEdge({
+      id: "edge-alt-child",
+      workspaceId: "ws-1",
+      sourceNodeId: "uuid-alt-parent",
+      targetNodeId: "uuid-child",
+      kind: "branch",
+      createdAt: now(),
+      updatedAt: now(),
+    });
+    const externallyReparentedState: GraphOpsState = {
+      ...turn1.state,
+      nodes: turn1.state.nodes.map((n) =>
+        n.id === "uuid-child"
+          ? { ...n, parentId: "uuid-alt-parent", updatedAt: n.updatedAt + 2_000 }
+          : n,
+      ),
+      edges: [
+        ...turn1.state.edges.map((e) =>
+          e.deletedAt === null && e.kind === "branch" && e.targetNodeId === "uuid-child"
+            ? { ...e, deletedAt: now(), updatedAt: now() }
+            : e,
+        ),
+        externalEdge,
+      ],
+    };
+
+    // Undo with skipExternallyModified: false -> skips restoring old uuid-redis -> uuid-child edge
+    // because edge-alt-child is active, AND aligns uuid-child.parentId to "uuid-alt-parent"!
+    const forcedUndo = undoBrainstormTurn(externallyReparentedState, turn1.undoEntry, {
+      now,
+      generateId,
+      skipExternallyModified: false,
+    });
+    const activeIncomingAfterUndo = forcedUndo.state.edges.filter(
+      (e) => e.deletedAt === null && e.kind === "branch" && e.targetNodeId === "uuid-child",
+    );
+    expect(activeIncomingAfterUndo).toHaveLength(1);
+    expect(activeIncomingAfterUndo[0]?.sourceNodeId).toBe("uuid-alt-parent");
+    expect(forcedUndo.state.nodes.find((n) => n.id === "uuid-child")?.parentId).toBe(
+      "uuid-alt-parent",
+    );
+
+    // Also verify redoBrainstormTurn with skipExternallyModified: false aligns parentId!
+    const cleanUndo = undoBrainstormTurn(turn1.state, turn1.undoEntry, { now, generateId });
+    const extBeforeRedoEdge = createCanvasEdge({
+      id: "edge-alt-child-redo",
+      workspaceId: "ws-1",
+      sourceNodeId: "uuid-alt-parent",
+      targetNodeId: "uuid-child",
+      kind: "branch",
+      createdAt: now(),
+      updatedAt: now(),
+    });
+    const stateBeforeForcedRedo: GraphOpsState = {
+      ...cleanUndo.state,
+      nodes: cleanUndo.state.nodes.map((n) =>
+        n.id === "uuid-child"
+          ? { ...n, parentId: "uuid-alt-parent", updatedAt: n.updatedAt + 2_000 }
+          : n,
+      ),
+      edges: [
+        ...cleanUndo.state.edges.map((e) =>
+          e.deletedAt === null && e.kind === "branch" && e.targetNodeId === "uuid-child"
+            ? { ...e, deletedAt: now(), updatedAt: now() }
+            : e,
+        ),
+        extBeforeRedoEdge,
+      ],
+    };
+    const forcedRedo = redoBrainstormTurn(stateBeforeForcedRedo, cleanUndo.redoEntry, {
+      now,
+      generateId,
+      skipExternallyModified: false,
+    });
+    const activeIncomingAfterRedo = forcedRedo.state.edges.filter(
+      (e) => e.deletedAt === null && e.kind === "branch" && e.targetNodeId === "uuid-child",
+    );
+    expect(activeIncomingAfterRedo).toHaveLength(1);
+    expect(activeIncomingAfterRedo[0]?.sourceNodeId).toBe("uuid-alt-parent");
+    expect(forcedRedo.state.nodes.find((n) => n.id === "uuid-child")?.parentId).toBe(
+      "uuid-alt-parent",
     );
   });
 });

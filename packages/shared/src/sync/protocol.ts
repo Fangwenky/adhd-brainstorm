@@ -550,6 +550,79 @@ function hasForbiddenObjectKeysDeep(value: unknown, depth = 0, maxDepth = 8): bo
   return false;
 }
 
+/**
+ * Audits a `chat_messages` sync record for plaintext secrets, enabling `allowTableCellKeys: true`
+ * STRICTLY for `ops_json` and `applied_summary_json` while keeping default strict secret checks
+ * (`allowTableCellKeys: false`) on every other field (including any top-level `table`, `config_json`, etc.).
+ */
+export function containsPlaintextSecretInChatMessageRecord(record: unknown): boolean {
+  if (!isPlainRecord(record)) {
+    return containsPlaintextSecretField(record);
+  }
+
+  const opsKey = "ops_json" in record ? "ops_json" : "opsJson" in record ? "opsJson" : null;
+  const summaryKey =
+    "applied_summary_json" in record
+      ? "applied_summary_json"
+      : "appliedSummaryJson" in record
+        ? "appliedSummaryJson"
+        : null;
+
+  const rest: Record<string, unknown> = {};
+  for (const [key, val] of Object.entries(record)) {
+    if (key === opsKey || key === summaryKey) {
+      continue;
+    }
+    rest[key] = val;
+  }
+
+  if (containsPlaintextSecretField(rest)) {
+    return true;
+  }
+
+  if (opsKey !== null) {
+    const rawOps = record[opsKey];
+    if (rawOps !== undefined && rawOps !== null) {
+      if (
+        typeof rawOps !== "string" ||
+        exceedsUtf8ByteCap(rawOps, CHAT_MESSAGE_BOUNDS.maxOpsJsonBytes)
+      ) {
+        return true;
+      }
+      try {
+        const parsedOps: unknown = JSON.parse(rawOps);
+        if (containsPlaintextSecretField(parsedOps, { allowTableCellKeys: true })) {
+          return true;
+        }
+      } catch {
+        return true;
+      }
+    }
+  }
+
+  if (summaryKey !== null) {
+    const rawSummary = record[summaryKey];
+    if (rawSummary !== undefined && rawSummary !== null) {
+      if (
+        typeof rawSummary !== "string" ||
+        exceedsUtf8ByteCap(rawSummary, CHAT_MESSAGE_BOUNDS.maxAppliedSummaryJsonBytes)
+      ) {
+        return true;
+      }
+      try {
+        const parsedSummary: unknown = JSON.parse(rawSummary);
+        if (containsPlaintextSecretField(parsedSummary, { allowTableCellKeys: true })) {
+          return true;
+        }
+      } catch {
+        return true;
+      }
+    }
+  }
+
+  return false;
+}
+
 export function isValidChatMessageSyncPayload(record: unknown, isTombstone = false): boolean {
   if (!isPlainRecord(record)) {
     return false;
@@ -600,7 +673,8 @@ export function isValidChatMessageSyncPayload(record: unknown, isTombstone = fal
   }
 
   // Enforce UTF-8 byte caps BEFORE JSON.parse / containsPlaintextSecretField to prevent CPU DoS.
-  const rawOps = "ops_json" in record ? record.ops_json : record.opsJson;
+  const opsKey = "ops_json" in record ? "ops_json" : "opsJson" in record ? "opsJson" : null;
+  const rawOps = opsKey !== null ? record[opsKey] : undefined;
   let parsedOps: unknown;
   if (rawOps !== undefined && rawOps !== null) {
     if (typeof rawOps !== "string") {
@@ -659,8 +733,13 @@ export function isValidChatMessageSyncPayload(record: unknown, isTombstone = fal
     }
   }
 
-  const rawAppliedSummary =
-    "applied_summary_json" in record ? record.applied_summary_json : record.appliedSummaryJson;
+  const summaryKey =
+    "applied_summary_json" in record
+      ? "applied_summary_json"
+      : "appliedSummaryJson" in record
+        ? "appliedSummaryJson"
+        : null;
+  const rawAppliedSummary = summaryKey !== null ? record[summaryKey] : undefined;
   let parsedSummary: unknown;
   if (rawAppliedSummary !== undefined && rawAppliedSummary !== null) {
     if (typeof rawAppliedSummary !== "string") {
@@ -682,10 +761,20 @@ export function isValidChatMessageSyncPayload(record: unknown, isTombstone = fal
     }
   }
 
+  const recordWithoutOpsAndSummary: Record<string, unknown> = {};
+  for (const [key, val] of Object.entries(record)) {
+    if (key === opsKey || key === summaryKey) {
+      continue;
+    }
+    recordWithoutOpsAndSummary[key] = val;
+  }
+
   if (
-    containsPlaintextSecretField(record) ||
-    (parsedOps !== undefined && containsPlaintextSecretField(parsedOps)) ||
-    (parsedSummary !== undefined && containsPlaintextSecretField(parsedSummary))
+    containsPlaintextSecretField(recordWithoutOpsAndSummary) ||
+    (parsedOps !== undefined &&
+      containsPlaintextSecretField(parsedOps, { allowTableCellKeys: true })) ||
+    (parsedSummary !== undefined &&
+      containsPlaintextSecretField(parsedSummary, { allowTableCellKeys: true }))
   ) {
     return false;
   }

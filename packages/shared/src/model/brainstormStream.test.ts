@@ -13,6 +13,7 @@ import {
   MAX_TIMELINE_ITEM_TITLE_CHARS,
   MAX_TIMELINE_ITEMS_PER_OP,
   parseBrainstormStream,
+  sanitizeAiTableData,
   validateAndNormalizeGraphOp,
 } from "./brainstormStream.js";
 
@@ -536,5 +537,48 @@ describe("Brainstorm cross-model single-stream protocol & parser", () => {
       maxCreatedPerTurn: Number.POSITIVE_INFINITY,
     });
     expect(nanOptSnap.ops).toHaveLength(MAX_OPS_PER_TURN);
+  });
+
+  it("[v0.6 R3 P2-2] sanitizeAiTableData explicitly projects only known TableColumn fields and drops unknown extra properties", () => {
+    const rawWithExtras = {
+      columns: [
+        {
+          id: "token",
+          label: "Token 类型",
+          align: "center",
+          width: 180,
+          extraUnknown: "should-be-dropped",
+          metadata: { leaked: true },
+        },
+        {
+          id: "desc",
+          label: "说明",
+          unknownFlag: 42,
+        },
+      ],
+      rows: [
+        {
+          id: "row-1",
+          cells: { token: "JWT", desc: "无状态令牌" },
+        },
+      ],
+    };
+
+    const sanitized = sanitizeAiTableData(rawWithExtras);
+    expect(sanitized).not.toBeNull();
+    expect(sanitized?.columns).toEqual([
+      { id: "col-1", label: "Token 类型", align: "center", width: 180 },
+      { id: "col-2", label: "说明" },
+    ]);
+    expect(Object.keys(sanitized?.columns[0] ?? {}).sort()).toEqual([
+      "align",
+      "id",
+      "label",
+      "width",
+    ]);
+    expect(Object.keys(sanitized?.columns[1] ?? {}).sort()).toEqual(["id", "label"]);
+    expect(sanitized?.rows).toEqual([
+      { id: "row-1", cells: { "col-1": "JWT", "col-2": "无状态令牌" } },
+    ]);
   });
 });

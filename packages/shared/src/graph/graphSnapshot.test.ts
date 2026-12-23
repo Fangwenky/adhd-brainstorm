@@ -415,4 +415,61 @@ describe("Budgeted short-alias canvas snapshot serializer", () => {
     expect(nanSnap.promptText.length).toBeLessThanOrEqual(DEFAULT_GRAPH_SNAPSHOT_MAX_CHARS);
     expect(nanSnap.promptText).toContain("[N4|note|@ref]");
   });
+
+  it("[v0.6 R3 P2-1] normalizes non-finite createdAt values for deterministic alias sorting regardless of input order", () => {
+    const validEarly = createNoteNode({
+      id: "uuid-valid-1",
+      workspaceId: "ws-1",
+      title: "Valid Early",
+      createdAt: 1_000,
+      updatedAt: 1_000,
+    });
+    const validLate = createNoteNode({
+      id: "uuid-valid-2",
+      workspaceId: "ws-1",
+      title: "Valid Late",
+      createdAt: 2_000,
+      updatedAt: 2_000,
+    });
+    const nanNodeB = createNoteNode({
+      id: "uuid-malformed-b",
+      workspaceId: "ws-1",
+      title: "Malformed NaN B",
+      createdAt: Number.NaN,
+      updatedAt: 1_500,
+    });
+    const infNodeA = createNoteNode({
+      id: "uuid-malformed-a",
+      workspaceId: "ws-1",
+      title: "Malformed Inf A",
+      createdAt: Number.POSITIVE_INFINITY,
+      updatedAt: 1_500,
+    });
+    const negInfNodeC = createNoteNode({
+      id: "uuid-malformed-c",
+      workspaceId: "ws-1",
+      title: "Malformed -Inf C",
+      createdAt: Number.NEGATIVE_INFINITY,
+      updatedAt: 1_500,
+    });
+
+    const snap1 = serializeWorkspaceGraphForAi(
+      [nanNodeB, validLate, negInfNodeC, validEarly, infNodeA],
+      [],
+    );
+    const snap2 = serializeWorkspaceGraphForAi(
+      [infNodeA, negInfNodeC, validEarly, nanNodeB, validLate],
+      [],
+    );
+
+    const expectedAliases = {
+      N1: "uuid-valid-1",
+      N2: "uuid-valid-2",
+      N3: "uuid-malformed-a",
+      N4: "uuid-malformed-b",
+      N5: "uuid-malformed-c",
+    };
+    expect(snap1.aliasToRealId).toEqual(expectedAliases);
+    expect(snap2.aliasToRealId).toEqual(expectedAliases);
+  });
 });

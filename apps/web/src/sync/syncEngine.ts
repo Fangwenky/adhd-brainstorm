@@ -1,5 +1,6 @@
 import {
   containsPlaintextSecretField,
+  containsPlaintextSecretInChatMessageRecord,
   DEFAULT_SYNC_PULL_LIMIT,
   isCloudSafeProviderProfilePayload,
   isSyncPullResponse,
@@ -1244,7 +1245,7 @@ export class SyncEngine {
           }
           if (
             entry.entity === "chat_messages" &&
-            (containsPlaintextSecretField(entry.record) ||
+            (containsPlaintextSecretInChatMessageRecord(entry.record) ||
               !isValidChatMessageSyncPayload(entry.record, entry.deletedAt !== null))
           ) {
             continue;

@@ -184,11 +184,31 @@ const ALLOWED_TABLE_ROW_KEYS: ReadonlySet<string> = new Set(["id", "cells"]);
 
 const MAX_AUDITABLE_JSON_STRING_CHARS = 64 * 1024;
 
-function isLegitimateTableDataShape(value: unknown): value is {
-  columns: Array<Record<string, unknown>>;
-  rows: Array<Record<string, unknown>>;
-  caption?: unknown;
-} {
+export interface ContainsPlaintextSecretFieldOptions {
+  readonly maxDepth?: number;
+  /**
+   * Explicitly opts in to exempting declared `table.rows[*].cells` column-ID keys inside strictly
+   * validated primitive `TableData` objects. Defaults to `false` and MUST ONLY be enabled when
+   * auditing `chat_messages` `ops_json` / `applied_summary_json` payloads.
+   */
+  readonly allowTableCellKeys?: boolean;
+}
+
+interface StrictPrimitiveTableData {
+  readonly columns: ReadonlyArray<{
+    readonly id: string;
+    readonly label: string;
+    readonly align?: string;
+    readonly width?: number;
+  }>;
+  readonly rows: ReadonlyArray<{
+    readonly id: string;
+    readonly cells: Readonly<Record<string, string>>;
+  }>;
+  readonly caption?: string;
+}
+
+function isStrictPrimitiveTableData(value: unknown): value is StrictPrimitiveTableData {
   if (!isPlainRecord(value)) {
     return false;
   }
@@ -203,26 +223,93 @@ function isLegitimateTableDataShape(value: unknown): value is {
   if (value.caption !== undefined && typeof value.caption !== "string") {
     return false;
   }
+
+  for (const col of value.columns) {
+    if (!isPlainRecord(col)) {
+      return false;
+    }
+    for (const colKey of Object.keys(col)) {
+      if (!ALLOWED_TABLE_COLUMN_KEYS.has(colKey)) {
+        return false;
+      }
+    }
+    if (
+      typeof col.id !== "string" ||
+      col.id.length === 0 ||
+      FORBIDDEN_PROTOTYPE_KEYS.has(col.id) ||
+      typeof col.label !== "string"
+    ) {
+      return false;
+    }
+    if (col.align !== undefined && typeof col.align !== "string") {
+      return false;
+    }
+    if (col.width !== undefined && !isFiniteNumber(col.width)) {
+      return false;
+    }
+  }
+
+  for (const row of value.rows) {
+    if (!isPlainRecord(row)) {
+      return false;
+    }
+    for (const rowKey of Object.keys(row)) {
+      if (!ALLOWED_TABLE_ROW_KEYS.has(rowKey)) {
+        return false;
+      }
+    }
+    if (typeof row.id !== "string" || !isPlainRecord(row.cells)) {
+      return false;
+    }
+    for (const [cellKey, cellVal] of Object.entries(row.cells)) {
+      if (FORBIDDEN_PROTOTYPE_KEYS.has(cellKey) || typeof cellVal !== "string") {
+        return false;
+      }
+    }
+  }
+
   return true;
 }
 
 /**
  * Recursively detects any plaintext secret fields in an object or JSON string field
- * (such as `config_json`). Explicitly permits `encryptedSecret` / `encrypted_secret`,
- * and safely exempts declared `table.rows[*].cells` column-ID keys inside valid `TableData`
- * structures while still auditing non-cell keys and real plaintext API key values.
+ * (such as `config_json`). Explicitly permits `encryptedSecret` / `encrypted_secret`.
+ *
+ * When `options.allowTableCellKeys` is explicitly set to `true` (ONLY for `chat_messages`'s
+ * `ops_json` / `applied_summary_json`), safely exempts declared `table.rows[*].cells` column-ID
+ * keys inside strictly validated primitive `TableData` structures while failing closed on depth
+ * limits, non-primitive/malformed table shapes, undeclared secret keys, and real plaintext API keys.
  */
-export function containsPlaintextSecretField(value: unknown, maxDepth = 8): boolean {
+export function containsPlaintextSecretField(
+  value: unknown,
+  maxDepthOrOptions: number | ContainsPlaintextSecretFieldOptions = 8,
+): boolean {
+  const maxDepth =
+    typeof maxDepthOrOptions === "number" ? maxDepthOrOptions : (maxDepthOrOptions.maxDepth ?? 8);
+  const allowTableCellKeys =
+    typeof maxDepthOrOptions === "number" ? false : (maxDepthOrOptions.allowTableCellKeys ?? false);
+
   const seen = new Set<unknown>();
 
-  const inspectTableData = (
-    table: {
-      columns: Array<Record<string, unknown>>;
-      rows: Array<Record<string, unknown>>;
-      caption?: unknown;
-    },
-    depth: number,
-  ): boolean => {
+  const inspectTableData = (table: unknown, tableDepth: number): boolean => {
+    // Fail-closed at entry on depth overflow.
+    if (tableDepth > maxDepth) {
+      return true;
+    }
+    // If ANY column, row, or cell violates strict primitive TableData shape, bail out and run
+    // full recursive `inspect` with ZERO table exemptions.
+    if (!isStrictPrimitiveTableData(table)) {
+      return inspect(table, tableDepth, false);
+    }
+    // Enforce the same maxDepth ceiling across table's internal levels (`columns`/`rows` at +1,
+    // column/row objects at +2, `row.cells` at +3).
+    if (
+      tableDepth + 1 > maxDepth ||
+      (table.columns.length > 0 && tableDepth + 2 > maxDepth) ||
+      (table.rows.length > 0 && tableDepth + 3 > maxDepth)
+    ) {
+      return true;
+    }
     if (seen.has(table)) {
       return false;
     }
@@ -234,66 +321,26 @@ export function containsPlaintextSecretField(value: unknown, maxDepth = 8): bool
 
     const declaredColumnIds = new Set<string>();
     for (const col of table.columns) {
-      if (!isPlainRecord(col)) {
-        if (inspect(col, depth + 1)) {
-          return true;
-        }
-        continue;
-      }
-      for (const [colKey, colVal] of Object.entries(col)) {
-        if (isForbiddenSecretKey(colKey)) {
-          return true;
-        }
-        if (!ALLOWED_TABLE_COLUMN_KEYS.has(colKey)) {
-          if (inspect(colVal, depth + 1)) {
-            return true;
-          }
-        } else if (typeof colVal === "string" && PLAINTEXT_SECRET_VALUE_PATTERN.test(colVal)) {
-          return true;
-        }
-      }
       if (
-        typeof col.id === "string" &&
-        col.id.length > 0 &&
-        !FORBIDDEN_PROTOTYPE_KEYS.has(col.id)
+        PLAINTEXT_SECRET_VALUE_PATTERN.test(col.id) ||
+        PLAINTEXT_SECRET_VALUE_PATTERN.test(col.label) ||
+        (typeof col.align === "string" && PLAINTEXT_SECRET_VALUE_PATTERN.test(col.align))
       ) {
-        declaredColumnIds.add(col.id);
+        return true;
       }
+      declaredColumnIds.add(col.id);
     }
 
     for (const row of table.rows) {
-      if (!isPlainRecord(row)) {
-        if (inspect(row, depth + 1)) {
-          return true;
-        }
-        continue;
+      if (PLAINTEXT_SECRET_VALUE_PATTERN.test(row.id)) {
+        return true;
       }
-      for (const [rowKey, rowVal] of Object.entries(row)) {
-        if (isForbiddenSecretKey(rowKey)) {
+      for (const [cellKey, cellVal] of Object.entries(row.cells)) {
+        // Only exempt keys that correspond to declared columns; orphan/extra keys are still checked.
+        if (!declaredColumnIds.has(cellKey) && isForbiddenSecretKey(cellKey)) {
           return true;
         }
-        if (rowKey === "cells" && isPlainRecord(rowVal)) {
-          for (const [cellKey, cellVal] of Object.entries(rowVal)) {
-            if (FORBIDDEN_PROTOTYPE_KEYS.has(cellKey)) {
-              return true;
-            }
-            // Only exempt keys that correspond to declared columns; orphan/extra keys are still checked.
-            if (!declaredColumnIds.has(cellKey) && isForbiddenSecretKey(cellKey)) {
-              return true;
-            }
-            if (typeof cellVal === "string") {
-              if (PLAINTEXT_SECRET_VALUE_PATTERN.test(cellVal)) {
-                return true;
-              }
-            } else if (inspect(cellVal, depth + 1)) {
-              return true;
-            }
-          }
-        } else if (!ALLOWED_TABLE_ROW_KEYS.has(rowKey)) {
-          if (inspect(rowVal, depth + 1)) {
-            return true;
-          }
-        } else if (inspect(rowVal, depth + 1)) {
+        if (PLAINTEXT_SECRET_VALUE_PATTERN.test(cellVal)) {
           return true;
         }
       }
@@ -302,7 +349,7 @@ export function containsPlaintextSecretField(value: unknown, maxDepth = 8): bool
     return false;
   };
 
-  const inspect = (current: unknown, depth: number): boolean => {
+  const inspect = (current: unknown, depth: number, canUseTableExemption: boolean): boolean => {
     if (current === null || current === undefined) {
       return false;
     }
@@ -320,7 +367,7 @@ export function containsPlaintextSecretField(value: unknown, maxDepth = 8): bool
 
     if (Array.isArray(current)) {
       for (const item of current) {
-        if (inspect(item, depth + 1)) {
+        if (inspect(item, depth + 1, canUseTableExemption)) {
           return true;
         }
       }
@@ -331,8 +378,8 @@ export function containsPlaintextSecretField(value: unknown, maxDepth = 8): bool
       if (isForbiddenSecretKey(key)) {
         return true;
       }
-      if (key === "table" && isLegitimateTableDataShape(fieldValue)) {
-        if (inspectTableData(fieldValue, depth)) {
+      if (key === "table" && canUseTableExemption) {
+        if (inspectTableData(fieldValue, depth + 1)) {
           return true;
         }
         continue;
@@ -349,23 +396,26 @@ export function containsPlaintextSecretField(value: unknown, maxDepth = 8): bool
         if (fieldValue.length > MAX_AUDITABLE_JSON_STRING_CHARS) {
           return true;
         }
+        // NEVER allow table cell-key exemptions inside config_json, settings_json, or referenced_node_ids_json.
+        const nestedCanUseTableExemption =
+          canUseTableExemption && (key === "ops_json" || key === "applied_summary_json");
         try {
           const parsed: unknown = JSON.parse(fieldValue);
-          if (inspect(parsed, depth + 1)) {
+          if (inspect(parsed, depth + 1, nestedCanUseTableExemption)) {
             return true;
           }
         } catch {
           // Malformed JSON is caught separately by schema validation.
         }
       }
-      if (inspect(fieldValue, depth + 1)) {
+      if (inspect(fieldValue, depth + 1, canUseTableExemption)) {
         return true;
       }
     }
     return false;
   };
 
-  return inspect(value, 0);
+  return inspect(value, 0, allowTableCellKeys);
 }
 
 export function isAdapterKind(value: unknown): value is AdapterKind {

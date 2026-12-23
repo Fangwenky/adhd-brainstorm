@@ -107,14 +107,16 @@ export interface BrainstormTurnUndoEntry {
   readonly deletedNodes: readonly CanvasNode[];
   /** Pre-turn snapshots of pre-existing edges soft-deleted during this turn. */
   readonly deletedEdges: readonly CanvasEdge[];
+}
+
+export interface RemapBrainstormTurnUndoEntryOptions {
   /**
-   * Optional node IDs whose UUIDs or parent references were remapped via
-   * `remapBrainstormTurnUndoEntry` after an intermediate turn's undo/redo, so
-   * `skipExternallyModified` does not falsely skip freshly re-allocated nodes.
+   * Optional post-operation state from an intermediate `undoBrainstormTurn` or `redoBrainstormTurn`.
+   * When provided, syncs expected baseline `updatedAt` timestamps on matching nodes and edges
+   * (both newly remapped and in-place restored/re-applied items) without relaxing external-edit
+   * protection for any subsequent manual edits.
    */
-  readonly remappedNodeIds?: readonly string[];
-  /** Optional edge IDs remapped via `remapBrainstormTurnUndoEntry`. */
-  readonly remappedEdgeIds?: readonly string[];
+  readonly postState?: GraphOpsState;
 }
 
 export interface ExecuteGraphOpsOptions {
@@ -1655,32 +1657,79 @@ function hasActiveDuplicateEdge(
   );
 }
 
-function hasActiveIncomingBranchEdge(edges: readonly CanvasEdge[], targetNodeId: string): boolean {
-  return edges.some(
+function findActiveIncomingBranchEdge(
+  edges: readonly CanvasEdge[],
+  targetNodeId: string,
+): CanvasEdge | undefined {
+  return edges.find(
     (e) => e.deletedAt === null && e.kind === "branch" && e.targetNodeId === targetNodeId,
   );
 }
 
-function remapNodeIdsWithTracking(
+function deepEqualNormalized(a: unknown, b: unknown): boolean {
+  if (Object.is(a, b)) {
+    return true;
+  }
+  if (typeof a !== typeof b || a === null || b === null || typeof a !== "object") {
+    return false;
+  }
+  if (Array.isArray(a) || Array.isArray(b)) {
+    if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) {
+      return false;
+    }
+    for (let i = 0; i < a.length; i += 1) {
+      if (!deepEqualNormalized(a[i], b[i])) {
+        return false;
+      }
+    }
+    return true;
+  }
+  const aRec = a as Record<string, unknown>;
+  const bRec = b as Record<string, unknown>;
+  const aKeys = Object.keys(aRec).filter((k) => aRec[k] !== undefined);
+  const bKeys = Object.keys(bRec).filter((k) => bRec[k] !== undefined);
+  if (aKeys.length !== bKeys.length) {
+    return false;
+  }
+  for (const key of aKeys) {
+    if (!Object.hasOwn(bRec, key) || !deepEqualNormalized(aRec[key], bRec[key])) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function nodesMatchIgnoringUpdatedAt(expected: CanvasNode, actual: CanvasNode): boolean {
+  if (actual.deletedAt !== null || expected.deletedAt !== null) {
+    return false;
+  }
+  return deepEqualNormalized({ ...expected, updatedAt: 0 }, { ...actual, updatedAt: 0 });
+}
+
+function edgesMatchIgnoringUpdatedAt(expected: CanvasEdge, actual: CanvasEdge): boolean {
+  if (actual.deletedAt !== null || expected.deletedAt !== null) {
+    return false;
+  }
+  return deepEqualNormalized({ ...expected, updatedAt: 0 }, { ...actual, updatedAt: 0 });
+}
+
+function remapNodeIds(
   node: CanvasNode,
   nodeIdMap: Readonly<Record<string, string>>,
-  trackedRemappedNodes: Set<string>,
+  postActiveNodeById: ReadonlyMap<string, CanvasNode> | null,
 ): CanvasNode {
   const cloned = cloneNode(node);
-  let changed = false;
 
   if (Object.hasOwn(nodeIdMap, cloned.id)) {
     const mapped = nodeIdMap[cloned.id];
     if (mapped && mapped !== cloned.id) {
       cloned.id = mapped;
-      changed = true;
     }
   }
   if (cloned.parentId !== null && Object.hasOwn(nodeIdMap, cloned.parentId)) {
     const mapped = nodeIdMap[cloned.parentId];
     if (mapped && mapped !== cloned.parentId) {
       cloned.parentId = mapped;
-      changed = true;
     }
   }
   if (
@@ -1694,85 +1743,98 @@ function remapNodeIdsWithTracking(
         ...cloned.sourceSelection,
         sourceNodeId: mapped,
       };
-      changed = true;
     }
   }
 
-  if (changed) {
-    trackedRemappedNodes.add(cloned.id);
+  if (postActiveNodeById) {
+    const postNode = postActiveNodeById.get(cloned.id);
+    if (
+      postNode &&
+      postNode.updatedAt > cloned.updatedAt &&
+      nodesMatchIgnoringUpdatedAt(cloned, postNode)
+    ) {
+      cloned.updatedAt = postNode.updatedAt;
+    }
   }
   return cloned;
 }
 
-function remapEdgeIdsWithTracking(
+function remapEdgeIds(
   edge: CanvasEdge,
   nodeIdMap: Readonly<Record<string, string>>,
   edgeIdMap: Readonly<Record<string, string>>,
-  trackedRemappedEdges: Set<string>,
+  postActiveEdgeById: ReadonlyMap<string, CanvasEdge> | null,
 ): CanvasEdge {
   const cloned = cloneEdge(edge);
-  let changed = false;
 
   if (Object.hasOwn(edgeIdMap, cloned.id)) {
     const mapped = edgeIdMap[cloned.id];
     if (mapped && mapped !== cloned.id) {
       cloned.id = mapped;
-      changed = true;
     }
   }
   if (Object.hasOwn(nodeIdMap, cloned.sourceNodeId)) {
     const mapped = nodeIdMap[cloned.sourceNodeId];
     if (mapped && mapped !== cloned.sourceNodeId) {
       cloned.sourceNodeId = mapped;
-      changed = true;
     }
   }
   if (Object.hasOwn(nodeIdMap, cloned.targetNodeId)) {
     const mapped = nodeIdMap[cloned.targetNodeId];
     if (mapped && mapped !== cloned.targetNodeId) {
       cloned.targetNodeId = mapped;
-      changed = true;
     }
   }
 
-  if (changed) {
-    trackedRemappedEdges.add(cloned.id);
+  if (postActiveEdgeById) {
+    const postEdge = postActiveEdgeById.get(cloned.id);
+    if (
+      postEdge &&
+      postEdge.updatedAt > cloned.updatedAt &&
+      edgesMatchIgnoringUpdatedAt(cloned, postEdge)
+    ) {
+      cloned.updatedAt = postEdge.updatedAt;
+    }
   }
   return cloned;
 }
 
 /**
- * Pure helper that propagates newly allocated tombstone-safe node/edge UUIDs produced by an
- * intermediate `undoBrainstormTurn` or `redoBrainstormTurn` across any other
- * `BrainstormTurnUndoEntry` on the same undo/redo stack.
+ * Pure helper that propagates newly allocated tombstone-safe node/edge UUIDs (and optional
+ * post-operation baseline timestamps via `options.postState`) produced by an intermediate
+ * `undoBrainstormTurn` or `redoBrainstormTurn` across any other `BrainstormTurnUndoEntry` on the
+ * same undo/redo stack.
  */
 export function remapBrainstormTurnUndoEntry(
   entry: BrainstormTurnUndoEntry,
   nodeIdMap: Readonly<Record<string, string>>,
   edgeIdMap: Readonly<Record<string, string>> = {},
+  options: RemapBrainstormTurnUndoEntryOptions = {},
 ): BrainstormTurnUndoEntry {
   const mapNodeId = (id: string): string =>
     Object.hasOwn(nodeIdMap, id) ? (nodeIdMap[id] ?? id) : id;
   const mapEdgeId = (id: string): string =>
     Object.hasOwn(edgeIdMap, id) ? (edgeIdMap[id] ?? id) : id;
 
-  const remappedNodeSet = new Set<string>((entry.remappedNodeIds ?? []).map((id) => mapNodeId(id)));
-  const remappedEdgeSet = new Set<string>((entry.remappedEdgeIds ?? []).map((id) => mapEdgeId(id)));
+  let postActiveNodeById: Map<string, CanvasNode> | null = null;
+  let postActiveEdgeById: Map<string, CanvasEdge> | null = null;
+  if (options.postState) {
+    postActiveNodeById = new Map<string, CanvasNode>();
+    for (const node of options.postState.nodes) {
+      if (node.deletedAt === null) {
+        postActiveNodeById.set(node.id, node);
+      }
+    }
+    postActiveEdgeById = new Map<string, CanvasEdge>();
+    for (const edge of options.postState.edges) {
+      if (edge.deletedAt === null) {
+        postActiveEdgeById.set(edge.id, edge);
+      }
+    }
+  }
 
-  const createdNodeIds = entry.createdNodeIds.map((id) => {
-    const mapped = mapNodeId(id);
-    if (mapped !== id) {
-      remappedNodeSet.add(mapped);
-    }
-    return mapped;
-  });
-  const createdEdgeIds = entry.createdEdgeIds.map((id) => {
-    const mapped = mapEdgeId(id);
-    if (mapped !== id) {
-      remappedEdgeSet.add(mapped);
-    }
-    return mapped;
-  });
+  const createdNodeIds = entry.createdNodeIds.map((id) => mapNodeId(id));
+  const createdEdgeIds = entry.createdEdgeIds.map((id) => mapEdgeId(id));
 
   const remapNodeRecord = (
     record: Readonly<Record<string, CanvasNode>>,
@@ -1780,11 +1842,7 @@ export function remapBrainstormTurnUndoEntry(
     const out: Record<string, CanvasNode> = {};
     for (const [key, node] of Object.entries(record)) {
       const mappedKey = mapNodeId(key);
-      const remappedNode = remapNodeIdsWithTracking(node, nodeIdMap, remappedNodeSet);
-      if (mappedKey !== key) {
-        remappedNodeSet.add(mappedKey);
-      }
-      out[mappedKey] = remappedNode;
+      out[mappedKey] = remapNodeIds(node, nodeIdMap, postActiveNodeById);
     }
     return out;
   };
@@ -1795,11 +1853,7 @@ export function remapBrainstormTurnUndoEntry(
     const out: Record<string, CanvasEdge> = {};
     for (const [key, edge] of Object.entries(record)) {
       const mappedKey = mapEdgeId(key);
-      const remappedEdge = remapEdgeIdsWithTracking(edge, nodeIdMap, edgeIdMap, remappedEdgeSet);
-      if (mappedKey !== key) {
-        remappedEdgeSet.add(mappedKey);
-      }
-      out[mappedKey] = remappedEdge;
+      out[mappedKey] = remapEdgeIds(edge, nodeIdMap, edgeIdMap, postActiveEdgeById);
     }
     return out;
   };
@@ -1814,14 +1868,10 @@ export function remapBrainstormTurnUndoEntry(
     afterNodes: remapNodeRecord(entry.afterNodes),
     previousEdges: remapEdgeRecord(entry.previousEdges),
     afterEdges: remapEdgeRecord(entry.afterEdges),
-    deletedNodes: entry.deletedNodes.map((n) =>
-      remapNodeIdsWithTracking(n, nodeIdMap, remappedNodeSet),
-    ),
+    deletedNodes: entry.deletedNodes.map((n) => remapNodeIds(n, nodeIdMap, postActiveNodeById)),
     deletedEdges: entry.deletedEdges.map((e) =>
-      remapEdgeIdsWithTracking(e, nodeIdMap, edgeIdMap, remappedEdgeSet),
+      remapEdgeIds(e, nodeIdMap, edgeIdMap, postActiveEdgeById),
     ),
-    ...(remappedNodeSet.size > 0 ? { remappedNodeIds: Array.from(remappedNodeSet) } : {}),
-    ...(remappedEdgeSet.size > 0 ? { remappedEdgeIds: Array.from(remappedEdgeSet) } : {}),
   };
 }
 
@@ -1845,9 +1895,6 @@ export function undoBrainstormTurn(
   const generateId = options.generateId ?? defaultGenerateId;
   const skipExternallyModified = options.skipExternallyModified ?? true;
   const ts = now();
-
-  const remappedNodeSet = new Set<string>(entry.remappedNodeIds ?? []);
-  const remappedEdgeSet = new Set<string>(entry.remappedEdgeIds ?? []);
 
   const nextNodes = state.nodes.map(cloneNode);
   const nextEdges = state.edges.map(cloneEdge);
@@ -1887,11 +1934,7 @@ export function undoBrainstormTurn(
         continue;
       }
       const expectedAfter = entry.createdNodesSnapshot[createdId];
-      if (
-        expectedAfter !== undefined &&
-        !remappedNodeSet.has(createdId) &&
-        current.updatedAt > expectedAfter.updatedAt
-      ) {
+      if (expectedAfter !== undefined && current.updatedAt > expectedAfter.updatedAt) {
         markSkippedNode(createdId);
       }
     }
@@ -1905,11 +1948,7 @@ export function undoBrainstormTurn(
         continue;
       }
       const expectedAfter = entry.afterNodes[nodeId];
-      if (
-        expectedAfter !== undefined &&
-        !remappedNodeSet.has(nodeId) &&
-        current.updatedAt > expectedAfter.updatedAt
-      ) {
+      if (expectedAfter !== undefined && current.updatedAt > expectedAfter.updatedAt) {
         markSkippedNode(nodeId);
       }
     }
@@ -2038,7 +2077,6 @@ export function undoBrainstormTurn(
     if (
       skipExternallyModified &&
       expectedAfterEdge !== undefined &&
-      !remappedEdgeSet.has(edgeId) &&
       current.updatedAt > expectedAfterEdge.updatedAt
     ) {
       continue;
@@ -2185,7 +2223,34 @@ export function undoBrainstormTurn(
     if (oldEdge.kind === "branch") {
       // Never restore an old conflicting incoming branch edge onto a skipped externally modified node
       // or onto a node that already has an active incoming branch edge.
-      if (skippedNodeSet.has(mappedTgt) || hasActiveIncomingBranchEdge(nextEdges, mappedTgt)) {
+      if (skippedNodeSet.has(mappedTgt)) {
+        continue;
+      }
+      const existingIncomingBranch = findActiveIncomingBranchEdge(nextEdges, mappedTgt);
+      if (existingIncomingBranch) {
+        const tgtIdx = nodeIdxById.get(mappedTgt);
+        const tgtNode = tgtIdx !== undefined ? nextNodes[tgtIdx] : undefined;
+        if (
+          tgtIdx !== undefined &&
+          tgtNode &&
+          tgtNode.deletedAt === null &&
+          tgtNode.parentId !== existingIncomingBranch.sourceNodeId
+        ) {
+          const aligned: CanvasNode = {
+            ...tgtNode,
+            parentId: existingIncomingBranch.sourceNodeId,
+            ...(tgtNode.sourceSelection !== undefined &&
+            tgtNode.sourceSelection !== null &&
+            tgtNode.sourceSelection.sourceNodeId !== existingIncomingBranch.sourceNodeId
+              ? { sourceSelection: null }
+              : {}),
+            updatedAt: nextMonotonicTimestamp(ts, tgtNode.updatedAt),
+          } as CanvasNode;
+          nextNodes[tgtIdx] = aligned;
+          if (Object.hasOwn(restoredPreviousNodes, aligned.id)) {
+            restoredPreviousNodes[aligned.id] = cloneNode(aligned);
+          }
+        }
         continue;
       }
       // Enforce DAG acyclicity before restoring any branch edge.
@@ -2329,9 +2394,6 @@ export function redoBrainstormTurn(
   const skipExternallyModified = options.skipExternallyModified ?? true;
   const ts = now();
 
-  const remappedNodeSet = new Set<string>(redoEntry.remappedNodeIds ?? []);
-  const remappedEdgeSet = new Set<string>(redoEntry.remappedEdgeIds ?? []);
-
   const nextNodes = state.nodes.map(cloneNode);
   const nextEdges = state.edges.map(cloneEdge);
   const nodeIdxById = new Map<string, number>();
@@ -2420,7 +2482,6 @@ export function redoBrainstormTurn(
     if (
       skipExternallyModified &&
       expectedBefore !== undefined &&
-      !remappedNodeSet.has(nodeId) &&
       current.updatedAt > expectedBefore.updatedAt
     ) {
       markSkippedNode(nodeId);
@@ -2467,7 +2528,6 @@ export function redoBrainstormTurn(
     if (
       skipExternallyModified &&
       expectedBeforeEdge !== undefined &&
-      !remappedEdgeSet.has(edgeId) &&
       current.updatedAt > expectedBeforeEdge.updatedAt
     ) {
       continue;
@@ -2493,11 +2553,7 @@ export function redoBrainstormTurn(
     if (!current || current.deletedAt !== null) {
       continue;
     }
-    if (
-      skipExternallyModified &&
-      !remappedNodeSet.has(targetNode.id) &&
-      current.updatedAt > targetNode.updatedAt
-    ) {
+    if (skipExternallyModified && current.updatedAt > targetNode.updatedAt) {
       markSkippedNode(targetNode.id);
       continue;
     }
@@ -2529,8 +2585,10 @@ export function redoBrainstormTurn(
         nextNodes[i] = detached;
         if (Object.hasOwn(nextCreatedNodesSnapshot, detached.id)) {
           nextCreatedNodesSnapshot[detached.id] = cloneNode(detached);
-        }
-        if (Object.hasOwn(nextAfterNodes, detached.id)) {
+        } else if (Object.hasOwn(nextAfterNodes, detached.id)) {
+          nextAfterNodes[detached.id] = cloneNode(detached);
+        } else if (!Object.hasOwn(nextPreviousNodes, detached.id)) {
+          nextPreviousNodes[detached.id] = cloneNode(node);
           nextAfterNodes[detached.id] = cloneNode(detached);
         }
       }
@@ -2628,7 +2686,37 @@ export function redoBrainstormTurn(
       continue;
     }
     if (snap.kind === "branch") {
-      if (skippedNodeSet.has(mappedTgt) || hasActiveIncomingBranchEdge(nextEdges, mappedTgt)) {
+      if (skippedNodeSet.has(mappedTgt)) {
+        continue;
+      }
+      const existingIncomingBranch = findActiveIncomingBranchEdge(nextEdges, mappedTgt);
+      if (existingIncomingBranch) {
+        const tgtIdx = nodeIdxById.get(mappedTgt);
+        const tgtNode = tgtIdx !== undefined ? nextNodes[tgtIdx] : undefined;
+        if (
+          tgtIdx !== undefined &&
+          tgtNode &&
+          tgtNode.deletedAt === null &&
+          tgtNode.parentId !== existingIncomingBranch.sourceNodeId
+        ) {
+          const aligned: CanvasNode = {
+            ...tgtNode,
+            parentId: existingIncomingBranch.sourceNodeId,
+            ...(tgtNode.sourceSelection !== undefined &&
+            tgtNode.sourceSelection !== null &&
+            tgtNode.sourceSelection.sourceNodeId !== existingIncomingBranch.sourceNodeId
+              ? { sourceSelection: null }
+              : {}),
+            updatedAt: nextMonotonicTimestamp(ts, tgtNode.updatedAt),
+          } as CanvasNode;
+          nextNodes[tgtIdx] = aligned;
+          if (Object.hasOwn(nextCreatedNodesSnapshot, aligned.id)) {
+            nextCreatedNodesSnapshot[aligned.id] = cloneNode(aligned);
+          }
+          if (Object.hasOwn(nextAfterNodes, aligned.id)) {
+            nextAfterNodes[aligned.id] = cloneNode(aligned);
+          }
+        }
         continue;
       }
       if (wouldCreateCycle(nextEdges, mappedSrc, mappedTgt)) {

@@ -2,6 +2,7 @@ export {
   ADAPTER_KINDS,
   type AdapterKind,
   type AdapterRuntimeContext,
+  type ContainsPlaintextSecretFieldOptions,
   type ContextMessage,
   containsPlaintextSecretField,
   type EncryptedSecretEnvelope,

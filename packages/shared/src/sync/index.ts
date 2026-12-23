@@ -1,5 +1,6 @@
 export {
   compareLwwStamp,
+  containsPlaintextSecretInChatMessageRecord,
   DEFAULT_SYNC_PULL_LIMIT,
   isCloudSafeProviderProfilePayload,
   isIncomingLwwWinner,

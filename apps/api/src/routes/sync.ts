@@ -5,7 +5,7 @@ import {
   type CanvasNodeKind,
   CHAT_MESSAGE_BOUNDS,
   type ChatMessageRole,
-  containsPlaintextSecretField,
+  containsPlaintextSecretInChatMessageRecord,
   DEFAULT_SYNC_PULL_LIMIT,
   type EncryptedSecretEnvelope,
   isAdapterKind,
@@ -704,7 +704,7 @@ function normalizeChatMessageRow(
     seq: existing?.seq ?? 0,
   };
 
-  if (containsPlaintextSecretField(row)) {
+  if (containsPlaintextSecretInChatMessageRecord(row)) {
     return {
       ok: false,
       error: "Chat message rejected: plaintext secret fields are forbidden",

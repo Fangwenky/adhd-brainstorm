@@ -6,6 +6,7 @@ import {
   type ChatMessage,
   compareLwwStamp,
   containsPlaintextSecretField,
+  containsPlaintextSecretInChatMessageRecord,
   createTableData,
   deriveSummary,
   isCanvasNodeKind,
@@ -452,7 +453,7 @@ export function sanitizeChatMessageRecord(raw: SyncChatMessageRecord): SyncChatM
   const deletedAt =
     raw.deleted_at === null || raw.deleted_at === undefined ? null : Number(raw.deleted_at);
   if (
-    containsPlaintextSecretField(raw) ||
+    containsPlaintextSecretInChatMessageRecord(raw) ||
     !isValidChatMessageSyncPayload(raw, deletedAt !== null)
   ) {
     throw new StorageSecurityError(
@@ -567,7 +568,7 @@ export function isEligibleForCloudOutbox<E extends SyncEntityName>(
   if (entity === "chat_messages") {
     const chatRec = record as SyncChatMessageRecord;
     if (
-      containsPlaintextSecretField(chatRec) ||
+      containsPlaintextSecretInChatMessageRecord(chatRec) ||
       !isValidChatMessageSyncPayload(chatRec, chatRec.deleted_at !== null)
     ) {
       throw new StorageSecurityError(

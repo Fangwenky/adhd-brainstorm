@@ -2651,5 +2651,83 @@ describe("local-first incremental sync API (/api/sync/*)", () => {
     );
     expect(oauthTablePush.status).toBe(200);
     expect(((await oauthTablePush.json()) as SyncPushResponse).accepted).toHaveLength(1);
+
+    // 7. [v0.6 R3 P1-1] Reject malformed nested secret inside chat_messages.ops_json `table` AND
+    //    reject `provider_profiles.config_json` attempting to smuggle secrets inside a `table` object!
+    const malformedTablePush = await app.request(
+      "https://worker.example/api/sync/push",
+      {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({
+          clientId: "client-v06-a",
+          ops: [
+            {
+              opId: "op-v06-malformed-table-secret",
+              entity: "chat_messages",
+              id: "msg-malformed-table-secret",
+              record: {
+                workspace_id: "ws-chat-1",
+                role: "assistant",
+                content: "bypass attempt",
+                ops_json: JSON.stringify([
+                  {
+                    op: "create_node",
+                    kind: "table",
+                    title: "Bypass",
+                    table: {
+                      columns: [{ label: { apiKey: "sk-proj-secret1234567890" } }],
+                      rows: [],
+                    },
+                  },
+                ]),
+              },
+              updatedAt: 33_000,
+              clientRev: 1,
+              deletedAt: null,
+            },
+          ],
+        }),
+      },
+      env,
+    );
+    expect(malformedTablePush.status).toBe(400);
+
+    const providerTableBypassPush = await app.request(
+      "https://worker.example/api/sync/push",
+      {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({
+          clientId: "client-v06-a",
+          ops: [
+            {
+              opId: "op-v06-provider-table-bypass",
+              entity: "provider_profiles",
+              id: "prof-table-bypass",
+              record: {
+                name: "Table Bypass Profile",
+                adapter_kind: "openai_compat",
+                base_url: "https://api.openai.com/v1",
+                default_model: "gpt-4o",
+                config_json: JSON.stringify({
+                  table: {
+                    columns: [{ id: "token", label: "Token" }],
+                    rows: [{ id: "r1", cells: { token: "leaked-bearer-value" } }],
+                  },
+                }),
+                encrypted_secret: null,
+                sync_scope: "cloud",
+              },
+              updatedAt: 34_000,
+              clientRev: 1,
+              deletedAt: null,
+            },
+          ],
+        }),
+      },
+      env,
+    );
+    expect(providerTableBypassPush.status).toBe(400);
   });
 });
