@@ -425,7 +425,8 @@ describe("ADHD-Brainstorm v0.6.1 — Wheel-to-Zoom, Compact Cards, Title-Only Mi
     expect(MAX_CREATED_PER_TURN).toBe(16);
     expect(MAX_OPS_PER_TURN).toBe(32);
 
-    expect(BRAINSTORM_SYSTEM_PROMPT).toContain("max 32 ops and max 16 create_node per turn");
+    expect(BRAINSTORM_SYSTEM_PROMPT).toContain("Supported ops:");
+    expect(BRAINSTORM_SYSTEM_PROMPT).toContain("empty-body shell nodes");
     expect(BRAINSTORM_SYSTEM_PROMPT).toContain("2-3 level structured branch tree");
     expect(BRAINSTORM_SYSTEM_PROMPT).toContain("Restraint rule");
     expect(BRAINSTORM_SYSTEM_PROMPT).toContain('"parentId":"t2"');

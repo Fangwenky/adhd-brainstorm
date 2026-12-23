@@ -1477,7 +1477,10 @@ export class BrainstormController {
               }
             }
           }
-        } else if (op.op === "update_node" && step.updatedNodeIds.length > 0) {
+        } else if (
+          (op.op === "update_node" || op.op === "create_node") &&
+          step.updatedNodeIds.length > 0
+        ) {
           const delta = relaxAfterNodeResize({
             updatedNodeIds: step.updatedNodeIds,
             nodes: nextNodes,

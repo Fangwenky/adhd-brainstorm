@@ -289,6 +289,39 @@ function mergeKeyPoints(
 
 const FORBIDDEN_TEMP_IDS: ReadonlySet<string> = new Set(["__proto__", "constructor", "prototype"]);
 
+function normalizeNodeIdAlias(raw: string): string {
+  let s = raw.trim();
+  let changed = true;
+  while (changed && s.length > 0) {
+    changed = false;
+    if (s.startsWith("@") || s.startsWith("#")) {
+      s = s.slice(1).trim();
+      changed = true;
+      continue;
+    }
+    if (
+      (s.startsWith("[") && s.endsWith("]")) ||
+      (s.startsWith("(") && s.endsWith(")")) ||
+      (s.startsWith("（") && s.endsWith("）")) ||
+      (s.startsWith("【") && s.endsWith("】"))
+    ) {
+      s = s.slice(1, -1).trim();
+      changed = true;
+      continue;
+    }
+    const pipeIdx = s.indexOf("|");
+    if (pipeIdx > 0) {
+      s = s.slice(0, pipeIdx).trim();
+      changed = true;
+    }
+  }
+  return s;
+}
+
+function normalizeSiblingTitle(title: string): string {
+  return title.trim().replace(/\s+/g, " ").toLowerCase();
+}
+
 function buildTimelineItemsFromOp(
   inputs: ReadonlyArray<{
     title: string;
@@ -444,21 +477,44 @@ export function createBrainstormTurnExecutor(
     if (trimmed.length === 0 || FORBIDDEN_TEMP_IDS.has(trimmed)) {
       return null;
     }
-    let candidate: string | undefined;
-    if (tempIdToRealId.has(trimmed)) {
-      candidate = tempIdToRealId.get(trimmed);
-    } else {
-      const aliased = lookupAlias(options.aliasToRealId, trimmed);
-      candidate = aliased ?? trimmed;
+
+    const candidates: string[] = [trimmed];
+    const normalized = normalizeNodeIdAlias(trimmed);
+    if (normalized.length > 0 && normalized !== trimmed && !FORBIDDEN_TEMP_IDS.has(normalized)) {
+      candidates.push(normalized);
     }
-    if (!candidate) {
-      return null;
+
+    for (const key of candidates) {
+      let candidate: string | undefined;
+      if (tempIdToRealId.has(key)) {
+        candidate = tempIdToRealId.get(key);
+      } else {
+        const aliased = lookupAlias(options.aliasToRealId, key);
+        candidate = aliased ?? key;
+      }
+      if (candidate) {
+        const found = nodeById.get(candidate);
+        if (found && found.deletedAt === null) {
+          return found.id;
+        }
+      }
     }
-    const found = nodeById.get(candidate);
-    if (!found || found.deletedAt !== null) {
-      return null;
+
+    // Fallback unique-title resolution: exact trimmed title match against active non-deleted nodes.
+    // Resolves ONLY when EXACTLY ONE active node matches (never guesses on 0 or >=2 matches).
+    let uniqueTitleMatchId: string | null = null;
+    for (const node of nodeById.values()) {
+      if (node.deletedAt !== null) {
+        continue;
+      }
+      if (node.title.trim() === trimmed) {
+        if (uniqueTitleMatchId !== null) {
+          return null;
+        }
+        uniqueTitleMatchId = node.id;
+      }
     }
-    return found.id;
+    return uniqueTitleMatchId;
   };
 
   const makeSkipped = (
@@ -535,6 +591,130 @@ export function createBrainstormTurnExecutor(
             );
           }
           resolvedParentId = foundParent;
+        }
+
+        // Same-parent deduplication merge: if an active sibling with the same normalized title
+        // already exists under `resolvedParentId`, merge into it as an append update instead of
+        // spawning a duplicate twin.
+        const normalizedNewTitle = normalizeSiblingTitle(op.title);
+        const dupNode = nextNodes.find(
+          (n) =>
+            n.deletedAt === null &&
+            n.parentId === resolvedParentId &&
+            normalizeSiblingTitle(n.title) === normalizedNewTitle,
+        );
+        if (dupNode) {
+          if (busyIds.has(dupNode.id)) {
+            return makeSkipped(
+              state,
+              op,
+              "busy",
+              dupNode.id,
+              "Duplicate sibling node is currently busy/edited",
+            );
+          }
+
+          let validatedDupTable: TableData | undefined;
+          if (op.table !== undefined && dupNode.kind === "table") {
+            const sanitized = sanitizeAiTableData(op.table);
+            if (sanitized === null) {
+              return makeSkipped(
+                state,
+                op,
+                "invalid_op",
+                dupNode.id,
+                "create_node dedup merge 'table' failed TableData schema, non-empty columns, or 256 KiB cap validation",
+              );
+            }
+            validatedDupTable = sanitized;
+          }
+
+          recordPreExistingNodeBeforeMutation(dupNode);
+
+          // Bind op.tempId -> dupNode.id so subsequent child/connect ops in the same turn chain cleanly!
+          if (op.tempId !== undefined) {
+            const trimmedTempId = op.tempId.trim();
+            const collidesWithAlias = lookupAlias(options.aliasToRealId, trimmedTempId) !== undefined;
+            const existingByTemp = nodeById.get(trimmedTempId);
+            const collidesWithActiveReal =
+              existingByTemp !== undefined && existingByTemp.deletedAt === null;
+            if (
+              trimmedTempId.length > 0 &&
+              !FORBIDDEN_TEMP_IDS.has(trimmedTempId) &&
+              !tempIdToRealId.has(trimmedTempId) &&
+              !collidesWithAlias &&
+              !collidesWithActiveReal
+            ) {
+              tempIdToRealId.set(trimmedTempId, dupNode.id);
+            }
+          }
+
+          let nextContent = dupNode.content;
+          if (op.content !== undefined && op.content.trim().length > 0) {
+            const incomingTrimmed = op.content.trim();
+            if (dupNode.content.trim().length === 0) {
+              nextContent = op.content;
+            } else if (!dupNode.content.includes(incomingTrimmed)) {
+              nextContent = `${dupNode.content}\n\n${op.content}`;
+            }
+          }
+
+          let nextAiMeta = dupNode.aiMeta ? { ...dupNode.aiMeta } : undefined;
+          if (op.keyPoints !== undefined && op.keyPoints.length > 0) {
+            const mergedPoints = mergeKeyPoints(dupNode.aiMeta?.keyPoints, op.keyPoints, "append");
+            nextAiMeta = {
+              providerId: dupNode.aiMeta?.providerId ?? defaultProviderId,
+              model: dupNode.aiMeta?.model ?? defaultModel,
+              status: dupNode.aiMeta?.status ?? "completed",
+              timestampLabel: dupNode.aiMeta?.timestampLabel ?? "",
+              ...(dupNode.aiMeta ?? {}),
+              keyPoints: mergedPoints,
+              keyPointsSource: "stream",
+            };
+          }
+
+          const nextTable: TableData | undefined =
+            dupNode.kind === "table" && validatedDupTable !== undefined
+              ? structuredClone(validatedDupTable)
+              : dupNode.table;
+
+          const nextSummary =
+            dupNode.kind === "table" && nextTable
+              ? summarizeTableData(nextTable)
+              : isNoteLikeKind(dupNode.kind)
+                ? deriveSummary(nextContent || dupNode.title)
+                : dupNode.summary;
+
+          const mergedDup: CanvasNode = {
+            ...dupNode,
+            content: nextContent,
+            summary: nextSummary,
+            ...(nextAiMeta !== undefined ? { aiMeta: nextAiMeta } : {}),
+            ...(nextTable !== undefined ? { table: nextTable } : {}),
+            updatedAt: nextMonotonicTimestamp(now(), dupNode.updatedAt),
+          } as CanvasNode;
+
+          replaceNode(mergedDup);
+          opUpdatedNodeIds.push(dupNode.id);
+          touchedNodeIdSet.add(dupNode.id);
+          affectedNodeIdSet.add(dupNode.id);
+          updatedNodesCount += 1;
+
+          diffEntries.push({
+            symbol: "↻",
+            description: `${mergedDup.title}（内容）`,
+            nodeId: dupNode.id,
+          });
+
+          return {
+            state: commitState(),
+            applied: true,
+            createdNodeIds: opCreatedNodeIds,
+            updatedNodeIds: opUpdatedNodeIds,
+            deletedNodeIds: opDeletedNodeIds,
+            createdEdgeIds: opCreatedEdgeIds,
+            deletedEdgeIds: opDeletedEdgeIds,
+          };
         }
 
         const ts = now();

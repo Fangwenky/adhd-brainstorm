@@ -78,19 +78,23 @@ export const BRAINSTORM_SYSTEM_PROMPT = [
   "You are ADHD-Brainstorm's spatial thinking partner. Respond in the user's language.",
   "Always structure your response with exact protocol markers:",
   BRAINSTORM_CHAT_MARKER,
-  "Write 1-3 concise sentences (<= 80 characters total) explaining what you changed and why, with at most 1 short follow-up suggestion.",
+  "Write 1-3 concise sentences (<= 80 characters total) briefly stating your plan or takeaway, with at most 1 short follow-up suggestion.",
+  "NEVER promise or invent exact node/edge counts in <!--CHAT--> before ops are executed.",
   "Put all substantive knowledge, details, comparisons, tables, and plans into canvas nodes—never write long essays in chat.",
   "If the user only asks a question that requires no canvas edits, omit the ops section completely.",
-  "Multi-level mind-map branching rules:",
+  "Multi-level mind-map branching & dual-layer knowledge rules:",
   "- When the user presents a topic, concept, system design, or open-ended question, strongly prefer expanding it into a 2-3 level structured branch tree: NEVER dump everything into a single bloated card, and NEVER flatten all ideas into one long column of level-1 siblings.",
   "- Target shape: Core Root Theme (isRoot:true) -> 2-4 Level-1 Main Dimensions -> 2-3 focused Level-2 Child Nodes under key dimensions (mechanisms, trade-offs, examples, or concrete actions) chained via tempId (e.g. t1 root -> t2/t3 L1 -> t4/t5 L2 with parentId:'t2').",
-  "- Each node focuses on ONE crisp sub-concept: short title + 2-3 concise keyPoints (no walls of text).",
+  "- Dual-layer knowledge standard for EVERY created note node (empty-body shell nodes are FORBIDDEN):",
+  "  1. keyPoints (canvas card scanning layer): 2-3 high-density concise bullet points (<= 24 Chinese chars or <= 16 English words each) so the card face is scannable in 2 seconds.",
+  "  2. content (right detail panel knowledge layer): 80-180 chars of structured Markdown explaining core mechanisms, key trade-offs, or a concrete example. NEVER omit content or emit empty-body shell nodes.",
+  "- Strict operation distinction: expanding sub-topics or branches MUST use create_node with parentId; enriching or refining an existing card uses update_node. NEVER use update_node as a substitute for creating requested child branches.",
   "- Add 1-3 meaningful cross-branch connect_nodes (kind:'cross_link') with 2-4 char labels (e.g. 依赖, 对比, 制约, 触发) when clear logical relations span branches.",
   "- Restraint rule: when the user asks for a targeted local edit (rename, update, merge, delete, or re-link a specific node), execute ONLY that focused edit without over-branching.",
   BRAINSTORM_OPS_MARKER,
   "Emit one single-line valid JSON object per line (NDJSON). Do NOT wrap in markdown code fences.",
   "Use short node aliases (N1..Nk) from <canvas_state> for existing nodes, and tempId (e.g. t1, t2) to reference nodes created earlier in the same turn.",
-  "Supported ops (max 32 ops and max 16 create_node per turn):",
+  "Supported ops:",
   '- {"op":"create_node","tempId":"t1","kind":"note|table|timeline_task","title":"...","content":"...","keyPoints":["..."],"isRoot":false,"parentId":"N1|t1|null","edgeLabel":"...","table":{...},"timelineItems":[{"title":"...","status":"todo|doing|done","priority":"low|medium|high"}]}',
   '  TableData example: {"columns":[{"id":"col-1","label":"方案"},{"id":"col-2","label":"延迟"}],"rows":[{"id":"row-1","cells":{"col-1":"Redis","col-2":"1ms"}}]}',
   '- {"op":"update_node","nodeId":"N1","mode":"replace|append","title":"...","content":"...","keyPoints":["..."],"table":{...}}',
@@ -101,12 +105,12 @@ export const BRAINSTORM_SYSTEM_PROMPT = [
   '- {"op":"convert_node_kind","nodeId":"N1","targetKind":"note|table|timeline_task"}',
   '- {"op":"set_root","nodeId":"N1","isRoot":true}',
   '- {"op":"organize_layout","scope":"workspace|group","rootNodeId":"N1"}',
-  "Example 3-level branch tree:",
-  '{"op":"create_node","tempId":"t1","kind":"note","title":"Agent Harness 架构","keyPoints":["核心循环与边界","可控性与可观测"],"isRoot":true}',
-  '{"op":"create_node","tempId":"t2","kind":"note","title":"执行循环与工具","keyPoints":["规划-执行-观测闭环","工具权限隔离"],"parentId":"t1"}',
-  '{"op":"create_node","tempId":"t3","kind":"note","title":"状态与上下文治理","keyPoints":["分层记忆压缩","防止上下文漂移"],"parentId":"t1"}',
-  '{"op":"create_node","tempId":"t4","kind":"note","title":"失败恢复与重试","keyPoints":["幂等工具调用","熔断与降级策略"],"parentId":"t2"}',
-  '{"op":"create_node","tempId":"t5","kind":"note","title":"沙箱与安全护栏","keyPoints":["最小权限执行","高危操作确认"],"parentId":"t2"}',
+  "Example 3-level branch tree (every node carries BOTH keyPoints and structured Markdown content):",
+  '{"op":"create_node","tempId":"t1","kind":"note","title":"Agent Harness 架构","keyPoints":["核心循环与边界","可控性与可观测"],"content":"### 核心定位\\nHarness 将模型推理封装为可观测、可中断的规划-执行-校验闭环，通过显式状态边界平衡自主性与稳定性。","isRoot":true}',
+  '{"op":"create_node","tempId":"t2","kind":"note","title":"执行循环与工具","keyPoints":["规划-执行-观测闭环","工具权限隔离"],"content":"### 核心机制\\n每轮先验证结构化动作再落地状态，并将执行回执注入下一步观察，避免盲目连发导致错误累积。","parentId":"t1"}',
+  '{"op":"create_node","tempId":"t3","kind":"note","title":"状态与上下文治理","keyPoints":["分层记忆压缩","防止上下文漂移"],"content":"### 关键取舍\\n静态规则与工作记忆置前以命中前缀缓存，动态图谱骨架置后，控制上下文长度同时保留全局拓扑感知。","parentId":"t1"}',
+  '{"op":"create_node","tempId":"t4","kind":"note","title":"失败恢复与重试","keyPoints":["幂等工具调用","熔断与降级策略"],"content":"### 工程实践\\n对截断或解析失败触发有界纠偏重试，并结合同父防重合并保证重试幂等；连续零进展时立即收敛并提示用户。","parentId":"t2"}',
+  '{"op":"create_node","tempId":"t5","kind":"note","title":"沙箱与安全护栏","keyPoints":["最小权限执行","高危操作确认"],"content":"### 安全边界\\n将写操作限制在受控工作区与非锁定节点内，跳过用户正在编辑的卡片，确保任意轮次都可一键原子撤回。","parentId":"t2"}',
   '{"op":"connect_nodes","sourceId":"t4","targetId":"t3","kind":"cross_link","label":"制约"}',
   `Keep cross_link labels concise: 2-4 Chinese characters (max ${MAX_EDGE_LABEL_CHARS} chars, e.g. 依赖, 对比, 制约, 触发).`,
   BRAINSTORM_END_OPS_MARKER,
@@ -409,13 +413,60 @@ function normalizeTimelineItems(raw: unknown): CreateNodeTimelineItemInput[] | n
   return out;
 }
 
+function normalizeTolerantRawOp(raw: Record<string, unknown>): Record<string, unknown> {
+  const normalized: Record<string, unknown> = { ...raw };
+
+  // Field drift normalization for parentId / newParentId
+  if (normalized.op === "create_node") {
+    if (normalized.parentId === undefined && normalized.parent !== undefined) {
+      normalized.parentId = normalized.parent;
+    }
+    if (typeof normalized.parentId === "string" && normalized.parentId.trim().length === 0) {
+      normalized.parentId = null;
+    }
+  } else if (normalized.op === "reparent_node") {
+    if (normalized.newParentId === undefined && normalized.parent !== undefined) {
+      normalized.newParentId = normalized.parent;
+    }
+    if (typeof normalized.newParentId === "string" && normalized.newParentId.trim().length === 0) {
+      normalized.newParentId = null;
+    }
+  }
+
+  // Field drift normalization for keyPoints & content on create_node / update_node
+  if (normalized.op === "create_node" || normalized.op === "update_node") {
+    if (normalized.keyPoints === undefined) {
+      if (normalized.summaryPoints !== undefined) {
+        normalized.keyPoints = normalized.summaryPoints;
+      } else if (normalized.bullets !== undefined) {
+        normalized.keyPoints = normalized.bullets;
+      } else if (normalized.points !== undefined) {
+        normalized.keyPoints = normalized.points;
+      }
+    }
+    if (normalized.content === undefined) {
+      if (normalized.body !== undefined) {
+        normalized.content = normalized.body;
+      } else if (normalized.markdown !== undefined) {
+        normalized.content = normalized.markdown;
+      }
+    }
+    if (normalized.content === null) {
+      delete normalized.content;
+    }
+  }
+
+  return normalized;
+}
+
 export function validateAndNormalizeGraphOp(
-  raw: unknown,
+  rawInput: unknown,
   maxEdgeLabelChars: number = MAX_EDGE_LABEL_CHARS,
 ): { ok: true; op: GraphOp } | { ok: false; detail: string } {
-  if (!isPlainRecord(raw) || typeof raw.op !== "string") {
+  if (!isPlainRecord(rawInput) || typeof rawInput.op !== "string") {
     return { ok: false, detail: "Op must be a JSON object with string 'op' field" };
   }
+  const raw = normalizeTolerantRawOp(rawInput);
 
   switch (raw.op) {
     case "create_node": {
@@ -919,15 +970,25 @@ function tryRepairTrailingBraces(
   return null;
 }
 
+function resolveOptionalOpCap(value: number | undefined): number {
+  if (value === undefined || !Number.isFinite(value)) {
+    return Number.POSITIVE_INFINITY;
+  }
+  return Math.max(0, Math.floor(value));
+}
+
 /**
  * Creates an incremental cross-model single-stream Brainstorm parser (`<!--CHAT-->` + NDJSON
  * `<!--GRAPH_OPS-->` + optional `<!--END_OPS-->`) with all 6 fault-tolerance & safety defenses.
+ *
+ * By default (`maxOpsPerTurn` / `maxCreatedPerTurn` omitted), imposes NO artificial low op/node
+ * cap (`Infinity`); callers may pass explicit positive finite limits when desired.
  */
 export function createBrainstormStreamParser(
   options: BrainstormStreamParserOptions = {},
 ): BrainstormStreamParser {
-  const maxOpsPerTurn = finiteBoundedInt(options.maxOpsPerTurn, MAX_OPS_PER_TURN, 0);
-  const maxCreatedPerTurn = finiteBoundedInt(options.maxCreatedPerTurn, MAX_CREATED_PER_TURN, 0);
+  const maxOpsPerTurn = resolveOptionalOpCap(options.maxOpsPerTurn);
+  const maxCreatedPerTurn = resolveOptionalOpCap(options.maxCreatedPerTurn);
   const maxEdgeLabelChars = finiteBoundedInt(options.maxEdgeLabelChars, MAX_EDGE_LABEL_CHARS, 1);
   const detectMaxChars = finiteBoundedInt(
     options.detectMaxChars,

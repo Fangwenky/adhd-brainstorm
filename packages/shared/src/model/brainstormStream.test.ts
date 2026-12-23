@@ -251,33 +251,54 @@ describe("Brainstorm cross-model single-stream protocol & parser", () => {
     ]);
   });
 
-  it("enforces hard circuit breakers: MAX_OPS_PER_TURN = 32 and MAX_CREATED_PER_TURN = 16", () => {
+  it("enforces explicit maxOpsPerTurn / maxCreatedPerTurn limits when provided and allows unlimited ops by default", () => {
     expect(MAX_OPS_PER_TURN).toBe(32);
     expect(MAX_CREATED_PER_TURN).toBe(16);
 
-    // 1. 20 create_node ops -> first 16 accepted, 4 skipped with max_created_exceeded
+    // 1. Explicit maxCreatedPerTurn = 16 -> first 16 accepted, 4 skipped with max_created_exceeded
     const manyCreates = [
       BRAINSTORM_OPS_MARKER,
       ...Array.from({ length: 20 }, (_, i) =>
         JSON.stringify({ op: "create_node", tempId: `t${i + 1}`, title: `Node ${i + 1}` }),
       ),
     ].join("\n");
-    const createSnap = parseBrainstormStream(manyCreates);
-    expect(createSnap.ops).toHaveLength(MAX_CREATED_PER_TURN);
-    expect(createSnap.skippedOps).toHaveLength(4);
-    expect(createSnap.skippedOps.every((d) => d.reason === "max_created_exceeded")).toBe(true);
+    const cappedCreateSnap = parseBrainstormStream(manyCreates, {
+      maxCreatedPerTurn: MAX_CREATED_PER_TURN,
+    });
+    expect(cappedCreateSnap.ops).toHaveLength(MAX_CREATED_PER_TURN);
+    expect(cappedCreateSnap.skippedOps).toHaveLength(4);
+    expect(cappedCreateSnap.skippedOps.every((d) => d.reason === "max_created_exceeded")).toBe(
+      true,
+    );
 
-    // 2. 38 update_node ops -> first 32 accepted, 6 skipped with max_ops_exceeded
+    // 2. Explicit maxOpsPerTurn = 32 -> first 32 accepted, 6 skipped with max_ops_exceeded
     const manyOps = [
       BRAINSTORM_OPS_MARKER,
       ...Array.from({ length: 38 }, (_, i) =>
         JSON.stringify({ op: "update_node", nodeId: `N${i + 1}`, title: `Renamed ${i + 1}` }),
       ),
     ].join("\n");
-    const opSnap = parseBrainstormStream(manyOps);
-    expect(opSnap.ops).toHaveLength(MAX_OPS_PER_TURN);
-    expect(opSnap.skippedOps).toHaveLength(6);
-    expect(opSnap.skippedOps.every((d) => d.reason === "max_ops_exceeded")).toBe(true);
+    const cappedOpSnap = parseBrainstormStream(manyOps, {
+      maxOpsPerTurn: MAX_OPS_PER_TURN,
+    });
+    expect(cappedOpSnap.ops).toHaveLength(MAX_OPS_PER_TURN);
+    expect(cappedOpSnap.skippedOps).toHaveLength(6);
+    expect(cappedOpSnap.skippedOps.every((d) => d.reason === "max_ops_exceeded")).toBe(true);
+
+    // 3. Default runtime parser imposes NO artificial 16/32 cap: >32 ops & >16 creates all succeed!
+    const largeTurn = [
+      BRAINSTORM_OPS_MARKER,
+      ...Array.from({ length: 24 }, (_, i) =>
+        JSON.stringify({ op: "create_node", tempId: `t${i + 1}`, title: `Created ${i + 1}` }),
+      ),
+      ...Array.from({ length: 20 }, (_, i) =>
+        JSON.stringify({ op: "update_node", nodeId: `N${i + 1}`, title: `Updated ${i + 1}` }),
+      ),
+    ].join("\n");
+    const defaultSnap = parseBrainstormStream(largeTurn);
+    expect(defaultSnap.ops).toHaveLength(44);
+    expect(defaultSnap.ops.filter((o) => o.op === "create_node")).toHaveLength(24);
+    expect(defaultSnap.skippedOps).toHaveLength(0);
   });
 
   it("builds Prompt-Caching-stable message prefixes with canvas_state strictly in the trailing user message", () => {
@@ -528,7 +549,7 @@ describe("Brainstorm cross-model single-stream protocol & parser", () => {
       { op: "create_node", title: "要点卡", keyPoints: ["A", "B"] },
     ]);
 
-    // 5. NaN / Infinity numeric options never bypass limits
+    // 5. Explicit finite limits work while NaN / Infinity default cleanly to unlimited
     const manyOps = [
       BRAINSTORM_OPS_MARKER,
       ...Array.from({ length: MAX_OPS_PER_TURN + 6 }, (_, i) =>
@@ -539,7 +560,12 @@ describe("Brainstorm cross-model single-stream protocol & parser", () => {
       maxOpsPerTurn: Number.NaN,
       maxCreatedPerTurn: Number.POSITIVE_INFINITY,
     });
-    expect(nanOptSnap.ops).toHaveLength(MAX_OPS_PER_TURN);
+    expect(nanOptSnap.ops).toHaveLength(MAX_OPS_PER_TURN + 6);
+    const explicitCapSnap = parseBrainstormStream(manyOps, {
+      maxOpsPerTurn: 10,
+    });
+    expect(explicitCapSnap.ops).toHaveLength(10);
+    expect(explicitCapSnap.skippedOps).toHaveLength(MAX_OPS_PER_TURN + 6 - 10);
   });
 
   it("[v0.6 R3 P2-2] sanitizeAiTableData explicitly projects only known TableColumn fields and drops unknown extra properties", () => {
@@ -621,5 +647,94 @@ describe("Brainstorm cross-model single-stream protocol & parser", () => {
     expect(streamSnap.ops).toHaveLength(0);
     expect(streamSnap.skippedOps).toHaveLength(1);
     expect(streamSnap.skippedOps[0]?.reason).toBe("invalid_schema");
+  });
+
+  it("[v0.7-M1 D3/D4] normalizes tolerant LLM field drift and encodes dual-layer knowledge spec in static BRAINSTORM_SYSTEM_PROMPT", () => {
+    // 1. parent -> parentId, summaryPoints -> keyPoints, body -> content
+    const createDrift1 = validateAndNormalizeGraphOp({
+      op: "create_node",
+      title: "任务契约",
+      parent: "N1",
+      summaryPoints: ["明确输入边界", "约束输出格式"],
+      body: "### 核心机制\n用显式契约锁死目标与验收标准。",
+    });
+    expect(createDrift1).toEqual({
+      ok: true,
+      op: {
+        op: "create_node",
+        title: "任务契约",
+        parentId: "N1",
+        keyPoints: ["明确输入边界", "约束输出格式"],
+        content: "### 核心机制\n用显式契约锁死目标与验收标准。",
+      },
+    });
+
+    // 2. parentId: "" -> null, content: null -> omitted, bullets / markdown -> keyPoints / content
+    const createDrift2 = validateAndNormalizeGraphOp({
+      op: "create_node",
+      title: "顶层节点",
+      parentId: "   ",
+      bullets: ["要点 A"],
+      content: null,
+    });
+    expect(createDrift2).toEqual({
+      ok: true,
+      op: {
+        op: "create_node",
+        title: "顶层节点",
+        parentId: null,
+        keyPoints: ["要点 A"],
+      },
+    });
+
+    // 3. update_node points + markdown + content: null handling
+    const updateDrift = validateAndNormalizeGraphOp({
+      op: "update_node",
+      nodeId: "N2",
+      points: ["补齐要点"],
+      markdown: "### 详细说明\n补充机制与权衡。",
+    });
+    expect(updateDrift).toEqual({
+      ok: true,
+      op: {
+        op: "update_node",
+        nodeId: "N2",
+        keyPoints: ["补齐要点"],
+        content: "### 详细说明\n补充机制与权衡。",
+      },
+    });
+    const updateNullContentWithTitle = validateAndNormalizeGraphOp({
+      op: "update_node",
+      nodeId: "N2",
+      title: "新标题",
+      content: null,
+    });
+    expect(updateNullContentWithTitle).toEqual({
+      ok: true,
+      op: {
+        op: "update_node",
+        nodeId: "N2",
+        title: "新标题",
+      },
+    });
+
+    // 4. Dual-layer BRAINSTORM_SYSTEM_PROMPT encodes keyPoints + content (80-180 chars), forbids shell nodes & fake counts
+    expect(BRAINSTORM_SYSTEM_PROMPT).toContain("empty-body shell nodes");
+    expect(BRAINSTORM_SYSTEM_PROMPT).toContain("80-180 chars");
+    expect(BRAINSTORM_SYSTEM_PROMPT).toContain("NEVER use update_node as a substitute");
+    expect(BRAINSTORM_SYSTEM_PROMPT).toContain("NEVER promise or invent exact node/edge counts");
+    // Every example create_node line in BRAINSTORM_SYSTEM_PROMPT parses cleanly with BOTH keyPoints & non-empty content!
+    const exampleCreateLines = BRAINSTORM_SYSTEM_PROMPT.split("\n").filter((line) =>
+      line.startsWith('{"op":"create_node"'),
+    );
+    expect(exampleCreateLines.length).toBeGreaterThanOrEqual(5);
+    for (const line of exampleCreateLines) {
+      const validated = validateAndNormalizeGraphOp(JSON.parse(line));
+      expect(validated.ok).toBe(true);
+      if (validated.ok && validated.op.op === "create_node") {
+        expect(validated.op.keyPoints?.length).toBeGreaterThanOrEqual(2);
+        expect((validated.op.content ?? "").trim().length).toBeGreaterThanOrEqual(30);
+      }
+    }
   });
 });
