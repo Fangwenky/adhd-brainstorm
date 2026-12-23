@@ -1499,8 +1499,10 @@ export const BrainstormChatPanel = memo(function BrainstormChatPanel({
                             }
                           }}
                         >
-                          {isEffectiveFocusPinned ? "已聚焦" : "聚焦"}{" "}
-                          {getNodeDisplayTitle(effectiveFocusNode)}
+                          <span className="brainstorm-chat__focus-label">
+                            {isEffectiveFocusPinned ? "已聚焦" : "聚焦"}{" "}
+                            {getNodeDisplayTitle(effectiveFocusNode)}
+                          </span>
                         </button>
                       </>
                     );

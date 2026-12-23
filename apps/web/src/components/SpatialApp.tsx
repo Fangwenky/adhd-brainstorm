@@ -5385,12 +5385,18 @@ export function SpatialApp({
         if (!bundle) {
           return undefined;
         }
+        const isActiveWs = wsId === activeWorkspaceIdRef.current;
         const sizes = new Map<string, NodeSizeInput>();
         for (const node of bundle.nodes) {
           if (node.deletedAt !== null) {
             continue;
           }
-          const measuredH = cardHeightsRef.current.get(node.id);
+          const el = isActiveWs ? cardElementsRef.current.get(node.id) : undefined;
+          const domH = el && el.offsetHeight > 0 ? el.offsetHeight : undefined;
+          if (domH !== undefined) {
+            cardHeightsRef.current.set(node.id, domH);
+          }
+          const measuredH = domH ?? cardHeightsRef.current.get(node.id);
           const height = measuredH ?? node.height;
           if (height !== null && Number.isFinite(height) && height > 0) {
             sizes.set(node.id, { width: node.width, height });

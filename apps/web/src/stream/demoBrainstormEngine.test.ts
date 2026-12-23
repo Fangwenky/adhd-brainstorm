@@ -6,6 +6,8 @@ import {
   type CanvasEdge,
   type CanvasNode,
   computeRectAxisGap,
+  estimateNodeSize,
+  type NodeSizeInput,
   parseBrainstormStream,
   resolveLayoutNodeSize,
 } from "@adhd-brainstorm/shared";
@@ -236,5 +238,132 @@ describe("demoBrainstormEngine — zero-key multi-turn pipeline integration", ()
     const parsed = parseBrainstormStream(wire);
     expect(parsed.ops.length).toBeGreaterThan(0);
     expect(parsed.skippedOps).toHaveLength(0);
+  });
+
+  it("[v0.6 Hotfix P1] 5 consecutive Demo Brainstorm turns (Turn 1 -> Turn 5) keep ZERO pairwise card overlap (>= 24px gap) and preserve exact atomic undo/redo", async () => {
+    const storage = new MemoryStorage();
+    const workspaces = new Map<string, WorkspaceGraphData>([
+      ["ws-demo-5turns", { nodes: [], edges: [] }],
+    ]);
+    // Simulate a live browser ResizeObserver cache that holds the PREVIOUS turn's measured DOM heights
+    // when the NEXT turn's update_node runs (reproducing the exact real-device stale-height race!).
+    const simulatedDomSizes = new Map<string, NodeSizeInput>();
+    let tick = 100_000;
+    let seq = 0;
+
+    const controller = new BrainstormController({
+      storage,
+      demoAdapter: createDemoBrainstormAdapter({ chunkSize: 24, chunkDelayMs: 0 }),
+      getWorkspaceGraph: (wsId) => workspaces.get(wsId),
+      applyWorkspaceGraph: (wsId, next) => {
+        workspaces.set(wsId, { nodes: [...next.nodes], edges: [...next.edges] });
+      },
+      getNodeSizes: () => new Map(simulatedDomSizes),
+      now: () => {
+        tick += 10;
+        return tick;
+      },
+      generateId: (prefix) => {
+        seq += 1;
+        return `${prefix}_5t_${seq}`;
+      },
+    });
+
+    const prompts = [
+      "构建跨端实时协作知识图谱产品",
+      "细化首屏性能指标与离线同步冲突策略",
+      "补充多端加密同步与密钥轮换机制",
+      "细化企业级权限审计与灰度发布方案",
+      "制定六个迭代里程碑与稳定性验收基线",
+    ];
+
+    const snapshotsAfterTurn: Array<{
+      readonly turnIndex: number;
+      readonly coordsById: ReadonlyMap<string, { readonly x: number; readonly y: number }>;
+      readonly focusKeyPointsLen: number;
+    }> = [];
+
+    for (let i = 0; i < prompts.length; i += 1) {
+      const prompt = prompts[i];
+      if (!prompt) {
+        throw new Error(`Missing prompt at index ${i}`);
+      }
+      const turn = await controller.startTurn({
+        workspaceId: "ws-demo-5turns",
+        userMessage: prompt,
+      }).done;
+      expect(turn.status).toBe("completed");
+
+      const activeNodes =
+        workspaces.get("ws-demo-5turns")?.nodes.filter((n) => n.deletedAt === null) ?? [];
+      expect(activeNodes.length).toBeGreaterThanOrEqual(4);
+
+      // Update simulated DOM heights AFTER the turn finishes rendering (reflecting real DOM reflow)
+      simulatedDomSizes.clear();
+      for (const node of activeNodes) {
+        const est = estimateNodeSize(node);
+        // Simulate real browser height (e.g. 190px -> 244px -> 334px+) bounded by conservative estimate
+        simulatedDomSizes.set(node.id, { width: est.width, height: est.height });
+      }
+
+      // Verify ZERO overlap (>= 24px gap) across ALL pairs after EVERY single turn!
+      assertZeroOverlap(activeNodes);
+
+      const focusNode = activeNodes.find((n) => n.title === "目标与核心约束");
+      expect(focusNode).toBeDefined();
+      snapshotsAfterTurn.push({
+        turnIndex: i + 1,
+        coordsById: new Map(activeNodes.map((n) => [n.id, { x: n.x, y: n.y }])),
+        focusKeyPointsLen: focusNode?.aiMeta?.keyPoints?.length ?? 0,
+      });
+    }
+
+    // Confirm focus node actually grew from 2 keyPoints (Turn 1) -> 6 keyPoints (Turn 5)
+    expect(snapshotsAfterTurn[0]?.focusKeyPointsLen).toBe(2);
+    expect(snapshotsAfterTurn[4]?.focusKeyPointsLen).toBe(6);
+
+    // Confirm sibling directly below ("核心方案与架构") shifted downward cleanly across turns
+    const turn1Active = snapshotsAfterTurn[0];
+    const turn5ActiveNodes =
+      workspaces.get("ws-demo-5turns")?.nodes.filter((n) => n.deletedAt === null) ?? [];
+    const sibBelow = turn5ActiveNodes.find((n) => n.title === "核心方案与架构");
+    if (!turn1Active || !sibBelow) {
+      throw new Error("Expected Turn 1 snapshot and sibling below");
+    }
+    const sibTurn1Y = turn1Active.coordsById.get(sibBelow.id)?.y;
+    expect(sibTurn1Y).toBeDefined();
+    expect(sibBelow.y).toBeGreaterThan(sibTurn1Y ?? Number.POSITIVE_INFINITY);
+
+    // Undo Turn 5 -> Turn 4 -> Turn 3 -> Turn 2: verifies exact restoration to Turn 1 coordinates & keyPoints
+    for (let undoStep = 4; undoStep >= 1; undoStep -= 1) {
+      const undone = await controller.undoTurn("ws-demo-5turns");
+      expect(undone).not.toBeNull();
+      const activeAfterUndo =
+        workspaces.get("ws-demo-5turns")?.nodes.filter((n) => n.deletedAt === null) ?? [];
+      assertZeroOverlap(activeAfterUndo);
+
+      const expectedSnap = snapshotsAfterTurn[undoStep - 1];
+      if (!expectedSnap) {
+        throw new Error(`Missing snapshot for undo step ${undoStep}`);
+      }
+      expect(activeAfterUndo).toHaveLength(expectedSnap.coordsById.size);
+      for (const node of activeAfterUndo) {
+        const expectedPos = expectedSnap.coordsById.get(node.id);
+        expect(expectedPos).toBeDefined();
+        expect(node.x).toBe(expectedPos?.x);
+        expect(node.y).toBe(expectedPos?.y);
+      }
+      const focusAfterUndo = activeAfterUndo.find((n) => n.title === "目标与核心约束");
+      expect(focusAfterUndo?.aiMeta?.keyPoints?.length).toBe(expectedSnap.focusKeyPointsLen);
+    }
+
+    // Redo Turn 2 -> Turn 5: restores zero-overlap layout cleanly on every step
+    for (let redoStep = 1; redoStep <= 4; redoStep += 1) {
+      const redone = await controller.redoTurn("ws-demo-5turns");
+      expect(redone).not.toBeNull();
+      const activeAfterRedo =
+        workspaces.get("ws-demo-5turns")?.nodes.filter((n) => n.deletedAt === null) ?? [];
+      assertZeroOverlap(activeAfterRedo);
+    }
   });
 });

@@ -1,8 +1,11 @@
+import { extractFallbackKeyPoints } from "../model/structuredOutput.js";
 import {
   type CanvasEdge,
   type CanvasNode,
   type CanvasNodeKind,
   DEFAULT_CARD_WIDTHS,
+  hasAiAnswer,
+  isNoteLikeKind,
 } from "../schema/domain.js";
 import { deriveWorkspaceGroups } from "./groups.js";
 
@@ -37,6 +40,18 @@ export interface LayoutPoint {
 export interface NodeSizeInput {
   readonly width: number;
   readonly height: number;
+}
+
+export type LayoutSize = NodeSizeInput;
+
+export interface RelaxAfterNodeResizeOptions {
+  readonly updatedNodeIds: readonly string[];
+  readonly nodes: readonly CanvasNode[];
+  readonly edges: readonly CanvasEdge[];
+  readonly nodeSizes?: ReadonlyMap<string, LayoutSize>;
+  readonly pinnedNodeIds?: ReadonlySet<string>;
+  readonly busyNodeIds?: ReadonlySet<string>;
+  readonly minGap?: number;
 }
 
 export interface LayoutRect {
@@ -119,20 +134,194 @@ function compareNodesDeterministic(a: CanvasNode, b: CanvasNode): number {
   return 0;
 }
 
+const MAX_CANVAS_NOTE_KEY_POINTS = 6;
+const MAX_CANVAS_NOTE_BROWSE_LINES = 8;
+const MAX_CANVAS_TABLE_ROWS = 8;
+const MAX_CANVAS_TIMELINE_ITEMS = 8;
+
+function estimateTextVisualWidthPx(text: string, fontSizePx: number): number {
+  let width = 0;
+  for (const ch of text) {
+    const cp = ch.codePointAt(0) ?? 0;
+    if (cp >= 0x2e80 || cp > 0xffff) {
+      width += fontSizePx * 1.05;
+    } else if (cp === 9) {
+      width += fontSizePx * 2;
+    } else {
+      width += fontSizePx * 0.6;
+    }
+  }
+  return width;
+}
+
+function estimateWrappedLines(text: string, innerWidthPx: number, fontSizePx: number): number {
+  const trimmed = text.trim();
+  if (trimmed.length === 0) {
+    return 0;
+  }
+  const safeWidth = Math.max(48, innerWidthPx);
+  const rawLines = trimmed.split(/\r?\n/);
+  let totalLines = 0;
+  let prevBlank = false;
+  for (const rawLine of rawLines) {
+    const line = rawLine.trim();
+    if (line.length === 0) {
+      if (!prevBlank && totalLines > 0) {
+        totalLines += 0.4;
+      }
+      prevBlank = true;
+      continue;
+    }
+    prevBlank = false;
+    const visualWidth = estimateTextVisualWidthPx(line, fontSizePx);
+    totalLines += Math.max(1, Math.ceil(visualWidth / safeWidth));
+  }
+  return Math.ceil(totalLines);
+}
+
+/**
+ * Estimates a realistic conservative upper bound on a card's rendered `(width, height)` in px
+ * based on its `kind`, `width`, `title`, `content`, `aiMeta.keyPoints`, `table`, or `timeline`
+ * payloads (accounting for CJK character wrapping inside the card width).
+ */
+export function estimateNodeSize(node: CanvasNode): NodeSizeInput {
+  const width = positiveFiniteOr(node.width, DEFAULT_CARD_WIDTHS[node.kind]);
+  const floorHeight = AUTO_LAYOUT_CONSERVATIVE_HEIGHTS[node.kind];
+
+  if (isNoteLikeKind(node.kind)) {
+    const nodeHasAi = hasAiAnswer(node);
+    const explicitKeyPoints = (node.aiMeta?.keyPoints ?? [])
+      .map((p) => p.trim())
+      .filter((p) => p.length > 0)
+      .slice(0, MAX_CANVAS_NOTE_KEY_POINTS);
+    const keyPoints =
+      explicitKeyPoints.length > 0
+        ? explicitKeyPoints
+        : nodeHasAi && node.aiMeta?.status !== "streaming" && node.content.trim().length > 0
+          ? extractFallbackKeyPoints(node.content, 4).slice(0, MAX_CANVAS_NOTE_KEY_POINTS)
+          : [];
+
+    if (keyPoints.length > 0) {
+      // .card--note .card__full (32px) + .note__points-face (30px) + border/safety cushion (12px)
+      const baseChromeH = 74;
+      const metaH = nodeHasAi ? 24 : 0;
+      const titleInnerW = Math.max(80, width - 68 - (node.isRoot ? 16 : 0));
+      const titleLines = Math.max(
+        1,
+        estimateWrappedLines(node.title || "自由笔记", titleInnerW, 17),
+      );
+      const titleH = titleLines * 26;
+      const dividerH = 21;
+      const kpInnerW = Math.max(80, width - 80);
+      let keyPointsH = 0;
+      for (const kp of keyPoints) {
+        const lines = Math.max(1, estimateWrappedLines(kp, kpInnerW, 15));
+        keyPointsH += lines * 25;
+      }
+      keyPointsH += Math.max(0, keyPoints.length - 1) * 6;
+      const estimated = Math.ceil(baseChromeH + metaH + titleH + dividerH + keyPointsH);
+      return { width, height: Math.max(floorHeight, estimated) };
+    }
+
+    // Plain note browse face (title + capped markdown body)
+    const baseChromeH = 48;
+    const metaH = nodeHasAi ? 24 : 0;
+    const innerW = Math.max(80, width - 36);
+    const titleLines = Math.max(1, estimateWrappedLines(node.title || "标题", innerW, 17));
+    const titleH = titleLines * 26 + 12;
+    const bodyLines = Math.min(
+      MAX_CANVAS_NOTE_BROWSE_LINES,
+      estimateWrappedLines(node.content, innerW, 16),
+    );
+    const bodyH = bodyLines * 27;
+    const estimated = Math.ceil(baseChromeH + metaH + titleH + bodyH);
+    return { width, height: Math.max(floorHeight, estimated) };
+  }
+
+  if (node.kind === "table") {
+    const table = node.table;
+    const baseChromeH = 44;
+    const titleLines = Math.max(
+      1,
+      estimateWrappedLines(node.title || "未命名表格", Math.max(100, width - 64), 17),
+    );
+    const titleH = titleLines * 26 + 10;
+    const captionH = table?.caption?.trim() ? 22 : 0;
+    const headerRowH = 38;
+    const cols = table?.columns ?? [];
+    const colCount = Math.max(1, cols.length);
+    const colInnerW = Math.max(48, (width - 44) / colCount - 16);
+    const rows = table?.rows ?? [];
+    const visibleRows = rows.slice(0, MAX_CANVAS_TABLE_ROWS);
+    let rowsH = 0;
+    for (const row of visibleRows) {
+      let maxCellLines = 1;
+      for (const col of cols) {
+        const cellVal = Object.hasOwn(row.cells, col.id) ? (row.cells[col.id] ?? "") : "";
+        const lines = Math.max(1, estimateWrappedLines(cellVal, colInnerW, 14));
+        if (lines > maxCellLines) {
+          maxCellLines = lines;
+        }
+      }
+      rowsH += maxCellLines * 22 + 16;
+    }
+    const footerH = rows.length > MAX_CANVAS_TABLE_ROWS ? 28 : 0;
+    const estimated = Math.ceil(baseChromeH + titleH + captionH + headerRowH + rowsH + footerH);
+    return { width, height: Math.max(floorHeight, estimated) };
+  }
+
+  // timeline_task
+  const timeline = node.timeline;
+  const baseChromeH = 44;
+  const titleLines = Math.max(
+    1,
+    estimateWrappedLines(node.title || "未命名时间线", Math.max(100, width - 64), 17),
+  );
+  const titleH = titleLines * 26 + 10;
+  const descH = timeline?.description?.trim()
+    ? estimateWrappedLines(timeline.description, Math.max(100, width - 40), 14) * 21 + 6
+    : 0;
+  const axisH = 28;
+  const items = timeline?.items ?? [];
+  const visibleItems = items.slice(0, MAX_CANVAS_TIMELINE_ITEMS);
+  const labelInnerW = Math.max(80, width * 0.42);
+  let itemsH = 0;
+  for (const item of visibleItems) {
+    const lines = Math.max(1, estimateWrappedLines(item.title, labelInnerW, 14));
+    itemsH += lines * 22 + 16;
+  }
+  const footerH = items.length > MAX_CANVAS_TIMELINE_ITEMS ? 28 : 0;
+  const estimated = Math.ceil(baseChromeH + titleH + descH + axisH + itemsH + footerH);
+  return { width, height: Math.max(floorHeight, estimated) };
+}
+
 /**
  * Resolves effective width and height (px) for a node, preferring measured/cached `nodeSizes`,
- * then persisted node dimensions, then conservative kind-based defaults.
+ * then persisted node dimensions, then conservative content-aware `estimateNodeSize(node)`.
+ * When `options.conservativeUpperBound` is true, takes `Math.max(measuredHeight, estimatedHeight)`
+ * so stale pre-update DOM measurements never underestimate a freshly expanded card.
  */
 export function resolveLayoutNodeSize(
   node: CanvasNode,
   nodeSizes?: ReadonlyMap<string, NodeSizeInput>,
+  options?: { readonly conservativeUpperBound?: boolean },
 ): NodeSizeInput {
   const override = nodeSizes?.get(node.id);
   const defaultWidth = DEFAULT_CARD_WIDTHS[node.kind];
-  const defaultHeight = AUTO_LAYOUT_CONSERVATIVE_HEIGHTS[node.kind];
   const width = positiveFiniteOr(override?.width, positiveFiniteOr(node.width, defaultWidth));
-  const height = positiveFiniteOr(override?.height, positiveFiniteOr(node.height, defaultHeight));
-  return { width, height };
+  const measuredOrPersistedHeight = positiveFiniteOr(
+    override?.height,
+    positiveFiniteOr(node.height, 0),
+  );
+  if (measuredOrPersistedHeight > 0) {
+    if (options?.conservativeUpperBound) {
+      const estimated = estimateNodeSize(node);
+      return { width, height: Math.max(measuredOrPersistedHeight, estimated.height) };
+    }
+    return { width, height: measuredOrPersistedHeight };
+  }
+  const estimated = estimateNodeSize(node);
+  return { width, height: estimated.height };
 }
 
 /**
@@ -1280,6 +1469,183 @@ export function organizeWorkspaceLayout(
       positions.set(id, nextPos);
       previousPositions.set(id, { x: origX, y: origY });
       movedNodeIds.push(id);
+    }
+  }
+
+  return { positions, previousPositions, movedNodeIds };
+}
+
+interface RelaxResizeItem {
+  readonly id: string;
+  readonly x: number;
+  y: number;
+  readonly origX: number;
+  readonly origY: number;
+  readonly width: number;
+  readonly height: number;
+  readonly isUpdated: boolean;
+  readonly immovable: boolean;
+  pushed: boolean;
+}
+
+function xIntervalsIntersect(
+  a: Readonly<LayoutRect>,
+  b: Readonly<LayoutRect>,
+  minGap: number,
+): boolean {
+  return a.x < b.x + b.width + minGap && a.x + a.width + minGap > b.x;
+}
+
+/**
+ * Local cascading downward relaxation after one or more nodes grow taller (e.g. `update_node`).
+ *
+ * Strict Stable-Anchor Invariants:
+ * - Updated node(s) themselves NEVER move (displacement `0`).
+ * - Any node in `pinnedNodeIds` or `busyNodeIds` NEVER moves (displacement `0`).
+ * - Any unrelated node whose X-interval does not intersect an updated or pushed blocker (within
+ *   `minGap`) NEVER moves (displacement `0`).
+ * - Nodes strictly above a growing node NEVER move.
+ * - Effective height of updated nodes uses `Math.max(measuredHeight, estimateNodeSize(node).height)`
+ *   so stale pre-update DOM measurements never underestimate freshly expanded content.
+ * - Pushed nodes that would land on an immovable (pinned/busy/updated) obstacle skip cleanly below it.
+ * - Bounded iteration cap & finite-coordinate guards guarantee deterministic termination.
+ */
+export function relaxAfterNodeResize(options: RelaxAfterNodeResizeOptions): LayoutDeltaResult {
+  const emptyResult: LayoutDeltaResult = {
+    positions: new Map(),
+    previousPositions: new Map(),
+    movedNodeIds: [],
+  };
+
+  if (options.updatedNodeIds.length === 0) {
+    return emptyResult;
+  }
+
+  const minGap = Math.max(0, finiteOr(options.minGap, AUTO_LAYOUT_MIN_GAP_PX));
+  const updatedSet = new Set(options.updatedNodeIds);
+  const pinnedSet = options.pinnedNodeIds ?? new Set<string>();
+  const busySet = options.busyNodeIds ?? new Set<string>();
+
+  const items: RelaxResizeItem[] = [];
+  let hasActiveUpdated = false;
+
+  for (const node of options.nodes) {
+    if (node.deletedAt !== null) {
+      continue;
+    }
+    if (!Number.isFinite(node.x) || !Number.isFinite(node.y)) {
+      continue;
+    }
+    const isUpdated = updatedSet.has(node.id);
+    if (isUpdated) {
+      hasActiveUpdated = true;
+    }
+    const size = resolveLayoutNodeSize(node, options.nodeSizes, {
+      conservativeUpperBound: isUpdated,
+    });
+    const immovable = isUpdated || pinnedSet.has(node.id) || busySet.has(node.id);
+    items.push({
+      id: node.id,
+      x: node.x,
+      y: node.y,
+      origX: node.x,
+      origY: node.y,
+      width: size.width,
+      height: size.height,
+      isUpdated,
+      immovable,
+      pushed: false,
+    });
+  }
+
+  if (!hasActiveUpdated || items.length <= 1) {
+    return emptyResult;
+  }
+
+  const immovableItems = items.filter((item) => item.immovable);
+  const movableItems = items.filter((item) => !item.immovable);
+  if (movableItems.length === 0) {
+    return emptyResult;
+  }
+
+  const activeBlockers = new Set<string>();
+  for (const item of items) {
+    if (item.isUpdated) {
+      activeBlockers.add(item.id);
+    }
+  }
+
+  const skipImmovableObstaclesDown = (item: RelaxResizeItem): void => {
+    const maxSteps = immovableItems.length + 1;
+    for (let step = 0; step < maxSteps; step += 1) {
+      let nextY = item.y;
+      for (const obs of immovableItems) {
+        if (layoutRectsCollide(item, obs, minGap)) {
+          const clearedY = Math.ceil(obs.y + obs.height + minGap);
+          if (clearedY > nextY) {
+            nextY = clearedY;
+          }
+        }
+      }
+      if (nextY === item.y) {
+        break;
+      }
+      item.y = nextY;
+    }
+  };
+
+  const maxPasses = Math.min(Math.max(8, movableItems.length + 2), 256);
+
+  for (let pass = 0; pass < maxPasses; pass += 1) {
+    movableItems.sort((a, b) => a.y - b.y || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+    let anyMovedInPass = false;
+
+    for (const item of movableItems) {
+      let requiredY = item.y;
+
+      for (const blocker of items) {
+        if (blocker.id === item.id || !activeBlockers.has(blocker.id)) {
+          continue;
+        }
+        if (!xIntervalsIntersect(item, blocker, minGap)) {
+          continue;
+        }
+        if (!layoutRectsCollide(item, blocker, minGap)) {
+          continue;
+        }
+        // Only push nodes at or below the blocker (never push nodes strictly above a growing card)
+        if (item.y + item.height / 2 < blocker.y) {
+          continue;
+        }
+        const candidateY = Math.ceil(blocker.y + blocker.height + minGap);
+        if (candidateY > requiredY) {
+          requiredY = candidateY;
+        }
+      }
+
+      if (requiredY > item.y) {
+        item.y = requiredY;
+        item.pushed = true;
+        activeBlockers.add(item.id);
+        skipImmovableObstaclesDown(item);
+        anyMovedInPass = true;
+      }
+    }
+
+    if (!anyMovedInPass) {
+      break;
+    }
+  }
+
+  const positions = new Map<string, LayoutPoint>();
+  const previousPositions = new Map<string, LayoutPoint>();
+  const movedNodeIds: string[] = [];
+
+  for (const item of movableItems) {
+    if (item.pushed && item.y !== item.origY && Number.isFinite(item.y)) {
+      positions.set(item.id, { x: item.x, y: item.y });
+      previousPositions.set(item.id, { x: item.origX, y: item.origY });
+      movedNodeIds.push(item.id);
     }
   }
 

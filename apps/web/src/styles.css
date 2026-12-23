@@ -7951,12 +7951,19 @@ html[data-kb-open="true"] .drawer__mobile-submit-bar {
   display: inline-flex;
   align-items: center;
   gap: 5px;
+  flex: 1 1 auto;
   min-width: 0;
   overflow: hidden;
   white-space: nowrap;
 }
 
+.brainstorm-chat__context-left > span {
+  flex-shrink: 0;
+}
+
 .brainstorm-chat__focus-btn {
+  flex: 0 1 auto;
+  min-width: 0;
   border: 0;
   padding: 0;
   background: transparent;
@@ -7967,6 +7974,14 @@ html[data-kb-open="true"] .drawer__mobile-submit-bar {
   text-overflow: ellipsis;
   white-space: nowrap;
   max-width: 180px;
+}
+
+.brainstorm-chat__focus-label {
+  display: block;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .brainstorm-chat__focus-btn:hover {

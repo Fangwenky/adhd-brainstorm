@@ -5,17 +5,21 @@ import {
   createCanvasEdge,
   createNoteNode,
   createTableNode,
+  createTimelineTaskItem,
+  createTimelineTaskNode,
 } from "../schema/domain.js";
 import {
   AUTO_LAYOUT_COLUMN_GAP_PX,
   AUTO_LAYOUT_GROUP_GAP_PX,
   AUTO_LAYOUT_MIN_GAP_PX,
   computeRectAxisGap,
+  estimateNodeSize,
   type LayoutRect,
   layoutReparentedSubtree,
   type NodeSizeInput,
   organizeWorkspaceLayout,
   placeNewBrainstormNode,
+  relaxAfterNodeResize,
   resolveLayoutNodeSize,
 } from "./autoLayout.js";
 
@@ -708,6 +712,304 @@ describe("autoLayout — stable-anchor incremental brainstorm layout engine", ()
       const elapsedMs = performance.now() - startMs;
       expect(delta.movedNodeIds).toEqual(["n-299"]);
       expect(elapsedMs).toBeLessThan(150);
+    });
+  });
+
+  describe("[v0.6 Hotfix] estimateNodeSize & relaxAfterNodeResize", () => {
+    it("conservatively upper-bounds note keyPoints, plain markdown body, table rows, and timeline items", () => {
+      const baseAiMeta = {
+        providerId: "demo-brainstorm",
+        model: "demo-brainstorm-v06",
+        status: "completed" as const,
+        timestampLabel: "",
+        keyPointsSource: "stream" as const,
+      };
+      const turn1Note = makeNode("t2", {
+        width: 340,
+        height: null,
+        title: "目标与核心约束",
+        content: "界定核心成功指标、资源预算与边界条件。",
+        aiMeta: {
+          ...baseAiMeta,
+          keyPoints: ["明确核心验收指标", "识别时间与人力边界"],
+        },
+      });
+      const turn2Note = makeNode("t2", {
+        ...turn1Note,
+        aiMeta: {
+          ...baseAiMeta,
+          keyPoints: [
+            "明确核心验收指标",
+            "识别时间与人力边界",
+            "聚焦：细化缓存一致性并补充方案对比表",
+          ],
+        },
+      });
+      const turn5Note = makeNode("t2", {
+        ...turn1Note,
+        aiMeta: {
+          ...baseAiMeta,
+          keyPoints: [
+            "明确核心验收指标",
+            "识别时间与人力边界",
+            "聚焦：细化缓存一致性并补充方案对比表",
+            "聚焦：补充灰度回滚与降级策略",
+            "聚焦：压测吞吐与延迟基线",
+            "聚焦：明确研发里程碑与验收标准",
+          ],
+        },
+      });
+
+      const s1 = estimateNodeSize(turn1Note);
+      const s2 = estimateNodeSize(turn2Note);
+      const s5 = estimateNodeSize(turn5Note);
+      expect(s1.height).toBeGreaterThanOrEqual(200);
+      expect(s2.height).toBeGreaterThanOrEqual(244);
+      expect(s5.height).toBeGreaterThanOrEqual(340);
+      expect(s2.height).toBeGreaterThan(s1.height);
+      expect(s5.height).toBeGreaterThan(s2.height);
+
+      // Plain note without keyPoints grows when markdown lines are appended
+      const shortPlain = makeNode("plain", {
+        width: 340,
+        height: null,
+        title: "备忘",
+        content: "第一行要点",
+      });
+      const longPlain = makeNode("plain", {
+        ...shortPlain,
+        content: [
+          "- 第一条核心约束说明与边界",
+          "- 第二条性能延迟要求与上限",
+          "- 第三条兼容性与迁移策略",
+          "- 第四条安全审计与权限校验",
+          "- 第五条灰度发布与回滚机制",
+          "- 第六条监控告警与值班响应",
+        ].join("\n"),
+      });
+      expect(estimateNodeSize(longPlain).height).toBeGreaterThan(
+        estimateNodeSize(shortPlain).height,
+      );
+
+      // Table and timeline cards grow with rows / items
+      const tallTable = createTableNode({
+        id: "tbl",
+        workspaceId: "ws-1",
+        title: "多行方案对比表",
+        width: 480,
+        height: null,
+        table: {
+          caption: "关键指标对比",
+          columns: [
+            { id: "c1", label: "维度" },
+            { id: "c2", label: "方案 A" },
+            { id: "c3", label: "方案 B" },
+          ],
+          rows: Array.from({ length: 7 }, (_, i) => ({
+            id: `r-${i}`,
+            cells: { c1: `维度 ${i + 1}`, c2: "快速落地", c3: "长期扩展" },
+          })),
+        },
+      });
+      expect(estimateNodeSize(tallTable).height).toBeGreaterThan(360);
+
+      const tallTimeline = createTimelineTaskNode({
+        id: "tl",
+        workspaceId: "ws-1",
+        title: "交付路线图",
+        width: 480,
+        height: null,
+        timeline: {
+          lane: "交付路线图",
+          items: Array.from({ length: 7 }, (_, i) =>
+            createTimelineTaskItem({
+              id: `it-${i}`,
+              title: `阶段任务 ${i + 1}`,
+              status: "todo",
+              priority: "medium",
+              startRatio: i * 0.1,
+              endRatio: Math.min(1, i * 0.1 + 0.2),
+            }),
+          ),
+        },
+      });
+      expect(estimateNodeSize(tallTimeline).height).toBeGreaterThan(360);
+    });
+
+    it("pushes single-level and multi-level cascading siblings downward with >= 24px gap even with stale pre-update DOM nodeSizes", () => {
+      const root = makeNode("root", { x: 0, y: 0, width: 340, height: null, isRoot: true });
+      const above = makeNode("above", {
+        x: 420,
+        y: -224,
+        width: 340,
+        height: null,
+        parentId: "root",
+      });
+      // Updated card grew from 190px -> ~286px+ via appended keyPoints, while stale nodeSizes still says 190px!
+      const updated = makeNode("updated", {
+        x: 420,
+        y: 0,
+        width: 340,
+        height: null,
+        parentId: "root",
+        title: "目标与核心约束",
+        aiMeta: {
+          providerId: "demo",
+          model: "demo-brainstorm-v06",
+          status: "completed",
+          timestampLabel: "",
+          keyPoints: [
+            "明确核心验收指标",
+            "识别时间与人力边界",
+            "聚焦：细化缓存一致性并补充方案对比表",
+            "聚焦：补充灰度发布与回滚策略方案",
+          ],
+          keyPointsSource: "stream",
+        },
+      });
+      const sib1 = makeNode("sib1", {
+        x: 420,
+        y: 224,
+        width: 340,
+        height: null,
+        parentId: "root",
+      });
+      const sib2 = makeNode("sib2", {
+        x: 420,
+        y: 448,
+        width: 340,
+        height: null,
+        parentId: "root",
+      });
+      const otherCol = makeNode("otherCol", {
+        x: 840,
+        y: 224,
+        width: 340,
+        height: null,
+        parentId: "updated",
+      });
+
+      // Stale pre-update DOM heights from before update_node reflowed DOM
+      const staleNodeSizes = new Map<string, NodeSizeInput>([
+        ["root", { width: 340, height: 190 }],
+        ["above", { width: 340, height: 190 }],
+        ["updated", { width: 340, height: 190 }],
+        ["sib1", { width: 340, height: 190 }],
+        ["sib2", { width: 340, height: 190 }],
+        ["otherCol", { width: 340, height: 190 }],
+      ]);
+
+      const nodes = [root, above, updated, sib1, sib2, otherCol];
+      const delta = relaxAfterNodeResize({
+        updatedNodeIds: ["updated"],
+        nodes,
+        edges: [],
+        nodeSizes: staleNodeSizes,
+      });
+
+      // Stable-anchor invariants: updated node, node strictly above, and other columns NEVER move
+      expect(delta.positions.has("updated")).toBe(false);
+      expect(delta.positions.has("root")).toBe(false);
+      expect(delta.positions.has("above")).toBe(false);
+      expect(delta.positions.has("otherCol")).toBe(false);
+
+      // Both sib1 and sib2 cascaded downward cleanly
+      expect(delta.movedNodeIds).toEqual(["sib1", "sib2"]);
+      expect(delta.previousPositions.get("sib1")).toEqual({ x: 420, y: 224 });
+      expect(delta.previousPositions.get("sib2")).toEqual({ x: 420, y: 448 });
+
+      const updatedEstimatedH = estimateNodeSize(updated).height;
+      const effectiveSizes = new Map(staleNodeSizes);
+      effectiveSizes.set("updated", { width: 340, height: updatedEstimatedH });
+
+      const afterNodes = nodes.map((n) => {
+        const p = delta.positions.get(n.id);
+        return p ? { ...n, x: p.x, y: p.y } : n;
+      });
+      assertAllPairsMinGap(afterNodes, AUTO_LAYOUT_MIN_GAP_PX, effectiveSizes);
+
+      // previousPositions losslessly restores every moved node
+      const restored = afterNodes.map((n) => {
+        const prev = delta.previousPositions.get(n.id);
+        return prev ? { ...n, x: prev.x, y: prev.y } : n;
+      });
+      expect(restored.find((n) => n.id === "sib1")?.y).toBe(224);
+      expect(restored.find((n) => n.id === "sib2")?.y).toBe(448);
+    });
+
+    it("keeps pinned and busy nodes strictly stationary (0 displacement) and skips pushed nodes cleanly past pinned obstacles below", () => {
+      const updated = makeNode("u", { x: 420, y: 0, width: 340, height: 340 });
+      const movable = makeNode("m", { x: 420, y: 224, width: 340, height: 180 });
+      // Pinned obstacle sits where `m` would otherwise land (340 + 24 = 364, spanning [364, 544])
+      const pinned = makeNode("p", { x: 420, y: 450, width: 340, height: 180 });
+      // Busy node also right below pinned obstacle
+      const busy = makeNode("b", { x: 420, y: 654, width: 340, height: 180 });
+      // Movable tail right below busy node
+      const tail = makeNode("t", { x: 420, y: 858, width: 340, height: 180 });
+
+      const nodes = [updated, movable, pinned, busy, tail];
+      const delta = relaxAfterNodeResize({
+        updatedNodeIds: ["u"],
+        nodes,
+        edges: [],
+        pinnedNodeIds: new Set(["p"]),
+        busyNodeIds: new Set(["b"]),
+      });
+
+      expect(delta.positions.has("u")).toBe(false);
+      expect(delta.positions.has("p")).toBe(false);
+      expect(delta.positions.has("b")).toBe(false);
+
+      // `m` skipped past BOTH `p` (450+180+24=654) AND `b` (654+180+24=858), landing at 858,
+      // and cascaded `t` down to 858+180+24 = 1062!
+      expect(delta.positions.get("m")).toEqual({ x: 420, y: 858 });
+      expect(delta.positions.get("t")).toEqual({ x: 420, y: 1062 });
+
+      const afterNodes = nodes.map((n) => {
+        const p = delta.positions.get(n.id);
+        return p ? { ...n, x: p.x, y: p.y } : n;
+      });
+      assertAllPairsMinGap(afterNodes, AUTO_LAYOUT_MIN_GAP_PX);
+    });
+
+    it("guards safely against non-finite (NaN / Infinity) coordinates without crashing or emitting NaN", () => {
+      const updated = makeNode("u", { x: 420, y: 0, width: 340, height: 320 });
+      const sib = makeNode("s", { x: 420, y: 200, width: 340, height: 180 });
+      const badNaN = makeNode("bad-nan", {
+        x: Number.NaN,
+        y: Number.NaN,
+        width: 340,
+        height: 180,
+      });
+      const badInf = makeNode("bad-inf", {
+        x: 420,
+        y: Number.POSITIVE_INFINITY,
+        width: 340,
+        height: 180,
+      });
+
+      const delta = relaxAfterNodeResize({
+        updatedNodeIds: ["u"],
+        nodes: [updated, sib, badNaN, badInf],
+        edges: [],
+      });
+
+      expect(delta.movedNodeIds).toEqual(["s"]);
+      const nextS = delta.positions.get("s");
+      expect(nextS).toEqual({ x: 420, y: 344 });
+      expect(Number.isFinite(nextS?.x)).toBe(true);
+      expect(Number.isFinite(nextS?.y)).toBe(true);
+      expect(delta.positions.has("bad-nan")).toBe(false);
+      expect(delta.positions.has("bad-inf")).toBe(false);
+
+      // Non-finite updated node itself returns empty delta cleanly
+      const badUpdated = makeNode("u-bad", { x: Number.NaN, y: 0, width: 340, height: 320 });
+      const deltaBad = relaxAfterNodeResize({
+        updatedNodeIds: ["u-bad"],
+        nodes: [badUpdated, sib],
+        edges: [],
+      });
+      expect(deltaBad.movedNodeIds).toEqual([]);
     });
   });
 });
