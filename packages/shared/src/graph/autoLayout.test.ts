@@ -766,9 +766,9 @@ describe("autoLayout — stable-anchor incremental brainstorm layout engine", ()
       expect(s1.width).toBe(268);
       expect(s1.height).toBeGreaterThanOrEqual(140);
       expect(s2.height).toBeGreaterThanOrEqual(180);
-      expect(s5.height).toBeGreaterThanOrEqual(290);
       expect(s2.height).toBeGreaterThan(s1.height);
-      expect(s5.height).toBeGreaterThan(s2.height);
+      // Card face caps visible keyPoints to 3 (matching NoteCard MAX_CANVAS_KEY_POINTS = 3)
+      expect(s5.height).toBe(s2.height);
 
       // Plain note without keyPoints grows when markdown lines are appended
       const shortPlain = makeNode("plain", {
@@ -1250,6 +1250,24 @@ describe("autoLayout — stable-anchor incremental brainstorm layout engine", ()
       expect(hLong - hShort).toBeLessThanOrEqual(28);
       // Manual Ask AI card (keeps top model·time meta row) estimates taller than Brainstorm card (hides face meta)
       expect(hManual).toBeGreaterThan(hShort);
+
+      // Queued Brainstorm card retains top status/meta row and does not reserve completed body hint height
+      const queuedNote = makeNode("bs-queued", {
+        ...shortBodyNote,
+        aiMeta: {
+          providerId: "p1",
+          model: "MiniMax-M3.1-Flash",
+          status: "queued",
+          timestampLabel: "20:13",
+          keyPoints: [
+            "输入：目标、环境、约束与边界条件",
+            "失败策略：澄清、拒绝、降级与回滚",
+            "验收标准：明确可度量的完成定义",
+          ],
+          keyPointsSource: "stream",
+        },
+      });
+      expect(estimateNodeSize(queuedNote).height).toBeGreaterThan(hShort);
 
       // Reflow after update_node adds long body pushes sibling down cleanly with >= 24px clearance
       const sib = makeNode("bs-sib", {

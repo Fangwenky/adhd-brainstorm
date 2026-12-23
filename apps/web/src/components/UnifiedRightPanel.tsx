@@ -2432,6 +2432,9 @@ export const UnifiedRightPanel = memo(function UnifiedRightPanel({
                           data-jump-to-chat-msg={nodeChatProvenance.messageId}
                           onClick={() => {
                             flushAllDrafts();
+                            setMenuOpen(false);
+                            setLocalTouchSelectionActive(false);
+                            onClearSelection?.();
                             onJumpToChatMessage(nodeChatProvenance.messageId);
                           }}
                         >

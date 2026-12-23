@@ -1697,7 +1697,7 @@ describe("BrainstormController — concurrency, isolation, persistence & atomic 
       workspaceId: "ws-reflow",
       x: 420,
       y: 0,
-      width: 340,
+      width: 268,
       height: null,
       parentId: "n-root",
       title: "目标与核心约束",
@@ -1763,7 +1763,7 @@ describe("BrainstormController — concurrency, isolation, persistence & atomic 
     // Simulate stale pre-update DOM measured sizes (190px from before update_node renders)
     const staleDomSizes = new Map([
       ["n-root", { width: 340, height: 190 }],
-      ["n-focus", { width: 340, height: 190 }],
+      ["n-focus", { width: 268, height: 190 }],
       ["n-sib-1", { width: 340, height: 190 }],
       ["n-sib-2", { width: 340, height: 190 }],
       ["n-above", { width: 340, height: 190 }],
@@ -1777,9 +1777,10 @@ describe("BrainstormController — concurrency, isolation, persistence & atomic 
         op: "update_node",
         nodeId: "n-focus",
         mode: "append",
-        content: "补充方向：明确并发一致性边界、SLA 目标与灰度回滚要求。",
+        content:
+          "补充方向：明确并发一致性边界、SLA 目标与灰度回滚要求，覆盖多区域故障切换、缓存失效策略、限流熔断阈值、容量水位预测以及全链路压测基线与值班告警响应规范，确保上线前所有关键风险都有可量化验收标准与一键回滚预案。",
         keyPoints: [
-          "聚焦：细化缓存一致性并补充方案对比表",
+          "聚焦：细化缓存一致性并补充方案对比表，明确读写分离延迟边界、双写补偿机制、灰度发布节奏与自动回滚触发条件",
           "聚焦：补充灰度发布与自动回滚机制设计",
           "聚焦：明确压测基线与告警响应规范",
         ],
@@ -1875,7 +1876,7 @@ describe("BrainstormController — concurrency, isolation, persistence & atomic 
       workspaceId: "ws-pin-busy",
       x: 420,
       y: 0,
-      width: 340,
+      width: 268,
       height: null,
       title: "目标与核心约束",
       aiMeta: {
@@ -1935,8 +1936,10 @@ describe("BrainstormController — concurrency, isolation, persistence & atomic 
         op: "update_node",
         nodeId: "n-focus",
         mode: "append",
+        content:
+          "补充高可用与容灾约束说明：明确多活切换 RTO/RPO 上限、并发写入冲突解决策略、灰度放量分批指标、自动熔断与降级回滚阈值以及压测演练验收清单，确保关键链路具备可验证的韧性保障。",
         keyPoints: [
-          "新增要点 3：高可用 SLA 指标与容灾演练",
+          "新增要点 3：高可用 SLA 指标与容灾演练，覆盖多活切换窗口、并发写入冲突合并边界与异常自动熔断回滚阈值",
           "新增要点 4：并发写入与冲突合并边界",
           "新增要点 5：灰度放量与异常熔断阈值",
         ],
@@ -2416,12 +2419,13 @@ describe("BrainstormController — concurrency, isolation, persistence & atomic 
         kind: "note",
         title: "  context   assembly ",
         keyPoints: [
-          "要点 2：L1 树状骨架与预算压缩策略",
-          "要点 3：L2 焦点节点与一跳邻居装配",
+          "要点 2：L1 树状骨架与预算压缩策略，在受控令牌上限内完整保留核心层级路径与模块覆盖状态",
+          "要点 3：L2 焦点节点与一跳邻居装配，动态注入当前聚焦节点正文、关键要点及跨分支关联卡片",
           "要点 4：L3 确定性工作记忆防漂移",
           "要点 5：统一 XML 控制标签注入转义",
         ],
-        content: "通过 L1/L2/L3 分层上下文工程，在严格预算下保留全局拓扑与近期轮次细节。",
+        content:
+          "通过 L1/L2/L3 分层上下文工程，在严格预算下保留全局拓扑与近期轮次细节，并结合确定性工作记忆、目标模块覆盖度追踪与统一 XML 控制标签转义机制，彻底杜绝多轮脑暴中的上下文漂移与重复建卡问题。",
       }),
       BRAINSTORM_END_OPS_MARKER,
     ].join("\n");

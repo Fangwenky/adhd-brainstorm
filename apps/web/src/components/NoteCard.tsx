@@ -448,7 +448,10 @@ export const NoteCard = memo(function NoteCard({
     }
   }
 
-  const isBrainstormCard = isBrainstormGenerated ?? isBrainstormGeneratedNote(node);
+  const isManualAskAiNode =
+    (node.prompt?.trim().length ?? 0) > 0 && (node.aiMeta?.timestampLabel?.trim().length ?? 0) > 0;
+  const isBrainstormCard =
+    !isManualAskAiNode && (isBrainstormGenerated ?? isBrainstormGeneratedNote(node));
   const showFaceMetaRow = nodeHasAi && metaParts.length > 0 && !(isBrainstormCard && !isStreaming);
   const showBodyHint =
     showKeyPointsView &&

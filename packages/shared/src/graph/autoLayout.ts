@@ -142,7 +142,7 @@ function compareNodesDeterministic(a: CanvasNode, b: CanvasNode): number {
   return 0;
 }
 
-const MAX_CANVAS_NOTE_KEY_POINTS = 6;
+const MAX_CANVAS_NOTE_KEY_POINTS = 3;
 const MAX_CANVAS_NOTE_BROWSE_LINES = 8;
 const MAX_CANVAS_TABLE_ROWS = 8;
 const MAX_CANVAS_TIMELINE_ITEMS = 8;
@@ -213,6 +213,8 @@ export function estimateNodeSize(
 
   if (isNoteLikeKind(node.kind)) {
     const nodeHasAi = hasAiAnswer(node);
+    const isStreamingOrQueued =
+      node.aiMeta?.status === "streaming" || node.aiMeta?.status === "queued";
     const isBrainstormCard = isBrainstormGeneratedNoteLike(node);
     const explicitKeyPoints = (node.aiMeta?.keyPoints ?? [])
       .map((p) => p.trim())
@@ -221,7 +223,7 @@ export function estimateNodeSize(
     const keyPoints =
       explicitKeyPoints.length > 0
         ? explicitKeyPoints
-        : nodeHasAi && node.aiMeta?.status !== "streaming" && node.content.trim().length > 0
+        : nodeHasAi && !isStreamingOrQueued && node.content.trim().length > 0
           ? extractFallbackKeyPoints(node.content, 4).slice(0, MAX_CANVAS_NOTE_KEY_POINTS)
           : [];
 
@@ -246,8 +248,7 @@ export function estimateNodeSize(
       }
       keyPointsH += Math.max(0, keyPoints.length - 1) * (4 * scale);
       const hasBodyHint =
-        node.aiMeta?.status !== "streaming" &&
-        node.content.trim().length > NOTE_BODY_HINT_CHAR_THRESHOLD;
+        !isStreamingOrQueued && node.content.trim().length > NOTE_BODY_HINT_CHAR_THRESHOLD;
       const bodyHintH = hasBodyHint ? Math.ceil(22 * scale) : 0;
       const estimated = Math.ceil(baseChromeH + metaH + titleH + dividerH + keyPointsH + bodyHintH);
       return { width, height: Math.max(floorHeight, estimated) };

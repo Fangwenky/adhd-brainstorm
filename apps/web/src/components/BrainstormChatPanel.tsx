@@ -72,6 +72,8 @@ export interface BrainstormFailedTurnInfo {
   readonly partialCompleted: boolean;
 }
 
+export const CHAT_CHIP_USER_MSG_IDS_KEY = "adhd-brainstorm:v07:chip-user-msg-ids";
+
 export interface BrainstormChatJumpRequest {
   readonly messageId: string;
   readonly seq: number;
@@ -133,6 +135,7 @@ export interface BrainstormChatPanelProps {
   readonly onContextPopoverOpenChange?: (open: boolean) => void;
   readonly contextPopoverCloseSignal?: number;
   readonly jumpToMessageRequest?: BrainstormChatJumpRequest | null;
+  readonly onConsumeJumpRequest?: () => void;
   readonly onEditableFocusChange?: (focused: boolean) => void;
   readonly onBodyPointerDown?: (e: ReactPointerEvent<HTMLDivElement>) => void;
 }
@@ -349,12 +352,19 @@ type MergedReceiptRow =
 
 function buildMergedReceiptRows(entries: readonly BrainstormDiffEntry[]): MergedReceiptRow[] {
   const contentUpdateEntries: BrainstormDiffEntry[] = [];
+  const uniqueNodes: Array<{ readonly nodeId: string; readonly title: string }> = [];
+  const seenIds = new Set<string>();
   for (const entry of entries) {
     if (entry.symbol === "↻" && !entry.deleted && entry.description.endsWith("（内容）")) {
       contentUpdateEntries.push(entry);
+      if (!seenIds.has(entry.nodeId)) {
+        seenIds.add(entry.nodeId);
+        const cleanTitle = entry.description.replace(/（内容）$/, "").trim() || entry.description;
+        uniqueNodes.push({ nodeId: entry.nodeId, title: cleanTitle });
+      }
     }
   }
-  if (contentUpdateEntries.length < 2) {
+  if (uniqueNodes.length < 2) {
     return entries.map((entry) => ({ kind: "single", entry }));
   }
 
@@ -366,14 +376,6 @@ function buildMergedReceiptRows(entries: readonly BrainstormDiffEntry[]): Merged
     if (contentUpdateSet.has(entry)) {
       if (!insertedMerged) {
         insertedMerged = true;
-        const uniqueNodes: Array<{ readonly nodeId: string; readonly title: string }> = [];
-        const seenIds = new Set<string>();
-        for (const item of contentUpdateEntries) {
-          if (seenIds.has(item.nodeId)) continue;
-          seenIds.add(item.nodeId);
-          const cleanTitle = item.description.replace(/（内容）$/, "").trim() || item.description;
-          uniqueNodes.push({ nodeId: item.nodeId, title: cleanTitle });
-        }
         rows.push({
           kind: "merged_content_updates",
           symbol: "↻",
@@ -786,6 +788,7 @@ export const BrainstormChatPanel = memo(function BrainstormChatPanel({
   onContextPopoverOpenChange,
   contextPopoverCloseSignal = 0,
   jumpToMessageRequest = null,
+  onConsumeJumpRequest,
   onEditableFocusChange,
   onBodyPointerDown,
 }: BrainstormChatPanelProps) {
@@ -804,6 +807,7 @@ export const BrainstormChatPanel = memo(function BrainstormChatPanel({
   const lastJumpSeqRef = useRef<number>(0);
   const highlightTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const chipDispatchLockRef = useRef<boolean>(false);
+  const chipDispatchLockTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const prevDraftTextRef = useRef<string>(draftText);
   const stickyBottomRef = useRef<boolean>(true);
   const trackedMentionsByWsRef = useRef<
@@ -899,25 +903,40 @@ export const BrainstormChatPanel = memo(function BrainstormChatPanel({
     }
   }, [compactMobileMode]);
 
+  const clearChipDispatchLockTimer = useCallback(() => {
+    if (chipDispatchLockTimerRef.current !== null) {
+      clearTimeout(chipDispatchLockTimerRef.current);
+      chipDispatchLockTimerRef.current = null;
+    }
+  }, []);
+
   useEffect(() => {
     void workspaceId;
     setMentionTrigger(null);
     setContextPopoverOpen(false);
     setModelMenuOpen(false);
     setStepCardExpandedOverrides({});
+    clearChipDispatchLockTimer();
     chipDispatchLockRef.current = false;
+    if (highlightTimerRef.current !== null) {
+      clearTimeout(highlightTimerRef.current);
+      highlightTimerRef.current = null;
+    }
+    setHighlightedMessageId(null);
     onPreviewTargetNodes?.([]);
-  }, [onPreviewTargetNodes, workspaceId]);
+  }, [clearChipDispatchLockTimer, onPreviewTargetNodes, workspaceId]);
 
   useEffect(() => {
     return () => {
       onPreviewTargetNodes?.([]);
+      clearChipDispatchLockTimer();
+      chipDispatchLockRef.current = false;
       if (highlightTimerRef.current !== null) {
         clearTimeout(highlightTimerRef.current);
         highlightTimerRef.current = null;
       }
     };
-  }, [onPreviewTargetNodes]);
+  }, [clearChipDispatchLockTimer, onPreviewTargetNodes]);
 
   // Programmatic close trigger for context popover (Android hardware back button)
   useEffect(() => {
@@ -937,9 +956,11 @@ export const BrainstormChatPanel = memo(function BrainstormChatPanel({
     const targetMsgId = jumpToMessageRequest.messageId;
     const container = scrollRef.current;
     const scrollAndPulse = () => {
-      const msgEl = container?.querySelector<HTMLElement>(
-        `[data-chat-msg-id="${CSS.escape ? CSS.escape(targetMsgId) : targetMsgId}"]`,
-      );
+      const escapedMsgId =
+        typeof CSS !== "undefined" && typeof CSS.escape === "function"
+          ? CSS.escape(targetMsgId)
+          : targetMsgId.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
+      const msgEl = container?.querySelector<HTMLElement>(`[data-chat-msg-id="${escapedMsgId}"]`);
       if (msgEl) {
         stickyBottomRef.current = false;
         const reducedMotion =
@@ -971,7 +992,8 @@ export const BrainstormChatPanel = memo(function BrainstormChatPanel({
       }
     };
     scrollAndPulse();
-  }, [compactMobileMode, jumpToMessageRequest]);
+    onConsumeJumpRequest?.();
+  }, [compactMobileMode, jumpToMessageRequest, onConsumeJumpRequest]);
 
   // Auto-close @ mention menu when draftText changes and no longer contains the active trigger token
   useEffect(() => {
@@ -1020,7 +1042,15 @@ export const BrainstormChatPanel = memo(function BrainstormChatPanel({
     const bottom = Math.max(12, layoutH - effectiveTop + 8);
     const availableAbove = effectiveTop - topSafeInset - 8;
     const maxHeight = Math.max(48, Math.min(240, availableAbove));
-    setMentionAnchorRect({ left, bottom, width, maxHeight });
+    setMentionAnchorRect((prev) =>
+      prev &&
+      prev.left === left &&
+      prev.bottom === bottom &&
+      prev.width === width &&
+      prev.maxHeight === maxHeight
+        ? prev
+        : { left, bottom, width, maxHeight },
+    );
   }, []);
 
   useLayoutEffect(() => {
@@ -1144,7 +1174,15 @@ export const BrainstormChatPanel = memo(function BrainstormChatPanel({
     const bottom = Math.max(12, layoutH - effectiveTop + 8);
     const availableAbove = effectiveTop - topSafeInset - 8;
     const maxHeight = Math.max(96, Math.min(360, availableAbove));
-    setContextPopoverAnchorRect({ left, bottom, width, maxHeight });
+    setContextPopoverAnchorRect((prev) =>
+      prev &&
+      prev.left === left &&
+      prev.bottom === bottom &&
+      prev.width === width &&
+      prev.maxHeight === maxHeight
+        ? prev
+        : { left, bottom, width, maxHeight },
+    );
   }, []);
 
   useLayoutEffect(() => {
@@ -1167,8 +1205,18 @@ export const BrainstormChatPanel = memo(function BrainstormChatPanel({
         });
       }
     };
+    const handleWindowScroll = (ev: Event) => {
+      const target = ev.target;
+      if (
+        target instanceof Node &&
+        (contextPopoverRef.current?.contains(target) || scrollRef.current?.contains(target))
+      ) {
+        return;
+      }
+      scheduleRefresh();
+    };
     window.addEventListener("resize", scheduleRefresh);
-    window.addEventListener("scroll", scheduleRefresh, true);
+    window.addEventListener("scroll", handleWindowScroll, true);
     vv?.addEventListener("resize", scheduleRefresh);
     vv?.addEventListener("scroll", scheduleRefresh);
 
@@ -1214,7 +1262,7 @@ export const BrainstormChatPanel = memo(function BrainstormChatPanel({
         pendingRafId = null;
       }
       window.removeEventListener("resize", scheduleRefresh);
-      window.removeEventListener("scroll", scheduleRefresh, true);
+      window.removeEventListener("scroll", handleWindowScroll, true);
       vv?.removeEventListener("resize", scheduleRefresh);
       vv?.removeEventListener("scroll", scheduleRefresh);
       panelEl?.removeEventListener("transitionend", onPanelTransitionEnd);
@@ -1318,13 +1366,16 @@ export const BrainstormChatPanel = memo(function BrainstormChatPanel({
     }
   }, [compactMobileMode, savedScrollTopRef, workspaceId]);
 
-  // Auto-scroll to bottom when new messages or streaming text arrive if user was near bottom
+  // Auto-scroll to bottom when new messages or streaming text/steps arrive if user was near bottom
   const streamTextLen = streamingState?.chatText.length ?? 0;
   const streamOpsLen = streamingState?.appliedOpsCount ?? 0;
+  const streamTurnId = streamingState?.turnId ?? null;
+  const streamStepsLen = streamingState?.steps?.length ?? 0;
   useEffect(() => {
     const el = scrollRef.current;
     if (!el || compactMobileMode || !stickyBottomRef.current) return;
-    if (messages.length + streamTextLen + streamOpsLen < 0) return;
+    if (messages.length + streamTextLen + streamOpsLen + streamStepsLen < 0) return;
+    void streamTurnId;
     el.scrollTop = el.scrollHeight;
     savedScrollTopRef?.current.set(workspaceId, el.scrollTop);
   }, [
@@ -1332,7 +1383,9 @@ export const BrainstormChatPanel = memo(function BrainstormChatPanel({
     messages.length,
     savedScrollTopRef,
     streamOpsLen,
+    streamStepsLen,
     streamTextLen,
+    streamTurnId,
     workspaceId,
   ]);
 
@@ -1347,16 +1400,27 @@ export const BrainstormChatPanel = memo(function BrainstormChatPanel({
   }, [compactMobileMode, draftText, isMobile]);
 
   const isStreaming = streamingState?.status === "streaming";
+  const streamingStatus = streamingState?.status ?? null;
 
   // Release rapid-click chip dispatch lock and clear hover preview when streaming state settles
   useEffect(() => {
+    void streamingStatus;
     if (isStreaming) {
+      clearChipDispatchLockTimer();
       onPreviewTargetNodes?.([]);
       setContextPopoverOpen(false);
     } else {
+      clearChipDispatchLockTimer();
       chipDispatchLockRef.current = false;
     }
-  }, [isStreaming, onPreviewTargetNodes]);
+  }, [clearChipDispatchLockTimer, isStreaming, onPreviewTargetNodes, streamingStatus]);
+
+  // Also release chip dispatch lock whenever messages update (e.g. fast completion or new turn appended)
+  useEffect(() => {
+    void messages.length;
+    clearChipDispatchLockTimer();
+    chipDispatchLockRef.current = false;
+  }, [clearChipDispatchLockTimer, messages.length]);
 
   // Effective focus node: pinned focus > selectedNode > last referenced node > root node
   const effectiveFocusNode = useMemo<CanvasNode | null>(() => {
@@ -1416,9 +1480,16 @@ export const BrainstormChatPanel = memo(function BrainstormChatPanel({
           draftText.slice(mentionTrigger.endIndex);
         nextCaret = mentionTrigger.startIndex + token.length;
       } else {
-        const caret = el ? (el.selectionStart ?? draftText.length) : draftText.length;
-        const prefix = draftText.slice(0, caret);
-        const suffix = draftText.slice(caret);
+        const isFocused =
+          typeof document !== "undefined" && el !== null && document.activeElement === el;
+        const rawStart = el?.selectionStart ?? draftText.length;
+        const rawEnd = el?.selectionEnd ?? rawStart;
+        const shouldAppendToEnd =
+          !isFocused && rawStart === 0 && rawEnd === 0 && draftText.length > 0;
+        const selStart = shouldAppendToEnd ? draftText.length : rawStart;
+        const selEnd = shouldAppendToEnd ? draftText.length : Math.max(selStart, rawEnd);
+        const prefix = draftText.slice(0, selStart);
+        const suffix = draftText.slice(selEnd);
         const needsSpace = prefix.length > 0 && !/\s$/.test(prefix);
         const insertion = `${needsSpace ? " " : ""}${token}`;
         nextText = prefix + insertion + suffix;
@@ -1461,9 +1532,15 @@ export const BrainstormChatPanel = memo(function BrainstormChatPanel({
     const title = getNodeDisplayTitle(selectedNode);
     const tokenNoSpace = `@${title}`;
     const el = textareaRef.current;
-    const caret = el ? (el.selectionStart ?? draftText.length) : draftText.length;
-    const prefix = draftText.slice(0, caret);
-    const suffix = draftText.slice(caret);
+    const isFocused =
+      typeof document !== "undefined" && el !== null && document.activeElement === el;
+    const rawStart = el?.selectionStart ?? draftText.length;
+    const rawEnd = el?.selectionEnd ?? rawStart;
+    const shouldAppendToEnd = !isFocused && rawStart === 0 && rawEnd === 0 && draftText.length > 0;
+    const selStart = shouldAppendToEnd ? draftText.length : rawStart;
+    const selEnd = shouldAppendToEnd ? draftText.length : Math.max(selStart, rawEnd);
+    const prefix = draftText.slice(0, selStart);
+    const suffix = draftText.slice(selEnd);
     const needsSpace = prefix.length > 0 && !/\s$/.test(prefix);
     const insertion = `${needsSpace ? " " : ""}${tokenNoSpace} `;
     const nextText = prefix + insertion + suffix;
@@ -1730,6 +1807,27 @@ export const BrainstormChatPanel = memo(function BrainstormChatPanel({
   }, [messages]);
 
   const latestAssistantMessageId = latestAssistantEntry?.message.id ?? null;
+  const lastMessageId = messages[messages.length - 1]?.id ?? null;
+  const isLatestMessageAssistant =
+    latestAssistantMessageId !== null && lastMessageId === latestAssistantMessageId;
+
+  // Clear canvas target dashed preview immediately whenever next-step chips hide or unmount
+  useEffect(() => {
+    void compactMobileMode;
+    void isViewingHistoricalThread;
+    void latestAssistantMessageId;
+    void isLatestMessageAssistant;
+    onPreviewTargetNodes?.([]);
+    return () => {
+      onPreviewTargetNodes?.([]);
+    };
+  }, [
+    compactMobileMode,
+    isLatestMessageAssistant,
+    isViewingHistoricalThread,
+    latestAssistantMessageId,
+    onPreviewTargetNodes,
+  ]);
 
   const activeStreamingStep = useMemo<BrainstormLiveStepState | null>(() => {
     if (streamingState?.status !== "streaming") return null;
@@ -1767,12 +1865,19 @@ export const BrainstormChatPanel = memo(function BrainstormChatPanel({
           accepted = onSendMessage(action.label, validRefs);
         }
       } finally {
+        clearChipDispatchLockTimer();
         if (!accepted) {
           chipDispatchLockRef.current = false;
+        } else {
+          chipDispatchLockTimerRef.current = setTimeout(() => {
+            chipDispatchLockTimerRef.current = null;
+            chipDispatchLockRef.current = false;
+          }, 500);
         }
       }
     },
     [
+      clearChipDispatchLockTimer,
       inert,
       isStreaming,
       nodeById,
@@ -1834,6 +1939,7 @@ export const BrainstormChatPanel = memo(function BrainstormChatPanel({
         steps.filter((s) => (s.status ?? "done") === "done" || s.status === "partial").length;
 
       let displayedSteps = steps;
+      let hiddenLeadingStepCount = 0;
       let hiddenStepCount = 0;
       if (isLive && steps.length > MAX_STREAMING_VISIBLE_STEPS) {
         const runningIdx = steps.findIndex(
@@ -1842,6 +1948,7 @@ export const BrainstormChatPanel = memo(function BrainstormChatPanel({
         const startIdx =
           runningIdx > 2 ? Math.min(runningIdx - 1, Math.max(0, steps.length - 3)) : 0;
         displayedSteps = steps.slice(startIdx, startIdx + 3);
+        hiddenLeadingStepCount = startIdx;
         hiddenStepCount = Math.max(0, steps.length - (startIdx + displayedSteps.length));
       }
 
@@ -1910,6 +2017,11 @@ export const BrainstormChatPanel = memo(function BrainstormChatPanel({
 
           {isExpanded ? (
             <ul className="chat-steps__list" data-step-list="true">
+              {hiddenLeadingStepCount > 0 ? (
+                <li className="chat-steps__more-hint" data-step-prev-hint="true">
+                  前 {hiddenLeadingStepCount} 步已完成
+                </li>
+              ) : null}
               {displayedSteps.length === 0 && isLive ? (
                 <li className="chat-steps__row" data-step-row="preparing">
                   <div className="chat-steps__row-main">
@@ -1979,9 +2091,7 @@ export const BrainstormChatPanel = memo(function BrainstormChatPanel({
     ) => {
       const isUndone = summary.undone === true;
       const isMultiStep = (summary.stepSummaries?.length ?? 0) > 1;
-      const hasExplicitOverride = Object.hasOwn(expandedReceipts, messageId);
-      // Multi-step turns default collapsed; single-step turns stay expanded (v0.6 behavior)
-      const isExpanded = hasExplicitOverride ? Boolean(expandedReceipts[messageId]) : !isMultiStep;
+      const isExpanded = Boolean(expandedReceipts[messageId]);
 
       const mergedRows = buildMergedReceiptRows(summary.entries);
       const visibleRows = isExpanded
@@ -2275,10 +2385,10 @@ export const BrainstormChatPanel = memo(function BrainstormChatPanel({
     const factText = summary?.factSummary?.trim() ?? "";
     const fallbackText = message.content.trim().split(/\r?\n/)[0]?.trim() ?? "";
     const primaryAction =
-      !isViewingHistoricalThread && summary?.suggestedNextActions?.length
-        ? (summary.suggestedNextActions.find((a) => a.primary) ??
-          summary.suggestedNextActions[0] ??
-          null)
+      isLatestMessageAssistant &&
+      !isViewingHistoricalThread &&
+      summary?.suggestedNextActions?.length
+        ? (summary.suggestedNextActions.find((a) => a.primary) ?? null)
         : null;
     return {
       text: factText || fallbackText,
@@ -2286,7 +2396,7 @@ export const BrainstormChatPanel = memo(function BrainstormChatPanel({
       summary,
       messageId: message.id,
     };
-  }, [isViewingHistoricalThread, latestAssistantEntry]);
+  }, [isLatestMessageAssistant, isViewingHistoricalThread, latestAssistantEntry]);
 
   // Context row display label (Designer §4.1)
   const contextRowDisplayLabel = useMemo(() => {
@@ -2378,8 +2488,11 @@ export const BrainstormChatPanel = memo(function BrainstormChatPanel({
               compactLatestCompleted.messageId ? (
                 <button
                   type="button"
-                  className="brainstorm-chat__compact-chip"
+                  className={`brainstorm-chat__compact-chip ${compactLatestCompleted.primaryAction.primary ? "" : "brainstorm-chat__compact-chip--secondary"}`.trim()}
                   data-compact-next-chip="true"
+                  data-compact-next-primary={
+                    compactLatestCompleted.primaryAction.primary ? "true" : "false"
+                  }
                   onClick={() => {
                     if (
                       compactLatestCompleted.primaryAction &&
@@ -2394,7 +2507,9 @@ export const BrainstormChatPanel = memo(function BrainstormChatPanel({
                     }
                   }}
                 >
-                  {compactLatestCompleted.primaryAction.label}
+                  <span className="chat-next-chip__label">
+                    {compactLatestCompleted.primaryAction.label}
+                  </span>
                 </button>
               ) : null}
             </div>
@@ -2480,7 +2595,11 @@ export const BrainstormChatPanel = memo(function BrainstormChatPanel({
 
             const isLatestAssistant = msg.id === latestAssistantMessageId;
             const suggestedActions =
-              isLatestAssistant && !isStreaming && !isViewingHistoricalThread && summary
+              isLatestAssistant &&
+              isLatestMessageAssistant &&
+              !isStreaming &&
+              !isViewingHistoricalThread &&
+              summary
                 ? (summary.suggestedNextActions ?? []).slice(0, 2)
                 : [];
             let primaryClaimed = false;
@@ -2566,7 +2685,7 @@ export const BrainstormChatPanel = memo(function BrainstormChatPanel({
                           onBlur={() => onPreviewTargetNodes?.([])}
                           onClick={() => handleNextActionChipClick(action, summary, msg.id)}
                         >
-                          {action.label}
+                          <span className="chat-next-chip__label">{action.label}</span>
                         </button>
                       );
                     })}

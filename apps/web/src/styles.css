@@ -7937,6 +7937,14 @@ html[data-kb-open="true"] .drawer__mobile-submit-bar {
   cursor: default;
 }
 
+.chat-next-chip__label {
+  display: block;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .chat-next-chip--primary {
   border: 1px solid var(--ink-1);
   background: var(--ink-1);
@@ -7956,6 +7964,12 @@ html[data-kb-open="true"] .drawer__mobile-submit-bar {
 .chat-next-chip--secondary:hover:not(:disabled) {
   border-color: var(--ink-1);
   background: var(--tint-1);
+}
+
+.reduced-motion .chat-next-chip,
+[data-motion="reduced"] .chat-next-chip,
+[data-reduced-motion="true"] .chat-next-chip {
+  transition: none;
 }
 
 /* Detail Tab Provenance Jump Link ("第 N 轮生成") */
@@ -8744,6 +8758,12 @@ html[data-kb-open="true"] .drawer__mobile-submit-bar {
   cursor: pointer;
 }
 
+.brainstorm-chat__compact-chip--secondary {
+  border-color: var(--line-4);
+  background: var(--surface-card);
+  color: var(--ink-1);
+}
+
 .brainstorm-chat.is-compact .brainstorm-chat__textarea {
   max-height: 68px;
 }
@@ -8768,7 +8788,7 @@ html[data-kb-open="true"] .drawer__mobile-submit-bar {
 /* Mobile `< 768px` Chat Bottom Sheet & Compact Keyboard Mode (zero double --kb-inset!) */
 .unified-panel.is-mobile-sheet.is-chat-compact {
   height: auto;
-  max-height: calc(var(--vvh, 100dvh) * 0.45);
+  max-height: clamp(190px, calc(var(--vvh, 100dvh) * 0.45), calc(var(--vvh, 100dvh) - 64px));
   overflow: hidden;
 }
 
@@ -8892,7 +8912,15 @@ html[data-kb-open="true"] .unified-panel.is-mobile-sheet .brainstorm-chat__compo
   align-items: center;
 }
 
+.unified-panel.is-mobile-sheet .chat-receipt__row--merged {
+  align-items: flex-start;
+}
+
 @media (max-width: 767px) {
+  .chat-receipt__row--merged {
+    align-items: flex-start;
+  }
+
   .hud__chat-btn {
     height: var(--hit-min);
     min-height: var(--hit-min);
@@ -8965,7 +8993,8 @@ html[data-kb-open="true"] .unified-panel.is-mobile-sheet .brainstorm-chat__compo
   .brainstorm-chat__breath-dot,
   .chat-steps__breath-dot,
   .chat-msg.is-highlighted,
-  .chat-msg__cursor {
+  .chat-msg__cursor,
+  .chat-next-chip {
     animation: none;
     transition: none;
   }

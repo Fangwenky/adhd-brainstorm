@@ -236,6 +236,7 @@ import {
   type BrainstormFailedTurnInfo,
   type BrainstormLiveStepState,
   type BrainstormLiveStreamState,
+  CHAT_CHIP_USER_MSG_IDS_KEY,
   getNodeDisplayTitle,
 } from "./BrainstormChatPanel.js";
 import { CARD_KIND_META, CardKindGlyph, ORDERED_CARD_KINDS } from "./CardKindGlyph.js";
@@ -273,8 +274,16 @@ import {
   type UnifiedRightPanelHandle,
 } from "./UnifiedRightPanel.js";
 
-const CHAT_CHIP_USER_MSG_IDS_KEY = "adhd-brainstorm:v07:chip-user-msg-ids";
 const MAX_STORED_CHIP_MSG_IDS = 200;
+
+function clearStoredChipTriggeredMsgIds(): void {
+  if (typeof window === "undefined") return;
+  try {
+    window.localStorage.removeItem(CHAT_CHIP_USER_MSG_IDS_KEY);
+  } catch {
+    // Ignore storage access errors
+  }
+}
 
 function loadStoredChipTriggeredMsgIds(): Set<string> {
   if (typeof window === "undefined") return new Set();
@@ -1320,6 +1329,7 @@ export function SpatialApp({
     loadStoredChipTriggeredMsgIds(),
   );
   const [chatJumpRequest, setChatJumpRequest] = useState<BrainstormChatJumpRequest | null>(null);
+  const chatJumpSeqRef = useRef<number>(0);
   const turnIdByChatMessageIdRef = useRef<Map<string, string>>(new Map());
   const activeTurnUserMetaRef = useRef<
     Map<
@@ -2373,6 +2383,9 @@ export function SpatialApp({
     panelInputFocusedRef.current = false;
     setPanelInputFocused(false);
     setChatMentionOpen(false);
+    setChatContextPopoverOpen(false);
+    setPreviewTargetNodeIds((prev) => (prev.size === 0 ? prev : new Set()));
+    setChatJumpRequest(null);
     setOffscreenChangePill(null);
     if (offscreenPillTimerRef.current !== null) {
       clearTimeout(offscreenPillTimerRef.current);
@@ -3189,6 +3202,11 @@ export function SpatialApp({
     setBrainstormSessionActiveByWs({});
     setBrainstormNodeIdRemapByWs({});
     setChatMentionOpen(false);
+    setChatContextPopoverOpen(false);
+    setPreviewTargetNodeIds(new Set());
+    setChatJumpRequest(null);
+    setChipTriggeredUserMsgIds(new Set());
+    clearStoredChipTriggeredMsgIds();
     turnIdByChatMessageIdRef.current.clear();
     activeTurnUserMetaRef.current.clear();
     activeTurnIdByWsRef.current.clear();
@@ -6571,6 +6589,9 @@ export function SpatialApp({
     panelInputFocusedRef.current = false;
     setPanelInputFocused(false);
     setChatMentionOpen(false);
+    setChatContextPopoverOpen(false);
+    setPreviewTargetNodeIds((prev) => (prev.size === 0 ? prev : new Set()));
+    setChatJumpRequest(null);
     setLossyConversionNodeId(null);
     hoveredCardIdsRef.current.clear();
     focusedCardIdsRef.current.clear();
@@ -9500,6 +9521,9 @@ export function SpatialApp({
     setPanelInputFocused(false);
     setLossyConversionNodeId(null);
     setChatMentionOpen(false);
+    setChatContextPopoverOpen(false);
+    setPreviewTargetNodeIds((prev) => (prev.size === 0 ? prev : new Set()));
+    setChatJumpRequest(null);
     if (prevId && activeSelectionRef.current?.sourceNodeId === prevId) {
       window.getSelection()?.removeAllRanges();
       clearActiveSelection(performance.now());
@@ -9700,6 +9724,7 @@ export function SpatialApp({
         persistWorkspacePanelStates(savedWorkspacePanelStateRef.current);
       }
       setLossyConversionNodeId(null);
+      setChatJumpRequest(null);
       selectedNodeIdRef.current = nodeId;
       setSelectedNodeId(nodeId);
       if (!isMobileViewportRef.current || nextSnap === "half") {
@@ -9897,6 +9922,7 @@ export function SpatialApp({
       canvasEditingNodeIdRef.current = nodeId;
       setCanvasEditingNodeId(nodeId);
       setLossyConversionNodeId(null);
+      setChatJumpRequest(null);
       selectedNodeIdRef.current = nodeId;
       setSelectedNodeId(nodeId);
       syncFrozenCards(performance.now());
@@ -14442,6 +14468,11 @@ export function SpatialApp({
     setBrainstormSessionActiveByWs({});
     setBrainstormNodeIdRemapByWs({});
     setChatMentionOpen(false);
+    setChatContextPopoverOpen(false);
+    setPreviewTargetNodeIds(new Set());
+    setChatJumpRequest(null);
+    setChipTriggeredUserMsgIds(new Set());
+    clearStoredChipTriggeredMsgIds();
     turnIdByChatMessageIdRef.current.clear();
     activeTurnUserMetaRef.current.clear();
     activeTurnIdByWsRef.current.clear();
@@ -16772,41 +16803,47 @@ export function SpatialApp({
   );
   handleBrainstormFollowAfterTurnRef.current = handleBrainstormFollowAfterTurn;
 
-  const openRightPanelForChat = useCallback(() => {
-    const wsId = activeWorkspaceIdRef.current;
-    if (!wsId) return;
-    unifiedPanelHandleRef.current?.flush();
-    const prev = rightPanelRef.current;
-    const nextState: RightPanelState = {
-      open: true,
-      mode: "chat",
-      nodeId: prev.nodeId ?? selectedNodeIdRef.current ?? null,
-      activeTab: "detail",
-      detailEditing: "none",
-    };
-    if (isMobileViewportRef.current && !prev.open) {
-      mobileSheetSnapRef.current = "half";
-      setMobileSheetSnap("half");
-    }
-    rightPanelRef.current = nextState;
-    setRightPanel(nextState);
-    savedWorkspacePanelStateRef.current.set(wsId, {
-      open: true,
-      mode: "chat",
-      nodeId: nextState.nodeId,
-    });
-    persistWorkspacePanelStates(savedWorkspacePanelStateRef.current);
-    setBrainstormSessionActiveByWs((prevMap) =>
-      prevMap[wsId] ? prevMap : { ...prevMap, [wsId]: true },
-    );
-    setChatAutoFocusSeq((seq) => seq + 1);
-    void reloadWorkspaceChatMessages(wsId);
-  }, [reloadWorkspaceChatMessages]);
+  const openRightPanelForChat = useCallback(
+    (options?: { readonly autoFocus?: boolean }) => {
+      const wsId = activeWorkspaceIdRef.current;
+      if (!wsId) return;
+      unifiedPanelHandleRef.current?.flush();
+      const prev = rightPanelRef.current;
+      const nextState: RightPanelState = {
+        open: true,
+        mode: "chat",
+        nodeId: prev.nodeId ?? selectedNodeIdRef.current ?? null,
+        activeTab: "detail",
+        detailEditing: "none",
+      };
+      if (isMobileViewportRef.current && !prev.open) {
+        mobileSheetSnapRef.current = "half";
+        setMobileSheetSnap("half");
+      }
+      rightPanelRef.current = nextState;
+      setRightPanel(nextState);
+      savedWorkspacePanelStateRef.current.set(wsId, {
+        open: true,
+        mode: "chat",
+        nodeId: nextState.nodeId,
+      });
+      persistWorkspacePanelStates(savedWorkspacePanelStateRef.current);
+      setBrainstormSessionActiveByWs((prevMap) =>
+        prevMap[wsId] ? prevMap : { ...prevMap, [wsId]: true },
+      );
+      if (options?.autoFocus !== false) {
+        setChatAutoFocusSeq((seq) => seq + 1);
+      }
+      void reloadWorkspaceChatMessages(wsId);
+    },
+    [reloadWorkspaceChatMessages],
+  );
 
   const handleChangeRightPanelMode = useCallback(
     (nextMode: RightPanelMode) => {
       const wsId = activeWorkspaceIdRef.current;
       if (!wsId) return;
+      setChatJumpRequest(null);
       const prev = rightPanelRef.current;
       if (prev.open && prev.mode === nextMode) return;
       unifiedPanelHandleRef.current?.flush();
@@ -17025,10 +17062,12 @@ export function SpatialApp({
     });
   }, []);
 
-  // Clear hover preview immediately when switching workspace
+  // Clear hover preview & jump request immediately when switching workspace
   useEffect(() => {
     void activeWorkspaceId;
     setPreviewTargetNodeIds((prev) => (prev.size === 0 ? prev : new Set()));
+    setChatJumpRequest(null);
+    setChatContextPopoverOpen(false);
   }, [activeWorkspaceId]);
 
   const handleExecuteBrainstormNextAction = useCallback(
@@ -17159,6 +17198,11 @@ export function SpatialApp({
             history: threadHistory,
             ...(latestCutoffMs > 0 ? { minCreatedAt: latestCutoffMs } : {}),
           });
+          if (!ctrl.isStreaming(wsId)) {
+            activeTurnUserMetaRef.current.delete(wsId);
+            activeTurnIdByWsRef.current.delete(wsId);
+            return false;
+          }
           activeTurnIdByWsRef.current.set(wsId, handle.turnId);
           return true;
         } catch {
@@ -17189,6 +17233,12 @@ export function SpatialApp({
             history: threadHistory,
             ...(latestCutoffMs > 0 ? { minCreatedAt: latestCutoffMs } : {}),
           });
+          if (!ctrl.isStreaming(wsId)) {
+            activeTurnUserMetaRef.current.delete(wsId);
+            activeTurnIdByWsRef.current.delete(wsId);
+            retryingFailedMessageIdByWsRef.current.delete(wsId);
+            return false;
+          }
           activeTurnIdByWsRef.current.set(wsId, handle.turnId);
           return true;
         } catch {
@@ -17219,6 +17269,11 @@ export function SpatialApp({
           history: threadHistory,
           ...(latestCutoffMs > 0 ? { minCreatedAt: latestCutoffMs } : {}),
         });
+        if (!ctrl.isStreaming(wsId)) {
+          activeTurnUserMetaRef.current.delete(wsId);
+          activeTurnIdByWsRef.current.delete(wsId);
+          return false;
+        }
         activeTurnIdByWsRef.current.set(wsId, handle.turnId);
         return true;
       } catch {
@@ -17256,7 +17311,7 @@ export function SpatialApp({
         } catch {
           parsed = null;
         }
-        if (!parsed || typeof parsed !== "object") continue;
+        if (!parsed || typeof parsed !== "object" || parsed.undone === true) continue;
         const prov = {
           messageId: msg.id,
           turnNumber: assistantTurn,
@@ -17279,19 +17334,14 @@ export function SpatialApp({
             }
           }
         }
-        if (Array.isArray(parsed.affectedNodeIds)) {
-          for (const rawId of parsed.affectedNodeIds) {
-            if (typeof rawId !== "string") continue;
-            const resolved = resolveRemappedNodeId(rawId, remap);
-            if (!map.has(resolved)) {
-              map.set(resolved, prov);
-            }
-          }
-        }
       }
     }
     return map;
   }, [activeChatThreadIdx, activeWorkspaceId, activeWsThreadRanges, brainstormNodeIdRemapByWs]);
+
+  const handleConsumeChatJumpRequest = useCallback(() => {
+    setChatJumpRequest(null);
+  }, []);
 
   const handleJumpToChatMessage = useCallback(
     (messageId: string) => {
@@ -17316,8 +17366,9 @@ export function SpatialApp({
           setMobileSheetSnap("half");
         }
       }
-      openRightPanelForChat();
-      setChatJumpRequest((prev) => ({ messageId, seq: (prev?.seq ?? 0) + 1 }));
+      openRightPanelForChat({ autoFocus: false });
+      chatJumpSeqRef.current += 1;
+      setChatJumpRequest({ messageId, seq: chatJumpSeqRef.current });
     },
     [activeChatThreadIdx, activeWsThreadRanges, openRightPanelForChat],
   );
@@ -18262,7 +18313,13 @@ export function SpatialApp({
                         growing={growingNodeIds.has(node.id)}
                         previewOutline={previewTargetNodeIds.has(node.id)}
                         isBrainstormGenerated={
-                          nodeChatProvenanceByNodeId.has(node.id) ? true : undefined
+                          nodeChatProvenanceByNodeId.has(node.id) &&
+                          !(
+                            (node.prompt?.trim().length ?? 0) > 0 &&
+                            (node.aiMeta?.timestampLabel?.trim().length ?? 0) > 0
+                          )
+                            ? true
+                            : undefined
                         }
                         dragging={draggingCardId === node.id}
                         emptyHintSeq={emptyHintSeqByNodeId[node.id] ?? 0}
@@ -18803,6 +18860,7 @@ export function SpatialApp({
                 onContextPopoverOpenChange: setChatContextPopoverOpen,
                 contextPopoverCloseSignal: chatContextPopoverCloseSignal,
                 jumpToMessageRequest: chatJumpRequest,
+                onConsumeJumpRequest: handleConsumeChatJumpRequest,
               }
             : undefined
         }
@@ -19052,7 +19110,7 @@ export function SpatialApp({
               className="hud__pill hud__chat-btn"
               data-brainstorm-launch-btn="true"
               aria-label="对话"
-              onClick={openRightPanelForChat}
+              onClick={() => openRightPanelForChat()}
             >
               <svg viewBox="0 0 16 16" width="15" height="15" aria-hidden="true">
                 <path

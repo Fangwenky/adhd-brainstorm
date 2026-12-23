@@ -19,6 +19,7 @@ import {
   BrainstormChatPanel,
   type BrainstormChatPanelProps,
   type BrainstormLiveStreamState,
+  CHAT_CHIP_USER_MSG_IDS_KEY,
 } from "./components/BrainstormChatPanel.js";
 import { NoteCard } from "./components/NoteCard.js";
 import { UnifiedRightPanel, type UnifiedRightPanelProps } from "./components/UnifiedRightPanel.js";
@@ -1366,5 +1367,918 @@ describe("ADHD-Brainstorm v0.7-M3 Agent Harness UI & Knowledge Cards", () => {
       const src = readFileSync(resolve(process.cwd(), rel), "utf8");
       expect(src).not.toContain("dangerouslySetInnerHTML");
     }
+  });
+
+  it("[R2 P1-1] preserves manual Ask AI face meta even when provenance exists, keeps Brainstorm inline-edited title meta hidden, and skips undone / update_node-only turns in provenance", async () => {
+    const noop = vi.fn();
+
+    // 1. Brainstorm card that was later manually "Ask AI" / "Re-answer" (prompt + timestampLabel both non-empty)
+    //    MUST keep displaying [data-note-meta] even if isBrainstormGenerated={true}
+    const reansweredCard = createNoteNode({
+      id: "bs-reanswered",
+      workspaceId: "ws-v07",
+      title: "重新问过 AI 的卡",
+      prompt: "请按工程落地重新回答",
+      content: "新的工程化 AI 回答正文",
+      aiMeta: {
+        providerId: "p1",
+        model: "claude-sonnet",
+        status: "completed",
+        timestampLabel: "18:45",
+        keyPoints: ["新要点 1", "新要点 2"],
+        keyPointsSource: "stream",
+      },
+    });
+    const rReanswered = render(
+      <NoteCard
+        node={reansweredCard}
+        isBrainstormGenerated={true}
+        selected={false}
+        dragging={false}
+        onSelect={noop}
+        onHoverChange={noop}
+        onFocusChange={noop}
+        onDragStart={noop}
+        onUpdateNote={noop}
+        onRegisterElement={noop}
+      />,
+    );
+    expect(rReanswered.container.querySelector("[data-note-meta]")?.textContent).toContain(
+      "claude-sonnet · 18:45",
+    );
+
+    // 2. Brainstorm card whose title was inline-edited (prompt set, timestampLabel still empty) keeps face meta hidden
+    const inlineRenamedBrainstormCard = createNoteNode({
+      id: "bs-renamed",
+      workspaceId: "ws-v07",
+      title: "改过标题的 Brainstorm 卡",
+      prompt: "改过标题的 Brainstorm 卡",
+      content: "Brainstorm 原始正文",
+      aiMeta: {
+        providerId: "p1",
+        model: "MiniMax-M3.1-Flash",
+        status: "completed",
+        timestampLabel: "",
+        keyPoints: ["要点 1", "要点 2"],
+        keyPointsSource: "stream",
+      },
+    });
+    const rRenamed = render(
+      <NoteCard
+        node={inlineRenamedBrainstormCard}
+        isBrainstormGenerated={true}
+        selected={false}
+        dragging={false}
+        onSelect={noop}
+        onHoverChange={noop}
+        onFocusChange={noop}
+        onDragStart={noop}
+        onUpdateNote={noop}
+        onRegisterElement={noop}
+      />,
+    );
+    expect(rRenamed.container.querySelector("[data-note-meta]")).toBeNull();
+    cleanup();
+
+    // 3. End-to-end App: undone turn and update_node-only turn do NOT attach Brainstorm provenance
+    const storage = new MemoryStorage({ clientId: "v07-r2-p1-1" });
+    const dataset = createDemoDataset();
+    await seedDemoDatasetIntoStorage(storage, dataset);
+
+    // Turn 1: undone turn that had created node B
+    await storage.saveChatMessage(
+      chatMessageToSyncInput(
+        createChatMessage({
+          id: "prov-a1-undone",
+          workspaceId: "ws-hub-0",
+          role: "assistant",
+          content: "已撤回轮",
+          appliedSummaryJson: JSON.stringify({
+            createdNodes: 1,
+            updatedNodes: 0,
+            deletedNodes: 0,
+            createdEdges: 0,
+            deletedEdges: 0,
+            skippedOps: 0,
+            entries: [{ symbol: "+", description: "B", nodeId: "B" }],
+            affectedNodeIds: ["B"],
+            skipped: [],
+            undone: true,
+          }),
+          createdAt: 5000,
+          updatedAt: 5000,
+        }),
+      ),
+    );
+    // Turn 2: update_node-only turn touching manual Ask AI card A (in affectedNodeIds, symbol "↻")
+    await storage.saveChatMessage(
+      chatMessageToSyncInput(
+        createChatMessage({
+          id: "prov-a2-update-only",
+          workspaceId: "ws-hub-0",
+          role: "assistant",
+          content: "只更新正文",
+          appliedSummaryJson: JSON.stringify({
+            createdNodes: 0,
+            updatedNodes: 1,
+            deletedNodes: 0,
+            createdEdges: 0,
+            deletedEdges: 0,
+            skippedOps: 0,
+            entries: [{ symbol: "↻", description: "A（内容）", nodeId: "A" }],
+            affectedNodeIds: ["A"],
+            skipped: [],
+          }),
+          createdAt: 5100,
+          updatedAt: 5100,
+        }),
+      ),
+    );
+
+    render(
+      <App initialWorkspaceId="ws-hub-0" storage={storage} fetchImpl={createOfflineFetch()} />,
+    );
+
+    const cardA = await waitFor(() => {
+      const el = document.querySelector<HTMLElement>('[data-node-id="A"]');
+      expect(el).toBeTruthy();
+      return el as HTMLElement;
+    });
+    // Manual Ask AI card A keeps its face meta row ("claude-sonnet · 14:02") despite being in Turn 2's affectedNodeIds
+    expect(cardA.querySelector("[data-note-meta]")?.textContent).toContain("claude-sonnet · 14:02");
+
+    // Clicking card A opens Detail tab WITHOUT "第 N 轮生成" provenance link
+    fireEvent.click(cardA);
+    await waitFor(() => {
+      expect(document.querySelector('[data-panel-meta-row="true"]')).toBeTruthy();
+    });
+    expect(document.querySelector("[data-jump-to-chat-turn]")).toBeNull();
+
+    // Clicking card B (from undone Turn 1) ALSO has NO "第 N 轮生成" provenance link
+    const cardB = document.querySelector<HTMLElement>('[data-node-id="B"]') as HTMLElement;
+    fireEvent.click(cardB);
+    await waitFor(() => {
+      expect(document.querySelector('[data-panel-meta-row="true"]')).toBeTruthy();
+    });
+    expect(document.querySelector("[data-jump-to-chat-turn]")).toBeNull();
+  });
+
+  it("[R2 P1-2 / P1-3 / P2-7] consumes jumpToMessageRequest without focusing composer, clears highlight on workspace switch, guards CSS.escape, and clears selection/menu on provenance jump", async () => {
+    // 1. UnifiedRightPanel provenance click calls onClearSelection
+    const onClearSelection = vi.fn();
+    const onJumpToChatMessage = vi.fn();
+    const { nodes } = buildAgentHarnessTree();
+    const firstNode = nodes[0];
+    if (!firstNode) throw new Error("Expected root node");
+    const rPanel = render(
+      <UnifiedRightPanel
+        {...makeDetailPanelProps({
+          node: firstNode,
+          nodeChatProvenance: {
+            messageId: "m-jump-1",
+            turnNumber: 2,
+            model: "MiniMax-M3.1-Flash",
+            createdAt: 1700000000000,
+          },
+          onClearSelection,
+          onJumpToChatMessage,
+        })}
+      />,
+    );
+    fireEvent.click(
+      rPanel.container.querySelector('[data-jump-to-chat-turn="2"]') as HTMLButtonElement,
+    );
+    expect(onClearSelection).toHaveBeenCalledTimes(1);
+    expect(onJumpToChatMessage).toHaveBeenCalledWith("m-jump-1");
+    cleanup();
+
+    // 2. BrainstormChatPanel consumes jumpToMessageRequest, handles missing global CSS.escape, and resets highlight on workspace switch
+    const originalCss = globalThis.CSS;
+    const onConsumeJumpRequest = vi.fn();
+    const quotedId = 'msg-"quote"\\1';
+    const targetMsg = createChatMessage({
+      id: quotedId,
+      workspaceId: "ws-a",
+      role: "assistant",
+      content: "完成：新增 1 个节点。",
+      createdAt: 1000,
+      updatedAt: 1000,
+    });
+    try {
+      // Simulate environment without CSS.escape
+      Object.defineProperty(globalThis, "CSS", {
+        value: undefined,
+        configurable: true,
+        writable: true,
+      });
+      const { container, rerender } = render(
+        <BrainstormChatPanel
+          {...makeChatPanelProps({
+            workspaceId: "ws-a",
+            nodes,
+            messages: [targetMsg],
+            jumpToMessageRequest: { messageId: quotedId, seq: 1 },
+            onConsumeJumpRequest,
+          })}
+        />,
+      );
+      expect(onConsumeJumpRequest).toHaveBeenCalledTimes(1);
+      expect(
+        container
+          .querySelector("[data-chat-msg-highlighted='true']")
+          ?.getAttribute("data-chat-msg-id"),
+      ).toBe(quotedId);
+
+      // Switching workspace immediately clears highlightedMessageId
+      rerender(
+        <BrainstormChatPanel
+          {...makeChatPanelProps({
+            workspaceId: "ws-b",
+            nodes,
+            messages: [targetMsg],
+            jumpToMessageRequest: null,
+            onConsumeJumpRequest,
+          })}
+        />,
+      );
+      expect(container.querySelector("[data-chat-msg-highlighted='true']")).toBeNull();
+    } finally {
+      Object.defineProperty(globalThis, "CSS", {
+        value: originalCss,
+        configurable: true,
+        writable: true,
+      });
+    }
+    cleanup();
+
+    // 3. End-to-end App: clicking "第 1 轮生成" jumps to chat WITHOUT auto-focusing composer and consumes request so mode toggling does not re-highlight
+    const storage = new MemoryStorage({ clientId: "v07-r2-p1-2-3" });
+    await seedDemoDatasetIntoStorage(storage, createDemoDataset());
+    await storage.saveChatMessage(
+      chatMessageToSyncInput(
+        createChatMessage({
+          id: "jump-a1",
+          workspaceId: "ws-hub-0",
+          role: "assistant",
+          content: "完成：创建节点 B。",
+          appliedSummaryJson: JSON.stringify({
+            createdNodes: 1,
+            updatedNodes: 0,
+            deletedNodes: 0,
+            createdEdges: 0,
+            deletedEdges: 0,
+            skippedOps: 0,
+            entries: [{ symbol: "+", description: "B", nodeId: "B" }],
+            affectedNodeIds: ["B"],
+            skipped: [],
+            factSummary: "完成：创建节点 B。",
+          }),
+          createdAt: 6000,
+          updatedAt: 6000,
+        }),
+      ),
+    );
+    render(
+      <App initialWorkspaceId="ws-hub-0" storage={storage} fetchImpl={createOfflineFetch()} />,
+    );
+
+    const cardB = await waitFor(() => {
+      const el = document.querySelector<HTMLElement>('[data-node-id="B"]');
+      expect(el).toBeTruthy();
+      return el as HTMLElement;
+    });
+    fireEvent.click(cardB);
+
+    const provBtn = await waitFor(() => {
+      const btn = document.querySelector<HTMLButtonElement>('[data-jump-to-chat-turn="1"]');
+      expect(btn).toBeTruthy();
+      return btn as HTMLButtonElement;
+    });
+    fireEvent.click(provBtn);
+
+    await waitFor(() => {
+      expect(
+        document
+          .querySelector('[data-chat-msg-id="jump-a1"]')
+          ?.getAttribute("data-chat-msg-highlighted"),
+      ).toBe("true");
+    });
+    const chatTextarea = document.querySelector<HTMLTextAreaElement>(
+      '[data-brainstorm-input="true"]',
+    );
+    expect(chatTextarea).not.toBeNull();
+    // P1-3: Jumping from provenance link must NOT auto-focus composer textarea
+    expect(document.activeElement).not.toBe(chatTextarea);
+
+    // Switch to Card mode and back to Chat mode: consumed jump request must NOT re-highlight
+    const cardModeBtn = document.querySelector<HTMLButtonElement>('[data-panel-mode-btn="card"]');
+    const chatModeBtn = document.querySelector<HTMLButtonElement>('[data-panel-mode-btn="chat"]');
+    if (cardModeBtn && chatModeBtn) {
+      fireEvent.click(cardModeBtn);
+      fireEvent.click(chatModeBtn);
+      await waitFor(() => {
+        expect(document.querySelector('[data-chat-msg-id="jump-a1"]')).toBeTruthy();
+      });
+      expect(
+        document
+          .querySelector('[data-chat-msg-id="jump-a1"]')
+          ?.getAttribute("data-chat-msg-highlighted"),
+      ).toBeNull();
+    }
+  });
+
+  it("[R2 P1-4 / P1-5] auto-releases chipDispatchLock on rejection/messages/timeout and clears dashed preview when chips hide or unmount", async () => {
+    const { nodes, edges } = buildAgentHarnessTree();
+    const summary: BrainstormAppliedSummary = {
+      createdNodes: 1,
+      updatedNodes: 0,
+      deletedNodes: 0,
+      createdEdges: 1,
+      deletedEdges: 0,
+      skippedOps: 0,
+      entries: [],
+      affectedNodeIds: ["n-m1-c1"],
+      skipped: [],
+      factSummary: "部分完成：新增 1 个节点。",
+      suggestedNextActions: [
+        {
+          kind: "continue_expand",
+          label: "继续展开 03",
+          prompt: "继续展开 03",
+          primary: true,
+          targetNodeIds: ["n-m3"],
+        },
+      ],
+    };
+    const msg = createChatMessage({
+      id: "m-lock-1",
+      workspaceId: "ws-v07",
+      role: "assistant",
+      content: summary.factSummary ?? "",
+      appliedSummaryJson: JSON.stringify(summary),
+      createdAt: 1000,
+      updatedAt: 1000,
+    });
+
+    vi.useFakeTimers();
+    try {
+      const onExecuteNextAction = vi
+        .fn<NonNullable<BrainstormChatPanelProps["onExecuteNextAction"]>>()
+        .mockReturnValueOnce(false)
+        .mockReturnValueOnce(true)
+        .mockReturnValueOnce(true);
+      const onPreviewTargetNodes = vi.fn();
+
+      const { container, rerender, unmount } = render(
+        <BrainstormChatPanel
+          {...makeChatPanelProps({
+            nodes,
+            edges,
+            messages: [msg],
+            onExecuteNextAction,
+            onPreviewTargetNodes,
+          })}
+        />,
+      );
+
+      const chip = container.querySelector<HTMLButtonElement>(
+        '[data-chat-next-chip="continue_expand"]',
+      ) as HTMLButtonElement;
+      expect(chip).not.toBeNull();
+
+      // 1. Rejection (returns false) unlocks immediately
+      fireEvent.click(chip);
+      fireEvent.click(chip);
+      expect(onExecuteNextAction).toHaveBeenCalledTimes(2);
+
+      // 2. While locked (accepted=true), immediate duplicate click is blocked
+      fireEvent.click(chip);
+      expect(onExecuteNextAction).toHaveBeenCalledTimes(2);
+
+      // 3. After 500ms fallback timeout, lock automatically releases
+      vi.advanceTimersByTime(520);
+      fireEvent.click(chip);
+      expect(onExecuteNextAction).toHaveBeenCalledTimes(3);
+
+      // 4. P1-5: Hovering previews ["n-m3"], then entering compactMobileMode clears preview to []
+      fireEvent.mouseEnter(chip);
+      expect(onPreviewTargetNodes).toHaveBeenLastCalledWith(["n-m3"]);
+
+      rerender(
+        <BrainstormChatPanel
+          {...makeChatPanelProps({
+            nodes,
+            edges,
+            messages: [msg],
+            compactMobileMode: true,
+            onExecuteNextAction,
+            onPreviewTargetNodes,
+          })}
+        />,
+      );
+      expect(onPreviewTargetNodes).toHaveBeenLastCalledWith([]);
+
+      // Restore full view, hover again, then switch to historical thread -> clears preview to []
+      rerender(
+        <BrainstormChatPanel
+          {...makeChatPanelProps({
+            nodes,
+            edges,
+            messages: [msg],
+            compactMobileMode: false,
+            onExecuteNextAction,
+            onPreviewTargetNodes,
+          })}
+        />,
+      );
+      const chipAgain = container.querySelector<HTMLButtonElement>(
+        '[data-chat-next-chip="continue_expand"]',
+      ) as HTMLButtonElement;
+      fireEvent.mouseEnter(chipAgain);
+      expect(onPreviewTargetNodes).toHaveBeenLastCalledWith(["n-m3"]);
+
+      rerender(
+        <BrainstormChatPanel
+          {...makeChatPanelProps({
+            nodes,
+            edges,
+            messages: [msg],
+            isViewingHistoricalThread: true,
+            onExecuteNextAction,
+            onPreviewTargetNodes,
+          })}
+        />,
+      );
+      expect(onPreviewTargetNodes).toHaveBeenLastCalledWith([]);
+
+      // Unmount also emits cleanup []
+      onPreviewTargetNodes.mockClear();
+      unmount();
+      expect(onPreviewTargetNodes).toHaveBeenLastCalledWith([]);
+    } finally {
+      vi.useRealTimers();
+    }
+
+    // 5. End-to-end App: if controller.continueRemainingTargets does not enter streaming state
+    //    (e.g. returns synthetic no-op handle when targets were deleted), handleExecuteBrainstormNextAction
+    //    returns false and chip does NOT deadlock!
+    const storage = new MemoryStorage({ clientId: "v07-r2-p1-4-e2e" });
+    await seedDemoDatasetIntoStorage(storage, createDemoDataset());
+    await storage.saveChatMessage(
+      chatMessageToSyncInput(
+        createChatMessage({
+          id: "lock-e2e-a1",
+          workspaceId: "ws-hub-0",
+          role: "assistant",
+          content: "部分完成：B 还没展开。",
+          appliedSummaryJson: JSON.stringify({
+            createdNodes: 1,
+            updatedNodes: 0,
+            deletedNodes: 0,
+            createdEdges: 0,
+            deletedEdges: 0,
+            skippedOps: 0,
+            entries: [{ symbol: "+", description: "A", nodeId: "A" }],
+            affectedNodeIds: ["A"],
+            skipped: [],
+            remainingTargets: [{ nodeId: "B", title: "B" }],
+            factSummary: "部分完成：B 还没展开。",
+            suggestedNextActions: [
+              {
+                kind: "continue_expand",
+                label: "继续展开 B",
+                prompt: "继续展开 B",
+                primary: true,
+                targetNodeIds: ["B"],
+              },
+            ],
+          }),
+          createdAt: 5000,
+          updatedAt: 5000,
+        }),
+      ),
+    );
+    const ctrlBox: { current: BrainstormController | null } = { current: null };
+    render(
+      <App
+        initialWorkspaceId="ws-hub-0"
+        storage={storage}
+        fetchImpl={createOfflineFetch()}
+        onBrainstormControllerReady={(ctrl) => {
+          ctrlBox.current = ctrl;
+        }}
+      />,
+    );
+    const launchBtn = await waitFor(() => {
+      const btn = document.querySelector<HTMLButtonElement>('[data-brainstorm-launch-btn="true"]');
+      expect(btn).toBeTruthy();
+      return btn as HTMLButtonElement;
+    });
+    fireEvent.click(launchBtn);
+    const e2eChip = await waitFor(() => {
+      const btn = document.querySelector<HTMLButtonElement>(
+        '[data-chat-next-chip="continue_expand"]',
+      );
+      expect(btn).toBeTruthy();
+      return btn as HTMLButtonElement;
+    });
+    const ctrl = ctrlBox.current;
+    expect(ctrl).not.toBeNull();
+    if (!ctrl) throw new Error("Expected BrainstormController");
+    const noopSpy = vi.spyOn(ctrl, "continueRemainingTargets").mockImplementation(
+      () =>
+        ({
+          turnId: "noop-turn",
+          workspaceId: "ws-hub-0",
+          userMessageId: "noop-u",
+          assistantMessageId: "noop-a",
+          done: Promise.resolve({} as never),
+          stop: () => false,
+        }) as ReturnType<BrainstormController["continueRemainingTargets"]>,
+    );
+    // First click returns non-streaming handle -> SpatialApp returns false -> lock immediately releases!
+    fireEvent.click(e2eChip);
+    fireEvent.click(e2eChip);
+    expect(noopSpy).toHaveBeenCalledTimes(2);
+  });
+
+  it("[R2 P1-6 / P2-8] collapses single-step receipts to 5 rows with '还有 N 项 ›', skips redundant 1-node content merge, and shows leading collapsed hint in >4-step live stream", () => {
+    const { nodes, edges } = buildAgentHarnessTree();
+
+    // 1. Single-step receipt with 7 created entries defaults collapsed to 5 rows + "还有 2 项 ›"
+    const singleStep7Summary: BrainstormAppliedSummary = {
+      createdNodes: 7,
+      updatedNodes: 0,
+      deletedNodes: 0,
+      createdEdges: 0,
+      deletedEdges: 0,
+      skippedOps: 0,
+      entries: Array.from({ length: 7 }, (_, idx) => ({
+        symbol: "+" as const,
+        description: `新节点 ${idx + 1}`,
+        nodeId: `new-n-${idx + 1}`,
+      })),
+      affectedNodeIds: Array.from({ length: 7 }, (_, idx) => `new-n-${idx + 1}`),
+      skipped: [],
+      stepsCompleted: 1,
+      stepsPlanned: 1,
+      factSummary: "完成：新增 7 个节点。",
+    };
+
+    // 2. Single node with 2 duplicate `（内容）` entries skips "1 个节点补充了正文" merge
+    const dupSingleNodeSummary: BrainstormAppliedSummary = {
+      createdNodes: 0,
+      updatedNodes: 2,
+      deletedNodes: 0,
+      createdEdges: 0,
+      deletedEdges: 0,
+      skippedOps: 0,
+      entries: [
+        { symbol: "↻", description: "01 任务契约（内容）", nodeId: "n-m1" },
+        { symbol: "↻", description: "01 任务契约（内容）", nodeId: "n-m1" },
+      ],
+      affectedNodeIds: ["n-m1"],
+      skipped: [],
+      stepsCompleted: 1,
+      stepsPlanned: 1,
+      factSummary: "完成：更新了 01 任务契约的正文。",
+    };
+
+    const msg7 = createChatMessage({
+      id: "m-single-7",
+      workspaceId: "ws-v07",
+      role: "assistant",
+      content: singleStep7Summary.factSummary ?? "",
+      appliedSummaryJson: JSON.stringify(singleStep7Summary),
+      createdAt: 1000,
+      updatedAt: 1000,
+    });
+    const msgDup = createChatMessage({
+      id: "m-dup-1",
+      workspaceId: "ws-v07",
+      role: "assistant",
+      content: dupSingleNodeSummary.factSummary ?? "",
+      appliedSummaryJson: JSON.stringify(dupSingleNodeSummary),
+      createdAt: 2000,
+      updatedAt: 2000,
+    });
+
+    // 3. Live streaming with 6 steps (step 4 running) -> sliding window shows leading "前 2 步已完成" + trailing "还有 1 步"
+    const live6Steps: BrainstormLiveStreamState = {
+      turnId: "turn-6",
+      userMessageId: "m-u-6",
+      assistantMessageId: "m-a-6",
+      userContent: "展开全部 6 步",
+      userReferencedNodeIds: [],
+      chatText: "",
+      appliedOpsCount: 3,
+      totalOpsSeen: 3,
+      status: "streaming",
+      summary: null,
+      stepsPlanned: 6,
+      currentStep: 4,
+      steps: [
+        {
+          step: 1,
+          id: "s1",
+          goal: "步骤 1",
+          status: "done",
+          targetNodeIds: [],
+          createdNodes: 1,
+          updatedNodes: 0,
+          createdEdges: 1,
+          skippedOps: 0,
+        },
+        {
+          step: 2,
+          id: "s2",
+          goal: "步骤 2",
+          status: "done",
+          targetNodeIds: [],
+          createdNodes: 1,
+          updatedNodes: 0,
+          createdEdges: 1,
+          skippedOps: 0,
+        },
+        {
+          step: 3,
+          id: "s3",
+          goal: "步骤 3",
+          status: "done",
+          targetNodeIds: [],
+          createdNodes: 1,
+          updatedNodes: 0,
+          createdEdges: 1,
+          skippedOps: 0,
+        },
+        {
+          step: 4,
+          id: "s4",
+          goal: "步骤 4",
+          status: "running",
+          targetNodeIds: [],
+          createdNodes: 0,
+          updatedNodes: 0,
+          createdEdges: 0,
+          skippedOps: 0,
+        },
+        {
+          step: 5,
+          id: "s5",
+          goal: "步骤 5",
+          status: "pending",
+          targetNodeIds: [],
+          createdNodes: 0,
+          updatedNodes: 0,
+          createdEdges: 0,
+          skippedOps: 0,
+        },
+        {
+          step: 6,
+          id: "s6",
+          goal: "步骤 6",
+          status: "pending",
+          targetNodeIds: [],
+          createdNodes: 0,
+          updatedNodes: 0,
+          createdEdges: 0,
+          skippedOps: 0,
+        },
+      ],
+    };
+
+    const { container } = render(
+      <BrainstormChatPanel
+        {...makeChatPanelProps({
+          nodes,
+          edges,
+          messages: [msg7, msgDup],
+          streamingState: live6Steps,
+        })}
+      />,
+    );
+
+    const receipt7 = container.querySelector('[data-chat-receipt="m-single-7"]') as HTMLElement;
+    expect(receipt7.getAttribute("data-receipt-expanded")).toBe("false");
+    expect(receipt7.querySelectorAll(".chat-receipt__row")).toHaveLength(5);
+    const expandBtn = receipt7.querySelector<HTMLButtonElement>(
+      '[data-receipt-expand="m-single-7"]',
+    ) as HTMLButtonElement;
+    expect(expandBtn.textContent).toBe("还有 2 项 ›");
+
+    fireEvent.click(expandBtn);
+    expect(receipt7.getAttribute("data-receipt-expanded")).toBe("true");
+    expect(receipt7.querySelectorAll(".chat-receipt__row")).toHaveLength(7);
+    const collapseBtn = receipt7.querySelector<HTMLButtonElement>(".chat-receipt__more");
+    expect(collapseBtn?.textContent).toBe("收起");
+    fireEvent.click(collapseBtn as HTMLButtonElement);
+    expect(receipt7.querySelectorAll(".chat-receipt__row")).toHaveLength(5);
+
+    // Duplicate single-node content updates skip merged row
+    const receiptDup = container.querySelector('[data-chat-receipt="m-dup-1"]') as HTMLElement;
+    expect(receiptDup.querySelector('[data-receipt-merged-updates="true"]')).toBeNull();
+    expect(receiptDup.textContent).not.toContain("1 个节点补充了正文");
+
+    // Live 6-step sliding window renders both leading and trailing collapse hints
+    const liveCard = container.querySelector('[data-chat-step-card="live-turn-6"]') as HTMLElement;
+    expect(liveCard.querySelector('[data-step-prev-hint="true"]')?.textContent).toBe(
+      "前 2 步已完成",
+    );
+    expect(liveCard.querySelector('[data-step-more-hint="true"]')?.textContent).toBe("还有 1 步");
+  });
+
+  it("[R2 P1-7] clears CHAT_CHIP_USER_MSG_IDS_KEY from localStorage and resets v0.7 state on demo reset", async () => {
+    window.localStorage.setItem(CHAT_CHIP_USER_MSG_IDS_KEY, JSON.stringify(["old-chip-msg"]));
+    const storage = new MemoryStorage({ clientId: "v07-r2-p1-7" });
+    await seedDemoDatasetIntoStorage(storage, createDemoDataset());
+
+    render(
+      <App initialWorkspaceId="ws-hub-0" storage={storage} fetchImpl={createOfflineFetch()} />,
+    );
+
+    // Open Settings -> 数据 tab -> 重置演示知识网络 -> 确认重置演示数据
+    const settingsBtn = await waitFor(() => {
+      const btn = document.querySelector<HTMLButtonElement>('[aria-label="设置"]');
+      expect(btn).toBeTruthy();
+      return btn as HTMLButtonElement;
+    });
+    fireEvent.click(settingsBtn);
+
+    const dataTab = await waitFor(() => {
+      const tabs = Array.from(document.querySelectorAll<HTMLButtonElement>('[role="tab"]'));
+      const found = tabs.find((t) => t.textContent?.includes("数据"));
+      expect(found).toBeTruthy();
+      return found as HTMLButtonElement;
+    });
+    fireEvent.click(dataTab);
+
+    const resetBtn = await waitFor(() => {
+      const buttons = Array.from(document.querySelectorAll<HTMLButtonElement>("button"));
+      const found = buttons.find((b) => b.textContent?.includes("重置演示知识网络"));
+      expect(found).toBeTruthy();
+      return found as HTMLButtonElement;
+    });
+    fireEvent.click(resetBtn);
+
+    const confirmBtn = await waitFor(() => {
+      const buttons = Array.from(document.querySelectorAll<HTMLButtonElement>("button"));
+      const found = buttons.find((b) => b.textContent?.includes("确认重置演示数据"));
+      expect(found).toBeTruthy();
+      return found as HTMLButtonElement;
+    });
+    fireEvent.click(confirmBtn);
+
+    await waitFor(() => {
+      expect(window.localStorage.getItem(CHAT_CHIP_USER_MSG_IDS_KEY)).toBeNull();
+    });
+  });
+
+  it("[R2 P1-8 / P2-2 / P2-3 / P2-5 / P2-6] hides stale chips when latest message is user, omits secondary-only chip in compact mode, wraps chip labels for flex ellipsis, fixes insertMentionCandidate selectionEnd & unfocused append, and enforces Round 2 CSS rules", () => {
+    const { nodes, edges } = buildAgentHarnessTree();
+
+    const secondaryOnlySummary: BrainstormAppliedSummary = {
+      createdNodes: 1,
+      updatedNodes: 0,
+      deletedNodes: 0,
+      createdEdges: 0,
+      deletedEdges: 0,
+      skippedOps: 0,
+      entries: [],
+      affectedNodeIds: ["n-m1"],
+      skipped: [],
+      factSummary: "完成：新增 1 个节点。",
+      suggestedNextActions: [
+        {
+          kind: "fill_content",
+          label: "给已展开节点补充超长说明文案以便测试省略号裁切",
+          prompt: "补正文",
+          primary: false,
+        },
+      ],
+    };
+
+    const aiMsg = createChatMessage({
+      id: "m-ai-tail",
+      workspaceId: "ws-v07",
+      role: "assistant",
+      content: secondaryOnlySummary.factSummary ?? "",
+      appliedSummaryJson: JSON.stringify(secondaryOnlySummary),
+      createdAt: 1000,
+      updatedAt: 1000,
+    });
+    const newerUserMsg = createChatMessage({
+      id: "m-u-newer",
+      workspaceId: "ws-v07",
+      role: "user",
+      content: "用户新发了一条消息",
+      createdAt: 2000,
+      updatedAt: 2000,
+    });
+
+    // 1. When latest message is a user message (not assistant), NO next-step chips appear
+    const { container, rerender } = render(
+      <BrainstormChatPanel
+        {...makeChatPanelProps({
+          nodes,
+          edges,
+          messages: [aiMsg, newerUserMsg],
+        })}
+      />,
+    );
+    expect(container.querySelectorAll("[data-chat-next-chip]")).toHaveLength(0);
+
+    // 2. When assistant IS latest message, secondary chip wraps label in .chat-next-chip__label
+    rerender(
+      <BrainstormChatPanel
+        {...makeChatPanelProps({
+          nodes,
+          edges,
+          messages: [aiMsg],
+        })}
+      />,
+    );
+    const chipLabel = container.querySelector(".chat-next-chip .chat-next-chip__label");
+    expect(chipLabel?.textContent).toBe("给已展开节点补充超长说明文案以便测试省略号裁切");
+
+    // 3. In compact mobile mode, secondary-only actions do NOT render a solid primary chip
+    rerender(
+      <BrainstormChatPanel
+        {...makeChatPanelProps({
+          nodes,
+          edges,
+          messages: [aiMsg],
+          isMobile: true,
+          compactMobileMode: true,
+        })}
+      />,
+    );
+    expect(container.querySelector('[data-compact-next-chip="true"]')).toBeNull();
+
+    // 4. P2-6: insertMentionCandidate appends to end when textarea is unfocused at (0,0),
+    //    and replaces selection using selectionEnd when focused
+    const onDraftChange = vi.fn();
+    rerender(
+      <BrainstormChatPanel
+        {...makeChatPanelProps({
+          nodes,
+          edges,
+          messages: [aiMsg],
+          draftText: "先看这段草稿",
+          onDraftChange,
+          isMobile: false,
+          compactMobileMode: false,
+        })}
+      />,
+    );
+    const textarea = container.querySelector<HTMLTextAreaElement>(
+      '[data-brainstorm-input="true"]',
+    ) as HTMLTextAreaElement;
+    textarea.blur();
+    textarea.setSelectionRange(0, 0);
+
+    // Open context popover and click module 03 while textarea is unfocused at (0,0) -> appends to end!
+    fireEvent.click(
+      container.querySelector('[data-chat-context-trigger="true"]') as HTMLButtonElement,
+    );
+    // P2-5: internal scroll inside popover or stream is ignored cleanly
+    const popoverEl = document.body.querySelector<HTMLElement>(
+      '[data-chat-context-popover="true"]',
+    );
+    expect(popoverEl).not.toBeNull();
+    fireEvent.scroll(popoverEl as HTMLElement);
+    const mod3Btn = document.body.querySelector<HTMLButtonElement>(
+      '[data-context-module-id="n-m3"]',
+    ) as HTMLButtonElement;
+    fireEvent.click(mod3Btn);
+    expect(onDraftChange).toHaveBeenLastCalledWith("先看这段草稿 @03 决策与规划 ");
+
+    // Focused with active selection (2..6 -> "这段草稿"): replaces selection cleanly using selectionEnd
+    rerender(
+      <BrainstormChatPanel
+        {...makeChatPanelProps({
+          nodes,
+          edges,
+          messages: [aiMsg],
+          draftText: "先看这段草稿末尾",
+          onDraftChange,
+          selectedNode: nodes[1] ?? null,
+        })}
+      />,
+    );
+    textarea.focus();
+    textarea.setSelectionRange(2, 6);
+    fireEvent.click(
+      container.querySelector('[data-selected-quote-btn="true"]') as HTMLButtonElement,
+    );
+    expect(onDraftChange).toHaveBeenLastCalledWith("先看 @01 任务契约 末尾");
+
+    // 5. Round 2 CSS gates (P1-8 & P2-8)
+    const css = readFileSync(resolve(process.cwd(), "src/styles.css"), "utf8");
+    expect(css).toContain(
+      "max-height: clamp(190px, calc(var(--vvh, 100dvh) * 0.45), calc(var(--vvh, 100dvh) - 64px));",
+    );
+    expect(css).toContain(".chat-next-chip__label");
+    expect(css).toContain(".unified-panel.is-mobile-sheet .chat-receipt__row--merged");
+    expect(css).toContain(".reduced-motion .chat-next-chip");
   });
 });
