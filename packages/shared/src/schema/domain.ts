@@ -353,13 +353,13 @@ export interface MacroGraphData {
 
 export const DEFAULT_CARD_WIDTHS: Readonly<Record<CanvasNodeKind, number>> = {
   ai_branch: 420,
-  note: 340,
+  note: 268,
   table: 480,
   timeline_task: 480,
 };
 
 export const CARD_WIDTH_BOUNDS = {
-  min: 280,
+  min: 220,
   max: 640,
 } as const;
 

@@ -725,7 +725,7 @@ describe("autoLayout — stable-anchor incremental brainstorm layout engine", ()
         keyPointsSource: "stream" as const,
       };
       const turn1Note = makeNode("t2", {
-        width: 340,
+        width: 268,
         height: null,
         title: "目标与核心约束",
         content: "界定核心成功指标、资源预算与边界条件。",
@@ -763,15 +763,16 @@ describe("autoLayout — stable-anchor incremental brainstorm layout engine", ()
       const s1 = estimateNodeSize(turn1Note);
       const s2 = estimateNodeSize(turn2Note);
       const s5 = estimateNodeSize(turn5Note);
-      expect(s1.height).toBeGreaterThanOrEqual(200);
-      expect(s2.height).toBeGreaterThanOrEqual(244);
-      expect(s5.height).toBeGreaterThanOrEqual(340);
+      expect(s1.width).toBe(268);
+      expect(s1.height).toBeGreaterThanOrEqual(140);
+      expect(s2.height).toBeGreaterThanOrEqual(180);
+      expect(s5.height).toBeGreaterThanOrEqual(290);
       expect(s2.height).toBeGreaterThan(s1.height);
       expect(s5.height).toBeGreaterThan(s2.height);
 
       // Plain note without keyPoints grows when markdown lines are appended
       const shortPlain = makeNode("plain", {
-        width: 340,
+        width: 268,
         height: null,
         title: "备忘",
         content: "第一行要点",
@@ -811,7 +812,7 @@ describe("autoLayout — stable-anchor incremental brainstorm layout engine", ()
           })),
         },
       });
-      expect(estimateNodeSize(tallTable).height).toBeGreaterThan(360);
+      expect(estimateNodeSize(tallTable).height).toBeGreaterThan(340);
 
       const tallTimeline = createTimelineTaskNode({
         id: "tl",
@@ -833,23 +834,23 @@ describe("autoLayout — stable-anchor incremental brainstorm layout engine", ()
           ),
         },
       });
-      expect(estimateNodeSize(tallTimeline).height).toBeGreaterThan(360);
+      expect(estimateNodeSize(tallTimeline).height).toBeGreaterThan(300);
     });
 
     it("pushes single-level and multi-level cascading siblings downward with >= 24px gap even with stale pre-update DOM nodeSizes", () => {
-      const root = makeNode("root", { x: 0, y: 0, width: 340, height: null, isRoot: true });
+      const root = makeNode("root", { x: 0, y: 0, width: 268, height: null, isRoot: true });
       const above = makeNode("above", {
-        x: 420,
-        y: -224,
-        width: 340,
+        x: 336,
+        y: -174,
+        width: 268,
         height: null,
         parentId: "root",
       });
-      // Updated card grew from 190px -> ~286px+ via appended keyPoints, while stale nodeSizes still says 190px!
+      // Updated card grew from 150px -> ~240px+ via appended keyPoints, while stale nodeSizes still says 150px!
       const updated = makeNode("updated", {
-        x: 420,
+        x: 336,
         y: 0,
-        width: 340,
+        width: 268,
         height: null,
         parentId: "root",
         title: "目标与核心约束",
@@ -868,35 +869,35 @@ describe("autoLayout — stable-anchor incremental brainstorm layout engine", ()
         },
       });
       const sib1 = makeNode("sib1", {
-        x: 420,
-        y: 224,
-        width: 340,
+        x: 336,
+        y: 174,
+        width: 268,
         height: null,
         parentId: "root",
       });
       const sib2 = makeNode("sib2", {
-        x: 420,
-        y: 448,
-        width: 340,
+        x: 336,
+        y: 348,
+        width: 268,
         height: null,
         parentId: "root",
       });
       const otherCol = makeNode("otherCol", {
-        x: 840,
-        y: 224,
-        width: 340,
+        x: 672,
+        y: 174,
+        width: 268,
         height: null,
         parentId: "updated",
       });
 
       // Stale pre-update DOM heights from before update_node reflowed DOM
       const staleNodeSizes = new Map<string, NodeSizeInput>([
-        ["root", { width: 340, height: 190 }],
-        ["above", { width: 340, height: 190 }],
-        ["updated", { width: 340, height: 190 }],
-        ["sib1", { width: 340, height: 190 }],
-        ["sib2", { width: 340, height: 190 }],
-        ["otherCol", { width: 340, height: 190 }],
+        ["root", { width: 268, height: 150 }],
+        ["above", { width: 268, height: 150 }],
+        ["updated", { width: 268, height: 150 }],
+        ["sib1", { width: 268, height: 150 }],
+        ["sib2", { width: 268, height: 150 }],
+        ["otherCol", { width: 268, height: 150 }],
       ]);
 
       const nodes = [root, above, updated, sib1, sib2, otherCol];
@@ -915,12 +916,12 @@ describe("autoLayout — stable-anchor incremental brainstorm layout engine", ()
 
       // Both sib1 and sib2 cascaded downward cleanly
       expect(delta.movedNodeIds).toEqual(["sib1", "sib2"]);
-      expect(delta.previousPositions.get("sib1")).toEqual({ x: 420, y: 224 });
-      expect(delta.previousPositions.get("sib2")).toEqual({ x: 420, y: 448 });
+      expect(delta.previousPositions.get("sib1")).toEqual({ x: 336, y: 174 });
+      expect(delta.previousPositions.get("sib2")).toEqual({ x: 336, y: 348 });
 
       const updatedEstimatedH = estimateNodeSize(updated).height;
       const effectiveSizes = new Map(staleNodeSizes);
-      effectiveSizes.set("updated", { width: 340, height: updatedEstimatedH });
+      effectiveSizes.set("updated", { width: 268, height: updatedEstimatedH });
 
       const afterNodes = nodes.map((n) => {
         const p = delta.positions.get(n.id);
@@ -933,8 +934,8 @@ describe("autoLayout — stable-anchor incremental brainstorm layout engine", ()
         const prev = delta.previousPositions.get(n.id);
         return prev ? { ...n, x: prev.x, y: prev.y } : n;
       });
-      expect(restored.find((n) => n.id === "sib1")?.y).toBe(224);
-      expect(restored.find((n) => n.id === "sib2")?.y).toBe(448);
+      expect(restored.find((n) => n.id === "sib1")?.y).toBe(174);
+      expect(restored.find((n) => n.id === "sib2")?.y).toBe(348);
     });
 
     it("keeps pinned and busy nodes strictly stationary (0 displacement) and skips pushed nodes cleanly past pinned obstacles below", () => {

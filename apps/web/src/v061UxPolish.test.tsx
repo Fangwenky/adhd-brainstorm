@@ -1,3 +1,15 @@
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
+import {
+  AUTO_LAYOUT_COLUMN_GAP_PX,
+  AUTO_LAYOUT_CONSERVATIVE_HEIGHTS,
+  AUTO_LAYOUT_MIN_GAP_PX,
+  CARD_WIDTH_BOUNDS,
+  createNoteNode,
+  createTableNode,
+  DEFAULT_CARD_WIDTHS,
+  estimateNodeSize,
+} from "@adhd-brainstorm/shared";
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { App } from "./App.js";
@@ -208,5 +220,49 @@ describe("ADHD-Brainstorm v0.6.1 — Wheel-to-Zoom, Compact Cards, Title-Only Mi
     Object.defineProperty(scrollBox, "clientHeight", { value: 120, configurable: true });
     expect(shouldAllowNativeWheelScroll(cell)).toBe(true);
     card.remove();
+  });
+
+  it("[Deliverable 2] uses compact 268px note width (keeping 480px tables), eliminates duplicate padding & forced min-height on cards/doc-cards, and syncs autoLayout sizing", () => {
+    expect(DEFAULT_CARD_WIDTHS.note).toBe(268);
+    expect(DEFAULT_CARD_WIDTHS.note).toBeGreaterThanOrEqual(CARD_WIDTH_BOUNDS.min);
+    expect(DEFAULT_CARD_WIDTHS.table).toBe(480);
+    expect(AUTO_LAYOUT_COLUMN_GAP_PX).toBeGreaterThanOrEqual(64);
+    expect(AUTO_LAYOUT_COLUMN_GAP_PX).toBeLessThanOrEqual(72);
+    expect(AUTO_LAYOUT_MIN_GAP_PX).toBe(24);
+    expect(AUTO_LAYOUT_CONSERVATIVE_HEIGHTS.note).toBe(140);
+
+    const compactNote = createNoteNode({
+      id: "compact-n1",
+      workspaceId: "ws-1",
+      title: "核心目标",
+      content: "精简正文",
+      aiMeta: {
+        providerId: "demo",
+        model: "demo",
+        status: "completed",
+        timestampLabel: "",
+        keyPoints: ["明确核心验收指标", "控制研发范围"],
+      },
+    });
+    expect(compactNote.width).toBe(268);
+    const est = estimateNodeSize(compactNote);
+    expect(est.width).toBe(268);
+    expect(est.height).toBeGreaterThanOrEqual(140);
+    expect(est.height).toBeLessThan(190);
+
+    const wideTable = createTableNode({
+      id: "wide-t1",
+      workspaceId: "ws-1",
+      title: "方案对比",
+    });
+    expect(wideTable.width).toBe(480);
+
+    const stylesCss = readFileSync(resolve(process.cwd(), "src/styles.css"), "utf8");
+    // Duplicate padding on .note__points-face eliminated
+    expect(stylesCss).toMatch(/\.note__points-face\s*\{[^}]*padding:\s*0;/s);
+    // Compact outer padding on .card--note .card__full
+    expect(stylesCss).toMatch(/\.card--note\s+\.card__full\s*\{[^}]*padding:\s*12px\s+14px;/s);
+    // Compact Atlas .doc-card has no forced tall min-height
+    expect(stylesCss).toMatch(/\.doc-card\s*\{[^}]*min-height:\s*0;/s);
   });
 });

@@ -10,13 +10,13 @@ import {
 import { deriveWorkspaceGroups } from "./groups.js";
 
 /** Default horizontal column gap (px) between parent and child columns. */
-export const AUTO_LAYOUT_COLUMN_GAP_PX = 80;
+export const AUTO_LAYOUT_COLUMN_GAP_PX = 68;
 
 /** Default minimum clearance (px) enforced between cards on both axes. */
 export const AUTO_LAYOUT_MIN_GAP_PX = 24;
 
 /** Default vertical gap (px) separating distinct workspace groups. */
-export const AUTO_LAYOUT_GROUP_GAP_PX = 96;
+export const AUTO_LAYOUT_GROUP_GAP_PX = 84;
 
 /** Maximum iterations for bounded local 2-hop collision relaxation. */
 export const AUTO_LAYOUT_DEFAULT_RELAX_ITERATIONS = 8;
@@ -26,10 +26,10 @@ export const AUTO_LAYOUT_MAX_VERTICAL_TRAVEL_PX = 1400;
 
 /** Conservative fallback heights (px) by card kind when DOM dimensions are unavailable. */
 export const AUTO_LAYOUT_CONSERVATIVE_HEIGHTS: Readonly<Record<CanvasNodeKind, number>> = {
-  ai_branch: 260,
-  note: 200,
-  table: 240,
-  timeline_task: 240,
+  ai_branch: 180,
+  note: 140,
+  table: 196,
+  timeline_task: 200,
 };
 
 export interface LayoutPoint {
@@ -202,55 +202,55 @@ export function estimateNodeSize(node: CanvasNode): NodeSizeInput {
           : [];
 
     if (keyPoints.length > 0) {
-      // .card--note .card__full (32px) + .note__points-face (30px) + border/safety cushion (12px)
-      const baseChromeH = 74;
-      const metaH = nodeHasAi ? 24 : 0;
-      const titleInnerW = Math.max(80, width - 68 - (node.isRoot ? 16 : 0));
+      // Compact v0.6.1 card: .card--note .card__full (24px v-pad) + drag-bar/border cushion (10px)
+      const baseChromeH = 34;
+      const metaH = nodeHasAi ? 20 : 0;
+      const titleInnerW = Math.max(80, width - 32 - (node.isRoot ? 14 : 0));
       const titleLines = Math.max(
         1,
         estimateWrappedLines(node.title || "自由笔记", titleInnerW, 17),
       );
-      const titleH = titleLines * 26;
-      const dividerH = 21;
-      const kpInnerW = Math.max(80, width - 80);
+      const titleH = titleLines * 24;
+      const dividerH = 15;
+      const kpInnerW = Math.max(80, width - 44);
       let keyPointsH = 0;
       for (const kp of keyPoints) {
         const lines = Math.max(1, estimateWrappedLines(kp, kpInnerW, 15));
-        keyPointsH += lines * 25;
+        keyPointsH += lines * 23;
       }
-      keyPointsH += Math.max(0, keyPoints.length - 1) * 6;
+      keyPointsH += Math.max(0, keyPoints.length - 1) * 4;
       const estimated = Math.ceil(baseChromeH + metaH + titleH + dividerH + keyPointsH);
       return { width, height: Math.max(floorHeight, estimated) };
     }
 
     // Plain note browse face (title + capped markdown body)
-    const baseChromeH = 48;
-    const metaH = nodeHasAi ? 24 : 0;
-    const innerW = Math.max(80, width - 36);
+    const baseChromeH = 30;
+    const metaH = nodeHasAi ? 20 : 0;
+    const innerW = Math.max(80, width - 34);
     const titleLines = Math.max(1, estimateWrappedLines(node.title || "标题", innerW, 17));
-    const titleH = titleLines * 26 + 12;
+    const titleH = titleLines * 24 + 8;
     const bodyLines = Math.min(
       MAX_CANVAS_NOTE_BROWSE_LINES,
       estimateWrappedLines(node.content, innerW, 16),
     );
-    const bodyH = bodyLines * 27;
+    const bodyH = bodyLines * 25;
     const estimated = Math.ceil(baseChromeH + metaH + titleH + bodyH);
     return { width, height: Math.max(floorHeight, estimated) };
   }
 
   if (node.kind === "table") {
     const table = node.table;
-    const baseChromeH = 44;
+    const baseChromeH = 34;
     const titleLines = Math.max(
       1,
-      estimateWrappedLines(node.title || "未命名表格", Math.max(100, width - 64), 17),
+      estimateWrappedLines(node.title || "未命名表格", Math.max(100, width - 56), 17),
     );
-    const titleH = titleLines * 26 + 10;
-    const captionH = table?.caption?.trim() ? 22 : 0;
-    const headerRowH = 38;
+    const titleH = titleLines * 24 + 8;
+    const captionH = table?.caption?.trim() ? 20 : 0;
+    const headerRowH = 36;
     const cols = table?.columns ?? [];
     const colCount = Math.max(1, cols.length);
-    const colInnerW = Math.max(48, (width - 44) / colCount - 16);
+    const colInnerW = Math.max(48, (width - 36) / colCount - 16);
     const rows = table?.rows ?? [];
     const visibleRows = rows.slice(0, MAX_CANVAS_TABLE_ROWS);
     let rowsH = 0;
@@ -263,34 +263,34 @@ export function estimateNodeSize(node: CanvasNode): NodeSizeInput {
           maxCellLines = lines;
         }
       }
-      rowsH += maxCellLines * 22 + 16;
+      rowsH += maxCellLines * 21 + 14;
     }
-    const footerH = rows.length > MAX_CANVAS_TABLE_ROWS ? 28 : 0;
+    const footerH = rows.length > MAX_CANVAS_TABLE_ROWS ? 26 : 0;
     const estimated = Math.ceil(baseChromeH + titleH + captionH + headerRowH + rowsH + footerH);
     return { width, height: Math.max(floorHeight, estimated) };
   }
 
   // timeline_task
   const timeline = node.timeline;
-  const baseChromeH = 44;
+  const baseChromeH = 34;
   const titleLines = Math.max(
     1,
-    estimateWrappedLines(node.title || "未命名时间线", Math.max(100, width - 64), 17),
+    estimateWrappedLines(node.title || "未命名时间线", Math.max(100, width - 56), 17),
   );
-  const titleH = titleLines * 26 + 10;
+  const titleH = titleLines * 24 + 8;
   const descH = timeline?.description?.trim()
-    ? estimateWrappedLines(timeline.description, Math.max(100, width - 40), 14) * 21 + 6
+    ? estimateWrappedLines(timeline.description, Math.max(100, width - 36), 14) * 20 + 6
     : 0;
-  const axisH = 28;
+  const axisH = 26;
   const items = timeline?.items ?? [];
   const visibleItems = items.slice(0, MAX_CANVAS_TIMELINE_ITEMS);
   const labelInnerW = Math.max(80, width * 0.42);
   let itemsH = 0;
   for (const item of visibleItems) {
     const lines = Math.max(1, estimateWrappedLines(item.title, labelInnerW, 14));
-    itemsH += lines * 22 + 16;
+    itemsH += lines * 21 + 12;
   }
-  const footerH = items.length > MAX_CANVAS_TIMELINE_ITEMS ? 28 : 0;
+  const footerH = items.length > MAX_CANVAS_TIMELINE_ITEMS ? 26 : 0;
   const estimated = Math.ceil(baseChromeH + titleH + descH + axisH + itemsH + footerH);
   return { width, height: Math.max(floorHeight, estimated) };
 }
