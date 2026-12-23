@@ -47,6 +47,12 @@ export {
   undoBrainstormTurn,
 } from "./graph/graphOps.js";
 export {
+  DEFAULT_GRAPH_SNAPSHOT_MAX_CHARS,
+  type SerializeWorkspaceGraphOptions,
+  serializeWorkspaceGraphForAi,
+  type WorkspaceGraphSnapshot,
+} from "./graph/graphSnapshot.js";
+export {
   type DerivedWorkspaceGroup,
   type DeriveWorkspaceGroupsResult,
   deriveWorkspaceGroups,
