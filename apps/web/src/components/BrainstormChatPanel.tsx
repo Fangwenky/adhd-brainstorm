@@ -75,7 +75,8 @@ export interface BrainstormChatPanelProps {
   readonly canUndoMessage: (chatMessageId: string) => boolean;
   readonly getUndoDisabledTitle?: (chatMessageId: string) => string | undefined;
   readonly canRedoMessage: (chatMessageId: string) => boolean;
-  readonly onSendMessage: (text: string, referencedNodeIds: readonly string[]) => void;
+  readonly getRedoDisabledTitle?: (chatMessageId: string) => string | undefined;
+  readonly onSendMessage: (text: string, referencedNodeIds: readonly string[]) => boolean;
   readonly onStopStreaming: () => void;
   readonly onRetryTurn: (
     userContent: string,
@@ -261,45 +262,59 @@ function renderUserContentWithMentions(
   remap: ReadonlyMap<string, string> | undefined,
   onLocateNode: (nodeId: string) => void,
 ): ReactNode {
-  const resolvedRefs: Array<{
+  interface ResolvedMentionRef {
     readonly token: string;
     readonly nodeId: string;
     readonly title: string;
-  }> = [];
-  const seenTokens = new Set<string>();
+  }
+
+  const uniqueRefs: ResolvedMentionRef[] = [];
+  const seenNodeIds = new Set<string>();
+  const tokenQueues = new Map<string, ResolvedMentionRef[]>();
+  const fallbackRefByToken = new Map<string, ResolvedMentionRef>();
+  const uniqueTokens: string[] = [];
 
   for (const rawId of referencedNodeIds) {
     const resolvedId = resolveCurrentNodeId(rawId, remap);
+    if (seenNodeIds.has(resolvedId)) continue;
     const node = nodeById.get(resolvedId);
     if (!node) continue;
+    seenNodeIds.add(resolvedId);
     const title = getNodeDisplayTitle(node);
     const token = `@${title}`;
-    if (!seenTokens.has(token)) {
-      seenTokens.add(token);
-      resolvedRefs.push({ token, nodeId: resolvedId, title });
+    const ref: ResolvedMentionRef = { token, nodeId: resolvedId, title };
+    uniqueRefs.push(ref);
+    const queue = tokenQueues.get(token);
+    if (queue) {
+      queue.push(ref);
+    } else {
+      tokenQueues.set(token, [ref]);
+      fallbackRefByToken.set(token, ref);
+      uniqueTokens.push(token);
     }
   }
 
-  if (resolvedRefs.length === 0) {
+  if (uniqueRefs.length === 0) {
     return content;
   }
 
-  // Sort longest token first so overlapping titles match greedily
-  resolvedRefs.sort((a, b) => b.token.length - a.token.length);
+  // Sort longest token first so overlapping titles match greedily at the same index
+  uniqueTokens.sort((a, b) => b.length - a.length);
 
   const pieces: ReactNode[] = [];
+  const matchedNodeIds = new Set<string>();
   let cursor = 0;
   let keySeq = 0;
 
   while (cursor < content.length) {
     let bestMatch: {
       readonly index: number;
-      readonly ref: (typeof resolvedRefs)[number];
+      readonly token: string;
     } | null = null;
-    for (const ref of resolvedRefs) {
-      const idx = findValidMentionTokenIndex(content, ref.token, cursor);
+    for (const token of uniqueTokens) {
+      const idx = findValidMentionTokenIndex(content, token, cursor);
       if (idx >= 0 && (!bestMatch || idx < bestMatch.index)) {
-        bestMatch = { index: idx, ref };
+        bestMatch = { index: idx, token };
       }
     }
     if (!bestMatch) {
@@ -311,22 +326,53 @@ function renderUserContentWithMentions(
         <Fragment key={`txt-${keySeq++}`}>{content.slice(cursor, bestMatch.index)}</Fragment>,
       );
     }
-    const matchedRef = bestMatch.ref;
-    pieces.push(
-      <button
-        key={`mention-${keySeq++}`}
-        type="button"
-        className="chat-mention-pill"
-        data-mention-node-id={matchedRef.nodeId}
-        onClick={() => onLocateNode(matchedRef.nodeId)}
-      >
-        @{matchedRef.title}
-      </button>,
-    );
-    cursor = bestMatch.index + matchedRef.token.length;
+    const queue = tokenQueues.get(bestMatch.token);
+    const matchedRef =
+      (queue && queue.length > 0 ? queue.shift() : undefined) ??
+      fallbackRefByToken.get(bestMatch.token);
+    if (matchedRef) {
+      matchedNodeIds.add(matchedRef.nodeId);
+      pieces.push(
+        <button
+          key={`mention-${keySeq++}`}
+          type="button"
+          className="chat-mention-pill"
+          data-mention-node-id={matchedRef.nodeId}
+          onClick={() => onLocateNode(matchedRef.nodeId)}
+        >
+          @{matchedRef.title}
+        </button>,
+      );
+    }
+    cursor = bestMatch.index + bestMatch.token.length;
   }
 
-  return pieces;
+  // Render clickable fallback @<currentTitle> chips for any valid active referencedNodeIds
+  // that did not match inline (e.g. node was later renamed after the message was sent).
+  const unmatchedRefs = uniqueRefs.filter((ref) => !matchedNodeIds.has(ref.nodeId));
+  if (unmatchedRefs.length === 0) {
+    return pieces;
+  }
+
+  return (
+    <>
+      {pieces}
+      <div className="chat-msg__fallback-mentions" data-chat-fallback-mentions="true">
+        {unmatchedRefs.map((ref) => (
+          <button
+            key={`fallback-mention-${ref.nodeId}`}
+            type="button"
+            className="chat-mention-pill chat-mention-pill--fallback"
+            data-mention-node-id={ref.nodeId}
+            data-mention-fallback="true"
+            onClick={() => onLocateNode(ref.nodeId)}
+          >
+            @{ref.title}
+          </button>
+        ))}
+      </div>
+    </>
+  );
 }
 
 export const BrainstormChatPanel = memo(function BrainstormChatPanel({
@@ -359,6 +405,7 @@ export const BrainstormChatPanel = memo(function BrainstormChatPanel({
   canUndoMessage,
   getUndoDisabledTitle,
   canRedoMessage,
+  getRedoDisabledTitle,
   onSendMessage,
   onStopStreaming,
   onRetryTurn,
@@ -488,7 +535,8 @@ export const BrainstormChatPanel = memo(function BrainstormChatPanel({
     const effectiveTop = rect.top > 0 ? rect.top : vvTop + vvHeight - 88;
     const topSafeInset = vvTop + 12;
     const bottom = Math.max(12, layoutH - effectiveTop + 8);
-    const maxHeight = Math.max(120, Math.min(240, effectiveTop - topSafeInset));
+    const availableAbove = effectiveTop - topSafeInset - 8;
+    const maxHeight = Math.max(48, Math.min(240, availableAbove));
     setMentionAnchorRect({ left, bottom, width, maxHeight });
   }, []);
 
@@ -499,9 +547,49 @@ export const BrainstormChatPanel = memo(function BrainstormChatPanel({
     refreshMentionAnchorRect();
     if (typeof window === "undefined") return;
     const vv = window.visualViewport;
-    window.addEventListener("resize", refreshMentionAnchorRect);
-    vv?.addEventListener("resize", refreshMentionAnchorRect);
-    vv?.addEventListener("scroll", refreshMentionAnchorRect);
+    let pendingRafId: number | null = null;
+    const scheduleRefresh = () => {
+      refreshMentionAnchorRect();
+      if (typeof window.requestAnimationFrame === "function") {
+        if (pendingRafId !== null) {
+          window.cancelAnimationFrame(pendingRafId);
+        }
+        pendingRafId = window.requestAnimationFrame(() => {
+          pendingRafId = null;
+          refreshMentionAnchorRect();
+        });
+      }
+    };
+    window.addEventListener("resize", scheduleRefresh);
+    vv?.addEventListener("resize", scheduleRefresh);
+    vv?.addEventListener("scroll", scheduleRefresh);
+
+    const panelEl = inputBoxRef.current?.closest<HTMLElement>(".unified-panel") ?? null;
+    const onPanelTransitionEnd = (e: TransitionEvent) => {
+      if (
+        e.target === panelEl &&
+        (!e.propertyName ||
+          e.propertyName === "height" ||
+          e.propertyName === "max-height" ||
+          e.propertyName === "transform")
+      ) {
+        scheduleRefresh();
+      }
+    };
+    panelEl?.addEventListener("transitionend", onPanelTransitionEnd);
+
+    let mo: MutationObserver | null = null;
+    if (panelEl && typeof MutationObserver !== "undefined") {
+      mo = new MutationObserver(() => {
+        if (panelEl.classList.contains("is-sheet-dragging")) {
+          setMentionTrigger(null);
+        } else {
+          scheduleRefresh();
+        }
+      });
+      mo.observe(panelEl, { attributes: true, attributeFilter: ["class"] });
+    }
+
     let ro: ResizeObserver | null = null;
     if (typeof ResizeObserver !== "undefined") {
       ro = new ResizeObserver(() => {
@@ -511,9 +599,15 @@ export const BrainstormChatPanel = memo(function BrainstormChatPanel({
       if (textareaRef.current) ro.observe(textareaRef.current);
     }
     return () => {
-      window.removeEventListener("resize", refreshMentionAnchorRect);
-      vv?.removeEventListener("resize", refreshMentionAnchorRect);
-      vv?.removeEventListener("scroll", refreshMentionAnchorRect);
+      if (pendingRafId !== null && typeof window.cancelAnimationFrame === "function") {
+        window.cancelAnimationFrame(pendingRafId);
+        pendingRafId = null;
+      }
+      window.removeEventListener("resize", scheduleRefresh);
+      vv?.removeEventListener("resize", scheduleRefresh);
+      vv?.removeEventListener("scroll", scheduleRefresh);
+      panelEl?.removeEventListener("transitionend", onPanelTransitionEnd);
+      mo?.disconnect();
       ro?.disconnect();
     };
   }, [compactMobileMode, draftText, mentionMenuVisible, refreshMentionAnchorRect]);
@@ -530,6 +624,9 @@ export const BrainstormChatPanel = memo(function BrainstormChatPanel({
       setMentionTrigger(null);
     };
     const onEscapeKeyDown = (e: KeyboardEvent) => {
+      if (composingRef.current || e.isComposing || e.keyCode === 229) {
+        return;
+      }
       if (e.key === "Escape") {
         e.preventDefault();
         e.stopPropagation();
@@ -557,6 +654,9 @@ export const BrainstormChatPanel = memo(function BrainstormChatPanel({
       }
     };
     const onKey = (e: KeyboardEvent) => {
+      if (composingRef.current || e.isComposing || e.keyCode === 229) {
+        return;
+      }
       if (e.key === "Escape") {
         e.stopPropagation();
         setModelMenuOpen(false);
@@ -773,57 +873,80 @@ export const BrainstormChatPanel = memo(function BrainstormChatPanel({
     const trimmed = draftText.trim();
     if (trimmed.length === 0) return;
 
-    // Collect referenced node IDs via explicit token-tracked entries first (survives renames & duplicate titles,
-    // and prunes mentions whose @token was deleted from draftText), then boundary-safe typed @<title> matching.
-    const finalRefs: string[] = [];
+    // Collect referenced node IDs via span-masked working copy across all 3 passes so longer tokens
+    // like "@AI 架构" mask their matched span with "\0" and NEVER also match shorter prefixes like "@AI".
+    const matchedRefs: Array<{ readonly index: number; readonly id: string }> = [];
     const seen = new Set<string>();
     const tracked = trackedMentionsByWsRef.current.get(workspaceId) ?? [];
     const trackedTokenSet = new Set<string>();
     const trackedIdSet = new Set<string>(tracked.map((entry) => entry.id));
+    let workingText = trimmed;
+    const maskSpan = (src: string, start: number, len: number): string =>
+      `${src.slice(0, start)}${"\0".repeat(len)}${src.slice(start + len)}`;
 
-    for (const entry of tracked) {
-      if (findValidMentionTokenIndex(trimmed, entry.token) >= 0) {
+    // Pass 1: Explicit token-tracked mentions (stable longest-token-first preserves FIFO order for duplicate titles)
+    const sortedTracked = [...tracked].sort((a, b) => b.token.length - a.token.length);
+    for (const entry of sortedTracked) {
+      const idx = findValidMentionTokenIndex(workingText, entry.token);
+      if (idx >= 0) {
+        workingText = maskSpan(workingText, idx, entry.token.length);
         trackedTokenSet.add(entry.token);
         const resolved = resolveCurrentNodeId(entry.id, nodeIdRemap);
         if (nodeById.has(resolved) && !seen.has(resolved)) {
           seen.add(resolved);
-          finalRefs.push(resolved);
+          matchedRefs.push({ index: idx, id: resolved });
         }
       }
     }
 
-    // Preserve externally injected referencedNodeIds (e.g. from card follow-up handoff) when still valid
+    // Pass 2: Preserve externally injected referencedNodeIds (e.g. from card follow-up handoff) when still valid
+    const externalCandidates: Array<{ readonly resolved: string; readonly token: string }> = [];
     for (const id of referencedNodeIds) {
       if (trackedIdSet.has(id)) continue;
       const resolved = resolveCurrentNodeId(id, nodeIdRemap);
       const node = nodeById.get(resolved);
       if (!node || seen.has(resolved)) continue;
-      const token = `@${getNodeDisplayTitle(node)}`;
-      if (findValidMentionTokenIndex(trimmed, token) >= 0) {
-        trackedTokenSet.add(token);
-        seen.add(resolved);
-        finalRefs.push(resolved);
+      externalCandidates.push({ resolved, token: `@${getNodeDisplayTitle(node)}` });
+    }
+    externalCandidates.sort((a, b) => b.token.length - a.token.length);
+    for (const cand of externalCandidates) {
+      if (seen.has(cand.resolved)) continue;
+      const idx = findValidMentionTokenIndex(workingText, cand.token);
+      if (idx >= 0) {
+        workingText = maskSpan(workingText, idx, cand.token.length);
+        trackedTokenSet.add(cand.token);
+        seen.add(cand.resolved);
+        matchedRefs.push({ index: idx, id: cand.resolved });
       }
     }
 
-    // Match manually typed @<title> tokens longest-first, skipping email/substring false positives & already-tracked tokens
+    // Pass 3: Match manually typed @<title> tokens longest-first against remaining unmasked spans
     const sortedByTitleLen = [...activeNodes].sort(
       (a, b) => getNodeDisplayTitle(b).length - getNodeDisplayTitle(a).length,
     );
     for (const node of sortedByTitleLen) {
       const token = `@${getNodeDisplayTitle(node)}`;
       if (trackedTokenSet.has(token) || seen.has(node.id)) continue;
-      if (findValidMentionTokenIndex(trimmed, token) >= 0) {
+      const idx = findValidMentionTokenIndex(workingText, token);
+      if (idx >= 0) {
+        workingText = maskSpan(workingText, idx, token.length);
         trackedTokenSet.add(token);
         seen.add(node.id);
-        finalRefs.push(node.id);
+        matchedRefs.push({ index: idx, id: node.id });
       }
+    }
+
+    matchedRefs.sort((a, b) => a.index - b.index);
+    const finalRefs = matchedRefs.map((entry) => entry.id);
+
+    const accepted = onSendMessage(trimmed, finalRefs);
+    if (!accepted) {
+      return;
     }
 
     trackedMentionsByWsRef.current.delete(workspaceId);
     setMentionTrigger(null);
     stickyBottomRef.current = true;
-    onSendMessage(trimmed, finalRefs);
     onDraftChange("");
     onReferencedNodeIdsChange([]);
 
@@ -1058,6 +1181,13 @@ export const BrainstormChatPanel = memo(function BrainstormChatPanel({
                 className="chat-receipt__action"
                 data-receipt-redo={messageId}
                 disabled={!canRedo}
+                title={
+                  !canRedo
+                    ? isStreaming
+                      ? "生成中暂不可重做"
+                      : (getRedoDisabledTitle?.(messageId) ?? "仅支持重做本次会话内已撤回的操作")
+                    : undefined
+                }
                 onClick={() => onRedoMessage(messageId)}
               >
                 重做
@@ -1070,7 +1200,9 @@ export const BrainstormChatPanel = memo(function BrainstormChatPanel({
                 disabled={!canUndo}
                 title={
                   !canUndo
-                    ? (getUndoDisabledTitle?.(messageId) ?? "仅支持撤回本次会话内的操作")
+                    ? isStreaming
+                      ? "生成中暂不可撤回"
+                      : (getUndoDisabledTitle?.(messageId) ?? "仅支持撤回本次会话内的操作")
                     : undefined
                 }
                 onClick={() => onUndoMessage(messageId)}
@@ -1086,6 +1218,7 @@ export const BrainstormChatPanel = memo(function BrainstormChatPanel({
       canRedoMessage,
       canUndoMessage,
       expandedReceipts,
+      getRedoDisabledTitle,
       getUndoDisabledTitle,
       isStreaming,
       nodeById,
@@ -1334,34 +1467,45 @@ export const BrainstormChatPanel = memo(function BrainstormChatPanel({
           <div className="brainstorm-chat__context-row" data-chat-context-row="true">
             <div className="brainstorm-chat__context-left">
               <span>{activeNodes.length} 个节点</span>
-              {effectiveFocusNode ? (
-                <>
-                  <span aria-hidden="true">·</span>
-                  <button
-                    type="button"
-                    className={`brainstorm-chat__focus-btn ${pinnedFocusNodeId === effectiveFocusNode.id ? "is-pinned" : ""}`.trim()}
-                    data-chat-focus-btn="true"
-                    data-focus-pinned={
-                      pinnedFocusNodeId === effectiveFocusNode.id ? "true" : "false"
-                    }
-                    title={
-                      pinnedFocusNodeId || selectedNode ? "点击清除聚焦" : "点击固定聚焦该节点"
-                    }
-                    onClick={() => {
-                      if (pinnedFocusNodeId || selectedNode) {
-                        onClearFocusNode();
-                      } else if (onPinFocusNode) {
-                        onPinFocusNode(effectiveFocusNode.id);
-                      } else {
-                        onClearFocusNode();
-                      }
-                    }}
-                  >
-                    {pinnedFocusNodeId === effectiveFocusNode.id ? "已聚焦" : "聚焦"}{" "}
-                    {getNodeDisplayTitle(effectiveFocusNode)}
-                  </button>
-                </>
-              ) : null}
+              {effectiveFocusNode
+                ? (() => {
+                    const resolvedPinnedFocusId = pinnedFocusNodeId
+                      ? resolveCurrentNodeId(pinnedFocusNodeId, nodeIdRemap)
+                      : null;
+                    const hasActivePinnedFocus =
+                      resolvedPinnedFocusId !== null && nodeById.has(resolvedPinnedFocusId);
+                    const isEffectiveFocusPinned =
+                      hasActivePinnedFocus && resolvedPinnedFocusId === effectiveFocusNode.id;
+                    return (
+                      <>
+                        <span aria-hidden="true">·</span>
+                        <button
+                          type="button"
+                          className={`brainstorm-chat__focus-btn ${isEffectiveFocusPinned ? "is-pinned" : ""}`.trim()}
+                          data-chat-focus-btn="true"
+                          data-focus-pinned={isEffectiveFocusPinned ? "true" : "false"}
+                          title={
+                            hasActivePinnedFocus || selectedNode
+                              ? "点击清除聚焦"
+                              : "点击固定聚焦该节点"
+                          }
+                          onClick={() => {
+                            if (hasActivePinnedFocus || selectedNode) {
+                              onClearFocusNode();
+                            } else if (onPinFocusNode) {
+                              onPinFocusNode(effectiveFocusNode.id);
+                            } else {
+                              onClearFocusNode();
+                            }
+                          }}
+                        >
+                          {isEffectiveFocusPinned ? "已聚焦" : "聚焦"}{" "}
+                          {getNodeDisplayTitle(effectiveFocusNode)}
+                        </button>
+                      </>
+                    );
+                  })()
+                : null}
             </div>
 
             <div ref={modelMenuWrapRef} className="brainstorm-chat__model-wrap">
@@ -1495,13 +1639,20 @@ export const BrainstormChatPanel = memo(function BrainstormChatPanel({
             }}
             onKeyUp={(e) => {
               if (
-                mentionMenuVisible &&
-                (e.key === "ArrowDown" ||
-                  e.key === "ArrowUp" ||
-                  e.key === "Enter" ||
-                  e.key === "Tab" ||
-                  e.key === "Escape")
+                composingRef.current ||
+                e.nativeEvent.isComposing ||
+                e.keyCode === 229 ||
+                e.nativeEvent.keyCode === 229
               ) {
+                return;
+              }
+              const isCursorNavKey =
+                e.key === "ArrowLeft" ||
+                e.key === "ArrowRight" ||
+                e.key === "Home" ||
+                e.key === "End" ||
+                (!mentionMenuVisible && (e.key === "ArrowUp" || e.key === "ArrowDown"));
+              if (!isCursorNavKey) {
                 return;
               }
               const target = e.currentTarget;

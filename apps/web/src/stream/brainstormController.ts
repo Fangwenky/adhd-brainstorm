@@ -90,6 +90,8 @@ export interface StartBrainstormTurnInput {
   readonly temperature?: number;
   readonly maxTokens?: number;
   readonly signal?: AbortSignal;
+  /** Optional minimum timestamp floor for created messages (prevents thread cutoff hiding on clock skew / same-ms turns). */
+  readonly minCreatedAt?: number;
 }
 
 export interface BrainstormTurnResult {
@@ -990,7 +992,8 @@ export class BrainstormController {
     };
 
     try {
-      const startedAt = this.now();
+      const startedAt =
+        input.minCreatedAt !== undefined ? Math.max(this.now(), input.minCreatedAt) : this.now();
       const trimmedUserMessage = input.userMessage.trim();
       const referencedNodeIds = [...(input.referencedNodeIds ?? [])];
 
@@ -1997,9 +2000,11 @@ export class BrainstormController {
         edges: undoResult.state.edges,
       });
 
-      // P1-11: If skipExternallyModified skipped EVERY entity (0 actual changes applied),
-      // do NOT flip appliedSummary.undone to true or mutate stacks!
+      // P1-11 & R3 P1-4: If skipExternallyModified skipped EVERY entity (0 actual changes applied),
+      // keep appliedSummary.undone = false and do NOT push to redoStack, BUT remove the permanently
+      // un-undoable entry from undoStack so earlier untouched turns underneath are NOT deadlocked!
       if (changedNodes.length === 0 && changedEdges.length === 0) {
+        stack.splice(idx, 1);
         return {
           workspaceId,
           turnId: entry.turnId,
@@ -2108,6 +2113,24 @@ export class BrainstormController {
         nodes: redoResult.state.nodes,
         edges: redoResult.state.edges,
       });
+
+      // R3 P1-4: Mirror undoTurn's noChangesApplied guard in redoTurn so 100%-externally-modified
+      // redo entries never flip appliedSummary.undone back to false or move back to undoStack!
+      if (changedNodes.length === 0 && changedEdges.length === 0) {
+        return {
+          workspaceId,
+          turnId: redoEntry.turnId,
+          ...(redoEntry.chatMessageId !== undefined
+            ? { chatMessageId: redoEntry.chatMessageId }
+            : {}),
+          partial: redoResult.partial,
+          noChangesApplied: true,
+          skippedModifiedNodeIds: redoResult.skippedModifiedNodeIds,
+          nodeIdMap: redoResult.redoNodeIdMap,
+          edgeIdMap: redoResult.redoEdgeIdMap,
+        };
+      }
+
       const updatedChatMsg = await this.updateChatMessageUndoneFlag(redoEntry.chatMessageId, false);
 
       // P1-2: Persist BEFORE mutating in-memory graph & stacks so storage failure leaves zero half-mutated state!

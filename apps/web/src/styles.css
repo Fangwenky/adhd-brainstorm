@@ -7692,6 +7692,13 @@ html[data-kb-open="true"] .drawer__mobile-submit-bar {
   border-color: var(--ink-1);
 }
 
+.chat-msg__fallback-mentions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-top: 6px;
+}
+
 .chat-msg--ai {
   align-items: flex-start;
   gap: 10px;

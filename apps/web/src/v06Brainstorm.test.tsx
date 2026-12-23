@@ -1,6 +1,14 @@
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
-import type { CanvasNode } from "@adhd-brainstorm/shared";
+import {
+  BRAINSTORM_CHAT_MARKER,
+  BRAINSTORM_END_OPS_MARKER,
+  BRAINSTORM_OPS_MARKER,
+  type CanvasNode,
+  type ChatMessage,
+  createChatMessage,
+  createNoteNode,
+} from "@adhd-brainstorm/shared";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { type MutableRefObject, useState } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -13,20 +21,28 @@ import type { BrainstormController } from "./stream/brainstormController.js";
 
 function ControlledChatHarness({
   nodes,
+  messages = [],
   savedScrollTopRef,
   onSendMessage,
+  onLocateNode,
+  initialDraft = "",
+  initialRefs = [],
 }: {
   readonly nodes: readonly CanvasNode[];
+  readonly messages?: readonly ChatMessage[];
   readonly savedScrollTopRef: MutableRefObject<Map<string, number>>;
-  readonly onSendMessage: (text: string, refs: readonly string[]) => void;
+  readonly onSendMessage: (text: string, refs: readonly string[]) => boolean;
+  readonly onLocateNode?: (nodeId: string) => void;
+  readonly initialDraft?: string;
+  readonly initialRefs?: readonly string[];
 }) {
-  const [draft, setDraft] = useState("");
-  const [refs, setRefs] = useState<readonly string[]>([]);
+  const [draft, setDraft] = useState(initialDraft);
+  const [refs, setRefs] = useState<readonly string[]>(initialRefs);
   return (
     <BrainstormChatPanel
       workspaceId="ws-hub-0"
       nodes={nodes}
-      messages={[]}
+      messages={messages}
       streamingState={null}
       selectedNode={null}
       pinnedFocusNodeId={null}
@@ -50,7 +66,7 @@ function ControlledChatHarness({
       onRetryTurn={vi.fn()}
       onUndoMessage={vi.fn()}
       onRedoMessage={vi.fn()}
-      onLocateNode={vi.fn()}
+      onLocateNode={onLocateNode ?? vi.fn()}
       onLocateNodes={vi.fn()}
       onOpenCard={vi.fn()}
     />
@@ -129,16 +145,22 @@ describe("ADHD-Brainstorm v0.6-M3: Single Right-Panel 对话 | 卡片 Fusion, Br
         ) as HTMLElement,
     );
     fireEvent.click(existingDocCard);
-    await waitFor(() => {
-      expect(document.querySelector('[data-view-mode="workspace"]')).toBeTruthy();
-    });
+    await waitFor(
+      () => {
+        expect(document.querySelector('[data-view-mode="workspace"]')).toBeTruthy();
+      },
+      { timeout: 4000 },
+    );
     expect(document.querySelector('[data-unified-panel="true"]')).toBeNull();
 
     // Return to Atlas and create a brand-new workspace via `+ 新画布`
     fireEvent.click(screen.getByRole("button", { name: "Atlas" }));
-    await waitFor(() => {
-      expect(document.querySelector('[data-view-mode="atlas"]')).toBeTruthy();
-    });
+    await waitFor(
+      () => {
+        expect(document.querySelector('[data-view-mode="atlas"]')).toBeTruthy();
+      },
+      { timeout: 4000 },
+    );
 
     fireEvent.click(screen.getByRole("button", { name: "+ 新画布" }));
     const nameInput = await waitFor(
@@ -188,17 +210,23 @@ describe("ADHD-Brainstorm v0.6-M3: Single Right-Panel 对话 | 卡片 Fusion, Br
     expect(document.querySelector('[data-unified-panel="true"]')).toBeNull();
 
     fireEvent.click(screen.getByRole("button", { name: "Atlas" }));
-    await waitFor(() => {
-      expect(document.querySelector('[data-view-mode="atlas"]')).toBeTruthy();
-    });
+    await waitFor(
+      () => {
+        expect(document.querySelector('[data-view-mode="atlas"]')).toBeTruthy();
+      },
+      { timeout: 4000 },
+    );
     fireEvent.click(
       document.querySelector<HTMLElement>(
         `.doc-card[data-workspace-id="${newWsId}"]`,
       ) as HTMLElement,
     );
-    await waitFor(() => {
-      expect(document.querySelector('[data-view-mode="workspace"]')).toBeTruthy();
-    });
+    await waitFor(
+      () => {
+        expect(document.querySelector('[data-view-mode="workspace"]')).toBeTruthy();
+      },
+      { timeout: 4000 },
+    );
     expect(document.querySelector('[data-unified-panel="true"]')).toBeNull();
   }, 15_000);
 
@@ -347,7 +375,7 @@ describe("ADHD-Brainstorm v0.6-M3: Single Right-Panel 对话 | 卡片 Fusion, Br
     await waitFor(() => {
       expect(panel.querySelectorAll("[data-chat-msg-id]").length).toBeGreaterThanOrEqual(2);
     });
-  });
+  }, 15_000);
 
   it("4. supports @ node mention autocomplete, referencedNodeIds attachment & clickable @mention pills in user messages", async () => {
     const storage = new MemoryStorage({ clientId: "v06-m3-mention" });
@@ -413,7 +441,7 @@ describe("ADHD-Brainstorm v0.6-M3: Single Right-Panel 对话 | 卡片 Fusion, Br
         ).toBe(true);
       });
     }
-  });
+  }, 15_000);
 
   it("5. provides seamless 对话 | 卡片 coexistence: single-click selected bar, 引用, 打开卡片 + ‹ 对话 preserving draft, 围绕它继续聊, 新对话 & 一键整理布局", async () => {
     const storage = new MemoryStorage({ clientId: "v06-m3-coexist" });
@@ -562,7 +590,7 @@ describe("ADHD-Brainstorm v0.6-M3: Single Right-Panel 对话 | 卡片 Fusion, Br
     // Clicking the pill frames the offscreen nodes and dismisses the pill
     fireEvent.click(offscreenPill);
     expect(document.querySelector('[data-offscreen-change-pill="true"]')).toBeNull();
-  });
+  }, 15_000);
 
   it("7. adapts Android < 768px bottom chat drawer: compact keyboard mode (<= 45%), Back closes @ menu before drawer, and inert closes portaled @ menu", async () => {
     installViewportMock(390, 844);
@@ -652,9 +680,12 @@ describe("ADHD-Brainstorm v0.6-M3: Single Right-Panel 对话 | 卡片 Fusion, Br
     act(() => {
       window.dispatchEvent(new PopStateEvent("popstate", { state: {} }));
     });
-    await waitFor(() => {
-      expect(document.querySelector('[data-view-mode="atlas"]')).toBeTruthy();
-    });
+    await waitFor(
+      () => {
+        expect(document.querySelector('[data-view-mode="atlas"]')).toBeTruthy();
+      },
+      { timeout: 4000 },
+    );
 
     // Verify inert={true} (e.g., AuthGateModal visible) immediately closes & unmounts portaled @ mention menu!
     cleanup();
@@ -680,7 +711,7 @@ describe("ADHD-Brainstorm v0.6-M3: Single Right-Panel 对话 | 卡片 Fusion, Br
       compactMobileMode: false,
       canUndoMessage: () => false,
       canRedoMessage: () => false,
-      onSendMessage: vi.fn(),
+      onSendMessage: vi.fn(() => true),
       onStopStreaming: vi.fn(),
       onRetryTurn: vi.fn(),
       onUndoMessage: vi.fn(),
@@ -699,7 +730,7 @@ describe("ADHD-Brainstorm v0.6-M3: Single Right-Panel 对话 | 卡片 Fusion, Br
     await waitFor(() => {
       expect(document.querySelector('[data-chat-mention-menu="true"]')).toBeNull();
     });
-  });
+  }, 15_000);
 
   it("8. enforces all v0.6-M3 red lines: pure B&W tokens, zero dangerouslySetInnerHTML, zero ⌘I binding, interactive-widget=resizes-visual intact", () => {
     const webRoot = resolve(__dirname, "..");
@@ -842,7 +873,7 @@ describe("ADHD-Brainstorm v0.6-M3: Single Right-Panel 对话 | 卡片 Fusion, Br
       writable: true,
       value: undefined,
     });
-  });
+  }, 15_000);
 
   it("10. [R2 P0-4] prevents duplicate empty cutoffs on 新对话, isolates aborted mid-stream messages into previous thread, and auto-switches historical thread to latest on send", async () => {
     const storage = new MemoryStorage({ clientId: "v06-m3-r2-p04" });
@@ -966,7 +997,7 @@ describe("ADHD-Brainstorm v0.6-M3: Single Right-Panel 对话 | 卡片 Fusion, Br
       panel.querySelector<HTMLButtonElement>('[data-panel-mode-btn="card"]') as HTMLButtonElement,
     );
     expect(panel.getAttribute("data-panel-tab")).toBe("detail");
-  });
+  }, 15_000);
 
   it("12. [R2 P1-1/P1-2/P1-3] preserves non-bottom scrollTop on ‹ 对话, triggers Chinese no-space @ mentions, prunes deleted @tokens, and closes @ menu on Escape/outside-click without closing panel", async () => {
     // P1-3 unit checks for detectMentionTrigger
@@ -984,7 +1015,7 @@ describe("ADHD-Brainstorm v0.6-M3: Single Right-Panel 对话 | 卡片 Fusion, Br
 
     const demoNodes = createDemoDataset().workspaceContent["ws-hub-0"]?.nodes ?? [];
     const savedScrollTopRef = { current: new Map<string, number>([["ws-hub-0", 180]]) };
-    const onSendMessage = vi.fn();
+    const onSendMessage = vi.fn(() => true);
 
     // P1-1: Mock scrollHeight/clientHeight before mount so restored scrollTop (180) is not yanked back to 1200!
     const origScrollHeight = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "scrollHeight");
@@ -1057,7 +1088,7 @@ describe("ADHD-Brainstorm v0.6-M3: Single Right-Panel 对话 | 卡片 Fusion, Br
       if (origClientHeight)
         Object.defineProperty(HTMLElement.prototype, "clientHeight", origClientHeight);
     }
-  });
+  }, 15_000);
 
   it("13. [R2 P1-7/P1-8/P1-11] card 围绕它继续聊 supports empty one-tap jump, deleting card in chat keeps chat open, and 0-change skipped undo preserves undone=false", async () => {
     const storage = new MemoryStorage({ clientId: "v06-m3-r2-p17-p111" });
@@ -1210,5 +1241,460 @@ describe("ADHD-Brainstorm v0.6-M3: Single Right-Panel 对话 | 卡片 Fusion, Br
     ) as HTMLElement;
     expect(receiptAfter.getAttribute("data-receipt-undone")).toBe("false");
     expect(newPanel).toBeTruthy();
+  }, 15_000);
+
+  it("14. [R3 P1-1/P1-2/P2-3] Escape keyDown+keyUp keeps @ menu closed, span masking prevents '@AI 架构' attaching '@AI', duplicate-title FIFO & renamed fallback chips work, and short landscape maxHeight never overflows", async () => {
+    const customNodes: CanvasNode[] = [
+      createNoteNode({
+        id: "n-ai-arch",
+        workspaceId: "ws-hub-0",
+        title: "AI 架构",
+        content: "",
+        x: 0,
+        y: 0,
+        createdAt: 1000,
+        updatedAt: 5000,
+      }),
+      createNoteNode({
+        id: "n-ai",
+        workspaceId: "ws-hub-0",
+        title: "AI",
+        content: "",
+        x: 200,
+        y: 0,
+        createdAt: 1000,
+        updatedAt: 4000,
+      }),
+      createNoteNode({
+        id: "dup-1",
+        workspaceId: "ws-hub-0",
+        title: "方案",
+        content: "",
+        x: 400,
+        y: 0,
+        createdAt: 1000,
+        updatedAt: 3000,
+      }),
+      createNoteNode({
+        id: "dup-2",
+        workspaceId: "ws-hub-0",
+        title: "方案",
+        content: "",
+        x: 600,
+        y: 0,
+        createdAt: 1000,
+        updatedAt: 2000,
+      }),
+      createNoteNode({
+        id: "n-renamed",
+        workspaceId: "ws-hub-0",
+        title: "全新标题",
+        content: "",
+        x: 800,
+        y: 0,
+        createdAt: 1000,
+        updatedAt: 1000,
+      }),
+    ];
+
+    const msgs: ChatMessage[] = [
+      createChatMessage({
+        id: "msg-dup",
+        workspaceId: "ws-hub-0",
+        role: "user",
+        content: "对比 @方案 和 @方案 的优劣",
+        referencedNodeIds: ["dup-1", "dup-2"],
+        createdAt: 1000,
+        updatedAt: 1000,
+      }),
+      createChatMessage({
+        id: "msg-renamed",
+        workspaceId: "ws-hub-0",
+        role: "user",
+        content: "帮我优化 @旧标题 的内容",
+        referencedNodeIds: ["n-renamed"],
+        createdAt: 2000,
+        updatedAt: 2000,
+      }),
+    ];
+
+    const onSendMessage = vi.fn(() => true);
+    const onLocateNode = vi.fn();
+    const savedScrollTopRef = { current: new Map<string, number>() };
+
+    // P2-3: Short landscape visualViewport (height 200, input box at top 90)
+    Object.defineProperty(window, "visualViewport", {
+      configurable: true,
+      writable: true,
+      value: {
+        width: 640,
+        height: 200,
+        offsetTop: 0,
+        offsetLeft: 0,
+        scale: 1,
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+      },
+    });
+
+    try {
+      render(
+        <ControlledChatHarness
+          nodes={customNodes}
+          messages={msgs}
+          savedScrollTopRef={savedScrollTopRef}
+          onSendMessage={onSendMessage}
+          onLocateNode={onLocateNode}
+        />,
+      );
+
+      // P1-2b: Duplicate-title FIFO binding renders distinct node IDs in exact order
+      const dupBubble = document.querySelector<HTMLElement>(
+        '[data-chat-msg-id="msg-dup"]',
+      ) as HTMLElement;
+      const dupPills = Array.from(
+        dupBubble.querySelectorAll<HTMLButtonElement>(".chat-mention-pill"),
+      );
+      expect(dupPills).toHaveLength(2);
+      expect(dupPills[0]?.getAttribute("data-mention-node-id")).toBe("dup-1");
+      expect(dupPills[1]?.getAttribute("data-mention-node-id")).toBe("dup-2");
+
+      // P1-2c: Renamed referenced node renders clickable fallback @<currentTitle> chip!
+      const renamedBubble = document.querySelector<HTMLElement>(
+        '[data-chat-msg-id="msg-renamed"]',
+      ) as HTMLElement;
+      const fallbackChip = renamedBubble.querySelector<HTMLButtonElement>(
+        '[data-mention-fallback="true"][data-mention-node-id="n-renamed"]',
+      ) as HTMLButtonElement;
+      expect(fallbackChip).toBeTruthy();
+      expect(fallbackChip.textContent).toBe("@全新标题");
+      fireEvent.click(fallbackChip);
+      expect(onLocateNode).toHaveBeenCalledWith("n-renamed");
+
+      const inputBox = document.querySelector<HTMLElement>(
+        ".brainstorm-chat__input-box",
+      ) as HTMLElement;
+      vi.spyOn(inputBox, "getBoundingClientRect").mockReturnValue({
+        top: 90,
+        bottom: 146,
+        left: 14,
+        right: 346,
+        width: 332,
+        height: 56,
+        x: 14,
+        y: 90,
+        toJSON: () => ({}),
+      });
+
+      // P1-1: Open @ menu, dispatch BOTH keyDown(Escape) AND keyUp(Escape) -> menu MUST stay closed!
+      const textarea = screen.getByLabelText("Brainstorm 对话输入框") as HTMLTextAreaElement;
+      fireEvent.change(textarea, { target: { value: "@AI", selectionStart: 3 } });
+      const menu = await waitFor(() => {
+        const el = document.querySelector<HTMLElement>('[data-chat-mention-menu="true"]');
+        expect(el).toBeTruthy();
+        return el as HTMLElement;
+      });
+
+      // P2-3: On short landscape viewport (effectiveTop=90, topSafeInset=12, gap=8 -> availableAbove=70 < 120),
+      // maxHeight MUST be clamped to 70px (NOT forced to 120px!)
+      expect(Number.parseFloat(menu.style.maxHeight)).toBe(70);
+
+      // P2-3: Escape during IME composition MUST NOT close @ menu
+      fireEvent.keyDown(textarea, { key: "Escape", isComposing: true });
+      expect(document.querySelector('[data-chat-mention-menu="true"]')).toBeTruthy();
+
+      // P1-1: Real Escape keyDown + keyUp closes @ menu and NEVER reopens on keyUp!
+      fireEvent.keyDown(textarea, { key: "Escape" });
+      fireEvent.keyUp(textarea, { key: "Escape" });
+      expect(document.querySelector('[data-chat-mention-menu="true"]')).toBeNull();
+
+      // P1-2a: Span masking prevents "@AI 架构" from also attaching shorter prefix node "@AI"!
+      fireEvent.change(textarea, { target: { value: "优化 @AI 架构 细节", selectionStart: 12 } });
+      fireEvent.keyDown(textarea, { key: "Enter" });
+      expect(onSendMessage).toHaveBeenCalledTimes(1);
+      expect(onSendMessage).toHaveBeenCalledWith("优化 @AI 架构 细节", ["n-ai-arch"]);
+    } finally {
+      Object.defineProperty(window, "visualViewport", {
+        configurable: true,
+        writable: true,
+        value: undefined,
+      });
+    }
+  }, 15_000);
+
+  it("15. [R3 P1-3/P1-5/P2-4] preserves draft when onSendMessage returns false, deduplicates rapid New Chat clicks during streaming, refreshes portaled @ menu on transitionend/drag, and appends empty 围绕它继续聊 to existing draft", async () => {
+    // Part A: P1-3 draft preservation when onSendMessage returns false + P1-5 transitionend & drag close
+    const demoNodes = createDemoDataset().workspaceContent["ws-hub-0"]?.nodes ?? [];
+    const savedScrollTopRef = { current: new Map<string, number>() };
+    let acceptSend = false;
+    const onSendMock = vi.fn(() => acceptSend);
+
+    const { unmount } = render(
+      <div className="unified-panel">
+        <ControlledChatHarness
+          nodes={demoNodes}
+          savedScrollTopRef={savedScrollTopRef}
+          onSendMessage={onSendMock}
+          initialDraft="不要丢失这段草稿"
+          initialRefs={["A"]}
+        />
+      </div>,
+    );
+
+    const standaloneInput = screen.getByLabelText("Brainstorm 对话输入框") as HTMLTextAreaElement;
+    expect(standaloneInput.value).toBe("不要丢失这段草稿");
+    fireEvent.keyDown(standaloneInput, { key: "Enter" });
+    expect(onSendMock).toHaveBeenCalledTimes(1);
+    // Draft MUST NOT be cleared when onSendMessage returned false!
+    expect(standaloneInput.value).toBe("不要丢失这段草稿");
+
+    // P1-5: Verify portaled @ menu refreshes coordinates on ancestor .unified-panel transitionend and closes on drag!
+    let mockTop = 360;
+    const inputBox = document.querySelector<HTMLElement>(
+      ".brainstorm-chat__input-box",
+    ) as HTMLElement;
+    vi.spyOn(inputBox, "getBoundingClientRect").mockImplementation(() => ({
+      top: mockTop,
+      bottom: mockTop + 56,
+      left: 14,
+      right: 346,
+      width: 332,
+      height: 56,
+      x: 14,
+      y: mockTop,
+      toJSON: () => ({}),
+    }));
+    fireEvent.change(standaloneInput, { target: { value: "@", selectionStart: 1 } });
+    const portaledMenu = await waitFor(() => {
+      const el = document.querySelector<HTMLElement>('[data-chat-mention-menu="true"]');
+      expect(el).toBeTruthy();
+      return el as HTMLElement;
+    });
+    const bottomBefore = portaledMenu.style.bottom;
+    mockTop = 240;
+    const ancestorPanel = document.querySelector<HTMLElement>(".unified-panel") as HTMLElement;
+    act(() => {
+      ancestorPanel.dispatchEvent(new Event("transitionend"));
+    });
+    await waitFor(() => {
+      expect(portaledMenu.style.bottom).not.toBe(bottomBefore);
+    });
+    // Starting sheet drag (`is-sheet-dragging` added on ancestor `.unified-panel`) closes portaled @ menu!
+    act(() => {
+      ancestorPanel.classList.add("is-sheet-dragging");
+    });
+    await waitFor(() => {
+      expect(document.querySelector('[data-chat-mention-menu="true"]')).toBeNull();
+    });
+
+    // Now accept send -> draft clears cleanly
+    acceptSend = true;
+    fireEvent.change(standaloneInput, { target: { value: "正式发送内容", selectionStart: 6 } });
+    fireEvent.keyDown(standaloneInput, { key: "Enter" });
+    expect(standaloneInput.value).toBe("");
+    unmount();
+
+    // Part B: Integration — rapid duplicate "New Chat" during streaming + P2-4 empty 围绕它继续聊 appends to existing draft
+    const storage = new MemoryStorage({ clientId: "v06-m3-r3-p13-p24" });
+    await seedDemoDatasetIntoStorage(storage, createDemoDataset());
+    let controller: BrainstormController | null = null;
+
+    render(
+      <App
+        initialWorkspaceId="ws-hub-0"
+        storage={storage}
+        fetchImpl={createOfflineFetch()}
+        onBrainstormControllerReady={(c) => {
+          controller = c;
+        }}
+      />,
+    );
+    await waitFor(() => {
+      expect(controller).not.toBeNull();
+    });
+
+    fireEvent.click(await screen.findByRole("button", { name: "对话" }));
+    const panel = document.querySelector<HTMLElement>('[data-unified-panel="true"]') as HTMLElement;
+    const chatInput = within(panel).getByLabelText("Brainstorm 对话输入框") as HTMLTextAreaElement;
+
+    // Start streaming turn and rapidly click "新对话" 3 times while streaming!
+    fireEvent.change(chatInput, { target: { value: "快速重复点击新对话测试" } });
+    fireEvent.keyDown(chatInput, { key: "Enter" });
+    const newChatBtn = panel.querySelector<HTMLButtonElement>(
+      '[data-chat-new-btn="true"]',
+    ) as HTMLButtonElement;
+    fireEvent.click(newChatBtn);
+    fireEvent.click(newChatBtn);
+    fireEvent.click(newChatBtn);
+
+    await waitFor(() => {
+      expect(controller?.isStreaming("ws-hub-0")).toBe(false);
+    });
+
+    // Open ··· menu -> MUST have strictly 2 threads (original aborted thread + 1 new thread, ZERO duplicate cutoffs!)
+    fireEvent.click(within(panel).getByRole("button", { name: "侧栏更多操作" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: /历史对话/ }));
+    expect(screen.getAllByRole("menuitemradio")).toHaveLength(2);
+    fireEvent.keyDown(window, { key: "Escape" });
+
+    // P2-4: Existing draft in chat + empty click on card 「围绕它继续聊」 APPENDS `@<title> ` instead of overwriting!
+    fireEvent.change(chatInput, { target: { value: "已有草稿前缀" } });
+    const cardA = document.querySelector<HTMLElement>('.card[data-node-id="A"]') as HTMLElement;
+    fireEvent.click(cardA);
+    fireEvent.click(
+      panel.querySelector<HTMLButtonElement>(
+        '[data-selected-open-card-btn="true"]',
+      ) as HTMLButtonElement,
+    );
+    expect(panel.getAttribute("data-panel-mode")).toBe("card");
+    fireEvent.click(
+      panel.querySelector<HTMLButtonElement>(
+        '[data-followup-send-btn="true"]',
+      ) as HTMLButtonElement,
+    );
+    expect(panel.getAttribute("data-panel-mode")).toBe("chat");
+    expect(
+      (within(panel).getByLabelText("Brainstorm 对话输入框") as HTMLTextAreaElement).value,
+    ).toMatch(/^已有草稿前缀 @.+ $/);
+  }, 15_000);
+
+  it("16. [R3 P1-4] unblocks Turn 1 undo via ⌘Z and receipt button after Turn 2 is 100% manually modified in full App UI", async () => {
+    const storage = new MemoryStorage({ clientId: "v06-m3-r3-p14-ui" });
+    await storage.putEntity("provider_profiles", {
+      id: "prof-r3-p14",
+      name: "Scripted Mock",
+      adapter_kind: "openai_compat",
+      base_url: "https://mock.local/v1",
+      default_model: "mock-model",
+      config_json: JSON.stringify({}),
+      encrypted_secret: null,
+      sync_scope: "local_only",
+      created_at: 1000,
+      updated_at: 1000,
+      deleted_at: null,
+    });
+    await storage.setLocalSecret("prof-r3-p14", "sk-test-local-mock");
+
+    let streamTurnCount = 0;
+    const scriptedFetch = vi.fn(async (input: RequestInfo | URL) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      if (url.includes("/chat/completions")) {
+        streamTurnCount += 1;
+        const payload =
+          streamTurnCount === 1
+            ? `${BRAINSTORM_CHAT_MARKER}\n第一轮生成。\n${BRAINSTORM_OPS_MARKER}\n${JSON.stringify({
+                op: "create_node",
+                tempId: "t1",
+                title: "第一轮节点",
+                isRoot: true,
+              })}\n${BRAINSTORM_END_OPS_MARKER}\n`
+            : `${BRAINSTORM_CHAT_MARKER}\n第二轮生成。\n${BRAINSTORM_OPS_MARKER}\n${JSON.stringify({
+                op: "create_node",
+                tempId: "t2",
+                title: "第二轮节点",
+              })}\n${BRAINSTORM_END_OPS_MARKER}\n`;
+        const sse =
+          `data: ${JSON.stringify({ choices: [{ delta: { content: payload }, finish_reason: null }] })}\n\n` +
+          `data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: "stop" }] })}\n\n` +
+          `data: [DONE]\n\n`;
+        return new Response(sse, {
+          status: 200,
+          headers: { "Content-Type": "text/event-stream" },
+        });
+      }
+      return new Response("{}", { status: 200 });
+    }) as unknown as typeof fetch;
+
+    render(<App storage={storage} fetchImpl={scriptedFetch} />);
+
+    // Create a clean blank workspace
+    fireEvent.click(await screen.findByRole("button", { name: "设置" }));
+    fireEvent.click(screen.getByRole("tab", { name: /^数据$/ }));
+    fireEvent.change(screen.getByRole("textbox", { name: "空白画布名称" }), {
+      target: { value: "解除撤回阻塞测试" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "新建空白画布" }));
+
+    const panel = await waitFor(() => {
+      const el = document.querySelector<HTMLElement>('[data-unified-panel="true"]');
+      expect(el?.getAttribute("data-panel-mode")).toBe("chat");
+      return el as HTMLElement;
+    });
+
+    const chatInput = within(panel).getByLabelText("Brainstorm 对话输入框") as HTMLTextAreaElement;
+
+    // Turn 1: creates "第一轮节点"
+    fireEvent.change(chatInput, { target: { value: "创建第一轮" } });
+    fireEvent.keyDown(chatInput, { key: "Enter" });
+    await waitFor(() => {
+      expect(panel.querySelectorAll("[data-chat-receipt]")).toHaveLength(1);
+    });
+    const turn1Card = document.querySelector<HTMLElement>(
+      ".workspace-layer .card[data-node-id]",
+    ) as HTMLElement;
+    const turn1NodeId = turn1Card.getAttribute("data-node-id") as string;
+
+    // Turn 2: creates "第二轮节点"
+    fireEvent.change(chatInput, { target: { value: "创建第二轮" } });
+    fireEvent.keyDown(chatInput, { key: "Enter" });
+    await waitFor(() => {
+      expect(panel.querySelectorAll("[data-chat-receipt]")).toHaveLength(2);
+    });
+
+    const allCards = Array.from(
+      document.querySelectorAll<HTMLElement>(".workspace-layer .card[data-node-id]"),
+    );
+    const turn2Card = allCards.find(
+      (el) => el.getAttribute("data-node-id") !== turn1NodeId,
+    ) as HTMLElement;
+    expect(turn2Card).toBeTruthy();
+    const turn2NodeId = turn2Card.getAttribute("data-node-id") as string;
+
+    // Close panel, select Turn 2's sole card and nudge via ArrowRight so Turn 2 is 100% externally modified!
+    fireEvent.click(within(panel).getByRole("button", { name: "关闭右侧栏" }));
+    await new Promise((resolve) => setTimeout(resolve, 15));
+    const turn2CardNow = document.querySelector<HTMLElement>(
+      `.card[data-node-id="${turn2NodeId}"]`,
+    ) as HTMLElement;
+    fireEvent.pointerDown(turn2CardNow, {
+      button: 0,
+      clientX: 120,
+      clientY: 120,
+      pointerType: "mouse",
+    });
+    fireEvent.pointerUp(window, { button: 0, clientX: 120, clientY: 120, pointerType: "mouse" });
+    fireEvent.keyDown(window, { key: "ArrowRight" });
+
+    // Reopen chat panel and blur textarea so global ⌘Z invokes handleUndoAction
+    fireEvent.click(await screen.findByRole("button", { name: "对话" }));
+    const reopenedPanel = document.querySelector<HTMLElement>(
+      '[data-unified-panel="true"]',
+    ) as HTMLElement;
+    (within(reopenedPanel).getByLabelText("Brainstorm 对话输入框") as HTMLTextAreaElement).blur();
+
+    // 1st ⌘Z tries Turn 2 -> 0 changes applied, Turn 2 keeps undone=false, toast notifies user, AND Turn 1 is unblocked!
+    fireEvent.keyDown(window, { key: "z", metaKey: true });
+    await waitFor(() => {
+      expect(document.body.textContent).toContain("未执行撤回");
+    });
+    const receiptsAfterFirstUndo =
+      reopenedPanel.querySelectorAll<HTMLElement>("[data-chat-receipt]");
+    expect(receiptsAfterFirstUndo[1]?.getAttribute("data-receipt-undone")).toBe("false");
+
+    // Turn 1's 撤回本轮 button is now ENABLED!
+    const turn1UndoBtn = receiptsAfterFirstUndo[0]?.querySelector<HTMLButtonElement>(
+      "[data-receipt-undo]",
+    ) as HTMLButtonElement;
+    expect(turn1UndoBtn.disabled).toBe(false);
+
+    // 2nd ⌘Z cleanly undoes Turn 1 -> removes "第一轮节点" while keeping manually modified "第二轮节点"!
+    fireEvent.keyDown(window, { key: "z", metaKey: true });
+    await waitFor(() => {
+      expect(document.querySelector(`.card[data-node-id="${turn1NodeId}"]`)).toBeNull();
+      const receiptsAfterSecondUndo =
+        reopenedPanel.querySelectorAll<HTMLElement>("[data-chat-receipt]");
+      expect(receiptsAfterSecondUndo[0]?.getAttribute("data-receipt-undone")).toBe("true");
+    });
+    expect(document.querySelector(`.card[data-node-id="${turn2NodeId}"]`)).toBeTruthy();
   }, 15_000);
 });

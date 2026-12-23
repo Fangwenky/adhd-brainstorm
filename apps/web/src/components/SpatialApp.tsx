@@ -3772,25 +3772,39 @@ export function SpatialApp({
       const top = undoStackRef.current[undoStackRef.current.length - 1];
       if (!top) return;
 
-      // P1-6: Never pop a brainstorm_turn entry while a Brainstorm stream is active on its workspace.
+      // P1-6 & R3 P1-4: Never pop a brainstorm_turn entry while streaming OR before ctrl.undoTurn resolves!
       if (top.type === "brainstorm_turn") {
         const ctrl = brainstormControllerRef.current;
         if (ctrl?.isStreaming(top.workspaceId)) {
           return;
         }
-        const popped = undoStackRef.current.pop();
-        if (popped?.type !== "brainstorm_turn") {
+        // If this brainstorm_turn entry is stale/no-longer-present in BrainstormController, discard and keep scanning!
+        if (!ctrl?.hasUndoTurn(top.workspaceId, top.turnId)) {
+          undoStackRef.current.pop();
           continue;
         }
-        // If this brainstorm_turn entry is stale/no-longer-present in BrainstormController, keep scanning!
-        if (!ctrl?.hasUndoTurn(popped.workspaceId, popped.turnId)) {
-          continue;
-        }
-        void ctrl.undoTurn(popped.workspaceId, popped.turnId).then((outcome) => {
-          if (outcome?.noChangesApplied) {
-            showCanvasBanner("本轮涉及的节点均已被你修改，未执行撤回", false, 4000);
-          }
-        });
+        const targetWsId = top.workspaceId;
+        const targetTurnId = top.turnId;
+        void ctrl
+          .undoTurn(targetWsId, targetTurnId)
+          .then((outcome) => {
+            if (!outcome) {
+              return;
+            }
+            undoStackRef.current = undoStackRef.current.filter(
+              (entry) => !(entry.type === "brainstorm_turn" && entry.turnId === targetTurnId),
+            );
+            if (outcome.noChangesApplied) {
+              showCanvasBanner(
+                "本轮涉及的节点均已被你修改，未执行撤回；可继续撤回更早的轮次",
+                false,
+                4000,
+              );
+            }
+          })
+          .catch(() => {
+            // Keep undoStackRef entry intact if storage/persistence fails
+          });
         return;
       }
 
@@ -4505,6 +4519,9 @@ export function SpatialApp({
           nextMap.set(oldNodeId, newNodeId);
           return { ...prev, [wsId]: nextMap };
         });
+        setChatPinnedFocusByWorkspace((prev) =>
+          prev[wsId] === oldNodeId ? { ...prev, [wsId]: newNodeId } : prev,
+        );
         sessionCreatedNodeIdsRef.current.add(restoredNode.id);
         setWorkspaceContent((prev) => {
           const cur = prev[wsId];
@@ -5421,6 +5438,13 @@ export function SpatialApp({
         }
         pinnedNodeIdsRef.current.set(workspaceId, nextPinned);
       }
+      setChatPinnedFocusByWorkspace((prev) => {
+        const cur = prev[workspaceId];
+        if (!cur) return prev;
+        const mapped = nodeMap.get(cur);
+        if (!mapped || mapped === cur) return prev;
+        return { ...prev, [workspaceId]: mapped };
+      });
     };
 
     const triggerGrowthPulse = (nodeId: string) => {
@@ -5624,6 +5648,15 @@ export function SpatialApp({
         if (activeTurnIdByWsRef.current.get(wsId) === event.turnId) {
           activeTurnIdByWsRef.current.delete(wsId);
         }
+        const liveNodesAfterTurn = workspaceContentRef.current[wsId]?.nodes ?? [];
+        const activeIdsAfterTurn = new Set(
+          liveNodesAfterTurn.filter((n) => n.deletedAt === null).map((n) => n.id),
+        );
+        setChatPinnedFocusByWorkspace((prev) => {
+          const cur = prev[wsId];
+          if (!cur || activeIdsAfterTurn.has(cur)) return prev;
+          return { ...prev, [wsId]: null };
+        });
         turnIdByChatMessageIdRef.current.set(event.result.assistantMessage.id, event.turnId);
         setLiveBrainstormByWorkspace((prev) =>
           prev[wsId]?.turnId === event.turnId ? { ...prev, [wsId]: null } : prev,
@@ -5735,6 +5768,18 @@ export function SpatialApp({
         );
         applyBrainstormIdRemap(event.workspaceId, event.undoResult.restoredNodeIdMap);
         mergeNodeIdRemap(event.workspaceId, event.undoResult.restoredNodeIdMap);
+        const activeAfterUndo = new Set(
+          event.undoResult.state.nodes.filter((n) => n.deletedAt === null).map((n) => n.id),
+        );
+        setChatPinnedFocusByWorkspace((prev) => {
+          const cur = prev[event.workspaceId];
+          if (!cur) return prev;
+          const mapped = event.undoResult.restoredNodeIdMap[cur] ?? cur;
+          if (!activeAfterUndo.has(mapped)) {
+            return { ...prev, [event.workspaceId]: null };
+          }
+          return mapped !== cur ? { ...prev, [event.workspaceId]: mapped } : prev;
+        });
         void reloadWorkspaceChatMessagesRef.current?.(event.workspaceId);
         return;
       }
@@ -5742,6 +5787,18 @@ export function SpatialApp({
       if (event.type === "turn_redone") {
         applyBrainstormIdRemap(event.workspaceId, event.redoResult.redoNodeIdMap);
         mergeNodeIdRemap(event.workspaceId, event.redoResult.redoNodeIdMap);
+        const activeAfterRedo = new Set(
+          event.redoResult.state.nodes.filter((n) => n.deletedAt === null).map((n) => n.id),
+        );
+        setChatPinnedFocusByWorkspace((prev) => {
+          const cur = prev[event.workspaceId];
+          if (!cur) return prev;
+          const mapped = event.redoResult.redoNodeIdMap[cur] ?? cur;
+          if (!activeAfterRedo.has(mapped)) {
+            return { ...prev, [event.workspaceId]: null };
+          }
+          return mapped !== cur ? { ...prev, [event.workspaceId]: mapped } : prev;
+        });
         const alreadyQueued = undoStackRef.current.some(
           (entry) => entry.type === "brainstorm_turn" && entry.turnId === event.turnId,
         );
@@ -13314,6 +13371,9 @@ export function SpatialApp({
         selectedNodeIdRef.current = null;
         setSelectedNodeId(null);
       }
+      setChatPinnedFocusByWorkspace((prev) =>
+        prev[wsId] === nodeId ? { ...prev, [wsId]: null } : prev,
+      );
       if (rightPanelRef.current.nodeId === nodeId) {
         if (rightPanelRef.current.open && rightPanelRef.current.mode === "chat") {
           const nextPanel: RightPanelState = { ...rightPanelRef.current, nodeId: null };
@@ -16287,12 +16347,16 @@ export function SpatialApp({
   }, []);
 
   const handleSendBrainstormMessage = useCallback(
-    (text: string, referencedNodeIds: readonly string[], retryingFailedMessageId?: string) => {
+    (
+      text: string,
+      referencedNodeIds: readonly string[],
+      retryingFailedMessageId?: string,
+    ): boolean => {
       const wsId = activeWorkspaceIdRef.current;
       const ctrl = brainstormControllerRef.current;
-      if (!wsId || !ctrl || ctrl.isStreaming(wsId)) return;
+      if (!wsId || !ctrl || ctrl.isStreaming(wsId)) return false;
       const trimmed = text.trim();
-      if (!trimmed) return;
+      if (!trimmed) return false;
 
       // P0-4: If viewing a historical thread, automatically switch back to the latest thread before sending
       // so the newly created message can NEVER silently disappear into a filtered-out historical cutoff!
@@ -16331,8 +16395,20 @@ export function SpatialApp({
           : {}),
       }));
 
-      const pinnedFocus = chatPinnedFocusByWorkspace[wsId] ?? null;
-      const effectiveSelectedId = pinnedFocus ?? selectedNodeIdRef.current ?? null;
+      const wsNodes = workspaceContentRef.current[wsId]?.nodes ?? [];
+      const activeNodeIds = new Set(wsNodes.filter((n) => n.deletedAt === null).map((n) => n.id));
+      const rawPinnedFocus = chatPinnedFocusByWorkspace[wsId] ?? null;
+      const validPinnedFocus =
+        rawPinnedFocus && activeNodeIds.has(rawPinnedFocus) ? rawPinnedFocus : null;
+      if (rawPinnedFocus && !validPinnedFocus) {
+        setChatPinnedFocusByWorkspace((prev) =>
+          prev[wsId] === rawPinnedFocus ? { ...prev, [wsId]: null } : prev,
+        );
+      }
+      const rawSelectedId = selectedNodeIdRef.current ?? null;
+      const validSelectedId =
+        rawSelectedId && activeNodeIds.has(rawSelectedId) ? rawSelectedId : null;
+      const effectiveSelectedId = validPinnedFocus ?? validSelectedId ?? null;
 
       activeTurnUserMetaRef.current.set(wsId, {
         userContent: trimmed,
@@ -16354,12 +16430,15 @@ export function SpatialApp({
           profile: profile ?? null,
           ...(resolvedModel ? { model: resolvedModel } : {}),
           history: threadHistory,
+          ...(latestCutoffMs > 0 ? { minCreatedAt: latestCutoffMs } : {}),
         });
         activeTurnIdByWsRef.current.set(wsId, handle.turnId);
+        return true;
       } catch {
         activeTurnUserMetaRef.current.delete(wsId);
         activeTurnIdByWsRef.current.delete(wsId);
         retryingFailedMessageIdByWsRef.current.delete(wsId);
+        return false;
       }
     },
     [
@@ -16387,6 +16466,17 @@ export function SpatialApp({
       existingCutoffs.length > 0 ? (existingCutoffs[existingCutoffs.length - 1] ?? 0) : 0;
     const latestMsgs = allMsgs.filter((m) => m.createdAt >= latestCutoffMs);
 
+    const activeTurnId = isStreamingNow
+      ? (activeTurnIdByWsRef.current.get(wsId) ?? liveBrainstormByWorkspace[wsId]?.turnId)
+      : undefined;
+
+    // R3 P1-3: Deduplicate rapid "New Chat" clicks while the same streaming turn is still aborting!
+    if (activeTurnId && pendingNewChatCutoffByWsRef.current.get(wsId)?.turnId === activeTurnId) {
+      setActiveChatThreadIdxByWorkspace((prev) => ({ ...prev, [wsId]: existingCutoffs.length }));
+      setChatAutoFocusSeq((seq) => seq + 1);
+      return;
+    }
+
     // P0-4: If the latest thread is already empty AND no stream is running, do NOT push duplicate empty cutoffs!
     if (latestMsgs.length === 0 && !isStreamingNow) {
       setActiveChatThreadIdxByWorkspace((prev) => ({ ...prev, [wsId]: existingCutoffs.length }));
@@ -16402,8 +16492,6 @@ export function SpatialApp({
     const nextMap = { ...chatThreadCutoffsByWorkspaceRef.current, [wsId]: nextCutoffs };
 
     if (isStreamingNow) {
-      const activeTurnId =
-        activeTurnIdByWsRef.current.get(wsId) ?? liveBrainstormByWorkspace[wsId]?.turnId;
       if (activeTurnId) {
         pendingNewChatCutoffByWsRef.current.set(wsId, {
           turnId: activeTurnId,
@@ -16547,6 +16635,7 @@ export function SpatialApp({
       const wsId = activeWorkspaceIdRef.current;
       const ctrl = brainstormControllerRef.current;
       if (!wsId || !ctrl) return "仅支持撤回本次会话内的操作";
+      if (ctrl.isStreaming(wsId)) return "生成中暂不可撤回";
       const turnId = resolveTurnIdForChatMessage(wsId, chatMessageId);
       if (turnId && ctrl.hasUndoTurn(wsId, turnId)) {
         return "请先撤回更新的一轮操作";
@@ -16570,6 +16659,21 @@ export function SpatialApp({
     [resolveTurnIdForChatMessage],
   );
 
+  const getRedoDisabledTitle = useCallback(
+    (chatMessageId: string): string | undefined => {
+      const wsId = activeWorkspaceIdRef.current;
+      const ctrl = brainstormControllerRef.current;
+      if (!wsId || !ctrl) return "仅支持重做本次会话内已撤回的操作";
+      if (ctrl.isStreaming(wsId)) return "生成中暂不可重做";
+      const turnId = resolveTurnIdForChatMessage(wsId, chatMessageId);
+      if (turnId && ctrl.getRedoStack(wsId).some((e) => e.turnId === turnId)) {
+        return "请先重做更早撤回的一轮操作";
+      }
+      return "仅支持重做本次会话内已撤回的操作";
+    },
+    [resolveTurnIdForChatMessage],
+  );
+
   const handleUndoChatMessage = useCallback(
     (chatMessageId: string) => {
       const wsId = activeWorkspaceIdRef.current;
@@ -16579,7 +16683,14 @@ export function SpatialApp({
       if (!turnId) return;
       void ctrl.undoTurn(wsId, turnId).then((outcome) => {
         if (outcome?.noChangesApplied) {
-          showCanvasBanner("本轮涉及的节点均已被你修改，未执行撤回", false, 4000);
+          undoStackRef.current = undoStackRef.current.filter(
+            (entry) => !(entry.type === "brainstorm_turn" && entry.turnId === turnId),
+          );
+          showCanvasBanner(
+            "本轮涉及的节点均已被你修改，未执行撤回；可继续撤回更早的轮次",
+            false,
+            4000,
+          );
         }
       });
     },
@@ -16593,9 +16704,13 @@ export function SpatialApp({
       if (!wsId || !ctrl) return;
       const turnId = resolveTurnIdForChatMessage(wsId, chatMessageId);
       if (!turnId) return;
-      void ctrl.redoTurn(wsId, turnId);
+      void ctrl.redoTurn(wsId, turnId).then((outcome) => {
+        if (outcome?.noChangesApplied) {
+          showCanvasBanner("本轮涉及的节点均已被你修改，未执行重做", false, 4000);
+        }
+      });
     },
-    [resolveTurnIdForChatMessage],
+    [resolveTurnIdForChatMessage, showCanvasBanner],
   );
 
   const handleLocateBrainstormNode = useCallback(
@@ -16662,10 +16777,16 @@ export function SpatialApp({
                 ? trimmedPrompt
                 : `@${cardTitle} ${trimmedPrompt}`;
           setChatDraftByWorkspace((prev) => {
-            const existing = prev[wsId]?.trim() ?? "";
-            const nextDraft =
-              existing.length > 0 && trimmedPrompt.length > 0 ? `${existing}\n${prefill}` : prefill;
-            return { ...prev, [wsId]: nextDraft };
+            const rawExisting = prev[wsId] ?? "";
+            const trimmedExisting = rawExisting.trim();
+            if (trimmedExisting.length === 0) {
+              return { ...prev, [wsId]: prefill };
+            }
+            if (trimmedPrompt.length === 0) {
+              const sep = /\s$/.test(rawExisting) ? "" : " ";
+              return { ...prev, [wsId]: `${rawExisting}${sep}@${cardTitle} ` };
+            }
+            return { ...prev, [wsId]: `${trimmedExisting}\n${prefill}` };
           });
           setChatReferencedIdsByWorkspace((prev) => {
             const existing = prev[wsId] ?? [];
@@ -16887,6 +17008,7 @@ export function SpatialApp({
   const suppressFloatingSelBar =
     activeSelection !== null &&
     rightPanelVisible &&
+    rightPanel.mode === "card" &&
     rightPanel.activeTab === "detail" &&
     rightPanel.detailEditing === "none" &&
     canvasEditingNodeId !== rightPanel.nodeId &&
@@ -17689,7 +17811,11 @@ export function SpatialApp({
         workspaceCardCounts={workspaceCardCounts}
         groups={derivedWorkspaceGroups}
         nodes={currentBundle.nodes}
-        activeNodeId={canvasEditingNodeId ?? rightPanel.nodeId ?? selectedNodeId}
+        activeNodeId={
+          canvasEditingNodeId ??
+          (rightPanel.open && rightPanel.mode === "card" ? rightPanel.nodeId : null) ??
+          selectedNodeId
+        }
         isMobileViewport={isMobileViewport}
         inert={authGateVisible}
         onClose={() => setLeftSidebarVisibility(false)}
@@ -17775,6 +17901,7 @@ export function SpatialApp({
                 canUndoMessage: canUndoChatMessage,
                 getUndoDisabledTitle,
                 canRedoMessage: canRedoChatMessage,
+                getRedoDisabledTitle,
                 onSendMessage: handleSendBrainstormMessage,
                 onStopStreaming: handleStopBrainstorm,
                 onRetryTurn: (userContent, refs, failedMessageId) =>
