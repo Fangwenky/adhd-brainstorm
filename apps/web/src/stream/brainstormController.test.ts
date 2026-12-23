@@ -1441,4 +1441,61 @@ describe("BrainstormController — concurrency, isolation, persistence & atomic 
     const followUpRes2 = await followUpBox2.current.done;
     expect(followUpRes2.status).toBe("completed");
   });
+
+  it("[PR29 R2 P1-11] undoTurn skips flipping applied_summary_json.undone when 0 changes applied (all entities externally modified)", async () => {
+    const storage = new MemoryStorage();
+    let tick = 80_000;
+    const nextNow = () => {
+      tick += 10;
+      return tick;
+    };
+
+    const workspaces = new Map<string, WorkspaceGraphData>([
+      ["ws-zero-undo", { nodes: [], edges: [] }],
+    ]);
+    const adapter = makeScriptedAdapter([
+      `${BRAINSTORM_CHAT_MARKER}\n已创建一个节点。\n${BRAINSTORM_OPS_MARKER}\n`,
+      `${JSON.stringify({ op: "create_node", tempId: "t1", title: "AI 唯一节点", isRoot: true })}\n`,
+      `${BRAINSTORM_END_OPS_MARKER}\n`,
+    ]);
+
+    const controller = new BrainstormController({
+      storage,
+      adapters: new Map([["openai_compat", adapter]]),
+      getWorkspaceGraph: (wsId) => workspaces.get(wsId),
+      applyWorkspaceGraph: (wsId, next) => {
+        workspaces.set(wsId, { nodes: [...next.nodes], edges: [...next.edges] });
+      },
+      now: nextNow,
+    });
+
+    const turnRes = await controller.startTurn({
+      workspaceId: "ws-zero-undo",
+      userMessage: "创建一个节点",
+      profile: makeProfile(),
+    }).done;
+    expect(turnRes.status).toBe("completed");
+    expect(controller.getUndoStack("ws-zero-undo")).toHaveLength(1);
+
+    // User externally modifies the sole created node
+    const cur = workspaces.get("ws-zero-undo");
+    if (!cur) throw new Error("Missing workspace");
+    tick += 500;
+    workspaces.set("ws-zero-undo", {
+      nodes: cur.nodes.map((n) => ({ ...n, title: "用户手动修改后的标题", updatedAt: tick })),
+      edges: cur.edges,
+    });
+
+    const outcome = await controller.undoTurn("ws-zero-undo");
+    expect(outcome?.noChangesApplied).toBe(true);
+    expect(outcome?.partial).toBe(true);
+    expect(outcome?.skippedModifiedNodeIds).toHaveLength(1);
+
+    // applied_summary_json.undone MUST NOT be flipped to true, and undoStack MUST remain intact!
+    const chatRec = await storage.getEntity("chat_messages", turnRes.assistantMessage.id);
+    const parsedSummary = JSON.parse(chatRec?.applied_summary_json ?? "{}") as { undone?: boolean };
+    expect(parsedSummary.undone).not.toBe(true);
+    expect(controller.getUndoStack("ws-zero-undo")).toHaveLength(1);
+    expect(controller.getRedoStack("ws-zero-undo")).toHaveLength(0);
+  });
 });

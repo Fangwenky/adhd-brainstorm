@@ -564,4 +564,67 @@ describe("useMobileBackNavigation single-sentinel 6-tier LIFO back stack", () =>
     });
     expect(onCloseSyncPopover).toHaveBeenCalledTimes(1);
   });
+
+  it("[PR29 R2 P1-2] orders mobileActionSheet, settings, search, syncPopover, and authGateDialog BEFORE chatMentionOpen", () => {
+    expect(
+      resolveTopBackLayer({
+        ...EMPTY_LAYERS,
+        mobileActionSheetOpen: true,
+        chatMentionOpen: true,
+        rightPanelOpen: true,
+        inWorkspace: true,
+      }),
+    ).toBe("close_mobile_action_sheet");
+
+    expect(
+      resolveTopBackLayer({
+        ...EMPTY_LAYERS,
+        settingsOpen: true,
+        chatMentionOpen: true,
+        rightPanelOpen: true,
+        inWorkspace: true,
+      }),
+    ).toBe("close_settings");
+
+    expect(
+      resolveTopBackLayer({
+        ...EMPTY_LAYERS,
+        searchOpen: true,
+        chatMentionOpen: true,
+        rightPanelOpen: true,
+        inWorkspace: true,
+      }),
+    ).toBe("close_search");
+
+    expect(
+      resolveTopBackLayer({
+        ...EMPTY_LAYERS,
+        syncPopoverOpen: true,
+        chatMentionOpen: true,
+        rightPanelOpen: true,
+        inWorkspace: true,
+      }),
+    ).toBe("close_sync_popover");
+
+    expect(
+      resolveTopBackLayer({
+        ...EMPTY_LAYERS,
+        authGateDialogOpen: true,
+        chatMentionOpen: true,
+        rightPanelOpen: true,
+        inWorkspace: true,
+      }),
+    ).toBe("close_auth_gate");
+
+    // Once higher Tier-1 overlays are closed, chatMentionOpen closes BEFORE dockMenu / rightPanel
+    expect(
+      resolveTopBackLayer({
+        ...EMPTY_LAYERS,
+        chatMentionOpen: true,
+        dockMenuOpen: true,
+        rightPanelOpen: true,
+        inWorkspace: true,
+      }),
+    ).toBe("close_chat_mention");
+  });
 });

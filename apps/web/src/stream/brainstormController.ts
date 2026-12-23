@@ -195,6 +195,8 @@ export interface BrainstormUndoRedoOutcome {
   readonly turnId: string;
   readonly chatMessageId?: string;
   readonly partial: boolean;
+  /** True when skipExternallyModified skipped every single entity (0 actual graph changes applied). */
+  readonly noChangesApplied?: boolean;
   readonly skippedModifiedNodeIds: readonly string[];
   readonly nodeIdMap: Readonly<Record<string, string>>;
   readonly edgeIdMap: Readonly<Record<string, string>>;
@@ -500,7 +502,7 @@ function cloneNode(node: CanvasNode): CanvasNode {
   return structuredClone(node);
 }
 
-function summarizeForHistory(summaryJson: string | null): string | null {
+export function summarizeForHistory(summaryJson: string | null): string | null {
   if (!summaryJson) {
     return null;
   }
@@ -521,6 +523,9 @@ function summarizeForHistory(summaryJson: string | null): string | null {
     }
     if (typeof parsed.createdEdges === "number" && parsed.createdEdges > 0) {
       parts.push(`+${parsed.createdEdges}连线`);
+    }
+    if (typeof parsed.deletedEdges === "number" && parsed.deletedEdges > 0) {
+      parts.push(`-${parsed.deletedEdges}连线`);
     }
     return parts.length > 0 ? parts.join(" ") : null;
   } catch {
@@ -1991,6 +1996,22 @@ export class BrainstormController {
         nodes: undoResult.state.nodes,
         edges: undoResult.state.edges,
       });
+
+      // P1-11: If skipExternallyModified skipped EVERY entity (0 actual changes applied),
+      // do NOT flip appliedSummary.undone to true or mutate stacks!
+      if (changedNodes.length === 0 && changedEdges.length === 0) {
+        return {
+          workspaceId,
+          turnId: entry.turnId,
+          ...(entry.chatMessageId !== undefined ? { chatMessageId: entry.chatMessageId } : {}),
+          partial: undoResult.partial,
+          noChangesApplied: true,
+          skippedModifiedNodeIds: undoResult.skippedModifiedNodeIds,
+          nodeIdMap: undoResult.restoredNodeIdMap,
+          edgeIdMap: undoResult.restoredEdgeIdMap,
+        };
+      }
+
       const updatedChatMsg = await this.updateChatMessageUndoneFlag(
         entry.chatMessageId,
         true,

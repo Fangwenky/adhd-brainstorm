@@ -1,6 +1,7 @@
 import {
   AI_META_BOUNDS,
   type AiNodeMeta,
+  type BrainstormHistoryTurn,
   buildPromptMessages,
   buildRenderableNodeMarkdownWithOffset,
   type CanvasEdge,
@@ -211,6 +212,7 @@ import { syncThemeColorMeta } from "../pwa/registerServiceWorker.js";
 import {
   BrainstormController,
   type BrainstormControllerEvent,
+  summarizeForHistory,
 } from "../stream/brainstormController.js";
 import { MockStreamEngine } from "../stream/mockStreamEngine.js";
 import type { StreamCoordinatorEvent } from "../stream/streamCoordinator.js";
@@ -221,7 +223,11 @@ import {
   readLocalTrialPreference,
   writeLocalTrialPreference,
 } from "./AuthGateModal.js";
-import type { BrainstormFailedTurnInfo, BrainstormLiveStreamState } from "./BrainstormChatPanel.js";
+import {
+  type BrainstormFailedTurnInfo,
+  type BrainstormLiveStreamState,
+  getNodeDisplayTitle,
+} from "./BrainstormChatPanel.js";
 import { CARD_KIND_META, CardKindGlyph, ORDERED_CARD_KINDS } from "./CardKindGlyph.js";
 import { CardQuickDeleteButton } from "./CardQuickDeleteButton.js";
 import type { Cm6AnchorSpan } from "./cm6EditorLoader.js";
@@ -720,6 +726,130 @@ const CLOSED_RIGHT_PANEL: RightPanelState = {
 };
 
 const BRAINSTORM_FOLLOW_IDLE_MS = 8_000;
+const CHAT_THREAD_CUTOFFS_STORAGE_KEY = "adhd_brainstorm_chat_thread_cutoffs_v1";
+const WORKSPACE_PANEL_STATE_STORAGE_KEY = "adhd_brainstorm_panel_state_v1";
+
+interface SavedWorkspacePanelState {
+  readonly open: boolean;
+  readonly mode: RightPanelMode;
+  readonly nodeId: string | null;
+}
+
+function loadPersistedChatThreadCutoffs(): Record<string, readonly number[]> {
+  if (typeof window === "undefined") return {};
+  try {
+    const raw = window.localStorage.getItem(CHAT_THREAD_CUTOFFS_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as unknown;
+    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return {};
+    const out: Record<string, readonly number[]> = {};
+    for (const [wsId, val] of Object.entries(parsed as Record<string, unknown>)) {
+      if (Array.isArray(val)) {
+        const nums = val.filter((n): n is number => typeof n === "number" && Number.isFinite(n));
+        if (nums.length > 0) {
+          out[wsId] = nums;
+        }
+      }
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+function persistChatThreadCutoffs(map: Record<string, readonly number[]>): void {
+  if (typeof window === "undefined") return;
+  try {
+    const cleaned: Record<string, readonly number[]> = {};
+    for (const [wsId, nums] of Object.entries(map)) {
+      if (nums.length > 0) cleaned[wsId] = nums;
+    }
+    if (Object.keys(cleaned).length === 0) {
+      window.localStorage.removeItem(CHAT_THREAD_CUTOFFS_STORAGE_KEY);
+    } else {
+      window.localStorage.setItem(CHAT_THREAD_CUTOFFS_STORAGE_KEY, JSON.stringify(cleaned));
+    }
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+function loadPersistedWorkspacePanelStates(): Map<string, SavedWorkspacePanelState> {
+  const result = new Map<string, SavedWorkspacePanelState>();
+  if (typeof window === "undefined") return result;
+  try {
+    const raw = window.localStorage.getItem(WORKSPACE_PANEL_STATE_STORAGE_KEY);
+    if (!raw) return result;
+    const parsed = JSON.parse(raw) as unknown;
+    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return result;
+    for (const [wsId, val] of Object.entries(parsed as Record<string, unknown>)) {
+      if (typeof val === "object" && val !== null && !Array.isArray(val)) {
+        const rec = val as Record<string, unknown>;
+        if (
+          typeof rec.open === "boolean" &&
+          (rec.mode === "chat" || rec.mode === "card") &&
+          (rec.nodeId === null || typeof rec.nodeId === "string")
+        ) {
+          result.set(wsId, { open: rec.open, mode: rec.mode, nodeId: rec.nodeId });
+        }
+      }
+    }
+  } catch {
+    // Ignore storage errors
+  }
+  return result;
+}
+
+function persistWorkspacePanelStates(map: ReadonlyMap<string, SavedWorkspacePanelState>): void {
+  if (typeof window === "undefined") return;
+  try {
+    if (map.size === 0) {
+      window.localStorage.removeItem(WORKSPACE_PANEL_STATE_STORAGE_KEY);
+      return;
+    }
+    const obj: Record<string, SavedWorkspacePanelState> = {};
+    for (const [wsId, st] of map.entries()) {
+      obj[wsId] = st;
+    }
+    window.localStorage.setItem(WORKSPACE_PANEL_STATE_STORAGE_KEY, JSON.stringify(obj));
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+function remapAppliedSummaryJson(
+  summaryJson: string | null,
+  nodeIdMap: ReadonlyMap<string, string>,
+): string | null {
+  if (!summaryJson || nodeIdMap.size === 0) return summaryJson;
+  try {
+    const parsed = JSON.parse(summaryJson) as unknown;
+    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+      return summaryJson;
+    }
+    const rec = { ...(parsed as Record<string, unknown>) };
+    if (Array.isArray(rec.entries)) {
+      rec.entries = rec.entries.map((entry) => {
+        if (typeof entry !== "object" || entry === null || Array.isArray(entry)) {
+          return entry;
+        }
+        const entryRec = entry as Record<string, unknown>;
+        if (typeof entryRec.nodeId === "string" && nodeIdMap.has(entryRec.nodeId)) {
+          return { ...entryRec, nodeId: nodeIdMap.get(entryRec.nodeId) };
+        }
+        return entry;
+      });
+    }
+    if (Array.isArray(rec.affectedNodeIds)) {
+      rec.affectedNodeIds = rec.affectedNodeIds.map((id) =>
+        typeof id === "string" ? (nodeIdMap.get(id) ?? id) : id,
+      );
+    }
+    return JSON.stringify(rec);
+  } catch {
+    return summaryJson;
+  }
+}
 const BRAINSTORM_FOLLOW_MIN_ZOOM = 0.6;
 const BRAINSTORM_SAFE_MARGIN_PX = 48;
 
@@ -1103,10 +1233,22 @@ export function SpatialApp({
   >({});
   const [chatThreadCutoffsByWorkspace, setChatThreadCutoffsByWorkspace] = useState<
     Record<string, readonly number[]>
-  >({});
+  >(() => loadPersistedChatThreadCutoffs());
+  const chatThreadCutoffsByWorkspaceRef = useRef<Record<string, readonly number[]>>(
+    chatThreadCutoffsByWorkspace,
+  );
+  chatThreadCutoffsByWorkspaceRef.current = chatThreadCutoffsByWorkspace;
   const [activeChatThreadIdxByWorkspace, setActiveChatThreadIdxByWorkspace] = useState<
     Record<string, number>
   >({});
+  const activeChatThreadIdxByWorkspaceRef = useRef<Record<string, number>>({});
+  activeChatThreadIdxByWorkspaceRef.current = activeChatThreadIdxByWorkspace;
+  const pendingNewChatCutoffByWsRef = useRef<
+    Map<string, { readonly turnId: string; readonly cutoffIdx: number }>
+  >(new Map());
+  const activeTurnIdByWsRef = useRef<Map<string, string>>(new Map());
+  const retryingFailedMessageIdByWsRef = useRef<Map<string, string>>(new Map());
+  const chatReloadSeqRef = useRef<number>(0);
   const [brainstormSessionActiveByWs, setBrainstormSessionActiveByWs] = useState<
     Record<string, boolean>
   >({});
@@ -1137,12 +1279,9 @@ export function SpatialApp({
   } | null>(null);
   const offscreenPillTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const newlyCreatedWorkspaceIdsRef = useRef<Set<string>>(new Set());
-  const savedWorkspacePanelStateRef = useRef<
-    Map<
-      string,
-      { readonly open: boolean; readonly mode: RightPanelMode; readonly nodeId: string | null }
-    >
-  >(new Map());
+  const savedWorkspacePanelStateRef = useRef<Map<string, SavedWorkspacePanelState>>(
+    loadPersistedWorkspacePanelStates(),
+  );
   const [searchOpen, setSearchOpen] = useState<boolean>(false);
   const [previousAiVersionByNodeId, setPreviousAiVersionByNodeId] = useState<
     Record<string, PreviousAiVersionSnapshot>
@@ -1155,6 +1294,10 @@ export function SpatialApp({
   const isMobileViewport = useIsMobileViewport();
   const isMobileViewportRef = useRef(isMobileViewport);
   isMobileViewportRef.current = isMobileViewport;
+  const [isTabletViewport, setIsTabletViewport] = useState<boolean>(() => {
+    const w = typeof window !== "undefined" ? window.innerWidth : 1280;
+    return w >= 768 && w < 1100;
+  });
   const [mobileSheetSnap, setMobileSheetSnap] = useState<MobileSheetSnap>("half");
   const mobileSheetSnapRef = useRef<MobileSheetSnap>("half");
   mobileSheetSnapRef.current = mobileSheetSnap;
@@ -1873,7 +2016,7 @@ export function SpatialApp({
         window.getSelection()?.removeAllRanges();
         clearActiveSelectionRef.current?.(performance.now());
       }
-      if (board === "workspace" && rightPanelRef.current.nodeId !== null) {
+      if (board === "workspace" && rightPanelRef.current.open) {
         unifiedPanelHandleRef.current?.flush();
         rightPanelRef.current = CLOSED_RIGHT_PANEL;
         setRightPanel(CLOSED_RIGHT_PANEL);
@@ -2058,10 +2201,16 @@ export function SpatialApp({
           setSelectedNodeId(null);
         }
         if (rightPanelRef.current.nodeId === transientId) {
-          rightPanelRef.current = CLOSED_RIGHT_PANEL;
-          setRightPanel(CLOSED_RIGHT_PANEL);
-          panelInputFocusedRef.current = false;
-          setPanelInputFocused(false);
+          if (rightPanelRef.current.open && rightPanelRef.current.mode === "chat") {
+            const nextPanel: RightPanelState = { ...rightPanelRef.current, nodeId: null };
+            rightPanelRef.current = nextPanel;
+            setRightPanel(nextPanel);
+          } else {
+            rightPanelRef.current = CLOSED_RIGHT_PANEL;
+            setRightPanel(CLOSED_RIGHT_PANEL);
+            panelInputFocusedRef.current = false;
+            setPanelInputFocused(false);
+          }
         }
         return;
       }
@@ -2246,7 +2395,9 @@ export function SpatialApp({
       }
       const panelState = rightPanelRef.current;
       if (
-        panelState.nodeId &&
+        panelState.open &&
+        panelState.mode === "card" &&
+        panelState.nodeId !== null &&
         (panelState.detailEditing !== "none" ||
           panelState.activeTab === "points" ||
           panelInputFocusedRef.current)
@@ -2447,6 +2598,15 @@ export function SpatialApp({
           closeRightPanelRef.current?.();
           window.getSelection()?.removeAllRanges();
           clearActiveSelectionRef.current?.(performance.now());
+        } else if (
+          rightPanelRef.current.open &&
+          rightPanelRef.current.mode === "chat" &&
+          rightPanelRef.current.nodeId !== null &&
+          !activeNodes.some((n) => n.id === rightPanelRef.current.nodeId)
+        ) {
+          const nextPanel: RightPanelState = { ...rightPanelRef.current, nodeId: null };
+          rightPanelRef.current = nextPanel;
+          setRightPanel(nextPanel);
         } else if (
           activeSelectionRef.current !== null &&
           !activeNodes.some((n) => n.id === activeSelectionRef.current?.sourceNodeId)
@@ -2863,7 +3023,12 @@ export function SpatialApp({
       busy.add(canvasEditingNodeIdRef.current);
     }
     const panel = rightPanelRef.current;
-    if (panel.nodeId && (panel.detailEditing !== "none" || panel.activeTab === "points")) {
+    if (
+      panel.open &&
+      panel.mode === "card" &&
+      panel.nodeId !== null &&
+      (panel.detailEditing !== "none" || panel.activeTab === "points")
+    ) {
       busy.add(panel.nodeId);
     }
     if (editingAtlasSummaryIdRef.current) {
@@ -2937,18 +3102,35 @@ export function SpatialApp({
     panelInputFocusedRef.current = false;
     setPanelInputFocused(false);
     savedWorkspacePanelStateRef.current.clear();
+    persistWorkspacePanelStates(savedWorkspacePanelStateRef.current);
     newlyCreatedWorkspaceIdsRef.current.clear();
+    chatReloadSeqRef.current += 1;
     setChatMessagesByWorkspace({});
     setLiveBrainstormByWorkspace({});
     setFailedBrainstormByMessageId({});
     setChatDraftByWorkspace({});
     setChatReferencedIdsByWorkspace({});
     setChatPinnedFocusByWorkspace({});
+    setChatSelectedModelByWorkspace({});
+    chatThreadCutoffsByWorkspaceRef.current = {};
     setChatThreadCutoffsByWorkspace({});
+    persistChatThreadCutoffs({});
     setActiveChatThreadIdxByWorkspace({});
     setBrainstormSessionActiveByWs({});
     setBrainstormNodeIdRemapByWs({});
     setChatMentionOpen(false);
+    turnIdByChatMessageIdRef.current.clear();
+    activeTurnUserMetaRef.current.clear();
+    activeTurnIdByWsRef.current.clear();
+    pendingNewChatCutoffByWsRef.current.clear();
+    retryingFailedMessageIdByWsRef.current.clear();
+    chatScrollTopRef.current.clear();
+    for (const t of growingNodeTimersRef.current.values()) clearTimeout(t);
+    growingNodeTimersRef.current.clear();
+    setGrowingNodeIds(new Set());
+    for (const t of updatedFlashTimersRef.current.values()) clearTimeout(t);
+    updatedFlashTimersRef.current.clear();
+    setUpdatedFlashNodeIds(new Set());
     setOffscreenChangePill(null);
     if (offscreenPillTimerRef.current !== null) {
       clearTimeout(offscreenPillTimerRef.current);
@@ -3604,7 +3786,11 @@ export function SpatialApp({
         if (!ctrl?.hasUndoTurn(popped.workspaceId, popped.turnId)) {
           continue;
         }
-        void ctrl.undoTurn(popped.workspaceId, popped.turnId);
+        void ctrl.undoTurn(popped.workspaceId, popped.turnId).then((outcome) => {
+          if (outcome?.noChangesApplied) {
+            showCanvasBanner("本轮涉及的节点均已被你修改，未执行撤回", false, 4000);
+          }
+        });
         return;
       }
 
@@ -3830,7 +4016,8 @@ export function SpatialApp({
               now: baseNow + 3,
             });
           }
-          // P1-7: Losslessly restore workspace chat_messages with fresh UUIDs, new workspaceId & remapped referencedNodeIds.
+          // P1-7 & P1-11: Losslessly restore workspace chat_messages with fresh UUIDs, new workspaceId,
+          // remapped referencedNodeIds AND remapped appliedSummaryJson nodeIds, then reload chat state!
           if (savedChatMessagesReady) {
             const savedChatMessages = await savedChatMessagesReady.catch(() => []);
             for (let i = 0; i < savedChatMessages.length; i += 1) {
@@ -3843,7 +4030,7 @@ export function SpatialApp({
                 content: oldMsg.content,
                 opsJson: oldMsg.opsJson,
                 referencedNodeIds: oldMsg.referencedNodeIds.map((nid) => nodeIdMap.get(nid) ?? nid),
-                appliedSummaryJson: oldMsg.appliedSummaryJson,
+                appliedSummaryJson: remapAppliedSummaryJson(oldMsg.appliedSummaryJson, nodeIdMap),
                 model: oldMsg.model,
                 createdAt: oldMsg.createdAt,
                 updatedAt: baseNow + 4 + i,
@@ -3852,6 +4039,9 @@ export function SpatialApp({
               await storage.saveChatMessage(chatMessageToSyncInput(restoredMsg), {
                 now: restoredMsg.updatedAt,
               });
+            }
+            if (savedChatMessages.length > 0) {
+              void reloadWorkspaceChatMessagesRef.current?.(newWsId);
             }
           }
           await notifyLocalMutationRef.current();
@@ -4303,13 +4493,18 @@ export function SpatialApp({
             edges: nextWsEdges,
           },
         };
-        // P1-6: Keep BrainstormController undo/redo stacks 100% consistent with fresh UUIDs!
+        // P1-6 & P1-11: Keep BrainstormController undo/redo stacks AND receipt node link remaps 100% consistent!
         brainstormControllerRef.current?.remapWorkspaceUndoRedoStacks(
           wsId,
           { [oldNodeId]: newNodeId },
           restoredEdgeIdMap,
           { workspaceId: wsId, nodes: nextWsNodes, edges: nextWsEdges },
         );
+        setBrainstormNodeIdRemapByWs((prev) => {
+          const nextMap = new Map<string, string>(prev[wsId] ?? []);
+          nextMap.set(oldNodeId, newNodeId);
+          return { ...prev, [wsId]: nextMap };
+        });
         sessionCreatedNodeIdsRef.current.add(restoredNode.id);
         setWorkspaceContent((prev) => {
           const cur = prev[wsId];
@@ -4474,6 +4669,7 @@ export function SpatialApp({
     persistNodeToStorage,
     persistWorkspaceLinkToStorage,
     persistWorkspaceToStorage,
+    showCanvasBanner,
     storage,
   ]);
 
@@ -4541,7 +4737,9 @@ export function SpatialApp({
       if (
         node.id === canvasEditingNodeIdRef.current ||
         node.id === selectedNodeIdRef.current ||
-        node.id === rightPanelRef.current.nodeId ||
+        (rightPanelRef.current.open &&
+          rightPanelRef.current.mode === "card" &&
+          node.id === rightPanelRef.current.nodeId) ||
         node.id === transientNewNodeIdRef.current ||
         sessionCreatedNodeIdsRef.current.has(node.id) ||
         (isNoteLikeKind(node.kind) &&
@@ -4945,6 +5143,8 @@ export function SpatialApp({
   // UnifiedRightPanel editing (Detail edit or Points tab), Atlas summary editing, and card dragging.
   // Cleanup ALWAYS releases previous IDs and flushes deferred remote hydration so busyIds can NEVER leak!
   const rightPanelBusyNodeId =
+    rightPanel.open &&
+    rightPanel.mode === "card" &&
     rightPanel.nodeId !== null &&
     (rightPanel.detailEditing !== "none" || rightPanel.activeTab === "points" || panelInputFocused)
       ? rightPanel.nodeId
@@ -5421,6 +5621,9 @@ export function SpatialApp({
       ) {
         const wsId = event.workspaceId;
         activeTurnUserMetaRef.current.delete(wsId);
+        if (activeTurnIdByWsRef.current.get(wsId) === event.turnId) {
+          activeTurnIdByWsRef.current.delete(wsId);
+        }
         turnIdByChatMessageIdRef.current.set(event.result.assistantMessage.id, event.turnId);
         setLiveBrainstormByWorkspace((prev) =>
           prev[wsId]?.turnId === event.turnId ? { ...prev, [wsId]: null } : prev,
@@ -5442,6 +5645,46 @@ export function SpatialApp({
           );
           return { ...prev, [wsId]: sorted };
         });
+
+        if (event.type === "turn_completed") {
+          const retriedMsgId = retryingFailedMessageIdByWsRef.current.get(wsId);
+          if (retriedMsgId) {
+            retryingFailedMessageIdByWsRef.current.delete(wsId);
+            setFailedBrainstormByMessageId((prev) => {
+              if (!(retriedMsgId in prev)) return prev;
+              const next = { ...prev };
+              delete next[retriedMsgId];
+              return next;
+            });
+          }
+        } else {
+          retryingFailedMessageIdByWsRef.current.delete(wsId);
+        }
+
+        // P0-4: If user clicked 「新对话」 mid-stream, advance the pending thread cutoff past the finalized
+        // partial/aborted messages so they stay cleanly in the old thread and never leak into the new thread!
+        const pendingNewChat = pendingNewChatCutoffByWsRef.current.get(wsId);
+        if (pendingNewChat && pendingNewChat.turnId === event.turnId) {
+          pendingNewChatCutoffByWsRef.current.delete(wsId);
+          const safeCutoff = Math.max(
+            event.result.userMessage.createdAt + 1,
+            event.result.assistantMessage.createdAt + 1,
+          );
+          const existingCutoffs = [...(chatThreadCutoffsByWorkspaceRef.current[wsId] ?? [])];
+          if (pendingNewChat.cutoffIdx >= 0 && pendingNewChat.cutoffIdx < existingCutoffs.length) {
+            const currentVal = existingCutoffs[pendingNewChat.cutoffIdx] ?? 0;
+            if (safeCutoff > currentVal) {
+              existingCutoffs[pendingNewChat.cutoffIdx] = safeCutoff;
+              const nextMap = {
+                ...chatThreadCutoffsByWorkspaceRef.current,
+                [wsId]: existingCutoffs,
+              };
+              chatThreadCutoffsByWorkspaceRef.current = nextMap;
+              setChatThreadCutoffsByWorkspace(nextMap);
+              persistChatThreadCutoffs(nextMap);
+            }
+          }
+        }
 
         if (event.type === "turn_error" || event.type === "turn_aborted") {
           setFailedBrainstormByMessageId((prev) => ({
@@ -5738,6 +5981,7 @@ export function SpatialApp({
       setLossyConversionNodeId(null);
       selectedNodeIdRef.current = null;
       setSelectedNodeId(null);
+      lastUserCanvasInteractionAtRef.current = 0;
       if (offscreenPillTimerRef.current !== null) {
         clearTimeout(offscreenPillTimerRef.current);
         offscreenPillTimerRef.current = null;
@@ -5759,6 +6003,7 @@ export function SpatialApp({
         rightPanelRef.current = chatState;
         setRightPanel(chatState);
         savedWorkspacePanelStateRef.current.set(wsId, { open: true, mode: "chat", nodeId: null });
+        persistWorkspacePanelStates(savedWorkspacePanelStateRef.current);
         setBrainstormSessionActiveByWs((prev) => (prev[wsId] ? prev : { ...prev, [wsId]: true }));
         setChatAutoFocusSeq((seq) => seq + 1);
         if (isMobileViewportRef.current) {
@@ -5899,6 +6144,7 @@ export function SpatialApp({
         mode: rightPanelRef.current.mode,
         nodeId: rightPanelRef.current.nodeId,
       });
+      persistWorkspacePanelStates(savedWorkspacePanelStateRef.current);
       flushActiveNodeEditor();
       cleanupOrPromoteTransientNode(wsId);
     }
@@ -6185,6 +6431,7 @@ export function SpatialApp({
       const height = window.innerHeight || 800;
       const dpr = Math.min(2, window.devicePixelRatio || 1);
       viewportSizeRef.current = { width, height };
+      setIsTabletViewport(width >= 768 && width < 1100);
       for (const canvas of [atlasCanvas, wsCanvas]) {
         canvas.width = Math.round(width * dpr);
         canvas.height = Math.round(height * dpr);
@@ -8757,6 +9004,7 @@ export function SpatialApp({
         mode: prev.mode,
         nodeId: prevId,
       });
+      persistWorkspacePanelStates(savedWorkspacePanelStateRef.current);
     }
     rightPanelRef.current = CLOSED_RIGHT_PANEL;
     setRightPanel(CLOSED_RIGHT_PANEL);
@@ -8961,6 +9209,7 @@ export function SpatialApp({
           mode: "card",
           nodeId,
         });
+        persistWorkspacePanelStates(savedWorkspacePanelStateRef.current);
       }
       setLossyConversionNodeId(null);
       selectedNodeIdRef.current = nodeId;
@@ -8980,7 +9229,11 @@ export function SpatialApp({
 
   const handleToggleRightPanelForNode = useCallback(
     (nodeId: string) => {
-      if (rightPanelRef.current.nodeId === nodeId) {
+      if (
+        rightPanelRef.current.open &&
+        rightPanelRef.current.mode === "card" &&
+        rightPanelRef.current.nodeId === nodeId
+      ) {
         closeRightPanel();
         return;
       }
@@ -9160,7 +9413,7 @@ export function SpatialApp({
       setSelectedNodeId(nodeId);
       syncFrozenCards(performance.now());
 
-      if (rightPanelRef.current.nodeId !== null) {
+      if (rightPanelRef.current.open) {
         flyCameraToCardLeftOfPanel(nodeId, { forceCenter: false, pulse: false });
       }
 
@@ -9482,46 +9735,64 @@ export function SpatialApp({
     [clearActiveSelection, closeRightPanel, exitEditingNode, setLeftSidebarVisibility],
   );
 
-  const handleWorkspacePointerMove = useCallback((e: ReactPointerEvent<HTMLDivElement>) => {
-    const now = performance.now();
-    if (cardDragRef.current) {
-      const drag = cardDragRef.current;
-      if (e.pointerId !== drag.pointerId) {
+  const clearGrowingStateForNode = useCallback((nodeId: string) => {
+    const existingTimer = growingNodeTimersRef.current.get(nodeId);
+    if (existingTimer !== undefined) {
+      clearTimeout(existingTimer);
+      growingNodeTimersRef.current.delete(nodeId);
+    }
+    setGrowingNodeIds((prev) => {
+      if (!prev.has(nodeId)) return prev;
+      const next = new Set(prev);
+      next.delete(nodeId);
+      return next;
+    });
+  }, []);
+
+  const handleWorkspacePointerMove = useCallback(
+    (e: ReactPointerEvent<HTMLDivElement>) => {
+      const now = performance.now();
+      if (cardDragRef.current) {
+        const drag = cardDragRef.current;
+        if (e.pointerId !== drag.pointerId) {
+          return;
+        }
+        const safeZoom = sanitizeZoom(wsCamRef.current.zoom, 1);
+        const dx = (e.clientX - drag.startClientX) / safeZoom;
+        const dy = (e.clientY - drag.startClientY) / safeZoom;
+        const thresholdPx = getDragThresholdPx(drag.pointerType);
+        if (
+          !drag.moved &&
+          Math.hypot(e.clientX - drag.startClientX, e.clientY - drag.startClientY) > thresholdPx
+        ) {
+          drag.moved = true;
+          clearGrowingStateForNode(drag.nodeId);
+          wsPhysicsRef.current.beginDrag(drag.nodeId);
+          cardElementsRef.current.get(drag.nodeId)?.classList.add("is-dragging");
+        }
+        if (drag.moved) {
+          lastUserCanvasInteractionAtRef.current = Date.now();
+          drag.currentDx = dx;
+          drag.currentDy = dy;
+          wsPhysicsRef.current.moveDrag(drag.nodeId, drag.startNodeX + dx, drag.startNodeY + dy);
+        }
         return;
       }
-      const safeZoom = sanitizeZoom(wsCamRef.current.zoom, 1);
-      const dx = (e.clientX - drag.startClientX) / safeZoom;
-      const dy = (e.clientY - drag.startClientY) / safeZoom;
-      const thresholdPx = getDragThresholdPx(drag.pointerType);
-      if (
-        !drag.moved &&
-        Math.hypot(e.clientX - drag.startClientX, e.clientY - drag.startClientY) > thresholdPx
-      ) {
-        drag.moved = true;
-        wsPhysicsRef.current.beginDrag(drag.nodeId);
-        cardElementsRef.current.get(drag.nodeId)?.classList.add("is-dragging");
-      }
-      if (drag.moved) {
-        lastUserCanvasInteractionAtRef.current = Date.now();
-        drag.currentDx = dx;
-        drag.currentDy = dy;
-        wsPhysicsRef.current.moveDrag(drag.nodeId, drag.startNodeX + dx, drag.startNodeY + dy);
-      }
-      return;
-    }
 
-    if (wsPanRef.current) {
-      lastUserCanvasInteractionAtRef.current = Date.now();
-      const pan = wsPanRef.current;
-      wsCamRef.current.x = pan.camX + (e.clientX - pan.startX);
-      wsCamRef.current.y = pan.camY + (e.clientY - pan.startY);
-      pan.history.push({ x: e.clientX, y: e.clientY, timeMs: now });
-      while (pan.history.length > 2 && now - (pan.history[0]?.timeMs ?? now) > 80) {
-        pan.history.shift();
+      if (wsPanRef.current) {
+        lastUserCanvasInteractionAtRef.current = Date.now();
+        const pan = wsPanRef.current;
+        wsCamRef.current.x = pan.camX + (e.clientX - pan.startX);
+        wsCamRef.current.y = pan.camY + (e.clientY - pan.startY);
+        pan.history.push({ x: e.clientX, y: e.clientY, timeMs: now });
+        while (pan.history.length > 2 && now - (pan.history[0]?.timeMs ?? now) > 80) {
+          pan.history.shift();
+        }
+        movingUntilMsRef.current = now + 150;
       }
-      movingUntilMsRef.current = now + 150;
-    }
-  }, []);
+    },
+    [clearGrowingStateForNode],
+  );
 
   const handleWorkspacePointerUp = useCallback(
     (e: ReactPointerEvent<HTMLDivElement>) => {
@@ -9922,7 +10193,7 @@ export function SpatialApp({
         if (options?.selectAndOpenPanel) {
           openRightPanelForNodeRef.current?.(firstSpawned.id, { forceTab: "detail" });
           triggerPulseNodeRef.current?.(firstSpawned.id);
-        } else if (rightPanelRef.current.nodeId !== null) {
+        } else if (rightPanelRef.current.open) {
           triggerPulseNodeRef.current?.(firstSpawned.id);
         }
       }
@@ -10300,10 +10571,19 @@ export function SpatialApp({
           e.preventDefault();
           return;
         }
+        const isCardPanelActive =
+          rightPanelRef.current.open &&
+          rightPanelRef.current.mode === "card" &&
+          rightPanelRef.current.nodeId !== null;
         const targetNodeId =
           canvasEditingNodeIdRef.current ??
-          (rightPanelRef.current.detailEditing === "user" ? rightPanelRef.current.nodeId : null) ??
-          (!isEditingInput ? (rightPanelRef.current.nodeId ?? selectedNodeIdRef.current) : null);
+          (isCardPanelActive && rightPanelRef.current.detailEditing === "user"
+            ? rightPanelRef.current.nodeId
+            : null) ??
+          (!isEditingInput
+            ? ((isCardPanelActive ? rightPanelRef.current.nodeId : null) ??
+              selectedNodeIdRef.current)
+            : null);
         if (targetNodeId) {
           const wsId = activeWorkspaceIdRef.current;
           const candidate = wsId
@@ -10365,7 +10645,7 @@ export function SpatialApp({
           window.getSelection()?.removeAllRanges();
           return;
         }
-        if (rightPanelRef.current.nodeId !== null && !isEditingInput) {
+        if (rightPanelRef.current.open && !isEditingInput) {
           const domSel = window.getSelection();
           if (domSel && !domSel.isCollapsed && domSel.toString().trim().length > 0) {
             const anchorEl =
@@ -10420,7 +10700,7 @@ export function SpatialApp({
         }
 
         // Step 3: Close UnifiedRightPanel
-        if (rightPanelRef.current.open || rightPanelRef.current.nodeId !== null) {
+        if (rightPanelRef.current.open) {
           e.preventDefault();
           closeRightPanel();
           return;
@@ -10674,6 +10954,7 @@ export function SpatialApp({
           const targetNode = bundle?.nodes.find((n) => n.id === nodeId);
           if (wsId && bundle && targetNode) {
             e.preventDefault();
+            lastUserCanvasInteractionAtRef.current = Date.now();
             const step = e.shiftKey ? 40 : 8;
             const dx = e.key === "ArrowLeft" ? -step : e.key === "ArrowRight" ? step : 0;
             const dy = e.key === "ArrowUp" ? -step : e.key === "ArrowDown" ? step : 0;
@@ -12145,6 +12426,8 @@ export function SpatialApp({
           syncFrozenCards(performance.now());
         }
         if (
+          rightPanelRef.current.open &&
+          rightPanelRef.current.mode === "card" &&
           rightPanelRef.current.nodeId === nodeId &&
           rightPanelRef.current.detailEditing !== "none"
         ) {
@@ -13032,10 +13315,16 @@ export function SpatialApp({
         setSelectedNodeId(null);
       }
       if (rightPanelRef.current.nodeId === nodeId) {
-        rightPanelRef.current = CLOSED_RIGHT_PANEL;
-        setRightPanel(CLOSED_RIGHT_PANEL);
-        panelInputFocusedRef.current = false;
-        setPanelInputFocused(false);
+        if (rightPanelRef.current.open && rightPanelRef.current.mode === "chat") {
+          const nextPanel: RightPanelState = { ...rightPanelRef.current, nodeId: null };
+          rightPanelRef.current = nextPanel;
+          setRightPanel(nextPanel);
+        } else {
+          rightPanelRef.current = CLOSED_RIGHT_PANEL;
+          setRightPanel(CLOSED_RIGHT_PANEL);
+          panelInputFocusedRef.current = false;
+          setPanelInputFocused(false);
+        }
       }
       if (activeSelectionRef.current?.sourceNodeId === nodeId) {
         clearActiveSelection();
@@ -13231,6 +13520,82 @@ export function SpatialApp({
       savedCamerasRef.current.delete(wsId);
       savedCameraPinnedRef.current.delete(wsId);
       seededStreamWorkspacesRef.current.delete(wsId);
+      savedWorkspacePanelStateRef.current.delete(wsId);
+      persistWorkspacePanelStates(savedWorkspacePanelStateRef.current);
+      chatScrollTopRef.current.delete(wsId);
+      activeTurnUserMetaRef.current.delete(wsId);
+      activeTurnIdByWsRef.current.delete(wsId);
+      pendingNewChatCutoffByWsRef.current.delete(wsId);
+      retryingFailedMessageIdByWsRef.current.delete(wsId);
+      setChatMessagesByWorkspace((prev) => {
+        if (!(wsId in prev)) return prev;
+        const next = { ...prev };
+        delete next[wsId];
+        return next;
+      });
+      setLiveBrainstormByWorkspace((prev) => {
+        if (!(wsId in prev)) return prev;
+        const next = { ...prev };
+        delete next[wsId];
+        return next;
+      });
+      setChatDraftByWorkspace((prev) => {
+        if (!(wsId in prev)) return prev;
+        const next = { ...prev };
+        delete next[wsId];
+        return next;
+      });
+      setChatReferencedIdsByWorkspace((prev) => {
+        if (!(wsId in prev)) return prev;
+        const next = { ...prev };
+        delete next[wsId];
+        return next;
+      });
+      setChatPinnedFocusByWorkspace((prev) => {
+        if (!(wsId in prev)) return prev;
+        const next = { ...prev };
+        delete next[wsId];
+        return next;
+      });
+      setChatSelectedModelByWorkspace((prev) => {
+        if (!(wsId in prev)) return prev;
+        const next = { ...prev };
+        delete next[wsId];
+        return next;
+      });
+      if (wsId in chatThreadCutoffsByWorkspaceRef.current) {
+        const nextCutoffs = { ...chatThreadCutoffsByWorkspaceRef.current };
+        delete nextCutoffs[wsId];
+        chatThreadCutoffsByWorkspaceRef.current = nextCutoffs;
+        setChatThreadCutoffsByWorkspace(nextCutoffs);
+        persistChatThreadCutoffs(nextCutoffs);
+      }
+      setActiveChatThreadIdxByWorkspace((prev) => {
+        if (!(wsId in prev)) return prev;
+        const next = { ...prev };
+        delete next[wsId];
+        return next;
+      });
+      setBrainstormSessionActiveByWs((prev) => {
+        if (!(wsId in prev)) return prev;
+        const next = { ...prev };
+        delete next[wsId];
+        return next;
+      });
+      setBrainstormNodeIdRemapByWs((prev) => {
+        if (!(wsId in prev)) return prev;
+        const next = { ...prev };
+        delete next[wsId];
+        return next;
+      });
+      setOffscreenChangePill((prev) => {
+        if (prev?.workspaceId !== wsId) return prev;
+        if (offscreenPillTimerRef.current !== null) {
+          clearTimeout(offscreenPillTimerRef.current);
+          offscreenPillTimerRef.current = null;
+        }
+        return null;
+      });
       if (activeWorkspaceIdRef.current === wsId) {
         returnToAtlasImmediately();
       }
@@ -13442,18 +13807,35 @@ export function SpatialApp({
     panelInputFocusedRef.current = false;
     setPanelInputFocused(false);
     savedWorkspacePanelStateRef.current.clear();
+    persistWorkspacePanelStates(savedWorkspacePanelStateRef.current);
     newlyCreatedWorkspaceIdsRef.current.clear();
+    chatReloadSeqRef.current += 1;
     setChatMessagesByWorkspace({});
     setLiveBrainstormByWorkspace({});
     setFailedBrainstormByMessageId({});
     setChatDraftByWorkspace({});
     setChatReferencedIdsByWorkspace({});
     setChatPinnedFocusByWorkspace({});
+    setChatSelectedModelByWorkspace({});
+    chatThreadCutoffsByWorkspaceRef.current = {};
     setChatThreadCutoffsByWorkspace({});
+    persistChatThreadCutoffs({});
     setActiveChatThreadIdxByWorkspace({});
     setBrainstormSessionActiveByWs({});
     setBrainstormNodeIdRemapByWs({});
     setChatMentionOpen(false);
+    turnIdByChatMessageIdRef.current.clear();
+    activeTurnUserMetaRef.current.clear();
+    activeTurnIdByWsRef.current.clear();
+    pendingNewChatCutoffByWsRef.current.clear();
+    retryingFailedMessageIdByWsRef.current.clear();
+    chatScrollTopRef.current.clear();
+    for (const t of growingNodeTimersRef.current.values()) clearTimeout(t);
+    growingNodeTimersRef.current.clear();
+    setGrowingNodeIds(new Set());
+    for (const t of updatedFlashTimersRef.current.values()) clearTimeout(t);
+    updatedFlashTimersRef.current.clear();
+    setUpdatedFlashNodeIds(new Set());
     setOffscreenChangePill(null);
     if (offscreenPillTimerRef.current !== null) {
       clearTimeout(offscreenPillTimerRef.current);
@@ -14179,7 +14561,11 @@ export function SpatialApp({
       if (!wsId) return;
       selectedNodeIdRef.current = nodeId;
       setSelectedNodeId(nodeId);
-      if (rightPanelRef.current.nodeId !== null && rightPanelRef.current.nodeId !== nodeId) {
+      if (
+        rightPanelRef.current.open &&
+        rightPanelRef.current.mode === "card" &&
+        rightPanelRef.current.nodeId !== nodeId
+      ) {
         openRightPanelForNode(nodeId);
       }
       flyToWorkspaceNode(wsId, nodeId);
@@ -14258,10 +14644,14 @@ export function SpatialApp({
       const currentMode = portalRef.current.getMode();
       const currentWsId = activeWorkspaceIdRef.current;
       if (currentMode === "workspace" && currentWsId === hit.workspaceId) {
-        // Same workspace: sync selection & open panel (if already open), smoothly fly camera + two-pulse highlight
+        // Same workspace: sync selection & open panel (if already in card mode), smoothly fly camera + two-pulse highlight
         selectedNodeIdRef.current = hit.id;
         setSelectedNodeId(hit.id);
-        if (rightPanelRef.current.nodeId !== null && rightPanelRef.current.nodeId !== hit.id) {
+        if (
+          rightPanelRef.current.open &&
+          rightPanelRef.current.mode === "card" &&
+          rightPanelRef.current.nodeId !== hit.id
+        ) {
           openRightPanelForNode(hit.id);
         }
         flyToWorkspaceNode(hit.workspaceId, hit.id);
@@ -14269,20 +14659,37 @@ export function SpatialApp({
       }
 
       if (currentMode === "workspace" && currentWsId !== hit.workspaceId) {
-        // Cross-workspace switch from another workspace: flush active editor & close UnifiedRightPanel BEFORE switch
+        // P2-3: Snapshot source workspace panel state BEFORE switching, clear offscreen pill & interaction clock,
+        // then cleanly restore target workspace panel state!
         exitEditingNode();
-        closeRightPanel();
+        unifiedPanelHandleRef.current?.flush();
         if (currentWsId) {
           savedCamerasRef.current.set(currentWsId, { ...wsCamRef.current });
           savedCameraPinnedRef.current.set(currentWsId, wsLeftPinnedOffsetActiveRef.current);
+          savedWorkspacePanelStateRef.current.set(currentWsId, {
+            open: rightPanelRef.current.open,
+            mode: rightPanelRef.current.mode,
+            nodeId: rightPanelRef.current.nodeId,
+          });
+          persistWorkspacePanelStates(savedWorkspacePanelStateRef.current);
           cleanupOrPromoteTransientNode(currentWsId);
         }
+        if (offscreenPillTimerRef.current !== null) {
+          clearTimeout(offscreenPillTimerRef.current);
+          offscreenPillTimerRef.current = null;
+        }
+        setOffscreenChangePill(null);
+        lastUserCanvasInteractionAtRef.current = 0;
+        panelInputFocusedRef.current = false;
+        setPanelInputFocused(false);
+        setLossyConversionNodeId(null);
+        setChatMentionOpen(false);
         hoveredCardIdsRef.current.clear();
         focusedCardIdsRef.current.clear();
         openCardMenuIdsRef.current.clear();
         handleHoverGroup(null);
-        selectedNodeIdRef.current = null;
-        setSelectedNodeId(null);
+        selectedNodeIdRef.current = hit.id;
+        setSelectedNodeId(hit.id);
         cancelActiveEdgeLink();
         clearHoveredEdgeOverlay();
         hideUndoToast();
@@ -14290,6 +14697,44 @@ export function SpatialApp({
         clearActiveSelection(performance.now());
         activeWorkspaceIdRef.current = hit.workspaceId;
         setActiveWorkspaceId(hit.workspaceId);
+
+        const targetRemembered = savedWorkspacePanelStateRef.current.get(hit.workspaceId);
+        const targetBundleNodes = workspaceContentRef.current[hit.workspaceId]?.nodes ?? [];
+        const targetValidCardId =
+          targetRemembered?.nodeId &&
+          targetBundleNodes.some((n) => n.id === targetRemembered.nodeId && n.deletedAt === null)
+            ? targetRemembered.nodeId
+            : null;
+        if (targetRemembered?.open && targetRemembered.mode === "chat") {
+          const restored: RightPanelState = {
+            open: true,
+            mode: "chat",
+            nodeId: targetValidCardId,
+            activeTab: "detail",
+            detailEditing: "none",
+          };
+          rightPanelRef.current = restored;
+          setRightPanel(restored);
+        } else if (
+          targetRemembered?.open &&
+          targetRemembered.mode === "card" &&
+          targetValidCardId
+        ) {
+          const restored: RightPanelState = {
+            open: true,
+            mode: "card",
+            nodeId: targetValidCardId,
+            activeTab: "detail",
+            detailEditing: "none",
+          };
+          rightPanelRef.current = restored;
+          setRightPanel(restored);
+        } else {
+          rightPanelRef.current = CLOSED_RIGHT_PANEL;
+          setRightPanel(CLOSED_RIGHT_PANEL);
+        }
+
+        void reloadWorkspaceChatMessagesRef.current?.(hit.workspaceId);
         portalRef.current.snapToWorkspace(hit.workspaceId);
         setUiMode("workspace");
         fitWorkspaceCamera(hit.workspaceId);
@@ -14312,7 +14757,6 @@ export function SpatialApp({
       cleanupOrPromoteTransientNode,
       clearActiveSelection,
       clearHoveredEdgeOverlay,
-      closeRightPanel,
       enterWorkspace,
       exitEditingNode,
       exitWorkspace,
@@ -14871,6 +15315,9 @@ export function SpatialApp({
           return;
         }
         if (result.type === "card_drag_start") {
+          if (drag.board === "workspace") {
+            clearGrowingStateForNode(drag.cardId);
+          }
           clearHoveredEdgeOverlay();
           if (connectingFromRef.current) {
             clearTouchConnectMode();
@@ -15185,6 +15632,7 @@ export function SpatialApp({
     cancelAllTouches,
     cancelAtlasPendingClick,
     clearActiveSelection,
+    clearGrowingStateForNode,
     clearHoveredEdgeOverlay,
     clearLongPressActionTarget,
     clearTouchConnectMode,
@@ -15419,8 +15867,7 @@ export function SpatialApp({
     );
   }, [currentBundle.nodes, rightPanel.nodeId, rightPanel.open, uiMode]);
 
-  const rightPanelVisible =
-    uiMode === "workspace" && rightPanel.open && (rightPanel.mode === "chat" || panelNode !== null);
+  const rightPanelVisible = uiMode === "workspace" && rightPanel.open;
 
   const selectedWorkspaceNode = useMemo(() => {
     if (uiMode !== "workspace" || !selectedNodeId) {
@@ -15444,8 +15891,16 @@ export function SpatialApp({
   const reloadWorkspaceChatMessages = useCallback(
     async (wsId: string) => {
       if (!wsId || clearingLocalDataRef.current) return;
+      const seq = ++chatReloadSeqRef.current;
       try {
         const records = await storage.listChatMessages(wsId);
+        if (
+          clearingLocalDataRef.current ||
+          !isMountedRef.current ||
+          seq !== chatReloadSeqRef.current
+        ) {
+          return;
+        }
         const sorted = [...records]
           .map((rec) => syncChatMessageRecordToDomain(rec))
           .filter((msg) => msg.deletedAt === null)
@@ -15484,15 +15939,32 @@ export function SpatialApp({
     const margin = BRAINSTORM_SAFE_MARGIN_PX;
 
     if (isMobile) {
+      const vvHeight =
+        typeof window !== "undefined" &&
+        typeof window.visualViewport?.height === "number" &&
+        Number.isFinite(window.visualViewport.height) &&
+        window.visualViewport.height > 0
+          ? window.visualViewport.height
+          : height;
+      let sat = 0;
+      if (typeof window !== "undefined" && typeof document !== "undefined") {
+        const parsedSat = Number.parseFloat(
+          window.getComputedStyle(document.documentElement).getPropertyValue("--sat"),
+        );
+        if (Number.isFinite(parsedSat) && parsedSat > 0) {
+          sat = parsedSat;
+        }
+      }
       const kbOpen =
         typeof document !== "undefined" && document.documentElement.dataset.kbOpen === "true";
       const snap = mobileSheetSnapRef.current;
       const isCompact =
         panelOpen && rightPanelRef.current.mode === "chat" && kbOpen && snap !== "full";
       const sheetRatio = !panelOpen ? 0 : isCompact ? 0.45 : snap === "full" ? 0.92 : 0.56;
-      const visibleBottom = height * (1 - sheetRatio);
-      const top = Math.min(visibleBottom - 24, 48 + margin);
-      const bottom = Math.max(top + 48, visibleBottom - margin);
+      const topBarBottom = 48 + sat;
+      const rawVisibleBottom = vvHeight * (1 - sheetRatio);
+      const top = Math.min(topBarBottom + margin, Math.max(topBarBottom, vvHeight - 48));
+      const bottom = Math.min(vvHeight, Math.max(top + 48, rawVisibleBottom - margin));
       const left = Math.min(width / 2 - 24, margin);
       const right = Math.max(left + 48, width - margin);
       return { left, top, right, bottom };
@@ -15649,6 +16121,8 @@ export function SpatialApp({
         cardDragRef.current !== null ||
         touchCardDragRef.current !== null ||
         touchCtrlRef.current.isActive() ||
+        canvasEditingNodeIdRef.current !== null ||
+        edgeLinkRef.current !== null ||
         (lastUserCanvasInteractionAtRef.current > 0 &&
           Date.now() - lastUserCanvasInteractionAtRef.current < BRAINSTORM_FOLLOW_IDLE_MS);
 
@@ -15689,7 +16163,7 @@ export function SpatialApp({
       open: true,
       mode: "chat",
       nodeId: prev.nodeId ?? selectedNodeIdRef.current ?? null,
-      activeTab: prev.activeTab,
+      activeTab: "detail",
       detailEditing: "none",
     };
     if (isMobileViewportRef.current && !prev.open) {
@@ -15703,6 +16177,7 @@ export function SpatialApp({
       mode: "chat",
       nodeId: nextState.nodeId,
     });
+    persistWorkspacePanelStates(savedWorkspacePanelStateRef.current);
     setBrainstormSessionActiveByWs((prevMap) =>
       prevMap[wsId] ? prevMap : { ...prevMap, [wsId]: true },
     );
@@ -15733,6 +16208,7 @@ export function SpatialApp({
         mode: nextMode,
         nodeId: targetNodeId,
       });
+      persistWorkspacePanelStates(savedWorkspacePanelStateRef.current);
       if (nextMode === "chat") {
         setBrainstormSessionActiveByWs((prevMap) =>
           prevMap[wsId] ? prevMap : { ...prevMap, [wsId]: true },
@@ -15800,13 +16276,42 @@ export function SpatialApp({
     [activeChatThreadIdx, activeWsThreadRanges],
   );
 
+  const latestChatThreadIdx = Math.max(0, activeWsThreadRanges.length - 1);
+  const isViewingHistoricalThread = activeChatThreadIdx < latestChatThreadIdx;
+
+  const handleReturnToLatestChatThread = useCallback(() => {
+    const wsId = activeWorkspaceIdRef.current;
+    if (!wsId) return;
+    const cutoffs = chatThreadCutoffsByWorkspaceRef.current[wsId] ?? [];
+    setActiveChatThreadIdxByWorkspace((prev) => ({ ...prev, [wsId]: cutoffs.length }));
+  }, []);
+
   const handleSendBrainstormMessage = useCallback(
-    (text: string, referencedNodeIds: readonly string[]) => {
+    (text: string, referencedNodeIds: readonly string[], retryingFailedMessageId?: string) => {
       const wsId = activeWorkspaceIdRef.current;
       const ctrl = brainstormControllerRef.current;
       if (!wsId || !ctrl || ctrl.isStreaming(wsId)) return;
       const trimmed = text.trim();
       if (!trimmed) return;
+
+      // P0-4: If viewing a historical thread, automatically switch back to the latest thread before sending
+      // so the newly created message can NEVER silently disappear into a filtered-out historical cutoff!
+      const cutoffs = chatThreadCutoffsByWorkspaceRef.current[wsId] ?? [];
+      const latestIdx = cutoffs.length;
+      const currentIdx = Math.min(
+        activeChatThreadIdxByWorkspaceRef.current[wsId] ?? latestIdx,
+        latestIdx,
+      );
+      if (currentIdx !== latestIdx) {
+        activeChatThreadIdxByWorkspaceRef.current = {
+          ...activeChatThreadIdxByWorkspaceRef.current,
+          [wsId]: latestIdx,
+        };
+        setActiveChatThreadIdxByWorkspace((prev) => ({ ...prev, [wsId]: latestIdx }));
+      }
+      const latestCutoffMs = latestIdx > 0 ? (cutoffs[latestIdx - 1] ?? 0) : 0;
+      const allWsMsgs = chatMessagesByWorkspaceRef.current[wsId] ?? [];
+      const latestThreadMsgs = allWsMsgs.filter((m) => m.createdAt >= latestCutoffMs);
 
       const modelOverride = chatSelectedModelByWorkspace[wsId];
       const profile =
@@ -15817,10 +16322,13 @@ export function SpatialApp({
           : null) ?? cloudRuntime.activeProfile;
       const resolvedModel = modelOverride?.model || profile?.defaultModel || undefined;
 
-      // Build thread-scoped history so "新对话" starts a clean conversation context without losing stored messages
-      const threadHistory = visibleChatMessages.map((m) => ({
+      // P1-11: Pass concise changeSummaryText through historical assistant messages into buildBrainstormPromptMessages!
+      const threadHistory: BrainstormHistoryTurn[] = latestThreadMsgs.map((m) => ({
         role: m.role,
         content: m.content,
+        ...(m.role === "assistant"
+          ? { changeSummaryText: summarizeForHistory(m.appliedSummaryJson) }
+          : {}),
       }));
 
       const pinnedFocus = chatPinnedFocusByWorkspace[wsId] ?? null;
@@ -15830,10 +16338,15 @@ export function SpatialApp({
         userContent: trimmed,
         referencedNodeIds: [...referencedNodeIds],
       });
+      if (retryingFailedMessageId) {
+        retryingFailedMessageIdByWsRef.current.set(wsId, retryingFailedMessageId);
+      } else {
+        retryingFailedMessageIdByWsRef.current.delete(wsId);
+      }
       setBrainstormSessionActiveByWs((prev) => (prev[wsId] ? prev : { ...prev, [wsId]: true }));
 
       try {
-        ctrl.startTurn({
+        const handle = ctrl.startTurn({
           workspaceId: wsId,
           userMessage: trimmed,
           referencedNodeIds,
@@ -15842,8 +16355,11 @@ export function SpatialApp({
           ...(resolvedModel ? { model: resolvedModel } : {}),
           history: threadHistory,
         });
+        activeTurnIdByWsRef.current.set(wsId, handle.turnId);
       } catch {
         activeTurnUserMetaRef.current.delete(wsId);
+        activeTurnIdByWsRef.current.delete(wsId);
+        retryingFailedMessageIdByWsRef.current.delete(wsId);
       }
     },
     [
@@ -15851,7 +16367,6 @@ export function SpatialApp({
       chatSelectedModelByWorkspace,
       cloudRuntime.activeProfile,
       cloudRuntime.providerProfiles,
-      visibleChatMessages,
     ],
   );
 
@@ -15864,23 +16379,49 @@ export function SpatialApp({
   const handleNewChatThread = useCallback(() => {
     const wsId = activeWorkspaceIdRef.current;
     if (!wsId) return;
-    brainstormControllerRef.current?.stop(wsId);
+    const ctrl = brainstormControllerRef.current;
+    const isStreamingNow = Boolean(ctrl?.isStreaming(wsId));
+    const existingCutoffs = chatThreadCutoffsByWorkspaceRef.current[wsId] ?? [];
     const allMsgs = chatMessagesByWorkspaceRef.current[wsId] ?? [];
+    const latestCutoffMs =
+      existingCutoffs.length > 0 ? (existingCutoffs[existingCutoffs.length - 1] ?? 0) : 0;
+    const latestMsgs = allMsgs.filter((m) => m.createdAt >= latestCutoffMs);
+
+    // P0-4: If the latest thread is already empty AND no stream is running, do NOT push duplicate empty cutoffs!
+    if (latestMsgs.length === 0 && !isStreamingNow) {
+      setActiveChatThreadIdxByWorkspace((prev) => ({ ...prev, [wsId]: existingCutoffs.length }));
+      setChatDraftByWorkspace((prev) => ({ ...prev, [wsId]: "" }));
+      setChatReferencedIdsByWorkspace((prev) => ({ ...prev, [wsId]: [] }));
+      setChatAutoFocusSeq((seq) => seq + 1);
+      return;
+    }
+
     const maxCreated = allMsgs.reduce((acc, m) => Math.max(acc, m.createdAt), 0);
     const cutoff = Math.max(Date.now(), maxCreated + 1);
-    setChatThreadCutoffsByWorkspace((prev) => {
-      const existing = prev[wsId] ?? [];
-      const next = [...existing, cutoff];
-      setActiveChatThreadIdxByWorkspace((idxPrev) => ({
-        ...idxPrev,
-        [wsId]: next.length,
-      }));
-      return { ...prev, [wsId]: next };
-    });
+    const nextCutoffs = [...existingCutoffs, cutoff];
+    const nextMap = { ...chatThreadCutoffsByWorkspaceRef.current, [wsId]: nextCutoffs };
+
+    if (isStreamingNow) {
+      const activeTurnId =
+        activeTurnIdByWsRef.current.get(wsId) ?? liveBrainstormByWorkspace[wsId]?.turnId;
+      if (activeTurnId) {
+        pendingNewChatCutoffByWsRef.current.set(wsId, {
+          turnId: activeTurnId,
+          cutoffIdx: nextCutoffs.length - 1,
+        });
+      }
+      ctrl?.stop(wsId);
+    }
+
+    // P1-10: Flat setState updates (zero nested setState inside updaters!) + P2-4 localStorage persistence
+    chatThreadCutoffsByWorkspaceRef.current = nextMap;
+    setChatThreadCutoffsByWorkspace(nextMap);
+    persistChatThreadCutoffs(nextMap);
+    setActiveChatThreadIdxByWorkspace((prev) => ({ ...prev, [wsId]: nextCutoffs.length }));
     setChatDraftByWorkspace((prev) => ({ ...prev, [wsId]: "" }));
     setChatReferencedIdsByWorkspace((prev) => ({ ...prev, [wsId]: [] }));
     setChatAutoFocusSeq((seq) => seq + 1);
-  }, []);
+  }, [liveBrainstormByWorkspace]);
 
   const handleSelectChatThread = useCallback((threadId: string) => {
     const wsId = activeWorkspaceIdRef.current;
@@ -15992,7 +16533,25 @@ export function SpatialApp({
       const ctrl = brainstormControllerRef.current;
       if (!wsId || !ctrl || ctrl.isStreaming(wsId)) return false;
       const turnId = resolveTurnIdForChatMessage(wsId, chatMessageId);
-      return Boolean(turnId && ctrl.hasUndoTurn(wsId, turnId));
+      if (!turnId) return false;
+      // P1-11: Restrict receipt undo strictly to LIFO stack top so out-of-order undos never falsely trigger skipExternallyModified
+      const undoStack = ctrl.getUndoStack(wsId);
+      const top = undoStack[undoStack.length - 1];
+      return top?.turnId === turnId;
+    },
+    [resolveTurnIdForChatMessage],
+  );
+
+  const getUndoDisabledTitle = useCallback(
+    (chatMessageId: string): string | undefined => {
+      const wsId = activeWorkspaceIdRef.current;
+      const ctrl = brainstormControllerRef.current;
+      if (!wsId || !ctrl) return "仅支持撤回本次会话内的操作";
+      const turnId = resolveTurnIdForChatMessage(wsId, chatMessageId);
+      if (turnId && ctrl.hasUndoTurn(wsId, turnId)) {
+        return "请先撤回更新的一轮操作";
+      }
+      return "仅支持撤回本次会话内的操作";
     },
     [resolveTurnIdForChatMessage],
   );
@@ -16003,7 +16562,10 @@ export function SpatialApp({
       const ctrl = brainstormControllerRef.current;
       if (!wsId || !ctrl || ctrl.isStreaming(wsId)) return false;
       const turnId = resolveTurnIdForChatMessage(wsId, chatMessageId);
-      return Boolean(turnId && ctrl.getRedoStack(wsId).some((e) => e.turnId === turnId));
+      if (!turnId) return false;
+      const redoStack = ctrl.getRedoStack(wsId);
+      const top = redoStack[redoStack.length - 1];
+      return top?.turnId === turnId;
     },
     [resolveTurnIdForChatMessage],
   );
@@ -16015,9 +16577,13 @@ export function SpatialApp({
       if (!wsId || !ctrl) return;
       const turnId = resolveTurnIdForChatMessage(wsId, chatMessageId);
       if (!turnId) return;
-      void ctrl.undoTurn(wsId, turnId);
+      void ctrl.undoTurn(wsId, turnId).then((outcome) => {
+        if (outcome?.noChangesApplied) {
+          showCanvasBanner("本轮涉及的节点均已被你修改，未执行撤回", false, 4000);
+        }
+      });
     },
-    [resolveTurnIdForChatMessage],
+    [resolveTurnIdForChatMessage, showCanvasBanner],
   );
 
   const handleRedoChatMessage = useCallback(
@@ -16082,14 +16648,44 @@ export function SpatialApp({
         const sourceNode = workspaceContentRef.current[wsId]?.nodes.find(
           (n) => n.id === sourceNodeId && n.deletedAt === null,
         );
-        const cardTitle = sourceNode?.title.trim() || "该卡片";
-        const messageText = prompt.includes(`@${cardTitle}`) ? prompt : `@${cardTitle} ${prompt}`;
+        const cardTitle = sourceNode ? getNodeDisplayTitle(sourceNode) : "该卡片";
+        const trimmedPrompt = prompt.trim();
         openRightPanelForChat();
+
+        // P1-7: Empty one-tap jump OR Brainstorm currently streaming -> switch to Chat and populate draft
+        // pre-filled with `@<title> ` (NEVER silently discard user's typed text while streaming!).
+        if (trimmedPrompt.length === 0 || brainstormControllerRef.current.isStreaming(wsId)) {
+          const prefill =
+            trimmedPrompt.length === 0
+              ? `@${cardTitle} `
+              : trimmedPrompt.includes(`@${cardTitle}`)
+                ? trimmedPrompt
+                : `@${cardTitle} ${trimmedPrompt}`;
+          setChatDraftByWorkspace((prev) => {
+            const existing = prev[wsId]?.trim() ?? "";
+            const nextDraft =
+              existing.length > 0 && trimmedPrompt.length > 0 ? `${existing}\n${prefill}` : prefill;
+            return { ...prev, [wsId]: nextDraft };
+          });
+          setChatReferencedIdsByWorkspace((prev) => {
+            const existing = prev[wsId] ?? [];
+            return existing.includes(sourceNodeId)
+              ? prev
+              : { ...prev, [wsId]: [...existing, sourceNodeId] };
+          });
+          return;
+        }
+
+        const messageText = trimmedPrompt.includes(`@${cardTitle}`)
+          ? trimmedPrompt
+          : `@${cardTitle} ${trimmedPrompt}`;
         handleSendBrainstormMessage(messageText, [sourceNodeId]);
         return;
       }
+      const trimmed = prompt.trim();
+      if (!trimmed) return;
       // Classic v0.4 manual card follow-up when workspace has no active Brainstorm session
-      spawnAiBranches(sourceNodeId, [prompt], undefined, sourceNodeId, {
+      spawnAiBranches(sourceNodeId, [trimmed], undefined, sourceNodeId, {
         selectAndOpenPanel: true,
       });
     },
@@ -16142,7 +16738,10 @@ export function SpatialApp({
       inWorkspace: uiMode === "workspace" || uiMode === "entering",
     },
     handlers: {
-      onCloseChatMention: () => setChatMentionCloseSignal((seq) => seq + 1),
+      onCloseChatMention: () => {
+        setChatMentionOpen(false);
+        setChatMentionCloseSignal((seq) => seq + 1);
+      },
       onCloseMobileActionSheet: () => {
         if (modelRowMenuOpenRef.current) {
           setModelRowMenuCloseSignal((seq) => seq + 1);
@@ -17119,10 +17718,21 @@ export function SpatialApp({
                 workspaceId: activeWorkspaceId,
                 nodes: currentBundle.nodes,
                 messages: visibleChatMessages,
-                streamingState: liveBrainstormByWorkspace[activeWorkspaceId] ?? null,
+                streamingState: (() => {
+                  const live = liveBrainstormByWorkspace[activeWorkspaceId] ?? null;
+                  if (!live || isViewingHistoricalThread) return null;
+                  const pendingNewChat = pendingNewChatCutoffByWsRef.current.get(activeWorkspaceId);
+                  if (pendingNewChat && pendingNewChat.turnId === live.turnId) return null;
+                  return live;
+                })(),
                 failedTurnByMessageId: failedBrainstormByMessageId,
                 selectedNode: selectedWorkspaceNode,
                 pinnedFocusNodeId: chatPinnedFocusByWorkspace[activeWorkspaceId] ?? null,
+                onPinFocusNode: (nodeId) =>
+                  setChatPinnedFocusByWorkspace((prev) => ({
+                    ...prev,
+                    [activeWorkspaceId]: nodeId,
+                  })),
                 onClearFocusNode: () => {
                   setChatPinnedFocusByWorkspace((prev) => ({
                     ...prev,
@@ -17133,6 +17743,8 @@ export function SpatialApp({
                     setSelectedNodeId(null);
                   }
                 },
+                isViewingHistoricalThread,
+                onReturnToLatestThread: handleReturnToLatestChatThread,
                 availableModels: cloudRuntime.availableModels,
                 selectedProfileId:
                   chatSelectedModelByWorkspace[activeWorkspaceId]?.profileId ??
@@ -17161,10 +17773,12 @@ export function SpatialApp({
                 autoFocusSeq: chatAutoFocusSeq,
                 nodeIdRemap: brainstormNodeIdRemapByWs[activeWorkspaceId],
                 canUndoMessage: canUndoChatMessage,
+                getUndoDisabledTitle,
                 canRedoMessage: canRedoChatMessage,
                 onSendMessage: handleSendBrainstormMessage,
                 onStopStreaming: handleStopBrainstorm,
-                onRetryTurn: (userContent, refs) => handleSendBrainstormMessage(userContent, refs),
+                onRetryTurn: (userContent, refs, failedMessageId) =>
+                  handleSendBrainstormMessage(userContent, refs, failedMessageId),
                 onUndoMessage: handleUndoChatMessage,
                 onRedoMessage: handleRedoChatMessage,
                 onLocateNode: handleLocateBrainstormNode,
@@ -17369,10 +17983,11 @@ export function SpatialApp({
         />
       ) : null}
 
-      {/* Top-center Offscreen Brainstorm Change Pill (8s anti-hijack guard, auto-dismisses after 8s) */}
+      {/* Top-center Offscreen Brainstorm Change Pill (8s anti-hijack guard, auto-dismisses after 8s; hidden under 92dvh full mobile sheet) */}
       {uiMode === "workspace" &&
       offscreenChangePill !== null &&
-      offscreenChangePill.workspaceId === activeWorkspaceId ? (
+      offscreenChangePill.workspaceId === activeWorkspaceId &&
+      !(isMobileViewport && rightPanelVisible && mobileSheetSnap === "full") ? (
         <button
           type="button"
           className={`hud hud--offscreen-pill ${isMobileViewport ? "is-mobile" : ""}`.trim()}
@@ -17400,10 +18015,19 @@ export function SpatialApp({
       (rightPanel.mode === "chat" && !isMobileViewport) ||
       isMobileViewport ? (
         <div
-          className={`hud hud--sys ${!isMobileViewport && rightPanelVisible && rightPanel.mode === "chat" ? "is-panel-shifted" : ""} ${isMobileViewport && rightPanelVisible ? "is-sheet-hidden" : ""}`.trim()}
+          className={`hud hud--sys ${!isMobileViewport && rightPanelVisible && rightPanel.mode === "chat" ? "is-panel-shifted" : ""} ${isMobileViewport && rightPanelVisible ? "is-sheet-hidden" : ""} ${isTabletViewport && rightPanelVisible ? "is-tablet-panel-hidden" : ""}`.trim()}
           data-hud-sys
-          inert={authGateVisible || (isMobileViewport && rightPanelVisible)}
-          aria-hidden={authGateVisible || (isMobileViewport && rightPanelVisible) || undefined}
+          inert={
+            authGateVisible ||
+            (isMobileViewport && rightPanelVisible) ||
+            (isTabletViewport && rightPanelVisible)
+          }
+          aria-hidden={
+            authGateVisible ||
+            (isMobileViewport && rightPanelVisible) ||
+            (isTabletViewport && rightPanelVisible) ||
+            undefined
+          }
         >
           {uiMode === "workspace" && !(rightPanelVisible && rightPanel.mode === "chat") ? (
             <button

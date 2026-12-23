@@ -42,6 +42,7 @@ import {
   clampSheetDragHeightPx,
   computeSheetSnapHeightPx,
   computeSheetVelocityPxPerSec,
+  MOBILE_SHEET_METRICS,
   type MobileSheetSnap,
   resolveSheetRelease,
   type SheetVelocitySample,
@@ -451,6 +452,8 @@ export const UnifiedRightPanel = memo(function UnifiedRightPanel({
   const isChatMode = effectiveMode === "chat";
   const compactChatMobile =
     isMobile && isChatMode && kbOpen && (mobileSheetSnap ?? internalSheetSnap) !== "full";
+  const compactChatMobileRef = useRef<boolean>(compactChatMobile);
+  compactChatMobileRef.current = compactChatMobile;
 
   const effectiveSheetSnap: MobileSheetSnap = mobileSheetSnap ?? internalSheetSnap;
   const effectiveSheetSnapRef = useRef<MobileSheetSnap>(effectiveSheetSnap);
@@ -475,6 +478,7 @@ export const UnifiedRightPanel = memo(function UnifiedRightPanel({
     readonly startY: number;
     readonly startHeight: number;
     readonly startSnap: MobileSheetSnap;
+    readonly startedCompactChat: boolean;
     readonly source: "handle" | "body";
     dragging: boolean;
     samples: SheetVelocitySample[];
@@ -616,8 +620,8 @@ export const UnifiedRightPanel = memo(function UnifiedRightPanel({
     }
   }, [sessionResetSeq]);
 
-  // P1-1: Reconcile editable focus whenever panel UI transitions unmount or disable focused controls
-  // (browsers & JSDOM do not fire blur on unmount/disable, which would otherwise leak busyIds).
+  // P0-5 & P1-1: Reconcile editable focus whenever panel UI transitions unmount, close, switch mode,
+  // or disable focused controls (browsers & JSDOM do not fire blur on unmount/disable).
   useEffect(() => {
     void effectiveTab;
     void detailEditing;
@@ -625,7 +629,9 @@ export const UnifiedRightPanel = memo(function UnifiedRightPanel({
     void tableAiOpen;
     void tableStreaming;
     void nodeKind;
-    if (!nodeId) {
+    void effectiveMode;
+    void nodeId;
+    if (!effectiveOpen || inert) {
       onEditableFocusChangeRef.current?.(false);
       return;
     }
@@ -639,6 +645,9 @@ export const UnifiedRightPanel = memo(function UnifiedRightPanel({
       onEditableFocusChangeRef.current?.(false);
     }
   }, [
+    effectiveOpen,
+    effectiveMode,
+    inert,
     nodeId,
     effectiveTab,
     detailEditing,
@@ -746,10 +755,12 @@ export const UnifiedRightPanel = memo(function UnifiedRightPanel({
     }
   }, [isStreaming, nodeContent]);
 
-  // Complete wheel / pinch / gesture isolation from spatial canvas
+  // Complete wheel / pinch / gesture isolation from spatial canvas (BOTH Chat and Card modes!)
   useEffect(() => {
+    void effectiveMode;
+    void nodeId;
     const el = panelRef.current;
-    if (!el || !nodeId) {
+    if (!el || !effectiveOpen) {
       return;
     }
     const handleWheel = (ev: WheelEvent) => {
@@ -770,7 +781,7 @@ export const UnifiedRightPanel = memo(function UnifiedRightPanel({
       el.removeEventListener("gesturestart", handleGesture);
       el.removeEventListener("gesturechange", handleGesture);
     };
-  }, [nodeId]);
+  }, [effectiveMode, effectiveOpen, nodeId]);
 
   // Close header overflow menu on outside pointerdown (desktop popover) or Escape (desktop & mobile)
   useEffect(() => {
@@ -983,11 +994,19 @@ export const UnifiedRightPanel = memo(function UnifiedRightPanel({
     return Number.isFinite(parsed) && parsed > 0 ? parsed : 0;
   }, []);
 
-  // 60fps zero-per-frame-setState bottom-sheet drag listener (grabber/header + body scrollTop <= 0 pull-down)
+  // 60fps zero-per-frame-setState bottom-sheet drag listener (grabber/header + body scrollTop <= 0 pull-down in BOTH Chat & Card modes)
+  const hasActiveCardNode = node !== null;
   useEffect(() => {
+    void effectiveMode;
+    void hasActiveCardNode;
     if (!isMobile || !effectiveOpen || typeof window === "undefined") {
       return;
     }
+    const getActiveScrollBody = (): HTMLElement | null =>
+      panelRef.current?.querySelector<HTMLElement>(
+        ".brainstorm-chat__messages, .brainstorm-chat__stream, .unified-panel__body, [data-panel-scroll-body='true']",
+      ) ?? bodyRef.current;
+
     const onPointerMove = (e: globalThis.PointerEvent) => {
       const drag = sheetDragRef.current;
       const panelEl = panelRef.current;
@@ -999,9 +1018,10 @@ export const UnifiedRightPanel = memo(function UnifiedRightPanel({
 
       if (!drag.dragging) {
         if (drag.source === "body") {
+          const scrollBody = getActiveScrollBody();
           if (
             dy < -4 ||
-            (bodyRef.current && bodyRef.current.scrollTop > 0) ||
+            (scrollBody && scrollBody.scrollTop > 0) ||
             Math.abs(dx) > Math.abs(dy) + 6
           ) {
             sheetDragRef.current = null;
@@ -1060,13 +1080,21 @@ export const UnifiedRightPanel = memo(function UnifiedRightPanel({
       const dy = e.clientY - drag.startY;
       const currentHeightPx = clampSheetDragHeightPx(drag.startHeight - dy, vh, sat);
       const velocityYPxPerSec = computeSheetVelocityPxPerSec(drag.samples, now);
-      const outcome = resolveSheetRelease({
+      let outcome = resolveSheetRelease({
         startSnap: drag.startSnap,
         currentHeightPx,
         viewportHeight: vh,
         velocityYPxPerSec,
         safeAreaTopPx: sat,
       });
+      // P0-1: Compact mobile chat mode starts <= 45% vvh; ONLY allow "close" when the user deliberately pulls downward!
+      if (drag.startedCompactChat && outcome === "close") {
+        const deliberateDownPull =
+          dy > 32 || velocityYPxPerSec > MOBILE_SHEET_METRICS.flingVelocityPxPerSec;
+        if (!deliberateDownPull) {
+          outcome = "half";
+        }
+      }
       if (outcome === "close") {
         handleClosePanelRef.current();
       } else {
@@ -1085,10 +1113,10 @@ export const UnifiedRightPanel = memo(function UnifiedRightPanel({
         panelRef.current.style.height = "";
       }
     };
-    const bodyEl = bodyRef.current;
-    const onBodyTouchMove = (e: TouchEvent) => {
+    const panelEl = panelRef.current;
+    const onPanelTouchMove = (e: TouchEvent) => {
       const drag = sheetDragRef.current;
-      const scrollBody = bodyRef.current;
+      const scrollBody = getActiveScrollBody();
       if (drag?.source !== "body" || !scrollBody || scrollBody.scrollTop > 0) {
         return;
       }
@@ -1105,7 +1133,7 @@ export const UnifiedRightPanel = memo(function UnifiedRightPanel({
     window.addEventListener("pointerup", onPointerUp);
     window.addEventListener("pointercancel", onPointerCancel);
     window.addEventListener("blur", onWindowBlur);
-    bodyEl?.addEventListener("touchmove", onBodyTouchMove, { passive: false });
+    panelEl?.addEventListener("touchmove", onPanelTouchMove, { passive: false });
     return () => {
       sheetDragRef.current = null;
       if (panelRef.current) {
@@ -1116,9 +1144,16 @@ export const UnifiedRightPanel = memo(function UnifiedRightPanel({
       window.removeEventListener("pointerup", onPointerUp);
       window.removeEventListener("pointercancel", onPointerCancel);
       window.removeEventListener("blur", onWindowBlur);
-      bodyEl?.removeEventListener("touchmove", onBodyTouchMove);
+      panelEl?.removeEventListener("touchmove", onPanelTouchMove);
     };
-  }, [effectiveOpen, isMobile, readMobileSafeAreaTop, readMobileViewportHeight]);
+  }, [
+    effectiveMode,
+    effectiveOpen,
+    hasActiveCardNode,
+    isMobile,
+    readMobileSafeAreaTop,
+    readMobileViewportHeight,
+  ]);
 
   const startSheetDrag = useCallback(
     (e: ReactPointerEvent<HTMLElement>, source: "handle" | "body") => {
@@ -1141,8 +1176,11 @@ export const UnifiedRightPanel = memo(function UnifiedRightPanel({
         ) {
           return;
         }
-        const scrollEl = e.currentTarget as HTMLElement;
-        if ((scrollEl?.scrollTop ?? bodyRef.current?.scrollTop ?? 0) > 0) {
+        const scrollEl =
+          panelRef.current?.querySelector<HTMLElement>(
+            ".brainstorm-chat__messages, .brainstorm-chat__stream, .unified-panel__body, [data-panel-scroll-body='true']",
+          ) ?? (e.currentTarget as HTMLElement | null);
+        if ((scrollEl?.scrollTop ?? 0) > 0) {
           return;
         }
       }
@@ -1161,6 +1199,7 @@ export const UnifiedRightPanel = memo(function UnifiedRightPanel({
         startY: e.clientY,
         startHeight,
         startSnap: effectiveSheetSnapRef.current,
+        startedCompactChat: compactChatMobileRef.current,
         source,
         dragging: false,
         samples: [{ y: e.clientY, t: now }],
@@ -1410,9 +1449,11 @@ export const UnifiedRightPanel = memo(function UnifiedRightPanel({
   );
 
   const handleSubmitFollowUp = useCallback(() => {
-    if (!node || isStreaming) return;
+    if (!node) return;
     const trimmed = followUpTextRef.current.trim();
-    if (trimmed.length === 0) return;
+    if (!brainstormSessionActive && (isStreaming || trimmed.length === 0)) {
+      return;
+    }
     followUpTextRef.current = "";
     followUpDraftByNodeIdRef.current.delete(node.id);
     setFollowUpText("");
@@ -1420,7 +1461,7 @@ export const UnifiedRightPanel = memo(function UnifiedRightPanel({
       followUpInputRef.current.style.height = "auto";
     }
     onSubmitFollowUp(node.id, trimmed);
-  }, [isStreaming, node, onSubmitFollowUp]);
+  }, [brainstormSessionActive, isStreaming, node, onSubmitFollowUp]);
 
   // --- Points Tab (150ms debounced sync back to canvas card face) ---
   const schedulePointsCommit = useCallback(
@@ -3666,7 +3707,9 @@ export const UnifiedRightPanel = memo(function UnifiedRightPanel({
                       ? "围绕它继续聊"
                       : undefined
                 }
-                disabled={isStreaming || followUpText.trim().length === 0}
+                disabled={
+                  brainstormSessionActive ? false : isStreaming || followUpText.trim().length === 0
+                }
                 onClick={handleSubmitFollowUp}
               >
                 {isMobile

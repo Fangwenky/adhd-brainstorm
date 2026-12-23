@@ -621,15 +621,15 @@ body.is-edge-linking .card > .card-quick-delete,
   cursor: auto;
 }
 
+.card.is-growing {
+  animation:
+    card-grow-in var(--grow-in) ease-out 1 backwards,
+    card-grow-pulse var(--grow-pulse) ease-out var(--grow-in) 1;
+}
+
 .card.is-pulsing,
 .doc-card.is-pulsing {
   animation: card-pulse var(--pulse) ease-out var(--pulse-count);
-}
-
-.card.is-growing {
-  animation:
-    card-grow-in var(--grow-in) ease-out 1 both,
-    card-grow-pulse var(--grow-pulse) ease-out var(--grow-in) 1;
 }
 
 .card.is-dragging {
@@ -638,6 +638,10 @@ body.is-edge-linking .card > .card-quick-delete,
     inset 0 0 0 1px var(--line-4);
   cursor: grabbing;
   z-index: 5;
+}
+
+.card.is-dragging.is-growing {
+  animation: none;
 }
 
 /* v0.5-M1 Touch Long-Press Callout Suppression */
@@ -1786,6 +1790,9 @@ body.is-edge-linking .card > .card-quick-delete,
 .hud--sys {
   right: 16px;
   bottom: 16px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
 }
 
 .hud__gear-btn {
@@ -3208,7 +3215,7 @@ body.is-edge-linking .card > .card-quick-delete,
 .reduced-motion .card.is-growing,
 [data-motion="reduced"] .card.is-growing,
 [data-reduced-motion="true"] .card.is-growing {
-  animation: card-grow-fade-only 120ms ease-out 1 both;
+  animation: card-grow-fade-only 120ms ease-out 1 backwards;
 }
 
 .reduced-motion .search-bar {
@@ -6507,15 +6514,15 @@ html[data-kb-open="true"] .search-bar.search-bar--mobile-overlay.is-open {
 }
 
 .unified-panel.is-mobile-sheet .unified-panel__tabs {
-  height: var(--sheet-tabs-h);
-  min-height: var(--sheet-tabs-h);
+  height: auto;
+  min-height: var(--hit-min);
   gap: 24px;
   padding: 0 16px;
 }
 
 .unified-panel.is-mobile-sheet .unified-panel__tab {
   font-size: 14px;
-  min-height: var(--sheet-tabs-h);
+  min-height: var(--hit-min);
 }
 
 .unified-panel.is-mobile-sheet .unified-panel__body {
@@ -7385,6 +7392,13 @@ html[data-kb-open="true"] .drawer__mobile-submit-bar {
   right: calc(var(--panel-w) + 24px);
 }
 
+@media (min-width: 768px) and (max-width: 1099px) {
+  .hud--sys.is-tablet-panel-hidden {
+    opacity: 0;
+    pointer-events: none;
+  }
+}
+
 .hud__chat-btn {
   display: inline-flex;
   align-items: center;
@@ -7436,6 +7450,9 @@ html[data-kb-open="true"] .drawer__mobile-submit-bar {
   padding: 0 16px;
   font-size: 13.5px;
   max-width: calc(100vw - 24px);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 /* Segmented [对话 | 卡片] Mode Switcher in UnifiedRightPanel Header */
@@ -7574,6 +7591,38 @@ html[data-kb-open="true"] .drawer__mobile-submit-bar {
   display: flex;
   flex-direction: column;
   border-top: 1px solid var(--line-2);
+}
+
+.brainstorm-chat.is-compact {
+  overflow: hidden;
+}
+
+.brainstorm-chat__history-banner {
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 16px;
+  border-bottom: 1px solid var(--line-2);
+  background: var(--surface-sunken);
+  color: var(--ink-2);
+  font: 400 12.5px / 1.3 var(--font-ui);
+}
+
+.brainstorm-chat__history-back-btn {
+  border: 1px solid var(--line-4);
+  border-radius: var(--r-pill);
+  padding: 3px 10px;
+  background: var(--surface-card);
+  color: var(--ink-1);
+  font: 500 12px / 1.2 var(--font-ui);
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.brainstorm-chat__history-back-btn:hover {
+  background: var(--tint-1);
 }
 
 .brainstorm-chat__stream {
@@ -7849,7 +7898,8 @@ html[data-kb-open="true"] .drawer__mobile-submit-bar {
 
 /* Chat Composer Area */
 .brainstorm-chat__composer-area {
-  flex: none;
+  flex: 0 0 auto;
+  flex-shrink: 0;
   padding: 8px 16px 12px;
   display: flex;
   flex-direction: column;
@@ -7997,6 +8047,7 @@ html[data-kb-open="true"] .drawer__mobile-submit-bar {
 }
 
 .brainstorm-chat__input-box {
+  flex-shrink: 0;
   display: flex;
   align-items: flex-end;
   gap: 8px;
@@ -8083,10 +8134,10 @@ html[data-kb-open="true"] .drawer__mobile-submit-bar {
   color: var(--ink-3);
 }
 
-/* Portaled @ Node Mention Autocomplete Picker (z-index 65 > sheet 40, pointer-events: auto) */
+/* Portaled @ Node Mention Autocomplete Picker (z-index 45 > sheet 40, below Search/Sync 55 & Settings 60) */
 .brainstorm-mention-menu {
   position: fixed;
-  z-index: 65;
+  z-index: 45;
   pointer-events: auto;
   border-radius: var(--r-ctl);
   border: 1px solid var(--line-3);
@@ -8133,8 +8184,14 @@ html[data-kb-open="true"] .drawer__mobile-submit-bar {
 /* Mobile Compact Soft-Keyboard Preview */
 .brainstorm-chat__compact-preview {
   flex: 0 1 auto;
+  min-height: 0;
+  overflow: hidden;
   padding: 6px 16px 2px;
   min-width: 0;
+}
+
+.brainstorm-chat.is-compact .brainstorm-chat__textarea {
+  max-height: 68px;
 }
 
 .brainstorm-chat__compact-text {
@@ -8158,10 +8215,15 @@ html[data-kb-open="true"] .drawer__mobile-submit-bar {
 .unified-panel.is-mobile-sheet.is-chat-compact {
   height: auto;
   max-height: calc(var(--vvh, 100dvh) * 0.45);
+  overflow: hidden;
+}
+
+.unified-panel.is-mobile-sheet.is-chat-compact.is-sheet-dragging {
+  max-height: calc(var(--vvh, 100dvh) - var(--sat, env(safe-area-inset-top, 0px)) - 8px);
 }
 
 .unified-panel.is-mobile-sheet .unified-panel__mode-btn {
-  min-height: 36px;
+  min-height: var(--hit-min);
   padding: 0 14px;
   font-size: 13.5px;
 }
@@ -8221,10 +8283,26 @@ html[data-kb-open="true"] .unified-panel.is-mobile-sheet .brainstorm-chat__compo
 .unified-panel.is-mobile-sheet .chat-receipt__action,
 .unified-panel.is-mobile-sheet .chat-receipt__more,
 .unified-panel.is-mobile-sheet .brainstorm-chat__selected-btn,
-.unified-panel.is-mobile-sheet .brainstorm-mention-menu__item {
+.unified-panel.is-mobile-sheet .brainstorm-chat__focus-btn,
+.unified-panel.is-mobile-sheet .brainstorm-chat__model-btn,
+.unified-panel.is-mobile-sheet .brainstorm-chat__model-menu .popover-menu__item,
+.unified-panel.is-mobile-sheet .chat-msg__retry-btn,
+.unified-panel.is-mobile-sheet .unified-panel__empty-card-btn,
+.unified-panel.is-mobile-sheet .brainstorm-chat__history-back-btn {
   min-height: var(--hit-min);
   display: inline-flex;
   align-items: center;
+}
+
+.unified-panel.is-mobile-sheet .chat-receipt__action,
+.unified-panel.is-mobile-sheet .chat-msg__retry-btn,
+.unified-panel.is-mobile-sheet .unified-panel__empty-card-btn {
+  min-width: var(--hit-min);
+  justify-content: center;
+}
+
+.unified-panel.is-mobile-sheet .brainstorm-chat__model-menu .popover-menu__item {
+  display: flex;
 }
 
 .unified-panel.is-mobile-sheet .brainstorm-chat__selected-bar {
@@ -8257,6 +8335,15 @@ html[data-kb-open="true"] .unified-panel.is-mobile-sheet .brainstorm-chat__compo
 }
 
 /* ----- Reduced motion: instant bottom sheet, drawer & HUD snaps (MUST remain at end of stylesheet) ----- */
+.reduced-motion .brainstorm-chat__breath-dot,
+[data-motion="reduced"] .brainstorm-chat__breath-dot,
+[data-reduced-motion="true"] .brainstorm-chat__breath-dot,
+.reduced-motion .chat-msg__cursor,
+[data-motion="reduced"] .chat-msg__cursor,
+[data-reduced-motion="true"] .chat-msg__cursor {
+  animation: none;
+}
+
 .reduced-motion .unified-panel.is-mobile-sheet,
 [data-motion="reduced"] .unified-panel.is-mobile-sheet,
 [data-reduced-motion="true"] .unified-panel.is-mobile-sheet,
@@ -8297,6 +8384,6 @@ html[data-kb-open="true"] .unified-panel.is-mobile-sheet .brainstorm-chat__compo
   }
 
   .card.is-growing {
-    animation: card-grow-fade-only 120ms ease-out 1 both;
+    animation: card-grow-fade-only 120ms ease-out 1 backwards;
   }
 }

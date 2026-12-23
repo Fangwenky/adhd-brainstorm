@@ -53,7 +53,10 @@ export interface BrainstormChatPanelProps {
   readonly failedTurnByMessageId?: Readonly<Record<string, BrainstormFailedTurnInfo>>;
   readonly selectedNode: CanvasNode | null;
   readonly pinnedFocusNodeId: string | null;
+  readonly onPinFocusNode?: (nodeId: string) => void;
   readonly onClearFocusNode: () => void;
+  readonly isViewingHistoricalThread?: boolean;
+  readonly onReturnToLatestThread?: () => void;
   readonly availableModels: readonly AvailableModelOption[];
   readonly selectedProfileId: string | null;
   readonly selectedModel: string | null;
@@ -70,10 +73,15 @@ export interface BrainstormChatPanelProps {
   readonly inert?: boolean;
   readonly nodeIdRemap?: ReadonlyMap<string, string>;
   readonly canUndoMessage: (chatMessageId: string) => boolean;
+  readonly getUndoDisabledTitle?: (chatMessageId: string) => string | undefined;
   readonly canRedoMessage: (chatMessageId: string) => boolean;
   readonly onSendMessage: (text: string, referencedNodeIds: readonly string[]) => void;
   readonly onStopStreaming: () => void;
-  readonly onRetryTurn: (userContent: string, referencedNodeIds: readonly string[]) => void;
+  readonly onRetryTurn: (
+    userContent: string,
+    referencedNodeIds: readonly string[],
+    failedMessageId?: string,
+  ) => void;
   readonly onUndoMessage: (chatMessageId: string) => void;
   readonly onRedoMessage: (chatMessageId: string) => void;
   readonly onLocateNode: (nodeId: string) => void;
@@ -106,7 +114,7 @@ interface ActiveMentionTrigger {
   readonly query: string;
 }
 
-function getNodeDisplayTitle(node: CanvasNode): string {
+export function getNodeDisplayTitle(node: CanvasNode): string {
   const trimmed = node.title.trim();
   if (trimmed.length > 0) return trimmed;
   if (node.kind === "table") return "未命名表格";
@@ -183,14 +191,18 @@ function hasReceiptChanges(
   );
 }
 
-function detectMentionTrigger(text: string, caret: number): ActiveMentionTrigger | null {
+const ASCII_EMAIL_PREFIX_RE = /[A-Za-z0-9._+-]/;
+const ASCII_WORD_CHAR_RE = /[A-Za-z0-9_]/;
+
+export function detectMentionTrigger(text: string, caret: number): ActiveMentionTrigger | null {
   const safeCaret = Math.max(0, Math.min(caret, text.length));
   const prefix = text.slice(0, safeCaret);
   const atIndex = prefix.lastIndexOf("@");
   if (atIndex < 0) return null;
   if (atIndex > 0) {
     const prevChar = prefix[atIndex - 1] ?? "";
-    if (!/\s/.test(prevChar)) {
+    // Only block `@` when preceded by ASCII email/identifier characters; allow immediate CJK/punctuation trigger
+    if (ASCII_EMAIL_PREFIX_RE.test(prevChar)) {
       return null;
     }
   }
@@ -205,12 +217,37 @@ function detectMentionTrigger(text: string, caret: number): ActiveMentionTrigger
   };
 }
 
+function findValidMentionTokenIndex(text: string, token: string, fromIndex = 0): number {
+  let cursor = fromIndex;
+  const endsWithAsciiWord =
+    token.length > 1 && ASCII_WORD_CHAR_RE.test(token[token.length - 1] ?? "");
+  while (cursor < text.length) {
+    const idx = text.indexOf(token, cursor);
+    if (idx < 0) return -1;
+    const prevChar = idx > 0 ? (text[idx - 1] ?? "") : "";
+    const afterIdx = idx + token.length;
+    const nextChar = afterIdx < text.length ? (text[afterIdx] ?? "") : "";
+    const validPrefix = idx === 0 || !ASCII_EMAIL_PREFIX_RE.test(prevChar);
+    const validSuffix =
+      !endsWithAsciiWord || nextChar.length === 0 || !ASCII_WORD_CHAR_RE.test(nextChar);
+    if (validPrefix && validSuffix) {
+      return idx;
+    }
+    cursor = idx + 1;
+  }
+  return -1;
+}
+
 function isImeComposingKeyboardEvent(
   e: ReactKeyboardEvent<HTMLTextAreaElement>,
   composingRef: MutableRefObject<boolean>,
+  lastCompositionEndAtRef: MutableRefObject<number>,
 ): boolean {
+  const recentlyEndedComposition =
+    lastCompositionEndAtRef.current > 0 && performance.now() - lastCompositionEndAtRef.current < 50;
   return Boolean(
     composingRef.current ||
+      recentlyEndedComposition ||
       e.nativeEvent.isComposing ||
       e.keyCode === 229 ||
       e.nativeEvent.keyCode === 229,
@@ -260,7 +297,7 @@ function renderUserContentWithMentions(
       readonly ref: (typeof resolvedRefs)[number];
     } | null = null;
     for (const ref of resolvedRefs) {
-      const idx = content.indexOf(ref.token, cursor);
+      const idx = findValidMentionTokenIndex(content, ref.token, cursor);
       if (idx >= 0 && (!bestMatch || idx < bestMatch.index)) {
         bestMatch = { index: idx, ref };
       }
@@ -300,7 +337,10 @@ export const BrainstormChatPanel = memo(function BrainstormChatPanel({
   failedTurnByMessageId,
   selectedNode,
   pinnedFocusNodeId,
+  onPinFocusNode,
   onClearFocusNode,
+  isViewingHistoricalThread = false,
+  onReturnToLatestThread,
   availableModels,
   selectedProfileId,
   selectedModel,
@@ -317,6 +357,7 @@ export const BrainstormChatPanel = memo(function BrainstormChatPanel({
   inert = false,
   nodeIdRemap,
   canUndoMessage,
+  getUndoDisabledTitle,
   canRedoMessage,
   onSendMessage,
   onStopStreaming,
@@ -334,11 +375,17 @@ export const BrainstormChatPanel = memo(function BrainstormChatPanel({
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const inputBoxRef = useRef<HTMLDivElement | null>(null);
+  const mentionMenuRef = useRef<HTMLDivElement | null>(null);
   const modelMenuWrapRef = useRef<HTMLDivElement | null>(null);
   const composingRef = useRef(false);
+  const lastCompositionEndAtRef = useRef<number>(0);
   const lastAutoFocusSeqRef = useRef<number>(0);
   const lastMentionCloseSignalRef = useRef<number>(mentionCloseSignal);
+  const prevDraftTextRef = useRef<string>(draftText);
   const stickyBottomRef = useRef<boolean>(true);
+  const trackedMentionsByWsRef = useRef<
+    Map<string, Array<{ readonly id: string; readonly token: string }>>
+  >(new Map());
 
   const [expandedReceipts, setExpandedReceipts] = useState<Readonly<Record<string, boolean>>>({});
   const [modelMenuOpen, setModelMenuOpen] = useState(false);
@@ -348,6 +395,7 @@ export const BrainstormChatPanel = memo(function BrainstormChatPanel({
     readonly left: number;
     readonly bottom: number;
     readonly width: number;
+    readonly maxHeight: number;
   } | null>(null);
 
   const activeNodes = useMemo(() => nodes.filter((n) => n.deletedAt === null), [nodes]);
@@ -371,8 +419,7 @@ export const BrainstormChatPanel = memo(function BrainstormChatPanel({
     return filtered.slice(0, MAX_MENTION_CANDIDATES);
   }, [activeNodes, mentionTrigger]);
 
-  const mentionMenuVisible =
-    !inert && !compactMobileMode && mentionTrigger !== null && mentionCandidates.length > 0;
+  const mentionMenuVisible = !inert && mentionTrigger !== null && mentionCandidates.length > 0;
 
   // Report mention popover state to parent (for Android back-nav Tier 1 LIFO)
   useEffect(() => {
@@ -382,13 +429,30 @@ export const BrainstormChatPanel = memo(function BrainstormChatPanel({
     };
   }, [mentionMenuVisible, onMentionOpenChange]);
 
-  // Close overlays immediately when panel becomes inert (e.g. AuthGateModal visible)
+  // Close overlays immediately when panel becomes inert (e.g. AuthGateModal visible) or workspace changes
   useEffect(() => {
     if (inert) {
       setMentionTrigger(null);
       setModelMenuOpen(false);
     }
   }, [inert]);
+
+  useEffect(() => {
+    void workspaceId;
+    setMentionTrigger(null);
+    setModelMenuOpen(false);
+  }, [workspaceId]);
+
+  // Auto-close @ mention menu when draftText changes and no longer contains the active trigger token
+  useEffect(() => {
+    if (prevDraftTextRef.current === draftText) return;
+    prevDraftTextRef.current = draftText;
+    if (!mentionTrigger) return;
+    const slice = draftText.slice(mentionTrigger.startIndex, mentionTrigger.endIndex);
+    if (slice !== `@${mentionTrigger.query}`) {
+      setMentionTrigger(null);
+    }
+  }, [draftText, mentionTrigger]);
 
   // Programmatic close trigger for @ mention menu (Android hardware back button)
   useEffect(() => {
@@ -406,31 +470,79 @@ export const BrainstormChatPanel = memo(function BrainstormChatPanel({
     });
   }, [mentionCandidates.length]);
 
-  // Measure anchor rect for portaled @ mention popover
+  // Measure anchor rect & dynamic maxHeight for portaled @ mention popover using visualViewport
   const refreshMentionAnchorRect = useCallback(() => {
     const box = inputBoxRef.current;
     if (!box || typeof window === "undefined") return;
     const rect = box.getBoundingClientRect();
-    const viewportH = window.innerHeight || 900;
-    const viewportW = window.innerWidth || 1440;
-    const width = rect.width > 0 ? Math.min(rect.width, viewportW - 24) : 340;
-    const left =
-      rect.width > 0
-        ? Math.max(12, Math.min(rect.left, viewportW - width - 12))
-        : Math.max(12, viewportW - width - 24);
-    const bottom = rect.top > 0 ? Math.max(12, viewportH - rect.top + 8) : 96;
-    setMentionAnchorRect({ left, bottom, width });
+    const vv = window.visualViewport;
+    const vvTop = vv?.offsetTop ?? 0;
+    const vvLeft = vv?.offsetLeft ?? 0;
+    const vvHeight = vv?.height ?? (window.innerHeight || 900);
+    const vvWidth = vv?.width ?? (window.innerWidth || 1440);
+    const layoutH = window.innerHeight || vvHeight;
+    const width = rect.width > 0 ? Math.min(rect.width, vvWidth - 24) : Math.min(340, vvWidth - 24);
+    const minLeft = vvLeft + 12;
+    const maxLeft = Math.max(minLeft, vvLeft + vvWidth - width - 12);
+    const left = rect.width > 0 ? Math.max(minLeft, Math.min(rect.left, maxLeft)) : maxLeft;
+    const effectiveTop = rect.top > 0 ? rect.top : vvTop + vvHeight - 88;
+    const topSafeInset = vvTop + 12;
+    const bottom = Math.max(12, layoutH - effectiveTop + 8);
+    const maxHeight = Math.max(120, Math.min(240, effectiveTop - topSafeInset));
+    setMentionAnchorRect({ left, bottom, width, maxHeight });
   }, []);
 
   useLayoutEffect(() => {
     if (!mentionMenuVisible) return;
+    void draftText;
+    void compactMobileMode;
     refreshMentionAnchorRect();
     if (typeof window === "undefined") return;
+    const vv = window.visualViewport;
     window.addEventListener("resize", refreshMentionAnchorRect);
+    vv?.addEventListener("resize", refreshMentionAnchorRect);
+    vv?.addEventListener("scroll", refreshMentionAnchorRect);
+    let ro: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== "undefined") {
+      ro = new ResizeObserver(() => {
+        refreshMentionAnchorRect();
+      });
+      if (inputBoxRef.current) ro.observe(inputBoxRef.current);
+      if (textareaRef.current) ro.observe(textareaRef.current);
+    }
     return () => {
       window.removeEventListener("resize", refreshMentionAnchorRect);
+      vv?.removeEventListener("resize", refreshMentionAnchorRect);
+      vv?.removeEventListener("scroll", refreshMentionAnchorRect);
+      ro?.disconnect();
     };
-  }, [mentionMenuVisible, refreshMentionAnchorRect]);
+  }, [compactMobileMode, draftText, mentionMenuVisible, refreshMentionAnchorRect]);
+
+  // Close @ mention menu on outside pointerdown (capture phase) or Escape (capture phase, keeping focus & panel open)
+  useEffect(() => {
+    if (!mentionMenuVisible || inert) return;
+    const onOutsidePointerDown = (e: PointerEvent) => {
+      const target = e.target;
+      if (!(target instanceof Node)) return;
+      if (mentionMenuRef.current?.contains(target) || inputBoxRef.current?.contains(target)) {
+        return;
+      }
+      setMentionTrigger(null);
+    };
+    const onEscapeKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        setMentionTrigger(null);
+      }
+    };
+    document.addEventListener("pointerdown", onOutsidePointerDown, true);
+    window.addEventListener("keydown", onEscapeKeyDown, true);
+    return () => {
+      document.removeEventListener("pointerdown", onOutsidePointerDown, true);
+      window.removeEventListener("keydown", onEscapeKeyDown, true);
+    };
+  }, [inert, mentionMenuVisible]);
 
   // Close model dropdown on outside pointerdown or Escape
   useEffect(() => {
@@ -483,8 +595,10 @@ export const BrainstormChatPanel = memo(function BrainstormChatPanel({
     const saved = savedScrollTopRef?.current.get(workspaceId);
     if (saved !== undefined) {
       el.scrollTop = saved;
+      stickyBottomRef.current = el.scrollHeight - saved - el.clientHeight <= 36;
     } else {
       el.scrollTop = el.scrollHeight;
+      stickyBottomRef.current = true;
     }
   }, [compactMobileMode, savedScrollTopRef, workspaceId]);
 
@@ -506,15 +620,15 @@ export const BrainstormChatPanel = memo(function BrainstormChatPanel({
     workspaceId,
   ]);
 
-  // Auto-resize textarea cleanly (min 1 row / 48px desktop, max 8 lines)
+  // Auto-resize textarea cleanly (clamped tightly in mobile compact keyboard mode)
   useLayoutEffect(() => {
     const el = textareaRef.current;
     if (!el || draftText.length < 0) return;
     el.style.height = "auto";
-    const maxPx = isMobile ? 120 : 196;
+    const maxPx = compactMobileMode ? 68 : isMobile ? 120 : 196;
     const nextH = Math.min(maxPx, Math.max(isMobile ? 44 : 48, el.scrollHeight));
     el.style.height = `${nextH}px`;
-  }, [draftText, isMobile]);
+  }, [compactMobileMode, draftText, isMobile]);
 
   const isStreaming = streamingState?.status === "streaming";
 
@@ -550,10 +664,21 @@ export const BrainstormChatPanel = memo(function BrainstormChatPanel({
     );
   }, [availableModels, selectedModel, selectedProfileId]);
 
+  const recordTrackedMention = useCallback(
+    (nodeId: string, token: string) => {
+      const existing = trackedMentionsByWsRef.current.get(workspaceId) ?? [];
+      if (!existing.some((entry) => entry.id === nodeId && entry.token === token)) {
+        trackedMentionsByWsRef.current.set(workspaceId, [...existing, { id: nodeId, token }]);
+      }
+    },
+    [workspaceId],
+  );
+
   const insertMentionCandidate = useCallback(
     (node: CanvasNode) => {
       const title = getNodeDisplayTitle(node);
-      const token = `@${title} `;
+      const tokenNoSpace = `@${title}`;
+      const token = `${tokenNoSpace} `;
       const el = textareaRef.current;
       let nextText: string;
       let nextCaret: number;
@@ -574,6 +699,7 @@ export const BrainstormChatPanel = memo(function BrainstormChatPanel({
         nextCaret = prefix.length + insertion.length;
       }
 
+      recordTrackedMention(node.id, tokenNoSpace);
       onDraftChange(nextText);
       if (!referencedNodeIds.includes(node.id)) {
         onReferencedNodeIdsChange([...referencedNodeIds, node.id]);
@@ -593,59 +719,108 @@ export const BrainstormChatPanel = memo(function BrainstormChatPanel({
         }
       });
     },
-    [draftText, mentionTrigger, onDraftChange, onReferencedNodeIdsChange, referencedNodeIds],
+    [
+      draftText,
+      mentionTrigger,
+      onDraftChange,
+      onReferencedNodeIdsChange,
+      recordTrackedMention,
+      referencedNodeIds,
+    ],
   );
 
   const handleQuoteSelectedNode = useCallback(() => {
     if (!selectedNode) return;
     setMentionTrigger(null);
     const title = getNodeDisplayTitle(selectedNode);
+    const tokenNoSpace = `@${title}`;
     const el = textareaRef.current;
     const caret = el ? (el.selectionStart ?? draftText.length) : draftText.length;
     const prefix = draftText.slice(0, caret);
     const suffix = draftText.slice(caret);
     const needsSpace = prefix.length > 0 && !/\s$/.test(prefix);
-    const insertion = `${needsSpace ? " " : ""}@${title} `;
+    const insertion = `${needsSpace ? " " : ""}${tokenNoSpace} `;
     const nextText = prefix + insertion + suffix;
     const nextCaret = prefix.length + insertion.length;
 
+    recordTrackedMention(selectedNode.id, tokenNoSpace);
     onDraftChange(nextText);
     if (!referencedNodeIds.includes(selectedNode.id)) {
       onReferencedNodeIdsChange([...referencedNodeIds, selectedNode.id]);
     }
-    if (el) {
-      el.focus();
-      try {
-        el.setSelectionRange(nextCaret, nextCaret);
-      } catch {
-        // Ignore in JSDOM
+    requestAnimationFrame(() => {
+      const inputEl = textareaRef.current;
+      if (inputEl) {
+        inputEl.focus();
+        try {
+          inputEl.setSelectionRange(nextCaret, nextCaret);
+        } catch {
+          // Ignore in JSDOM
+        }
       }
-    }
-  }, [draftText, onDraftChange, onReferencedNodeIdsChange, referencedNodeIds, selectedNode]);
+    });
+  }, [
+    draftText,
+    onDraftChange,
+    onReferencedNodeIdsChange,
+    recordTrackedMention,
+    referencedNodeIds,
+    selectedNode,
+  ]);
 
   const handleSubmit = useCallback(() => {
     if (inert || isStreaming) return;
     const trimmed = draftText.trim();
     if (trimmed.length === 0) return;
 
-    // Collect referenced node IDs that are either explicitly tracked or matched by @<title> in text
+    // Collect referenced node IDs via explicit token-tracked entries first (survives renames & duplicate titles,
+    // and prunes mentions whose @token was deleted from draftText), then boundary-safe typed @<title> matching.
     const finalRefs: string[] = [];
     const seen = new Set<string>();
+    const tracked = trackedMentionsByWsRef.current.get(workspaceId) ?? [];
+    const trackedTokenSet = new Set<string>();
+    const trackedIdSet = new Set<string>(tracked.map((entry) => entry.id));
+
+    for (const entry of tracked) {
+      if (findValidMentionTokenIndex(trimmed, entry.token) >= 0) {
+        trackedTokenSet.add(entry.token);
+        const resolved = resolveCurrentNodeId(entry.id, nodeIdRemap);
+        if (nodeById.has(resolved) && !seen.has(resolved)) {
+          seen.add(resolved);
+          finalRefs.push(resolved);
+        }
+      }
+    }
+
+    // Preserve externally injected referencedNodeIds (e.g. from card follow-up handoff) when still valid
     for (const id of referencedNodeIds) {
+      if (trackedIdSet.has(id)) continue;
       const resolved = resolveCurrentNodeId(id, nodeIdRemap);
-      if (nodeById.has(resolved) && !seen.has(resolved)) {
+      const node = nodeById.get(resolved);
+      if (!node || seen.has(resolved)) continue;
+      const token = `@${getNodeDisplayTitle(node)}`;
+      if (findValidMentionTokenIndex(trimmed, token) >= 0) {
+        trackedTokenSet.add(token);
         seen.add(resolved);
         finalRefs.push(resolved);
       }
     }
-    for (const node of activeNodes) {
-      const title = getNodeDisplayTitle(node);
-      if (trimmed.includes(`@${title}`) && !seen.has(node.id)) {
+
+    // Match manually typed @<title> tokens longest-first, skipping email/substring false positives & already-tracked tokens
+    const sortedByTitleLen = [...activeNodes].sort(
+      (a, b) => getNodeDisplayTitle(b).length - getNodeDisplayTitle(a).length,
+    );
+    for (const node of sortedByTitleLen) {
+      const token = `@${getNodeDisplayTitle(node)}`;
+      if (trackedTokenSet.has(token) || seen.has(node.id)) continue;
+      if (findValidMentionTokenIndex(trimmed, token) >= 0) {
+        trackedTokenSet.add(token);
         seen.add(node.id);
         finalRefs.push(node.id);
       }
     }
 
+    trackedMentionsByWsRef.current.delete(workspaceId);
     setMentionTrigger(null);
     stickyBottomRef.current = true;
     onSendMessage(trimmed, finalRefs);
@@ -670,22 +845,42 @@ export const BrainstormChatPanel = memo(function BrainstormChatPanel({
     onReferencedNodeIdsChange,
     onSendMessage,
     referencedNodeIds,
+    workspaceId,
   ]);
 
   const handleInputChange = useCallback(
     (nextValue: string, selectionStart: number | null) => {
       onDraftChange(nextValue);
+      const tracked = trackedMentionsByWsRef.current.get(workspaceId);
+      if (tracked && tracked.length > 0) {
+        const surviving = tracked.filter((entry) => nextValue.includes(entry.token));
+        if (surviving.length !== tracked.length) {
+          if (surviving.length > 0) {
+            trackedMentionsByWsRef.current.set(workspaceId, surviving);
+          } else {
+            trackedMentionsByWsRef.current.delete(workspaceId);
+          }
+          const removedIds = new Set(
+            tracked
+              .filter((entry) => !surviving.some((s) => s.id === entry.id))
+              .map((entry) => entry.id),
+          );
+          if (removedIds.size > 0) {
+            onReferencedNodeIdsChange(referencedNodeIds.filter((id) => !removedIds.has(id)));
+          }
+        }
+      }
       const trigger = detectMentionTrigger(nextValue, selectionStart ?? nextValue.length);
       setMentionTrigger(trigger);
       setMentionActiveIdx(0);
     },
-    [onDraftChange],
+    [onDraftChange, onReferencedNodeIdsChange, referencedNodeIds, workspaceId],
   );
 
   const handleKeyDown = useCallback(
     (e: ReactKeyboardEvent<HTMLTextAreaElement>) => {
-      // Strict IME composition guard (Designer §2.3 & §9 item 12): NEVER send during composition!
-      if (isImeComposingKeyboardEvent(e, composingRef)) {
+      // Strict IME composition guard (Designer §2.3 & §9 item 12 + Safari/WebKit <50ms compositionend guard)
+      if (isImeComposingKeyboardEvent(e, composingRef, lastCompositionEndAtRef)) {
         return;
       }
 
@@ -873,6 +1068,11 @@ export const BrainstormChatPanel = memo(function BrainstormChatPanel({
                 className="chat-receipt__action"
                 data-receipt-undo={messageId}
                 disabled={!canUndo}
+                title={
+                  !canUndo
+                    ? (getUndoDisabledTitle?.(messageId) ?? "仅支持撤回本次会话内的操作")
+                    : undefined
+                }
                 onClick={() => onUndoMessage(messageId)}
               >
                 撤回本轮
@@ -886,6 +1086,7 @@ export const BrainstormChatPanel = memo(function BrainstormChatPanel({
       canRedoMessage,
       canUndoMessage,
       expandedReceipts,
+      getUndoDisabledTitle,
       isStreaming,
       nodeById,
       nodeIdRemap,
@@ -929,6 +1130,21 @@ export const BrainstormChatPanel = memo(function BrainstormChatPanel({
       data-brainstorm-chat="true"
       data-chat-compact={compactMobileMode ? "true" : "false"}
     >
+      {/* Historical Thread Banner (auto-switches to latest when sending a new message) */}
+      {isViewingHistoricalThread && onReturnToLatestThread && !compactMobileMode ? (
+        <div className="brainstorm-chat__history-banner" data-chat-history-banner="true">
+          <span>正在查看历史对话</span>
+          <button
+            type="button"
+            className="brainstorm-chat__history-back-btn"
+            data-chat-return-latest-btn="true"
+            onClick={onReturnToLatestThread}
+          >
+            切回最新对话
+          </button>
+        </div>
+      ) : null}
+
       {/* Mobile Compact Soft-Keyboard Preview (<= 3 lines latest reply or streaming status) */}
       {compactMobileMode ? (
         <div className="brainstorm-chat__compact-preview" data-chat-compact-preview="true">
@@ -949,7 +1165,7 @@ export const BrainstormChatPanel = memo(function BrainstormChatPanel({
         /* Full Scrollable Message Stream */
         <div
           ref={scrollRef}
-          className="brainstorm-chat__stream sheet__body"
+          className="brainstorm-chat__stream brainstorm-chat__messages sheet__body"
           data-panel-scroll-body="true"
           data-chat-scroll-body="true"
           onPointerDown={onBodyPointerDown}
@@ -1011,14 +1227,27 @@ export const BrainstormChatPanel = memo(function BrainstormChatPanel({
 
                 {failedInfo ? (
                   <div className="chat-msg__error-row" data-chat-error-row={msg.id}>
-                    <span>生成中断</span>
+                    <span>
+                      {failedInfo.errorMessage?.trim()
+                        ? `生成中断 · ${
+                            failedInfo.errorMessage.trim().length > 48
+                              ? `${failedInfo.errorMessage.trim().slice(0, 47)}…`
+                              : failedInfo.errorMessage.trim()
+                          }`
+                        : "生成中断"}
+                    </span>
                     <span aria-hidden="true">·</span>
                     <button
                       type="button"
                       className="chat-msg__retry-btn"
                       data-chat-retry-btn={msg.id}
+                      disabled={isStreaming}
                       onClick={() =>
-                        onRetryTurn(failedInfo.userContent, failedInfo.referencedNodeIds)
+                        onRetryTurn(
+                          failedInfo.userContent,
+                          failedInfo.referencedNodeIds,
+                          failedInfo.assistantMessageId,
+                        )
                       }
                     >
                       重试
@@ -1110,12 +1339,26 @@ export const BrainstormChatPanel = memo(function BrainstormChatPanel({
                   <span aria-hidden="true">·</span>
                   <button
                     type="button"
-                    className="brainstorm-chat__focus-btn"
+                    className={`brainstorm-chat__focus-btn ${pinnedFocusNodeId === effectiveFocusNode.id ? "is-pinned" : ""}`.trim()}
                     data-chat-focus-btn="true"
-                    title={pinnedFocusNodeId ? "点击清除聚焦" : "当前聚焦节点"}
-                    onClick={onClearFocusNode}
+                    data-focus-pinned={
+                      pinnedFocusNodeId === effectiveFocusNode.id ? "true" : "false"
+                    }
+                    title={
+                      pinnedFocusNodeId || selectedNode ? "点击清除聚焦" : "点击固定聚焦该节点"
+                    }
+                    onClick={() => {
+                      if (pinnedFocusNodeId || selectedNode) {
+                        onClearFocusNode();
+                      } else if (onPinFocusNode) {
+                        onPinFocusNode(effectiveFocusNode.id);
+                      } else {
+                        onClearFocusNode();
+                      }
+                    }}
                   >
-                    聚焦 {getNodeDisplayTitle(effectiveFocusNode)}
+                    {pinnedFocusNodeId === effectiveFocusNode.id ? "已聚焦" : "聚焦"}{" "}
+                    {getNodeDisplayTitle(effectiveFocusNode)}
                   </button>
                 </>
               ) : null}
@@ -1239,9 +1482,28 @@ export const BrainstormChatPanel = memo(function BrainstormChatPanel({
             }}
             onCompositionEnd={() => {
               composingRef.current = false;
+              lastCompositionEndAtRef.current = performance.now();
             }}
             onChange={(e) => handleInputChange(e.target.value, e.target.selectionStart)}
             onClick={(e) => {
+              const target = e.currentTarget;
+              const trigger = detectMentionTrigger(
+                target.value,
+                target.selectionStart ?? target.value.length,
+              );
+              setMentionTrigger(trigger);
+            }}
+            onKeyUp={(e) => {
+              if (
+                mentionMenuVisible &&
+                (e.key === "ArrowDown" ||
+                  e.key === "ArrowUp" ||
+                  e.key === "Enter" ||
+                  e.key === "Tab" ||
+                  e.key === "Escape")
+              ) {
+                return;
+              }
               const target = e.currentTarget;
               const trigger = detectMentionTrigger(
                 target.value,
@@ -1301,6 +1563,7 @@ export const BrainstormChatPanel = memo(function BrainstormChatPanel({
         ? (() => {
             const menuNode = (
               <div
+                ref={mentionMenuRef}
                 className="brainstorm-mention-menu"
                 role="listbox"
                 aria-label="引用画布节点"
@@ -1310,6 +1573,7 @@ export const BrainstormChatPanel = memo(function BrainstormChatPanel({
                   left: `${mentionAnchorRect.left}px`,
                   bottom: `${mentionAnchorRect.bottom}px`,
                   width: `${mentionAnchorRect.width}px`,
+                  maxHeight: `${mentionAnchorRect.maxHeight}px`,
                 }}
                 onPointerDown={(e) => {
                   e.preventDefault();

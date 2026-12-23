@@ -115,7 +115,7 @@ export function countActiveBackLayers(state: BackNavLayerState): number {
 
 /**
  * Exact 6-tier LIFO priority resolver for Android hardware/gesture back button (Designer §6.3):
- * 1. Top overlays: MobileActionSheet (z65) / SettingsModal (z60) / SearchBar (z55) / SyncPopover (z55) / AuthGateModal dialog / DockMenu
+ * 1. Top overlays: MobileActionSheet (z65) / SettingsModal (z60) / SearchBar (z55) / SyncPopover (z55) / AuthGateModal dialog / ChatMention (z45) / DockMenu
  * 2. Transient modes: connectingFromNodeId / longPressActionTarget / activeSelection / selected touch edge
  * 3. Active editing: atlasEditSheet / detailEditing / canvasEditingNodeId / editingAtlasSummaryId / draftWorkspace
  * 4. Panels / sidebars: LeftGroupSidebar (z48) before UnifiedRightPanel (z40)
@@ -123,12 +123,12 @@ export function countActiveBackLayers(state: BackNavLayerState): number {
  * 6. Atlas root (depth 0) -> returns `null` (let OS exit/background naturally)
  */
 export function resolveTopBackLayer(state: BackNavLayerState): BackNavAction | null {
-  if (state.chatMentionOpen) return "close_chat_mention";
   if (state.mobileActionSheetOpen) return "close_mobile_action_sheet";
   if (state.settingsOpen) return "close_settings";
   if (state.searchOpen) return "close_search";
   if (state.syncPopoverOpen) return "close_sync_popover";
   if (state.authGateDialogOpen) return "close_auth_gate";
+  if (state.chatMentionOpen) return "close_chat_mention";
   if (state.dockMenuOpen) return "close_dock_menu";
 
   if (state.connectingActive) return "cancel_connect";
