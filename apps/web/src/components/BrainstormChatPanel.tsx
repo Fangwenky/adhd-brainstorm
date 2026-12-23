@@ -104,6 +104,7 @@ export interface BrainstormChatPanelProps {
   readonly onReferencedNodeIdsChange: (ids: readonly string[]) => void;
   readonly savedScrollTopRef?: MutableRefObject<Map<string, number>>;
   readonly autoFocusSeq?: number;
+  readonly onConsumeAutoFocusSeq?: (seq: number) => void;
   readonly isMobile: boolean;
   readonly compactMobileMode: boolean;
   readonly inert?: boolean;
@@ -765,6 +766,7 @@ export const BrainstormChatPanel = memo(function BrainstormChatPanel({
   onReferencedNodeIdsChange,
   savedScrollTopRef,
   autoFocusSeq = 0,
+  onConsumeAutoFocusSeq,
   isMobile,
   compactMobileMode,
   inert = false,
@@ -1336,7 +1338,11 @@ export const BrainstormChatPanel = memo(function BrainstormChatPanel({
 
   // Auto-focus textarea when opening chat or entering new workspace
   useEffect(() => {
-    if (inert || autoFocusSeq === 0 || autoFocusSeq === lastAutoFocusSeqRef.current) {
+    if (autoFocusSeq === 0) {
+      lastAutoFocusSeqRef.current = 0;
+      return;
+    }
+    if (inert || autoFocusSeq === lastAutoFocusSeqRef.current) {
       return;
     }
     lastAutoFocusSeqRef.current = autoFocusSeq;
@@ -1350,7 +1356,8 @@ export const BrainstormChatPanel = memo(function BrainstormChatPanel({
         // Ignore selection errors in non-interactive test environments
       }
     }
-  }, [autoFocusSeq, inert]);
+    onConsumeAutoFocusSeq?.(autoFocusSeq);
+  }, [autoFocusSeq, inert, onConsumeAutoFocusSeq]);
 
   // Restore saved scrollTop when returning to chat view (e.g. ‹ 对话)
   useLayoutEffect(() => {

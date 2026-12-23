@@ -1317,6 +1317,23 @@ export function SpatialApp({
   const brainstormSessionActiveByWsRef = useRef<Record<string, boolean>>({});
   brainstormSessionActiveByWsRef.current = brainstormSessionActiveByWs;
   const [chatAutoFocusSeq, setChatAutoFocusSeq] = useState<number>(0);
+  const chatAutoFocusSeqRef = useRef<number>(0);
+  const chatAutoFocusTargetWsIdRef = useRef<string | null>(null);
+  const requestChatAutoFocus = useCallback((targetWsId: string | null) => {
+    chatAutoFocusSeqRef.current += 1;
+    chatAutoFocusTargetWsIdRef.current = targetWsId;
+    setChatAutoFocusSeq(chatAutoFocusSeqRef.current);
+  }, []);
+  const clearChatAutoFocus = useCallback(() => {
+    chatAutoFocusTargetWsIdRef.current = null;
+    setChatAutoFocusSeq(0);
+  }, []);
+  const handleConsumeChatAutoFocusSeq = useCallback((consumedSeq: number) => {
+    if (chatAutoFocusSeqRef.current === consumedSeq) {
+      chatAutoFocusTargetWsIdRef.current = null;
+    }
+    setChatAutoFocusSeq((cur) => (cur === consumedSeq ? 0 : cur));
+  }, []);
   const chatScrollTopRef = useRef<Map<string, number>>(new Map());
   const [chatMentionOpen, setChatMentionOpen] = useState<boolean>(false);
   const [chatMentionCloseSignal, setChatMentionCloseSignal] = useState<number>(0);
@@ -2386,6 +2403,7 @@ export function SpatialApp({
     setChatContextPopoverOpen(false);
     setPreviewTargetNodeIds((prev) => (prev.size === 0 ? prev : new Set()));
     setChatJumpRequest(null);
+    clearChatAutoFocus();
     setOffscreenChangePill(null);
     if (offscreenPillTimerRef.current !== null) {
       clearTimeout(offscreenPillTimerRef.current);
@@ -2438,6 +2456,7 @@ export function SpatialApp({
     cancelAllTouches,
     cancelAtlasPendingClick,
     cleanupOrPromoteTransientNode,
+    clearChatAutoFocus,
     clearHoveredEdgeOverlay,
     clearLongPressActionTarget,
     clearTouchConnectMode,
@@ -3205,6 +3224,7 @@ export function SpatialApp({
     setChatContextPopoverOpen(false);
     setPreviewTargetNodeIds(new Set());
     setChatJumpRequest(null);
+    clearChatAutoFocus();
     setChipTriggeredUserMsgIds(new Set());
     clearStoredChipTriggeredMsgIds();
     turnIdByChatMessageIdRef.current.clear();
@@ -3270,6 +3290,7 @@ export function SpatialApp({
     cancelActiveEdgeLink,
     cancelAllTouches,
     cancelAtlasPendingClick,
+    clearChatAutoFocus,
     clearHoveredEdgeOverlay,
     clearLongPressActionTarget,
     clearTouchConnectMode,
@@ -6434,7 +6455,7 @@ export function SpatialApp({
         savedWorkspacePanelStateRef.current.set(wsId, { open: true, mode: "chat", nodeId: null });
         persistWorkspacePanelStates(savedWorkspacePanelStateRef.current);
         setBrainstormSessionActiveByWs((prev) => (prev[wsId] ? prev : { ...prev, [wsId]: true }));
-        setChatAutoFocusSeq((seq) => seq + 1);
+        requestChatAutoFocus(wsId);
         if (isMobileViewportRef.current) {
           mobileSheetSnapRef.current = "half";
           setMobileSheetSnap("half");
@@ -6461,7 +6482,7 @@ export function SpatialApp({
             setBrainstormSessionActiveByWs((prev) =>
               prev[wsId] ? prev : { ...prev, [wsId]: true },
             );
-            setChatAutoFocusSeq((seq) => seq + 1);
+            requestChatAutoFocus(wsId);
             if (isMobileViewportRef.current) {
               mobileSheetSnapRef.current = "half";
               setMobileSheetSnap("half");
@@ -6476,13 +6497,16 @@ export function SpatialApp({
             };
             rightPanelRef.current = restored;
             setRightPanel(restored);
+            clearChatAutoFocus();
           } else {
             rightPanelRef.current = CLOSED_RIGHT_PANEL;
             setRightPanel(CLOSED_RIGHT_PANEL);
+            clearChatAutoFocus();
           }
         } else {
           rightPanelRef.current = CLOSED_RIGHT_PANEL;
           setRightPanel(CLOSED_RIGHT_PANEL);
+          clearChatAutoFocus();
         }
       }
       void reloadWorkspaceChatMessagesRef.current?.(wsId);
@@ -6542,6 +6566,7 @@ export function SpatialApp({
       cancelAtlasPendingClick,
       cleanupOrPromoteTransientNode,
       clearActiveSelection,
+      clearChatAutoFocus,
       clearHoveredEdgeOverlay,
       clearLongPressActionTarget,
       clearTouchConnectMode,
@@ -6549,6 +6574,7 @@ export function SpatialApp({
       flushActiveNodeEditor,
       handleHoverGroup,
       hideUndoToast,
+      requestChatAutoFocus,
       startDemoStreamsForWorkspace,
       syncFrozenCards,
       syncVisibleNodeIds,
@@ -6592,6 +6618,7 @@ export function SpatialApp({
     setChatContextPopoverOpen(false);
     setPreviewTargetNodeIds((prev) => (prev.size === 0 ? prev : new Set()));
     setChatJumpRequest(null);
+    clearChatAutoFocus();
     setLossyConversionNodeId(null);
     hoveredCardIdsRef.current.clear();
     focusedCardIdsRef.current.clear();
@@ -6635,6 +6662,7 @@ export function SpatialApp({
     cancelAllTouches,
     cleanupOrPromoteTransientNode,
     clearActiveSelection,
+    clearChatAutoFocus,
     clearHoveredEdgeOverlay,
     clearLongPressActionTarget,
     clearTouchConnectMode,
@@ -9524,6 +9552,7 @@ export function SpatialApp({
     setChatContextPopoverOpen(false);
     setPreviewTargetNodeIds((prev) => (prev.size === 0 ? prev : new Set()));
     setChatJumpRequest(null);
+    clearChatAutoFocus();
     if (prevId && activeSelectionRef.current?.sourceNodeId === prevId) {
       window.getSelection()?.removeAllRanges();
       clearActiveSelection(performance.now());
@@ -9535,7 +9564,7 @@ export function SpatialApp({
     ) {
       cleanupOrPromoteTransientNode(activeWorkspaceIdRef.current);
     }
-  }, [cleanupOrPromoteTransientNode, clearActiveSelection]);
+  }, [cleanupOrPromoteTransientNode, clearActiveSelection, clearChatAutoFocus]);
   closeRightPanelRef.current = closeRightPanel;
 
   /**
@@ -9725,6 +9754,7 @@ export function SpatialApp({
       }
       setLossyConversionNodeId(null);
       setChatJumpRequest(null);
+      clearChatAutoFocus();
       selectedNodeIdRef.current = nodeId;
       setSelectedNodeId(nodeId);
       if (!isMobileViewportRef.current || nextSnap === "half") {
@@ -9734,6 +9764,7 @@ export function SpatialApp({
     [
       cleanupOrPromoteTransientNode,
       clearActiveSelection,
+      clearChatAutoFocus,
       exitEditingNode,
       flyCameraToCardLeftOfPanel,
     ],
@@ -9844,10 +9875,17 @@ export function SpatialApp({
       };
       rightPanelRef.current = nextState;
       setRightPanel(nextState);
+      clearChatAutoFocus();
       selectedNodeIdRef.current = nodeId;
       setSelectedNodeId(nodeId);
     },
-    [clearActiveSelection, exitEditingNode, flushActiveNodeEditor, syncFrozenCards],
+    [
+      clearActiveSelection,
+      clearChatAutoFocus,
+      exitEditingNode,
+      flushActiveNodeEditor,
+      syncFrozenCards,
+    ],
   );
 
   const enterEditingNode = useCallback(
@@ -9923,6 +9961,7 @@ export function SpatialApp({
       setCanvasEditingNodeId(nodeId);
       setLossyConversionNodeId(null);
       setChatJumpRequest(null);
+      clearChatAutoFocus();
       selectedNodeIdRef.current = nodeId;
       setSelectedNodeId(nodeId);
       syncFrozenCards(performance.now());
@@ -9937,6 +9976,7 @@ export function SpatialApp({
     },
     [
       cleanupOrPromoteTransientNode,
+      clearChatAutoFocus,
       exitEditingNode,
       flyCameraToCardLeftOfPanel,
       handleChangeDetailEditing,
@@ -14471,6 +14511,7 @@ export function SpatialApp({
     setChatContextPopoverOpen(false);
     setPreviewTargetNodeIds(new Set());
     setChatJumpRequest(null);
+    clearChatAutoFocus();
     setChipTriggeredUserMsgIds(new Set());
     clearStoredChipTriggeredMsgIds();
     turnIdByChatMessageIdRef.current.clear();
@@ -14557,6 +14598,7 @@ export function SpatialApp({
     cancelActiveEdgeLink,
     cancelAtlasPendingClick,
     clearActiveSelection,
+    clearChatAutoFocus,
     clearHoveredEdgeOverlay,
     clearPreviousAiVersion,
     clearUndoStack,
@@ -15346,6 +15388,7 @@ export function SpatialApp({
         clearActiveSelection(performance.now());
         activeWorkspaceIdRef.current = hit.workspaceId;
         setActiveWorkspaceId(hit.workspaceId);
+        clearChatAutoFocus();
 
         const targetRemembered = savedWorkspacePanelStateRef.current.get(hit.workspaceId);
         const targetBundleNodes = workspaceContentRef.current[hit.workspaceId]?.nodes ?? [];
@@ -15405,6 +15448,7 @@ export function SpatialApp({
       cancelAtlasPendingClick,
       cleanupOrPromoteTransientNode,
       clearActiveSelection,
+      clearChatAutoFocus,
       clearHoveredEdgeOverlay,
       enterWorkspace,
       exitEditingNode,
@@ -16832,11 +16876,13 @@ export function SpatialApp({
         prevMap[wsId] ? prevMap : { ...prevMap, [wsId]: true },
       );
       if (options?.autoFocus !== false) {
-        setChatAutoFocusSeq((seq) => seq + 1);
+        requestChatAutoFocus(wsId);
+      } else {
+        clearChatAutoFocus();
       }
       void reloadWorkspaceChatMessages(wsId);
     },
-    [reloadWorkspaceChatMessages],
+    [clearChatAutoFocus, reloadWorkspaceChatMessages, requestChatAutoFocus],
   );
 
   const handleChangeRightPanelMode = useCallback(
@@ -16868,11 +16914,13 @@ export function SpatialApp({
         setBrainstormSessionActiveByWs((prevMap) =>
           prevMap[wsId] ? prevMap : { ...prevMap, [wsId]: true },
         );
-        setChatAutoFocusSeq((seq) => seq + 1);
+        requestChatAutoFocus(wsId);
         void reloadWorkspaceChatMessages(wsId);
+      } else {
+        clearChatAutoFocus();
       }
     },
-    [reloadWorkspaceChatMessages],
+    [clearChatAutoFocus, reloadWorkspaceChatMessages, requestChatAutoFocus],
   );
 
   // Thread segmentation for "新对话" & "历史对话" (preserves graph & stored chat_messages losslessly)
@@ -17062,13 +17110,16 @@ export function SpatialApp({
     });
   }, []);
 
-  // Clear hover preview & jump request immediately when switching workspace
+  // Clear hover preview, jump request & stale auto-focus immediately when switching workspace
   useEffect(() => {
     void activeWorkspaceId;
     setPreviewTargetNodeIds((prev) => (prev.size === 0 ? prev : new Set()));
     setChatJumpRequest(null);
     setChatContextPopoverOpen(false);
-  }, [activeWorkspaceId]);
+    if (chatAutoFocusTargetWsIdRef.current !== activeWorkspaceId) {
+      clearChatAutoFocus();
+    }
+  }, [activeWorkspaceId, clearChatAutoFocus]);
 
   const handleExecuteBrainstormNextAction = useCallback(
     (
@@ -17391,7 +17442,7 @@ export function SpatialApp({
     // R3 P1-3: Deduplicate rapid "New Chat" clicks while the same streaming turn is still aborting!
     if (activeTurnId && pendingNewChatCutoffByWsRef.current.get(wsId)?.turnId === activeTurnId) {
       setActiveChatThreadIdxByWorkspace((prev) => ({ ...prev, [wsId]: existingCutoffs.length }));
-      setChatAutoFocusSeq((seq) => seq + 1);
+      requestChatAutoFocus(wsId);
       return;
     }
 
@@ -17400,7 +17451,7 @@ export function SpatialApp({
       setActiveChatThreadIdxByWorkspace((prev) => ({ ...prev, [wsId]: existingCutoffs.length }));
       setChatDraftByWorkspace((prev) => ({ ...prev, [wsId]: "" }));
       setChatReferencedIdsByWorkspace((prev) => ({ ...prev, [wsId]: [] }));
-      setChatAutoFocusSeq((seq) => seq + 1);
+      requestChatAutoFocus(wsId);
       return;
     }
 
@@ -17426,8 +17477,8 @@ export function SpatialApp({
     setActiveChatThreadIdxByWorkspace((prev) => ({ ...prev, [wsId]: nextCutoffs.length }));
     setChatDraftByWorkspace((prev) => ({ ...prev, [wsId]: "" }));
     setChatReferencedIdsByWorkspace((prev) => ({ ...prev, [wsId]: [] }));
-    setChatAutoFocusSeq((seq) => seq + 1);
-  }, [liveBrainstormByWorkspace]);
+    requestChatAutoFocus(wsId);
+  }, [liveBrainstormByWorkspace, requestChatAutoFocus]);
 
   const handleSelectChatThread = useCallback((threadId: string) => {
     const wsId = activeWorkspaceIdRef.current;
@@ -18839,6 +18890,7 @@ export function SpatialApp({
                   })),
                 savedScrollTopRef: chatScrollTopRef,
                 autoFocusSeq: chatAutoFocusSeq,
+                onConsumeAutoFocusSeq: handleConsumeChatAutoFocusSeq,
                 nodeIdRemap: brainstormNodeIdRemapByWs[activeWorkspaceId],
                 canUndoMessage: canUndoChatMessage,
                 getUndoDisabledTitle,

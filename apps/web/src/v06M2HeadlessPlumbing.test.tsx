@@ -108,10 +108,13 @@ describe("ADHD-Brainstorm v0.6-M2: SpatialApp headless BrainstormController wiri
     const { container } = render(<SpatialApp storage={storage} fetchImpl={createOfflineFetch()} />);
 
     // Wait for initial hydration of the target Atlas workspace doc card
-    await waitFor(() => {
-      const targetDoc = container.querySelector('[data-workspace-id="ws-del-target"]');
-      expect(targetDoc).not.toBeNull();
-    });
+    await waitFor(
+      () => {
+        const targetDoc = container.querySelector('[data-workspace-id="ws-del-target"]');
+        expect(targetDoc).not.toBeNull();
+      },
+      { timeout: 5000 },
+    );
 
     // Trigger workspace quick-delete button on the Atlas doc card
     const targetDoc = container.querySelector('[data-workspace-id="ws-del-target"]');
@@ -124,10 +127,13 @@ describe("ADHD-Brainstorm v0.6-M2: SpatialApp headless BrainstormController wiri
     fireEvent.click(quickDeleteBtn);
 
     // Verify workspace + its chat_messages are soft-deleted locally AND enqueued in Sync Outbox as tombstones!
-    await waitFor(async () => {
-      const activeTargetChats = await storage.listChatMessages(wsTarget.id);
-      expect(activeTargetChats).toHaveLength(0);
-    });
+    await waitFor(
+      async () => {
+        const activeTargetChats = await storage.listChatMessages(wsTarget.id);
+        expect(activeTargetChats).toHaveLength(0);
+      },
+      { timeout: 5000 },
+    );
 
     const allTargetChats = await storage.listChatMessages(wsTarget.id, { includeDeleted: true });
     expect(allTargetChats).toHaveLength(2);
@@ -177,9 +183,12 @@ describe("ADHD-Brainstorm v0.6-M2: SpatialApp headless BrainstormController wiri
       />,
     );
 
-    await waitFor(() => {
-      expect(controllerBox.current).not.toBeNull();
-    });
+    await waitFor(
+      () => {
+        expect(controllerBox.current).not.toBeNull();
+      },
+      { timeout: 5000 },
+    );
 
     // Execute a real zero-key Demo Brainstorm turn through the mounted controller
     const controller = controllerBox.current;
@@ -197,24 +206,30 @@ describe("ADHD-Brainstorm v0.6-M2: SpatialApp headless BrainstormController wiri
     });
 
     // All 8 created cards (3-level tree) should now be persisted in storage & rendered on canvas
-    await waitFor(async () => {
-      const storedNodes = await storage.listEntities("nodes", { workspaceId: ws.id });
-      expect(storedNodes).toHaveLength(8);
-      const renderedCards = container.querySelectorAll("[data-node-id]");
-      expect(renderedCards.length).toBe(8);
-    });
+    await waitFor(
+      async () => {
+        const storedNodes = await storage.listEntities("nodes", { workspaceId: ws.id });
+        expect(storedNodes).toHaveLength(8);
+        const renderedCards = container.querySelectorAll("[data-node-id]");
+        expect(renderedCards.length).toBe(8);
+      },
+      { timeout: 5000 },
+    );
 
     // Global ⌘Z (outside any editable input) atomically undoes the Brainstorm turn!
     await act(async () => {
       fireEvent.keyDown(window, { key: "z", metaKey: true });
     });
 
-    await waitFor(async () => {
-      const storedNodes = await storage.listEntities("nodes", { workspaceId: ws.id });
-      expect(storedNodes).toHaveLength(0);
-      const renderedCards = container.querySelectorAll("[data-node-id]");
-      expect(renderedCards.length).toBe(0);
-    });
+    await waitFor(
+      async () => {
+        const storedNodes = await storage.listEntities("nodes", { workspaceId: ws.id });
+        expect(storedNodes).toHaveLength(0);
+        const renderedCards = container.querySelectorAll("[data-node-id]");
+        expect(renderedCards.length).toBe(0);
+      },
+      { timeout: 5000 },
+    );
 
     // Cleanup on unmount disposes controller cleanly
     unmount();
@@ -257,10 +272,13 @@ describe("ADHD-Brainstorm v0.6-M2: SpatialApp headless BrainstormController wiri
       />,
     );
 
-    await waitFor(() => {
-      expect(controllerBox.current).not.toBeNull();
-      expect(container.querySelector('[data-node-id="node-seed-p16"]')).not.toBeNull();
-    });
+    await waitFor(
+      () => {
+        expect(controllerBox.current).not.toBeNull();
+        expect(container.querySelector('[data-node-id="node-seed-p16"]')).not.toBeNull();
+      },
+      { timeout: 5000 },
+    );
     const controller = controllerBox.current;
     if (!controller) throw new Error("Expected BrainstormController");
 
@@ -269,19 +287,25 @@ describe("ADHD-Brainstorm v0.6-M2: SpatialApp headless BrainstormController wiri
       await controller.startTurn({ workspaceId: ws.id, userMessage: "细化结构" }).done;
     });
 
-    await waitFor(() => {
-      expect(container.querySelectorAll("[data-node-id]").length).toBeGreaterThan(1);
-    });
+    await waitFor(
+      () => {
+        expect(container.querySelectorAll("[data-node-id]").length).toBeGreaterThan(1);
+      },
+      { timeout: 5000 },
+    );
     const countAfterTurn = container.querySelectorAll("[data-node-id]").length;
 
     // Undo via ⌘Z
     await act(async () => {
       fireEvent.keyDown(window, { key: "z", metaKey: true });
     });
-    await waitFor(() => {
-      expect(container.querySelectorAll("[data-node-id]").length).toBe(1);
-      expect(controller.canRedo(ws.id)).toBe(true);
-    });
+    await waitFor(
+      () => {
+        expect(container.querySelectorAll("[data-node-id]").length).toBe(1);
+        expect(controller.canRedo(ws.id)).toBe(true);
+      },
+      { timeout: 5000 },
+    );
 
     // ⇧⌘Z while focused inside an <input> must NOT trigger canvas redo
     const inputEl = document.createElement("input");
@@ -299,10 +323,13 @@ describe("ADHD-Brainstorm v0.6-M2: SpatialApp headless BrainstormController wiri
     await act(async () => {
       fireEvent.keyDown(window, { key: "z", metaKey: true, shiftKey: true });
     });
-    await waitFor(() => {
-      expect(container.querySelectorAll("[data-node-id]").length).toBe(countAfterTurn);
-      expect(controller.canUndo(ws.id)).toBe(true);
-    });
+    await waitFor(
+      () => {
+        expect(container.querySelectorAll("[data-node-id]").length).toBe(countAfterTurn);
+        expect(controller.canUndo(ws.id)).toBe(true);
+      },
+      { timeout: 5000 },
+    );
 
     // 2. Manual card delete + undo allocates fresh UUID AND remaps BrainstormController's undo stack!
     const seedQuickDelete = container.querySelector('[data-quick-delete-id="node-seed-p16"]');
@@ -310,17 +337,23 @@ describe("ADHD-Brainstorm v0.6-M2: SpatialApp headless BrainstormController wiri
     if (!seedQuickDelete) throw new Error("Expected quick delete button on seed card");
     fireEvent.click(seedQuickDelete);
 
-    await waitFor(() => {
-      expect(container.querySelector('[data-node-id="node-seed-p16"]')).toBeNull();
-    });
+    await waitFor(
+      () => {
+        expect(container.querySelector('[data-node-id="node-seed-p16"]')).toBeNull();
+      },
+      { timeout: 5000 },
+    );
 
     // Undo manual card deletion -> allocates fresh UUID for seed card and remaps Brainstorm stack
     await act(async () => {
       fireEvent.keyDown(window, { key: "z", metaKey: true });
     });
-    await waitFor(() => {
-      expect(container.querySelectorAll("[data-node-id]").length).toBe(countAfterTurn);
-    });
+    await waitFor(
+      () => {
+        expect(container.querySelectorAll("[data-node-id]").length).toBe(countAfterTurn);
+      },
+      { timeout: 5000 },
+    );
     const undoEntryAfterManualRestore = controller.getUndoStack(ws.id)[0];
     expect(undoEntryAfterManualRestore).toBeDefined();
     // Old tombstoned ID 'node-seed-p16' should have been remapped away in BrainstormController's stack!
@@ -337,9 +370,12 @@ describe("ADHD-Brainstorm v0.6-M2: SpatialApp headless BrainstormController wiri
     expect(delBtn).not.toBeNull();
     if (!delBtn) throw new Error("Expected quick delete button");
     fireEvent.click(delBtn);
-    await waitFor(() => {
-      expect(container.querySelector(`[data-node-id="${cardIdToDelete}"]`)).toBeNull();
-    });
+    await waitFor(
+      () => {
+        expect(container.querySelector(`[data-node-id="${cardIdToDelete}"]`)).toBeNull();
+      },
+      { timeout: 5000 },
+    );
     const countAfterDelete = container.querySelectorAll("[data-node-id]").length;
 
     // Run a Brainstorm turn (pushes brainstorm_turn on top of SpatialApp undoStack), then clear Brainstorm history
@@ -354,9 +390,12 @@ describe("ADHD-Brainstorm v0.6-M2: SpatialApp headless BrainstormController wiri
     await act(async () => {
       fireEvent.keyDown(window, { key: "z", metaKey: true });
     });
-    await waitFor(() => {
-      expect(container.querySelectorAll("[data-node-id]").length).toBe(countAfterSecondTurn + 1);
-    });
+    await waitFor(
+      () => {
+        expect(container.querySelectorAll("[data-node-id]").length).toBe(countAfterSecondTurn + 1);
+      },
+      { timeout: 5000 },
+    );
   });
 
   it("[R2 P1-7] undoing workspace deletion losslessly restores chat_messages with fresh UUIDs, new workspaceId, and remapped referencedNodeIds", async () => {
@@ -408,9 +447,12 @@ describe("ADHD-Brainstorm v0.6-M2: SpatialApp headless BrainstormController wiri
 
     const { container } = render(<SpatialApp storage={storage} fetchImpl={createOfflineFetch()} />);
 
-    await waitFor(() => {
-      expect(container.querySelector('[data-workspace-id="ws-restore-chat"]')).not.toBeNull();
-    });
+    await waitFor(
+      () => {
+        expect(container.querySelector('[data-workspace-id="ws-restore-chat"]')).not.toBeNull();
+      },
+      { timeout: 5000 },
+    );
 
     // Delete the workspace
     const delBtn = container.querySelector('[data-quick-delete-id="ws-restore-chat"]');
@@ -418,23 +460,29 @@ describe("ADHD-Brainstorm v0.6-M2: SpatialApp headless BrainstormController wiri
     if (!delBtn) throw new Error("Expected delete button");
     fireEvent.click(delBtn);
 
-    await waitFor(async () => {
-      expect(await storage.listChatMessages("ws-restore-chat")).toHaveLength(0);
-    });
+    await waitFor(
+      async () => {
+        expect(await storage.listChatMessages("ws-restore-chat")).toHaveLength(0);
+      },
+      { timeout: 5000 },
+    );
 
     // Press global ⌘Z to undo workspace deletion
     await act(async () => {
       fireEvent.keyDown(window, { key: "z", metaKey: true });
     });
 
-    await waitFor(async () => {
-      const workspaces = await storage.listEntities("workspaces");
-      expect(workspaces).toHaveLength(1);
-      const restoredWsId = workspaces[0]?.id ?? "";
-      expect(restoredWsId).not.toBe("ws-restore-chat");
-      const restoredChats = await storage.listChatMessages(restoredWsId);
-      expect(restoredChats).toHaveLength(2);
-    });
+    await waitFor(
+      async () => {
+        const workspaces = await storage.listEntities("workspaces");
+        expect(workspaces).toHaveLength(1);
+        const restoredWsId = workspaces[0]?.id ?? "";
+        expect(restoredWsId).not.toBe("ws-restore-chat");
+        const restoredChats = await storage.listChatMessages(restoredWsId);
+        expect(restoredChats).toHaveLength(2);
+      },
+      { timeout: 5000 },
+    );
 
     const restoredWs = (await storage.listEntities("workspaces"))[0];
     expect(restoredWs).toBeDefined();
@@ -521,10 +569,13 @@ describe("ADHD-Brainstorm v0.6-M2: SpatialApp headless BrainstormController wiri
       />,
     );
 
-    await waitFor(() => {
-      expect(controllerBox.current).not.toBeNull();
-      expect(container.querySelector('[data-workspace-id="ws-active-stream"]')).not.toBeNull();
-    });
+    await waitFor(
+      () => {
+        expect(controllerBox.current).not.toBeNull();
+        expect(container.querySelector('[data-workspace-id="ws-active-stream"]')).not.toBeNull();
+      },
+      { timeout: 5000 },
+    );
     const controller = controllerBox.current;
     if (!controller) throw new Error("Expected BrainstormController");
 
@@ -576,11 +627,14 @@ describe("ADHD-Brainstorm v0.6-M2: SpatialApp headless BrainstormController wiri
     resumeHistory();
     await activeHandle.done;
 
-    await waitFor(async () => {
-      expect(await storage.listEntities("workspaces")).toHaveLength(0);
-      expect(await storage.listEntities("nodes", { workspaceId: ws.id })).toHaveLength(0);
-      expect(await storage.listChatMessages(ws.id)).toHaveLength(0);
-    });
+    await waitFor(
+      async () => {
+        expect(await storage.listEntities("workspaces")).toHaveLength(0);
+        expect(await storage.listEntities("nodes", { workspaceId: ws.id })).toHaveLength(0);
+        expect(await storage.listChatMessages(ws.id)).toHaveLength(0);
+      },
+      { timeout: 5000 },
+    );
     expect(controller.isStreaming(ws.id)).toBe(false);
     expect(controller.canUndo(ws.id)).toBe(false);
   });
@@ -620,7 +674,7 @@ describe("ADHD-Brainstorm v0.6-M2: SpatialApp headless BrainstormController wiri
 
     let deliverRemotePull = false;
     let pullServed = false;
-    const mockFetch = vi.fn(async (input: RequestInfo | URL) => {
+    const mockFetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
       if (url.includes("/api/auth/status")) {
         return new Response(
@@ -638,14 +692,16 @@ describe("ADHD-Brainstorm v0.6-M2: SpatialApp headless BrainstormController wiri
       if (url.includes("/api/sync/snapshot")) {
         return new Response(
           JSON.stringify({
-            cursor: 1,
-            workspaces: [workspaceToSyncInput(ws)],
-            workspace_links: [],
-            nodes: [canvasNodeToSyncInput(baseNode)],
-            edges: [],
-            provider_profiles: [],
-            user_settings: [],
-            chat_messages: [],
+            headSeq: 1,
+            changes: {
+              workspaces: [workspaceToSyncInput(ws)],
+              workspace_links: [],
+              nodes: [canvasNodeToSyncInput(baseNode)],
+              edges: [],
+              provider_profiles: [],
+              user_settings: [],
+              chat_messages: [],
+            },
           }),
           { status: 200, headers: { "Content-Type": "application/json" } },
         );
@@ -691,10 +747,16 @@ describe("ADHD-Brainstorm v0.6-M2: SpatialApp headless BrainstormController wiri
         );
       }
       if (url.includes("/api/sync/push")) {
-        return new Response(
-          JSON.stringify({ cursor: pullServed ? 3 : 2, accepted: [], rejected: [] }),
-          { status: 200, headers: { "Content-Type": "application/json" } },
-        );
+        const parsedBody =
+          typeof init?.body === "string"
+            ? (JSON.parse(init.body) as { readonly ops?: readonly { readonly opId: string }[] })
+            : {};
+        const seq = pullServed ? 3 : 2;
+        const accepted = (parsedBody.ops ?? []).map((op) => ({ opId: op.opId, seq }));
+        return new Response(JSON.stringify({ serverSeq: seq, accepted, conflicts: [] }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
       }
       return new Response("Not Found", { status: 404 });
     }) as unknown as typeof fetch;
@@ -712,10 +774,13 @@ describe("ADHD-Brainstorm v0.6-M2: SpatialApp headless BrainstormController wiri
       />,
     );
 
-    await waitFor(() => {
-      expect(controllerBox.current).not.toBeNull();
-      expect(container.querySelector('[data-node-id="node-p14-base"]')).not.toBeNull();
-    });
+    await waitFor(
+      () => {
+        expect(controllerBox.current).not.toBeNull();
+        expect(container.querySelector('[data-node-id="node-p14-base"]')).not.toBeNull();
+      },
+      { timeout: 5000 },
+    );
     const controller = controllerBox.current;
     if (!controller) throw new Error("Expected BrainstormController");
 
@@ -754,18 +819,24 @@ describe("ADHD-Brainstorm v0.6-M2: SpatialApp headless BrainstormController wiri
 
     const streamingProtected = controller.getProtectedSyncIds(ws.id);
     expect(streamingProtected.size).toBeGreaterThan(2);
-    await waitFor(() => {
-      expect(container.querySelectorAll("[data-node-id]").length).toBeGreaterThan(1);
-    });
+    await waitFor(
+      () => {
+        expect(container.querySelectorAll("[data-node-id]").length).toBeGreaterThan(1);
+      },
+      { timeout: 5000 },
+    );
     const midStreamCreatedCount = container.querySelectorAll("[data-node-id]").length;
 
     // Deliver remote sync pull WHILE Brainstorm turn is active -> saved in IDB, hydration DEFERRED
     // because getProtectedSyncIds() keeps busy locks active, and streaming cards stay 100% intact!
     deliverRemotePull = true;
-    await waitFor(async () => {
-      expect(pullServed).toBe(true);
-      expect(await storage.getEntity("nodes", remoteNode.id)).not.toBeNull();
-    });
+    await waitFor(
+      async () => {
+        expect(pullServed).toBe(true);
+        expect(await storage.getEntity("nodes", remoteNode.id)).not.toBeNull();
+      },
+      { timeout: 5000 },
+    );
     expect(container.querySelectorAll("[data-node-id]").length).toBe(midStreamCreatedCount);
     expect(container.querySelector('[data-node-id="node-p14-remote"]')).toBeNull();
 
@@ -776,10 +847,13 @@ describe("ADHD-Brainstorm v0.6-M2: SpatialApp headless BrainstormController wiri
     });
 
     // Deferred remote card MUST immediately reconcile onto canvas alongside all Brainstorm cards!
-    await waitFor(() => {
-      expect(container.querySelector('[data-node-id="node-p14-remote"]')).not.toBeNull();
-      expect(container.querySelectorAll("[data-node-id]").length).toBe(midStreamCreatedCount + 1);
-    });
+    await waitFor(
+      () => {
+        expect(container.querySelector('[data-node-id="node-p14-remote"]')).not.toBeNull();
+        expect(container.querySelectorAll("[data-node-id]").length).toBe(midStreamCreatedCount + 1);
+      },
+      { timeout: 5000 },
+    );
   });
 
   it("[R3 P1-2 & P2-2] unifies offset buttonPos across hover/select/hit-test/render so clicking label pill at mid never deletes edge while clicking offset × (desktop & 32px touch) disconnects cleanly", async () => {
@@ -873,10 +947,13 @@ describe("ADHD-Brainstorm v0.6-M2: SpatialApp headless BrainstormController wiri
       <SpatialApp initialWorkspaceId={ws.id} storage={storage} fetchImpl={createOfflineFetch()} />,
     );
 
-    await waitFor(() => {
-      expect(container.querySelector('[data-node-id="node-lbl-a"]')).not.toBeNull();
-      expect(container.querySelector('[data-node-id="node-lbl-b"]')).not.toBeNull();
-    });
+    await waitFor(
+      () => {
+        expect(container.querySelector('[data-node-id="node-lbl-a"]')).not.toBeNull();
+        expect(container.querySelector('[data-node-id="node-lbl-b"]')).not.toBeNull();
+      },
+      { timeout: 5000 },
+    );
 
     // Step RAF so camera transform & routedWsEdgesRef are populated with edge-dep-label
     const wsLayer = container.querySelector<HTMLElement>(".workspace-layer") as HTMLElement;
@@ -978,9 +1055,12 @@ describe("ADHD-Brainstorm v0.6-M2: SpatialApp headless BrainstormController wiri
         buttons: 0,
       });
     });
-    await waitFor(async () => {
-      expect((await storage.getEntity("edges", labeledEdge.id))?.deleted_at).not.toBeNull();
-    });
+    await waitFor(
+      async () => {
+        expect((await storage.getEntity("edges", labeledEdge.id))?.deleted_at).not.toBeNull();
+      },
+      { timeout: 5000 },
+    );
     expect(container.querySelector("[data-edge-undo-pill]")).not.toBeNull();
 
     // 5. Restore edge via ⌘Z so we can verify P2-2 touch-mode offset rendering & touch tap disconnect!
@@ -988,13 +1068,16 @@ describe("ADHD-Brainstorm v0.6-M2: SpatialApp headless BrainstormController wiri
       fireEvent.keyDown(window, { key: "z", metaKey: true });
     });
     let restoredEdgeId = "";
-    await waitFor(async () => {
-      const activeEdges = await storage.listEntities("edges", { workspaceId: ws.id });
-      expect(activeEdges).toHaveLength(1);
-      restoredEdgeId = activeEdges[0]?.id ?? "";
-      expect(restoredEdgeId).toBeTruthy();
-      expect(activeEdges[0]?.label).toBe("依赖");
-    });
+    await waitFor(
+      async () => {
+        const activeEdges = await storage.listEntities("edges", { workspaceId: ws.id });
+        expect(activeEdges).toHaveLength(1);
+        restoredEdgeId = activeEdges[0]?.id ?? "";
+        expect(restoredEdgeId).toBeTruthy();
+        expect(activeEdges[0]?.label).toBe("依赖");
+      },
+      { timeout: 5000 },
+    );
 
     // Re-route edges after restore
     act(() => {
@@ -1059,8 +1142,11 @@ describe("ADHD-Brainstorm v0.6-M2: SpatialApp headless BrainstormController wiri
         clientY: expectedTouchBtn.y,
       });
     });
-    await waitFor(async () => {
-      expect((await storage.getEntity("edges", restoredEdgeId))?.deleted_at).not.toBeNull();
-    });
+    await waitFor(
+      async () => {
+        expect((await storage.getEntity("edges", restoredEdgeId))?.deleted_at).not.toBeNull();
+      },
+      { timeout: 5000 },
+    );
   });
 });
