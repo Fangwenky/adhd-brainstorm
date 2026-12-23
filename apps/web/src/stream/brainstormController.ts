@@ -2583,6 +2583,7 @@ export class BrainstormController {
               truncationRetryCountOnBatch,
               aborted: controller.signal.aborted || active.discarded,
               fatalError: false,
+              ...(input.batchSize !== undefined ? { batchSize: input.batchSize } : {}),
               ...(input.maxSteps !== undefined ? { maxSteps: input.maxSteps } : {}),
             });
 

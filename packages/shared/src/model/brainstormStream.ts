@@ -1134,9 +1134,7 @@ function matchStepStatusAt(
   };
 }
 
-function findFirstStepStatus(
-  text: string,
-): {
+function findFirstStepStatus(text: string): {
   readonly index: number;
   readonly length: number;
   readonly status: BrainstormStepStatusSignal;

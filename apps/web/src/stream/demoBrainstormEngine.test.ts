@@ -6,6 +6,8 @@ import {
   type CanvasEdge,
   type CanvasNode,
   computeRectAxisGap,
+  createCanvasEdge,
+  createNoteNode,
   estimateNodeSize,
   type NodeSizeInput,
   parseBrainstormStream,
@@ -396,5 +398,127 @@ describe("demoBrainstormEngine — zero-key multi-turn pipeline integration", ()
 
     expect(plan.chatText).toContain("容错与一致性协议深度选型");
     expect(plan.chatText).not.toContain("容错与一致性…");
+  });
+
+  it("[v0.7-M2] runs multi-step DemoBrainstormModelAdapter end-to-end across ALL 7 modules with rich dual-layer content, labeled cross_links, zero overlap, single Outbox push, and atomic undo/redo", async () => {
+    const storage = new MemoryStorage();
+    const wsId = "ws-demo-7mod";
+    const root = createNoteNode({
+      id: "demo-root",
+      workspaceId: wsId,
+      title: "Agent Harness 架构",
+      content: "根主题说明。",
+      x: 0,
+      y: 0,
+      isRoot: true,
+      createdAt: 1_000,
+      updatedAt: 1_000,
+    });
+    const moduleTitles = [
+      "01 | 任务契约",
+      "02 | 上下文装配",
+      "03 | 决策与规划",
+      "04 | 行动执行",
+      "05 | 反馈与校验",
+      "06 | 收敛与终止",
+      "07 | 横切控制面",
+    ];
+    const seedNodes: CanvasNode[] = [root];
+    const seedEdges: CanvasEdge[] = [];
+    for (let i = 0; i < moduleTitles.length; i += 1) {
+      const modId = `demo-mod-${i + 1}`;
+      seedNodes.push(
+        createNoteNode({
+          id: modId,
+          workspaceId: wsId,
+          parentId: root.id,
+          title: moduleTitles[i] ?? `0${i + 1}`,
+          content: "",
+          x: 420,
+          y: i * 240,
+          createdAt: 1_100 + i * 10,
+          updatedAt: 1_100 + i * 10,
+        }),
+      );
+      seedEdges.push(
+        createCanvasEdge({
+          id: `demo-edge-${i + 1}`,
+          workspaceId: wsId,
+          sourceNodeId: root.id,
+          targetNodeId: modId,
+          kind: "branch",
+          createdAt: 1_100 + i * 10,
+          updatedAt: 1_100 + i * 10,
+        }),
+      );
+    }
+
+    const workspaces = new Map<string, WorkspaceGraphData>([
+      [wsId, { nodes: seedNodes, edges: seedEdges }],
+    ]);
+    const syncPushSpy = vi.fn();
+    let tick = 500_000;
+    let seq = 0;
+
+    const controller = new BrainstormController({
+      storage,
+      demoAdapter: createDemoBrainstormAdapter({ chunkSize: 32, chunkDelayMs: 0 }),
+      onRequestSyncPush: syncPushSpy,
+      getWorkspaceGraph: (id) => workspaces.get(id),
+      applyWorkspaceGraph: (id, next) => {
+        workspaces.set(id, { nodes: [...next.nodes], edges: [...next.edges] });
+      },
+      now: () => {
+        tick += 10;
+        return tick;
+      },
+      generateId: (prefix) => {
+        seq += 1;
+        return `${prefix}_d7_${seq}`;
+      },
+    });
+
+    const turn = await controller.startTurn({
+      workspaceId: wsId,
+      userMessage: "将每个模块都不断展开，展开成全面的知识图谱",
+    }).done;
+
+    expect(turn.status).toBe("completed");
+    expect(turn.isDemo).toBe(true);
+    expect(turn.summary.stepsPlanned).toBe(3);
+    expect(turn.summary.stepsCompleted).toBe(3);
+    expect(turn.summary.createdNodes).toBe(14); // 7 modules x 2 rich child nodes
+    expect(turn.summary.remainingTargets).toBeUndefined();
+    expect(syncPushSpy).toHaveBeenCalledTimes(1);
+
+    const activeNodes = workspaces.get(wsId)?.nodes.filter((n) => n.deletedAt === null) ?? [];
+    const activeEdges = workspaces.get(wsId)?.edges.filter((e) => e.deletedAt === null) ?? [];
+    expect(activeNodes).toHaveLength(1 + 7 + 14);
+    // Every newly created child carries BOTH crisp keyPoints AND 80-180 char Markdown content!
+    const createdChildren = activeNodes.filter((n) => n.parentId?.startsWith("demo-mod-"));
+    expect(createdChildren).toHaveLength(14);
+    for (const child of createdChildren) {
+      expect(child.aiMeta?.keyPoints?.length).toBeGreaterThanOrEqual(2);
+      expect(child.content.trim().length).toBeGreaterThanOrEqual(80);
+      expect(child.content.trim().length).toBeLessThanOrEqual(180);
+    }
+    const crossLinks = activeEdges.filter((e) => e.kind === "cross_link");
+    expect(crossLinks.length).toBeGreaterThanOrEqual(4);
+    for (const cl of crossLinks) {
+      expect(cl.label.length).toBeGreaterThanOrEqual(2);
+      expect(cl.label.length).toBeLessThanOrEqual(4);
+    }
+    assertZeroOverlap(activeNodes);
+
+    // 1 single atomic undo reverts ALL 3 steps!
+    const undone = await controller.undoTurn(wsId);
+    expect(undone).not.toBeNull();
+    expect(workspaces.get(wsId)?.nodes.filter((n) => n.deletedAt === null)).toHaveLength(8);
+    expect(workspaces.get(wsId)?.edges.filter((e) => e.deletedAt === null)).toHaveLength(7);
+
+    // 1 single atomic redo restores ALL 3 steps!
+    const redone = await controller.redoTurn(wsId);
+    expect(redone).not.toBeNull();
+    expect(workspaces.get(wsId)?.nodes.filter((n) => n.deletedAt === null)).toHaveLength(22);
   });
 });

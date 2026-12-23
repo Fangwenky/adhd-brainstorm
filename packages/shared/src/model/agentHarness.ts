@@ -104,6 +104,8 @@ export interface DecideNextHarnessActionInput {
   readonly fatalError: boolean;
   /** Optional explicit step limit ONLY when caller/test supplies one; defaults to unlimited (Infinity). */
   readonly maxSteps?: number;
+  /** Optional explicit batch size override; defaults to balanced 2–3 targets per step. */
+  readonly batchSize?: number;
   /** Consecutive zero-progress steps before pathological stall guard stops (default 2). */
   readonly stallGuardLimit?: number;
 }
@@ -570,11 +572,14 @@ function dedupeIds(ids: readonly string[]): string[] {
   return out;
 }
 
-function pickNextBatchTargetIds(candidateIds: readonly string[]): string[] {
+function pickNextBatchTargetIds(
+  candidateIds: readonly string[],
+  explicitBatchSize?: number,
+): string[] {
   if (candidateIds.length === 0) {
     return [];
   }
-  const batches = partitionBalancedBatches(candidateIds);
+  const batches = partitionBalancedBatches(candidateIds, explicitBatchSize);
   return batches[0] ?? [];
 }
 
@@ -658,7 +663,7 @@ export function decideNextHarnessAction(input: DecideNextHarnessActionInput): Ha
     const repairTargets =
       input.currentBatchTargetIds.length > 0
         ? [...input.currentBatchTargetIds]
-        : pickNextBatchTargetIds(unresolvedUnion);
+        : pickNextBatchTargetIds(unresolvedUnion, input.batchSize);
     return {
       action: "repair_step",
       reason: "intent_drift",
@@ -673,7 +678,7 @@ export function decideNextHarnessAction(input: DecideNextHarnessActionInput): Ha
       return {
         action: "continue_step",
         reason: "truncated",
-        targetNodeIds: pickNextBatchTargetIds(unresolvedUnion),
+        targetNodeIds: pickNextBatchTargetIds(unresolvedUnion, input.batchSize),
         nextZeroProgressCount,
       };
     }
@@ -705,7 +710,7 @@ export function decideNextHarnessAction(input: DecideNextHarnessActionInput): Ha
   if (remainingDeduped.length > 0) {
     return {
       action: "next_batch_step",
-      targetNodeIds: pickNextBatchTargetIds(remainingDeduped),
+      targetNodeIds: pickNextBatchTargetIds(remainingDeduped, input.batchSize),
       nextZeroProgressCount,
     };
   }

@@ -1,15 +1,20 @@
 import {
   type AdapterRuntimeContext,
+  AUTO_LAYOUT_MIN_GAP_PX,
   BRAINSTORM_CHAT_MARKER,
   BRAINSTORM_END_OPS_MARKER,
   BRAINSTORM_OPS_MARKER,
+  BRAINSTORM_STEP_STATUS_CONTINUE_MARKER,
+  BRAINSTORM_STEP_STATUS_DONE_MARKER,
   type CanvasNode,
   CHAT_MESSAGE_BOUNDS,
+  computeRectAxisGap,
   createCanvasEdge,
   createNoteNode,
   isValidChatMessageSyncPayload,
   type ModelAdapter,
   type ProviderProfile,
+  resolveLayoutNodeSize,
   type StreamChunk,
   type StreamRequest,
 } from "@adhd-brainstorm/shared";
@@ -2478,5 +2483,951 @@ describe("BrainstormController — concurrency, isolation, persistence & atomic 
     expect(topAfterRedo?.aiMeta?.keyPoints).toHaveLength(5);
     expect(topAfterRedo?.content).toContain("L1/L2/L3 分层上下文工程");
     expect(belowAfterRedo?.y).toBe(shiftedY);
+  });
+
+  // ============================================================================
+  // v0.7-M2 Comprehensive 6-Scenario Multi-Step Agent Harness Regression Suite
+  // ============================================================================
+
+  function seedModulesWorkspace(wsId: string, moduleCount: number): WorkspaceGraphData {
+    const root = createNoteNode({
+      id: `${wsId}-root`,
+      workspaceId: wsId,
+      title: "Agent Harness 拆解",
+      content: "核心根主题说明。",
+      x: 0,
+      y: 0,
+      isRoot: true,
+      createdAt: 1_000,
+      updatedAt: 1_000,
+    });
+    const labels = [
+      "01 | 任务契约",
+      "02 | 上下文装配",
+      "03 | 决策与规划",
+      "04 | 行动执行",
+      "05 | 反馈与校验",
+      "06 | 收敛与终止",
+      "07 | 横切控制面",
+      "08 | 记忆压缩",
+      "09 | 权限与安全",
+      "10 | 可观测链路",
+      "11 | 失败降级",
+      "12 | 评测基准",
+    ];
+    const nodes: CanvasNode[] = [root];
+    const edges = [];
+    for (let i = 0; i < moduleCount; i += 1) {
+      const modId = `${wsId}-mod-${i + 1}`;
+      const numPrefix = String(i + 1).padStart(2, "0");
+      nodes.push(
+        createNoteNode({
+          id: modId,
+          workspaceId: wsId,
+          parentId: root.id,
+          title: labels[i] ?? `${numPrefix} | 模块 ${i + 1}`,
+          content: "",
+          x: 420,
+          y: i * 240,
+          createdAt: 1_100 + i * 10,
+          updatedAt: 1_100 + i * 10,
+        }),
+      );
+      edges.push(
+        createCanvasEdge({
+          id: `${wsId}-edge-${i + 1}`,
+          workspaceId: wsId,
+          sourceNodeId: root.id,
+          targetNodeId: modId,
+          kind: "branch",
+          createdAt: 1_100 + i * 10,
+          updatedAt: 1_100 + i * 10,
+        }),
+      );
+    }
+    return { nodes, edges };
+  }
+
+  function extractDirectiveTargetAliases(req: StreamRequest): string[] {
+    const lastUser = [...req.messages].reverse().find((m) => m.role === "user")?.content ?? "";
+    const obsMatch = /<step_observation[^>]*>([\s\S]*?)<\/step_observation>/i.exec(lastUser);
+    const obs = obsMatch?.[1] ?? "";
+    const dirMatch = /next_directive:[^\n]*\[([^\]]+)\]/i.exec(obs);
+    const inside = dirMatch?.[1] ?? "";
+    const aliases: string[] = [];
+    const seen = new Set<string>();
+    const re = /\b(N\d+)\b/g;
+    let m = re.exec(inside);
+    while (m !== null) {
+      const a = m[1];
+      if (a && !seen.has(a)) {
+        seen.add(a);
+        aliases.push(a);
+      }
+      m = re.exec(inside);
+    }
+    return aliases;
+  }
+
+  function assertZeroOverlapNodes(nodes: readonly CanvasNode[]): void {
+    const active = nodes.filter((n) => n.deletedAt === null);
+    for (let i = 0; i < active.length; i += 1) {
+      const a = active[i];
+      if (!a) continue;
+      const sa = resolveLayoutNodeSize(a);
+      for (let j = i + 1; j < active.length; j += 1) {
+        const b = active[j];
+        if (!b) continue;
+        const sb = resolveLayoutNodeSize(b);
+        const gap = computeRectAxisGap(
+          { x: a.x, y: a.y, width: sa.width, height: sa.height },
+          { x: b.x, y: b.y, width: sb.width, height: sb.height },
+        );
+        expect(gap).toBeGreaterThanOrEqual(AUTO_LAYOUT_MIN_GAP_PX);
+      }
+    }
+  }
+
+  it("[v0.7-M2 Scenario 1] expands ALL 7 modules (and 12 modules > 4 steps) without any artificial step cap, zero overlaps, and single Outbox push", async () => {
+    const storage = new MemoryStorage();
+    const workspaces = new Map<string, WorkspaceGraphData>([
+      ["ws-7mod", seedModulesWorkspace("ws-7mod", 7)],
+      ["ws-12mod", seedModulesWorkspace("ws-12mod", 12)],
+    ]);
+    const syncPushSpy = vi.fn();
+    let tick = 400_000;
+    let seq = 0;
+
+    // Mock adapter that reads next_directive aliases and emits 3 rich children per target + cross_links in inverted order
+    const multiStepExpandingAdapter: ModelAdapter = {
+      kind: "openai_compat",
+      requiresDesktop: false,
+      async *stream(req: StreamRequest) {
+        yield { type: "start", model: req.model, startedAt: tick };
+        const batchAliases = extractDirectiveTargetAliases(req);
+        const lines: string[] = [BRAINSTORM_OPS_MARKER];
+        const firstTempIds: string[] = [];
+        let localIdx = 0;
+        for (const alias of batchAliases) {
+          for (let c = 1; c <= 3; c += 1) {
+            localIdx += 1;
+            const tid = `t${localIdx}`;
+            if (c === 1) {
+              firstTempIds.push(tid);
+            }
+            lines.push(
+              JSON.stringify({
+                op: "create_node",
+                tempId: tid,
+                parentId: alias,
+                kind: "note",
+                title: `${alias} 子机制 ${c}`,
+                keyPoints: [`${alias} 核心要点 ${c}`, `边界与取舍 ${c}`],
+                content: `### ${alias} 核心机制 ${c}\n详细阐述该子模块的执行边界、关键权衡以及可验证的工程落地方式，确保知识卡片内容充实无空壳。`,
+              }),
+            );
+          }
+        }
+        if (firstTempIds.length >= 2) {
+          lines.push(
+            JSON.stringify({
+              op: "connect_nodes",
+              sourceId: firstTempIds[0],
+              targetId: firstTempIds[1],
+              kind: "cross_link",
+              label: "依赖",
+            }),
+          );
+        }
+        lines.push(BRAINSTORM_END_OPS_MARKER);
+        lines.push(BRAINSTORM_STEP_STATUS_DONE_MARKER);
+        lines.push(BRAINSTORM_CHAT_MARKER);
+        lines.push("已按模块边界推进知识展开。");
+        yield { type: "delta", text: lines.join("\n") };
+        yield { type: "done", finishReason: "stop" };
+      },
+    };
+
+    const events: BrainstormControllerEvent[] = [];
+    const controller = new BrainstormController({
+      storage,
+      adapters: new Map([["openai_compat", multiStepExpandingAdapter]]),
+      onRequestSyncPush: syncPushSpy,
+      getWorkspaceGraph: (wsId) => workspaces.get(wsId),
+      applyWorkspaceGraph: (wsId, next) => {
+        workspaces.set(wsId, { nodes: [...next.nodes], edges: [...next.edges] });
+      },
+      now: () => {
+        tick += 10;
+        return tick;
+      },
+      generateId: (prefix) => {
+        seq += 1;
+        return `${prefix}_s1_${seq}`;
+      },
+    });
+    controller.subscribe((ev) => events.push(ev));
+
+    // 1. 7-module owner screenshot reproduction: 3 steps [3, 2, 2] -> 21 new child nodes + 3 cross_links!
+    const res7 = await controller.startTurn({
+      workspaceId: "ws-7mod",
+      userMessage: "将每个模块都不断展开，展开成全面的知识图谱",
+      profile: makeProfile(),
+    }).done;
+
+    expect(res7.status).toBe("completed");
+    expect(res7.summary.stepsPlanned).toBe(3);
+    expect(res7.summary.stepsCompleted).toBe(3);
+    expect(res7.summary.createdNodes).toBe(21);
+    expect(res7.summary.createdEdges).toBe(24); // 21 branch + 3 cross_link
+    expect(res7.summary.remainingTargets).toBeUndefined();
+    expect(res7.summary.factSummary).toBe("完成：新增 21 个节点、24 条连线。");
+    expect(syncPushSpy).toHaveBeenCalledTimes(1);
+
+    // Every single one of the 7 modules now has 3 children!
+    const activeNodes7 = workspaces.get("ws-7mod")?.nodes.filter((n) => n.deletedAt === null) ?? [];
+    expect(activeNodes7).toHaveLength(1 + 7 + 21);
+    for (let i = 1; i <= 7; i += 1) {
+      const children = activeNodes7.filter((n) => n.parentId === `ws-7mod-mod-${i}`);
+      expect(children).toHaveLength(3);
+    }
+    assertZeroOverlapNodes(activeNodes7);
+
+    // Real-time multi-step events emitted cleanly
+    expect(events.filter((e) => e.type === "turn_plan_updated").length).toBeGreaterThanOrEqual(4);
+    expect(events.filter((e) => e.type === "step_started")).toHaveLength(3);
+    expect(events.filter((e) => e.type === "step_completed")).toHaveLength(3);
+    expect(events.filter((e) => e.type === "step_updated").length).toBeGreaterThanOrEqual(21);
+
+    // 2. 12-module workspace with batchSize=2 -> runs 6 steps (proving ZERO hard maxSteps=4 cap!)
+    const res12 = await controller.startTurn({
+      workspaceId: "ws-12mod",
+      userMessage: "将每个模块都不断展开，展开成全面的知识图谱",
+      batchSize: 2,
+      profile: makeProfile(),
+    }).done;
+    expect(res12.status).toBe("completed");
+    expect(res12.summary.stepsCompleted).toBe(6);
+    expect(res12.summary.createdNodes).toBe(36);
+    expect(res12.summary.remainingTargets).toBeUndefined();
+    expect(syncPushSpy).toHaveBeenCalledTimes(2);
+  });
+
+  it("[v0.7-M2 Scenario 2] detects Turn-3 intent drift (DRIFT_WARNING), self-heals on repair step, and stops cleanly with honest fact summary if drift persists", async () => {
+    const storage = new MemoryStorage();
+    let tick = 500_000;
+    let seq = 0;
+
+    // Case 2a: Step 1 drifts (7 update_node, 0 create_node) -> Harness injects DRIFT_WARNING -> Step 2 self-heals!
+    const workspacesHeal = new Map<string, WorkspaceGraphData>([
+      ["ws-drift-heal", seedModulesWorkspace("ws-drift-heal", 3)],
+    ]);
+    const observedPromptsHeal: string[] = [];
+    let callIdxHeal = 0;
+    const selfHealAdapter: ModelAdapter = {
+      kind: "openai_compat",
+      requiresDesktop: false,
+      async *stream(req: StreamRequest) {
+        callIdxHeal += 1;
+        const lastUser = [...req.messages].reverse().find((m) => m.role === "user")?.content ?? "";
+        observedPromptsHeal.push(lastUser);
+        yield { type: "start", model: req.model, startedAt: tick };
+        if (callIdxHeal === 1) {
+          // Turn-3 drift bug: ONLY update_node ops, 0 create_node!
+          const driftOps = [
+            BRAINSTORM_CHAT_MARKER,
+            "已把三个模块各扩 2 个子节点！",
+            BRAINSTORM_OPS_MARKER,
+            JSON.stringify({ op: "update_node", nodeId: "N2", content: "补正文 1" }),
+            JSON.stringify({ op: "update_node", nodeId: "N3", content: "补正文 2" }),
+            JSON.stringify({ op: "update_node", nodeId: "N4", content: "补正文 3" }),
+            BRAINSTORM_END_OPS_MARKER,
+          ].join("\n");
+          yield { type: "delta", text: driftOps };
+        } else {
+          // Repair step obeys DRIFT_WARNING and creates real child nodes!
+          const healOps = [
+            BRAINSTORM_OPS_MARKER,
+            JSON.stringify({
+              op: "create_node",
+              tempId: "t1",
+              parentId: "N2",
+              title: "契约输入规范",
+              keyPoints: ["锁定目标与边界"],
+              content: "### 核心机制\n定义输入契约，防止多步漂移。",
+            }),
+            JSON.stringify({
+              op: "create_node",
+              tempId: "t2",
+              parentId: "N3",
+              title: "分层上下文策略",
+              keyPoints: ["静态前缀缓存"],
+              content: "### 核心机制\nL0/L1/L2/L3 分层控制上下文预算。",
+            }),
+            JSON.stringify({
+              op: "create_node",
+              tempId: "t3",
+              parentId: "N4",
+              title: "自适应分批规划",
+              keyPoints: ["每批 2-3 模块"],
+              content: "### 核心机制\n平衡单步输出长度与图谱完整度。",
+            }),
+            BRAINSTORM_END_OPS_MARKER,
+            BRAINSTORM_CHAT_MARKER,
+            "已完成各分支核心子节点的补建。",
+          ].join("\n");
+          yield { type: "delta", text: healOps };
+        }
+        yield { type: "done", finishReason: "stop" };
+      },
+    };
+
+    const healController = new BrainstormController({
+      storage,
+      adapters: new Map([["openai_compat", selfHealAdapter]]),
+      getWorkspaceGraph: (wsId) => workspacesHeal.get(wsId),
+      applyWorkspaceGraph: (wsId, next) => {
+        workspacesHeal.set(wsId, { nodes: [...next.nodes], edges: [...next.edges] });
+      },
+      now: () => {
+        tick += 10;
+        return tick;
+      },
+      generateId: (prefix) => {
+        seq += 1;
+        return `${prefix}_dh_${seq}`;
+      },
+    });
+
+    const healRes = await healController.startTurn({
+      workspaceId: "ws-drift-heal",
+      userMessage: "将每个模块都展开成知识图谱",
+      profile: makeProfile(),
+    }).done;
+
+    expect(healRes.status).toBe("completed");
+    expect(callIdxHeal).toBe(2);
+    expect(observedPromptsHeal[1]).toContain("DRIFT_WARNING");
+    expect(observedPromptsHeal[1]).toContain("create_node");
+    expect(healRes.summary.intentDriftDetected).toBe(true);
+    expect(healRes.summary.createdNodes).toBe(3);
+    expect(healRes.summary.updatedNodes).toBe(3);
+    expect(healRes.summary.remainingTargets).toBeUndefined();
+
+    // Case 2b: Persistent drift (Step 1 emits 7 update_node, Step 2 STILL creates 0 nodes) -> stall guard stops cleanly!
+    const workspacesStall = new Map<string, WorkspaceGraphData>([
+      ["ws-drift-stall", seedModulesWorkspace("ws-drift-stall", 7)],
+    ]);
+    let stallCalls = 0;
+    const stubbornDriftAdapter: ModelAdapter = {
+      kind: "openai_compat",
+      requiresDesktop: false,
+      async *stream(req: StreamRequest) {
+        stallCalls += 1;
+        yield { type: "start", model: req.model, startedAt: tick };
+        if (stallCalls === 1) {
+          const ops = Array.from({ length: 7 }, (_, i) =>
+            JSON.stringify({
+              op: "update_node",
+              nodeId: `N${i + 2}`,
+              content: `仅改了正文 ${i + 1}`,
+            }),
+          );
+          yield {
+            type: "delta",
+            text: [
+              BRAINSTORM_CHAT_MARKER,
+              "已把七个模块各扩为 2–3 个知识节点并新增 18 条连线！",
+              BRAINSTORM_OPS_MARKER,
+              ...ops,
+              BRAINSTORM_END_OPS_MARKER,
+            ].join("\n"),
+          };
+        } else {
+          // Step 2 refuses to create nodes (0 ops) -> trips 2-step stall guard!
+          yield {
+            type: "delta",
+            text: `${BRAINSTORM_CHAT_MARKER}\n已新增 14 个子节点并完成展开。`,
+          };
+        }
+        yield { type: "done", finishReason: "stop" };
+      },
+    };
+
+    const stallController = new BrainstormController({
+      storage,
+      adapters: new Map([["openai_compat", stubbornDriftAdapter]]),
+      getWorkspaceGraph: (wsId) => workspacesStall.get(wsId),
+      applyWorkspaceGraph: (wsId, next) => {
+        workspacesStall.set(wsId, { nodes: [...next.nodes], edges: [...next.edges] });
+      },
+      now: () => {
+        tick += 10;
+        return tick;
+      },
+      generateId: (prefix) => {
+        seq += 1;
+        return `${prefix}_ds_${seq}`;
+      },
+    });
+
+    const stallRes = await stallController.startTurn({
+      workspaceId: "ws-drift-stall",
+      userMessage: "将每个模块都不断展开，展开成全面的知识图谱",
+      profile: makeProfile(),
+    }).done;
+
+    expect(stallRes.status).toBe("completed");
+    expect(stallCalls).toBe(2); // Stopped cleanly by stall guard — zero infinite loop!
+    expect(stallRes.summary.createdNodes).toBe(0);
+    expect(stallRes.summary.updatedNodes).toBe(7);
+    expect(stallRes.summary.intentDriftDetected).toBe(true);
+    expect(stallRes.summary.factSummary).toBe("没有新增节点。只更新了 7 个节点的正文。");
+    // Fake count claims ("2–3 个知识节点", "18 条连线", "14 个子节点") MUST be completely stripped!
+    expect(stallRes.chatText).toBe("没有新增节点。只更新了 7 个节点的正文。");
+    expect(stallRes.chatText).not.toContain("14");
+    expect(stallRes.chatText).not.toContain("18");
+    expect(stallRes.summary.suggestedNextActions?.some((a) => a.kind === "retry_failed")).toBe(
+      true,
+    );
+  });
+
+  it("[v0.7-M2 Scenario 3] relays remaining targets automatically on finishReason='length' and trips stall guard on repeated zero-progress truncation", async () => {
+    const storage = new MemoryStorage();
+    let tick = 600_000;
+    let seq = 0;
+
+    // Case 3a: Step 1 truncates with finishReason='length' after partial expansion -> Step 2 relays and finishes!
+    const workspacesRelay = new Map<string, WorkspaceGraphData>([
+      ["ws-trunc-relay", seedModulesWorkspace("ws-trunc-relay", 4)],
+    ]);
+    let relayCalls = 0;
+    const relayPrompts: string[] = [];
+    const truncRelayAdapter: ModelAdapter = {
+      kind: "openai_compat",
+      requiresDesktop: false,
+      async *stream(req: StreamRequest) {
+        relayCalls += 1;
+        const lastUser = [...req.messages].reverse().find((m) => m.role === "user")?.content ?? "";
+        relayPrompts.push(lastUser);
+        yield { type: "start", model: req.model, startedAt: tick };
+        if (relayCalls === 1) {
+          // Only expands N2 before truncating mid-line!
+          yield {
+            type: "delta",
+            text:
+              `${BRAINSTORM_OPS_MARKER}\n` +
+              `${JSON.stringify({ op: "create_node", tempId: "t1", parentId: "N2", title: "01 子节点 A", content: "正文 A" })}\n` +
+              '{"op":"create_node","tempId":"t2","parentId":"N3","title":"被截断',
+          };
+          yield { type: "done", finishReason: "length" };
+          return;
+        }
+        // Step 2+ expands all directed remaining aliases cleanly
+        const batchAliases = extractDirectiveTargetAliases(req);
+        const ops = batchAliases.map((alias, idx) =>
+          JSON.stringify({
+            op: "create_node",
+            tempId: `tr${idx + 1}`,
+            parentId: alias,
+            title: `${alias} 接力子节点`,
+            keyPoints: ["补齐未完成分支"],
+            content: "### 接力补齐\n从截断点继续展开该模块的核心机制与边界。",
+          }),
+        );
+        yield {
+          type: "delta",
+          text: [BRAINSTORM_OPS_MARKER, ...ops, BRAINSTORM_END_OPS_MARKER].join("\n"),
+        };
+        yield { type: "done", finishReason: "stop" };
+      },
+    };
+
+    const relayController = new BrainstormController({
+      storage,
+      adapters: new Map([["openai_compat", truncRelayAdapter]]),
+      getWorkspaceGraph: (wsId) => workspacesRelay.get(wsId),
+      applyWorkspaceGraph: (wsId, next) => {
+        workspacesRelay.set(wsId, { nodes: [...next.nodes], edges: [...next.edges] });
+      },
+      now: () => {
+        tick += 10;
+        return tick;
+      },
+      generateId: (prefix) => {
+        seq += 1;
+        return `${prefix}_tr_${seq}`;
+      },
+    });
+
+    const relayRes = await relayController.startTurn({
+      workspaceId: "ws-trunc-relay",
+      userMessage: "展开全部模块",
+      profile: makeProfile(),
+    }).done;
+
+    expect(relayRes.status).toBe("completed");
+    expect(relayCalls).toBeGreaterThanOrEqual(2);
+    expect(relayPrompts[1]).toContain('finish_reason="length"');
+    expect(relayRes.summary.createdNodes).toBe(4); // All 4 modules expanded!
+    expect(relayRes.summary.remainingTargets).toBeUndefined();
+    expect(relayRes.summary.stepSummaries?.[0]?.reasonCode).toBe("truncated");
+
+    // Case 3b: 2 consecutive steps return finishReason='length' with 0 progress -> stall guard stops!
+    const workspacesZeroTrunc = new Map<string, WorkspaceGraphData>([
+      ["ws-trunc-stall", seedModulesWorkspace("ws-trunc-stall", 4)],
+    ]);
+    let zeroTruncCalls = 0;
+    const zeroTruncAdapter: ModelAdapter = {
+      kind: "openai_compat",
+      requiresDesktop: false,
+      async *stream(req: StreamRequest) {
+        zeroTruncCalls += 1;
+        yield { type: "start", model: req.model, startedAt: tick };
+        yield {
+          type: "delta",
+          text: `${BRAINSTORM_OPS_MARKER}\n{"op":"create_node","title":"完全截断未闭合`,
+        };
+        yield { type: "done", finishReason: "length" };
+      },
+    };
+    const zeroTruncController = new BrainstormController({
+      storage,
+      adapters: new Map([["openai_compat", zeroTruncAdapter]]),
+      getWorkspaceGraph: (wsId) => workspacesZeroTrunc.get(wsId),
+      applyWorkspaceGraph: (wsId, next) => {
+        workspacesZeroTrunc.set(wsId, { nodes: [...next.nodes], edges: [...next.edges] });
+      },
+      now: () => {
+        tick += 10;
+        return tick;
+      },
+      generateId: (prefix) => {
+        seq += 1;
+        return `${prefix}_tz_${seq}`;
+      },
+    });
+
+    const zeroTruncRes = await zeroTruncController.startTurn({
+      workspaceId: "ws-trunc-stall",
+      userMessage: "展开全部模块",
+      profile: makeProfile(),
+    }).done;
+
+    expect(zeroTruncRes.status).toBe("completed");
+    expect(zeroTruncCalls).toBe(2); // Stall guard terminates after 2 zero-progress truncated steps!
+    expect(zeroTruncRes.summary.createdNodes).toBe(0);
+    expect(zeroTruncRes.summary.truncated).toBe(true);
+    expect(zeroTruncRes.summary.stepSummaries?.every((s) => s.reasonCode === "truncated")).toBe(
+      true,
+    );
+    expect(zeroTruncRes.summary.factSummary).toContain("这一轮没有改动图谱。");
+  });
+
+  it("[v0.7-M2 Scenario 4] mid-loop stop() keeps Step 1 nodes, persists remainingTargets, fires single Outbox push, and resumes via continueRemainingTargets", async () => {
+    const storage = new MemoryStorage();
+    const workspaces = new Map<string, WorkspaceGraphData>([
+      ["ws-mid-stop", seedModulesWorkspace("ws-mid-stop", 5)],
+    ]);
+    const syncPushSpy = vi.fn();
+    let tick = 700_000;
+    let seq = 0;
+
+    let controllerRef: BrainstormController | null = null;
+    let shouldAbortOnStep2 = true;
+    let stepCall = 0;
+    const stoppableAdapter: ModelAdapter = {
+      kind: "openai_compat",
+      requiresDesktop: false,
+      async *stream(req: StreamRequest) {
+        stepCall += 1;
+        yield { type: "start", model: req.model, startedAt: tick };
+        if (shouldAbortOnStep2 && stepCall === 2) {
+          controllerRef?.stop("ws-mid-stop");
+          yield { type: "done", finishReason: "aborted" };
+          return;
+        }
+        const batchAliases = extractDirectiveTargetAliases(req);
+        const ops = batchAliases.map((alias, idx) =>
+          JSON.stringify({
+            op: "create_node",
+            tempId: `ts${idx + 1}`,
+            parentId: alias,
+            title: `${alias} 子分支`,
+            keyPoints: ["聚焦机制"],
+            content: "### 核心机制\n结构化展开该分支核心内容。",
+          }),
+        );
+        yield {
+          type: "delta",
+          text: [BRAINSTORM_OPS_MARKER, ...ops, BRAINSTORM_END_OPS_MARKER].join("\n"),
+        };
+        yield { type: "done", finishReason: "stop" };
+      },
+    };
+
+    const controller = new BrainstormController({
+      storage,
+      adapters: new Map([["openai_compat", stoppableAdapter]]),
+      onRequestSyncPush: syncPushSpy,
+      getWorkspaceGraph: (wsId) => workspaces.get(wsId),
+      applyWorkspaceGraph: (wsId, next) => {
+        workspaces.set(wsId, { nodes: [...next.nodes], edges: [...next.edges] });
+      },
+      now: () => {
+        tick += 10;
+        return tick;
+      },
+      generateId: (prefix) => {
+        seq += 1;
+        return `${prefix}_ms_${seq}`;
+      },
+    });
+    controllerRef = controller;
+
+    const abortedTurn = await controller.startTurn({
+      workspaceId: "ws-mid-stop",
+      userMessage: "展开全部模块",
+      profile: makeProfile(),
+    }).done;
+
+    expect(abortedTurn.status).toBe("aborted");
+    expect(abortedTurn.summary.createdNodes).toBe(3); // Step 1 (batch of 3) persisted cleanly!
+    expect(abortedTurn.summary.factSummary?.startsWith("已停止：")).toBe(true);
+    expect(abortedTurn.summary.remainingTargets).toHaveLength(2); // 04, 05 remain!
+    expect(abortedTurn.summary.suggestedNextActions?.[0]?.kind).toBe("continue_expand");
+    expect(syncPushSpy).toHaveBeenCalledTimes(1); // Single atomic Outbox push!
+
+    // Simulate reload: read remainingTargets straight from persisted chat_messages in storage!
+    const persistedRemaining = await controller.loadLatestRemainingTargets("ws-mid-stop");
+    expect(persistedRemaining).toHaveLength(2);
+
+    shouldAbortOnStep2 = false;
+    const resumedTurn = await controller.continueRemainingTargets({
+      workspaceId: "ws-mid-stop",
+      remainingTargets: persistedRemaining,
+      profile: makeProfile(),
+    }).done;
+
+    expect(resumedTurn.status).toBe("completed");
+    expect(resumedTurn.summary.createdNodes).toBe(2); // Finished 04 and 05!
+    expect(resumedTurn.summary.remainingTargets).toBeUndefined();
+    expect(syncPushSpy).toHaveBeenCalledTimes(2);
+    const finalActive =
+      workspaces.get("ws-mid-stop")?.nodes.filter((n) => n.deletedAt === null) ?? [];
+    expect(finalActive).toHaveLength(1 + 5 + 5);
+  });
+
+  it("[v0.7-M2 Scenario 5] 1 single undoTurn() atomically reverts all 3 steps (create/update/delete + tombstone-safe UUID remapping) and 1 redoTurn() restores all 3 steps", async () => {
+    const storage = new MemoryStorage();
+    const wsId = "ws-atomic-3step";
+    const seed = seedModulesWorkspace(wsId, 5);
+    const workspaces = new Map<string, WorkspaceGraphData>([[wsId, seed]]);
+    const syncPushSpy = vi.fn();
+    let tick = 800_000;
+    let seq = 0;
+
+    let stepNum = 0;
+    const threeStepMutatingAdapter: ModelAdapter = {
+      kind: "openai_compat",
+      requiresDesktop: false,
+      async *stream(req: StreamRequest) {
+        stepNum += 1;
+        yield { type: "start", model: req.model, startedAt: tick };
+        if (stepNum === 1) {
+          // Step 1: creates 2 nodes under N2, N3 and emits continue
+          yield {
+            type: "delta",
+            text: [
+              BRAINSTORM_OPS_MARKER,
+              JSON.stringify({
+                op: "create_node",
+                tempId: "t1",
+                parentId: "N2",
+                title: "S1 子节点 A",
+                content: "Step 1 A",
+              }),
+              JSON.stringify({
+                op: "create_node",
+                tempId: "t2",
+                parentId: "N3",
+                title: "S1 子节点 B",
+                content: "Step 1 B",
+              }),
+              BRAINSTORM_END_OPS_MARKER,
+              BRAINSTORM_STEP_STATUS_CONTINUE_MARKER,
+            ].join("\n"),
+          };
+        } else if (stepNum === 2) {
+          // Step 2: updates pre-existing N2, creates node under N4 reusing tempId "t1", and cross-links to S1's new alias N7!
+          yield {
+            type: "delta",
+            text: [
+              BRAINSTORM_OPS_MARKER,
+              JSON.stringify({
+                op: "update_node",
+                nodeId: "N2",
+                content: "Step 2 更新后的模块 01 正文",
+              }),
+              JSON.stringify({
+                op: "create_node",
+                tempId: "t1",
+                parentId: "N4",
+                title: "S2 子节点 C",
+                content: "Step 2 C",
+              }),
+              JSON.stringify({
+                op: "connect_nodes",
+                sourceId: "t1",
+                targetId: "N7",
+                kind: "cross_link",
+                label: "反馈",
+              }),
+              BRAINSTORM_END_OPS_MARKER,
+              BRAINSTORM_STEP_STATUS_CONTINUE_MARKER,
+            ].join("\n"),
+          };
+        } else {
+          // Step 3: deletes pre-existing N6 (05 | 反馈与校验) and creates node under N5!
+          yield {
+            type: "delta",
+            text: [
+              BRAINSTORM_OPS_MARKER,
+              JSON.stringify({ op: "delete_node", nodeId: "N6", cascade: false }),
+              JSON.stringify({
+                op: "create_node",
+                tempId: "t1",
+                parentId: "N5",
+                title: "S3 子节点 D",
+                content: "Step 3 D",
+              }),
+              BRAINSTORM_END_OPS_MARKER,
+              BRAINSTORM_STEP_STATUS_DONE_MARKER,
+            ].join("\n"),
+          };
+        }
+        yield { type: "done", finishReason: "stop" };
+      },
+    };
+
+    const controller = new BrainstormController({
+      storage,
+      adapters: new Map([["openai_compat", threeStepMutatingAdapter]]),
+      onRequestSyncPush: syncPushSpy,
+      getWorkspaceGraph: (id) => workspaces.get(id),
+      applyWorkspaceGraph: (id, next) => {
+        workspaces.set(id, { nodes: [...next.nodes], edges: [...next.edges] });
+      },
+      now: () => {
+        tick += 10;
+        return tick;
+      },
+      generateId: (prefix) => {
+        seq += 1;
+        return `${prefix}_a3_${seq}`;
+      },
+    });
+
+    // Turn 1: pre-touch N6 in an earlier turn so we ALSO verify multi-turn stack remapping!
+    const multiTurnRes = await controller.startTurn({
+      workspaceId: wsId,
+      userMessage: "展开全部模块",
+      batchSize: 2,
+      profile: makeProfile(),
+    }).done;
+
+    expect(multiTurnRes.status).toBe("completed");
+    expect(multiTurnRes.summary.stepsCompleted).toBe(3);
+    expect(multiTurnRes.summary.createdNodes).toBe(4);
+    expect(multiTurnRes.summary.updatedNodes).toBe(1);
+    expect(multiTurnRes.summary.deletedNodes).toBe(1);
+    expect(syncPushSpy).toHaveBeenCalledTimes(1);
+
+    // 1 SINGLE undoEntry on the undo stack for the entire 3-step turn!
+    expect(controller.getUndoStack(wsId)).toHaveLength(1);
+    const activeAfterTurn = workspaces.get(wsId)?.nodes.filter((n) => n.deletedAt === null) ?? [];
+    expect(activeAfterTurn).toHaveLength(6 + 4 - 1); // 9 active nodes
+    expect(activeAfterTurn.find((n) => n.id === `${wsId}-mod-1`)?.content).toBe(
+      "Step 2 更新后的模块 01 正文",
+    );
+    expect(activeAfterTurn.some((n) => n.id === `${wsId}-mod-5`)).toBe(false);
+
+    // 1 SINGLE undoTurn() reverts ALL 3 steps atomically & allocates fresh tombstone-safe UUID for deleted mod-5!
+    const undone = await controller.undoTurn(wsId);
+    expect(undone).not.toBeNull();
+    expect(undone?.nodeIdMap[`${wsId}-mod-5`]).toBeDefined();
+    expect(undone?.nodeIdMap[`${wsId}-mod-5`]).not.toBe(`${wsId}-mod-5`);
+
+    const activeAfterUndo = workspaces.get(wsId)?.nodes.filter((n) => n.deletedAt === null) ?? [];
+    expect(activeAfterUndo).toHaveLength(6); // Exact pre-turn count restored!
+    expect(activeAfterUndo.find((n) => n.id === `${wsId}-mod-1`)?.content).toBe("");
+    expect(activeAfterUndo.some((n) => n.title === "05 | 反馈与校验")).toBe(true);
+    expect(activeAfterUndo.some((n) => n.title.startsWith("S1 "))).toBe(false);
+    expect(activeAfterUndo.some((n) => n.title.startsWith("S2 "))).toBe(false);
+    expect(activeAfterUndo.some((n) => n.title.startsWith("S3 "))).toBe(false);
+
+    // 1 SINGLE redoTurn() restores ALL 3 steps cleanly!
+    const redone = await controller.redoTurn(wsId);
+    expect(redone).not.toBeNull();
+    const activeAfterRedo = workspaces.get(wsId)?.nodes.filter((n) => n.deletedAt === null) ?? [];
+    expect(activeAfterRedo).toHaveLength(9);
+    expect(activeAfterRedo.find((n) => n.id === `${wsId}-mod-1`)?.content).toBe(
+      "Step 2 更新后的模块 01 正文",
+    );
+    expect(activeAfterRedo.some((n) => n.title === "05 | 反馈与校验")).toBe(false);
+    expect(activeAfterRedo.some((n) => n.title === "S1 子节点 A")).toBe(true);
+    expect(activeAfterRedo.some((n) => n.title === "S2 子节点 C")).toBe(true);
+    expect(activeAfterRedo.some((n) => n.title === "S3 子节点 D")).toBe(true);
+  });
+
+  it("[v0.7-M2 Scenario 6] protects concurrent user edits (busy / bumped updatedAt) and manual deletion of a Step-1 node across multi-step execution", async () => {
+    const storage = new MemoryStorage();
+    const wsId = "ws-concurrent-ms";
+    const workspaces = new Map<string, WorkspaceGraphData>([[wsId, seedModulesWorkspace(wsId, 4)]]);
+    let tick = 900_000;
+    let seq = 0;
+    const busyIds = new Set<string>();
+    let step1CreatedNodeId = "";
+
+    let stepCall = 0;
+    const concurrentAdapter: ModelAdapter = {
+      kind: "openai_compat",
+      requiresDesktop: false,
+      async *stream(req: StreamRequest) {
+        stepCall += 1;
+        yield { type: "start", model: req.model, startedAt: tick };
+        if (stepCall === 1) {
+          // Step 1: creates child under N2 and updates N3 (mod-2)
+          yield {
+            type: "delta",
+            text: [
+              BRAINSTORM_OPS_MARKER,
+              JSON.stringify({
+                op: "create_node",
+                tempId: "t1",
+                parentId: "N2",
+                title: "Step 1 可删子节点",
+                content: "Step 1 内容",
+              }),
+              JSON.stringify({
+                op: "create_node",
+                tempId: "t2",
+                parentId: "N3",
+                title: "Step 1 保留子节点",
+                content: "Step 1 保留",
+              }),
+              JSON.stringify({
+                op: "update_node",
+                nodeId: "N3",
+                content: "AI Step 1 写入",
+              }),
+              BRAINSTORM_END_OPS_MARKER,
+            ].join("\n"),
+          };
+        } else {
+          // Step 2: tries to overwrite busy N3 (mod-2) and expands remaining N4, N5
+          yield {
+            type: "delta",
+            text: [
+              BRAINSTORM_OPS_MARKER,
+              JSON.stringify({
+                op: "update_node",
+                nodeId: "N3",
+                content: "AI Step 2 不应覆盖用户编辑",
+              }),
+              JSON.stringify({
+                op: "create_node",
+                tempId: "t1",
+                parentId: "N4",
+                title: "Step 2 子节点 A",
+                content: "Step 2 A",
+              }),
+              JSON.stringify({
+                op: "create_node",
+                tempId: "t2",
+                parentId: "N5",
+                title: "Step 2 子节点 B",
+                content: "Step 2 B",
+              }),
+              BRAINSTORM_END_OPS_MARKER,
+            ].join("\n"),
+          };
+        }
+        yield { type: "done", finishReason: "stop" };
+      },
+    };
+
+    const controller = new BrainstormController({
+      storage,
+      adapters: new Map([["openai_compat", concurrentAdapter]]),
+      getWorkspaceGraph: (id) => workspaces.get(id),
+      applyWorkspaceGraph: (id, next) => {
+        workspaces.set(id, { nodes: [...next.nodes], edges: [...next.edges] });
+      },
+      getBusyNodeIds: () => busyIds,
+      now: () => {
+        tick += 10;
+        return tick;
+      },
+      generateId: (prefix) => {
+        seq += 1;
+        return `${prefix}_cm_${seq}`;
+      },
+    });
+
+    // Between Step 1 and Step 2, simulate concurrent user editing mod-2 (marking it busy & bumping updatedAt)
+    // AND manually deleting the Step-1-created node "Step 1 可删子节点"!
+    controller.subscribe((ev) => {
+      if (ev.type === "step_completed" && ev.summary.step === 1) {
+        const live = workspaces.get(wsId);
+        if (!live) return;
+        const step1Deletable = live.nodes.find((n) => n.title === "Step 1 可删子节点");
+        step1CreatedNodeId = step1Deletable?.id ?? "";
+        busyIds.add(`${wsId}-mod-2`);
+
+        const userEditTs = tick + 50_000;
+        const nextNodes = live.nodes
+          .filter((n) => n.id !== step1CreatedNodeId)
+          .map((n) =>
+            n.id === `${wsId}-mod-2`
+              ? { ...n, content: "用户手动编辑的最终内容", updatedAt: userEditTs }
+              : n,
+          );
+        const nextEdges = live.edges.filter(
+          (e) => e.sourceNodeId !== step1CreatedNodeId && e.targetNodeId !== step1CreatedNodeId,
+        );
+        workspaces.set(wsId, { nodes: nextNodes, edges: nextEdges });
+      }
+    });
+
+    const res = await controller.startTurn({
+      workspaceId: wsId,
+      userMessage: "展开全部模块",
+      profile: makeProfile(),
+    }).done;
+
+    expect(res.status).toBe("completed");
+    expect(stepCall).toBe(2);
+    expect(step1CreatedNodeId.length).toBeGreaterThan(0);
+
+    // 1. Step 2 skipped busy mod-2
+    expect(
+      res.summary.skipped.some((s) => s.reason === "busy" && s.targetId === `${wsId}-mod-2`),
+    ).toBe(true);
+
+    // 2. Live graph & storage preserve user's edit on mod-2 and NEVER revive user-deleted Step-1 node!
+    const finalLiveNodes = workspaces.get(wsId)?.nodes ?? [];
+    expect(finalLiveNodes.find((n) => n.id === `${wsId}-mod-2`)?.content).toBe(
+      "用户手动编辑的最终内容",
+    );
+    expect(finalLiveNodes.some((n) => n.id === step1CreatedNodeId)).toBe(false);
+
+    const persistedDeleted = await storage.getEntity("nodes", step1CreatedNodeId);
+    expect(persistedDeleted).toBeNull();
+    const persistedEdited = await storage.getEntity("nodes", `${wsId}-mod-2`);
+    expect(persistedEdited).toBeNull(); // Skipped persistence because live.updatedAt > aiWrittenUpdatedAt!
+
+    // 3. UndoEntry stripped manually deleted Step-1 node cleanly
+    expect(res.undoEntry?.createdNodeIds.includes(step1CreatedNodeId)).toBe(false);
   });
 });
