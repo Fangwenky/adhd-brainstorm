@@ -3,14 +3,19 @@ import {
   type BranchEdgeLike,
   type CanvasEdgeKind,
   type CanvasNodeKind,
+  CHAT_MESSAGE_BOUNDS,
+  type ChatMessageRole,
+  containsPlaintextSecretField,
   DEFAULT_SYNC_PULL_LIMIT,
   type EncryptedSecretEnvelope,
   isAdapterKind,
   isCanvasNodeKind,
+  isChatMessageRole,
   isCloudSafeProviderProfilePayload,
   isIncomingLwwWinner,
   isSyncOp,
   isValidAiMetaV02Fields,
+  isValidChatMessageSyncPayload,
   isValidSyncedUserSettings,
   isValidTableJson,
   isValidUserSettingsSyncPayload,
@@ -19,6 +24,7 @@ import {
   parseSyncedUserSettingsJson,
   SYNC_ENTITY_NAMES,
   type SyncAcceptedOp,
+  type SyncChatMessageRecord,
   type SyncConflict,
   type SyncEdgeRecord,
   type SyncEntityChanges,
@@ -573,6 +579,141 @@ function normalizeUserSettingsRow(
   };
 }
 
+const syncUtf8Encoder = new TextEncoder();
+
+function exceedsUtf8Limit(value: string, maxBytes: number): boolean {
+  if (value.length > maxBytes) {
+    return true;
+  }
+  return syncUtf8Encoder.encode(value).byteLength > maxBytes;
+}
+
+function normalizeChatMessageRow(
+  op: SyncOp,
+  clientId: string,
+  existing: SyncChatMessageRecord | undefined,
+): NormalizeResult<SyncChatMessageRecord> {
+  const rec = op.record;
+  if (!isValidChatMessageSyncPayload(rec, op.deletedAt !== null)) {
+    return {
+      ok: false,
+      error:
+        "Chat message rejected: invalid role, workspace_id, JSON field, byte size limit, or forbidden secret key",
+    };
+  }
+
+  const workspaceId = asString(rec.workspace_id ?? rec.workspaceId, existing?.workspace_id ?? "");
+  if (workspaceId.trim().length === 0) {
+    return { ok: false, error: "Chat message workspace_id must be non-empty" };
+  }
+
+  const rawRole = rec.role ?? existing?.role;
+  if (!isChatMessageRole(rawRole)) {
+    return { ok: false, error: "Chat message role must be 'user' or 'assistant'" };
+  }
+
+  const content = asString(rec.content, existing?.content ?? "");
+  if (exceedsUtf8Limit(content, CHAT_MESSAGE_BOUNDS.maxContentBytes)) {
+    return { ok: false, error: "Chat message content exceeds 64 KiB UTF-8 byte limit" };
+  }
+
+  const rawOps = "ops_json" in rec ? rec.ops_json : rec.opsJson;
+  let opsJson: string | null;
+  if (rawOps === undefined) {
+    opsJson = existing?.ops_json ?? null;
+  } else if (rawOps === null) {
+    opsJson = null;
+  } else if (typeof rawOps === "string") {
+    if (exceedsUtf8Limit(rawOps, CHAT_MESSAGE_BOUNDS.maxOpsJsonBytes)) {
+      return { ok: false, error: "Chat message ops_json exceeds 64 KiB UTF-8 byte limit" };
+    }
+    opsJson = rawOps;
+  } else {
+    return { ok: false, error: "Invalid chat message ops_json" };
+  }
+
+  const rawRefIds =
+    "referenced_node_ids_json" in rec ? rec.referenced_node_ids_json : rec.referencedNodeIds;
+  let referencedNodeIdsJson: string | null;
+  if (rawRefIds === undefined) {
+    referencedNodeIdsJson = existing?.referenced_node_ids_json ?? null;
+  } else if (rawRefIds === null) {
+    referencedNodeIdsJson = null;
+  } else if (typeof rawRefIds === "string") {
+    if (exceedsUtf8Limit(rawRefIds, CHAT_MESSAGE_BOUNDS.maxReferencedNodeIdsJsonBytes)) {
+      return {
+        ok: false,
+        error: "Chat message referenced_node_ids_json exceeds 16 KiB UTF-8 byte limit",
+      };
+    }
+    referencedNodeIdsJson = rawRefIds;
+  } else if (Array.isArray(rawRefIds)) {
+    const serialized = JSON.stringify(rawRefIds);
+    if (exceedsUtf8Limit(serialized, CHAT_MESSAGE_BOUNDS.maxReferencedNodeIdsJsonBytes)) {
+      return {
+        ok: false,
+        error: "Chat message referenced_node_ids_json exceeds 16 KiB UTF-8 byte limit",
+      };
+    }
+    referencedNodeIdsJson = serialized;
+  } else {
+    return { ok: false, error: "Invalid chat message referenced_node_ids_json" };
+  }
+
+  const rawAppliedSummary =
+    "applied_summary_json" in rec ? rec.applied_summary_json : rec.appliedSummaryJson;
+  let appliedSummaryJson: string | null;
+  if (rawAppliedSummary === undefined) {
+    appliedSummaryJson = existing?.applied_summary_json ?? null;
+  } else if (rawAppliedSummary === null) {
+    appliedSummaryJson = null;
+  } else if (typeof rawAppliedSummary === "string") {
+    if (exceedsUtf8Limit(rawAppliedSummary, CHAT_MESSAGE_BOUNDS.maxAppliedSummaryJsonBytes)) {
+      return {
+        ok: false,
+        error: "Chat message applied_summary_json exceeds 32 KiB UTF-8 byte limit",
+      };
+    }
+    appliedSummaryJson = rawAppliedSummary;
+  } else {
+    return { ok: false, error: "Invalid chat message applied_summary_json" };
+  }
+
+  const model = asString(rec.model, existing?.model ?? "");
+  if (model.length > CHAT_MESSAGE_BOUNDS.maxModelChars) {
+    return { ok: false, error: "Chat message model exceeds maximum length" };
+  }
+
+  const row: SyncChatMessageRecord = {
+    id: op.id,
+    workspace_id: workspaceId,
+    role: rawRole as ChatMessageRole,
+    content,
+    ops_json: opsJson,
+    referenced_node_ids_json: referencedNodeIdsJson,
+    applied_summary_json: appliedSummaryJson,
+    model,
+    created_at: asFiniteNumber(
+      rec.created_at ?? rec.createdAt,
+      existing?.created_at ?? op.updatedAt,
+    ),
+    updated_at: op.updatedAt,
+    deleted_at: op.deletedAt,
+    client_rev: op.clientRev,
+    client_id: clientId,
+    seq: existing?.seq ?? 0,
+  };
+
+  if (containsPlaintextSecretField(row)) {
+    return {
+      ok: false,
+      error: "Chat message rejected: plaintext secret fields are forbidden",
+    };
+  }
+
+  return { ok: true, row };
+}
+
 function lwwUpsertWhere(table: SyncEntityName): string {
   return `WHERE (${table}.deleted_at IS NULL OR excluded.deleted_at IS NOT NULL)
             AND (
@@ -849,6 +990,50 @@ function buildUpsertStatement(
           opId,
         );
     }
+    case "chat_messages": {
+      const r = row as SyncChatMessageRecord;
+      return db
+        .prepare(
+          `INSERT INTO chat_messages (
+            id, workspace_id, role, content, ops_json, referenced_node_ids_json,
+            applied_summary_json, model, created_at, updated_at, deleted_at,
+            client_rev, client_id, seq
+          )
+          SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, (SELECT last_seq + 1 FROM sync_state WHERE id = 1)
+          WHERE NOT EXISTS (SELECT 1 FROM sync_ops_seen WHERE op_id = ?)
+          ON CONFLICT(id) DO UPDATE SET
+            workspace_id = excluded.workspace_id,
+            role = excluded.role,
+            content = excluded.content,
+            ops_json = excluded.ops_json,
+            referenced_node_ids_json = excluded.referenced_node_ids_json,
+            applied_summary_json = excluded.applied_summary_json,
+            model = excluded.model,
+            created_at = excluded.created_at,
+            updated_at = excluded.updated_at,
+            deleted_at = excluded.deleted_at,
+            client_rev = excluded.client_rev,
+            client_id = excluded.client_id,
+            seq = excluded.seq
+          ${whereClause}`,
+        )
+        .bind(
+          r.id,
+          r.workspace_id,
+          r.role,
+          r.content,
+          r.ops_json,
+          r.referenced_node_ids_json,
+          r.applied_summary_json,
+          r.model,
+          r.created_at,
+          r.updated_at,
+          r.deleted_at,
+          r.client_rev,
+          r.client_id,
+          opId,
+        );
+    }
   }
 }
 
@@ -865,9 +1050,19 @@ async function loadExistingRow(
   return row ?? undefined;
 }
 
-const LEGACY_SYNC_ENTITY_NAMES = SYNC_ENTITY_NAMES.filter(
-  (name): name is Exclude<SyncEntityName, "user_settings"> => name !== "user_settings",
+const V03_SYNC_ENTITY_NAMES = SYNC_ENTITY_NAMES.filter(
+  (name): name is Exclude<SyncEntityName, "chat_messages"> => name !== "chat_messages",
 );
+
+const V02_SYNC_ENTITY_NAMES = V03_SYNC_ENTITY_NAMES.filter(
+  (name): name is Exclude<SyncEntityName, "chat_messages" | "user_settings"> =>
+    name !== "user_settings",
+);
+
+function isMissingChatMessagesTableError(err: unknown): boolean {
+  const message = err instanceof Error ? err.message : String(err);
+  return /no such table:\s*chat_messages/i.test(message);
+}
 
 function isMissingUserSettingsTableError(err: unknown): boolean {
   const message = err instanceof Error ? err.message : String(err);
@@ -882,6 +1077,7 @@ function createEmptyChanges(): SyncEntityChanges {
     edges: [],
     provider_profiles: [],
     user_settings: [],
+    chat_messages: [],
   };
 }
 
@@ -1055,6 +1251,13 @@ export function createSyncRoutes(now: () => number) {
             op,
             clientId,
             existing as SyncUserSettingsRecord | undefined,
+          );
+          break;
+        case "chat_messages":
+          normalized = normalizeChatMessageRow(
+            op,
+            clientId,
+            existing as SyncChatMessageRecord | undefined,
           );
           break;
       }
@@ -1383,24 +1586,34 @@ export function createSyncRoutes(now: () => number) {
     const fetchLimit = limit + 1;
     let queriedEntities: readonly SyncEntityName[] = SYNC_ENTITY_NAMES;
     let tableResults: D1Result<unknown>[];
-    try {
-      const tableQueries = SYNC_ENTITY_NAMES.map((table) =>
-        db
-          .prepare(`SELECT * FROM ${table} WHERE seq > ? AND seq <= ? ORDER BY seq ASC LIMIT ?`)
-          .bind(cursor, headSeq, fetchLimit),
+    const runPullBatch = (entities: readonly SyncEntityName[]) =>
+      db.batch(
+        entities.map((table) =>
+          db
+            .prepare(`SELECT * FROM ${table} WHERE seq > ? AND seq <= ? ORDER BY seq ASC LIMIT ?`)
+            .bind(cursor, headSeq, fetchLimit),
+        ),
       );
-      tableResults = await db.batch(tableQueries);
+    try {
+      tableResults = await runPullBatch(SYNC_ENTITY_NAMES);
     } catch (err) {
-      if (!isMissingUserSettingsTableError(err)) {
+      if (isMissingChatMessagesTableError(err)) {
+        try {
+          queriedEntities = V03_SYNC_ENTITY_NAMES;
+          tableResults = await runPullBatch(V03_SYNC_ENTITY_NAMES);
+        } catch (err2) {
+          if (!isMissingUserSettingsTableError(err2)) {
+            throw err2;
+          }
+          queriedEntities = V02_SYNC_ENTITY_NAMES;
+          tableResults = await runPullBatch(V02_SYNC_ENTITY_NAMES);
+        }
+      } else if (isMissingUserSettingsTableError(err)) {
+        queriedEntities = V02_SYNC_ENTITY_NAMES;
+        tableResults = await runPullBatch(V02_SYNC_ENTITY_NAMES);
+      } else {
         throw err;
       }
-      queriedEntities = LEGACY_SYNC_ENTITY_NAMES;
-      const legacyQueries = LEGACY_SYNC_ENTITY_NAMES.map((table) =>
-        db
-          .prepare(`SELECT * FROM ${table} WHERE seq > ? AND seq <= ? ORDER BY seq ASC LIMIT ?`)
-          .bind(cursor, headSeq, fetchLimit),
-      );
-      tableResults = await db.batch(legacyQueries);
     }
 
     const merged: Array<{ entity: SyncEntityName; row: SyncEntityRecord }> = [];
@@ -1443,6 +1656,9 @@ export function createSyncRoutes(now: () => number) {
         case "user_settings":
           changes.user_settings?.push(item.row as SyncUserSettingsRecord);
           break;
+        case "chat_messages":
+          changes.chat_messages?.push(item.row as SyncChatMessageRecord);
+          break;
       }
     }
 
@@ -1460,50 +1676,72 @@ export function createSyncRoutes(now: () => number) {
   sync.get("/snapshot", async (c) => {
     const db = c.env.DB;
     let batchResults: D1Result<unknown>[];
-    let hasUserSettingsTable = true;
-    try {
-      batchResults = await db.batch([
+    let queriedEntities: readonly SyncEntityName[] = SYNC_ENTITY_NAMES;
+    const runSnapshotBatch = (entities: readonly SyncEntityName[]) =>
+      db.batch([
         db.prepare("SELECT last_seq FROM sync_state WHERE id = 1"),
-        ...SYNC_ENTITY_NAMES.map((table) =>
+        ...entities.map((table) =>
           db.prepare(
             `SELECT * FROM ${table} WHERE deleted_at IS NULL AND seq <= (SELECT last_seq FROM sync_state WHERE id = 1) ORDER BY seq ASC`,
           ),
         ),
       ]);
+    try {
+      batchResults = await runSnapshotBatch(SYNC_ENTITY_NAMES);
     } catch (err) {
-      if (!isMissingUserSettingsTableError(err)) {
+      if (isMissingChatMessagesTableError(err)) {
+        try {
+          queriedEntities = V03_SYNC_ENTITY_NAMES;
+          batchResults = await runSnapshotBatch(V03_SYNC_ENTITY_NAMES);
+        } catch (err2) {
+          if (!isMissingUserSettingsTableError(err2)) {
+            throw err2;
+          }
+          queriedEntities = V02_SYNC_ENTITY_NAMES;
+          batchResults = await runSnapshotBatch(V02_SYNC_ENTITY_NAMES);
+        }
+      } else if (isMissingUserSettingsTableError(err)) {
+        queriedEntities = V02_SYNC_ENTITY_NAMES;
+        batchResults = await runSnapshotBatch(V02_SYNC_ENTITY_NAMES);
+      } else {
         throw err;
       }
-      hasUserSettingsTable = false;
-      batchResults = await db.batch([
-        db.prepare("SELECT last_seq FROM sync_state WHERE id = 1"),
-        ...LEGACY_SYNC_ENTITY_NAMES.map((table) =>
-          db.prepare(
-            `SELECT * FROM ${table} WHERE deleted_at IS NULL AND seq <= (SELECT last_seq FROM sync_state WHERE id = 1) ORDER BY seq ASC`,
-          ),
-        ),
-      ]);
     }
 
     const stateResult = batchResults[0] as D1Result<{ last_seq: number }> | undefined;
     const headSeq = stateResult?.results?.[0]?.last_seq ?? 0;
 
-    const changes: SyncEntityChanges = {
-      workspaces: ((batchResults[1] as D1Result<SyncWorkspaceRecord> | undefined)?.results ??
-        []) as SyncWorkspaceRecord[],
-      workspace_links: ((batchResults[2] as D1Result<SyncWorkspaceLinkRecord> | undefined)
-        ?.results ?? []) as SyncWorkspaceLinkRecord[],
-      nodes: ((batchResults[3] as D1Result<SyncNodeRecord> | undefined)?.results ??
-        []) as SyncNodeRecord[],
-      edges: ((batchResults[4] as D1Result<SyncEdgeRecord> | undefined)?.results ??
-        []) as SyncEdgeRecord[],
-      provider_profiles: ((batchResults[5] as D1Result<SyncProviderProfileRecord> | undefined)
-        ?.results ?? []) as SyncProviderProfileRecord[],
-      user_settings: hasUserSettingsTable
-        ? (((batchResults[6] as D1Result<SyncUserSettingsRecord> | undefined)?.results ??
-            []) as SyncUserSettingsRecord[])
-        : [],
-    };
+    const changes = createEmptyChanges();
+    for (let i = 0; i < queriedEntities.length; i += 1) {
+      const entity = queriedEntities[i];
+      if (!entity) {
+        continue;
+      }
+      const rows = (batchResults[i + 1] as D1Result<SyncEntityRecord> | undefined)?.results ?? [];
+      switch (entity) {
+        case "workspaces":
+          changes.workspaces = rows as SyncWorkspaceRecord[];
+          break;
+        case "workspace_links":
+          changes.workspace_links = rows as SyncWorkspaceLinkRecord[];
+          break;
+        case "nodes":
+          changes.nodes = rows as SyncNodeRecord[];
+          break;
+        case "edges":
+          changes.edges = rows as SyncEdgeRecord[];
+          break;
+        case "provider_profiles":
+          changes.provider_profiles = rows as SyncProviderProfileRecord[];
+          break;
+        case "user_settings":
+          changes.user_settings = rows as SyncUserSettingsRecord[];
+          break;
+        case "chat_messages":
+          changes.chat_messages = rows as SyncChatMessageRecord[];
+          break;
+      }
+    }
 
     return c.json({ headSeq, changes }, 200);
   });

@@ -1,5 +1,6 @@
 import {
   SYNC_ENTITY_NAMES,
+  type SyncChatMessageRecord,
   type SyncConflict,
   type SyncEntityChanges,
   type SyncEntityName,
@@ -37,7 +38,7 @@ import {
 } from "./storage.js";
 
 export const DEFAULT_IDB_NAME = "adhd-brainstorm-local";
-export const DEFAULT_IDB_VERSION = 2;
+export const DEFAULT_IDB_VERSION = 3;
 
 const STORE_LOCAL_SECRETS = "local_secrets";
 const STORE_VAULT_KEYS = "vault_keys";
@@ -106,7 +107,7 @@ export class IndexedDBStorage implements StorageAdapter {
         for (const entity of SYNC_ENTITY_NAMES) {
           if (!db.objectStoreNames.contains(entity)) {
             const store = db.createObjectStore(entity, { keyPath: "id" });
-            if (entity === "nodes" || entity === "edges") {
+            if (entity === "nodes" || entity === "edges" || entity === "chat_messages") {
               store.createIndex("by_workspace", "workspace_id", { unique: false });
             }
           }
@@ -189,7 +190,7 @@ export class IndexedDBStorage implements StorageAdapter {
 
     if (
       options?.workspaceId !== undefined &&
-      (entity === "nodes" || entity === "edges") &&
+      (entity === "nodes" || entity === "edges" || entity === "chat_messages") &&
       store.indexNames.contains("by_workspace")
     ) {
       const idx = store.index("by_workspace");
@@ -337,6 +338,30 @@ export class IndexedDBStorage implements StorageAdapter {
         ? { ...prepared.outboxEntry, record: { ...prepared.outboxEntry.record } }
         : null,
     };
+  }
+
+  async listChatMessages(
+    workspaceId: string,
+    options?: { includeDeleted?: boolean },
+  ): Promise<SyncChatMessageRecord[]> {
+    return this.listEntities("chat_messages", {
+      workspaceId,
+      includeDeleted: options?.includeDeleted,
+    });
+  }
+
+  async saveChatMessage(
+    input: SyncEntityWriteInput<"chat_messages">,
+    options?: PutEntityOptions,
+  ): Promise<PutEntityResult<"chat_messages">> {
+    return this.putEntity("chat_messages", input, options);
+  }
+
+  async deleteChatMessage(
+    id: string,
+    options?: DeleteEntityOptions,
+  ): Promise<PutEntityResult<"chat_messages"> | null> {
+    return this.deleteEntity("chat_messages", id, options);
   }
 
   async purgeLocalEntities(

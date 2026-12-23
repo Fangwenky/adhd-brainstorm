@@ -1363,11 +1363,12 @@ describe("Cloudflare D1 0003_v03_sync_settings.sql 3-generation lossless migrati
         edges: [],
         provider_profiles: [],
         user_settings: [],
+        chat_messages: [],
       },
     });
     expect(batchCalls).toBe(0);
     const entityTablePattern =
-      /\bFROM\s+(workspaces|workspace_links|nodes|edges|provider_profiles|user_settings)\b/i;
+      /\bFROM\s+(workspaces|workspace_links|nodes|edges|provider_profiles|user_settings|chat_messages)\b/i;
     expect(recordedSqls.some((sql) => entityTablePattern.test(sql))).toBe(false);
     expect(recordedSqls.some((sql) => /FROM\s+sync_state\b/i.test(sql))).toBe(true);
 

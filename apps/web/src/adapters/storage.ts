@@ -3,11 +3,13 @@ import {
   type AiNodeMeta,
   type CanvasEdge,
   type CanvasNode,
+  type ChatMessage,
   compareLwwStamp,
   containsPlaintextSecretField,
   createTableData,
   deriveSummary,
   isCanvasNodeKind,
+  isChatMessageRole,
   isCloudSafeProviderProfile,
   isCloudSafeProviderProfilePayload,
   isEncryptedSecretJson,
@@ -16,6 +18,7 @@ import {
   isSourceSelection,
   isStreamUsageStats,
   isTableData,
+  isValidChatMessageSyncPayload,
   isValidUserSettingsSyncPayload,
   nextMonotonicTimestamp,
   type ProviderProfile,
@@ -23,6 +26,7 @@ import {
   type SourceSelection,
   type StreamUsageStats,
   SYNC_ENTITY_NAMES,
+  type SyncChatMessageRecord,
   type SyncConflict,
   type SyncEdgeRecord,
   type SyncEntityChanges,
@@ -170,6 +174,21 @@ export interface StorageAdapter {
     id: string,
     options?: DeleteEntityOptions,
   ): Promise<PutEntityResult<E> | null>;
+
+  listChatMessages(
+    workspaceId: string,
+    options?: { includeDeleted?: boolean },
+  ): Promise<SyncChatMessageRecord[]>;
+
+  saveChatMessage(
+    input: SyncEntityWriteInput<"chat_messages">,
+    options?: PutEntityOptions,
+  ): Promise<PutEntityResult<"chat_messages">>;
+
+  deleteChatMessage(
+    id: string,
+    options?: DeleteEntityOptions,
+  ): Promise<PutEntityResult<"chat_messages"> | null>;
 
   /**
    * Physically removes local-only rows WITHOUT writing tombstones and WITHOUT enqueuing into or
@@ -425,6 +444,45 @@ export function sanitizeUserSettingsRecord(raw: SyncUserSettingsRecord): SyncUse
   };
 }
 
+/**
+ * Validates and canonicalizes a `chat_messages` sync record, failing closed on invalid roles,
+ * missing workspace_id, oversized/malformed JSON fields, or plaintext secret keys.
+ */
+export function sanitizeChatMessageRecord(raw: SyncChatMessageRecord): SyncChatMessageRecord {
+  const deletedAt =
+    raw.deleted_at === null || raw.deleted_at === undefined ? null : Number(raw.deleted_at);
+  if (
+    containsPlaintextSecretField(raw) ||
+    !isValidChatMessageSyncPayload(raw, deletedAt !== null)
+  ) {
+    throw new StorageSecurityError(
+      "Chat message rejected: failed schema, size-limit, or plaintext-secret verification.",
+    );
+  }
+  const role = raw.role;
+  if (!isChatMessageRole(role)) {
+    throw new StorageSecurityError("Chat message rejected: role must be 'user' or 'assistant'.");
+  }
+  return {
+    id: String(raw.id),
+    workspace_id: String(raw.workspace_id),
+    role,
+    content: typeof raw.content === "string" ? raw.content : "",
+    ops_json: typeof raw.ops_json === "string" ? raw.ops_json : null,
+    referenced_node_ids_json:
+      typeof raw.referenced_node_ids_json === "string" ? raw.referenced_node_ids_json : null,
+    applied_summary_json:
+      typeof raw.applied_summary_json === "string" ? raw.applied_summary_json : null,
+    model: typeof raw.model === "string" ? raw.model : "",
+    created_at: Number(raw.created_at),
+    updated_at: Number(raw.updated_at),
+    deleted_at: deletedAt,
+    client_rev: Number(raw.client_rev),
+    client_id: String(raw.client_id),
+    seq: Number(raw.seq),
+  };
+}
+
 export function syncProviderProfileToDomain(record: SyncProviderProfileRecord): ProviderProfile {
   let config: Record<string, unknown> = {};
   try {
@@ -501,6 +559,19 @@ export function isEligibleForCloudOutbox<E extends SyncEntityName>(
     return true;
   }
 
+  if (entity === "chat_messages") {
+    const chatRec = record as SyncChatMessageRecord;
+    if (
+      containsPlaintextSecretField(chatRec) ||
+      !isValidChatMessageSyncPayload(chatRec, chatRec.deleted_at !== null)
+    ) {
+      throw new StorageSecurityError(
+        "Chat message rejected from cloud outbox: failed schema or plaintext-secret verification.",
+      );
+    }
+    return true;
+  }
+
   if (entity !== "provider_profiles") {
     return true;
   }
@@ -540,6 +611,19 @@ export function normalizeSyncEntityRecord<E extends SyncEntityName>(
       ...node,
       is_root: node.is_root === 1 ? 1 : 0,
       table_json: typeof node.table_json === "string" ? node.table_json : null,
+    } as SyncEntityRecordMap[E];
+  }
+  if (entity === "chat_messages") {
+    const msg = record as SyncChatMessageRecord;
+    return {
+      ...msg,
+      content: typeof msg.content === "string" ? msg.content : "",
+      ops_json: typeof msg.ops_json === "string" ? msg.ops_json : null,
+      referenced_node_ids_json:
+        typeof msg.referenced_node_ids_json === "string" ? msg.referenced_node_ids_json : null,
+      applied_summary_json:
+        typeof msg.applied_summary_json === "string" ? msg.applied_summary_json : null,
+      model: typeof msg.model === "string" ? msg.model : "",
     } as SyncEntityRecordMap[E];
   }
   return { ...record };
@@ -655,6 +739,8 @@ export function prepareLocalEntityWrite<E extends SyncEntityName>(
     ) as SyncEntityRecordMap[E];
   } else if (entity === "user_settings") {
     record = sanitizeUserSettingsRecord(record as SyncUserSettingsRecord) as SyncEntityRecordMap[E];
+  } else if (entity === "chat_messages") {
+    record = sanitizeChatMessageRecord(record as SyncChatMessageRecord) as SyncEntityRecordMap[E];
   }
 
   if (skipOutbox) {
@@ -832,8 +918,11 @@ export function filterEntityMatchesOptions<E extends SyncEntityName>(
   if (!options?.includeDeleted && record.deleted_at !== null) {
     return false;
   }
-  if (options?.workspaceId !== undefined && (entity === "nodes" || entity === "edges")) {
-    const wsRecord = record as SyncNodeRecord | SyncEdgeRecord;
+  if (
+    options?.workspaceId !== undefined &&
+    (entity === "nodes" || entity === "edges" || entity === "chat_messages")
+  ) {
+    const wsRecord = record as SyncNodeRecord | SyncEdgeRecord | SyncChatMessageRecord;
     if (wsRecord.workspace_id !== options.workspaceId) {
       return false;
     }
@@ -1140,6 +1229,50 @@ export function syncEdgeRecordToCanvasEdge(record: SyncEdgeRecord): CanvasEdge {
     createdAt: record.created_at,
     updatedAt: record.updated_at,
     deletedAt: record.deleted_at,
+  };
+}
+
+export function syncChatMessageRecordToDomain(record: SyncChatMessageRecord): ChatMessage {
+  let referencedNodeIds: string[] = [];
+  if (typeof record.referenced_node_ids_json === "string") {
+    try {
+      const parsed: unknown = JSON.parse(record.referenced_node_ids_json);
+      if (Array.isArray(parsed)) {
+        referencedNodeIds = parsed.filter((id): id is string => typeof id === "string");
+      }
+    } catch {
+      referencedNodeIds = [];
+    }
+  }
+  return {
+    id: record.id,
+    workspaceId: record.workspace_id,
+    role: record.role,
+    content: record.content,
+    opsJson: record.ops_json,
+    referencedNodeIds,
+    appliedSummaryJson: record.applied_summary_json,
+    model: record.model,
+    createdAt: record.created_at,
+    updatedAt: record.updated_at,
+    deletedAt: record.deleted_at,
+  };
+}
+
+export function chatMessageToSyncInput(message: ChatMessage): SyncEntityWriteInput<"chat_messages"> {
+  return {
+    id: message.id,
+    workspace_id: message.workspaceId,
+    role: message.role,
+    content: message.content,
+    ops_json: message.opsJson,
+    referenced_node_ids_json:
+      message.referencedNodeIds.length > 0 ? JSON.stringify(message.referencedNodeIds) : null,
+    applied_summary_json: message.appliedSummaryJson,
+    model: message.model,
+    created_at: message.createdAt,
+    updated_at: message.updatedAt,
+    deleted_at: message.deletedAt,
   };
 }
 

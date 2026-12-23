@@ -1586,6 +1586,7 @@ describe("local-first incremental sync API (/api/sync/*)", () => {
         edges: [],
         provider_profiles: [],
         user_settings: [],
+        chat_messages: [],
       },
     });
 
@@ -2227,5 +2228,356 @@ describe("local-first incremental sync API (/api/sync/*)", () => {
       );
       expect(badSourceSelectionRes.status).toBe(400);
     }
+  });
+
+  it("supports v0.6 chat_messages 7th sync entity: push/pull/snapshot, LWW, tombstones, strict validation, plaintext secret rejection, and legacy 6-entity client compatibility", async () => {
+    const { app, env, authHeaders } = await setupAuthedApi();
+
+    // 1. Push valid user & assistant chat_messages + legacy workspace op in same batch
+    const pushRes = await app.request(
+      "https://worker.example/api/sync/push",
+      {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({
+          clientId: "client-v06-a",
+          ops: [
+            {
+              opId: "op-v06-ws",
+              entity: "workspaces",
+              id: "ws-chat-1",
+              record: { title: "Brainstorm 画布" },
+              updatedAt: 10_000,
+              clientRev: 1,
+              deletedAt: null,
+            },
+            {
+              opId: "op-v06-msg-1",
+              entity: "chat_messages",
+              id: "msg-1",
+              record: {
+                workspace_id: "ws-chat-1",
+                role: "user",
+                content: "帮我拆解分布式锁",
+                ops_json: null,
+                referenced_node_ids_json: JSON.stringify(["node-a"]),
+                applied_summary_json: null,
+                model: "",
+              },
+              updatedAt: 10_001,
+              clientRev: 1,
+              deletedAt: null,
+            },
+            {
+              opId: "op-v06-msg-2",
+              entity: "chat_messages",
+              id: "msg-2",
+              record: {
+                workspace_id: "ws-chat-1",
+                role: "assistant",
+                content: "已为你拆解出 Redis 与 etcd 两个核心分支。",
+                ops_json: JSON.stringify([
+                  { op: "create_node", tempId: "t1", title: "Redis / Redlock" },
+                ]),
+                referenced_node_ids_json: JSON.stringify(["node-a"]),
+                applied_summary_json: JSON.stringify({
+                  createdNodes: 1,
+                  updatedNodes: 0,
+                  deletedNodes: 0,
+                }),
+                model: "claude-sonnet-4-5",
+              },
+              updatedAt: 10_002,
+              clientRev: 1,
+              deletedAt: null,
+            },
+          ],
+        }),
+      },
+      env,
+    );
+    expect(pushRes.status).toBe(200);
+    const pushBody = (await pushRes.json()) as SyncPushResponse;
+    expect(pushBody.accepted).toHaveLength(3);
+    expect(pushBody.conflicts).toHaveLength(0);
+    expect(pushBody.serverSeq).toBe(3);
+
+    // 2. Pull & Snapshot return chat_messages intact
+    const pullRes = await app.request(
+      "https://worker.example/api/sync/pull?cursor=0&limit=50",
+      { headers: authHeaders },
+      env,
+    );
+    expect(pullRes.status).toBe(200);
+    const pullBody = (await pullRes.json()) as SyncPullResponse;
+    expect(pullBody.changes.chat_messages).toHaveLength(2);
+    expect(pullBody.changes.chat_messages?.[0]?.role).toBe("user");
+    expect(pullBody.changes.chat_messages?.[1]?.role).toBe("assistant");
+    expect(pullBody.changes.chat_messages?.[1]?.model).toBe("claude-sonnet-4-5");
+
+    // 3. LWW conflict resolution + tombstone soft-delete (and non-resurrection)
+    const staleUpdateRes = await app.request(
+      "https://worker.example/api/sync/push",
+      {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({
+          clientId: "client-v06-b",
+          ops: [
+            {
+              opId: "op-v06-stale",
+              entity: "chat_messages",
+              id: "msg-2",
+              record: {
+                workspace_id: "ws-chat-1",
+                role: "assistant",
+                content: "stale edit",
+              },
+              updatedAt: 9_999,
+              clientRev: 1,
+              deletedAt: null,
+            },
+          ],
+        }),
+      },
+      env,
+    );
+    expect(staleUpdateRes.status).toBe(200);
+    const staleBody = (await staleUpdateRes.json()) as SyncPushResponse;
+    expect(staleBody.accepted).toHaveLength(0);
+    expect(staleBody.conflicts).toHaveLength(1);
+    expect(staleBody.conflicts[0]?.entity).toBe("chat_messages");
+
+    // Newer update wins LWW (e.g. marking applied_summary_json.undone = true)
+    const undoUpdateRes = await app.request(
+      "https://worker.example/api/sync/push",
+      {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({
+          clientId: "client-v06-a",
+          ops: [
+            {
+              opId: "op-v06-undo",
+              entity: "chat_messages",
+              id: "msg-2",
+              record: {
+                workspace_id: "ws-chat-1",
+                role: "assistant",
+                applied_summary_json: JSON.stringify({ createdNodes: 1, undone: true }),
+              },
+              updatedAt: 10_010,
+              clientRev: 2,
+              deletedAt: null,
+            },
+          ],
+        }),
+      },
+      env,
+    );
+    expect(undoUpdateRes.status).toBe(200);
+    expect(((await undoUpdateRes.json()) as SyncPushResponse).accepted).toHaveLength(1);
+
+    // Tombstone delete msg-1 and verify non-resurrection
+    const deleteRes = await app.request(
+      "https://worker.example/api/sync/push",
+      {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({
+          clientId: "client-v06-a",
+          ops: [
+            {
+              opId: "op-v06-del-1",
+              entity: "chat_messages",
+              id: "msg-1",
+              record: { workspace_id: "ws-chat-1", role: "user" },
+              updatedAt: 10_020,
+              clientRev: 2,
+              deletedAt: 10_020,
+            },
+          ],
+        }),
+      },
+      env,
+    );
+    expect(deleteRes.status).toBe(200);
+    expect(((await deleteRes.json()) as SyncPushResponse).accepted).toHaveLength(1);
+
+    const resurrectRes = await app.request(
+      "https://worker.example/api/sync/push",
+      {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({
+          clientId: "client-v06-b",
+          ops: [
+            {
+              opId: "op-v06-resurrect-1",
+              entity: "chat_messages",
+              id: "msg-1",
+              record: { workspace_id: "ws-chat-1", role: "user", content: "try resurrect" },
+              updatedAt: 20_000,
+              clientRev: 9,
+              deletedAt: null,
+            },
+          ],
+        }),
+      },
+      env,
+    );
+    expect(resurrectRes.status).toBe(200);
+    const resurrectBody = (await resurrectRes.json()) as SyncPushResponse;
+    expect(resurrectBody.accepted).toHaveLength(0);
+    expect(resurrectBody.conflicts).toHaveLength(1);
+
+    // Snapshot excludes soft-deleted msg-1 and keeps msg-2
+    const snapRes = await app.request(
+      "https://worker.example/api/sync/snapshot",
+      { headers: authHeaders },
+      env,
+    );
+    expect(snapRes.status).toBe(200);
+    const snapBody = (await snapRes.json()) as SyncSnapshotResponse;
+    expect(snapBody.changes.chat_messages?.map((m) => m.id)).toEqual(["msg-2"]);
+    expect(JSON.parse(snapBody.changes.chat_messages?.[0]?.applied_summary_json ?? "{}")).toEqual({
+      createdNodes: 1,
+      undone: true,
+    });
+
+    // 4. Strict server-side validation rejections (HTTP 400):
+    const invalidCases: Array<{ opId: string; record: Record<string, unknown> }> = [
+      // invalid role
+      {
+        opId: "bad-role",
+        record: { workspace_id: "ws-chat-1", role: "system", content: "hi" },
+      },
+      // empty workspace_id
+      {
+        opId: "bad-ws",
+        record: { workspace_id: "   ", role: "user", content: "hi" },
+      },
+      // content > 64 KiB UTF-8
+      {
+        opId: "bad-content-size",
+        record: { workspace_id: "ws-chat-1", role: "user", content: "汉".repeat(22_000) },
+      },
+      // ops_json > 64 KiB UTF-8
+      {
+        opId: "bad-ops-size",
+        record: {
+          workspace_id: "ws-chat-1",
+          role: "assistant",
+          ops_json: JSON.stringify({ pad: "a".repeat(65 * 1024) }),
+        },
+      },
+      // referenced_node_ids_json > 16 KiB UTF-8
+      {
+        opId: "bad-ref-size",
+        record: {
+          workspace_id: "ws-chat-1",
+          role: "user",
+          referenced_node_ids_json: JSON.stringify(["n".repeat(17 * 1024)]),
+        },
+      },
+      // referenced_node_ids_json malformed JSON
+      {
+        opId: "bad-ref-json",
+        record: {
+          workspace_id: "ws-chat-1",
+          role: "user",
+          referenced_node_ids_json: "{not-json",
+        },
+      },
+      // applied_summary_json > 32 KiB UTF-8
+      {
+        opId: "bad-summary-size",
+        record: {
+          workspace_id: "ws-chat-1",
+          role: "assistant",
+          applied_summary_json: JSON.stringify({ pad: "a".repeat(33 * 1024) }),
+        },
+      },
+      // applied_summary_json malformed JSON
+      {
+        opId: "bad-summary-json",
+        record: {
+          workspace_id: "ws-chat-1",
+          role: "assistant",
+          applied_summary_json: "[broken",
+        },
+      },
+      // plaintext secret key at top-level
+      {
+        opId: "bad-secret-top",
+        record: {
+          workspace_id: "ws-chat-1",
+          role: "user",
+          content: "hi",
+          apiKey: "sk-secret-leak",
+        },
+      },
+      // plaintext secret key hidden inside ops_json
+      {
+        opId: "bad-secret-ops",
+        record: {
+          workspace_id: "ws-chat-1",
+          role: "assistant",
+          ops_json: JSON.stringify([{ op: "create_node", apiKey: "sk-hidden" }]),
+        },
+      },
+    ];
+
+    for (const testCase of invalidCases) {
+      const res = await app.request(
+        "https://worker.example/api/sync/push",
+        {
+          method: "POST",
+          headers: authHeaders,
+          body: JSON.stringify({
+            clientId: "client-v06-a",
+            ops: [
+              {
+                opId: testCase.opId,
+                entity: "chat_messages",
+                id: `msg-${testCase.opId}`,
+                record: testCase.record,
+                updatedAt: 30_000,
+                clientRev: 1,
+                deletedAt: null,
+              },
+            ],
+          }),
+        },
+        env,
+      );
+      expect(res.status, `Expected 400 for ${testCase.opId}`).toBe(400);
+    }
+
+    // 5. Legacy 6-entity client compatibility: pushing only workspaces/nodes works 100% unchanged
+    const legacyPush = await app.request(
+      "https://worker.example/api/sync/push",
+      {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({
+          clientId: "client-v05-legacy",
+          ops: [
+            {
+              opId: "op-legacy-node-1",
+              entity: "nodes",
+              id: "node-legacy-1",
+              record: { workspace_id: "ws-chat-1", kind: "note", title: "Legacy client node" },
+              updatedAt: 31_000,
+              clientRev: 1,
+              deletedAt: null,
+            },
+          ],
+        }),
+      },
+      env,
+    );
+    expect(legacyPush.status).toBe(200);
+    expect(((await legacyPush.json()) as SyncPushResponse).accepted).toHaveLength(1);
   });
 });

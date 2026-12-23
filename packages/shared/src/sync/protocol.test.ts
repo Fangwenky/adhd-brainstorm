@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import {
+  CHAT_MESSAGE_BOUNDS,
   DEFAULT_SYNCED_USER_SETTINGS,
   DEFAULT_USER_SETTINGS_ID,
   isValidSyncedUserSettings,
@@ -18,12 +19,14 @@ import {
   isSyncPushRequest,
   isSyncPushResponse,
   isSyncSnapshotResponse,
+  isValidChatMessageSyncPayload,
   isValidNodeSyncPayload,
   isValidTableJson,
   isValidUserSettingsSyncPayload,
   isValidWorkspaceSyncPayload,
   MAX_SYNC_PUSH_BATCH_SIZE,
   nextMonotonicTimestamp,
+  SYNC_ENTITY_NAMES,
 } from "./protocol.js";
 
 describe("sync protocol deterministic LWW & contracts", () => {
@@ -511,5 +514,68 @@ describe("sync protocol deterministic LWW & contracts", () => {
         '{"columns":[{"id":"c1","label":"A"}],"rows":[{"id":"r1","cells":{"c1":"ok","orphan":"bad"}}]}',
       ),
     ).toBe(false);
+  });
+
+  it("validates chat_messages as the 7th sync entity with strict role, workspace_id, UTF-8 byte caps, JSON checks, and secret rejection", () => {
+    expect(SYNC_ENTITY_NAMES).toHaveLength(7);
+    expect(isSyncEntityName("chat_messages")).toBe(true);
+
+    expect(
+      isSyncOp({
+        opId: "op-chat-valid",
+        entity: "chat_messages",
+        id: "msg-1",
+        record: {
+          workspace_id: "ws-1",
+          role: "assistant",
+          content: "已生成 2 个节点",
+          ops_json: JSON.stringify([{ op: "create_node", title: "节点 A" }]),
+          referenced_node_ids_json: JSON.stringify(["n-1"]),
+          applied_summary_json: JSON.stringify({ createdNodes: 1 }),
+          model: "claude-sonnet-4-5",
+        },
+        updatedAt: 1000,
+        clientRev: 1,
+        deletedAt: null,
+      }),
+    ).toBe(true);
+
+    expect(
+      isValidChatMessageSyncPayload({ workspace_id: "ws-1", role: "system", content: "hi" }),
+    ).toBe(false);
+    expect(isValidChatMessageSyncPayload({ workspace_id: "", role: "user", content: "hi" })).toBe(
+      false,
+    );
+    expect(
+      isValidChatMessageSyncPayload({
+        workspace_id: "ws-1",
+        role: "user",
+        content: "a".repeat(CHAT_MESSAGE_BOUNDS.maxContentBytes + 1),
+      }),
+    ).toBe(false);
+    expect(
+      isValidChatMessageSyncPayload({
+        workspace_id: "ws-1",
+        role: "assistant",
+        ops_json: "{invalid",
+      }),
+    ).toBe(false);
+    expect(
+      isValidChatMessageSyncPayload({
+        workspace_id: "ws-1",
+        role: "user",
+        referenced_node_ids_json: JSON.stringify([123]),
+      }),
+    ).toBe(false);
+    expect(
+      isValidChatMessageSyncPayload({
+        workspace_id: "ws-1",
+        role: "assistant",
+        applied_summary_json: JSON.stringify({ apiKey: "sk-leak" }),
+      }),
+    ).toBe(false);
+
+    expect(isValidChatMessageSyncPayload({ workspace_id: "ws-1", role: "user" }, true)).toBe(true);
+    expect(isValidChatMessageSyncPayload({ role: "invalid" }, true)).toBe(false);
   });
 });

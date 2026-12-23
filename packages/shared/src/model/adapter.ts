@@ -205,7 +205,15 @@ export function containsPlaintextSecretField(value: unknown, maxDepth = 8): bool
       if (isForbiddenSecretKey(key)) {
         return true;
       }
-      if ((key === "config_json" || key === "settings_json") && typeof fieldValue === "string") {
+      if (
+        (key === "config_json" ||
+          key === "settings_json" ||
+          key === "ops_json" ||
+          key === "referenced_node_ids_json" ||
+          key === "applied_summary_json") &&
+        typeof fieldValue === "string" &&
+        fieldValue.length <= 64 * 1024
+      ) {
         try {
           const parsed: unknown = JSON.parse(fieldValue);
           if (inspect(parsed, depth + 1)) {

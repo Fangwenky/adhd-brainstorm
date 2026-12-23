@@ -270,6 +270,7 @@ describe("StorageAdapter outbox & provider security invariants", () => {
     const meta = await idb.getSyncMeta();
     expect(meta.clientId).toBe("idb-client");
     expect(Array.from(createdStores.keys()).sort()).toEqual([
+      "chat_messages",
       "edges",
       "local_outbox",
       "local_secrets",
@@ -283,6 +284,7 @@ describe("StorageAdapter outbox & provider security invariants", () => {
     ]);
     expect(createdStores.get("nodes")?.indexes).toContain("by_workspace");
     expect(createdStores.get("edges")?.indexes).toContain("by_workspace");
+    expect(createdStores.get("chat_messages")?.indexes).toContain("by_workspace");
     expect(createdStores.get("local_outbox")?.indexes).toContain("by_enqueued_at");
     await idb.close();
   });
@@ -1735,13 +1737,307 @@ describe("SyncEngine state machine", () => {
     const secret = await idb.getLocalSecret("prof-1");
     const meta = await idb.getSyncMeta();
 
-    expect(openedVersion).toBe(2);
-    expect(newlyCreatedStores.sort()).toEqual(["user_settings", "vault_keys"]);
+    expect(openedVersion).toBe(3);
+    expect(newlyCreatedStores.sort()).toEqual(["chat_messages", "user_settings", "vault_keys"]);
     expect(clearedStores).toEqual([]);
     expect(ws?.title).toBe("Legacy V1 Canvas");
     expect(node?.content).toBe("Preserved v1 node content");
     expect(secret).toBe("sk-v1-local");
     expect(meta.cursor).toBe(4);
+    await idb.close();
+  });
+
+  it("upgrades IndexedDBStorage from v2 to v3 losslessly (creates chat_messages store + by_workspace index without touching existing v2 records) and supports chat_messages CRUD & sync round-trip", async () => {
+    const storeMaps = new Map<string, Map<string, unknown>>([
+      [
+        "workspaces",
+        new Map([
+          [
+            "ws-v2",
+            {
+              id: "ws-v2",
+              title: "Existing V2 Canvas",
+              summary: "Must survive v3 upgrade",
+              x: 0,
+              y: 0,
+              theme_token: "paper",
+              pinned: 0,
+              default_card_kind: "note",
+              viewport_json: '{"x":0,"y":0,"zoom":1}',
+              created_at: 100,
+              updated_at: 200,
+              deleted_at: null,
+              client_rev: 1,
+              client_id: "c-v2",
+              seq: 3,
+            },
+          ],
+        ]),
+      ],
+      ["workspace_links", new Map()],
+      [
+        "nodes",
+        new Map([
+          [
+            "n-v2",
+            makeNodeInput("n-v2", {
+              workspace_id: "ws-v2",
+              content: "Preserved v2 node",
+              created_at: 110,
+              updated_at: 210,
+              deleted_at: null,
+              client_rev: 1,
+              client_id: "c-v2",
+              seq: 4,
+            }),
+          ],
+        ]),
+      ],
+      [
+        "edges",
+        new Map([
+          [
+            "e-v2",
+            {
+              id: "e-v2",
+              workspace_id: "ws-v2",
+              source_node_id: "n-v2",
+              target_node_id: "n-v2-child",
+              kind: "branch",
+              label: "推导",
+              created_at: 115,
+              updated_at: 215,
+              deleted_at: null,
+              client_rev: 1,
+              client_id: "c-v2",
+              seq: 5,
+            },
+          ],
+        ]),
+      ],
+      ["provider_profiles", new Map()],
+      [
+        "user_settings",
+        new Map([
+          [
+            "default",
+            {
+              id: "default",
+              settings_json: JSON.stringify({
+                theme: "star",
+                enablePromptCache: true,
+                defaultNewWorkspaceCardKind: "note",
+                motionPreference: "system",
+                atlasFloatEnabled: true,
+                defaultProfileId: null,
+                fontScale: "standard",
+              }),
+              created_at: 120,
+              updated_at: 220,
+              deleted_at: null,
+              client_rev: 1,
+              client_id: "c-v2",
+              seq: 6,
+            },
+          ],
+        ]),
+      ],
+      ["local_secrets", new Map()],
+      ["vault_keys", new Map()],
+      [
+        "sync_meta",
+        new Map([
+          [
+            "singleton",
+            {
+              key: "singleton",
+              value: {
+                clientId: "c-v2",
+                cursor: 6,
+                lastSyncAt: 300,
+                lastPushAt: 300,
+                lastPullAt: 300,
+              },
+            },
+          ],
+        ]),
+      ],
+      ["local_outbox", new Map()],
+    ]);
+
+    let openedVersion = 0;
+    const newlyCreatedStores: string[] = [];
+    const createdIndexes = new Map<string, string[]>();
+    const clearedStores: string[] = [];
+
+    const v2ToV3Factory = {
+      open: (_name: string, version: number) => {
+        openedVersion = version;
+        const openReq: Record<string, unknown> = {};
+        queueMicrotask(() => {
+          const db = {
+            objectStoreNames: {
+              contains: (storeName: string) => storeMaps.has(storeName),
+            },
+            createObjectStore: (storeName: string) => {
+              newlyCreatedStores.push(storeName);
+              storeMaps.set(storeName, new Map());
+              createdIndexes.set(storeName, []);
+              return {
+                createIndex: (idxName: string) => {
+                  createdIndexes.get(storeName)?.push(idxName);
+                },
+              };
+            },
+            transaction: (storeNames: string[]) => {
+              const tx: Record<string, unknown> = {};
+              let pendingOps = 0;
+              const scheduleComplete = () => {
+                if (pendingOps === 0) {
+                  setTimeout(() => (tx.oncomplete as (() => void) | undefined)?.(), 0);
+                }
+              };
+              const wrapReq = <T>(result: T) => {
+                pendingOps += 1;
+                const req: Record<string, unknown> = { result };
+                queueMicrotask(() => {
+                  (req.onsuccess as (() => void) | undefined)?.();
+                  pendingOps -= 1;
+                  scheduleComplete();
+                });
+                return req as unknown as IDBRequest<T>;
+              };
+              tx.abort = () => {};
+              tx.objectStore = (name: string) => {
+                if (!storeNames.includes(name)) {
+                  throw new Error(`Store ${name} not in tx`);
+                }
+                const map = storeMaps.get(name);
+                const keyField =
+                  name === "local_secrets"
+                    ? "profileId"
+                    : name === "local_outbox" || name === "sync_meta"
+                      ? "key"
+                      : "id";
+                const idxList = createdIndexes.get(name) ?? [];
+                return {
+                  indexNames: { contains: (idx: string) => idxList.includes(idx) },
+                  index: (idx: string) => ({
+                    getAll: (query: string) =>
+                      wrapReq(
+                        Array.from(map?.values() ?? []).filter((row) => {
+                          if (idx === "by_workspace") {
+                            return (row as { workspace_id?: string }).workspace_id === query;
+                          }
+                          return true;
+                        }),
+                      ),
+                  }),
+                  get: (k: string) => wrapReq(map?.get(k)),
+                  getAll: () => wrapReq(Array.from(map?.values() ?? [])),
+                  count: () => wrapReq(map?.size ?? 0),
+                  clear: () => {
+                    clearedStores.push(name);
+                    map?.clear();
+                    scheduleComplete();
+                  },
+                  put: (val: Record<string, unknown>) => {
+                    map?.set(String(val[keyField]), val);
+                    scheduleComplete();
+                    return wrapReq(val[keyField]);
+                  },
+                  delete: (k: string) => {
+                    map?.delete(k);
+                    scheduleComplete();
+                    return wrapReq(undefined);
+                  },
+                };
+              };
+              return tx;
+            },
+            close: () => {},
+          };
+          openReq.result = db;
+          (openReq.onupgradeneeded as (() => void) | undefined)?.();
+          (openReq.onsuccess as (() => void) | undefined)?.();
+        });
+        return openReq as unknown as IDBOpenDBRequest;
+      },
+    } as unknown as IDBFactory;
+
+    const idb = new IndexedDBStorage({ indexedDB: v2ToV3Factory, now: () => 5_000 });
+    expect((await idb.getEntity("workspaces", "ws-v2"))?.title).toBe("Existing V2 Canvas");
+    expect((await idb.getEntity("nodes", "n-v2"))?.content).toBe("Preserved v2 node");
+    expect((await idb.getEntity("edges", "e-v2"))?.label).toBe("推导");
+    expect(await idb.getEntity("user_settings", "default")).not.toBeNull();
+
+    expect(openedVersion).toBe(3);
+    expect(newlyCreatedStores).toEqual(["chat_messages"]);
+    expect(createdIndexes.get("chat_messages")).toEqual(["by_workspace"]);
+    expect(clearedStores).toEqual([]);
+
+    // Exercise chat_messages CRUD + by_workspace query + outbox enqueue + soft delete + remote pull apply
+    const saved1 = await idb.saveChatMessage({
+      id: "chat-1",
+      workspace_id: "ws-v2",
+      role: "user",
+      content: "帮我理清思路",
+      ops_json: null,
+      referenced_node_ids_json: JSON.stringify(["n-v2"]),
+      applied_summary_json: null,
+      model: "",
+    });
+    expect(saved1.outboxEntry?.entity).toBe("chat_messages");
+
+    await idb.saveChatMessage({
+      id: "chat-other-ws",
+      workspace_id: "ws-other",
+      role: "user",
+      content: "另一个画布的对话",
+      ops_json: null,
+      referenced_node_ids_json: null,
+      applied_summary_json: null,
+      model: "",
+    });
+
+    const wsV2Messages = await idb.listChatMessages("ws-v2");
+    expect(wsV2Messages.map((m) => m.id)).toEqual(["chat-1"]);
+
+    // Apply remote assistant message via applyRemoteChanges
+    const applied = await idb.applyRemoteChanges(
+      {
+        chat_messages: [
+          {
+            id: "chat-2",
+            workspace_id: "ws-v2",
+            role: "assistant",
+            content: "已生成核心分支",
+            ops_json: JSON.stringify([{ op: "create_node", title: "分支 A" }]),
+            referenced_node_ids_json: null,
+            applied_summary_json: JSON.stringify({ createdNodes: 1 }),
+            model: "claude-sonnet",
+            created_at: 5_001,
+            updated_at: 5_001,
+            deleted_at: null,
+            client_rev: 1,
+            client_id: "c-remote",
+            seq: 7,
+          },
+        ],
+      },
+      { nextCursor: 7, syncedAt: 5_010 },
+    );
+    expect(applied).toBe(1);
+    expect((await idb.listChatMessages("ws-v2")).map((m) => m.id)).toEqual(["chat-1", "chat-2"]);
+
+    // Soft-delete chat-1 and verify hidden by default, visible with includeDeleted
+    const deleted = await idb.deleteChatMessage("chat-1");
+    expect(deleted?.record.deleted_at).not.toBeNull();
+    expect((await idb.listChatMessages("ws-v2")).map((m) => m.id)).toEqual(["chat-2"]);
+    expect((await idb.listChatMessages("ws-v2", { includeDeleted: true })).map((m) => m.id)).toEqual(
+      ["chat-1", "chat-2"],
+    );
+
     await idb.close();
   });
 

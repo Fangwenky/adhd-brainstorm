@@ -9,7 +9,10 @@ import {
   AI_META_BOUNDS,
   type CanvasEdgeKind,
   type CanvasNodeKind,
+  CHAT_MESSAGE_BOUNDS,
+  type ChatMessageRole,
   isCanvasNodeKind,
+  isChatMessageRole,
   isKeyPointsSource,
   isStreamUsageStats,
   isTableData,
@@ -26,6 +29,7 @@ export const SYNC_ENTITY_NAMES = [
   "edges",
   "provider_profiles",
   "user_settings",
+  "chat_messages",
 ] as const;
 
 export type SyncEntityName = (typeof SYNC_ENTITY_NAMES)[number];
@@ -115,6 +119,17 @@ export interface SyncUserSettingsRecord extends SyncMetadataColumns {
   settings_json: string;
 }
 
+export interface SyncChatMessageRecord extends SyncMetadataColumns {
+  id: string;
+  workspace_id: string;
+  role: ChatMessageRole;
+  content: string;
+  ops_json: string | null;
+  referenced_node_ids_json: string | null;
+  applied_summary_json: string | null;
+  model: string;
+}
+
 export type UserSettingsRow = SyncUserSettingsRecord;
 
 export type UserSettingsSyncInput = Omit<SyncUserSettingsRecord, keyof SyncMetadataColumns> &
@@ -126,7 +141,8 @@ export type SyncEntityRecord =
   | SyncNodeRecord
   | SyncEdgeRecord
   | SyncProviderProfileRecord
-  | SyncUserSettingsRecord;
+  | SyncUserSettingsRecord
+  | SyncChatMessageRecord;
 
 export interface SyncEntityRecordMap {
   workspaces: SyncWorkspaceRecord;
@@ -135,6 +151,7 @@ export interface SyncEntityRecordMap {
   edges: SyncEdgeRecord;
   provider_profiles: SyncProviderProfileRecord;
   user_settings: SyncUserSettingsRecord;
+  chat_messages: SyncChatMessageRecord;
 }
 
 export interface SyncEntityChanges {
@@ -144,6 +161,7 @@ export interface SyncEntityChanges {
   edges: SyncEdgeRecord[];
   provider_profiles: SyncProviderProfileRecord[];
   user_settings?: SyncUserSettingsRecord[];
+  chat_messages?: SyncChatMessageRecord[];
 }
 
 export interface SyncOp<E extends SyncEntityName = SyncEntityName> {
@@ -498,12 +516,171 @@ const FORBIDDEN_OBJECT_KEYS: ReadonlySet<string> = new Set([
   "prototype",
 ]);
 
-function exceedsUserSettingsJsonByteCap(serialized: string): boolean {
+function exceedsUtf8ByteCap(serialized: string, maxBytes: number): boolean {
   // Every UTF-16 code unit encodes to at least 1 UTF-8 byte, so `.length` is a safe O(1) lower bound.
-  if (serialized.length > USER_SETTINGS_BOUNDS.maxJsonBytes) {
+  if (serialized.length > maxBytes) {
     return true;
   }
-  return utf8Encoder.encode(serialized).byteLength > USER_SETTINGS_BOUNDS.maxJsonBytes;
+  return utf8Encoder.encode(serialized).byteLength > maxBytes;
+}
+
+function exceedsUserSettingsJsonByteCap(serialized: string): boolean {
+  return exceedsUtf8ByteCap(serialized, USER_SETTINGS_BOUNDS.maxJsonBytes);
+}
+
+function hasForbiddenObjectKeysDeep(value: unknown, depth = 0): boolean {
+  if (depth > 8 || value === null || value === undefined || typeof value !== "object") {
+    return false;
+  }
+  if (Array.isArray(value)) {
+    return value.some((item) => hasForbiddenObjectKeysDeep(item, depth + 1));
+  }
+  for (const [key, fieldValue] of Object.entries(value as Record<string, unknown>)) {
+    if (FORBIDDEN_OBJECT_KEYS.has(key)) {
+      return true;
+    }
+    if (hasForbiddenObjectKeysDeep(fieldValue, depth + 1)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function isValidChatMessageSyncPayload(record: unknown, isTombstone = false): boolean {
+  if (!isPlainRecord(record)) {
+    return false;
+  }
+  for (const key of Object.keys(record)) {
+    if (FORBIDDEN_OBJECT_KEYS.has(key)) {
+      return false;
+    }
+  }
+
+  const hasWorkspaceId =
+    ("workspace_id" in record && record.workspace_id !== undefined) ||
+    ("workspaceId" in record && record.workspaceId !== undefined);
+  const rawWorkspaceId = "workspace_id" in record ? record.workspace_id : record.workspaceId;
+  if (hasWorkspaceId) {
+    if (!isNonEmptyString(rawWorkspaceId)) {
+      return false;
+    }
+  } else if (!isTombstone) {
+    return false;
+  }
+
+  const hasRole = "role" in record && record.role !== undefined;
+  if (hasRole) {
+    if (!isChatMessageRole(record.role)) {
+      return false;
+    }
+  } else if (!isTombstone) {
+    return false;
+  }
+
+  if ("content" in record && record.content !== undefined) {
+    if (
+      typeof record.content !== "string" ||
+      exceedsUtf8ByteCap(record.content, CHAT_MESSAGE_BOUNDS.maxContentBytes)
+    ) {
+      return false;
+    }
+  }
+
+  if ("model" in record && record.model !== undefined) {
+    if (
+      typeof record.model !== "string" ||
+      record.model.length > CHAT_MESSAGE_BOUNDS.maxModelChars
+    ) {
+      return false;
+    }
+  }
+
+  // Enforce UTF-8 byte caps BEFORE JSON.parse / containsPlaintextSecretField to prevent CPU DoS.
+  const rawOps = "ops_json" in record ? record.ops_json : record.opsJson;
+  let parsedOps: unknown = undefined;
+  if (rawOps !== undefined && rawOps !== null) {
+    if (typeof rawOps !== "string") {
+      return false;
+    }
+    if (exceedsUtf8ByteCap(rawOps, CHAT_MESSAGE_BOUNDS.maxOpsJsonBytes)) {
+      return false;
+    }
+    try {
+      parsedOps = JSON.parse(rawOps);
+    } catch {
+      return false;
+    }
+    if (hasForbiddenObjectKeysDeep(parsedOps)) {
+      return false;
+    }
+  }
+
+  const rawRefIds =
+    "referenced_node_ids_json" in record
+      ? record.referenced_node_ids_json
+      : record.referencedNodeIds;
+  if (rawRefIds !== undefined && rawRefIds !== null) {
+    if (typeof rawRefIds === "string") {
+      if (exceedsUtf8ByteCap(rawRefIds, CHAT_MESSAGE_BOUNDS.maxReferencedNodeIdsJsonBytes)) {
+        return false;
+      }
+      try {
+        const parsed: unknown = JSON.parse(rawRefIds);
+        if (!Array.isArray(parsed) || !parsed.every((id) => typeof id === "string")) {
+          return false;
+        }
+      } catch {
+        return false;
+      }
+    } else if (Array.isArray(rawRefIds)) {
+      if (!rawRefIds.every((id) => typeof id === "string")) {
+        return false;
+      }
+      try {
+        const serialized = JSON.stringify(rawRefIds);
+        if (
+          typeof serialized !== "string" ||
+          exceedsUtf8ByteCap(serialized, CHAT_MESSAGE_BOUNDS.maxReferencedNodeIdsJsonBytes)
+        ) {
+          return false;
+        }
+      } catch {
+        return false;
+      }
+    } else {
+      return false;
+    }
+  }
+
+  const rawAppliedSummary =
+    "applied_summary_json" in record ? record.applied_summary_json : record.appliedSummaryJson;
+  let parsedSummary: unknown = undefined;
+  if (rawAppliedSummary !== undefined && rawAppliedSummary !== null) {
+    if (typeof rawAppliedSummary !== "string") {
+      return false;
+    }
+    if (exceedsUtf8ByteCap(rawAppliedSummary, CHAT_MESSAGE_BOUNDS.maxAppliedSummaryJsonBytes)) {
+      return false;
+    }
+    try {
+      parsedSummary = JSON.parse(rawAppliedSummary);
+    } catch {
+      return false;
+    }
+    if (hasForbiddenObjectKeysDeep(parsedSummary)) {
+      return false;
+    }
+  }
+
+  if (
+    containsPlaintextSecretField(record) ||
+    (parsedOps !== undefined && containsPlaintextSecretField(parsedOps)) ||
+    (parsedSummary !== undefined && containsPlaintextSecretField(parsedSummary))
+  ) {
+    return false;
+  }
+
+  return true;
 }
 
 export function isValidUserSettingsSyncPayload(record: unknown, isTombstone = false): boolean {
@@ -592,6 +769,12 @@ export function isSyncOp(value: unknown): value is SyncOp {
   ) {
     return false;
   }
+  if (
+    value.entity === "chat_messages" &&
+    !isValidChatMessageSyncPayload(value.record, value.deletedAt !== null)
+  ) {
+    return false;
+  }
   return true;
 }
 
@@ -621,7 +804,8 @@ function isSyncEntityChanges(value: unknown): value is SyncEntityChanges {
     Array.isArray(value.nodes) &&
     Array.isArray(value.edges) &&
     Array.isArray(value.provider_profiles) &&
-    (value.user_settings === undefined || Array.isArray(value.user_settings))
+    (value.user_settings === undefined || Array.isArray(value.user_settings)) &&
+    (value.chat_messages === undefined || Array.isArray(value.chat_messages))
   );
 }
 
