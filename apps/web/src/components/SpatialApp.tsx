@@ -1,7 +1,10 @@
 import {
   AI_META_BOUNDS,
   type AiNodeMeta,
+  type BrainstormAppliedSummary,
   type BrainstormHistoryTurn,
+  type BrainstormRemainingTarget,
+  type BrainstormSuggestedAction,
   buildPromptMessages,
   buildRenderableNodeMarkdownWithOffset,
   type CanvasEdge,
@@ -229,7 +232,9 @@ import {
   writeLocalTrialPreference,
 } from "./AuthGateModal.js";
 import {
+  type BrainstormChatJumpRequest,
   type BrainstormFailedTurnInfo,
+  type BrainstormLiveStepState,
   type BrainstormLiveStreamState,
   getNodeDisplayTitle,
 } from "./BrainstormChatPanel.js";
@@ -258,6 +263,7 @@ import {
   type ActiveTableCell,
   type ChatHistoryThreadOption,
   type DetailEditTarget,
+  type NodeChatProvenance,
   type PreviousAiVersionSnapshot,
   type RightPanelMode,
   type RightPanelState,
@@ -266,6 +272,48 @@ import {
   UnifiedRightPanel,
   type UnifiedRightPanelHandle,
 } from "./UnifiedRightPanel.js";
+
+const CHAT_CHIP_USER_MSG_IDS_KEY = "adhd-brainstorm:v07:chip-user-msg-ids";
+const MAX_STORED_CHIP_MSG_IDS = 200;
+
+function loadStoredChipTriggeredMsgIds(): Set<string> {
+  if (typeof window === "undefined") return new Set();
+  try {
+    const raw = window.localStorage.getItem(CHAT_CHIP_USER_MSG_IDS_KEY);
+    if (!raw) return new Set();
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return new Set();
+    return new Set(parsed.filter((v): v is string => typeof v === "string" && v.length > 0));
+  } catch {
+    return new Set();
+  }
+}
+
+function persistStoredChipTriggeredMsgIds(ids: ReadonlySet<string>): void {
+  if (typeof window === "undefined") return;
+  try {
+    const list = Array.from(ids).slice(-MAX_STORED_CHIP_MSG_IDS);
+    window.localStorage.setItem(CHAT_CHIP_USER_MSG_IDS_KEY, JSON.stringify(list));
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
+function resolveRemappedNodeId(
+  rawId: string,
+  remap: ReadonlyMap<string, string> | undefined,
+): string {
+  if (!remap || remap.size === 0) return rawId;
+  let current = rawId;
+  const visited = new Set<string>();
+  while (remap.has(current) && !visited.has(current)) {
+    visited.add(current);
+    const next = remap.get(current);
+    if (!next) break;
+    current = next;
+  }
+  return current;
+}
 
 interface SafariGestureEvent extends UIEvent {
   readonly scale: number;
@@ -1263,9 +1311,25 @@ export function SpatialApp({
   const chatScrollTopRef = useRef<Map<string, number>>(new Map());
   const [chatMentionOpen, setChatMentionOpen] = useState<boolean>(false);
   const [chatMentionCloseSignal, setChatMentionCloseSignal] = useState<number>(0);
+  const [chatContextPopoverOpen, setChatContextPopoverOpen] = useState<boolean>(false);
+  const [chatContextPopoverCloseSignal, setChatContextPopoverCloseSignal] = useState<number>(0);
+  const [previewTargetNodeIds, setPreviewTargetNodeIds] = useState<ReadonlySet<string>>(
+    () => new Set(),
+  );
+  const [chipTriggeredUserMsgIds, setChipTriggeredUserMsgIds] = useState<ReadonlySet<string>>(() =>
+    loadStoredChipTriggeredMsgIds(),
+  );
+  const [chatJumpRequest, setChatJumpRequest] = useState<BrainstormChatJumpRequest | null>(null);
   const turnIdByChatMessageIdRef = useRef<Map<string, string>>(new Map());
   const activeTurnUserMetaRef = useRef<
-    Map<string, { readonly userContent: string; readonly referencedNodeIds: readonly string[] }>
+    Map<
+      string,
+      {
+        readonly userContent: string;
+        readonly referencedNodeIds: readonly string[];
+        readonly chipTriggered?: boolean;
+      }
+    >
   >(new Map());
   const [brainstormNodeIdRemapByWs, setBrainstormNodeIdRemapByWs] = useState<
     Record<string, ReadonlyMap<string, string>>
@@ -5659,8 +5723,166 @@ export function SpatialApp({
             totalOpsSeen: 0,
             status: "streaming",
             summary: null,
+            stepsPlanned: 0,
+            currentStep: 0,
+            steps: [],
+            ...(meta?.chipTriggered ? { chipTriggered: true } : {}),
           },
         }));
+        if (meta?.chipTriggered) {
+          setChipTriggeredUserMsgIds((prev) => {
+            if (prev.has(event.userMessageId)) return prev;
+            const next = new Set(prev);
+            next.add(event.userMessageId);
+            persistStoredChipTriggeredMsgIds(next);
+            return next;
+          });
+        }
+        return;
+      }
+
+      if (event.type === "turn_plan_updated") {
+        setLiveBrainstormByWorkspace((prev) => {
+          const cur = prev[event.workspaceId];
+          if (!cur || cur.turnId !== event.turnId) return prev;
+          const prevByStep = new Map<number, BrainstormLiveStepState>(
+            (cur.steps ?? []).map((s) => [s.step, s]),
+          );
+          const mergedSteps: BrainstormLiveStepState[] = event.steps.map((planned) => {
+            const existing = prevByStep.get(planned.step);
+            if (existing) {
+              return {
+                ...existing,
+                id: planned.id,
+                goal: planned.goal,
+                targetNodeIds: planned.targetNodeIds,
+                status:
+                  existing.status === "done" ||
+                  existing.status === "partial" ||
+                  existing.status === "skipped"
+                    ? existing.status
+                    : planned.status,
+              };
+            }
+            return {
+              step: planned.step,
+              id: planned.id,
+              goal: planned.goal,
+              status: planned.status,
+              targetNodeIds: planned.targetNodeIds,
+              createdNodes: 0,
+              updatedNodes: 0,
+              createdEdges: 0,
+              skippedOps: 0,
+            };
+          });
+          return {
+            ...prev,
+            [event.workspaceId]: {
+              ...cur,
+              stepsPlanned: Math.max(event.stepsPlanned, mergedSteps.length),
+              steps: mergedSteps,
+            },
+          };
+        });
+        return;
+      }
+
+      if (event.type === "step_started") {
+        setLiveBrainstormByWorkspace((prev) => {
+          const cur = prev[event.workspaceId];
+          if (!cur || cur.turnId !== event.turnId) return prev;
+          const existingSteps = [...(cur.steps ?? [])];
+          const idx = existingSteps.findIndex((s) => s.step === event.step);
+          const nextStep: BrainstormLiveStepState = {
+            step: event.step,
+            id: existingSteps[idx]?.id ?? `step-${event.step}`,
+            goal: event.goal,
+            status: "running",
+            targetNodeIds: event.targetNodeIds,
+            createdNodes: existingSteps[idx]?.createdNodes ?? 0,
+            updatedNodes: existingSteps[idx]?.updatedNodes ?? 0,
+            createdEdges: existingSteps[idx]?.createdEdges ?? 0,
+            skippedOps: existingSteps[idx]?.skippedOps ?? 0,
+          };
+          if (idx >= 0) {
+            existingSteps[idx] = nextStep;
+          } else {
+            existingSteps.push(nextStep);
+          }
+          return {
+            ...prev,
+            [event.workspaceId]: {
+              ...cur,
+              currentStep: event.step,
+              stepsPlanned: Math.max(cur.stepsPlanned ?? 0, event.totalSteps, existingSteps.length),
+              steps: existingSteps,
+            },
+          };
+        });
+        return;
+      }
+
+      if (event.type === "step_updated") {
+        setLiveBrainstormByWorkspace((prev) => {
+          const cur = prev[event.workspaceId];
+          if (!cur || cur.turnId !== event.turnId) return prev;
+          const existingSteps = [...(cur.steps ?? [])];
+          const idx = existingSteps.findIndex((s) => s.step === event.step);
+          if (idx >= 0 && existingSteps[idx]) {
+            existingSteps[idx] = {
+              ...existingSteps[idx],
+              createdNodes: event.createdNodes,
+              updatedNodes: event.updatedNodes,
+              createdEdges: event.createdEdges,
+              skippedOps: event.skippedOps,
+            };
+          }
+          return {
+            ...prev,
+            [event.workspaceId]: {
+              ...cur,
+              steps: existingSteps,
+            },
+          };
+        });
+        return;
+      }
+
+      if (event.type === "step_completed") {
+        setLiveBrainstormByWorkspace((prev) => {
+          const cur = prev[event.workspaceId];
+          if (!cur || cur.turnId !== event.turnId) return prev;
+          const existingSteps = [...(cur.steps ?? [])];
+          const s = event.summary;
+          const idx = existingSteps.findIndex((item) => item.step === s.step);
+          const completedStep: BrainstormLiveStepState = {
+            step: s.step,
+            id: s.id ?? existingSteps[idx]?.id ?? `step-${s.step}`,
+            goal: s.goal,
+            status: s.status ?? "done",
+            targetNodeIds: s.targetNodeIds ?? existingSteps[idx]?.targetNodeIds ?? [],
+            createdNodes: s.createdNodes,
+            updatedNodes: s.updatedNodes,
+            createdEdges: s.createdEdges,
+            skippedOps: s.skippedOps,
+            ...(s.reasonCode !== undefined ? { reasonCode: s.reasonCode } : {}),
+            ...(s.reasonText !== undefined ? { reasonText: s.reasonText } : {}),
+            finishReason: s.finishReason,
+          };
+          if (idx >= 0) {
+            existingSteps[idx] = completedStep;
+          } else {
+            existingSteps.push(completedStep);
+          }
+          return {
+            ...prev,
+            [event.workspaceId]: {
+              ...cur,
+              steps: existingSteps,
+            },
+          };
+        });
         return;
       }
 
@@ -5760,7 +5982,17 @@ export function SpatialApp({
         event.type === "turn_error"
       ) {
         const wsId = event.workspaceId;
+        const finishedMeta = activeTurnUserMetaRef.current.get(wsId);
         activeTurnUserMetaRef.current.delete(wsId);
+        if (finishedMeta?.chipTriggered) {
+          setChipTriggeredUserMsgIds((prev) => {
+            if (prev.has(event.result.userMessage.id)) return prev;
+            const next = new Set(prev);
+            next.add(event.result.userMessage.id);
+            persistStoredChipTriggeredMsgIds(next);
+            return next;
+          });
+        }
         if (activeTurnIdByWsRef.current.get(wsId) === event.turnId) {
           activeTurnIdByWsRef.current.delete(wsId);
         }
@@ -16781,6 +17013,315 @@ export function SpatialApp({
     brainstormControllerRef.current?.stop(wsId);
   }, []);
 
+  const handlePreviewTargetNodes = useCallback((nodeIds: readonly string[]) => {
+    setPreviewTargetNodeIds((prev) => {
+      if (nodeIds.length === 0) {
+        return prev.size === 0 ? prev : new Set();
+      }
+      if (prev.size === nodeIds.length && nodeIds.every((id) => prev.has(id))) {
+        return prev;
+      }
+      return new Set(nodeIds);
+    });
+  }, []);
+
+  // Clear hover preview immediately when switching workspace
+  useEffect(() => {
+    void activeWorkspaceId;
+    setPreviewTargetNodeIds((prev) => (prev.size === 0 ? prev : new Set()));
+  }, [activeWorkspaceId]);
+
+  const handleExecuteBrainstormNextAction = useCallback(
+    (
+      action: BrainstormSuggestedAction,
+      sourceSummary: BrainstormAppliedSummary,
+      sourceMessageId: string,
+    ): boolean => {
+      const wsId = activeWorkspaceIdRef.current;
+      const ctrl = brainstormControllerRef.current;
+      if (!wsId || !ctrl || ctrl.isStreaming(wsId)) return false;
+
+      const labelText = action.label.trim();
+      if (!labelText) return false;
+
+      // Auto-return to latest thread if viewing historical thread
+      const cutoffs = chatThreadCutoffsByWorkspaceRef.current[wsId] ?? [];
+      const latestIdx = cutoffs.length;
+      const currentIdx = Math.min(
+        activeChatThreadIdxByWorkspaceRef.current[wsId] ?? latestIdx,
+        latestIdx,
+      );
+      if (currentIdx !== latestIdx) {
+        activeChatThreadIdxByWorkspaceRef.current = {
+          ...activeChatThreadIdxByWorkspaceRef.current,
+          [wsId]: latestIdx,
+        };
+        setActiveChatThreadIdxByWorkspace((prev) => ({ ...prev, [wsId]: latestIdx }));
+      }
+      const latestCutoffMs = latestIdx > 0 ? (cutoffs[latestIdx - 1] ?? 0) : 0;
+      const allWsMsgs = chatMessagesByWorkspaceRef.current[wsId] ?? [];
+      const latestThreadMsgs = allWsMsgs.filter((m) => m.createdAt >= latestCutoffMs);
+
+      const modelOverride = chatSelectedModelByWorkspace[wsId];
+      const profile =
+        (modelOverride
+          ? cloudRuntime.providerProfiles.find(
+              (p) => p.id === modelOverride.profileId && p.deletedAt === null,
+            )
+          : null) ?? cloudRuntime.activeProfile;
+      const resolvedModel = modelOverride?.model || profile?.defaultModel || undefined;
+
+      const threadHistory: BrainstormHistoryTurn[] = latestThreadMsgs.map((m) => ({
+        role: m.role,
+        content: m.content,
+        ...(m.role === "assistant"
+          ? { changeSummaryText: summarizeForHistory(m.appliedSummaryJson) }
+          : {}),
+      }));
+
+      const wsNodes = workspaceContentRef.current[wsId]?.nodes ?? [];
+      const activeNodeById = new Map(
+        wsNodes.filter((n) => n.deletedAt === null).map((n) => [n.id, n]),
+      );
+      const remap = brainstormNodeIdRemapByWs[wsId];
+
+      const rawPinnedFocus = chatPinnedFocusByWorkspace[wsId] ?? null;
+      const validPinnedFocus =
+        rawPinnedFocus && activeNodeById.has(rawPinnedFocus) ? rawPinnedFocus : null;
+      const rawSelectedId = selectedNodeIdRef.current ?? null;
+      const validSelectedId =
+        rawSelectedId && activeNodeById.has(rawSelectedId) ? rawSelectedId : null;
+      const effectiveSelectedId = validPinnedFocus ?? validSelectedId ?? null;
+
+      const resolveValidTargetIds = (rawIds: readonly string[] | undefined): string[] => {
+        if (!rawIds || rawIds.length === 0) return [];
+        const seen = new Set<string>();
+        const out: string[] = [];
+        for (const rawId of rawIds) {
+          const resolved = resolveRemappedNodeId(rawId, remap);
+          if (activeNodeById.has(resolved) && !seen.has(resolved)) {
+            seen.add(resolved);
+            out.push(resolved);
+          }
+        }
+        return out;
+      };
+
+      setPreviewTargetNodeIds((prev) => (prev.size === 0 ? prev : new Set()));
+
+      if (action.kind === "continue_expand") {
+        const candidateRemaining: BrainstormRemainingTarget[] = [];
+        const seen = new Set<string>();
+        const fromSummary = sourceSummary.remainingTargets ?? [];
+        for (const t of fromSummary) {
+          const resolved = resolveRemappedNodeId(t.nodeId, remap);
+          const liveNode = activeNodeById.get(resolved);
+          if (liveNode && !seen.has(resolved)) {
+            seen.add(resolved);
+            candidateRemaining.push({
+              nodeId: resolved,
+              title: liveNode.title.trim() || t.title,
+            });
+          }
+        }
+        if (candidateRemaining.length === 0) {
+          for (const id of resolveValidTargetIds(action.targetNodeIds)) {
+            const liveNode = activeNodeById.get(id);
+            if (liveNode && !seen.has(id)) {
+              seen.add(id);
+              candidateRemaining.push({
+                nodeId: id,
+                title: getNodeDisplayTitle(liveNode),
+              });
+            }
+          }
+        }
+        if (candidateRemaining.length === 0) {
+          showCanvasBanner("待继续的目标节点已不存在", false, 3000);
+          return false;
+        }
+        activeTurnUserMetaRef.current.set(wsId, {
+          userContent: labelText,
+          referencedNodeIds: [],
+          chipTriggered: true,
+        });
+        retryingFailedMessageIdByWsRef.current.delete(wsId);
+        setBrainstormSessionActiveByWs((prev) => (prev[wsId] ? prev : { ...prev, [wsId]: true }));
+        try {
+          const handle = ctrl.continueRemainingTargets({
+            workspaceId: wsId,
+            remainingTargets: candidateRemaining,
+            userMessage: labelText,
+            referencedNodeIds: [],
+            selectedNodeId: effectiveSelectedId,
+            profile: profile ?? null,
+            ...(resolvedModel ? { model: resolvedModel } : {}),
+            history: threadHistory,
+            ...(latestCutoffMs > 0 ? { minCreatedAt: latestCutoffMs } : {}),
+          });
+          activeTurnIdByWsRef.current.set(wsId, handle.turnId);
+          return true;
+        } catch {
+          activeTurnUserMetaRef.current.delete(wsId);
+          activeTurnIdByWsRef.current.delete(wsId);
+          return false;
+        }
+      }
+
+      const validTargetIds = resolveValidTargetIds(action.targetNodeIds);
+      if (action.kind === "retry_failed") {
+        activeTurnUserMetaRef.current.set(wsId, {
+          userContent: labelText,
+          referencedNodeIds: [],
+          chipTriggered: true,
+        });
+        retryingFailedMessageIdByWsRef.current.set(wsId, sourceMessageId);
+        setBrainstormSessionActiveByWs((prev) => (prev[wsId] ? prev : { ...prev, [wsId]: true }));
+        try {
+          const handle = ctrl.retryTurn({
+            workspaceId: wsId,
+            userMessage: labelText,
+            referencedNodeIds: [],
+            ...(validTargetIds.length > 0 ? { targetNodeIds: validTargetIds } : {}),
+            selectedNodeId: effectiveSelectedId,
+            profile: profile ?? null,
+            ...(resolvedModel ? { model: resolvedModel } : {}),
+            history: threadHistory,
+            ...(latestCutoffMs > 0 ? { minCreatedAt: latestCutoffMs } : {}),
+          });
+          activeTurnIdByWsRef.current.set(wsId, handle.turnId);
+          return true;
+        } catch {
+          activeTurnUserMetaRef.current.delete(wsId);
+          activeTurnIdByWsRef.current.delete(wsId);
+          retryingFailedMessageIdByWsRef.current.delete(wsId);
+          return false;
+        }
+      }
+
+      // fill_content / add_cross_links -> startTurn with optional explicit targetNodeIds
+      activeTurnUserMetaRef.current.set(wsId, {
+        userContent: labelText,
+        referencedNodeIds: [],
+        chipTriggered: true,
+      });
+      retryingFailedMessageIdByWsRef.current.delete(wsId);
+      setBrainstormSessionActiveByWs((prev) => (prev[wsId] ? prev : { ...prev, [wsId]: true }));
+      try {
+        const handle = ctrl.startTurn({
+          workspaceId: wsId,
+          userMessage: labelText,
+          referencedNodeIds: [],
+          ...(validTargetIds.length > 0 ? { targetNodeIds: validTargetIds } : {}),
+          selectedNodeId: effectiveSelectedId,
+          profile: profile ?? null,
+          ...(resolvedModel ? { model: resolvedModel } : {}),
+          history: threadHistory,
+          ...(latestCutoffMs > 0 ? { minCreatedAt: latestCutoffMs } : {}),
+        });
+        activeTurnIdByWsRef.current.set(wsId, handle.turnId);
+        return true;
+      } catch {
+        activeTurnUserMetaRef.current.delete(wsId);
+        activeTurnIdByWsRef.current.delete(wsId);
+        return false;
+      }
+    },
+    [
+      brainstormNodeIdRemapByWs,
+      chatPinnedFocusByWorkspace,
+      chatSelectedModelByWorkspace,
+      cloudRuntime.activeProfile,
+      cloudRuntime.providerProfiles,
+      showCanvasBanner,
+    ],
+  );
+
+  // Resolve per-node Brainstorm chat turn provenance ("第 N 轮生成") for Detail tab & card-face meta suppression
+  const nodeChatProvenanceByNodeId = useMemo<
+    ReadonlyMap<string, NodeChatProvenance & { readonly threadIdx: number }>
+  >(() => {
+    const map = new Map<string, NodeChatProvenance & { readonly threadIdx: number }>();
+    if (!activeWorkspaceId) return map;
+    const remap = brainstormNodeIdRemapByWs[activeWorkspaceId];
+    for (const thread of activeWsThreadRanges) {
+      let assistantTurn = 0;
+      for (const msg of thread.messages) {
+        if (msg.role !== "assistant") continue;
+        assistantTurn += 1;
+        if (!msg.appliedSummaryJson) continue;
+        let parsed: Partial<BrainstormAppliedSummary> | null = null;
+        try {
+          parsed = JSON.parse(msg.appliedSummaryJson) as Partial<BrainstormAppliedSummary>;
+        } catch {
+          parsed = null;
+        }
+        if (!parsed || typeof parsed !== "object") continue;
+        const prov = {
+          messageId: msg.id,
+          turnNumber: assistantTurn,
+          model: msg.model,
+          createdAt: msg.createdAt,
+          threadIdx: thread.idx,
+        };
+        if (Array.isArray(parsed.entries)) {
+          for (const entry of parsed.entries) {
+            if (
+              entry &&
+              entry.symbol === "+" &&
+              !entry.deleted &&
+              typeof entry.nodeId === "string"
+            ) {
+              const resolved = resolveRemappedNodeId(entry.nodeId, remap);
+              if (!map.has(resolved) || thread.idx === activeChatThreadIdx) {
+                map.set(resolved, prov);
+              }
+            }
+          }
+        }
+        if (Array.isArray(parsed.affectedNodeIds)) {
+          for (const rawId of parsed.affectedNodeIds) {
+            if (typeof rawId !== "string") continue;
+            const resolved = resolveRemappedNodeId(rawId, remap);
+            if (!map.has(resolved)) {
+              map.set(resolved, prov);
+            }
+          }
+        }
+      }
+    }
+    return map;
+  }, [activeChatThreadIdx, activeWorkspaceId, activeWsThreadRanges, brainstormNodeIdRemapByWs]);
+
+  const handleJumpToChatMessage = useCallback(
+    (messageId: string) => {
+      const wsId = activeWorkspaceIdRef.current;
+      if (!wsId) return;
+      const targetThread = activeWsThreadRanges.find((t) =>
+        t.messages.some((m) => m.id === messageId),
+      );
+      if (targetThread && targetThread.idx !== activeChatThreadIdx) {
+        activeChatThreadIdxByWorkspaceRef.current = {
+          ...activeChatThreadIdxByWorkspaceRef.current,
+          [wsId]: targetThread.idx,
+        };
+        setActiveChatThreadIdxByWorkspace((prev) => ({ ...prev, [wsId]: targetThread.idx }));
+      }
+      if (isMobileViewportRef.current) {
+        if (typeof document !== "undefined" && document.activeElement instanceof HTMLElement) {
+          document.activeElement.blur();
+        }
+        if (mobileSheetSnapRef.current !== "full") {
+          mobileSheetSnapRef.current = "half";
+          setMobileSheetSnap("half");
+        }
+      }
+      openRightPanelForChat();
+      setChatJumpRequest((prev) => ({ messageId, seq: (prev?.seq ?? 0) + 1 }));
+    },
+    [activeChatThreadIdx, activeWsThreadRanges, openRightPanelForChat],
+  );
+
   const handleNewChatThread = useCallback(() => {
     const wsId = activeWorkspaceIdRef.current;
     if (!wsId) return;
@@ -17160,6 +17701,7 @@ export function SpatialApp({
     enabled: !(isProbingSameOriginGate || showBlockingAuthGate),
     state: {
       chatMentionOpen,
+      chatContextPopoverOpen,
       mobileActionSheetOpen: panelMobileMenuOpen || modelRowMenuOpen,
       settingsOpen: settingsTab !== null,
       searchOpen,
@@ -17183,6 +17725,10 @@ export function SpatialApp({
       onCloseChatMention: () => {
         setChatMentionOpen(false);
         setChatMentionCloseSignal((seq) => seq + 1);
+      },
+      onCloseChatContextPopover: () => {
+        setChatContextPopoverOpen(false);
+        setChatContextPopoverCloseSignal((seq) => seq + 1);
       },
       onCloseMobileActionSheet: () => {
         if (modelRowMenuOpenRef.current) {
@@ -17714,6 +18260,10 @@ export function SpatialApp({
                         flashing={flashingNodeId === node.id || updatedFlashNodeIds.has(node.id)}
                         pulsing={pulsingNodeId === node.id}
                         growing={growingNodeIds.has(node.id)}
+                        previewOutline={previewTargetNodeIds.has(node.id)}
+                        isBrainstormGenerated={
+                          nodeChatProvenanceByNodeId.has(node.id) ? true : undefined
+                        }
                         dragging={draggingCardId === node.id}
                         emptyHintSeq={emptyHintSeqByNodeId[node.id] ?? 0}
                         demoHintVisible={
@@ -17758,6 +18308,7 @@ export function SpatialApp({
                         flashing={flashingNodeId === node.id || updatedFlashNodeIds.has(node.id)}
                         pulsing={pulsingNodeId === node.id}
                         growing={growingNodeIds.has(node.id)}
+                        previewOutline={previewTargetNodeIds.has(node.id)}
                         dragging={draggingCardId === node.id}
                         onSelect={handleSelectCard}
                         onClickCard={handleCardClick}
@@ -17798,6 +18349,7 @@ export function SpatialApp({
                         flashing={flashingNodeId === node.id || updatedFlashNodeIds.has(node.id)}
                         pulsing={pulsingNodeId === node.id}
                         growing={growingNodeIds.has(node.id)}
+                        previewOutline={previewTargetNodeIds.has(node.id)}
                         dragging={draggingCardId === node.id}
                         streaming={streamingTableNodeIds.has(node.id)}
                         aiError={tableAiErrorByNodeId[node.id] ?? null}
@@ -18157,6 +18709,10 @@ export function SpatialApp({
       {/* Fused Single Right-Panel Container: 对话 | 卡片 (Desktop side panel OR Mobile 2-snap draggable Bottom Sheet) */}
       <UnifiedRightPanel
         node={panelNode}
+        nodeChatProvenance={
+          panelNode ? (nodeChatProvenanceByNodeId.get(panelNode.id) ?? null) : null
+        }
+        onJumpToChatMessage={handleJumpToChatMessage}
         panelOpen={rightPanelVisible}
         panelMode={rightPanel.mode}
         onChangePanelMode={handleChangeRightPanelMode}
@@ -18170,6 +18726,7 @@ export function SpatialApp({
             ? {
                 workspaceId: activeWorkspaceId,
                 nodes: currentBundle.nodes,
+                edges: currentBundle.edges,
                 messages: visibleChatMessages,
                 streamingState: (() => {
                   const live = liveBrainstormByWorkspace[activeWorkspaceId] ?? null;
@@ -18179,6 +18736,7 @@ export function SpatialApp({
                   return live;
                 })(),
                 failedTurnByMessageId: failedBrainstormByMessageId,
+                chipTriggeredUserMsgIds,
                 selectedNode: selectedWorkspaceNode,
                 pinnedFocusNodeId: chatPinnedFocusByWorkspace[activeWorkspaceId] ?? null,
                 onPinFocusNode: (nodeId) =>
@@ -18230,6 +18788,8 @@ export function SpatialApp({
                 canRedoMessage: canRedoChatMessage,
                 getRedoDisabledTitle,
                 onSendMessage: handleSendBrainstormMessage,
+                onExecuteNextAction: handleExecuteBrainstormNextAction,
+                onPreviewTargetNodes: handlePreviewTargetNodes,
                 onStopStreaming: handleStopBrainstorm,
                 onRetryTurn: (userContent, refs, failedMessageId) =>
                   handleSendBrainstormMessage(userContent, refs, failedMessageId),
@@ -18240,6 +18800,9 @@ export function SpatialApp({
                 onOpenCard: (nodeId) => openRightPanelForNode(nodeId, { forceTab: "detail" }),
                 onMentionOpenChange: setChatMentionOpen,
                 mentionCloseSignal: chatMentionCloseSignal,
+                onContextPopoverOpenChange: setChatContextPopoverOpen,
+                contextPopoverCloseSignal: chatContextPopoverCloseSignal,
+                jumpToMessageRequest: chatJumpRequest,
               }
             : undefined
         }

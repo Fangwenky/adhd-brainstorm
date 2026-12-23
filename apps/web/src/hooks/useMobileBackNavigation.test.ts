@@ -627,4 +627,105 @@ describe("useMobileBackNavigation single-sentinel 6-tier LIFO back stack", () =>
       }),
     ).toBe("close_chat_mention");
   });
+
+  it("[v0.7-M3] integrates chatContextPopoverOpen into Tier 1 strictly after mobileActionSheet/settings/search/syncPopover/authGateDialog and closes it cleanly without dismissing drawer or workspace", () => {
+    expect(
+      resolveTopBackLayer({
+        ...EMPTY_LAYERS,
+        mobileActionSheetOpen: true,
+        chatContextPopoverOpen: true,
+        rightPanelOpen: true,
+        inWorkspace: true,
+      }),
+    ).toBe("close_mobile_action_sheet");
+
+    expect(
+      resolveTopBackLayer({
+        ...EMPTY_LAYERS,
+        settingsOpen: true,
+        chatContextPopoverOpen: true,
+        rightPanelOpen: true,
+        inWorkspace: true,
+      }),
+    ).toBe("close_settings");
+
+    expect(
+      resolveTopBackLayer({
+        ...EMPTY_LAYERS,
+        searchOpen: true,
+        chatContextPopoverOpen: true,
+        rightPanelOpen: true,
+        inWorkspace: true,
+      }),
+    ).toBe("close_search");
+
+    expect(
+      resolveTopBackLayer({
+        ...EMPTY_LAYERS,
+        syncPopoverOpen: true,
+        chatContextPopoverOpen: true,
+        rightPanelOpen: true,
+        inWorkspace: true,
+      }),
+    ).toBe("close_sync_popover");
+
+    expect(
+      resolveTopBackLayer({
+        ...EMPTY_LAYERS,
+        authGateDialogOpen: true,
+        chatContextPopoverOpen: true,
+        rightPanelOpen: true,
+        inWorkspace: true,
+      }),
+    ).toBe("close_auth_gate");
+
+    // Closes chatContextPopoverOpen before dockMenu / rightPanel / workspace
+    expect(
+      resolveTopBackLayer({
+        ...EMPTY_LAYERS,
+        chatContextPopoverOpen: true,
+        dockMenuOpen: true,
+        rightPanelOpen: true,
+        inWorkspace: true,
+      }),
+    ).toBe("close_chat_context_popover");
+
+    const onCloseChatContextPopover = vi.fn();
+    const onCloseRightPanel = vi.fn();
+    const onExitWorkspace = vi.fn();
+    const handlers: BackNavHandlers = {
+      onCloseChatContextPopover,
+      onCloseSettings: vi.fn(),
+      onCloseSearch: vi.fn(),
+      onCloseAuthGate: vi.fn(),
+      onCancelConnect: vi.fn(),
+      onCloseLongPressAction: vi.fn(),
+      onClearSelectedEdge: vi.fn(),
+      onExitDetailEdit: vi.fn(),
+      onExitCanvasEdit: vi.fn(),
+      onExitAtlasSummaryEdit: vi.fn(),
+      onCloseRightPanel,
+      onCloseLeftSidebar: vi.fn(),
+      onExitWorkspace,
+    };
+
+    render(
+      createElement(Harness, {
+        state: {
+          ...EMPTY_LAYERS,
+          chatContextPopoverOpen: true,
+          rightPanelOpen: true,
+          inWorkspace: true,
+        },
+        handlers,
+      }),
+    );
+
+    act(() => {
+      window.dispatchEvent(new PopStateEvent("popstate", { state: {} }));
+    });
+    expect(onCloseChatContextPopover).toHaveBeenCalledTimes(1);
+    expect(onCloseRightPanel).not.toHaveBeenCalled();
+    expect(onExitWorkspace).not.toHaveBeenCalled();
+  });
 });

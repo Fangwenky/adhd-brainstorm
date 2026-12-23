@@ -31,7 +31,18 @@ import {
 
 export type NoteLikeNode = NoteNode | AiBranchNode;
 
-const MAX_CANVAS_KEY_POINTS = 6;
+const MAX_CANVAS_KEY_POINTS = 3;
+const NOTE_BODY_HINT_THRESHOLD = 120;
+
+export function isBrainstormGeneratedNote(node: NoteLikeNode): boolean {
+  if (!hasAiAnswer(node)) {
+    return false;
+  }
+  if ((node.prompt?.trim().length ?? 0) > 0) {
+    return false;
+  }
+  return node.aiMeta?.status !== "streaming" && node.aiMeta?.status !== "queued";
+}
 
 export function getAskAiShortcutLabel(): string {
   if (typeof navigator !== "undefined" && /Mac|iPhone|iPad|iPod/i.test(navigator.platform ?? "")) {
@@ -63,6 +74,8 @@ export interface NoteCardProps {
   readonly flashing?: boolean;
   readonly pulsing?: boolean;
   readonly growing?: boolean;
+  readonly previewOutline?: boolean;
+  readonly isBrainstormGenerated?: boolean;
   readonly dragging: boolean;
   readonly emptyHintSeq?: number;
   readonly demoHintVisible?: boolean;
@@ -105,6 +118,8 @@ export const NoteCard = memo(function NoteCard({
   flashing = false,
   pulsing = false,
   growing = false,
+  previewOutline = false,
+  isBrainstormGenerated,
   dragging,
   emptyHintSeq = 0,
   demoHintVisible = false,
@@ -433,6 +448,14 @@ export const NoteCard = memo(function NoteCard({
     }
   }
 
+  const isBrainstormCard = isBrainstormGenerated ?? isBrainstormGeneratedNote(node);
+  const showFaceMetaRow = nodeHasAi && metaParts.length > 0 && !(isBrainstormCard && !isStreaming);
+  const showBodyHint =
+    showKeyPointsView &&
+    effectiveKeyPoints.length > 0 &&
+    !isStreaming &&
+    noteCharCount > NOTE_BODY_HINT_THRESHOLD;
+
   const editHasContent = (editing ? liveEditDoc : composedUserDoc).trim().length > 0;
   const askButtonVariant = !editHasContent ? "is-empty" : nodeHasAi ? "is-outlined" : "is-solid";
   const askButtonLabel = nodeHasAi ? "重新回答" : "问 AI";
@@ -447,6 +470,7 @@ export const NoteCard = memo(function NoteCard({
       data-editing={editing ? "true" : "false"}
       data-panel-active={panelOpen ? "true" : "false"}
       data-streaming={isStreaming ? "true" : "false"}
+      data-preview-target={previewOutline ? "true" : undefined}
       className={[
         "card",
         "card--note",
@@ -458,6 +482,7 @@ export const NoteCard = memo(function NoteCard({
         flashing ? "is-flashing" : "",
         pulsing ? "is-pulsing" : "",
         growing ? "is-growing" : "",
+        previewOutline ? "is-preview-target" : "",
         dragging ? "is-dragging" : "",
       ]
         .filter(Boolean)
@@ -576,7 +601,7 @@ export const NoteCard = memo(function NoteCard({
           </div>
         ) : showKeyPointsView ? (
           <div className="note__points-face" data-note-keypoints-face="true">
-            {nodeHasAi && metaParts.length > 0 ? (
+            {showFaceMetaRow ? (
               <div className="note__meta" data-note-meta="true">
                 {isStreaming ? <span className="note__stream-dot" aria-hidden="true" /> : null}
                 <span>{metaParts.join(" · ")}</span>
@@ -610,6 +635,12 @@ export const NoteCard = memo(function NoteCard({
                   {node.content.trim() || "正在思考并提炼要点"}
                   <span className="card__caret" aria-hidden="true" />
                 </span>
+              </div>
+            ) : null}
+
+            {showBodyHint ? (
+              <div className="note__body-hint" data-note-body-hint="true" aria-hidden="true">
+                正文 · {noteCharCount} 字
               </div>
             ) : null}
 
@@ -683,7 +714,7 @@ export const NoteCard = memo(function NoteCard({
           </div>
         ) : (
           <div className={`note__browse-wrap ${isOverflowing ? "is-capped" : ""}`}>
-            {nodeHasAi && metaParts.length > 0 ? (
+            {showFaceMetaRow ? (
               <div className="note__meta" data-note-meta="true">
                 <span>{metaParts.join(" · ")}</span>
               </div>

@@ -35,6 +35,7 @@ export interface TimelineTaskCardProps {
   readonly flashing?: boolean;
   readonly pulsing?: boolean;
   readonly growing?: boolean;
+  readonly previewOutline?: boolean;
   readonly dragging: boolean;
   readonly onSelect: (nodeId: string) => void;
   readonly onClickCard?: (nodeId: string) => void;
@@ -91,6 +92,7 @@ export const TimelineTaskCard = memo(function TimelineTaskCard({
   flashing = false,
   pulsing = false,
   growing = false,
+  previewOutline = false,
   dragging,
   onSelect,
   onClickCard,
@@ -306,6 +308,7 @@ export const TimelineTaskCard = memo(function TimelineTaskCard({
       data-node-kind="timeline_task"
       data-editing={editing ? "true" : "false"}
       data-reading-active={readingOpen ? "true" : "false"}
+      data-preview-target={previewOutline ? "true" : undefined}
       className={[
         "card",
         "card--timeline",
@@ -315,6 +318,7 @@ export const TimelineTaskCard = memo(function TimelineTaskCard({
         flashing ? "is-flashing" : "",
         pulsing ? "is-pulsing" : "",
         growing ? "is-growing" : "",
+        previewOutline ? "is-preview-target" : "",
         dragging ? "is-dragging" : "",
         menuOpen ? "has-menu-open" : "",
       ]

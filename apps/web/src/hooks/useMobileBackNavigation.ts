@@ -5,6 +5,7 @@ export const BACK_NAV_GUARD_KEY = "__abGuard" as const;
 export interface BackNavLayerState {
   /** Tier 1: Top overlays */
   readonly chatMentionOpen?: boolean;
+  readonly chatContextPopoverOpen?: boolean;
   readonly mobileActionSheetOpen?: boolean;
   readonly settingsOpen: boolean;
   readonly searchOpen: boolean;
@@ -31,6 +32,7 @@ export interface BackNavLayerState {
 
 export type BackNavAction =
   | "close_chat_mention"
+  | "close_chat_context_popover"
   | "close_mobile_action_sheet"
   | "close_settings"
   | "close_search"
@@ -52,6 +54,7 @@ export type BackNavAction =
 
 export interface BackNavHandlers {
   readonly onCloseChatMention?: () => void;
+  readonly onCloseChatContextPopover?: () => void;
   readonly onCloseMobileActionSheet?: () => void;
   readonly onCloseSettings: () => void;
   readonly onCloseSearch: () => void;
@@ -92,6 +95,7 @@ export function isBackNavGuardState(state: unknown): boolean {
 export function countActiveBackLayers(state: BackNavLayerState): number {
   let count = 0;
   if (state.chatMentionOpen) count += 1;
+  if (state.chatContextPopoverOpen) count += 1;
   if (state.mobileActionSheetOpen) count += 1;
   if (state.settingsOpen) count += 1;
   if (state.searchOpen) count += 1;
@@ -129,6 +133,7 @@ export function resolveTopBackLayer(state: BackNavLayerState): BackNavAction | n
   if (state.syncPopoverOpen) return "close_sync_popover";
   if (state.authGateDialogOpen) return "close_auth_gate";
   if (state.chatMentionOpen) return "close_chat_mention";
+  if (state.chatContextPopoverOpen) return "close_chat_context_popover";
   if (state.dockMenuOpen) return "close_dock_menu";
 
   if (state.connectingActive) return "cancel_connect";
@@ -160,6 +165,8 @@ export function simulateCloseTopLayer(
   switch (action) {
     case "close_chat_mention":
       return { ...state, chatMentionOpen: false };
+    case "close_chat_context_popover":
+      return { ...state, chatContextPopoverOpen: false };
     case "close_mobile_action_sheet":
       return { ...state, mobileActionSheetOpen: false };
     case "close_settings":
@@ -198,12 +205,14 @@ export function simulateCloseTopLayer(
         rightPanelOpen: false,
         detailEditingActive: false,
         chatMentionOpen: false,
+        chatContextPopoverOpen: false,
       };
     case "exit_workspace":
       return {
         ...state,
         inWorkspace: false,
         chatMentionOpen: false,
+        chatContextPopoverOpen: false,
         dockMenuOpen: false,
         syncPopoverOpen: false,
         rightPanelOpen: false,
@@ -251,6 +260,9 @@ function dispatchBackAction(action: BackNavAction, handlers: BackNavHandlers): v
   switch (action) {
     case "close_chat_mention":
       handlers.onCloseChatMention?.();
+      return;
+    case "close_chat_context_popover":
+      handlers.onCloseChatContextPopover?.();
       return;
     case "close_settings":
       handlers.onCloseSettings();
