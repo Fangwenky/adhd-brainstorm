@@ -2281,4 +2281,93 @@ describe("ADHD-Brainstorm v0.7-M3 Agent Harness UI & Knowledge Cards", () => {
     expect(css).toContain(".unified-panel.is-mobile-sheet .chat-receipt__row--merged");
     expect(css).toContain(".reduced-motion .chat-next-chip");
   });
+
+  it("[v0.7 Hotfix P1] does not replay stale chatAutoFocusSeq when jumping from Card Detail '第 N 轮生成' back to Chat after prior Chat open and unmount", async () => {
+    const storage = new MemoryStorage({ clientId: "v07-hotfix-jump-no-autofocus" });
+    await seedDemoDatasetIntoStorage(storage, createDemoDataset());
+    await storage.saveChatMessage(
+      chatMessageToSyncInput(
+        createChatMessage({
+          id: "hotfix-jump-a1",
+          workspaceId: "ws-hub-0",
+          role: "assistant",
+          content: "完成：创建节点 B。",
+          appliedSummaryJson: JSON.stringify({
+            createdNodes: 1,
+            updatedNodes: 0,
+            deletedNodes: 0,
+            createdEdges: 0,
+            deletedEdges: 0,
+            skippedOps: 0,
+            entries: [{ symbol: "+", description: "B", nodeId: "B" }],
+            affectedNodeIds: ["B"],
+            skipped: [],
+            factSummary: "完成：创建节点 B。",
+          }),
+          createdAt: 6000,
+          updatedAt: 6000,
+        }),
+      ),
+    );
+    render(
+      <App initialWorkspaceId="ws-hub-0" storage={storage} fetchImpl={createOfflineFetch()} />,
+    );
+
+    // 1. Open Chat first so chatAutoFocusSeq >= 1 and verify initial open DOES focus textarea
+    const launchChatBtn = await waitFor(() => {
+      const btn = document.querySelector<HTMLButtonElement>('[data-brainstorm-launch-btn="true"]');
+      expect(btn).toBeTruthy();
+      return btn as HTMLButtonElement;
+    });
+    fireEvent.click(launchChatBtn);
+
+    const initialTextarea = await waitFor(() => {
+      const el = document.querySelector<HTMLTextAreaElement>('[data-brainstorm-input="true"]');
+      expect(el).toBeTruthy();
+      return el as HTMLTextAreaElement;
+    });
+    await waitFor(() => {
+      expect(document.activeElement).toBe(initialTextarea);
+    });
+
+    // 2. Select card B and switch to "卡片 -> 详情" tab, unmounting <BrainstormChatPanel>
+    const cardB = await waitFor(() => {
+      const el = document.querySelector<HTMLElement>('[data-node-id="B"]');
+      expect(el).toBeTruthy();
+      return el as HTMLElement;
+    });
+    fireEvent.click(cardB);
+
+    const cardModeBtn = await waitFor(() => {
+      const btn = document.querySelector<HTMLButtonElement>('[data-panel-mode-btn="card"]');
+      expect(btn).toBeTruthy();
+      return btn as HTMLButtonElement;
+    });
+    fireEvent.click(cardModeBtn);
+
+    const provBtn = await waitFor(() => {
+      expect(document.querySelector('[data-brainstorm-input="true"]')).toBeNull();
+      const btn = document.querySelector<HTMLButtonElement>('[data-jump-to-chat-turn="1"]');
+      expect(btn).toBeTruthy();
+      return btn as HTMLButtonElement;
+    });
+
+    // 3. Click "第 1 轮生成" to jump back to Chat -> remounts <BrainstormChatPanel>
+    fireEvent.click(provBtn);
+
+    await waitFor(() => {
+      expect(
+        document
+          .querySelector('[data-chat-msg-id="hotfix-jump-a1"]')
+          ?.getAttribute("data-chat-msg-highlighted"),
+      ).toBe("true");
+    });
+
+    const remountedTextarea = document.querySelector<HTMLTextAreaElement>(
+      '[data-brainstorm-input="true"]',
+    );
+    expect(remountedTextarea).not.toBeNull();
+    // Stale chatAutoFocusSeq must NOT replay on remount (no mobile soft keyboard popup)
+    expect(document.activeElement).not.toBe(remountedTextarea);
+  });
 });
