@@ -365,7 +365,9 @@ describe("ADHD-Brainstorm v0.6.1 — Wheel-to-Zoom, Compact Cards, Title-Only Mi
 
     // 4. CSS guarantees normal-flow title-only Mid LOD with zero ghosting and editing exemption
     const stylesCss = readFileSync(resolve(process.cwd(), "src/styles.css"), "utf8");
-    expect(stylesCss).toMatch(/\.card__mid\s*\{[^}]*position:\s*relative;[^}]*padding:\s*10px\s+14px;/s);
+    expect(stylesCss).toMatch(
+      /\.card__mid\s*\{[^}]*position:\s*relative;[^}]*padding:\s*10px\s+14px;/s,
+    );
     expect(stylesCss).toMatch(
       /\[data-lod="full"\]\s+\.card__mid,\s*\[data-lod="mid"\]\s+\.card__full\s*\{[^}]*display:\s*none;/s,
     );
@@ -378,7 +380,9 @@ describe("ADHD-Brainstorm v0.6.1 — Wheel-to-Zoom, Compact Cards, Title-Only Mi
     // 5. Integration: zooming out via plain wheel switches world to data-lod="mid" and re-reads
     //    shrunken Mid-LOD offsetHeight immediately so edge endpoints track compact card frames
     const storage = new MemoryStorage({ clientId: "v061-mid-lod-sync" });
-    render(<App initialWorkspaceId="ws-hub-0" storage={storage} fetchImpl={createOfflineFetch()} />);
+    render(
+      <App initialWorkspaceId="ws-hub-0" storage={storage} fetchImpl={createOfflineFetch()} />,
+    );
 
     const worldEl = await waitFor(() => {
       const el = document.querySelector<HTMLElement>(".workspace-layer .world-container");
@@ -424,7 +428,8 @@ describe("ADHD-Brainstorm v0.6.1 — Wheel-to-Zoom, Compact Cards, Title-Only Mi
     const plan = buildDemoBrainstormScript([
       {
         role: "user",
-        content: "<canvas_state>\n(empty)\n</canvas_state>\n\n<user_message>Agent Harness 设计</user_message>",
+        content:
+          "<canvas_state>\n(empty)\n</canvas_state>\n\n<user_message>Agent Harness 设计</user_message>",
       },
     ]);
     expect(plan.chatText.length).toBeLessThanOrEqual(80);
@@ -434,11 +439,17 @@ describe("ADHD-Brainstorm v0.6.1 — Wheel-to-Zoom, Compact Cards, Title-Only Mi
     expect(links).toHaveLength(2);
     // Verify 3-level hierarchy: t1 root -> t2/t3/t4 L1 -> t5/t6/t7/t8 L2
     const l1Ids = new Set(
-      creates.filter((op) => op.op === "create_node" && op.parentId === "t1").map((op) => op.tempId),
+      creates
+        .filter((op) => op.op === "create_node" && op.parentId === "t1")
+        .map((op) => op.tempId),
     );
     expect(l1Ids.size).toBe(3);
     const l2Nodes = creates.filter(
-      (op) => op.op === "create_node" && op.parentId !== undefined && op.parentId !== null && l1Ids.has(op.parentId),
+      (op) =>
+        op.op === "create_node" &&
+        op.parentId !== undefined &&
+        op.parentId !== null &&
+        l1Ids.has(op.parentId),
     );
     expect(l2Nodes).toHaveLength(4);
   });

@@ -78,8 +78,7 @@ export function classifyWheelGesture(
 
   const isPinch = Boolean(input.ctrlKey || input.metaKey);
   const sensitivity =
-    zoomSensitivity ??
-    (isPinch ? DEFAULT_PINCH_ZOOM_SENSITIVITY : DEFAULT_WHEEL_ZOOM_SENSITIVITY);
+    zoomSensitivity ?? (isPinch ? DEFAULT_PINCH_ZOOM_SENSITIVITY : DEFAULT_WHEEL_ZOOM_SENSITIVITY);
   const maxAbsDelta = isPinch ? MAX_ABS_PINCH_DELTA_PX : MAX_ABS_WHEEL_DELTA_PX;
   const clampedDeltaY = clamp(normalizedDeltaY, -maxAbsDelta, maxAbsDelta);
   const discrete =

@@ -3540,8 +3540,10 @@ export function SpatialApp({
         }
       }
       const h =
-        (liveDomH ?? cardHeightsRef.current.get(node.id) ?? node.height ?? estimateNodeSize(node).height) *
-        z;
+        (liveDomH ??
+          cardHeightsRef.current.get(node.id) ??
+          node.height ??
+          estimateNodeSize(node).height) * z;
       const w = node.width * z;
       const baseRadius = node.kind === "note" ? 4 : 12;
       rects.push({
@@ -5200,7 +5202,13 @@ export function SpatialApp({
 
     const rafId = window.requestAnimationFrame(runOverlapAvoidancePass);
     return () => window.cancelAnimationFrame(rafId);
-  }, [fontScale, isNodeActivelyStreaming, measureDocCardLayout, persistNodeToStorage]);
+  }, [
+    fontScale,
+    isNodeActivelyStreaming,
+    measureDocCardLayout,
+    persistNodeToStorage,
+    syncLiveCardHeightsForLod,
+  ]);
 
   // P0-4 & v0.4-M2: Single controlled effect owning busyIds lifecycle for canvas editing,
   // UnifiedRightPanel editing (Detail edit or Points tab), Atlas summary editing, and card dragging.
@@ -7635,6 +7643,7 @@ export function SpatialApp({
     persistNodeToStorage,
     resolveEdgeDisconnectBtnPos,
     syncFrozenCards,
+    syncLiveCardHeightsForLod,
     syncVisibleNodeIds,
   ]);
 

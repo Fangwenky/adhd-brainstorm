@@ -748,11 +748,6 @@ body.is-edge-linking .card > .card-quick-delete,
   word-break: break-word;
 }
 
-.card__mid-title .card__root-badge {
-  margin-right: 0.36em;
-  vertical-align: middle;
-}
-
 .card__mid-kind {
   display: inline-block;
   margin-right: 0.28em;
@@ -2815,6 +2810,11 @@ body.is-edge-linking .card > .card-quick-delete,
   position: relative;
   top: -2px;
   margin-left: 1px;
+}
+
+.card__mid-title .card__root-badge {
+  margin-right: 0.36em;
+  vertical-align: middle;
 }
 
 .timeline__title-row {
