@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import {
+  CHAT_MESSAGE_BOUNDS,
   DEFAULT_SYNCED_USER_SETTINGS,
   DEFAULT_USER_SETTINGS_ID,
   isValidSyncedUserSettings,
@@ -18,12 +19,14 @@ import {
   isSyncPushRequest,
   isSyncPushResponse,
   isSyncSnapshotResponse,
+  isValidChatMessageSyncPayload,
   isValidNodeSyncPayload,
   isValidTableJson,
   isValidUserSettingsSyncPayload,
   isValidWorkspaceSyncPayload,
   MAX_SYNC_PUSH_BATCH_SIZE,
   nextMonotonicTimestamp,
+  SYNC_ENTITY_NAMES,
 } from "./protocol.js";
 
 describe("sync protocol deterministic LWW & contracts", () => {
@@ -510,6 +513,224 @@ describe("sync protocol deterministic LWW & contracts", () => {
       isValidTableJson(
         '{"columns":[{"id":"c1","label":"A"}],"rows":[{"id":"r1","cells":{"c1":"ok","orphan":"bad"}}]}',
       ),
+    ).toBe(false);
+  });
+
+  it("validates chat_messages as the 7th sync entity with strict role, workspace_id, UTF-8 byte caps, JSON checks, and secret rejection", () => {
+    expect(SYNC_ENTITY_NAMES).toHaveLength(7);
+    expect(isSyncEntityName("chat_messages")).toBe(true);
+
+    expect(
+      isSyncOp({
+        opId: "op-chat-valid",
+        entity: "chat_messages",
+        id: "msg-1",
+        record: {
+          workspace_id: "ws-1",
+          role: "assistant",
+          content: "已生成 2 个节点",
+          ops_json: JSON.stringify([{ op: "create_node", title: "节点 A" }]),
+          referenced_node_ids_json: JSON.stringify(["n-1"]),
+          applied_summary_json: JSON.stringify({ createdNodes: 1 }),
+          model: "claude-sonnet-4-5",
+        },
+        updatedAt: 1000,
+        clientRev: 1,
+        deletedAt: null,
+      }),
+    ).toBe(true);
+
+    expect(
+      isValidChatMessageSyncPayload({ workspace_id: "ws-1", role: "system", content: "hi" }),
+    ).toBe(false);
+    expect(isValidChatMessageSyncPayload({ workspace_id: "", role: "user", content: "hi" })).toBe(
+      false,
+    );
+    expect(
+      isValidChatMessageSyncPayload({
+        workspace_id: "ws-1",
+        role: "user",
+        content: "a".repeat(CHAT_MESSAGE_BOUNDS.maxContentBytes + 1),
+      }),
+    ).toBe(false);
+    expect(
+      isValidChatMessageSyncPayload({
+        workspace_id: "ws-1",
+        role: "assistant",
+        ops_json: "{invalid",
+      }),
+    ).toBe(false);
+    expect(
+      isValidChatMessageSyncPayload({
+        workspace_id: "ws-1",
+        role: "user",
+        referenced_node_ids_json: JSON.stringify([123]),
+      }),
+    ).toBe(false);
+    expect(
+      isValidChatMessageSyncPayload({
+        workspace_id: "ws-1",
+        role: "assistant",
+        applied_summary_json: JSON.stringify({ apiKey: "sk-leak" }),
+      }),
+    ).toBe(false);
+
+    expect(isValidChatMessageSyncPayload({ workspace_id: "ws-1", role: "user" }, true)).toBe(true);
+    expect(isValidChatMessageSyncPayload({ role: "invalid" }, true)).toBe(false);
+  });
+
+  it("[v0.6 R2 P1-1/P2-1] allows OAuth/JWT/Token discussion tables in chat_messages while enforcing JSON array/object shapes, depth fail-closed, and secret rejection", () => {
+    const oauthTable = {
+      columns: [
+        { id: "token", label: "Token" },
+        { id: "secret", label: "Secret Storage" },
+      ],
+      rows: [
+        {
+          id: "row-1",
+          cells: {
+            token: "OAuth 2.0 Bearer Token / JWT",
+            secret: "Vault-encrypted secret rotation",
+          },
+        },
+      ],
+    };
+
+    // Valid AI-generated chat_message with OAuth/JWT table in both ops_json AND applied_summary_json.skipped
+    expect(
+      isSyncOp({
+        opId: "op-chat-oauth-table",
+        entity: "chat_messages",
+        id: "msg-oauth-1",
+        record: {
+          workspace_id: "ws-1",
+          role: "assistant",
+          content: "已创建 OAuth / JWT 对比表。",
+          ops_json: JSON.stringify([
+            { op: "create_node", kind: "table", title: "OAuth Token 对比", table: oauthTable },
+          ]),
+          applied_summary_json: JSON.stringify({
+            createdNodes: 1,
+            skipped: [
+              {
+                reason: "duplicate",
+                op: { op: "create_node", kind: "table", title: "OAuth", table: oauthTable },
+              },
+            ],
+          }),
+          model: "claude-sonnet-4-5",
+        },
+        updatedAt: 2_000,
+        clientRev: 1,
+        deletedAt: null,
+      }),
+    ).toBe(true);
+
+    // Real plaintext API key field or secret value in chat_messages is still strictly fail-closed rejected
+    expect(
+      isValidChatMessageSyncPayload({
+        workspace_id: "ws-1",
+        role: "assistant",
+        ops_json: JSON.stringify([
+          {
+            op: "create_node",
+            kind: "table",
+            title: "Leaked",
+            table: {
+              columns: [{ id: "col-1", label: "Key" }],
+              rows: [{ id: "r1", cells: { "col-1": "sk-ant-api03-secretvalue12345" } }],
+            },
+          },
+        ]),
+      }),
+    ).toBe(false);
+    expect(
+      isValidChatMessageSyncPayload({
+        workspace_id: "ws-1",
+        role: "assistant",
+        ops_json: JSON.stringify([{ op: "create_node", apiKey: "sk-hidden" }]),
+      }),
+    ).toBe(false);
+
+    // P2-1: ops_json must be a JSON array, applied_summary_json must be a JSON plain object
+    expect(
+      isValidChatMessageSyncPayload({
+        workspace_id: "ws-1",
+        role: "assistant",
+        ops_json: JSON.stringify({ notAnArray: true }),
+      }),
+    ).toBe(false);
+    expect(
+      isValidChatMessageSyncPayload({
+        workspace_id: "ws-1",
+        role: "assistant",
+        applied_summary_json: JSON.stringify(["not", "an", "object"]),
+      }),
+    ).toBe(false);
+
+    // P2-1: hasForbiddenObjectKeysDeep fails closed when depth > maxDepth
+    let deepNested: Record<string, unknown> = { ok: true };
+    for (let i = 0; i < 10; i += 1) {
+      deepNested = { nested: deepNested };
+    }
+    expect(
+      isValidChatMessageSyncPayload({
+        workspace_id: "ws-1",
+        role: "assistant",
+        ops_json: JSON.stringify([deepNested]),
+      }),
+    ).toBe(false);
+    expect(
+      isValidChatMessageSyncPayload({
+        workspace_id: "ws-1",
+        role: "assistant",
+        applied_summary_json: JSON.stringify(deepNested),
+      }),
+    ).toBe(false);
+
+    // [v0.6 R3 P1-1] Security bypass regressions:
+    // 1. Malformed table column with nested secret object inside ops_json MUST be rejected
+    expect(
+      isValidChatMessageSyncPayload({
+        workspace_id: "ws-1",
+        role: "assistant",
+        ops_json: JSON.stringify([
+          {
+            op: "create_node",
+            kind: "table",
+            title: "Bypass",
+            table: {
+              columns: [{ label: { apiKey: "sk-proj-secret1234567890" } }],
+              rows: [],
+            },
+          },
+        ]),
+      }),
+    ).toBe(false);
+    // 2. Top-level `table` on chat_messages record (outside ops_json/applied_summary_json) is rejected
+    expect(
+      isValidChatMessageSyncPayload({
+        workspace_id: "ws-1",
+        role: "assistant",
+        table: oauthTable,
+      }),
+    ).toBe(false);
+    // 3. provider_profiles.config_json / config containing a `table` with secret-like keys MUST be rejected
+    expect(
+      isCloudSafeProviderProfilePayload({
+        name: "Table Bypass",
+        adapter_kind: "openai_compat",
+        sync_scope: "cloud",
+        config_json: JSON.stringify({ table: oauthTable }),
+      }),
+    ).toBe(false);
+    expect(
+      isCloudSafeProviderProfilePayload({
+        name: "Table Bypass Obj",
+        adapter_kind: "openai_compat",
+        sync_scope: "cloud",
+        config: { table: oauthTable },
+      }),
     ).toBe(false);
   });
 });

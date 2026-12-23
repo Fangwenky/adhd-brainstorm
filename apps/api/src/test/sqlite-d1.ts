@@ -10,9 +10,14 @@ const V03_MIGRATION_PATH = resolve(
   CURRENT_DIR,
   "../../../../migrations/0003_v03_sync_settings.sql",
 );
+const V04_MIGRATION_PATH = resolve(
+  CURRENT_DIR,
+  "../../../../migrations/0004_v06_brainstorm_chat.sql",
+);
 export const INIT_MIGRATION_SQL = readFileSync(INIT_MIGRATION_PATH, "utf8");
 export const V02_MIGRATION_SQL = readFileSync(V02_MIGRATION_PATH, "utf8");
 export const V03_MIGRATION_SQL = readFileSync(V03_MIGRATION_PATH, "utf8");
+export const V04_MIGRATION_SQL = readFileSync(V04_MIGRATION_PATH, "utf8");
 
 function toPlainRow<T>(row: Record<string, unknown>): T {
   return { ...row } as T;
@@ -143,24 +148,27 @@ export interface TestD1Handle {
 }
 
 export interface CreateTestD1Options {
-  /** Schema version to apply on creation (defaults to `"v0.3"` applying 0001 + 0002 + 0003). */
-  readonly schemaVersion?: "v0.1" | "v0.2" | "v0.3";
+  /** Schema version to apply on creation (defaults to `"v0.4"` applying 0001 + 0002 + 0003 + 0004). */
+  readonly schemaVersion?: "v0.1" | "v0.2" | "v0.3" | "v0.4";
 }
 
 /**
  * Creates a fresh in-memory SQLite database backed by Node 22 `node:sqlite`, executes
- * `migrations/0001_init.sql` (plus 0002/0003 per `schemaVersion`, defaulting to `"v0.3"`)
+ * `migrations/0001_init.sql` (plus 0002/0003/0004 per `schemaVersion`, defaulting to `"v0.4"`)
  * verbatim, and exposes a `D1Database`-compatible handle.
  */
 export function createTestD1Database(options: CreateTestD1Options = {}): TestD1Handle {
   const sqlite = new DatabaseSync(":memory:");
-  const version = options.schemaVersion ?? "v0.3";
+  const version = options.schemaVersion ?? "v0.4";
   sqlite.exec(INIT_MIGRATION_SQL);
-  if (version === "v0.2" || version === "v0.3") {
+  if (version === "v0.2" || version === "v0.3" || version === "v0.4") {
     sqlite.exec(V02_MIGRATION_SQL);
   }
-  if (version === "v0.3") {
+  if (version === "v0.3" || version === "v0.4") {
     sqlite.exec(V03_MIGRATION_SQL);
+  }
+  if (version === "v0.4") {
+    sqlite.exec(V04_MIGRATION_SQL);
   }
 
   const db = {

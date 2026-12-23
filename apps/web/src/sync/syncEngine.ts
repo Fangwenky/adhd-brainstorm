@@ -1,10 +1,12 @@
 import {
   containsPlaintextSecretField,
+  containsPlaintextSecretInChatMessageRecord,
   DEFAULT_SYNC_PULL_LIMIT,
   isCloudSafeProviderProfilePayload,
   isSyncPullResponse,
   isSyncPushResponse,
   isSyncSnapshotResponse,
+  isValidChatMessageSyncPayload,
   MAX_SYNC_PULL_LIMIT,
   MAX_SYNC_PUSH_BATCH_SIZE,
   SYNC_ENTITY_NAMES,
@@ -1239,6 +1241,13 @@ export class SyncEngine {
             }
           }
           if (entry.entity === "user_settings" && containsPlaintextSecretField(entry.record)) {
+            continue;
+          }
+          if (
+            entry.entity === "chat_messages" &&
+            (containsPlaintextSecretInChatMessageRecord(entry.record) ||
+              !isValidChatMessageSyncPayload(entry.record, entry.deletedAt !== null))
+          ) {
             continue;
           }
           attemptedOpIds.add(entry.opId);

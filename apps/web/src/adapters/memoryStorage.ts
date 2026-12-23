@@ -1,5 +1,6 @@
 import {
   SYNC_ENTITY_NAMES,
+  type SyncChatMessageRecord,
   type SyncConflict,
   type SyncEntityChanges,
   type SyncEntityName,
@@ -63,6 +64,7 @@ export class MemoryStorage implements StorageAdapter {
       edges: new Map(),
       provider_profiles: new Map(),
       user_settings: new Map(),
+      chat_messages: new Map(),
     };
   }
 
@@ -163,6 +165,30 @@ export class MemoryStorage implements StorageAdapter {
         now: deleteStamp,
       },
     );
+  }
+
+  async listChatMessages(
+    workspaceId: string,
+    options?: { includeDeleted?: boolean },
+  ): Promise<SyncChatMessageRecord[]> {
+    return this.listEntities("chat_messages", {
+      workspaceId,
+      includeDeleted: options?.includeDeleted,
+    });
+  }
+
+  async saveChatMessage(
+    input: SyncEntityWriteInput<"chat_messages">,
+    options?: PutEntityOptions,
+  ): Promise<PutEntityResult<"chat_messages">> {
+    return this.putEntity("chat_messages", input, options);
+  }
+
+  async deleteChatMessage(
+    id: string,
+    options?: DeleteEntityOptions,
+  ): Promise<PutEntityResult<"chat_messages"> | null> {
+    return this.deleteEntity("chat_messages", id, options);
   }
 
   async purgeLocalEntities(

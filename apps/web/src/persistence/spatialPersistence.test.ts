@@ -16,6 +16,8 @@ import { MemoryStorage } from "../adapters/memoryStorage.js";
 import {
   formatClockLabel,
   prepareLocalEntityWrite,
+  StorageSecurityError,
+  sanitizeChatMessageRecord,
   syncNodeRecordToCanvasNode,
 } from "../adapters/storage.js";
 import { createDemoDataset, DEMO_SEED_TIMESTAMP } from "../data/demoDataset.js";
@@ -166,14 +168,47 @@ describe("spatialPersistence demo seed LWW, insert-if-absent, tombstone safety, 
       ...seededA,
       content: "临时本地修改",
     });
-    expect(await storage.countOutbox()).toBe(1);
+    await storage.saveChatMessage({
+      id: "chat-stale-1",
+      workspace_id: "ws-hub-0",
+      role: "user",
+      content: "重置前残留的聊天记录",
+      ops_json: null,
+      referenced_node_ids_json: null,
+      applied_summary_json: null,
+      model: "",
+    });
+    expect(await storage.listChatMessages("ws-hub-0")).toHaveLength(1);
+    expect(await storage.countOutbox()).toBe(2);
 
     await resetDemoDatasetInStorage(storage, dataset);
     expect(await storage.countOutbox()).toBe(0);
+    expect(await storage.listChatMessages("ws-hub-0")).toHaveLength(0);
+    expect(await storage.listEntities("chat_messages", { includeDeleted: true })).toHaveLength(0);
     expect((await storage.getEntity("nodes", "A"))?.updated_at).toBe(DEMO_SEED_TIMESTAMP);
     expect((await storage.getEntity("workspaces", "ws-hub-0"))?.updated_at).toBe(
       DEMO_SEED_TIMESTAMP,
     );
+
+    // [v0.6 R2 P2-2] sanitizeChatMessageRecord rejects missing/undefined workspace_id (never coerces to "undefined")
+    expect(() =>
+      sanitizeChatMessageRecord({
+        id: "chat-bad-ws",
+        workspace_id: undefined as unknown as string,
+        role: "user",
+        content: "",
+        ops_json: null,
+        referenced_node_ids_json: null,
+        applied_summary_json: null,
+        model: "",
+        created_at: 1000,
+        updated_at: 1000,
+        deleted_at: 1000,
+        client_rev: 1,
+        client_id: "c1",
+        seq: 0,
+      }),
+    ).toThrow(StorageSecurityError);
   });
 
   it("replaces stale transient streaming timestampLabels on hydration when aiMeta.status is completed or aborted", () => {

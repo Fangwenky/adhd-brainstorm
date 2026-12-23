@@ -200,4 +200,161 @@ describe("model adapter & cloud-safe ProviderProfile contracts", () => {
       }),
     ).toBe(false);
   });
+
+  it("[v0.6 R2/R3 P1-1/P2-7] scopes TableData cell-key exemption to explicit opt-in, audits malformed table shapes, and rejects real secrets & >64KiB JSON", () => {
+    // Legitimate TableData discussing OAuth/JWT/Token with column IDs like "token" / "secret":
+    // REJECTED by default (`allowTableCellKeys: false`), ALLOWED only with explicit opt-in!
+    const oauthTableOp = {
+      ops_json: JSON.stringify([
+        {
+          op: "create_node",
+          kind: "table",
+          title: "OAuth 2.0 & JWT 对比",
+          table: {
+            columns: [
+              { id: "token", label: "Token 类型" },
+              { id: "secret", label: "签名方式" },
+            ],
+            rows: [
+              {
+                id: "row-1",
+                cells: {
+                  token: "JWT Access Token (15m TTL)",
+                  secret: "RS256 / HMAC-SHA256 Secret Key",
+                },
+              },
+            ],
+          },
+        },
+      ]),
+    };
+    expect(containsPlaintextSecretField(oauthTableOp)).toBe(true);
+    expect(containsPlaintextSecretField(oauthTableOp, { allowTableCellKeys: true })).toBe(false);
+
+    // [R3 P1-1 Mandatory Test 1]: Malformed table column with nested object inside `label`
+    // MUST be rejected even when `allowTableCellKeys: true`!
+    expect(
+      containsPlaintextSecretField(
+        {
+          table: {
+            columns: [{ label: { apiKey: "sk-proj-secret1234567890" } }],
+            rows: [],
+          },
+        },
+        { allowTableCellKeys: true },
+      ),
+    ).toBe(true);
+
+    // Non-string nested object inside a declared table cell MUST also bail out and be rejected!
+    expect(
+      containsPlaintextSecretField(
+        {
+          table: {
+            columns: [{ id: "token", label: "Token" }],
+            rows: [{ id: "r1", cells: { token: { apiKey: "sk-nested-in-cell" } } }],
+          },
+        },
+        { allowTableCellKeys: true },
+      ),
+    ).toBe(true);
+
+    // Deeply nested table exceeding maxDepth fails closed even with `allowTableCellKeys: true`
+    let deepTable: Record<string, unknown> = {
+      table: {
+        columns: [{ id: "col-1", label: "Safe" }],
+        rows: [{ id: "r1", cells: { "col-1": "ok" } }],
+      },
+    };
+    for (let i = 0; i < 6; i += 1) {
+      deepTable = { nested: deepTable };
+    }
+    expect(containsPlaintextSecretField(deepTable, { allowTableCellKeys: true })).toBe(true);
+
+    // [R3 P1-1 Mandatory Test 2]: `provider_profiles.config_json` / `config` containing a `table`
+    // object with secret-like keys MUST be rejected (default false opt-in + config_json never exempt)!
+    const tableBypassPayload = {
+      table: {
+        columns: [
+          { id: "token", label: "Token" },
+          { id: "apiKey", label: "Key" },
+        ],
+        rows: [
+          {
+            id: "r1",
+            cells: { token: "my-raw-bearer-value", apiKey: "plain-raw-key" },
+          },
+        ],
+      },
+    };
+    expect(containsPlaintextSecretField({ config_json: JSON.stringify(tableBypassPayload) })).toBe(
+      true,
+    );
+    expect(
+      containsPlaintextSecretField(
+        { config_json: JSON.stringify(tableBypassPayload) },
+        { allowTableCellKeys: true },
+      ),
+    ).toBe(true);
+    expect(
+      isCloudSafeProviderProfile({
+        ...validCloudProfile,
+        config: tableBypassPayload,
+      }),
+    ).toBe(false);
+
+    // Real plaintext API key inside a table cell value is still fail-closed rejected
+    const leakedKeyInCell = {
+      ops_json: JSON.stringify([
+        {
+          op: "create_node",
+          kind: "table",
+          title: "Keys",
+          table: {
+            columns: [{ id: "col-1", label: "Value" }],
+            rows: [{ id: "row-1", cells: { "col-1": "sk-proj-secretleak1234567890" } }],
+          },
+        },
+      ]),
+    };
+    expect(containsPlaintextSecretField(leakedKeyInCell, { allowTableCellKeys: true })).toBe(true);
+
+    // Undeclared orphan secret key inside row.cells or on column object is still rejected
+    expect(
+      containsPlaintextSecretField(
+        {
+          table: {
+            columns: [{ id: "col-1", label: "A", apiKey: "sk-123" }],
+            rows: [],
+          },
+        },
+        { allowTableCellKeys: true },
+      ),
+    ).toBe(true);
+    expect(
+      containsPlaintextSecretField(
+        {
+          table: {
+            columns: [{ id: "col-1", label: "A" }],
+            rows: [{ id: "r1", cells: { "col-1": "ok", apiKey: "orphan-secret" } }],
+          },
+        },
+        { allowTableCellKeys: true },
+      ),
+    ).toBe(true);
+
+    // Oversized > 64 KiB serialized JSON string fails closed (consistent with depth overflow)
+    expect(
+      containsPlaintextSecretField({
+        config_json: `{"pad":"${"a".repeat(65 * 1024)}"}`,
+      }),
+    ).toBe(true);
+    expect(
+      containsPlaintextSecretField(
+        {
+          ops_json: `[{"pad":"${"a".repeat(65 * 1024)}"}]`,
+        },
+        { allowTableCellKeys: true },
+      ),
+    ).toBe(true);
+  });
 });

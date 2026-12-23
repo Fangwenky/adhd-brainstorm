@@ -301,6 +301,32 @@ export interface CanvasEdge {
   deletedAt: number | null;
 }
 
+export const CHAT_MESSAGE_ROLES = ["user", "assistant"] as const;
+
+export type ChatMessageRole = (typeof CHAT_MESSAGE_ROLES)[number];
+
+export const CHAT_MESSAGE_BOUNDS = {
+  maxContentBytes: 64 * 1024,
+  maxOpsJsonBytes: 64 * 1024,
+  maxReferencedNodeIdsJsonBytes: 16 * 1024,
+  maxAppliedSummaryJsonBytes: 32 * 1024,
+  maxModelChars: 256,
+} as const;
+
+export interface ChatMessage {
+  id: string;
+  workspaceId: string;
+  role: ChatMessageRole;
+  content: string;
+  opsJson: string | null;
+  referencedNodeIds: string[];
+  appliedSummaryJson: string | null;
+  model: string;
+  createdAt: number;
+  updatedAt: number;
+  deletedAt: number | null;
+}
+
 export interface MacroGraphNode {
   id: string;
   label: string;
@@ -730,6 +756,35 @@ export function createCanvasEdge(
     targetNodeId: input.targetNodeId,
     kind: input.kind,
     label: input.label ?? "",
+    createdAt: now,
+    updatedAt: input.updatedAt ?? now,
+    deletedAt: input.deletedAt ?? null,
+  };
+}
+
+export function createChatMessage(
+  input: Pick<ChatMessage, "id" | "workspaceId" | "role"> &
+    Partial<Omit<ChatMessage, "id" | "workspaceId" | "role">>,
+): ChatMessage {
+  if (input.id.trim().length === 0) {
+    throw new RangeError("ChatMessage id must be non-empty.");
+  }
+  if (input.workspaceId.trim().length === 0) {
+    throw new RangeError("ChatMessage workspaceId must be non-empty.");
+  }
+  if (!isChatMessageRole(input.role)) {
+    throw new RangeError("ChatMessage role must be 'user' or 'assistant'.");
+  }
+  const now = input.createdAt ?? Date.now();
+  return {
+    id: input.id,
+    workspaceId: input.workspaceId,
+    role: input.role,
+    content: input.content ?? "",
+    opsJson: input.opsJson ?? null,
+    referencedNodeIds: input.referencedNodeIds ? [...input.referencedNodeIds] : [],
+    appliedSummaryJson: input.appliedSummaryJson ?? null,
+    model: input.model ?? "",
     createdAt: now,
     updatedAt: input.updatedAt ?? now,
     deletedAt: input.deletedAt ?? null,
@@ -1218,6 +1273,33 @@ export function isCanvasEdge(value: unknown): value is CanvasEdge {
     value.sourceNodeId !== value.targetNodeId &&
     (value.kind === "branch" || value.kind === "cross_link") &&
     typeof value.label === "string" &&
+    isFiniteNumber(value.createdAt) &&
+    isFiniteNumber(value.updatedAt) &&
+    (value.deletedAt === null || isFiniteNumber(value.deletedAt))
+  );
+}
+
+const VALID_CHAT_MESSAGE_ROLES: ReadonlySet<string> = new Set<ChatMessageRole>(CHAT_MESSAGE_ROLES);
+
+export function isChatMessageRole(value: unknown): value is ChatMessageRole {
+  return typeof value === "string" && VALID_CHAT_MESSAGE_ROLES.has(value);
+}
+
+export function isChatMessage(value: unknown): value is ChatMessage {
+  if (!isPlainRecord(value)) {
+    return false;
+  }
+  return (
+    isNonEmptyString(value.id) &&
+    isNonEmptyString(value.workspaceId) &&
+    isChatMessageRole(value.role) &&
+    typeof value.content === "string" &&
+    (value.opsJson === null || typeof value.opsJson === "string") &&
+    Array.isArray(value.referencedNodeIds) &&
+    value.referencedNodeIds.every((id) => typeof id === "string") &&
+    (value.appliedSummaryJson === null || typeof value.appliedSummaryJson === "string") &&
+    typeof value.model === "string" &&
+    value.model.length <= CHAT_MESSAGE_BOUNDS.maxModelChars &&
     isFiniteNumber(value.createdAt) &&
     isFiniteNumber(value.updatedAt) &&
     (value.deletedAt === null || isFiniteNumber(value.deletedAt))

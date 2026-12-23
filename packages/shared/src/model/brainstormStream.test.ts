@@ -1,0 +1,584 @@
+import { describe, expect, it } from "vitest";
+import { isValidTableJson } from "../sync/protocol.js";
+import {
+  BRAINSTORM_CHAT_MARKER,
+  BRAINSTORM_END_OPS_MARKER,
+  BRAINSTORM_OPS_MARKER,
+  BRAINSTORM_SYSTEM_PROMPT,
+  buildBrainstormPromptMessages,
+  createBrainstormStreamParser,
+  MAX_CREATED_PER_TURN,
+  MAX_EDGE_LABEL_CHARS,
+  MAX_OPS_PER_TURN,
+  MAX_TIMELINE_ITEM_TITLE_CHARS,
+  MAX_TIMELINE_ITEMS_PER_OP,
+  parseBrainstormStream,
+  sanitizeAiTableData,
+  validateAndNormalizeGraphOp,
+} from "./brainstormStream.js";
+
+describe("Brainstorm cross-model single-stream protocol & parser", () => {
+  it("parses standard dual-section <!--CHAT--> + NDJSON <!--GRAPH_OPS--> + <!--END_OPS--> streams incrementally", () => {
+    const stream = [
+      BRAINSTORM_CHAT_MARKER,
+      "已按互斥原语和容错模型拆解出核心分支，并标注对比关系。",
+      BRAINSTORM_OPS_MARKER,
+      '{"op":"create_node","tempId":"t1","title":"分布式锁选型","keyPoints":["CP vs AP 取舍","防范时钟漂移"],"isRoot":true}',
+      '{"op":"create_node","tempId":"t2","parentId":"t1","title":"Redis / Redlock","content":"低延迟，适合高并发。"}',
+      '{"op":"create_node","tempId":"t3","parentId":"t1","title":"etcd / ZooKeeper","content":"基于 Raft/Zab 强一致租约。"}',
+      '{"op":"connect_nodes","sourceId":"t2","targetId":"t3","kind":"cross_link","label":"AP vs CP 对比"}',
+      BRAINSTORM_END_OPS_MARKER,
+    ].join("\n");
+
+    const parser = createBrainstormStreamParser();
+    const collectedDeltas: string[] = [];
+    const emittedOpsCountPerStep: number[] = [];
+
+    // Feed in realistic variable-size chunks
+    for (let i = 0; i < stream.length; i += 17) {
+      const snap = parser.push(stream.slice(i, i + 17));
+      if (snap.chatDelta.length > 0) {
+        collectedDeltas.push(snap.chatDelta);
+      }
+      if (snap.newOps.length > 0) {
+        emittedOpsCountPerStep.push(snap.newOps.length);
+      }
+      // Marker characters must NEVER leak into chatText
+      expect(snap.chatText).not.toContain("<!--");
+      expect(snap.chatText).not.toContain("GRAPH_OPS");
+    }
+
+    const finalSnap = parser.flush();
+    if (finalSnap.chatDelta.length > 0) {
+      collectedDeltas.push(finalSnap.chatDelta);
+    }
+
+    expect(finalSnap.done).toBe(true);
+    expect(finalSnap.chatText).toBe("已按互斥原语和容错模型拆解出核心分支，并标注对比关系。");
+    expect(collectedDeltas.join("")).toBe(finalSnap.chatText);
+    expect(finalSnap.ops).toHaveLength(4);
+    expect(emittedOpsCountPerStep.length).toBeGreaterThanOrEqual(2);
+    expect(finalSnap.skippedOps).toEqual([]);
+    expect(finalSnap.ops[0]).toMatchObject({
+      op: "create_node",
+      tempId: "t1",
+      title: "分布式锁选型",
+      isRoot: true,
+    });
+    expect(finalSnap.ops[3]).toEqual({
+      op: "connect_nodes",
+      sourceId: "t2",
+      targetId: "t3",
+      kind: "cross_link",
+      label: "AP vs CP 对比",
+    });
+  });
+
+  it("never leaks partial protocol marker characters under 1-char chunk splitting across all marker boundaries", () => {
+    const raw =
+      "  \n<!--CHAT-->\n简短回复，准备更新画布。\n<!--GRAPH_OPS-->\n" +
+      '{"op":"set_root","nodeId":"N1","isRoot":true}\n' +
+      '{"op":"organize_layout","scope":"workspace"}\n' +
+      "<!--END_OPS-->\nignored trailing text";
+
+    const parser = createBrainstormStreamParser();
+    const deltas: string[] = [];
+    let opsEmittedBeforeEnd = 0;
+
+    for (const ch of raw) {
+      const snap = parser.push(ch);
+      if (snap.chatDelta.length > 0) {
+        deltas.push(snap.chatDelta);
+        // Never emit `<` or partial `<!--GRAPH_OPS-->` into chat deltas
+        expect(snap.chatDelta).not.toContain("<");
+      }
+      opsEmittedBeforeEnd += snap.newOps.length;
+    }
+
+    const finalSnap = parser.flush();
+    if (finalSnap.chatDelta.length > 0) {
+      deltas.push(finalSnap.chatDelta);
+    }
+
+    expect(finalSnap.done).toBe(true);
+    expect(finalSnap.chatText).toBe("简短回复，准备更新画布。");
+    expect(deltas.join("")).toBe("简短回复，准备更新画布。");
+    expect(opsEmittedBeforeEnd).toBe(2);
+    expect(finalSnap.ops).toHaveLength(2);
+    expect(finalSnap.skippedOps).toHaveLength(0);
+  });
+
+  it("handles missing <!--CHAT--> marker (fallthrough with zero lost chars) and direct <!--GRAPH_OPS--> start", () => {
+    // 1. Model omits <!--CHAT--> completely
+    const omittedChat = [
+      "直接回答你：先把缓存拆成两张卡。",
+      BRAINSTORM_OPS_MARKER,
+      '{"op":"update_node","nodeId":"N1","title":"缓存策略"}',
+    ].join("\n");
+    const snap1 = parseBrainstormStream(omittedChat);
+    expect(snap1.chatText).toBe("直接回答你：先把缓存拆成两张卡。");
+    expect(snap1.ops).toEqual([{ op: "update_node", nodeId: "N1", title: "缓存策略" }]);
+    expect(snap1.skippedOps).toHaveLength(0);
+
+    // 2. Model starts immediately with <!--GRAPH_OPS-->
+    const directOps = [
+      BRAINSTORM_OPS_MARKER,
+      '{"op":"delete_node","nodeId":"N2","cascade":false}',
+      BRAINSTORM_END_OPS_MARKER,
+    ].join("\n");
+    const snap2 = parseBrainstormStream(directOps);
+    expect(snap2.chatText).toBe("");
+    expect(snap2.ops).toEqual([{ op: "delete_node", nodeId: "N2", cascade: false }]);
+    expect(snap2.skippedOps).toHaveLength(0);
+  });
+
+  it("supports pure-chat fallback with zero ops and zero errors when <!--GRAPH_OPS--> is omitted", () => {
+    const pureChat = "这个问题只涉及概念澄清，不需要改画布。";
+    const parser = createBrainstormStreamParser();
+    const deltas: string[] = [];
+    for (let i = 0; i < pureChat.length; i += 3) {
+      const s = parser.push(pureChat.slice(i, i + 3));
+      deltas.push(s.chatDelta);
+    }
+    const done = parser.flush();
+    deltas.push(done.chatDelta);
+
+    expect(done.done).toBe(true);
+    expect(done.chatText).toBe(pureChat);
+    expect(deltas.join("")).toBe(pureChat);
+    expect(done.ops).toEqual([]);
+    expect(done.skippedOps).toEqual([]);
+    expect(done.diagnostics).toEqual([]);
+
+    // Very short pure-chat reply (< 32 chars detecting threshold)
+    const tiny = parseBrainstormStream("好的");
+    expect(tiny.chatText).toBe("好的");
+    expect(tiny.ops).toEqual([]);
+    expect(tiny.skippedOps).toEqual([]);
+  });
+
+  it("repairs dirty LLM ops output: markdown fences, list bullets, trailing commas, glued objects, and 1-2 missing closing braces", () => {
+    const dirtyStream = [
+      BRAINSTORM_CHAT_MARKER,
+      "已修复并应用指令。",
+      BRAINSTORM_OPS_MARKER,
+      "```jsonl",
+      '- {"op":"create_node","tempId":"t1","title":"节点 A"},',
+      '2. {"op":"create_node","tempId":"t2","parentId":"t1","title":"含花括号 {test} \\"引号\\""}{"op":"connect_nodes","sourceId":"t1","targetId":"t2","kind":"cross_link","label":"这是一个超级超级超级超级超级超级长的关系标签超过二十四个字"}',
+      "```",
+      // Trailing truncated line missing 2 closing braces (e.g. nested table or timeline item)
+      '{"op":"create_node","tempId":"t3","kind":"timeline_task","title":"里程碑","timelineItems":[{"title":"步骤1","status":"doing"',
+    ].join("\n");
+
+    // Also test 1 missing closing brace specifically
+    const oneMissingBrace = [
+      BRAINSTORM_CHAT_MARKER,
+      "收尾。",
+      BRAINSTORM_OPS_MARKER,
+      '{"op":"set_root","nodeId":"N1","isRoot":true,',
+    ].join("\n");
+
+    const snap = parseBrainstormStream(dirtyStream);
+    expect(snap.chatText).toBe("已修复并应用指令。");
+    expect(snap.ops).toHaveLength(4);
+    expect(snap.ops[0]).toEqual({ op: "create_node", tempId: "t1", title: "节点 A" });
+    expect(snap.ops[1]).toEqual({
+      op: "create_node",
+      tempId: "t2",
+      parentId: "t1",
+      title: '含花括号 {test} "引号"',
+    });
+    expect(snap.ops[2]).toMatchObject({
+      op: "connect_nodes",
+      sourceId: "t1",
+      targetId: "t2",
+      kind: "cross_link",
+    });
+    expect(snap.ops[3]).toEqual({
+      op: "create_node",
+      tempId: "t3",
+      kind: "timeline_task",
+      title: "里程碑",
+      timelineItems: [{ title: "步骤1", status: "doing" }],
+    });
+    const connectOp = snap.ops[2];
+    if (connectOp && connectOp.op === "connect_nodes") {
+      expect((connectOp.label ?? "").length).toBeLessThanOrEqual(MAX_EDGE_LABEL_CHARS);
+    }
+
+    // 1 missing brace with trailing comma repairs cleanly on flush()
+    const repairedOne = parseBrainstormStream(oneMissingBrace);
+    expect(repairedOne.ops).toEqual([{ op: "set_root", nodeId: "N1", isRoot: true }]);
+    expect(repairedOne.skippedOps).toHaveLength(0);
+    expect(repairedOne.diagnostics.some((d) => d.reason === "repaired_trailing_brace")).toBe(true);
+
+    // 2 missing closing braces on nested object repairs cleanly on flush()
+    const twoMissingBraces = [
+      BRAINSTORM_OPS_MARKER,
+      '{"op":"create_node","title":"表格卡","kind":"table","table":{"columns":[{"id":"c1","label":"列1"}],"rows":[]',
+    ].join("\n");
+    const repairedTwo = parseBrainstormStream(twoMissingBraces);
+    expect(repairedTwo.ops).toHaveLength(1);
+    expect(repairedTwo.ops[0]?.op).toBe("create_node");
+    expect(repairedTwo.diagnostics.some((d) => d.reason === "repaired_trailing_brace")).toBe(true);
+  });
+
+  it("isolates malformed JSON & invalid op schemas per-line without affecting valid sibling ops", () => {
+    const mixed = [
+      BRAINSTORM_CHAT_MARKER,
+      "部分指令有误但其余正常。",
+      BRAINSTORM_OPS_MARKER,
+      '{"op":"create_node","tempId":"t1","title":"有效节点 1"}',
+      "{not valid json at all",
+      '{"op":"create_node","title":""}',
+      '{"op":"update_node","nodeId":"N1"}',
+      '{"op":"unknown_magic_op","foo":"bar"}',
+      '{"op":"reparent_node","nodeId":"N2","newParentId":"t1"}',
+      BRAINSTORM_END_OPS_MARKER,
+    ].join("\n");
+
+    const snap = parseBrainstormStream(mixed);
+    expect(snap.ops).toEqual([
+      { op: "create_node", tempId: "t1", title: "有效节点 1" },
+      { op: "reparent_node", nodeId: "N2", newParentId: "t1" },
+    ]);
+    expect(snap.skippedOps).toHaveLength(4);
+    expect(snap.skippedOps.map((d) => d.reason)).toEqual([
+      "malformed_json",
+      "invalid_schema",
+      "invalid_schema",
+      "invalid_schema",
+    ]);
+  });
+
+  it("enforces hard circuit breakers: MAX_OPS_PER_TURN = 24 and MAX_CREATED_PER_TURN = 12", () => {
+    // 1. 15 create_node ops -> first 12 accepted, 3 skipped with max_created_exceeded
+    const manyCreates = [
+      BRAINSTORM_OPS_MARKER,
+      ...Array.from({ length: 15 }, (_, i) =>
+        JSON.stringify({ op: "create_node", tempId: `t${i + 1}`, title: `Node ${i + 1}` }),
+      ),
+    ].join("\n");
+    const createSnap = parseBrainstormStream(manyCreates);
+    expect(createSnap.ops).toHaveLength(MAX_CREATED_PER_TURN);
+    expect(createSnap.skippedOps).toHaveLength(3);
+    expect(createSnap.skippedOps.every((d) => d.reason === "max_created_exceeded")).toBe(true);
+
+    // 2. 30 update_node ops -> first 24 accepted, 6 skipped with max_ops_exceeded
+    const manyOps = [
+      BRAINSTORM_OPS_MARKER,
+      ...Array.from({ length: 30 }, (_, i) =>
+        JSON.stringify({ op: "update_node", nodeId: `N${i + 1}`, title: `Renamed ${i + 1}` }),
+      ),
+    ].join("\n");
+    const opSnap = parseBrainstormStream(manyOps);
+    expect(opSnap.ops).toHaveLength(MAX_OPS_PER_TURN);
+    expect(opSnap.skippedOps).toHaveLength(6);
+    expect(opSnap.skippedOps.every((d) => d.reason === "max_ops_exceeded")).toBe(true);
+  });
+
+  it("builds Prompt-Caching-stable message prefixes with canvas_state strictly in the trailing user message", () => {
+    const history = [
+      { role: "user" as const, content: "帮我拆解分布式锁" },
+      {
+        role: "assistant" as const,
+        content: "已生成核心分支。",
+        changeSummaryText: "+3节点 +2连线",
+      },
+    ];
+
+    const turnA = buildBrainstormPromptMessages({
+      history,
+      canvasStatePrompt: "[N1|note|root] 分布式锁选型",
+      userMessage: "补充 Redis 优缺点",
+    });
+
+    const turnB = buildBrainstormPromptMessages({
+      history,
+      canvasStatePrompt: "[N1|note|root] 分布式锁选型\n[N2|note] Redis / Redlock",
+      userMessage: "把对比改成表格",
+    });
+
+    // System prompt and ALL historical turns are byte-for-byte identical across turns for Prompt Caching!
+    expect(turnA[0]).toEqual({ role: "system", content: BRAINSTORM_SYSTEM_PROMPT });
+    expect(turnA[0]).toEqual(turnB[0]);
+    expect(turnA[1]).toEqual(turnB[1]);
+    expect(turnA[2]).toEqual(turnB[2]);
+    expect(turnA[2]?.content).toBe("已生成核心分支。\n[画布变更: +3节点 +2连线]");
+
+    // Canvas state appears ONLY in the last user message
+    expect(turnA[0]?.content).not.toContain("<canvas_state>\n[N1");
+    expect(turnA[3]?.role).toBe("user");
+    expect(turnA[3]?.content).toContain(
+      "<canvas_state>\n[N1|note|root] 分布式锁选型\n</canvas_state>",
+    );
+    expect(turnA[3]?.content).toContain("<user_message>\n补充 Redis 优缺点\n</user_message>");
+
+    // Escapes BOTH opening and closing delimiter tags inside user input (case-insensitively)
+    const injected = buildBrainstormPromptMessages({
+      canvasStatePrompt: "safe <CANVAS_STATE> and </canvas_state> state",
+      userMessage: "hello <User_Message> and </user_message> world",
+    });
+    const last = injected[injected.length - 1]?.content ?? "";
+    expect(last).toContain("&lt;CANVAS_STATE&gt;");
+    expect(last).toContain("&lt;/canvas_state&gt;");
+    expect(last).toContain("&lt;User_Message&gt;");
+    expect(last).toContain("&lt;/user_message&gt;");
+  });
+
+  it("[v0.6 R2 P0-1/P1-1/P2-3] rejects 0-column tables, trims oversized >256KiB tables, normalizes column IDs, rejects blank update_node.title, and bounds timelineItems", () => {
+    // 1. 0-column table rejected
+    const zeroCol = validateAndNormalizeGraphOp({
+      op: "create_node",
+      kind: "table",
+      title: "空列",
+      table: { columns: [], rows: [] },
+    });
+    expect(zeroCol.ok).toBe(false);
+
+    // 2. Oversized > 256 KiB UTF-8 table safely trimmed & passes isValidTableJson
+    const hugeTable = {
+      columns: [
+        { id: "token", label: "Token" },
+        { id: "secret", label: "Secret" },
+      ],
+      rows: Array.from({ length: 180 }, (_, idx) => ({
+        id: `row-${idx + 1}`,
+        cells: {
+          token: "汉".repeat(500),
+          secret: `info-${idx + 1}`,
+        },
+      })),
+    };
+    expect(new TextEncoder().encode(JSON.stringify(hugeTable)).byteLength).toBeGreaterThan(
+      256 * 1024,
+    );
+    const trimmedRes = validateAndNormalizeGraphOp({
+      op: "create_node",
+      kind: "table",
+      title: "超大表",
+      table: hugeTable,
+    });
+    expect(trimmedRes.ok).toBe(true);
+    if (trimmedRes.ok && trimmedRes.op.op === "create_node" && trimmedRes.op.table) {
+      expect(trimmedRes.op.table.columns.map((c) => c.id)).toEqual(["col-1", "col-2"]);
+      expect(trimmedRes.op.table.rows.length).toBeGreaterThan(0);
+      expect(trimmedRes.op.table.rows.length).toBeLessThan(180);
+      expect(trimmedRes.op.table.rows[0]?.cells["col-2"]).toBe("info-1");
+      expect(isValidTableJson(JSON.stringify(trimmedRes.op.table))).toBe(true);
+    }
+
+    // 3. update_node.title must be non-empty trimmed string
+    expect(validateAndNormalizeGraphOp({ op: "update_node", nodeId: "N1", title: "   " }).ok).toBe(
+      false,
+    );
+    const validRename = validateAndNormalizeGraphOp({
+      op: "update_node",
+      nodeId: "N1",
+      title: "  新标题  ",
+    });
+    expect(validRename).toEqual({
+      ok: true,
+      op: { op: "update_node", nodeId: "N1", title: "新标题" },
+    });
+
+    // 4. timelineItems item count & per-item title length caps
+    const manyItems = Array.from({ length: MAX_TIMELINE_ITEMS_PER_OP + 20 }, (_, i) => ({
+      title: `${"长".repeat(MAX_TIMELINE_ITEM_TITLE_CHARS + 50)}-${i}`,
+      status: "todo" as const,
+    }));
+    const tlRes = validateAndNormalizeGraphOp({
+      op: "create_node",
+      kind: "timeline_task",
+      title: "排期",
+      timelineItems: manyItems,
+    });
+    expect(tlRes.ok).toBe(true);
+    if (tlRes.ok && tlRes.op.op === "create_node") {
+      expect(tlRes.op.timelineItems).toHaveLength(MAX_TIMELINE_ITEMS_PER_OP);
+      expect(tlRes.op.timelineItems?.[0]?.title.length).toBeLessThanOrEqual(
+        MAX_TIMELINE_ITEM_TITLE_CHARS,
+      );
+    }
+  });
+
+  it("[v0.6 R2 P1-3] handles pathological 50,000-char trailing spaces/newlines/commas/backticks in linear time", () => {
+    const start = performance.now();
+    const pathological = [
+      BRAINSTORM_CHAT_MARKER,
+      `短回复${"\n".repeat(50_000)}`,
+      BRAINSTORM_OPS_MARKER,
+      `{"op":"set_root","nodeId":"N1","isRoot":true}${" ".repeat(50_000)}${"`".repeat(50_000)}`,
+      `{"op":"organize_layout","scope":"workspace"}${",".repeat(50_000)}${" ".repeat(50_000)}`,
+      BRAINSTORM_END_OPS_MARKER,
+    ].join("\n");
+
+    const snap = parseBrainstormStream(pathological);
+    const elapsedMs = performance.now() - start;
+
+    expect(snap.chatText).toBe("短回复");
+    expect(snap.ops).toHaveLength(2);
+    expect(elapsedMs).toBeLessThan(200);
+  });
+
+  it("[v0.6 R2 P1-4/P1-5] includes compact TableData example in system prompt and strips leading assistant turns after history slicing", () => {
+    expect(BRAINSTORM_SYSTEM_PROMPT).toContain('"columns"');
+    expect(BRAINSTORM_SYSTEM_PROMPT).toContain('"rows"');
+    expect(BRAINSTORM_SYSTEM_PROMPT).toContain('"cells"');
+
+    const history = [
+      { role: "user" as const, content: "Turn 1 user" },
+      { role: "assistant" as const, content: "Turn 1 assistant" },
+      { role: "user" as const, content: "Turn 2 user" },
+      { role: "assistant" as const, content: "Turn 2 assistant" },
+    ];
+
+    // Slicing last 3 turns starts with Turn 1 assistant -> must drop leading assistant!
+    const msgs = buildBrainstormPromptMessages({
+      history,
+      maxHistoryTurns: 3,
+      canvasStatePrompt: "(empty)",
+      userMessage: "Turn 3 user",
+    });
+    expect(msgs[0]?.role).toBe("system");
+    expect(msgs[1]?.role).toBe("user");
+    expect(msgs[1]?.content).toBe("Turn 2 user");
+    expect(msgs[2]?.role).toBe("assistant");
+    expect(msgs[2]?.content).toBe("Turn 2 assistant");
+    expect(msgs[3]?.role).toBe("user");
+
+    // NaN / Infinity maxHistoryTurns falls back cleanly to default 20
+    const msgsNaN = buildBrainstormPromptMessages({
+      history,
+      maxHistoryTurns: Number.NaN,
+      canvasStatePrompt: "(empty)",
+      userMessage: "Turn 3 user",
+    });
+    expect(msgsNaN).toHaveLength(6);
+  });
+
+  it("[v0.6 R2 P1-6/P2-5] fixes surrogate-pair boundary slicing, literal <!--END_OPS--> inside JSON strings, leading whitespace 1-char parity, END_OPS brace repair, and NaN option guards", () => {
+    // 1. Emoji crossing 24-char hold boundary never splits surrogate pair into U+FFFD
+    const emojiStream = `${BRAINSTORM_CHAT_MARKER}\n${"a".repeat(23)}🚀🧠${"b".repeat(30)}\n${BRAINSTORM_OPS_MARKER}\n{"op":"organize_layout"}\n${BRAINSTORM_END_OPS_MARKER}`;
+    const pEmoji = createBrainstormStreamParser();
+    const emojiDeltas: string[] = [];
+    for (let i = 0; i < emojiStream.length; i += 2) {
+      const s = pEmoji.push(emojiStream.slice(i, i + 2));
+      if (s.chatDelta) {
+        expect(s.chatDelta).not.toContain("\uFFFD");
+        emojiDeltas.push(s.chatDelta);
+      }
+    }
+    const emojiDone = pEmoji.flush();
+    if (emojiDone.chatDelta) {
+      expect(emojiDone.chatDelta).not.toContain("\uFFFD");
+      emojiDeltas.push(emojiDone.chatDelta);
+    }
+    expect(emojiDone.chatText).toBe(`${"a".repeat(23)}🚀🧠${"b".repeat(30)}`);
+    expect(emojiDeltas.join("")).toBe(emojiDone.chatText);
+
+    // 2. Literal <!--END_OPS--> inside a JSON string does NOT prematurely terminate parsing
+    const literalEndOps = [
+      BRAINSTORM_CHAT_MARKER,
+      "已说明标记用法。",
+      BRAINSTORM_OPS_MARKER,
+      '{"op":"create_node","tempId":"t1","title":"协议说明","content":"结束标记是 <!--END_OPS--> 别提前截断"}',
+      '{"op":"set_root","nodeId":"t1","isRoot":true}',
+      BRAINSTORM_END_OPS_MARKER,
+    ].join("\n");
+    const literalSnap = parseBrainstormStream(literalEndOps);
+    expect(literalSnap.ops).toHaveLength(2);
+    expect(literalSnap.ops[0]).toMatchObject({
+      op: "create_node",
+      content: "结束标记是 <!--END_OPS--> 别提前截断",
+    });
+    expect(literalSnap.ops[1]).toEqual({ op: "set_root", nodeId: "t1", isRoot: true });
+
+    // 3. Leading whitespace > 32 chars before <!--CHAT--> has 100% 1-char vs whole-string parity
+    const wsPadded = `${" \n".repeat(25)}${BRAINSTORM_CHAT_MARKER}\n纯聊天内容\n${BRAINSTORM_OPS_MARKER}\n{"op":"set_root","nodeId":"N1","isRoot":true}\n${BRAINSTORM_END_OPS_MARKER}`;
+    const wholeSnap = parseBrainstormStream(wsPadded);
+    const charParser = createBrainstormStreamParser();
+    for (const ch of wsPadded) {
+      charParser.push(ch);
+    }
+    const charSnap = charParser.flush();
+    expect(charSnap.chatText).toBe(wholeSnap.chatText);
+    expect(charSnap.chatText).toBe("纯聊天内容");
+    expect(charSnap.ops).toEqual(wholeSnap.ops);
+
+    // 4. <!--END_OPS--> on its own line still repairs preceding line with `]}` and `}]}` (both whole & chunked)
+    const endOpsRepair = [
+      BRAINSTORM_OPS_MARKER,
+      '{"op":"create_node","title":"要点卡","keyPoints":["A","B"',
+      BRAINSTORM_END_OPS_MARKER,
+    ].join("\n");
+    const repairedWhole = parseBrainstormStream(endOpsRepair);
+    expect(repairedWhole.ops).toEqual([
+      { op: "create_node", title: "要点卡", keyPoints: ["A", "B"] },
+    ]);
+    const chunkedRepairParser = createBrainstormStreamParser();
+    chunkedRepairParser.push(`${BRAINSTORM_OPS_MARKER}\n`);
+    chunkedRepairParser.push('{"op":"create_node","title":"要点卡","keyPoints":["A","B"\n');
+    chunkedRepairParser.push(`${BRAINSTORM_END_OPS_MARKER}\n`);
+    const repairedChunked = chunkedRepairParser.flush();
+    expect(repairedChunked.ops).toEqual([
+      { op: "create_node", title: "要点卡", keyPoints: ["A", "B"] },
+    ]);
+
+    // 5. NaN / Infinity numeric options never bypass limits
+    const manyOps = [
+      BRAINSTORM_OPS_MARKER,
+      ...Array.from({ length: 30 }, (_, i) =>
+        JSON.stringify({ op: "update_node", nodeId: `N${i + 1}`, title: `T${i + 1}` }),
+      ),
+    ].join("\n");
+    const nanOptSnap = parseBrainstormStream(manyOps, {
+      maxOpsPerTurn: Number.NaN,
+      maxCreatedPerTurn: Number.POSITIVE_INFINITY,
+    });
+    expect(nanOptSnap.ops).toHaveLength(MAX_OPS_PER_TURN);
+  });
+
+  it("[v0.6 R3 P2-2] sanitizeAiTableData explicitly projects only known TableColumn fields and drops unknown extra properties", () => {
+    const rawWithExtras = {
+      columns: [
+        {
+          id: "token",
+          label: "Token 类型",
+          align: "center",
+          width: 180,
+          extraUnknown: "should-be-dropped",
+          metadata: { leaked: true },
+        },
+        {
+          id: "desc",
+          label: "说明",
+          unknownFlag: 42,
+        },
+      ],
+      rows: [
+        {
+          id: "row-1",
+          cells: { token: "JWT", desc: "无状态令牌" },
+        },
+      ],
+    };
+
+    const sanitized = sanitizeAiTableData(rawWithExtras);
+    expect(sanitized).not.toBeNull();
+    expect(sanitized?.columns).toEqual([
+      { id: "col-1", label: "Token 类型", align: "center", width: 180 },
+      { id: "col-2", label: "说明" },
+    ]);
+    expect(Object.keys(sanitized?.columns[0] ?? {}).sort()).toEqual([
+      "align",
+      "id",
+      "label",
+      "width",
+    ]);
+    expect(Object.keys(sanitized?.columns[1] ?? {}).sort()).toEqual(["id", "label"]);
+    expect(sanitized?.rows).toEqual([
+      { id: "row-1", cells: { "col-1": "JWT", "col-2": "无状态令牌" } },
+    ]);
+  });
+});

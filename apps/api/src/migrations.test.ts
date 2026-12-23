@@ -12,6 +12,7 @@ import {
   type TestD1Handle,
   V02_MIGRATION_SQL,
   V03_MIGRATION_SQL,
+  V04_MIGRATION_SQL,
 } from "./test/sqlite-d1.js";
 
 describe("Cloudflare D1 0002_v02_schema.sql lossless migration & v0.2 sync compatibility", () => {
@@ -1362,11 +1363,12 @@ describe("Cloudflare D1 0003_v03_sync_settings.sql 3-generation lossless migrati
         edges: [],
         provider_profiles: [],
         user_settings: [],
+        chat_messages: [],
       },
     });
     expect(batchCalls).toBe(0);
     const entityTablePattern =
-      /\bFROM\s+(workspaces|workspace_links|nodes|edges|provider_profiles|user_settings)\b/i;
+      /\bFROM\s+(workspaces|workspace_links|nodes|edges|provider_profiles|user_settings|chat_messages)\b/i;
     expect(recordedSqls.some((sql) => entityTablePattern.test(sql))).toBe(false);
     expect(recordedSqls.some((sql) => /FROM\s+sync_state\b/i.test(sql))).toBe(true);
 
@@ -1525,5 +1527,333 @@ describe("Cloudflare D1 0003_v03_sync_settings.sql 3-generation lossless migrati
     );
     expect(pulledRotatedProfile?.encrypted_secret).toBe(rotatedV2Envelope);
     expect(pulledRotatedProfile?.seq).toBe(45);
+  });
+});
+
+describe("Cloudflare D1 0004_v06_brainstorm_chat.sql 4-generation lossless migration", () => {
+  const handles: TestD1Handle[] = [];
+
+  afterEach(() => {
+    while (handles.length > 0) {
+      handles.pop()?.close();
+    }
+  });
+
+  it("0004 migration is purely additive with zero BEGIN/COMMIT statements and never touches existing tables", () => {
+    const sqlWithoutComments = V04_MIGRATION_SQL.replace(/--[^\n]*/g, "");
+    expect(sqlWithoutComments).not.toMatch(/\bBEGIN\b/i);
+    expect(sqlWithoutComments).not.toMatch(/\bCOMMIT\b/i);
+    expect(sqlWithoutComments).not.toMatch(/\bROLLBACK\b/i);
+    expect(sqlWithoutComments).not.toMatch(
+      /\b(ALTER|DROP|UPDATE|DELETE|INSERT)\b[^;]*\b(meta|sync_state|workspaces|workspace_links|nodes|edges|provider_profiles|user_settings|sync_ops_seen)\b/i,
+    );
+    expect(sqlWithoutComments).toMatch(/CREATE\s+TABLE\s+IF\s+NOT\s+EXISTS\s+chat_messages/i);
+    expect(sqlWithoutComments).toMatch(
+      /CREATE\s+INDEX\s+IF\s+NOT\s+EXISTS\s+idx_chat_messages_ws/i,
+    );
+    expect(sqlWithoutComments).toMatch(
+      /CREATE\s+INDEX\s+IF\s+NOT\s+EXISTS\s+idx_chat_messages_seq/i,
+    );
+  });
+
+  it("migrates sequentially 0001 -> 0002 -> 0003 -> 0004 losslessly, is idempotent, and enforces chat_messages schema & indexes", () => {
+    // 1. Start at v0.1 (`0001_init.sql`)
+    const handle = createTestD1Database({ schemaVersion: "v0.1" });
+    handles.push(handle);
+    const { sqlite } = handle;
+
+    // Seed realistic v0.1 production state
+    sqlite
+      .prepare("INSERT INTO meta (key, value, updated_at) VALUES (?, ?, ?)")
+      .run("auth_password_hash", "pbkdf2:sha256:v1:salt:hash", 1_700_000_000_000);
+    sqlite.prepare("UPDATE sync_state SET last_seq = 50, min_valid_seq = 2 WHERE id = 1").run();
+
+    sqlite
+      .prepare(
+        `INSERT INTO workspaces (
+          id, title, summary, x, y, theme_token, pinned, viewport_json,
+          created_at, updated_at, deleted_at, client_rev, client_id, seq
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        "ws-4gen-1",
+        "分布式架构头脑风暴",
+        "4-gen migration workspace",
+        10,
+        20,
+        "paper",
+        1,
+        '{"x":0,"y":0,"zoom":0.9}',
+        1_000,
+        2_000,
+        null,
+        2,
+        "client-v01",
+        10,
+      );
+
+    sqlite
+      .prepare(
+        `INSERT INTO nodes (
+          id, workspace_id, kind, parent_id, x, y, width, height,
+          title, prompt, content, summary, source_selection_json,
+          timeline_json, ai_meta_json, collapsed,
+          created_at, updated_at, deleted_at, client_rev, client_id, seq
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        "node-4gen-note",
+        "ws-4gen-1",
+        "note",
+        null,
+        0,
+        0,
+        340,
+        null,
+        "核心主题",
+        "",
+        "原始笔记内容",
+        "原始笔记内容",
+        null,
+        null,
+        null,
+        0,
+        1_100,
+        2_100,
+        null,
+        1,
+        "client-v01",
+        11,
+      );
+
+    sqlite
+      .prepare(
+        `INSERT INTO edges (
+          id, workspace_id, source_node_id, target_node_id, kind, label,
+          created_at, updated_at, deleted_at, client_rev, client_id, seq
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        "edge-4gen-1",
+        "ws-4gen-1",
+        "node-4gen-note",
+        "node-4gen-table",
+        "cross_link",
+        "对比",
+        1_200,
+        2_200,
+        null,
+        1,
+        "client-v01",
+        12,
+      );
+
+    sqlite
+      .prepare(
+        `INSERT INTO provider_profiles (
+          id, name, adapter_kind, base_url, default_model, config_json,
+          encrypted_secret, sync_scope, created_at, updated_at, deleted_at,
+          client_rev, client_id, seq
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        "model-4gen-1",
+        "Claude Sonnet",
+        "anthropic",
+        "https://api.anthropic.com",
+        "claude-sonnet-4-5",
+        "{}",
+        null,
+        "cloud",
+        1_300,
+        2_300,
+        null,
+        1,
+        "client-v01",
+        13,
+      );
+
+    // 2. Apply 0002_v02_schema.sql and seed a v0.2 table node
+    sqlite.exec(V02_MIGRATION_SQL);
+    const tableJson = JSON.stringify({
+      columns: [
+        { id: "c1", label: "方案" },
+        { id: "c2", label: "延迟" },
+      ],
+      rows: [{ id: "r1", cells: { c1: "Redis", c2: "1ms" } }],
+    });
+    sqlite
+      .prepare(
+        `INSERT INTO nodes (
+          id, workspace_id, kind, parent_id, x, y, width, height,
+          title, prompt, content, summary, source_selection_json,
+          timeline_json, ai_meta_json, table_json, is_root, collapsed,
+          created_at, updated_at, deleted_at, client_rev, client_id, seq
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        "node-4gen-table",
+        "ws-4gen-1",
+        "table",
+        "node-4gen-note",
+        420,
+        0,
+        480,
+        null,
+        "方案对比",
+        "",
+        "",
+        "2 列 × 1 行",
+        null,
+        null,
+        null,
+        tableJson,
+        0,
+        0,
+        3_000,
+        3_000,
+        null,
+        1,
+        "client-v02",
+        20,
+      );
+
+    // 3. Apply 0003_v03_sync_settings.sql and seed user_settings
+    sqlite.exec(V03_MIGRATION_SQL);
+    const settingsJson = JSON.stringify({
+      theme: "star",
+      enablePromptCache: true,
+      defaultNewWorkspaceCardKind: "note",
+      motionPreference: "system",
+      atlasFloatEnabled: true,
+      defaultProfileId: "model-4gen-1",
+      fontScale: "standard",
+    });
+    sqlite
+      .prepare(
+        `INSERT INTO user_settings (
+          id, settings_json, created_at, updated_at, deleted_at, client_rev, client_id, seq
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(DEFAULT_USER_SETTINGS_ID, settingsJson, 4_000, 4_000, null, 1, "client-v03", 30);
+
+    // 4. Apply 0004_v06_brainstorm_chat.sql verbatim AND re-apply to verify idempotency
+    sqlite.exec(V04_MIGRATION_SQL);
+    sqlite.exec(V04_MIGRATION_SQL);
+
+    // 5. Assert 100% of pre-existing rows across all prior tables remain untouched
+    expect(
+      sqlite.prepare("SELECT last_seq, min_valid_seq FROM sync_state WHERE id = 1").get(),
+    ).toEqual({ last_seq: 50, min_valid_seq: 2 });
+    expect(
+      (
+        sqlite.prepare("SELECT value FROM meta WHERE key = 'auth_password_hash'").get() as {
+          value: string;
+        }
+      ).value,
+    ).toBe("pbkdf2:sha256:v1:salt:hash");
+
+    expect(sqlite.prepare("SELECT id, title FROM workspaces ORDER BY id").all()).toEqual([
+      { id: "ws-4gen-1", title: "分布式架构头脑风暴" },
+    ]);
+    expect(sqlite.prepare("SELECT id, kind, table_json FROM nodes ORDER BY id").all()).toEqual([
+      { id: "node-4gen-note", kind: "note", table_json: null },
+      { id: "node-4gen-table", kind: "table", table_json: tableJson },
+    ]);
+    expect(sqlite.prepare("SELECT id, kind, label FROM edges ORDER BY id").all()).toEqual([
+      { id: "edge-4gen-1", kind: "cross_link", label: "对比" },
+    ]);
+    expect(sqlite.prepare("SELECT id, settings_json FROM user_settings ORDER BY id").all()).toEqual(
+      [{ id: DEFAULT_USER_SETTINGS_ID, settings_json: settingsJson }],
+    );
+    expect(
+      sqlite.prepare("SELECT id, default_model FROM provider_profiles ORDER BY id").all(),
+    ).toEqual([{ id: "model-4gen-1", default_model: "claude-sonnet-4-5" }]);
+
+    // 6. Assert chat_messages indexes exist
+    const chatIndexes = sqlite
+      .prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'chat_messages'")
+      .all() as Array<{ name: string }>;
+    const chatIndexNames = new Set(chatIndexes.map((idx) => idx.name));
+    expect(chatIndexNames.has("idx_chat_messages_ws")).toBe(true);
+    expect(chatIndexNames.has("idx_chat_messages_seq")).toBe(true);
+
+    // 7. Assert chat_messages accepts 'user' and 'assistant' rows and rejects invalid roles via CHECK
+    const insertChat = sqlite.prepare(
+      `INSERT INTO chat_messages (
+        id, workspace_id, role, content, ops_json, referenced_node_ids_json,
+        applied_summary_json, model, created_at, updated_at, deleted_at,
+        client_rev, client_id, seq
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    );
+    insertChat.run(
+      "msg-user-1",
+      "ws-4gen-1",
+      "user",
+      "@核心主题 拆解成两个分支",
+      null,
+      JSON.stringify(["node-4gen-note"]),
+      null,
+      "",
+      5_000,
+      5_000,
+      null,
+      1,
+      "client-v06",
+      51,
+    );
+    insertChat.run(
+      "msg-assistant-1",
+      "ws-4gen-1",
+      "assistant",
+      "已按互斥与容错拆解两个分支。",
+      JSON.stringify([{ op: "create_node", tempId: "t1", title: "互斥原语" }]),
+      JSON.stringify(["node-4gen-note"]),
+      JSON.stringify({ createdNodes: 1, updatedNodes: 0, deletedNodes: 0 }),
+      "claude-sonnet-4-5",
+      5_001,
+      5_001,
+      null,
+      1,
+      "client-v06",
+      52,
+    );
+
+    const chatRows = sqlite
+      .prepare("SELECT id, role, content, model FROM chat_messages ORDER BY created_at ASC")
+      .all();
+    expect(chatRows).toEqual([
+      {
+        id: "msg-user-1",
+        role: "user",
+        content: "@核心主题 拆解成两个分支",
+        model: "",
+      },
+      {
+        id: "msg-assistant-1",
+        role: "assistant",
+        content: "已按互斥与容错拆解两个分支。",
+        model: "claude-sonnet-4-5",
+      },
+    ]);
+
+    expect(() =>
+      insertChat.run(
+        "msg-invalid-role",
+        "ws-4gen-1",
+        "system",
+        "Should fail CHECK constraint",
+        null,
+        null,
+        null,
+        "",
+        5_002,
+        5_002,
+        null,
+        1,
+        "client-v06",
+        53,
+      ),
+    ).toThrow(/CHECK constraint failed/i);
   });
 });

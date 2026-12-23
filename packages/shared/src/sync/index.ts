@@ -1,5 +1,6 @@
 export {
   compareLwwStamp,
+  containsPlaintextSecretInChatMessageRecord,
   DEFAULT_SYNC_PULL_LIMIT,
   isCloudSafeProviderProfilePayload,
   isIncomingLwwWinner,
@@ -12,6 +13,7 @@ export {
   isSyncPushResponse,
   isSyncSnapshotResponse,
   isValidAiMetaV02Fields,
+  isValidChatMessageSyncPayload,
   isValidNodeSyncPayload,
   isValidTableJson,
   isValidUserSettingsSyncPayload,
@@ -22,6 +24,7 @@ export {
   nextMonotonicTimestamp,
   SYNC_ENTITY_NAMES,
   type SyncAcceptedOp,
+  type SyncChatMessageRecord,
   type SyncConflict,
   type SyncEdgeRecord,
   type SyncEntityChanges,
