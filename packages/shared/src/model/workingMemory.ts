@@ -171,8 +171,7 @@ function extractCompletedMilestones<T extends WorkingMemoryHistoryTurn>(
       .filter((t) => t.length > 0)
       .join(" ");
 
-    const topic =
-      userText.length > 0 ? truncateSafe(escapeWorkingMemoryXmlTags(userText), 48) : "";
+    const topic = userText.length > 0 ? truncateSafe(escapeWorkingMemoryXmlTags(userText), 48) : "";
     const outcome =
       assistantChanges.length > 0
         ? truncateSafe(escapeWorkingMemoryXmlTags(assistantChanges.join("; ")), 64)

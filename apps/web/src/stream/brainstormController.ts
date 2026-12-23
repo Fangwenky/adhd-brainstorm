@@ -440,9 +440,7 @@ function clampAppliedSummaryJsonToBytes(
       const rec = entry as Record<string, unknown>;
       return {
         ...rec,
-        ...(typeof rec.title === "string"
-          ? { title: clampStringToUtf8Bytes(rec.title, 128) }
-          : {}),
+        ...(typeof rec.title === "string" ? { title: clampStringToUtf8Bytes(rec.title, 128) } : {}),
       };
     });
     base.remainingTargets = compactTargets;

@@ -634,7 +634,8 @@ export function createBrainstormTurnExecutor(
           // Bind op.tempId -> dupNode.id so subsequent child/connect ops in the same turn chain cleanly!
           if (op.tempId !== undefined) {
             const trimmedTempId = op.tempId.trim();
-            const collidesWithAlias = lookupAlias(options.aliasToRealId, trimmedTempId) !== undefined;
+            const collidesWithAlias =
+              lookupAlias(options.aliasToRealId, trimmedTempId) !== undefined;
             const existingByTemp = nodeById.get(trimmedTempId);
             const collidesWithActiveReal =
               existingByTemp !== undefined && existingByTemp.deletedAt === null;

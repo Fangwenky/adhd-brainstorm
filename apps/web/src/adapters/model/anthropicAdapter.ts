@@ -10,8 +10,8 @@ import {
   executeStreamingFetch,
   mapThrownErrorToStreamError,
   normalizeBaseUrl,
-  sanitizeErrorMessage,
   type StreamingFetchResult,
+  sanitizeErrorMessage,
 } from "./common.js";
 import { parseSseStream } from "./sseParser.js";
 

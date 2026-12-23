@@ -1970,9 +1970,7 @@ describe("BrainstormController — concurrency, isolation, persistence & atomic 
 
   it("[v0.7-M1 D2] merges parser.skippedOps into persisted applied_summary_json alongside executor-skipped ops and clamps oversized v0.7 fields safely", async () => {
     const storage = new MemoryStorage();
-    const workspaces = new Map<string, WorkspaceGraphData>([
-      ["ws-d2", { nodes: [], edges: [] }],
-    ]);
+    const workspaces = new Map<string, WorkspaceGraphData>([["ws-d2", { nodes: [], edges: [] }]]);
 
     const payload = [
       BRAINSTORM_CHAT_MARKER,
@@ -2064,9 +2062,9 @@ describe("BrainstormController — concurrency, isolation, persistence & atomic 
       appliedSummaryJson: JSON.stringify(hugeSummary),
     });
     expect(clamped.appliedSummaryJson).not.toBeNull();
-    expect(new TextEncoder().encode(clamped.appliedSummaryJson ?? "").byteLength).toBeLessThanOrEqual(
-      CHAT_MESSAGE_BOUNDS.maxAppliedSummaryJsonBytes,
-    );
+    expect(
+      new TextEncoder().encode(clamped.appliedSummaryJson ?? "").byteLength,
+    ).toBeLessThanOrEqual(CHAT_MESSAGE_BOUNDS.maxAppliedSummaryJsonBytes);
     expect(isValidChatMessageSyncPayload(chatMessageToSyncInput(clamped), false)).toBe(true);
     const parsedClamped = JSON.parse(clamped.appliedSummaryJson ?? "{}") as {
       skippedOps?: number;
@@ -2080,9 +2078,7 @@ describe("BrainstormController — concurrency, isolation, persistence & atomic 
 
   it("[v0.7-M1 D1] defaults streamRequest.maxTokens to 8192 (honoring profile override) and propagates finishReason='length' into summary.truncated and stepSummaries[0]", async () => {
     const storage = new MemoryStorage();
-    const workspaces = new Map<string, WorkspaceGraphData>([
-      ["ws-d1", { nodes: [], edges: [] }],
-    ]);
+    const workspaces = new Map<string, WorkspaceGraphData>([["ws-d1", { nodes: [], edges: [] }]]);
 
     const capturedMaxTokens: Array<number | undefined> = [];
     const lengthTruncatedAdapter: ModelAdapter = {
