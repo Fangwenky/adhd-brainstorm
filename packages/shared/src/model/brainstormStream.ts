@@ -663,6 +663,12 @@ export function validateAndNormalizeGraphOp(
       if (raw.rootNodeId !== undefined && !isNonEmptyString(raw.rootNodeId)) {
         return { ok: false, detail: "organize_layout 'rootNodeId' must be non-empty string" };
       }
+      if (raw.scope === "group" && !isNonEmptyString(raw.rootNodeId)) {
+        return {
+          ok: false,
+          detail: "organize_layout with scope 'group' requires a non-empty 'rootNodeId'",
+        };
+      }
       return {
         ok: true,
         op: {

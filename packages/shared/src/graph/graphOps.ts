@@ -1504,6 +1504,16 @@ export function createBrainstormTurnExecutor(
       }
 
       case "organize_layout": {
+        const scope = op.scope ?? "workspace";
+        if (scope === "group" && (!op.rootNodeId || op.rootNodeId.trim().length === 0)) {
+          return makeSkipped(
+            state,
+            op,
+            "invalid_op",
+            undefined,
+            "organize_layout with scope 'group' requires a non-empty 'rootNodeId'",
+          );
+        }
         let resolvedRootId: string | undefined;
         if (op.rootNodeId !== undefined) {
           const found = resolveActiveNodeId(op.rootNodeId, nodeById);
@@ -1513,7 +1523,7 @@ export function createBrainstormTurnExecutor(
           resolvedRootId = found;
         }
         layoutRequest = {
-          scope: op.scope ?? "workspace",
+          scope,
           ...(resolvedRootId !== undefined ? { rootNodeId: resolvedRootId } : {}),
         };
         return {

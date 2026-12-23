@@ -480,5 +480,234 @@ describe("autoLayout — stable-anchor incremental brainstorm layout engine", ()
       expect(organized.find((n) => n.id === "p")).toMatchObject({ x: 380, y: 0 });
       assertAllPairsMinGap(organized, AUTO_LAYOUT_MIN_GAP_PX);
     });
+
+    it("[R2 P1-8] organizeWorkspaceLayout({ scope: 'group', rootNodeId }) is idempotent on repeated calls with zero downward drift and zero overlap with neighboring groups", () => {
+      const g1Root = makeNode("g1-r", {
+        x: 0,
+        y: 200,
+        width: 300,
+        height: 180,
+        isRoot: true,
+        createdAt: 1,
+      });
+      const g1A = makeNode("g1-a", {
+        x: 40,
+        y: 220,
+        width: 300,
+        height: 180,
+        parentId: "g1-r",
+        createdAt: 2,
+      });
+      const g1B = makeNode("g1-b", {
+        x: 60,
+        y: 240,
+        width: 300,
+        height: 180,
+        parentId: "g1-r",
+        createdAt: 3,
+      });
+      const g1C = makeNode("g1-c", {
+        x: 80,
+        y: 260,
+        width: 300,
+        height: 180,
+        parentId: "g1-r",
+        createdAt: 4,
+      });
+      // Neighboring group positioned below group 1
+      const g2Root = makeNode("g2-r", {
+        x: 0,
+        y: 800,
+        width: 300,
+        height: 180,
+        isRoot: true,
+        createdAt: 5,
+      });
+
+      const edges = [
+        makeBranch("e1", "g1-r", "g1-a"),
+        makeBranch("e2", "g1-r", "g1-b"),
+        makeBranch("e3", "g1-r", "g1-c"),
+      ];
+
+      const run1 = organizeWorkspaceLayout({
+        nodes: [g1Root, g1A, g1B, g1C, g2Root],
+        edges,
+        scope: "group",
+        rootNodeId: "g1-r",
+      });
+
+      const afterRun1 = [g1Root, g1A, g1B, g1C, g2Root].map((n) => {
+        const next = run1.positions.get(n.id);
+        return next ? { ...n, x: next.x, y: next.y } : n;
+      });
+      // Group 2 stayed untouched and zero overlap across all pairs
+      expect(afterRun1.find((n) => n.id === "g2-r")).toMatchObject({ x: 0, y: 800 });
+      expect(afterRun1.find((n) => n.id === "g1-r")?.y).toBe(200);
+      assertAllPairsMinGap(afterRun1, AUTO_LAYOUT_MIN_GAP_PX);
+
+      // Second consecutive invocation must be strictly idempotent (zero drift)
+      const run2 = organizeWorkspaceLayout({
+        nodes: afterRun1,
+        edges,
+        scope: "group",
+        rootNodeId: "g1-r",
+      });
+      expect(run2.movedNodeIds).toEqual([]);
+      expect(run2.positions.size).toBe(0);
+    });
+
+    it("[R2 P1-9] organizeWorkspaceLayout({ scope: 'group' }) returns empty delta when rootNodeId is missing, empty, or inactive", () => {
+      const n1 = makeNode("n1", { x: 10, y: 10, isRoot: true, createdAt: 1 });
+      const n2 = makeNode("n2", { x: 20, y: 20, parentId: "n1", createdAt: 2 });
+      const edges = [makeBranch("e1", "n1", "n2")];
+
+      expect(
+        organizeWorkspaceLayout({ nodes: [n1, n2], edges, scope: "group" }).movedNodeIds,
+      ).toEqual([]);
+      expect(
+        organizeWorkspaceLayout({ nodes: [n1, n2], edges, scope: "group", rootNodeId: "   " })
+          .movedNodeIds,
+      ).toEqual([]);
+      expect(
+        organizeWorkspaceLayout({
+          nodes: [n1, n2],
+          edges,
+          scope: "group",
+          rootNodeId: "missing-id",
+        }).movedNodeIds,
+      ).toEqual([]);
+    });
+  });
+
+  describe("[R2 P2-1 / P2-2 / P2-3] layoutReparentedSubtree robustness & performance", () => {
+    it("[R2 P2-1] sub-pixel fractional coordinates never intrude into the >= 24px gap after rounding", () => {
+      const parent = makeNode("p", { x: 0, y: 0, width: 300, height: 180, isRoot: true });
+      // Blocker sits right where child would land horizontally, forcing vertical shift next to blocker
+      const blocker = makeNode("b", { x: 380, y: 0, width: 300, height: 180 });
+      // Subtree with fractional relative offsets that could round up/down by 0.5px
+      const root = makeNode("sub-r", { x: 10.4, y: 500.6, width: 300, height: 180 });
+      const leaf = makeNode("sub-c", {
+        x: 390.8,
+        y: 500.1,
+        width: 300,
+        height: 180,
+        parentId: "sub-r",
+      });
+      const edges = [makeBranch("e-sub", "sub-r", "sub-c")];
+
+      const delta = layoutReparentedSubtree({
+        nodeId: "sub-r",
+        newParentId: "p",
+        nodes: [parent, blocker, root, leaf],
+        edges,
+      });
+
+      const updated = [parent, blocker, root, leaf].map((n) => {
+        const next = delta.positions.get(n.id);
+        return next ? { ...n, x: next.x, y: next.y } : n;
+      });
+      assertAllPairsMinGap(updated, AUTO_LAYOUT_MIN_GAP_PX);
+    });
+
+    it("[R2 P2-2] returns empty result when newParentId is missing or inside the complete subtree (including pinned descendant)", () => {
+      const root = makeNode("sub-r", { x: 0, y: 0, width: 300, height: 180, isRoot: true });
+      const child = makeNode("sub-c", {
+        x: 380,
+        y: 0,
+        width: 300,
+        height: 180,
+        parentId: "sub-r",
+      });
+      const edges = [makeBranch("e1", "sub-r", "sub-c")];
+
+      // Missing parent
+      expect(
+        layoutReparentedSubtree({
+          nodeId: "sub-r",
+          newParentId: "non-existent",
+          nodes: [root, child],
+          edges,
+        }).movedNodeIds,
+      ).toEqual([]);
+
+      // Self-parent
+      expect(
+        layoutReparentedSubtree({
+          nodeId: "sub-r",
+          newParentId: "sub-r",
+          nodes: [root, child],
+          edges,
+        }).movedNodeIds,
+      ).toEqual([]);
+
+      // Pinned descendant inside subtree (not in movableSet, but IS in rawSubtreeSet!)
+      expect(
+        layoutReparentedSubtree({
+          nodeId: "sub-r",
+          newParentId: "sub-c",
+          nodes: [root, child],
+          edges,
+          pinnedNodeIds: new Set(["sub-c"]),
+        }).movedNodeIds,
+      ).toEqual([]);
+    });
+
+    it("[R2 P2-3] filters self-loops in branch child lookup and stays fast on 300-node canvas", () => {
+      const selfLoopNode = makeNode("self", {
+        x: 0,
+        y: 0,
+        width: 300,
+        height: 180,
+        parentId: "self",
+      });
+      // Raw corrupted/remote self-loop edge bypassing createCanvasEdge validation
+      const selfEdge: CanvasEdge = {
+        id: "e-self",
+        workspaceId: "ws-1",
+        sourceNodeId: "self",
+        targetNodeId: "self",
+        kind: "branch",
+        label: "",
+        createdAt: 1_000,
+        updatedAt: 1_000,
+        deletedAt: null,
+      };
+      const placed = placeNewBrainstormNode({
+        parentId: "self",
+        newNodeSize: { width: 300, height: 180 },
+        nodes: [selfLoopNode],
+        edges: [selfEdge],
+      });
+      // First real child should sit directly centered (siblingIndex === 0), not offset by self-loop
+      expect(placed.x).toBe(300 + AUTO_LAYOUT_COLUMN_GAP_PX);
+      expect(placed.y).toBe(0);
+
+      // 300-node stress test for findRigidSubtreeAnchor X-filtering
+      const manyNodes: CanvasNode[] = [];
+      for (let i = 0; i < 300; i += 1) {
+        const col = i % 15;
+        const row = Math.floor(i / 15);
+        manyNodes.push(
+          makeNode(`n-${i}`, {
+            x: col * 360,
+            y: row * 220,
+            width: 300,
+            height: 180,
+            createdAt: i + 1,
+          }),
+        );
+      }
+      const startMs = performance.now();
+      const delta = layoutReparentedSubtree({
+        nodeId: "n-299",
+        newParentId: "n-0",
+        nodes: manyNodes,
+        edges: [],
+      });
+      const elapsedMs = performance.now() - startMs;
+      expect(delta.movedNodeIds).toEqual(["n-299"]);
+      expect(elapsedMs).toBeLessThan(150);
+    });
   });
 });

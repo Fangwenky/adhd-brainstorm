@@ -330,6 +330,7 @@ function getActiveBranchChildIds(
       edge.deletedAt === null &&
       edge.kind === "branch" &&
       edge.sourceNodeId === parentId &&
+      edge.targetNodeId !== parentId &&
       edge.targetNodeId !== excludeNodeId &&
       activeIds.has(edge.targetNodeId)
     ) {
@@ -337,7 +338,12 @@ function getActiveBranchChildIds(
     }
   }
   for (const node of nodes) {
-    if (node.deletedAt === null && node.parentId === parentId && node.id !== excludeNodeId) {
+    if (
+      node.deletedAt === null &&
+      node.parentId === parentId &&
+      node.id !== parentId &&
+      node.id !== excludeNodeId
+    ) {
       childSet.add(node.id);
     }
   }
@@ -531,8 +537,8 @@ function subtreeCollidesWithObstacles(
   for (const member of members) {
     const rect: LayoutRect = {
       id: member.id,
-      x: rootX + member.relX,
-      y: rootY + member.relY,
+      x: Math.round(rootX + member.relX),
+      y: Math.round(rootY + member.relY),
       width: member.width,
       height: member.height,
     };
@@ -577,20 +583,23 @@ function findRigidSubtreeAnchor(
   const maxTravel = Math.max(boxHeight + minGap, options.maxVerticalTravel);
   const maxCols = Math.max(16, obstacles.length + 2);
 
-  const scanDown = (colX: number): number | null => {
+  const scanDown = (colX: number, colObstacles: readonly LayoutRect[]): number | null => {
     let y = startY;
-    for (let step = 0; step <= obstacles.length * Math.max(1, members.length); step += 1) {
+    const maxSteps = colObstacles.length * Math.max(1, members.length);
+    for (let step = 0; step <= maxSteps; step += 1) {
       let maxPush = 0;
       for (const m of members) {
+        const rx = Math.round(colX + m.relX);
+        const ry = Math.round(y + m.relY);
         const rect: LayoutRect = {
-          x: colX + m.relX,
-          y: y + m.relY,
+          x: rx,
+          y: ry,
           width: m.width,
           height: m.height,
         };
-        for (const obs of obstacles) {
+        for (const obs of colObstacles) {
           if (layoutRectsCollide(rect, obs, minGap)) {
-            const needed = Math.ceil(obs.y + obs.height + minGap - rect.y);
+            const needed = Math.ceil(obs.y + obs.height + minGap - ry);
             if (needed > maxPush) {
               maxPush = needed;
             }
@@ -609,20 +618,23 @@ function findRigidSubtreeAnchor(
     return null;
   };
 
-  const scanUp = (colX: number): number | null => {
+  const scanUp = (colX: number, colObstacles: readonly LayoutRect[]): number | null => {
     let y = startY;
-    for (let step = 0; step <= obstacles.length * Math.max(1, members.length); step += 1) {
+    const maxSteps = colObstacles.length * Math.max(1, members.length);
+    for (let step = 0; step <= maxSteps; step += 1) {
       let maxPull = 0;
       for (const m of members) {
+        const rx = Math.round(colX + m.relX);
+        const ry = Math.round(y + m.relY);
         const rect: LayoutRect = {
-          x: colX + m.relX,
-          y: y + m.relY,
+          x: rx,
+          y: ry,
           width: m.width,
           height: m.height,
         };
-        for (const obs of obstacles) {
+        for (const obs of colObstacles) {
           if (layoutRectsCollide(rect, obs, minGap)) {
-            const needed = Math.ceil(rect.y + rect.height + minGap - obs.y);
+            const needed = Math.ceil(ry + m.height + minGap - obs.y);
             if (needed > maxPull) {
               maxPull = needed;
             }
@@ -643,11 +655,19 @@ function findRigidSubtreeAnchor(
 
   for (let col = 0; col < maxCols; col += 1) {
     const colX = startX + col * colStep;
-    if (!subtreeCollidesWithObstacles(colX, startY, members, obstacles, minGap)) {
+    const colMinX = Math.floor(colX + relMinX);
+    const colMaxX = Math.ceil(colX + relMaxX);
+    const colObstacles = obstacles.filter(
+      (obs) => obs.x < colMaxX + minGap && obs.x + obs.width + minGap > colMinX,
+    );
+    if (
+      colObstacles.length === 0 ||
+      !subtreeCollidesWithObstacles(colX, startY, members, colObstacles, minGap)
+    ) {
       return { x: colX, y: startY };
     }
-    const downY = scanDown(colX);
-    const upY = options.allowUpward ? scanUp(colX) : null;
+    const downY = scanDown(colX, colObstacles);
+    const upY = options.allowUpward ? scanUp(colX, colObstacles) : null;
     if (downY !== null && upY !== null) {
       const dDown = Math.abs(downY - startY);
       const dUp = Math.abs(upY - startY);
@@ -713,6 +733,12 @@ export function layoutReparentedSubtree(
   }
 
   const rawSubtreeIds = collectBranchSubtreeNodeIds(options.nodeId, options.nodes, options.edges);
+  const rawSubtreeSet = new Set(rawSubtreeIds);
+  const newParent = options.newParentId !== null ? activeById.get(options.newParentId) : undefined;
+  if (options.newParentId !== null && (!newParent || rawSubtreeSet.has(newParent.id))) {
+    return emptyResult;
+  }
+
   const movableIds = rawSubtreeIds.filter((id) => !pinned.has(id));
   if (movableIds.length === 0) {
     return emptyResult;
@@ -763,9 +789,7 @@ export function layoutReparentedSubtree(
   let preferDirection: 1 | -1 = 1;
   let allowUpward = true;
 
-  const newParent = options.newParentId !== null ? activeById.get(options.newParentId) : undefined;
-
-  if (newParent && !movableSet.has(newParent.id)) {
+  if (newParent) {
     const parentSize = resolveLayoutNodeSize(newParent, options.nodeSizes);
     const parentX = finiteOr(newParent.x, 0);
     const parentY = finiteOr(newParent.y, 0);
@@ -830,6 +854,38 @@ export function layoutReparentedSubtree(
     origY: m.origY,
   }));
 
+  // Re-verify rounded coordinates against stationary obstacles so sub-pixel rounding never intrudes into minGap.
+  const verifyAgainstStationaryObstacles = (): void => {
+    const placedInSubtree: LayoutRect[] = [];
+    for (const item of working) {
+      const combinedObstacles = [...stationaryObstacles, ...placedInSubtree];
+      const collides = combinedObstacles.some((obs) => layoutRectsCollide(item, obs, minGap));
+      if (collides) {
+        const safePos = findBidirectionalCollisionFreePosition(
+          { x: item.x, y: item.y },
+          { width: item.width, height: item.height },
+          combinedObstacles,
+          {
+            minGap,
+            columnGap,
+            maxVerticalTravel,
+            preferDirection: 1,
+            allowUpward: false,
+          },
+        );
+        item.x = safePos.x;
+        item.y = safePos.y;
+      }
+      placedInSubtree.push({
+        id: item.id,
+        x: item.x,
+        y: item.y,
+        width: item.width,
+        height: item.height,
+      });
+    }
+  };
+
   // Bounded local 2-hop collision relaxation ONLY among movable subtree nodes (never touching stationary/pinned nodes).
   for (let iter = 0; iter < maxRelaxIterations; iter += 1) {
     let anyAdjusted = false;
@@ -857,37 +913,17 @@ export function layoutReparentedSubtree(
 
     // Re-verify each relaxed movable node against stationary obstacles so zero overlap is ever introduced.
     if (anyAdjusted) {
-      const placedInSubtree: LayoutRect[] = [];
-      for (const item of working) {
-        const combinedObstacles = [...stationaryObstacles, ...placedInSubtree];
-        const collides = combinedObstacles.some((obs) => layoutRectsCollide(item, obs, minGap));
-        if (collides) {
-          const safePos = findBidirectionalCollisionFreePosition(
-            { x: item.x, y: item.y },
-            { width: item.width, height: item.height },
-            combinedObstacles,
-            {
-              minGap,
-              columnGap,
-              maxVerticalTravel,
-              preferDirection: 1,
-              allowUpward: false,
-            },
-          );
-          item.x = safePos.x;
-          item.y = safePos.y;
-        }
-        placedInSubtree.push({
-          id: item.id,
-          x: item.x,
-          y: item.y,
-          width: item.width,
-          height: item.height,
-        });
-      }
+      verifyAgainstStationaryObstacles();
     } else {
       break;
     }
+  }
+
+  // Final post-rounding safety check against stationary obstacles even when internal relaxation did not run.
+  if (
+    working.some((item) => stationaryObstacles.some((obs) => layoutRectsCollide(item, obs, minGap)))
+  ) {
+    verifyAgainstStationaryObstacles();
   }
 
   const positions = new Map<string, LayoutPoint>();
@@ -947,8 +983,12 @@ export function organizeWorkspaceLayout(
 
   const derived = deriveWorkspaceGroups({ nodes: options.nodes, edges: options.edges });
   let targetGroups = derived.groups;
-  if (scope === "group" && options.rootNodeId !== undefined) {
-    const key = derived.groupKeyByNodeId.get(options.rootNodeId);
+  if (scope === "group") {
+    const trimmedRootId = options.rootNodeId?.trim();
+    if (!trimmedRootId || !activeById.has(trimmedRootId)) {
+      return { positions: new Map(), previousPositions: new Map(), movedNodeIds: [] };
+    }
+    const key = derived.groupKeyByNodeId.get(trimmedRootId);
     targetGroups = key !== undefined ? derived.groups.filter((g) => g.groupKey === key) : [];
   }
 
@@ -1170,7 +1210,11 @@ export function organizeWorkspaceLayout(
         cursorY += child.subtreeHeight + siblingGap;
       }
     };
-    assignIdealPositions(rootTree, nextGroupTopY);
+    const groupSpanTop =
+      scope === "group" && targetGroups.length === 1
+        ? Math.round(finiteOr(anchorNode.y, 0)) - (rootTree.subtreeHeight - rootTree.height) / 2
+        : nextGroupTopY;
+    assignIdealPositions(rootTree, groupSpanTop);
 
     // Place unpinned nodes in deterministic (depth ASC, idealY ASC, id ASC) order, routing around pinned & placed rects.
     const placementOrder = [...allTreeNodes].sort(
@@ -1178,7 +1222,7 @@ export function organizeWorkspaceLayout(
         a.depth - b.depth || a.idealY - b.idealY || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0),
     );
 
-    let groupMaxBottom = nextGroupTopY + rootTree.subtreeHeight;
+    let groupMaxBottom = groupSpanTop + rootTree.subtreeHeight;
 
     for (const item of placementOrder) {
       if (pinned.has(item.id)) {
