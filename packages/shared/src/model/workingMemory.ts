@@ -1,4 +1,5 @@
 import { clampUtf16Safe } from "../graph/tableClamp.js";
+import { escapePromptControlTags } from "./promptTags.js";
 
 export const DEFAULT_WORKING_MEMORY_COMPRESS_THRESHOLD_TURNS = 8;
 export const DEFAULT_WORKING_MEMORY_COMPRESS_THRESHOLD_CHARS = 6_000;
@@ -71,13 +72,10 @@ function truncateSafe(text: string, maxChars: number): string {
 
 /**
  * Escapes open & close delimiter XML tags used in Brainstorm prompts so user/assistant history
- * can never break out of `<working_memory>`, `<canvas_state>`, or `<user_message>`.
+ * can never break out of `<working_memory>`, `<canvas_state>`, `<user_message>`, or `<step_observation>`.
  */
 export function escapeWorkingMemoryXmlTags(text: string): string {
-  return text.replace(
-    /<(\/?)(working_memory|canvas_state|user_message)(\s*)>/gi,
-    (_match, slash: string, tag: string, ws: string) => `&lt;${slash}${tag}${ws}&gt;`,
-  );
+  return escapePromptControlTags(text);
 }
 
 function groupHistoryIntoTurnUnits<T extends WorkingMemoryHistoryTurn>(
@@ -374,6 +372,16 @@ export function compressBrainstormHistory<T extends WorkingMemoryHistoryTurn>(
 
   const userPreferences = extractUserPreferences(olderUnits);
   const completedMilestones = extractCompletedMilestones(olderUnits);
+  if (initialGoal === null && userPreferences.length === 0 && completedMilestones.length === 0) {
+    return {
+      workingMemoryBlock: null,
+      recentHistory: history,
+      compressedTurnCount: 0,
+      initialGoal: null,
+      userPreferences: [],
+      completedMilestones: [],
+    };
+  }
   const workingMemoryBlock = fitWorkingMemoryToMaxChars(
     initialGoal,
     userPreferences,

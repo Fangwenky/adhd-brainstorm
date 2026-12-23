@@ -1,3 +1,4 @@
+import { escapePromptControlTags } from "../model/promptTags.js";
 import {
   type CanvasEdge,
   type CanvasNode,
@@ -75,10 +76,12 @@ function compareByCreatedAtAndId(
 }
 
 function sanitizeInline(text: string): string {
-  return text
-    .replace(/[\r\n]+/g, " ")
-    .replace(/\s+/g, " ")
-    .trim();
+  return escapePromptControlTags(
+    text
+      .replace(/[\r\n]+/g, " ")
+      .replace(/\s+/g, " ")
+      .trim(),
+  );
 }
 
 function truncateWithEllipsis(
@@ -139,6 +142,10 @@ function formatNodeBodyRaw(node: CanvasNode): string {
   return node.content.trim();
 }
 
+function formatNodeBodySafe(node: CanvasNode): string {
+  return escapePromptControlTags(formatNodeBodyRaw(node));
+}
+
 function computeBodyChars(node: CanvasNode): number {
   if (isNoteLikeKind(node.kind)) {
     return node.content.trim().length;
@@ -186,9 +193,9 @@ function formatTier1Node(
   }
 
   if (bodyMaxChars > 0) {
-    const rawBody = formatNodeBodyRaw(node);
-    if (rawBody.length > 0) {
-      const bodyRes = truncateWithEllipsis(rawBody, bodyMaxChars);
+    const safeBody = formatNodeBodySafe(node);
+    if (safeBody.length > 0) {
+      const bodyRes = truncateWithEllipsis(safeBody, bodyMaxChars);
       lines.push(`  ${bodyRes.text.replace(/\n/g, "\n  ")}`);
       if (bodyRes.truncated) {
         truncated = true;
@@ -350,6 +357,10 @@ function buildDfsOutlineAndCoverage(
   for (const group of groups) {
     const memberSet = new Set<string>(group.memberIds);
     const parentByChild = new Map<string, string>();
+    // Only protect an explicit root node from accepting incoming edges; for 0-root components
+    // (`rootNodeId === null`), allow ALL nodes to receive incoming parent links so creating a
+    // child earlier than its parent never flattens the hierarchy!
+    const protectedRootId = group.rootNodeId;
 
     // Primary parent links from active directed branch edges inside this group
     for (const edge of activeEdges) {
@@ -358,7 +369,7 @@ function buildDfsOutlineAndCoverage(
         memberSet.has(edge.sourceNodeId) &&
         memberSet.has(edge.targetNodeId) &&
         edge.sourceNodeId !== edge.targetNodeId &&
-        edge.targetNodeId !== group.anchorNodeId &&
+        edge.targetNodeId !== protectedRootId &&
         !parentByChild.has(edge.targetNodeId)
       ) {
         parentByChild.set(edge.targetNodeId, edge.sourceNodeId);
@@ -367,7 +378,7 @@ function buildDfsOutlineAndCoverage(
 
     // Secondary parent links from node.parentId inside this group
     for (const memberId of group.memberIds) {
-      if (memberId === group.anchorNodeId || parentByChild.has(memberId)) {
+      if (memberId === protectedRootId || parentByChild.has(memberId)) {
         continue;
       }
       const node = activeNodeById.get(memberId);
@@ -381,6 +392,15 @@ function buildDfsOutlineAndCoverage(
       }
     }
 
+    const compareMemberIds = (aId: string, bId: string): number => {
+      const aNode = activeNodeById.get(aId);
+      const bNode = activeNodeById.get(bId);
+      if (aNode && bNode) {
+        return compareByCreatedAtAndId(aNode, bNode);
+      }
+      return aId < bId ? -1 : aId > bId ? 1 : 0;
+    };
+
     const childrenByParent = new Map<string, string[]>();
     for (const [childId, parentId] of parentByChild.entries()) {
       const list = childrenByParent.get(parentId) ?? [];
@@ -388,14 +408,7 @@ function buildDfsOutlineAndCoverage(
       childrenByParent.set(parentId, list);
     }
     for (const list of childrenByParent.values()) {
-      list.sort((aId, bId) => {
-        const aNode = activeNodeById.get(aId);
-        const bNode = activeNodeById.get(bId);
-        if (aNode && bNode) {
-          return compareByCreatedAtAndId(aNode, bNode);
-        }
-        return aId < bId ? -1 : aId > bId ? 1 : 0;
-      });
+      list.sort(compareMemberIds);
     }
 
     const dfs = (nodeId: string, depth: number): OutlineNodeMeta | null => {
@@ -443,19 +456,22 @@ function buildDfsOutlineAndCoverage(
       return entry;
     };
 
-    dfs(group.anchorNodeId, 0);
+    if (protectedRootId !== null) {
+      dfs(protectedRootId, 0);
+    }
 
-    // Traverse any remaining unvisited group members (e.g., cross_link-only or cycle members) deterministically
-    const remaining = group.memberIds
-      .filter((id) => !visited.has(id))
-      .sort((aId, bId) => {
-        const aNode = activeNodeById.get(aId);
-        const bNode = activeNodeById.get(bId);
-        if (aNode && bNode) {
-          return compareByCreatedAtAndId(aNode, bNode);
-        }
-        return aId < bId ? -1 : aId > bId ? 1 : 0;
-      });
+    // Start DFS from all zero-in-degree nodes deterministically by (createdAt ASC, id ASC)
+    const zeroInDegreeIds = group.memberIds
+      .filter((id) => !visited.has(id) && !parentByChild.has(id))
+      .sort(compareMemberIds);
+    for (const seedId of zeroInDegreeIds) {
+      if (!visited.has(seedId)) {
+        dfs(seedId, 0);
+      }
+    }
+
+    // Fallback to remaining unvisited group members ONLY for pure cycles
+    const remaining = group.memberIds.filter((id) => !visited.has(id)).sort(compareMemberIds);
     for (const memberId of remaining) {
       if (!visited.has(memberId)) {
         dfs(memberId, 0);

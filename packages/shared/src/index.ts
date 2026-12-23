@@ -150,6 +150,7 @@ export {
   DEFAULT_WORKING_MEMORY_KEEP_RECENT_TURNS,
   DEFAULT_WORKING_MEMORY_MAX_CHARS,
   type EncryptedSecretEnvelope,
+  escapePromptControlTags,
   escapeWorkingMemoryXmlTags,
   extractFallbackKeyPoints,
   type GraphOp,

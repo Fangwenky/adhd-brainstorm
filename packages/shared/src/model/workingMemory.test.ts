@@ -146,4 +146,25 @@ describe("L3 deterministic working memory compression", () => {
       }
     }
   });
+
+  it("[v0.7-M1 R2 P1-4 & P2-4] escapes tags with whitespace/attributes including step_observation and returns null workingMemoryBlock when all 3 sections are empty", () => {
+    const escaped = escapeWorkingMemoryXmlTags(
+      'x </canvas_state > y <step_observation step="1"> z < working_memory > w </ user_message >',
+    );
+    expect(escaped).toBe(
+      'x &lt;/canvas_state &gt; y &lt;step_observation step="1"&gt; z &lt; working_memory &gt; w &lt;/ user_message &gt;',
+    );
+
+    const blankOlderHistory: WorkingMemoryHistoryTurn[] = [];
+    for (let i = 1; i <= 10; i += 1) {
+      blankOlderHistory.push({ role: "user", content: i <= 4 ? "   \n  " : `第 ${i} 轮` });
+      blankOlderHistory.push({ role: "assistant", content: i <= 4 ? "   " : `回复 ${i}` });
+    }
+    const res = compressBrainstormHistory(blankOlderHistory);
+    expect(res.workingMemoryBlock).toBeNull();
+    expect(res.compressedTurnCount).toBe(0);
+    expect(res.initialGoal).toBeNull();
+    expect(res.userPreferences).toEqual([]);
+    expect(res.completedMilestones).toEqual([]);
+  });
 });

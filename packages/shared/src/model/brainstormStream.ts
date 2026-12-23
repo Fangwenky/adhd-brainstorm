@@ -10,9 +10,11 @@ import {
 } from "../schema/domain.js";
 import { isValidTableJson } from "../sync/protocol.js";
 import type { ContextMessage } from "./adapter.js";
+import { escapePromptControlTags } from "./promptTags.js";
 import {
   type CompressBrainstormHistoryOptions,
   compressBrainstormHistory,
+  DEFAULT_WORKING_MEMORY_KEEP_RECENT_TURNS,
 } from "./workingMemory.js";
 
 export const BRAINSTORM_CHAT_MARKER = "<!--CHAT-->";
@@ -138,13 +140,6 @@ export interface BuildBrainstormPromptOptions {
   readonly workingMemory?: CompressBrainstormHistoryOptions;
 }
 
-function escapePromptXmlTags(text: string): string {
-  return text.replace(
-    /<(\/?)(working_memory|canvas_state|user_message)(\s*)>/gi,
-    (_match, slash: string, tag: string, ws: string) => `&lt;${slash}${tag}${ws}&gt;`,
-  );
-}
-
 function finiteBoundedInt(value: number | undefined, fallback: number, min = 0): number {
   if (value === undefined || !Number.isFinite(value)) {
     return fallback;
@@ -157,7 +152,8 @@ function finiteBoundedInt(value: number | undefined, fallback: number, min = 0):
  * 1. `system`: 100% static `BRAINSTORM_SYSTEM_PROMPT`.
  * 2. `history[0..N-1]`: byte-stable historical user/assistant turns (`cleanChatText` + concise
  *    `[画布变更: ...]` tag on assistant turns when present), with any leading `assistant` turns
- *    dropped after slicing so providers like Anthropic never see an initial assistant turn.
+ *    dropped, consecutive same-role turns coalesced, and strict `system?, user, assistant, ..., user`
+ *    role alternation guaranteed (ZERO adjacent `user, user` or `assistant, assistant` turns).
  * 3. Final `user` message: `<canvas_state>...</canvas_state>\n\n<user_message>...</user_message>`.
  *    Dynamic canvas state ONLY lives in the trailing user turn so system + history prefix stays byte-stable.
  */
@@ -171,6 +167,8 @@ export function buildBrainstormPromptMessages(
     },
   ];
 
+  const hasExplicitMaxHistory =
+    options.maxHistoryTurns !== undefined && Number.isFinite(options.maxHistoryTurns);
   const maxHistory = finiteBoundedInt(options.maxHistoryTurns, 20, 0);
   const history = options.history ?? [];
 
@@ -178,13 +176,22 @@ export function buildBrainstormPromptMessages(
   let effectiveHistory: readonly BrainstormHistoryTurn[] = [];
 
   if (maxHistory > 0 && history.length > 0) {
-    const compressed = compressBrainstormHistory(history, options.workingMemory);
+    const workingMemoryOptions: CompressBrainstormHistoryOptions | undefined =
+      hasExplicitMaxHistory && options.workingMemory?.keepRecentTurns === undefined
+        ? {
+            ...options.workingMemory,
+            keepRecentTurns: Math.min(
+              DEFAULT_WORKING_MEMORY_KEEP_RECENT_TURNS,
+              Math.floor(maxHistory / 2),
+            ),
+          }
+        : options.workingMemory;
+    const compressed = compressBrainstormHistory(history, workingMemoryOptions);
     workingMemoryBlock = compressed.workingMemoryBlock;
     if (workingMemoryBlock !== null) {
-      effectiveHistory =
-        options.maxHistoryTurns !== undefined && Number.isFinite(options.maxHistoryTurns)
-          ? compressed.recentHistory.slice(-maxHistory)
-          : compressed.recentHistory;
+      effectiveHistory = hasExplicitMaxHistory
+        ? compressed.recentHistory.slice(-maxHistory)
+        : compressed.recentHistory;
     } else {
       effectiveHistory = history.slice(-maxHistory);
     }
@@ -192,9 +199,9 @@ export function buildBrainstormPromptMessages(
 
   const historyMessages: ContextMessage[] = [];
   for (const turn of effectiveHistory) {
-    const cleanText = turn.content.trim();
+    const cleanText = escapePromptControlTags(turn.content.trim());
     if (turn.role === "assistant") {
-      const summary = turn.changeSummaryText?.trim() ?? "";
+      const summary = escapePromptControlTags(turn.changeSummaryText?.trim() ?? "");
       const combined =
         summary.length > 0
           ? cleanText.length > 0
@@ -213,32 +220,62 @@ export function buildBrainstormPromptMessages(
   while (startIdx < historyMessages.length && historyMessages[startIdx]?.role === "assistant") {
     startIdx += 1;
   }
-  const normalizedHistory = historyMessages.slice(startIdx);
+
+  // Coalesce consecutive same-role messages so history strictly alternates user, assistant, ...
+  const normalizedHistory: ContextMessage[] = [];
+  for (let i = startIdx; i < historyMessages.length; i += 1) {
+    const msg = historyMessages[i];
+    if (!msg) {
+      continue;
+    }
+    const prev = normalizedHistory[normalizedHistory.length - 1];
+    if (prev && prev.role === msg.role) {
+      prev.content = `${prev.content}\n\n${msg.content}`;
+    } else {
+      normalizedHistory.push({ role: msg.role, content: msg.content });
+    }
+  }
+
+  const safeCanvasState = escapePromptControlTags(options.canvasStatePrompt.trim());
+  const safeUserMessage = escapePromptControlTags(options.userMessage.trim());
+  const finalUserBlock = `<canvas_state>\n${safeCanvasState}\n</canvas_state>\n\n<user_message>\n${safeUserMessage}\n</user_message>`;
+
+  if (normalizedHistory.length === 0) {
+    messages.push({
+      role: "user",
+      content:
+        workingMemoryBlock !== null ? `${workingMemoryBlock}\n\n${finalUserBlock}` : finalUserBlock,
+    });
+    return messages;
+  }
 
   if (workingMemoryBlock !== null) {
     const firstMsg = normalizedHistory[0];
-    if (firstMsg && firstMsg.role === "user") {
-      normalizedHistory[0] = {
-        role: "user",
-        content: `${workingMemoryBlock}\n\n${firstMsg.content}`,
-      };
-    } else {
-      normalizedHistory.unshift({
-        role: "user",
-        content: workingMemoryBlock,
-      });
+    if (firstMsg) {
+      firstMsg.content = `${workingMemoryBlock}\n\n${firstMsg.content}`;
     }
+  }
+
+  // Never emit adjacent [user, user]: if normalizedHistory ends with a user turn, merge it into the final user turn.
+  const lastHist = normalizedHistory[normalizedHistory.length - 1];
+  if (lastHist && lastHist.role === "user") {
+    normalizedHistory.pop();
+    for (const msg of normalizedHistory) {
+      messages.push(msg);
+    }
+    messages.push({
+      role: "user",
+      content: `${lastHist.content}\n\n${finalUserBlock}`,
+    });
+    return messages;
   }
 
   for (const msg of normalizedHistory) {
     messages.push(msg);
   }
-
-  const safeCanvasState = escapePromptXmlTags(options.canvasStatePrompt.trim());
-  const safeUserMessage = escapePromptXmlTags(options.userMessage.trim());
   messages.push({
     role: "user",
-    content: `<canvas_state>\n${safeCanvasState}\n</canvas_state>\n\n<user_message>\n${safeUserMessage}\n</user_message>`,
+    content: finalUserBlock,
   });
 
   return messages;
@@ -450,44 +487,123 @@ function normalizeTimelineItems(raw: unknown): CreateNodeTimelineItemInput[] | n
 
 function normalizeTolerantRawOp(raw: Record<string, unknown>): Record<string, unknown> {
   const normalized: Record<string, unknown> = { ...raw };
+  const opName = normalized.op;
 
-  // Field drift normalization for parentId / newParentId
-  if (normalized.op === "create_node") {
+  // Node-targeted ops: map id / targetId -> nodeId
+  if (
+    opName === "update_node" ||
+    opName === "delete_node" ||
+    opName === "reparent_node" ||
+    opName === "convert_node_kind" ||
+    opName === "set_root"
+  ) {
+    if (normalized.nodeId === undefined || normalized.nodeId === null) {
+      if (normalized.id !== undefined && normalized.id !== null) {
+        normalized.nodeId = normalized.id;
+      } else if (normalized.targetId !== undefined && normalized.targetId !== null) {
+        normalized.nodeId = normalized.targetId;
+      }
+    }
+  }
+
+  // Edge ops: map from / sourceNodeId -> sourceId, to / targetNodeId -> targetId, type -> kind
+  if (opName === "connect_nodes" || opName === "disconnect_nodes") {
+    if (normalized.sourceId === undefined || normalized.sourceId === null) {
+      if (normalized.from !== undefined && normalized.from !== null) {
+        normalized.sourceId = normalized.from;
+      } else if (normalized.sourceNodeId !== undefined && normalized.sourceNodeId !== null) {
+        normalized.sourceId = normalized.sourceNodeId;
+      }
+    }
+    if (normalized.targetId === undefined || normalized.targetId === null) {
+      if (normalized.to !== undefined && normalized.to !== null) {
+        normalized.targetId = normalized.to;
+      } else if (normalized.targetNodeId !== undefined && normalized.targetNodeId !== null) {
+        normalized.targetId = normalized.targetNodeId;
+      }
+    }
+    if (opName === "connect_nodes") {
+      if (
+        (normalized.kind === undefined || normalized.kind === null) &&
+        normalized.type !== undefined &&
+        normalized.type !== null
+      ) {
+        normalized.kind = normalized.type;
+      }
+      if (normalized.label === null) {
+        delete normalized.label;
+      }
+    }
+  }
+
+  // Field drift normalization for parentId / newParentId & kind
+  if (opName === "create_node") {
     if (normalized.parentId === undefined && normalized.parent !== undefined) {
       normalized.parentId = normalized.parent;
     }
     if (typeof normalized.parentId === "string" && normalized.parentId.trim().length === 0) {
       normalized.parentId = null;
     }
-  } else if (normalized.op === "reparent_node") {
-    if (normalized.newParentId === undefined && normalized.parent !== undefined) {
-      normalized.newParentId = normalized.parent;
+    if (
+      (normalized.kind === undefined || normalized.kind === null) &&
+      normalized.type !== undefined &&
+      normalized.type !== null
+    ) {
+      normalized.kind = normalized.type;
+    }
+    if (normalized.edgeLabel === null) {
+      delete normalized.edgeLabel;
+    }
+    if (normalized.timelineItems === null) {
+      delete normalized.timelineItems;
+    }
+  } else if (opName === "reparent_node") {
+    if (normalized.newParentId === undefined) {
+      if (normalized.parentId !== undefined) {
+        normalized.newParentId = normalized.parentId;
+      } else if (normalized.parent !== undefined) {
+        normalized.newParentId = normalized.parent;
+      }
     }
     if (typeof normalized.newParentId === "string" && normalized.newParentId.trim().length === 0) {
       normalized.newParentId = null;
     }
+    if (normalized.edgeLabel === null) {
+      delete normalized.edgeLabel;
+    }
   }
 
-  // Field drift normalization for keyPoints & content on create_node / update_node
-  if (normalized.op === "create_node" || normalized.op === "update_node") {
-    if (normalized.keyPoints === undefined) {
-      if (normalized.summaryPoints !== undefined) {
+  // Field drift normalization for keyPoints, content, table on create_node / update_node
+  if (opName === "create_node" || opName === "update_node") {
+    if (normalized.keyPoints === undefined || normalized.keyPoints === null) {
+      if (normalized.summaryPoints !== undefined && normalized.summaryPoints !== null) {
         normalized.keyPoints = normalized.summaryPoints;
-      } else if (normalized.bullets !== undefined) {
+      } else if (normalized.bullets !== undefined && normalized.bullets !== null) {
         normalized.keyPoints = normalized.bullets;
-      } else if (normalized.points !== undefined) {
+      } else if (normalized.points !== undefined && normalized.points !== null) {
         normalized.keyPoints = normalized.points;
       }
     }
-    if (normalized.content === undefined) {
-      if (normalized.body !== undefined) {
+    if (normalized.keyPoints === null) {
+      delete normalized.keyPoints;
+    }
+
+    // Map body / markdown / text -> content BEFORE stripping content: null
+    if (normalized.content === undefined || normalized.content === null) {
+      if (normalized.body !== undefined && normalized.body !== null) {
         normalized.content = normalized.body;
-      } else if (normalized.markdown !== undefined) {
+      } else if (normalized.markdown !== undefined && normalized.markdown !== null) {
         normalized.content = normalized.markdown;
+      } else if (normalized.text !== undefined && normalized.text !== null) {
+        normalized.content = normalized.text;
       }
     }
     if (normalized.content === null) {
       delete normalized.content;
+    }
+
+    if (normalized.table === null) {
+      delete normalized.table;
     }
   }
 
@@ -847,42 +963,10 @@ function stripTrailingNewlines(text: string): string {
   return end === text.length ? text : text.slice(0, end);
 }
 
-/**
- * Quote/escape-aware scanner for `<!--END_OPS-->` so a JSON string field containing
- * `"<!--END_OPS-->"` literally never prematurely terminates op parsing.
- */
-function findEndOpsMarkerOutsideStrings(buffer: string): number {
-  let inString = false;
-  let escaped = false;
-  for (let i = 0; i < buffer.length; i += 1) {
-    const ch = buffer[i];
-    if (ch === undefined) {
-      break;
-    }
-    if (inString) {
-      if (escaped) {
-        escaped = false;
-      } else if (ch === "\\") {
-        escaped = true;
-      } else if (ch === '"') {
-        inString = false;
-      } else if (ch === "\n") {
-        // Raw newlines cannot appear inside valid JSON strings; reset so an unclosed quote
-        // on one malformed line never swallows the real <!--END_OPS--> marker on a later line.
-        inString = false;
-        escaped = false;
-      }
-      continue;
-    }
-    if (ch === '"') {
-      inString = true;
-      continue;
-    }
-    if (ch === "<" && buffer.startsWith(BRAINSTORM_END_OPS_MARKER, i)) {
-      return i;
-    }
-  }
-  return -1;
+const MAX_DIAGNOSTIC_RAW_LINE_CHARS = 240;
+
+function truncateDiagnosticRawLine(rawLine: string): string {
+  return sliceUtf16Safe(rawLine, MAX_DIAGNOSTIC_RAW_LINE_CHARS);
 }
 
 /**
@@ -1043,6 +1127,9 @@ export function createBrainstormStreamParser(
   let chatPending = "";
   let chatText = "";
   let opsBuffer = "";
+  let opsScanCursor = 0;
+  let opsInString = false;
+  let opsEscaped = false;
   let deferredUnclosedTail: string | null = null;
   const ops: GraphOp[] = [];
   let createdCount = 0;
@@ -1061,8 +1148,12 @@ export function createBrainstormStreamParser(
   };
 
   const recordSkipped = (diag: BrainstormParserDiagnostic): void => {
-    skippedOps.push(diag);
-    diagnostics.push(diag);
+    const bounded: BrainstormParserDiagnostic = {
+      ...diag,
+      rawLine: truncateDiagnosticRawLine(diag.rawLine),
+    };
+    skippedOps.push(bounded);
+    diagnostics.push(bounded);
   };
 
   const acceptParsedCandidate = (parsed: unknown, rawLine: string, wasRepaired: boolean): void => {
@@ -1094,7 +1185,7 @@ export function createBrainstormStreamParser(
     if (wasRepaired) {
       diagnostics.push({
         reason: "repaired_trailing_brace",
-        rawLine,
+        rawLine: truncateDiagnosticRawLine(rawLine),
       });
     }
     if (validated.op.op === "create_node") {
@@ -1179,43 +1270,105 @@ export function createBrainstormStreamParser(
       return;
     }
 
-    // Check for inline or full-line <!--END_OPS--> marker outside JSON strings.
-    const endMarkerIdx = findEndOpsMarkerOutsideStrings(opsBuffer);
-    if (endMarkerIdx !== -1) {
-      const beforeEnd = opsBuffer.slice(0, endMarkerIdx);
-      opsBuffer = "";
-      const lines = beforeEnd.split("\n");
-      let lastNonEmptyIdx = -1;
-      for (let i = lines.length - 1; i >= 0; i -= 1) {
-        if (stripDirtyLineDecorations(lines[i] ?? "").length > 0) {
-          lastNonEmptyIdx = i;
+    // Single-pass incremental quote/escape-aware scan over opsBuffer in O(L) total time:
+    // handles both complete NDJSON lines and inline/standalone <!--END_OPS--> outside JSON strings
+    // without re-scanning accumulated long lines on every chunk.
+    let lineStart = 0;
+    let i = opsScanCursor;
+    const len = opsBuffer.length;
+
+    while (i < len) {
+      const ch = opsBuffer[i];
+      if (ch === undefined) {
+        break;
+      }
+
+      if (opsInString) {
+        if (opsEscaped) {
+          opsEscaped = false;
+          i += 1;
+          continue;
+        }
+        if (ch === "\\") {
+          opsEscaped = true;
+          i += 1;
+          continue;
+        }
+        if (ch === '"') {
+          opsInString = false;
+          i += 1;
+          continue;
+        }
+        if (ch === "\n") {
+          // Raw newlines cannot appear inside valid JSON strings; reset so an unclosed quote
+          // on one malformed line never swallows the real <!--END_OPS--> marker on a later line.
+          opsInString = false;
+          opsEscaped = false;
+          const line = opsBuffer.slice(lineStart, i);
+          lineStart = i + 1;
+          processOpsLine(line, false, true);
+          i += 1;
+          continue;
+        }
+        i += 1;
+        continue;
+      }
+
+      if (ch === '"') {
+        opsInString = true;
+        i += 1;
+        continue;
+      }
+
+      if (ch === "<") {
+        const remainingLen = len - i;
+        if (remainingLen >= BRAINSTORM_END_OPS_MARKER.length) {
+          if (opsBuffer.startsWith(BRAINSTORM_END_OPS_MARKER, i)) {
+            const beforeEnd = opsBuffer.slice(lineStart, i);
+            opsBuffer = "";
+            opsScanCursor = 0;
+            opsInString = false;
+            opsEscaped = false;
+            if (stripDirtyLineDecorations(beforeEnd).length > 0) {
+              processOpsLine(beforeEnd, true, false);
+            } else {
+              settleDeferredUnclosedTail(true);
+            }
+            phase = "done";
+            return;
+          }
+        } else if (!isFlush && BRAINSTORM_END_OPS_MARKER.startsWith(opsBuffer.slice(i))) {
+          // Hold at `<` so a chunk-split <!--END_OPS--> is detected once more bytes arrive.
           break;
         }
+        i += 1;
+        continue;
       }
-      if (lastNonEmptyIdx === -1) {
-        // <!--END_OPS--> arrived on its own line immediately after an earlier buffered op line.
-        settleDeferredUnclosedTail(true);
-      } else {
-        for (let i = 0; i < lines.length; i += 1) {
-          const line = lines[i] ?? "";
-          processOpsLine(line, i === lastNonEmptyIdx, false);
-        }
+
+      if (ch === "\n") {
+        const line = opsBuffer.slice(lineStart, i);
+        lineStart = i + 1;
+        processOpsLine(line, false, true);
+        i += 1;
+        continue;
       }
-      phase = "done";
-      return;
+
+      i += 1;
     }
 
-    let newlineIdx = opsBuffer.indexOf("\n");
-    while (newlineIdx !== -1) {
-      const line = opsBuffer.slice(0, newlineIdx);
-      opsBuffer = opsBuffer.slice(newlineIdx + 1);
-      processOpsLine(line, false, true);
-      newlineIdx = opsBuffer.indexOf("\n");
+    if (lineStart > 0) {
+      opsBuffer = opsBuffer.slice(lineStart);
+      opsScanCursor = Math.max(0, i - lineStart);
+    } else {
+      opsScanCursor = i;
     }
 
     if (isFlush) {
       const remaining = opsBuffer;
       opsBuffer = "";
+      opsScanCursor = 0;
+      opsInString = false;
+      opsEscaped = false;
       if (stripDirtyLineDecorations(remaining).length > 0) {
         processOpsLine(remaining, true, false);
       } else {

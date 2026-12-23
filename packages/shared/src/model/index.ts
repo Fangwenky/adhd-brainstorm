@@ -58,6 +58,7 @@ export {
   sanitizeAiTableData,
   validateAndNormalizeGraphOp,
 } from "./brainstormStream.js";
+export { escapePromptControlTags } from "./promptTags.js";
 export {
   createStructuredOutputParser,
   DEFAULT_FALLBACK_KEY_POINTS,
