@@ -287,8 +287,10 @@ describe("Phase 0 Spatial Prototype UI behaviors", () => {
     // Zero per-frame React re-renders!
     expect(renderCount).toBe(baselineRenders);
 
-    // Pan off-screen past 200px buffer -> card A becomes a placeholder via RAF visibility sync
-    fireEvent.wheel(wsLayer, { deltaX: 1200, deltaY: 0, ctrlKey: false });
+    // Pan off-screen past 200px buffer via blank-canvas pointer drag -> card A becomes a placeholder via RAF visibility sync
+    fireEvent.pointerDown(wsLayer, { clientX: 1300, clientY: 400, button: 0, pointerId: 9 });
+    fireEvent.pointerMove(wsLayer, { clientX: 100, clientY: 400, button: 0, pointerId: 9 });
+    fireEvent.pointerUp(wsLayer, { clientX: 100, clientY: 400, button: 0, pointerId: 9 });
     act(() => {
       vi.advanceTimersByTime(50);
     });

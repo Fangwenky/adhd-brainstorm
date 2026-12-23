@@ -606,7 +606,7 @@ export const NoteCard = memo(function NoteCard({
               </ul>
             ) : isStreaming ? (
               <div className="note__streaming-placeholder">
-                <span>正在思考并提炼要点</span>
+                <span>{node.content.trim() || "正在思考并提炼要点"}</span>
                 <span className="card__caret" aria-hidden="true" />
               </div>
             ) : null}

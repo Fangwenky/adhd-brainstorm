@@ -270,8 +270,10 @@ describe("ADHD-Brainstorm v0.6.1 — Wheel-to-Zoom, Compact Cards, Title-Only Mi
     expect(stylesCss).toMatch(/\.note__points-face\s*\{[^}]*padding:\s*0;/s);
     // Compact outer padding on .card--note .card__full
     expect(stylesCss).toMatch(/\.card--note\s+\.card__full\s*\{[^}]*padding:\s*12px\s+14px;/s);
-    // Compact Atlas .doc-card has no forced tall min-height
-    expect(stylesCss).toMatch(/\.doc-card\s*\{[^}]*min-height:\s*0;/s);
+    // Compact Atlas .doc-card uses tightened padding and compact 52px --doc-h baseline
+    expect(stylesCss).toMatch(/\.doc-card\s*\{[^}]*padding:\s*10px\s+14px\s+9px;/s);
+    const tokensCss = readFileSync(resolve(process.cwd(), "src/themes/tokens.css"), "utf8");
+    expect(tokensCss).toContain("--doc-h: 52px;");
   });
 
   it("[Deliverable 3] renders title-only Mid LOD (zero subtitle, zero skeleton bars) across Note/Table/Timeline, shrinks card frame via display swap, and syncs live Mid-LOD heights for edge routing while protecting full-LOD autoLayout heights", async () => {
