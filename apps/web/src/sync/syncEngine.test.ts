@@ -2034,9 +2034,9 @@ describe("SyncEngine state machine", () => {
     const deleted = await idb.deleteChatMessage("chat-1");
     expect(deleted?.record.deleted_at).not.toBeNull();
     expect((await idb.listChatMessages("ws-v2")).map((m) => m.id)).toEqual(["chat-2"]);
-    expect((await idb.listChatMessages("ws-v2", { includeDeleted: true })).map((m) => m.id)).toEqual(
-      ["chat-1", "chat-2"],
-    );
+    expect(
+      (await idb.listChatMessages("ws-v2", { includeDeleted: true })).map((m) => m.id),
+    ).toEqual(["chat-1", "chat-2"]);
 
     await idb.close();
   });

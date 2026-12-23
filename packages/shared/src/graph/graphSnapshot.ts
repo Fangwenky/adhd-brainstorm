@@ -42,10 +42,16 @@ function compareByCreatedAtAndId(
 }
 
 function sanitizeInline(text: string): string {
-  return text.replace(/[\r\n]+/g, " ").replace(/\s+/g, " ").trim();
+  return text
+    .replace(/[\r\n]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
 }
 
-function truncateWithEllipsis(text: string, maxChars: number): { text: string; truncated: boolean } {
+function truncateWithEllipsis(
+  text: string,
+  maxChars: number,
+): { text: string; truncated: boolean } {
   const limit = Math.max(0, Math.floor(maxChars));
   if (limit === 0) {
     return { text: "", truncated: text.length > 0 };
@@ -263,10 +269,7 @@ export function serializeWorkspaceGraphForAi(
   edges: readonly CanvasEdge[],
   options: SerializeWorkspaceGraphOptions = {},
 ): WorkspaceGraphSnapshot {
-  const maxChars = Math.max(
-    1,
-    Math.floor(options.maxChars ?? DEFAULT_GRAPH_SNAPSHOT_MAX_CHARS),
-  );
+  const maxChars = Math.max(1, Math.floor(options.maxChars ?? DEFAULT_GRAPH_SNAPSHOT_MAX_CHARS));
 
   // 1. Filter active nodes & sort deterministically by (createdAt ASC, id ASC)
   const activeNodes = nodes.filter((n) => n.deletedAt === null).sort(compareByCreatedAtAndId);
@@ -359,7 +362,7 @@ export function serializeWorkspaceGraphForAi(
     let anyTruncated = config.markTruncated;
     const t1Lines: string[] = [];
     for (const node of tier1Nodes) {
-      const alias = realIdToAlias[node.id]!;
+      const alias = realIdToAlias[node.id] ?? node.id;
       const isRef = referencedSet.has(node.id);
       const res = formatTier1Node(
         node,
@@ -376,7 +379,7 @@ export function serializeWorkspaceGraphForAi(
 
     const t2Lines: string[] = [];
     for (const node of tier2Nodes) {
-      const alias = realIdToAlias[node.id]!;
+      const alias = realIdToAlias[node.id] ?? node.id;
       const res = formatTier2Node(node, alias, config.tier2Mode);
       t2Lines.push(res.text);
       if (res.truncated) {
@@ -461,7 +464,15 @@ export function serializeWorkspaceGraphForAi(
   // Choose referenced node body budget so all @referencedNodeIds always fit.
   const buildRefLines = (bodyBudget: number, titleBudget: number): string[] =>
     refNodes.map(
-      (node) => formatTier1Node(node, realIdToAlias[node.id]!, true, bodyBudget, false, titleBudget).text,
+      (node) =>
+        formatTier1Node(
+          node,
+          realIdToAlias[node.id] ?? node.id,
+          true,
+          bodyBudget,
+          false,
+          titleBudget,
+        ).text,
     );
 
   let refLines = buildRefLines(120, 64);
@@ -474,7 +485,7 @@ export function serializeWorkspaceGraphForAi(
 
   const chosenTier1Lines: string[] = [...refLines];
   for (const neighbor of nonRefTier1Nodes) {
-    const alias = realIdToAlias[neighbor.id]!;
+    const alias = realIdToAlias[neighbor.id] ?? neighbor.id;
     const line = formatTier1Node(neighbor, alias, false, 0, false, 32).text;
     const trial = assembleSections(
       [...chosenTier1Lines, line],
@@ -543,7 +554,7 @@ export function serializeWorkspaceGraphForAi(
     if (!node) {
       continue;
     }
-    const alias = realIdToAlias[node.id]!;
+    const alias = realIdToAlias[node.id] ?? node.id;
     const line = formatTier2Node(node, alias, "ultra_compact").text;
     const trial = assembleSections(
       chosenTier1Lines,

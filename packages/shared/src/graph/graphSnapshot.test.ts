@@ -9,10 +9,7 @@ import {
   createTimelineTaskItem,
   createTimelineTaskNode,
 } from "../schema/domain.js";
-import {
-  DEFAULT_GRAPH_SNAPSHOT_MAX_CHARS,
-  serializeWorkspaceGraphForAi,
-} from "./graphSnapshot.js";
+import { DEFAULT_GRAPH_SNAPSHOT_MAX_CHARS, serializeWorkspaceGraphForAi } from "./graphSnapshot.js";
 
 describe("Budgeted short-alias canvas snapshot serializer", () => {
   it("assigns deterministic N1..Nk aliases sorted by (createdAt ASC, id ASC) and excludes soft-deleted nodes/edges", () => {
@@ -105,8 +102,18 @@ describe("Budgeted short-alias canvas snapshot serializer", () => {
       timeline: {
         lane: "落地计划",
         items: [
-          createTimelineTaskItem({ id: "i1", title: "压测 Redis", status: "doing", priority: "high" }),
-          createTimelineTaskItem({ id: "i2", title: "灰度上线", status: "todo", priority: "medium" }),
+          createTimelineTaskItem({
+            id: "i1",
+            title: "压测 Redis",
+            status: "doing",
+            priority: "high",
+          }),
+          createTimelineTaskItem({
+            id: "i2",
+            title: "灰度上线",
+            status: "todo",
+            priority: "medium",
+          }),
         ],
       },
       createdAt: 1_200,

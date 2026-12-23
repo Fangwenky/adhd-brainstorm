@@ -674,7 +674,9 @@ function splitJsonObjectsFromLine(cleaned: string): {
   return { objects, unclosedTail: null };
 }
 
-function tryRepairTrailingBraces(rawFragment: string): { parsed: unknown; repaired: boolean } | null {
+function tryRepairTrailingBraces(
+  rawFragment: string,
+): { parsed: unknown; repaired: boolean } | null {
   const base = rawFragment.trim().replace(/,+\s*$/, "");
   if (!base.startsWith("{")) {
     return null;

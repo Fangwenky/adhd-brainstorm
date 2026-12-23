@@ -887,7 +887,12 @@ export function createBrainstormTurnExecutor(
         // Soft-delete existing active incoming branch edge(s) to targetId.
         for (let i = 0; i < nextEdges.length; i += 1) {
           const edge = nextEdges[i];
-          if (edge && edge.deletedAt === null && edge.kind === "branch" && edge.targetNodeId === targetId) {
+          if (
+            edge &&
+            edge.deletedAt === null &&
+            edge.kind === "branch" &&
+            edge.targetNodeId === targetId
+          ) {
             recordPreExistingEdgeBeforeDelete(edge);
             const delTs = nextMonotonicTimestamp(ts, edge.updatedAt);
             nextEdges[i] = { ...edge, deletedAt: delTs, updatedAt: delTs };
@@ -1117,7 +1122,11 @@ export function createBrainstormTurnExecutor(
 
           if (edge.kind === "branch") {
             const childNode = nodeById.get(edge.targetNodeId);
-            if (childNode && childNode.parentId === edge.sourceNodeId && !busyIds.has(childNode.id)) {
+            if (
+              childNode &&
+              childNode.parentId === edge.sourceNodeId &&
+              !busyIds.has(childNode.id)
+            ) {
               recordPreExistingNodeBeforeMutation(childNode);
               const detached: CanvasNode = {
                 ...childNode,

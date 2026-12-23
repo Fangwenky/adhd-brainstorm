@@ -1259,7 +1259,9 @@ export function syncChatMessageRecordToDomain(record: SyncChatMessageRecord): Ch
   };
 }
 
-export function chatMessageToSyncInput(message: ChatMessage): SyncEntityWriteInput<"chat_messages"> {
+export function chatMessageToSyncInput(
+  message: ChatMessage,
+): SyncEntityWriteInput<"chat_messages"> {
   return {
     id: message.id,
     workspace_id: message.workspaceId,

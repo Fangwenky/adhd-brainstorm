@@ -1,7 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
   type CanvasEdge,
-  type CanvasNode,
   createCanvasEdge,
   createNoteNode,
   createTableData,
@@ -191,20 +190,21 @@ describe("Pure-function Graph Ops executor & tombstone-safe atomic undo/redo", (
     expect(initial.nodes).toHaveLength(3);
     expect(initial.nodes[1]?.title).toBe("Redis");
 
-    const t1RealId = result.tempIdToRealId.t1;
-    const t2RealId = result.tempIdToRealId.t2;
-    const t3RealId = result.tempIdToRealId.t3;
+    const t1RealId = result.tempIdToRealId.t1 ?? "";
+    const t2RealId = result.tempIdToRealId.t2 ?? "";
+    const t3RealId = result.tempIdToRealId.t3 ?? "";
     expect(t1RealId).toBeTruthy();
     expect(t2RealId).toBeTruthy();
     expect(t3RealId).toBeTruthy();
 
     const byId = new Map(result.state.nodes.map((n) => [n.id, n]));
-    expect(byId.get(t1RealId!)?.isRoot).toBe(true);
-    expect(byId.get(t1RealId!)?.aiMeta?.keyPoints).toEqual(["CP 强一致", "吞吐较低"]);
-    expect(byId.get(t2RealId!)?.kind).toBe("table");
-    expect(byId.get(t3RealId!)?.kind).toBe("timeline_task");
-    if (byId.get(t3RealId!)?.kind === "timeline_task") {
-      expect((byId.get(t3RealId!) as Extract<CanvasNode, { kind: "timeline_task" }>).timeline.items).toHaveLength(2);
+    expect(byId.get(t1RealId)?.isRoot).toBe(true);
+    expect(byId.get(t1RealId)?.aiMeta?.keyPoints).toEqual(["CP 强一致", "吞吐较低"]);
+    expect(byId.get(t2RealId)?.kind).toBe("table");
+    const t3Node = byId.get(t3RealId);
+    expect(t3Node?.kind).toBe("timeline_task");
+    if (t3Node?.kind === "timeline_task") {
+      expect(t3Node.timeline.items).toHaveLength(2);
     }
 
     const updatedRedis = byId.get("uuid-redis");
@@ -229,7 +229,9 @@ describe("Pure-function Graph Ops executor & tombstone-safe atomic undo/redo", (
       true,
     );
     expect(
-      result.summary.entries.some((e) => e.symbol === "↻" && e.description === "Redis → Redis / Redlock"),
+      result.summary.entries.some(
+        (e) => e.symbol === "↻" && e.description === "Redis → Redis / Redlock",
+      ),
     ).toBe(true);
     expect(result.summary.entries.some((e) => e.symbol === "~")).toBe(true);
     expect(result.summary.entries.some((e) => e.symbol === "−")).toBe(true);
@@ -273,7 +275,8 @@ describe("Pure-function Graph Ops executor & tombstone-safe atomic undo/redo", (
 
     // Cyclic branch connect degraded safely to cross_link
     const degradedEdge = result.state.edges.find(
-      (e) => e.sourceNodeId === "uuid-child" && e.targetNodeId === "uuid-root" && e.deletedAt === null,
+      (e) =>
+        e.sourceNodeId === "uuid-child" && e.targetNodeId === "uuid-root" && e.deletedAt === null,
     );
     expect(degradedEdge?.kind).toBe("cross_link");
     expect(degradedEdge?.label).toBe("反馈");
@@ -293,11 +296,7 @@ describe("Pure-function Graph Ops executor & tombstone-safe atomic undo/redo", (
     const g1 = makeDeterministicGenerators();
 
     // 1. cascade: false (default) deletes ONLY uuid-redis and detaches uuid-child cleanly
-    const nonCascade = executeGraphOps(
-      initial,
-      [{ op: "delete_node", nodeId: "uuid-redis" }],
-      g1,
-    );
+    const nonCascade = executeGraphOps(initial, [{ op: "delete_node", nodeId: "uuid-redis" }], g1);
     const activeNonCascade = nonCascade.state.nodes.filter((n) => n.deletedAt === null);
     expect(activeNonCascade.map((n) => n.id).sort()).toEqual(["uuid-child", "uuid-root"]);
     expect(activeNonCascade.find((n) => n.id === "uuid-child")?.parentId).toBeNull();
@@ -345,7 +344,8 @@ describe("Pure-function Graph Ops executor & tombstone-safe atomic undo/redo", (
       { now, generateId },
     );
 
-    const createdNodeId = applied.tempIdToRealId.t1!;
+    const createdNodeId = applied.tempIdToRealId.t1 ?? "";
+    expect(createdNodeId).toBeTruthy();
     expect(applied.state.nodes.find((n) => n.id === "uuid-redis")?.deletedAt).not.toBeNull();
     expect(applied.state.nodes.find((n) => n.id === "uuid-child")?.parentId).toBeNull();
 
@@ -355,15 +355,15 @@ describe("Pure-function Graph Ops executor & tombstone-safe atomic undo/redo", (
 
     // 1. Created node & its edge are soft-deleted
     expect(undone.state.nodes.find((n) => n.id === createdNodeId)?.deletedAt).not.toBeNull();
-    const createdEdgeId = applied.undoEntry.createdEdgeIds[0]!;
+    const createdEdgeId = applied.undoEntry.createdEdgeIds[0] ?? "";
+    expect(createdEdgeId).toBeTruthy();
     expect(undone.state.edges.find((e) => e.id === createdEdgeId)?.deletedAt).not.toBeNull();
 
     // 2. Modified root node restored to original title with monotonically bumped updatedAt
     const restoredRoot = undone.state.nodes.find((n) => n.id === "uuid-root");
+    const appliedRoot = applied.state.nodes.find((n) => n.id === "uuid-root");
     expect(restoredRoot?.title).toBe("分布式锁选型");
-    expect(restoredRoot!.updatedAt).toBeGreaterThan(
-      applied.state.nodes.find((n) => n.id === "uuid-root")!.updatedAt,
-    );
+    expect(restoredRoot?.updatedAt ?? 0).toBeGreaterThan(appliedRoot?.updatedAt ?? 0);
 
     // 3. Tombstone-safe restoration: old uuid-redis stays TOMBSTONED; restored Redis gets a FRESH UUID!
     const oldRedisTombstone = undone.state.nodes.find((n) => n.id === "uuid-redis");

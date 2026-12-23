@@ -1548,7 +1548,9 @@ describe("Cloudflare D1 0004_v06_brainstorm_chat.sql 4-generation lossless migra
       /\b(ALTER|DROP|UPDATE|DELETE|INSERT)\b[^;]*\b(meta|sync_state|workspaces|workspace_links|nodes|edges|provider_profiles|user_settings|sync_ops_seen)\b/i,
     );
     expect(sqlWithoutComments).toMatch(/CREATE\s+TABLE\s+IF\s+NOT\s+EXISTS\s+chat_messages/i);
-    expect(sqlWithoutComments).toMatch(/CREATE\s+INDEX\s+IF\s+NOT\s+EXISTS\s+idx_chat_messages_ws/i);
+    expect(sqlWithoutComments).toMatch(
+      /CREATE\s+INDEX\s+IF\s+NOT\s+EXISTS\s+idx_chat_messages_ws/i,
+    );
     expect(sqlWithoutComments).toMatch(
       /CREATE\s+INDEX\s+IF\s+NOT\s+EXISTS\s+idx_chat_messages_seq/i,
     );
@@ -1744,25 +1746,26 @@ describe("Cloudflare D1 0004_v06_brainstorm_chat.sql 4-generation lossless migra
       sqlite.prepare("SELECT last_seq, min_valid_seq FROM sync_state WHERE id = 1").get(),
     ).toEqual({ last_seq: 50, min_valid_seq: 2 });
     expect(
-      (sqlite.prepare("SELECT value FROM meta WHERE key = 'auth_password_hash'").get() as { value: string })
-        .value,
+      (
+        sqlite.prepare("SELECT value FROM meta WHERE key = 'auth_password_hash'").get() as {
+          value: string;
+        }
+      ).value,
     ).toBe("pbkdf2:sha256:v1:salt:hash");
 
-    expect(
-      sqlite.prepare("SELECT id, title FROM workspaces ORDER BY id").all(),
-    ).toEqual([{ id: "ws-4gen-1", title: "分布式架构头脑风暴" }]);
-    expect(
-      sqlite.prepare("SELECT id, kind, table_json FROM nodes ORDER BY id").all(),
-    ).toEqual([
+    expect(sqlite.prepare("SELECT id, title FROM workspaces ORDER BY id").all()).toEqual([
+      { id: "ws-4gen-1", title: "分布式架构头脑风暴" },
+    ]);
+    expect(sqlite.prepare("SELECT id, kind, table_json FROM nodes ORDER BY id").all()).toEqual([
       { id: "node-4gen-note", kind: "note", table_json: null },
       { id: "node-4gen-table", kind: "table", table_json: tableJson },
     ]);
-    expect(
-      sqlite.prepare("SELECT id, kind, label FROM edges ORDER BY id").all(),
-    ).toEqual([{ id: "edge-4gen-1", kind: "cross_link", label: "对比" }]);
-    expect(
-      sqlite.prepare("SELECT id, settings_json FROM user_settings ORDER BY id").all(),
-    ).toEqual([{ id: DEFAULT_USER_SETTINGS_ID, settings_json: settingsJson }]);
+    expect(sqlite.prepare("SELECT id, kind, label FROM edges ORDER BY id").all()).toEqual([
+      { id: "edge-4gen-1", kind: "cross_link", label: "对比" },
+    ]);
+    expect(sqlite.prepare("SELECT id, settings_json FROM user_settings ORDER BY id").all()).toEqual(
+      [{ id: DEFAULT_USER_SETTINGS_ID, settings_json: settingsJson }],
+    );
     expect(
       sqlite.prepare("SELECT id, default_model FROM provider_profiles ORDER BY id").all(),
     ).toEqual([{ id: "model-4gen-1", default_model: "claude-sonnet-4-5" }]);

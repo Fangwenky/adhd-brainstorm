@@ -297,7 +297,9 @@ describe("Brainstorm cross-model single-stream protocol & parser", () => {
     // Canvas state appears ONLY in the last user message
     expect(turnA[0]?.content).not.toContain("<canvas_state>\n[N1");
     expect(turnA[3]?.role).toBe("user");
-    expect(turnA[3]?.content).toContain("<canvas_state>\n[N1|note|root] 分布式锁选型\n</canvas_state>");
+    expect(turnA[3]?.content).toContain(
+      "<canvas_state>\n[N1|note|root] 分布式锁选型\n</canvas_state>",
+    );
     expect(turnA[3]?.content).toContain("<user_message>\n补充 Redis 优缺点\n</user_message>");
 
     // Escapes closing delimiter tags inside user input

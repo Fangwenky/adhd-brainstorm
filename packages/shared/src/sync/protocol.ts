@@ -597,7 +597,7 @@ export function isValidChatMessageSyncPayload(record: unknown, isTombstone = fal
 
   // Enforce UTF-8 byte caps BEFORE JSON.parse / containsPlaintextSecretField to prevent CPU DoS.
   const rawOps = "ops_json" in record ? record.ops_json : record.opsJson;
-  let parsedOps: unknown = undefined;
+  let parsedOps: unknown;
   if (rawOps !== undefined && rawOps !== null) {
     if (typeof rawOps !== "string") {
       return false;
@@ -654,7 +654,7 @@ export function isValidChatMessageSyncPayload(record: unknown, isTombstone = fal
 
   const rawAppliedSummary =
     "applied_summary_json" in record ? record.applied_summary_json : record.appliedSummaryJson;
-  let parsedSummary: unknown = undefined;
+  let parsedSummary: unknown;
   if (rawAppliedSummary !== undefined && rawAppliedSummary !== null) {
     if (typeof rawAppliedSummary !== "string") {
       return false;
