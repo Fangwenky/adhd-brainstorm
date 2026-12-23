@@ -158,6 +158,8 @@ export class OpenAICompatAdapter implements ModelAdapter {
             }
             if (choice.finish_reason === "length") {
               finishReason = "length";
+            } else if (choice.finish_reason === "stop") {
+              finishReason = "stop";
             }
           }
         }

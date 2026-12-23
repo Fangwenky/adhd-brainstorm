@@ -1886,4 +1886,130 @@ describe("Provider Prompt Caching Pass-Through & Cache Hit Telemetry (v0.2-M2)",
       }
     }
   });
+
+  it("[v0.7-M1 D1] AnthropicAdapter defaults max_tokens to 8192, honors profile override, retries HTTP 400 max_tokens ONCE with 4096 (no loop), and emits finishReason='length'", async () => {
+    const adapter = new AnthropicAdapter();
+
+    // 1. Default max_tokens = 8192 and stop_reason='max_tokens' -> finishReason='length'
+    let defaultBody: Record<string, unknown> = {};
+    const defaultChunks = await collectChunks(
+      adapter.stream(makeRequest({ model: "claude-sonnet-4-5" }), {
+        profile: makeProfile({
+          adapterKind: "anthropic",
+          baseUrl: "https://api.anthropic.com",
+          defaultModel: "claude-sonnet-4-5",
+          config: {},
+        }),
+        resolveSecret: async () => "sk-ant-default",
+        fetchImpl: async (_input, init) => {
+          defaultBody = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+          return sseResponse([
+            'event: content_block_delta\ndata: {"type":"content_block_delta","delta":{"type":"text_delta","text":"Cut off..."}}\n\n',
+            'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"max_tokens"},"usage":{"output_tokens":8192}}\n\n',
+            'event: message_stop\ndata: {"type":"message_stop"}\n\n',
+          ]);
+        },
+      }),
+    );
+    expect(defaultBody.max_tokens).toBe(8192);
+    expect(defaultChunks[defaultChunks.length - 1]).toEqual({
+      type: "done",
+      finishReason: "length",
+    });
+
+    // 2. Profile config.maxTokens override is honored
+    let profileOverrideBody: Record<string, unknown> = {};
+    await collectChunks(
+      adapter.stream(makeRequest({ model: "claude-sonnet-4-5" }), {
+        profile: makeProfile({
+          adapterKind: "anthropic",
+          baseUrl: "https://api.anthropic.com",
+          defaultModel: "claude-sonnet-4-5",
+          config: { maxTokens: 12000 },
+        }),
+        resolveSecret: async () => "sk-ant-override",
+        fetchImpl: async (_input, init) => {
+          profileOverrideBody = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+          return sseResponse([
+            'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"end_turn"}}\n\n',
+          ]);
+        },
+      }),
+    );
+    expect(profileOverrideBody.max_tokens).toBe(12000);
+
+    // 3. HTTP 400 mentioning max_tokens triggers single retry with max_tokens=4096 and succeeds
+    const retryBodies: Array<Record<string, unknown>> = [];
+    const retryChunks = await collectChunks(
+      adapter.stream(makeRequest({ model: "MiniMax-M1" }), {
+        profile: makeProfile({
+          adapterKind: "anthropic",
+          baseUrl: "https://api.minimaxi.com/anthropic",
+          defaultModel: "MiniMax-M1",
+          config: {},
+        }),
+        resolveSecret: async () => "sk-ant-mm",
+        fetchImpl: async (_input, init) => {
+          const parsed = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+          retryBodies.push(parsed);
+          if (retryBodies.length === 1) {
+            return new Response(
+              JSON.stringify({ error: { message: "max_tokens: 8192 exceeds limit 4096" } }),
+              { status: 400, headers: { "Content-Type": "application/json" } },
+            );
+          }
+          return sseResponse([
+            'event: content_block_delta\ndata: {"type":"content_block_delta","delta":{"type":"text_delta","text":"Fallback 4096 OK"}}\n\n',
+            'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"stop_sequence"}}\n\n',
+          ]);
+        },
+      }),
+    );
+    expect(retryBodies).toHaveLength(2);
+    expect(retryBodies[0]?.max_tokens).toBe(8192);
+    expect(retryBodies[1]?.max_tokens).toBe(4096);
+    expect(retryChunks.some((c) => c.type === "delta" && c.text === "Fallback 4096 OK")).toBe(true);
+    expect(retryChunks[retryChunks.length - 1]).toEqual({ type: "done", finishReason: "stop" });
+
+    // 4. Second HTTP 400 after fallback to 4096 NEVER loops (strictly at most 1 retry = 2 calls total)
+    const failingBodies: Array<Record<string, unknown>> = [];
+    const failChunks = await collectChunks(
+      adapter.stream(makeRequest({ model: "MiniMax-M1" }), {
+        profile: makeProfile({
+          adapterKind: "anthropic",
+          baseUrl: "https://api.minimaxi.com/anthropic",
+          defaultModel: "MiniMax-M1",
+          config: {},
+        }),
+        resolveSecret: async () => "sk-ant-mm-fail",
+        fetchImpl: async (_input, init) => {
+          failingBodies.push(JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>);
+          return new Response(
+            JSON.stringify({ error: { message: "max_output_tokens invalid for model" } }),
+            { status: 400, headers: { "Content-Type": "application/json" } },
+          );
+        },
+      }),
+    );
+    expect(failingBodies).toHaveLength(2);
+    expect(failingBodies[0]?.max_tokens).toBe(8192);
+    expect(failingBodies[1]?.max_tokens).toBe(4096);
+    expect(failChunks).toHaveLength(1);
+    expect(failChunks[0]).toMatchObject({ type: "error", code: "PROVIDER_ERROR" });
+
+    // 5. OpenAICompatAdapter parity: finish_reason='length' emits done finishReason='length'
+    const openaiAdapter = new OpenAICompatAdapter();
+    const oaiChunks = await collectChunks(
+      openaiAdapter.stream(makeRequest({ maxTokens: 8192 }), {
+        profile: makeProfile(),
+        resolveSecret: async () => "sk-oai-test",
+        fetchImpl: async () =>
+          sseResponse([
+            'data: {"choices":[{"delta":{"content":"Partial"},"finish_reason":"length"}]}\n\n',
+            "data: [DONE]\n\n",
+          ]),
+      }),
+    );
+    expect(oaiChunks[oaiChunks.length - 1]).toEqual({ type: "done", finishReason: "length" });
+  });
 });

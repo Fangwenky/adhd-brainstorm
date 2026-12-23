@@ -2077,4 +2077,81 @@ describe("BrainstormController — concurrency, isolation, persistence & atomic 
     expect(parsedClamped.truncated).toBe(true);
     expect(parsedClamped.stepsCompleted).toBe(4);
   });
+
+  it("[v0.7-M1 D1] defaults streamRequest.maxTokens to 8192 (honoring profile override) and propagates finishReason='length' into summary.truncated and stepSummaries[0]", async () => {
+    const storage = new MemoryStorage();
+    const workspaces = new Map<string, WorkspaceGraphData>([
+      ["ws-d1", { nodes: [], edges: [] }],
+    ]);
+
+    const capturedMaxTokens: Array<number | undefined> = [];
+    const lengthTruncatedAdapter: ModelAdapter = {
+      kind: "openai_compat",
+      requiresDesktop: false,
+      async *stream(req: StreamRequest) {
+        capturedMaxTokens.push(req.maxTokens);
+        yield { type: "start", model: req.model, startedAt: Date.now() };
+        yield {
+          type: "delta",
+          text:
+            `${BRAINSTORM_CHAT_MARKER}\n部分展开。\n${BRAINSTORM_OPS_MARKER}\n` +
+            `${JSON.stringify({ op: "create_node", tempId: "t1", title: "完整节点", isRoot: true })}\n` +
+            '{"op":"create_node","tempId":"t2","parentId":"t1","title":"被截断未闭合',
+        };
+        yield { type: "done", finishReason: "length" };
+      },
+    };
+
+    const controller = new BrainstormController({
+      storage,
+      adapters: new Map([["openai_compat", lengthTruncatedAdapter]]),
+      getWorkspaceGraph: (wsId) => workspaces.get(wsId),
+      applyWorkspaceGraph: (wsId, next) => {
+        workspaces.set(wsId, { nodes: [...next.nodes], edges: [...next.edges] });
+      },
+    });
+
+    const res = await controller.startTurn({
+      workspaceId: "ws-d1",
+      userMessage: "展开七个模块",
+      profile: makeProfile(),
+    }).done;
+
+    expect(capturedMaxTokens[0]).toBe(8192);
+    expect(res.status).toBe("completed");
+    expect(res.finishReason).toBe("length");
+    expect(res.summary.createdNodes).toBe(1);
+    expect(res.summary.truncated).toBe(true);
+    expect(res.summary.stepsCompleted).toBe(1);
+    expect(res.summary.stepsPlanned).toBe(1);
+    expect(res.summary.stepSummaries).toHaveLength(1);
+    expect(res.summary.stepSummaries?.[0]).toMatchObject({
+      step: 1,
+      goal: "展开七个模块",
+      createdNodes: 1,
+      finishReason: "length",
+    });
+    // The unclosed truncated JSON line is also captured in skippedOps!
+    expect(res.summary.skippedOps).toBe(1);
+    expect(res.summary.skipped[0]?.reason).toBe("malformed_json");
+
+    // Verify persisted in storage
+    const stored = await storage.getEntity("chat_messages", res.assistantMessage.id);
+    const persisted = JSON.parse(stored?.applied_summary_json ?? "{}") as {
+      truncated?: boolean;
+      stepSummaries?: Array<{ finishReason: string }>;
+      skippedOps?: number;
+    };
+    expect(persisted.truncated).toBe(true);
+    expect(persisted.stepSummaries?.[0]?.finishReason).toBe("length");
+    expect(persisted.skippedOps).toBe(1);
+
+    // Profile config.maxTokens override is respected when set
+    await controller.startTurn({
+      workspaceId: "ws-d1",
+      userMessage: "使用自定义上限",
+      profile: { ...makeProfile(), config: { maxTokens: 6144 } },
+    }).done;
+    expect(capturedMaxTokens[1]).toBe(6144);
+  });
 });

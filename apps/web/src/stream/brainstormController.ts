@@ -4,6 +4,7 @@ import {
   type ApplySingleOpResult,
   type BrainstormAppliedSummary,
   type BrainstormHistoryTurn,
+  type BrainstormStepSummary,
   type BrainstormTurnUndoEntry,
   buildBrainstormPromptMessages,
   type CanvasEdge,
@@ -51,6 +52,8 @@ import {
   DEMO_BRAINSTORM_MODEL_ID,
   DEMO_BRAINSTORM_PROFILE_ID,
 } from "./demoBrainstormEngine.js";
+
+export const DEFAULT_BRAINSTORM_MAX_TOKENS = 8192;
 
 export interface WorkspaceGraphData {
   readonly nodes: readonly CanvasNode[];
@@ -108,6 +111,7 @@ export interface BrainstormTurnResult {
   readonly chatText: string;
   readonly appliedOps: readonly GraphOp[];
   readonly summary: BrainstormAppliedSummary;
+  readonly finishReason?: "stop" | "length" | "aborted";
   readonly undoEntry: BrainstormTurnUndoEntry | null;
   readonly errorCode?: StreamErrorCode;
   readonly errorMessage?: string;
@@ -1140,6 +1144,9 @@ export class BrainstormController {
           entries: [],
           affectedNodeIds: [],
           skipped: [],
+          stepsCompleted: 0,
+          stepsPlanned: 1,
+          truncated: false,
         };
         const abortedAssistant = clampChatMessageToBounds(
           createChatMessage({
@@ -1166,6 +1173,7 @@ export class BrainstormController {
           chatText: "",
           appliedOps: [],
           summary: emptySummary,
+          finishReason: "aborted",
           undoEntry: null,
         };
         if (!active.discarded) {
@@ -1203,6 +1211,9 @@ export class BrainstormController {
           entries: [],
           affectedNodeIds: [],
           skipped: [],
+          stepsCompleted: 0,
+          stepsPlanned: 1,
+          truncated: false,
         };
         const abortedAssistant = clampChatMessageToBounds(
           createChatMessage({
@@ -1229,6 +1240,7 @@ export class BrainstormController {
           chatText: "",
           appliedOps: [],
           summary: emptySummary,
+          finishReason: "aborted",
           undoEntry: null,
         };
         if (!active.discarded) {
@@ -1643,22 +1655,34 @@ export class BrainstormController {
       };
 
       let terminalStatus: "completed" | "aborted" | "error" = "completed";
+      let finishReason: "stop" | "length" | "aborted" = "stop";
       let errorCode: StreamErrorCode | undefined;
       let errorMessage: string | undefined;
 
       // P2-8: If a turn_started listener or concurrent stop() aborted before history/stream, skip both!
       if (controller.signal.aborted || active.discarded) {
         terminalStatus = "aborted";
+        finishReason = "aborted";
       } else {
         const history = input.history ?? (await this.loadWorkspaceHistory(targetWorkspaceId));
         if (controller.signal.aborted || active.discarded) {
           terminalStatus = "aborted";
+          finishReason = "aborted";
         } else {
           const messages = buildBrainstormPromptMessages({
             history,
             canvasStatePrompt: snapshot.promptText,
             userMessage: trimmedUserMessage,
           });
+
+          const profileMaxTokens =
+            typeof profile.config.maxTokens === "number" &&
+            Number.isFinite(profile.config.maxTokens) &&
+            profile.config.maxTokens > 0
+              ? Math.floor(profile.config.maxTokens)
+              : undefined;
+          const resolvedMaxTokens =
+            input.maxTokens ?? profileMaxTokens ?? DEFAULT_BRAINSTORM_MAX_TOKENS;
 
           const streamRequest: StreamRequest = {
             requestId: turnId,
@@ -1667,7 +1691,7 @@ export class BrainstormController {
             model,
             messages,
             ...(input.temperature !== undefined ? { temperature: input.temperature } : {}),
-            ...(input.maxTokens !== undefined ? { maxTokens: input.maxTokens } : {}),
+            maxTokens: resolvedMaxTokens,
             enablePromptCache: this.getEnablePromptCache?.() ?? true,
             signal: controller.signal,
           };
@@ -1718,11 +1742,15 @@ export class BrainstormController {
                 }
               } else if (chunk.type === "error") {
                 terminalStatus = chunk.code === "ABORTED" ? "aborted" : "error";
+                if (terminalStatus === "aborted") {
+                  finishReason = "aborted";
+                }
                 errorCode = chunk.code;
                 errorMessage = chunk.message;
                 break;
               } else if (chunk.type === "done") {
-                if (chunk.finishReason === "aborted" || controller.signal.aborted) {
+                finishReason = controller.signal.aborted ? "aborted" : chunk.finishReason;
+                if (finishReason === "aborted") {
                   terminalStatus = "aborted";
                 }
                 break;
@@ -1731,6 +1759,7 @@ export class BrainstormController {
 
             if (controller.signal.aborted || active.discarded) {
               terminalStatus = "aborted";
+              finishReason = "aborted";
             }
 
             // Only flush & attempt trailing brace repair on clean completion; on abort/error, discard broken partial tail ops!
@@ -1857,6 +1886,10 @@ export class BrainstormController {
       ]);
       const allTouchedEdgeIds = new Set<string>(finalized.touchedEdgeIds);
 
+      if (terminalStatus === "aborted" || active.discarded) {
+        finishReason = "aborted";
+      }
+
       const finalParserSnap = parser.getSnapshot();
       const parserSkippedEntries: GraphOpSkippedEntry[] = finalParserSnap.skippedOps.map(
         (diag) => ({
@@ -1871,10 +1904,23 @@ export class BrainstormController {
         ...finalized.summary.skipped,
         ...parserSkippedEntries,
       ];
+      const stepSummary: BrainstormStepSummary = {
+        step: 1,
+        goal: clampUtf16Safe(trimmedUserMessage, 80),
+        createdNodes: finalized.summary.createdNodes,
+        updatedNodes: finalized.summary.updatedNodes,
+        createdEdges: finalized.summary.createdEdges,
+        skippedOps: mergedSkipped.length,
+        finishReason,
+      };
       const finalSummary: BrainstormAppliedSummary = {
         ...finalized.summary,
         skippedOps: mergedSkipped.length,
         skipped: mergedSkipped,
+        stepsCompleted: 1,
+        stepsPlanned: 1,
+        truncated: finishReason === "length",
+        stepSummaries: [stepSummary],
       };
 
       const finalChatText = finalParserSnap.chatText.trim();
@@ -1908,6 +1954,7 @@ export class BrainstormController {
           chatText: finalChatText,
           appliedOps,
           summary: finalSummary,
+          finishReason,
           undoEntry: null,
         };
       }
@@ -2075,6 +2122,7 @@ export class BrainstormController {
         chatText: finalChatText,
         appliedOps,
         summary: finalSummary,
+        finishReason,
         undoEntry: persistedUndoEntry,
         ...(errorCode !== undefined ? { errorCode } : {}),
         ...(errorMessage !== undefined ? { errorMessage } : {}),
