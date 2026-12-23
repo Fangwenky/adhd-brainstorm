@@ -7,6 +7,7 @@ import type {
 } from "@adhd-brainstorm/shared";
 import {
   asNonNegativeInt,
+  asPositiveInt,
   executeStreamingFetch,
   mapThrownErrorToStreamError,
   normalizeBaseUrl,
@@ -135,13 +136,9 @@ export class AnthropicAdapter implements ModelAdapter {
     });
 
     const configuredMaxTokens =
-      typeof runtime.profile.config.maxTokens === "number" &&
-      Number.isFinite(runtime.profile.config.maxTokens) &&
-      runtime.profile.config.maxTokens > 0
-        ? Math.floor(runtime.profile.config.maxTokens)
-        : DEFAULT_ANTHROPIC_MAX_TOKENS;
+      asPositiveInt(runtime.profile.config.maxTokens) ?? DEFAULT_ANTHROPIC_MAX_TOKENS;
 
-    let activeMaxTokens = req.maxTokens ?? configuredMaxTokens;
+    let activeMaxTokens = asPositiveInt(req.maxTokens) ?? configuredMaxTokens;
     let useCompatPayload = false;
 
     const buildRequestBody = (maxTokens: number, compatPlain: boolean): Record<string, unknown> => {

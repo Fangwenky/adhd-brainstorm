@@ -2012,4 +2012,123 @@ describe("Provider Prompt Caching Pass-Through & Cache Hit Telemetry (v0.2-M2)",
     );
     expect(oaiChunks[oaiChunks.length - 1]).toEqual({ type: "done", finishReason: "length" });
   });
+
+  it("[v0.7-M1 R2 P1-1 & P2-2] OpenAICompatAdapter retries HTTP 400 max_tokens/max_completion_tokens ONCE omitting max_tokens (never looping), skips retry when unconfigured, and validates positive finite maxTokens", async () => {
+    const openaiAdapter = new OpenAICompatAdapter();
+
+    // 1. Explicit maxTokens + HTTP 400 mentioning max_completion_tokens -> retries ONCE without max_tokens
+    const retryBodies: Array<Record<string, unknown>> = [];
+    const retryChunks = await collectChunks(
+      openaiAdapter.stream(makeRequest({ model: "gpt-5", maxTokens: 8192 }), {
+        profile: makeProfile({ defaultModel: "gpt-5" }),
+        resolveSecret: async () => "sk-oai-gpt5",
+        fetchImpl: async (_input, init) => {
+          const parsed = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+          retryBodies.push(parsed);
+          if (retryBodies.length === 1) {
+            return new Response(
+              JSON.stringify({
+                error: {
+                  message:
+                    "Unsupported parameter: 'max_tokens' is not supported with this model. Use 'max_completion_tokens' instead.",
+                },
+              }),
+              { status: 400, headers: { "Content-Type": "application/json" } },
+            );
+          }
+          return sseResponse([
+            'data: {"choices":[{"delta":{"content":"Retry OK"},"finish_reason":"stop"}]}\n\n',
+            "data: [DONE]\n\n",
+          ]);
+        },
+      }),
+    );
+    expect(retryBodies).toHaveLength(2);
+    expect(retryBodies[0]?.max_tokens).toBe(8192);
+    expect(retryBodies[1]?.max_tokens).toBeUndefined();
+    expect("max_tokens" in (retryBodies[1] ?? {})).toBe(false);
+    expect(retryChunks.some((c) => c.type === "delta" && c.text === "Retry OK")).toBe(true);
+    expect(retryChunks[retryChunks.length - 1]).toEqual({ type: "done", finishReason: "stop" });
+
+    // 2. Second HTTP 400 after omitting max_tokens NEVER loops (strictly at most 1 retry = 2 calls)
+    const doubleFailBodies: Array<Record<string, unknown>> = [];
+    const doubleFailChunks = await collectChunks(
+      openaiAdapter.stream(makeRequest({ maxTokens: 8192 }), {
+        profile: makeProfile(),
+        resolveSecret: async () => "sk-oai-fail",
+        fetchImpl: async (_input, init) => {
+          doubleFailBodies.push(JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>);
+          return new Response(
+            JSON.stringify({
+              error: { message: "This model's maximum context length is 4096 tokens" },
+            }),
+            { status: 400, headers: { "Content-Type": "application/json" } },
+          );
+        },
+      }),
+    );
+    expect(doubleFailBodies).toHaveLength(2);
+    expect(doubleFailBodies[0]?.max_tokens).toBe(8192);
+    expect("max_tokens" in (doubleFailBodies[1] ?? {})).toBe(false);
+    expect(doubleFailChunks).toHaveLength(1);
+    expect(doubleFailChunks[0]).toMatchObject({ type: "error", code: "PROVIDER_ERROR" });
+
+    // 3. When maxTokens is NOT sent, HTTP 400 mentioning max_tokens does NOT retry (1 call only)
+    let unconfiguredCalls = 0;
+    const unconfiguredChunks = await collectChunks(
+      openaiAdapter.stream(makeRequest(), {
+        profile: makeProfile(),
+        resolveSecret: async () => "sk-oai-none",
+        fetchImpl: async (_input, init) => {
+          unconfiguredCalls += 1;
+          const parsed = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+          expect("max_tokens" in parsed).toBe(false);
+          return new Response(JSON.stringify({ error: { message: "context length exceeded" } }), {
+            status: 400,
+            headers: { "Content-Type": "application/json" },
+          });
+        },
+      }),
+    );
+    expect(unconfiguredCalls).toBe(1);
+    expect(unconfiguredChunks[0]).toMatchObject({ type: "error", code: "PROVIDER_ERROR" });
+
+    // 4. Invalid non-positive / non-finite maxTokens (0, -5, 0.5, NaN) are sanitized safely in OpenAI & Anthropic
+    let oaiInvalidBody: Record<string, unknown> = {};
+    await collectChunks(
+      openaiAdapter.stream(makeRequest({ maxTokens: 0 }), {
+        profile: makeProfile(),
+        resolveSecret: async () => "sk-oai-zero",
+        fetchImpl: async (_input, init) => {
+          oaiInvalidBody = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+          return sseResponse([
+            'data: {"choices":[{"delta":{"content":"ok"}}]}\n\n',
+            "data: [DONE]\n\n",
+          ]);
+        },
+      }),
+    );
+    expect("max_tokens" in oaiInvalidBody).toBe(false);
+
+    const anthropicAdapter = new AnthropicAdapter();
+    let antInvalidBody: Record<string, unknown> = {};
+    await collectChunks(
+      anthropicAdapter.stream(makeRequest({ model: "claude-sonnet-4-5", maxTokens: 0.5 }), {
+        profile: makeProfile({
+          adapterKind: "anthropic",
+          baseUrl: "https://api.anthropic.com",
+          defaultModel: "claude-sonnet-4-5",
+          config: { maxTokens: Number.NaN },
+        }),
+        resolveSecret: async () => "sk-ant-nan",
+        fetchImpl: async (_input, init) => {
+          antInvalidBody = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+          return sseResponse([
+            'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"end_turn"}}\n\n',
+          ]);
+        },
+      }),
+    );
+    expect(antInvalidBody.max_tokens).toBe(8192);
+  });
 });

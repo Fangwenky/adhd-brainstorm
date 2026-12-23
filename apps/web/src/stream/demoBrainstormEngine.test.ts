@@ -373,4 +373,28 @@ describe("demoBrainstormEngine — zero-key multi-turn pipeline integration", ()
       assertZeroOverlap(activeAfterRedo);
     }
   });
+
+  it("[v0.7-M1 R2 P2-6] preserves longer untruncated L2 title when merging aliases parsed from L1 + L2 sections", () => {
+    const plan = buildDemoBrainstormScript([
+      {
+        role: "user",
+        content: [
+          "<canvas_state>",
+          "# Tree Outline",
+          "- [N1|root|d0|ch:1|body:50c] 分布式系统架构…",
+          "  - [N2|d1|ch:0|LEAF|body:20c] 容错与一致性…",
+          "",
+          "# Focus Nodes",
+          "[N1|note|root] 分布式系统架构与演进总览",
+          "[N2|note|@ref] 容错与一致性协议深度选型",
+          "</canvas_state>",
+          "",
+          "<user_message>细化容错细节</user_message>",
+        ].join("\n"),
+      },
+    ]);
+
+    expect(plan.chatText).toContain("容错与一致性协议深度选型");
+    expect(plan.chatText).not.toContain("容错与一致性…");
+  });
 });

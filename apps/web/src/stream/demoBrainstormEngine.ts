@@ -50,6 +50,24 @@ function stripProtocolMarkers(text: string): string {
     .trim();
 }
 
+function pickCleanerTitle(prevTitle: string, nextTitle: string, alias: string): string {
+  if (prevTitle === alias && nextTitle !== alias) {
+    return nextTitle;
+  }
+  if (nextTitle === alias && prevTitle !== alias) {
+    return prevTitle;
+  }
+  const prevTruncated = prevTitle.endsWith("…");
+  const nextTruncated = nextTitle.endsWith("…");
+  if (prevTruncated && !nextTruncated) {
+    return nextTitle;
+  }
+  if (!prevTruncated && nextTruncated) {
+    return prevTitle;
+  }
+  return nextTitle.length > prevTitle.length ? nextTitle : prevTitle;
+}
+
 function parseCanvasAliases(canvasState: string): ParsedAliasNode[] {
   const results: ParsedAliasNode[] = [];
   const indexByAlias = new Map<string, number>();
@@ -82,6 +100,7 @@ function parseCanvasAliases(canvasState: string): ParsedAliasNode[] {
             kind: prev.kind !== "note" ? prev.kind : kind,
             isRoot: prev.isRoot || isRoot,
             isReferenced: prev.isReferenced || isReferenced,
+            title: pickCleanerTitle(prev.title, title, alias),
           };
         }
       }

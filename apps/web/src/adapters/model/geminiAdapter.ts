@@ -7,6 +7,7 @@ import type {
 } from "@adhd-brainstorm/shared";
 import {
   asNonNegativeInt,
+  asPositiveInt,
   executeStreamingFetch,
   mapThrownErrorToStreamError,
   normalizeBaseUrl,
@@ -112,8 +113,9 @@ export class GeminiAdapter implements ModelAdapter {
     if (req.temperature !== undefined) {
       generationConfig.temperature = req.temperature;
     }
-    if (req.maxTokens !== undefined) {
-      generationConfig.maxOutputTokens = req.maxTokens;
+    const validMaxTokens = asPositiveInt(req.maxTokens);
+    if (validMaxTokens !== undefined) {
+      generationConfig.maxOutputTokens = validMaxTokens;
     }
     if (Object.keys(generationConfig).length > 0) {
       body.generationConfig = generationConfig;
