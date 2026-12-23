@@ -20,6 +20,11 @@ import {
 export const BRAINSTORM_CHAT_MARKER = "<!--CHAT-->";
 export const BRAINSTORM_OPS_MARKER = "<!--GRAPH_OPS-->";
 export const BRAINSTORM_END_OPS_MARKER = "<!--END_OPS-->";
+export const BRAINSTORM_STEP_INTENT_MARKER = "<!--STEP_INTENT-->";
+export const BRAINSTORM_STEP_STATUS_CONTINUE_MARKER = "<!--STEP_STATUS: continue-->";
+export const BRAINSTORM_STEP_STATUS_DONE_MARKER = "<!--STEP_STATUS: done-->";
+
+export type BrainstormStepStatusSignal = "continue" | "done";
 
 export const BRAINSTORM_DETECT_MAX_CHARS = 32;
 export const BRAINSTORM_CHAT_TAIL_HOLD_CHARS = 24;
@@ -134,6 +139,8 @@ export interface BuildBrainstormPromptOptions {
   readonly canvasStatePrompt: string;
   readonly userMessage: string;
   readonly systemPrompt?: string;
+  /** Optional deterministic `<step_observation>` XML block appended to the trailing user message for multi-step continuity. */
+  readonly stepObservation?: string | null;
   /** Maximum number of recent historical messages to include when uncompressed (default 20). */
   readonly maxHistoryTurns?: number;
   /** Optional L3 deterministic working memory compression overrides. */
@@ -238,7 +245,11 @@ export function buildBrainstormPromptMessages(
 
   const safeCanvasState = escapePromptControlTags(options.canvasStatePrompt.trim());
   const safeUserMessage = escapePromptControlTags(options.userMessage.trim());
-  const finalUserBlock = `<canvas_state>\n${safeCanvasState}\n</canvas_state>\n\n<user_message>\n${safeUserMessage}\n</user_message>`;
+  const trimmedStepObs = options.stepObservation?.trim() ?? "";
+  const finalUserBlock =
+    trimmedStepObs.length > 0
+      ? `<canvas_state>\n${safeCanvasState}\n</canvas_state>\n\n<user_message>\n${safeUserMessage}\n</user_message>\n\n${trimmedStepObs}`
+      : `<canvas_state>\n${safeCanvasState}\n</canvas_state>\n\n<user_message>\n${safeUserMessage}\n</user_message>`;
 
   if (normalizedHistory.length === 0) {
     messages.push({
@@ -306,6 +317,10 @@ export interface BrainstormStreamSnapshot {
   readonly newOps: readonly GraphOp[];
   readonly skippedOps: readonly BrainstormParserDiagnostic[];
   readonly diagnostics: readonly BrainstormParserDiagnostic[];
+  /** Optional multi-step continuation signal emitted via `<!--STEP_STATUS: continue|done-->`. */
+  readonly stepStatus: BrainstormStepStatusSignal | null;
+  /** Optional raw `<!--STEP_INTENT-->` body when emitted before ops/chat. */
+  readonly stepIntentRaw: string | null;
   readonly done: boolean;
 }
 
@@ -1096,9 +1111,75 @@ function resolveOptionalOpCap(value: number | undefined): number {
   return Math.max(0, Math.floor(value));
 }
 
+const STEP_STATUS_AT_START_RE = /^<!--\s*STEP_STATUS\s*:\s*(continue|done)\s*-->/i;
+const STEP_STATUS_ANYWHERE_RE = /<!--\s*STEP_STATUS\s*:\s*(continue|done)\s*-->/i;
+const STEP_STATUS_MAX_HOLD_CHARS = 40;
+
+function matchStepStatusAt(
+  text: string,
+  index: number,
+): { readonly status: BrainstormStepStatusSignal; readonly length: number } | null {
+  if (text.charCodeAt(index) !== 60 /* '<' */) {
+    return null;
+  }
+  const slice = text.slice(index, index + STEP_STATUS_MAX_HOLD_CHARS);
+  const match = STEP_STATUS_AT_START_RE.exec(slice);
+  if (!match?.[1]) {
+    return null;
+  }
+  const normalized = match[1].toLowerCase();
+  return {
+    status: normalized === "continue" ? "continue" : "done",
+    length: match[0].length,
+  };
+}
+
+function findFirstStepStatus(
+  text: string,
+): {
+  readonly index: number;
+  readonly length: number;
+  readonly status: BrainstormStepStatusSignal;
+} | null {
+  const match = STEP_STATUS_ANYWHERE_RE.exec(text);
+  if (!match?.[1] || match.index === undefined) {
+    return null;
+  }
+  const normalized = match[1].toLowerCase();
+  return {
+    index: match.index,
+    length: match[0].length,
+    status: normalized === "continue" ? "continue" : "done",
+  };
+}
+
+function couldBePartialStepStatus(fragment: string): boolean {
+  if (fragment.length === 0 || fragment.length >= STEP_STATUS_MAX_HOLD_CHARS) {
+    return false;
+  }
+  if (!fragment.startsWith("<")) {
+    return false;
+  }
+  const compact = fragment.replace(/\s+/g, "").toUpperCase();
+  return (
+    "<!--STEP_STATUS:CONTINUE-->".startsWith(compact) ||
+    "<!--STEP_STATUS:DONE-->".startsWith(compact)
+  );
+}
+
+type InternalParserPhase =
+  | "detecting"
+  | "in_step_intent"
+  | "in_chat"
+  | "in_ops"
+  | "after_ops"
+  | "done";
+
 /**
- * Creates an incremental cross-model single-stream Brainstorm parser (`<!--CHAT-->` + NDJSON
- * `<!--GRAPH_OPS-->` + optional `<!--END_OPS-->`) with all 6 fault-tolerance & safety defenses.
+ * Creates an incremental cross-model single-stream Brainstorm parser supporting BOTH classic order
+ * (`<!--CHAT-->` -> `<!--GRAPH_OPS-->` -> `<!--END_OPS-->`) AND inverted order (`<!--STEP_INTENT-->`?
+ * `<!--GRAPH_OPS-->` -> `<!--END_OPS-->` -> `<!--CHAT-->`), plus `<!--STEP_STATUS: continue|done-->`,
+ * with all fault-tolerance & safety defenses.
  *
  * By default (`maxOpsPerTurn` / `maxCreatedPerTurn` omitted), imposes NO artificial low op/node
  * cap (`Infinity`); callers may pass explicit positive finite limits when desired.
@@ -1120,16 +1201,22 @@ export function createBrainstormStreamParser(
     BRAINSTORM_OPS_MARKER.length,
   );
 
-  let phase: BrainstormParserPhase = "detecting";
+  let internalPhase: InternalParserPhase = "detecting";
+  let seenChat = false;
+  let seenOps = false;
   let trailingCR = false;
   let stripLeadingChatNewline = false;
   let detectBuf = "";
+  let stepIntentPending = "";
+  let stepIntentRaw: string | null = null;
+  let stepStatus: BrainstormStepStatusSignal | null = null;
   let chatPending = "";
   let chatText = "";
   let opsBuffer = "";
   let opsScanCursor = 0;
   let opsInString = false;
   let opsEscaped = false;
+  let afterOpsPending = "";
   let deferredUnclosedTail: string | null = null;
   const ops: GraphOp[] = [];
   let createdCount = 0;
@@ -1138,6 +1225,16 @@ export function createBrainstormStreamParser(
 
   let turnChatDelta = "";
   let turnNewOps: GraphOp[] = [];
+
+  const getPublicPhase = (): BrainstormParserPhase => {
+    if (internalPhase === "in_step_intent") {
+      return "detecting";
+    }
+    if (internalPhase === "after_ops") {
+      return "in_ops";
+    }
+    return internalPhase;
+  };
 
   const emitChat = (text: string): void => {
     if (text.length === 0) {
@@ -1265,14 +1362,55 @@ export function createBrainstormStreamParser(
     }
   };
 
+  const feedAfterOps = (text: string, isFlush: boolean): void => {
+    if (internalPhase !== "after_ops") {
+      return;
+    }
+    afterOpsPending += text;
+
+    while (afterOpsPending.length > 0) {
+      const statusMatch = findFirstStepStatus(afterOpsPending);
+      const chatIdx = !seenChat ? afterOpsPending.indexOf(BRAINSTORM_CHAT_MARKER) : -1;
+
+      if (statusMatch !== null && (chatIdx === -1 || statusMatch.index < chatIdx)) {
+        stepStatus = statusMatch.status;
+        afterOpsPending = afterOpsPending.slice(statusMatch.index + statusMatch.length);
+        continue;
+      }
+
+      if (chatIdx !== -1) {
+        seenChat = true;
+        const rest = afterOpsPending.slice(chatIdx + BRAINSTORM_CHAT_MARKER.length);
+        afterOpsPending = "";
+        internalPhase = "in_chat";
+        stripLeadingChatNewline = true;
+        feedInChat(rest, isFlush);
+        return;
+      }
+
+      break;
+    }
+
+    if (isFlush) {
+      afterOpsPending = "";
+      internalPhase = "done";
+      return;
+    }
+
+    // Keep only enough tail to catch chunk-split <!--CHAT--> or <!--STEP_STATUS:...-->
+    if (afterOpsPending.length > STEP_STATUS_MAX_HOLD_CHARS) {
+      afterOpsPending = afterOpsPending.slice(-STEP_STATUS_MAX_HOLD_CHARS);
+    }
+  };
+
   const processOpsBuffer = (isFlush: boolean): void => {
-    if (phase !== "in_ops") {
+    if (internalPhase !== "in_ops") {
       return;
     }
 
     // Single-pass incremental quote/escape-aware scan over opsBuffer in O(L) total time:
-    // handles both complete NDJSON lines and inline/standalone <!--END_OPS--> outside JSON strings
-    // without re-scanning accumulated long lines on every chunk.
+    // handles complete NDJSON lines, inline/standalone <!--END_OPS-->, and <!--STEP_STATUS:...-->
+    // outside JSON strings without re-scanning accumulated long lines on every chunk.
     let lineStart = 0;
     let i = opsScanCursor;
     const len = opsBuffer.length;
@@ -1322,23 +1460,44 @@ export function createBrainstormStreamParser(
 
       if (ch === "<") {
         const remainingLen = len - i;
-        if (remainingLen >= BRAINSTORM_END_OPS_MARKER.length) {
-          if (opsBuffer.startsWith(BRAINSTORM_END_OPS_MARKER, i)) {
-            const beforeEnd = opsBuffer.slice(lineStart, i);
-            opsBuffer = "";
-            opsScanCursor = 0;
-            opsInString = false;
-            opsEscaped = false;
-            if (stripDirtyLineDecorations(beforeEnd).length > 0) {
-              processOpsLine(beforeEnd, true, false);
-            } else {
-              settleDeferredUnclosedTail(true);
-            }
-            phase = "done";
-            return;
+        if (
+          remainingLen >= BRAINSTORM_END_OPS_MARKER.length &&
+          opsBuffer.startsWith(BRAINSTORM_END_OPS_MARKER, i)
+        ) {
+          const beforeEnd = opsBuffer.slice(lineStart, i);
+          const afterEnd = opsBuffer.slice(i + BRAINSTORM_END_OPS_MARKER.length);
+          opsBuffer = "";
+          opsScanCursor = 0;
+          opsInString = false;
+          opsEscaped = false;
+          if (stripDirtyLineDecorations(beforeEnd).length > 0) {
+            processOpsLine(beforeEnd, true, false);
+          } else {
+            settleDeferredUnclosedTail(true);
           }
-        } else if (!isFlush && BRAINSTORM_END_OPS_MARKER.startsWith(opsBuffer.slice(i))) {
-          // Hold at `<` so a chunk-split <!--END_OPS--> is detected once more bytes arrive.
+          internalPhase = "after_ops";
+          feedAfterOps(afterEnd, isFlush);
+          return;
+        }
+
+        const stepStatusMatch = matchStepStatusAt(opsBuffer, i);
+        if (stepStatusMatch !== null) {
+          stepStatus = stepStatusMatch.status;
+          const beforeStatus = opsBuffer.slice(lineStart, i);
+          if (stripDirtyLineDecorations(beforeStatus).length > 0) {
+            processOpsLine(beforeStatus, true, false);
+          }
+          lineStart = i + stepStatusMatch.length;
+          i = lineStart;
+          continue;
+        }
+
+        const tailSlice = opsBuffer.slice(i);
+        if (
+          !isFlush &&
+          (BRAINSTORM_END_OPS_MARKER.startsWith(tailSlice) || couldBePartialStepStatus(tailSlice))
+        ) {
+          // Hold at `<` so a chunk-split <!--END_OPS--> or <!--STEP_STATUS:...--> is detected once more bytes arrive.
           break;
         }
         i += 1;
@@ -1374,12 +1533,12 @@ export function createBrainstormStreamParser(
       } else {
         settleDeferredUnclosedTail(true);
       }
-      phase = "done";
+      internalPhase = "done";
     }
   };
 
   const feedInOps = (text: string): void => {
-    if (phase !== "in_ops" || text.length === 0) {
+    if (internalPhase !== "in_ops" || text.length === 0) {
       return;
     }
     opsBuffer += text;
@@ -1387,7 +1546,7 @@ export function createBrainstormStreamParser(
   };
 
   const feedInChat = (text: string, isFlush: boolean): void => {
-    if (phase !== "in_chat") {
+    if (internalPhase !== "in_chat") {
       return;
     }
     let incoming = text;
@@ -1399,32 +1558,60 @@ export function createBrainstormStreamParser(
     }
     chatPending += incoming;
 
-    const opsMarkerIdx = chatPending.indexOf(BRAINSTORM_OPS_MARKER);
-    if (opsMarkerIdx !== -1) {
-      const beforeMarker = stripTrailingNewlines(chatPending.slice(0, opsMarkerIdx));
-      emitChat(beforeMarker);
-      let afterMarker = chatPending.slice(opsMarkerIdx + BRAINSTORM_OPS_MARKER.length);
-      if (afterMarker.startsWith("\n")) {
-        afterMarker = afterMarker.slice(1);
+    let strippedTrailingStatus = false;
+    while (chatPending.length > 0) {
+      const opsMarkerIdx = !seenOps ? chatPending.indexOf(BRAINSTORM_OPS_MARKER) : -1;
+      const statusMatch = findFirstStepStatus(chatPending);
+
+      if (statusMatch !== null && (opsMarkerIdx === -1 || statusMatch.index < opsMarkerIdx)) {
+        stepStatus = statusMatch.status;
+        const beforeRaw = chatPending.slice(0, statusMatch.index);
+        let afterRaw = chatPending.slice(statusMatch.index + statusMatch.length);
+        if (afterRaw.startsWith("\n")) {
+          afterRaw = afterRaw.slice(1);
+        }
+        const beforeClean = afterRaw.length === 0 ? stripTrailingNewlines(beforeRaw) : beforeRaw;
+        chatPending = `${beforeClean}${afterRaw}`;
+        strippedTrailingStatus = afterRaw.length === 0;
+        continue;
       }
-      chatPending = "";
-      phase = "in_ops";
-      if (afterMarker.length > 0) {
-        opsBuffer += afterMarker;
+
+      if (opsMarkerIdx !== -1) {
+        const beforeMarker = stripTrailingNewlines(chatPending.slice(0, opsMarkerIdx));
+        emitChat(beforeMarker);
+        let afterMarker = chatPending.slice(opsMarkerIdx + BRAINSTORM_OPS_MARKER.length);
+        if (afterMarker.startsWith("\n")) {
+          afterMarker = afterMarker.slice(1);
+        }
+        chatPending = "";
+        seenOps = true;
+        internalPhase = "in_ops";
+        if (afterMarker.length > 0) {
+          opsBuffer += afterMarker;
+        }
+        processOpsBuffer(isFlush);
+        return;
       }
-      processOpsBuffer(isFlush);
-      return;
+
+      break;
     }
 
     if (isFlush) {
-      emitChat(chatPending);
+      emitChat(strippedTrailingStatus ? stripTrailingNewlines(chatPending) : chatPending);
       chatPending = "";
-      phase = "done";
+      internalPhase = "done";
       return;
     }
 
-    if (chatPending.length > chatTailHoldChars) {
-      const emitLen = chatPending.length - chatTailHoldChars;
+    // Hold enough trailing chars so neither <!--GRAPH_OPS--> nor <!--STEP_STATUS: ...--> can leak.
+    const maxHold = Math.max(chatTailHoldChars, STEP_STATUS_MAX_HOLD_CHARS);
+    const searchStart = Math.max(0, chatPending.length - maxHold);
+    const ltIdx = chatPending.indexOf("<", searchStart);
+    const effectiveHoldLen =
+      ltIdx !== -1 ? Math.max(chatTailHoldChars, chatPending.length - ltIdx) : chatTailHoldChars;
+
+    if (chatPending.length > effectiveHoldLen) {
+      const emitLen = chatPending.length - effectiveHoldLen;
       const toEmit = sliceUtf16Safe(chatPending, emitLen);
       if (toEmit.length > 0) {
         emitChat(toEmit);
@@ -1433,43 +1620,127 @@ export function createBrainstormStreamParser(
     }
   };
 
-  const feedDetecting = (text: string, isFlush: boolean): void => {
-    detectBuf += text;
+  const feedInStepIntent = (text: string, isFlush: boolean): void => {
+    if (internalPhase !== "in_step_intent") {
+      return;
+    }
+    stepIntentPending += text;
 
-    const leadingWsLen = detectBuf.length - detectBuf.trimStart().length;
-    const trimmed = detectBuf.slice(leadingWsLen);
+    const opsIdx = stepIntentPending.indexOf(BRAINSTORM_OPS_MARKER);
+    const chatIdx = stepIntentPending.indexOf(BRAINSTORM_CHAT_MARKER);
 
-    if (trimmed.startsWith(BRAINSTORM_CHAT_MARKER)) {
-      const rest = trimmed.slice(BRAINSTORM_CHAT_MARKER.length);
-      detectBuf = "";
-      phase = "in_chat";
+    if (opsIdx !== -1 && (chatIdx === -1 || opsIdx < chatIdx)) {
+      const raw = stepIntentPending.slice(0, opsIdx).trim();
+      stepIntentRaw = raw.length > 0 ? raw : null;
+      let rest = stepIntentPending.slice(opsIdx + BRAINSTORM_OPS_MARKER.length);
+      if (rest.startsWith("\n")) {
+        rest = rest.slice(1);
+      }
+      stepIntentPending = "";
+      seenOps = true;
+      internalPhase = "in_ops";
+      if (rest.length > 0) {
+        opsBuffer += rest;
+      }
+      processOpsBuffer(isFlush);
+      return;
+    }
+
+    if (chatIdx !== -1) {
+      const raw = stepIntentPending.slice(0, chatIdx).trim();
+      stepIntentRaw = raw.length > 0 ? raw : null;
+      const rest = stepIntentPending.slice(chatIdx + BRAINSTORM_CHAT_MARKER.length);
+      stepIntentPending = "";
+      seenChat = true;
+      internalPhase = "in_chat";
       stripLeadingChatNewline = true;
       feedInChat(rest, isFlush);
       return;
     }
 
-    if (trimmed.startsWith(BRAINSTORM_OPS_MARKER)) {
-      let rest = trimmed.slice(BRAINSTORM_OPS_MARKER.length);
-      if (rest.startsWith("\n")) {
-        rest = rest.slice(1);
-      }
-      detectBuf = "";
-      phase = "in_ops";
-      opsBuffer += rest;
-      processOpsBuffer(isFlush);
-      return;
+    if (isFlush) {
+      const raw = stepIntentPending.trim();
+      stepIntentRaw = raw.length > 0 ? raw : null;
+      stepIntentPending = "";
+      internalPhase = "done";
     }
+  };
 
-    const couldBeMarker =
-      trimmed.length === 0 ||
-      BRAINSTORM_CHAT_MARKER.startsWith(trimmed) ||
-      BRAINSTORM_OPS_MARKER.startsWith(trimmed);
+  const feedDetecting = (text: string, isFlush: boolean): void => {
+    detectBuf += text;
 
-    if (!couldBeMarker || trimmed.length >= detectMaxChars || isFlush) {
-      const fullBuf = detectBuf;
-      detectBuf = "";
-      phase = "in_chat";
-      feedInChat(fullBuf, isFlush);
+    while (internalPhase === "detecting") {
+      const leadingWsLen = detectBuf.length - detectBuf.trimStart().length;
+      const trimmed = detectBuf.slice(leadingWsLen);
+
+      if (trimmed.startsWith(BRAINSTORM_STEP_INTENT_MARKER)) {
+        let rest = trimmed.slice(BRAINSTORM_STEP_INTENT_MARKER.length);
+        if (rest.startsWith("\n")) {
+          rest = rest.slice(1);
+        }
+        detectBuf = "";
+        internalPhase = "in_step_intent";
+        feedInStepIntent(rest, isFlush);
+        return;
+      }
+
+      const statusMatch = matchStepStatusAt(trimmed, 0);
+      if (statusMatch !== null) {
+        stepStatus = statusMatch.status;
+        let rest = trimmed.slice(statusMatch.length);
+        if (rest.startsWith("\n")) {
+          rest = rest.slice(1);
+        }
+        detectBuf = rest;
+        if (rest.length === 0 && isFlush) {
+          internalPhase = "done";
+          return;
+        }
+        continue;
+      }
+
+      if (trimmed.startsWith(BRAINSTORM_CHAT_MARKER)) {
+        const rest = trimmed.slice(BRAINSTORM_CHAT_MARKER.length);
+        detectBuf = "";
+        seenChat = true;
+        internalPhase = "in_chat";
+        stripLeadingChatNewline = true;
+        feedInChat(rest, isFlush);
+        return;
+      }
+
+      if (trimmed.startsWith(BRAINSTORM_OPS_MARKER)) {
+        let rest = trimmed.slice(BRAINSTORM_OPS_MARKER.length);
+        if (rest.startsWith("\n")) {
+          rest = rest.slice(1);
+        }
+        detectBuf = "";
+        seenOps = true;
+        internalPhase = "in_ops";
+        opsBuffer += rest;
+        processOpsBuffer(isFlush);
+        return;
+      }
+
+      const couldBeMarker =
+        trimmed.length === 0 ||
+        BRAINSTORM_CHAT_MARKER.startsWith(trimmed) ||
+        BRAINSTORM_OPS_MARKER.startsWith(trimmed) ||
+        BRAINSTORM_STEP_INTENT_MARKER.startsWith(trimmed) ||
+        couldBePartialStepStatus(trimmed);
+
+      const effectiveDetectLimit = trimmed.startsWith("<")
+        ? Math.max(detectMaxChars, STEP_STATUS_MAX_HOLD_CHARS)
+        : detectMaxChars;
+
+      if (!couldBeMarker || trimmed.length >= effectiveDetectLimit || isFlush) {
+        const fullBuf = detectBuf;
+        detectBuf = "";
+        seenChat = true;
+        internalPhase = "in_chat";
+        feedInChat(fullBuf, isFlush);
+      }
+      return;
     }
   };
 
@@ -1490,20 +1761,22 @@ export function createBrainstormStreamParser(
   };
 
   const buildSnapshot = (): BrainstormStreamSnapshot => ({
-    phase,
+    phase: getPublicPhase(),
     chatText,
     chatDelta: turnChatDelta,
     ops: [...ops],
     newOps: [...turnNewOps],
     skippedOps: [...skippedOps],
     diagnostics: [...diagnostics],
-    done: phase === "done",
+    stepStatus,
+    stepIntentRaw,
+    done: internalPhase === "done",
   });
 
   const push = (chunk: string): BrainstormStreamSnapshot => {
     turnChatDelta = "";
     turnNewOps = [];
-    if (phase === "done" || chunk.length === 0) {
+    if (internalPhase === "done" || chunk.length === 0) {
       return buildSnapshot();
     }
 
@@ -1512,12 +1785,16 @@ export function createBrainstormStreamParser(
       return buildSnapshot();
     }
 
-    if (phase === "detecting") {
+    if (internalPhase === "detecting") {
       feedDetecting(normalized, false);
-    } else if (phase === "in_chat") {
+    } else if (internalPhase === "in_step_intent") {
+      feedInStepIntent(normalized, false);
+    } else if (internalPhase === "in_chat") {
       feedInChat(normalized, false);
-    } else if (phase === "in_ops") {
+    } else if (internalPhase === "in_ops") {
       feedInOps(normalized);
+    } else if (internalPhase === "after_ops") {
+      feedAfterOps(normalized, false);
     }
 
     return buildSnapshot();
@@ -1526,22 +1803,26 @@ export function createBrainstormStreamParser(
   const flush = (): BrainstormStreamSnapshot => {
     turnChatDelta = "";
     turnNewOps = [];
-    if (phase === "done") {
+    if (internalPhase === "done") {
       return buildSnapshot();
     }
 
     const pendingCr = trailingCR ? "\n" : "";
     trailingCR = false;
 
-    if (phase === "detecting") {
+    if (internalPhase === "detecting") {
       feedDetecting(pendingCr, true);
-    } else if (phase === "in_chat") {
+    } else if (internalPhase === "in_step_intent") {
+      feedInStepIntent(pendingCr, true);
+    } else if (internalPhase === "in_chat") {
       feedInChat(pendingCr, true);
-    } else if (phase === "in_ops") {
+    } else if (internalPhase === "in_ops") {
       if (pendingCr.length > 0) {
         opsBuffer += pendingCr;
       }
       processOpsBuffer(true);
+    } else if (internalPhase === "after_ops") {
+      feedAfterOps(pendingCr, true);
     }
 
     return buildSnapshot();
@@ -1552,14 +1833,16 @@ export function createBrainstormStreamParser(
     flush,
     finish: flush,
     getSnapshot: () => ({
-      phase,
+      phase: getPublicPhase(),
       chatText,
       chatDelta: "",
       ops: [...ops],
       newOps: [],
       skippedOps: [...skippedOps],
       diagnostics: [...diagnostics],
-      done: phase === "done",
+      stepStatus,
+      stepIntentRaw,
+      done: internalPhase === "done",
     }),
   };
 }

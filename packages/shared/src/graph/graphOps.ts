@@ -72,12 +72,36 @@ export interface BrainstormLayoutRequest {
   readonly rootNodeId?: string;
 }
 
+export type BrainstormStepStatus =
+  | "pending"
+  | "running"
+  | "done"
+  | "partial"
+  | "skipped"
+  | "retrying";
+
+export type BrainstormStepReasonCode =
+  | "truncated"
+  | "malformed"
+  | "busy"
+  | "intent_drift"
+  | "stalled"
+  | "all_skipped"
+  | "aborted"
+  | "error";
+
 export interface BrainstormStepSummary {
   readonly step: number;
+  readonly id?: string;
   readonly goal: string;
+  readonly status?: BrainstormStepStatus;
+  readonly reasonCode?: BrainstormStepReasonCode;
+  readonly reasonText?: string;
+  readonly targetNodeIds?: readonly string[];
   readonly createdNodes: number;
   readonly updatedNodes: number;
   readonly createdEdges: number;
+  readonly deletedNodes?: number;
   readonly skippedOps: number;
   readonly finishReason: "stop" | "length" | "aborted";
 }
@@ -85,6 +109,20 @@ export interface BrainstormStepSummary {
 export interface BrainstormRemainingTarget {
   readonly nodeId: string;
   readonly title: string;
+}
+
+export type BrainstormSuggestedActionKind =
+  | "continue_expand"
+  | "retry_failed"
+  | "fill_content"
+  | "add_cross_links";
+
+export interface BrainstormSuggestedAction {
+  readonly kind: BrainstormSuggestedActionKind;
+  readonly label: string;
+  readonly prompt: string;
+  readonly primary: boolean;
+  readonly targetNodeIds?: readonly string[];
 }
 
 export interface BrainstormAppliedSummary {
@@ -107,6 +145,8 @@ export interface BrainstormAppliedSummary {
   readonly remainingTargets?: readonly BrainstormRemainingTarget[];
   readonly stepSummaries?: readonly BrainstormStepSummary[];
   readonly factSummary?: string;
+  readonly honestSupplement?: string;
+  readonly suggestedNextActions?: readonly BrainstormSuggestedAction[];
 }
 
 export interface BrainstormTurnUndoEntry {
@@ -177,11 +217,20 @@ export interface ApplySingleOpResult {
   readonly deletedEdgeIds: readonly string[];
 }
 
+export interface UpdateAliasMapOptions {
+  /** Reset step-scoped `tempId` bindings when advancing to a new step (default true). */
+  readonly resetTempIds?: boolean;
+}
+
 export interface BrainstormTurnContext {
   apply(state: GraphOpsState, op: GraphOp): ApplySingleOpResult;
   finalize(finalState: GraphOpsState): ExecuteGraphOpsResult;
   getSummary(): BrainstormAppliedSummary;
   getTempIdMap(): Readonly<Record<string, string>>;
+  updateAliasMap(
+    aliasToRealId: Readonly<Record<string, string>> | ReadonlyMap<string, string>,
+    options?: UpdateAliasMapOptions,
+  ): void;
 }
 
 export interface UndoBrainstormTurnOptions {
@@ -445,6 +494,8 @@ export function createBrainstormTurnExecutor(
   const busyIds = options.busyIds ?? new Set<string>();
   const defaultModel = options.defaultModel ?? "";
   const defaultProviderId = options.defaultProviderId ?? "brainstorm";
+  let currentAliasMap: Readonly<Record<string, string>> | ReadonlyMap<string, string> | undefined =
+    options.aliasToRealId;
 
   const tempIdToRealId = new Map<string, string>();
   const createdNodeIds: string[] = [];
@@ -531,7 +582,7 @@ export function createBrainstormTurnExecutor(
       if (tempIdToRealId.has(key)) {
         candidate = tempIdToRealId.get(key);
       } else {
-        const aliased = lookupAlias(options.aliasToRealId, key);
+        const aliased = lookupAlias(currentAliasMap, key);
         candidate = aliased ?? key;
       }
       if (candidate) {
@@ -696,8 +747,7 @@ export function createBrainstormTurnExecutor(
           // Bind op.tempId -> dupNode.id so subsequent child/connect ops in the same turn chain cleanly!
           if (op.tempId !== undefined) {
             const trimmedTempId = op.tempId.trim();
-            const collidesWithAlias =
-              lookupAlias(options.aliasToRealId, trimmedTempId) !== undefined;
+            const collidesWithAlias = lookupAlias(currentAliasMap, trimmedTempId) !== undefined;
             const existingByTemp = nodeById.get(trimmedTempId);
             const collidesWithActiveReal =
               existingByTemp !== undefined && existingByTemp.deletedAt === null;
@@ -897,7 +947,7 @@ export function createBrainstormTurnExecutor(
 
         if (op.tempId !== undefined) {
           const trimmedTempId = op.tempId.trim();
-          const collidesWithAlias = lookupAlias(options.aliasToRealId, trimmedTempId) !== undefined;
+          const collidesWithAlias = lookupAlias(currentAliasMap, trimmedTempId) !== undefined;
           const existingByTemp = nodeById.get(trimmedTempId);
           const collidesWithActiveReal =
             existingByTemp !== undefined && existingByTemp.deletedAt === null;
@@ -1923,11 +1973,22 @@ export function createBrainstormTurnExecutor(
     };
   };
 
+  const updateAliasMap = (
+    nextAliasMap: Readonly<Record<string, string>> | ReadonlyMap<string, string>,
+    updateOpts?: UpdateAliasMapOptions,
+  ): void => {
+    currentAliasMap = nextAliasMap;
+    if (updateOpts?.resetTempIds !== false) {
+      tempIdToRealId.clear();
+    }
+  };
+
   return {
     apply,
     finalize,
     getSummary,
     getTempIdMap: () => Object.fromEntries(tempIdToRealId),
+    updateAliasMap,
   };
 }
 

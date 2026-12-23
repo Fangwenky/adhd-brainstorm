@@ -12,6 +12,7 @@ import {
 import { isValidTableJson } from "../sync/protocol.js";
 import { wouldCreateCycle } from "./context.js";
 import {
+  createBrainstormTurnExecutor,
   executeGraphOps,
   type GraphOp,
   type GraphOpsState,
@@ -1827,5 +1828,73 @@ describe("Pure-function Graph Ops executor & tombstone-safe atomic undo/redo", (
     // Copy-on-write verification: untouched nodes & edges keep exact reference identity!
     expect(res.state.nodes.find((n) => n.id === "uuid-untouched")).toBe(untouched);
     expect(res.state.edges.find((e) => e.id === "edge-untouched")).toBe(untouchedEdge);
+  });
+
+  it("[v0.7-M2] supports executor.updateAliasMap between steps with tempId reset and single atomic undo/redo across steps", () => {
+    const root = createNoteNode({
+      id: "uuid-root",
+      workspaceId: "ws-ms",
+      title: "Root",
+      isRoot: true,
+      createdAt: 1_000,
+      updatedAt: 1_000,
+    });
+    const initial: GraphOpsState = { workspaceId: "ws-ms", nodes: [root], edges: [] };
+    const gens = makeDeterministicGenerators(280_000);
+    const executor = createBrainstormTurnExecutor("ws-ms", {
+      ...gens,
+      aliasToRealId: { N1: "uuid-root" },
+    });
+
+    // Step 1: creates t1 under N1
+    const s1 = executor.apply(initial, {
+      op: "create_node",
+      tempId: "t1",
+      parentId: "N1",
+      title: "Step 1 Node",
+    });
+    expect(s1.applied).toBe(true);
+    const step1NodeId = s1.createdNodeIds[0];
+    expect(step1NodeId).toBeDefined();
+
+    // Refresh alias map for Step 2 (Step 1 node now has real alias N2, and t1 is freed for Step 2!)
+    executor.updateAliasMap({ N1: "uuid-root", N2: step1NodeId ?? "" });
+
+    // Step 2: reuses tempId "t1" AND cross-links to Step 1's node via fresh alias "N2"!
+    const s2a = executor.apply(s1.state, {
+      op: "create_node",
+      tempId: "t1",
+      parentId: "N1",
+      title: "Step 2 Node",
+    });
+    expect(s2a.applied).toBe(true);
+    const step2NodeId = s2a.createdNodeIds[0];
+    expect(step2NodeId).not.toBe(step1NodeId);
+
+    const s2b = executor.apply(s2a.state, {
+      op: "connect_nodes",
+      sourceId: "t1",
+      targetId: "N2",
+      kind: "cross_link",
+      label: "依赖",
+    });
+    expect(s2b.applied).toBe(true);
+    const crossEdge = s2b.state.edges.find((e) => e.kind === "cross_link");
+    expect(crossEdge?.sourceNodeId).toBe(step2NodeId);
+    expect(crossEdge?.targetNodeId).toBe(step1NodeId);
+
+    const finalized = executor.finalize(s2b.state);
+    expect(finalized.undoEntry.createdNodeIds).toHaveLength(2);
+    expect(finalized.undoEntry.createdEdgeIds).toHaveLength(3);
+
+    // 1 single undo atomically reverts BOTH Step 1 and Step 2!
+    const undone = undoBrainstormTurn(finalized.state, finalized.undoEntry, gens);
+    expect(undone.state.nodes.filter((n) => n.deletedAt === null)).toHaveLength(1);
+    expect(undone.state.edges.filter((e) => e.deletedAt === null)).toHaveLength(0);
+
+    // 1 single redo atomically restores BOTH Step 1 and Step 2!
+    const redone = redoBrainstormTurn(undone.state, undone.redoEntry, gens);
+    expect(redone.state.nodes.filter((n) => n.deletedAt === null)).toHaveLength(3);
+    expect(redone.state.edges.filter((e) => e.deletedAt === null)).toHaveLength(3);
   });
 });
