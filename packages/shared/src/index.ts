@@ -42,6 +42,7 @@ export {
   type RedoBrainstormTurnOptions,
   type RedoBrainstormTurnResult,
   redoBrainstormTurn,
+  remapBrainstormTurnUndoEntry,
   type UndoBrainstormTurnOptions,
   type UndoBrainstormTurnResult,
   undoBrainstormTurn,
@@ -130,6 +131,8 @@ export {
   MAX_CREATED_PER_TURN,
   MAX_EDGE_LABEL_CHARS,
   MAX_OPS_PER_TURN,
+  MAX_TIMELINE_ITEM_TITLE_CHARS,
+  MAX_TIMELINE_ITEMS_PER_OP,
   type ModelAdapter,
   PROVIDER_SYNC_SCOPES,
   type ProviderProfile,
@@ -148,6 +151,7 @@ export {
   type StructuredOutputParserOptions,
   type StructuredOutputSnapshot,
   type StructuredParserPhase,
+  sanitizeAiTableData,
   validateAndNormalizeGraphOp,
 } from "./model/index.js";
 export {

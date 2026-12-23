@@ -2,6 +2,9 @@ import {
   type BrainstormDiagnosticReason,
   type GraphOp,
   MAX_EDGE_LABEL_CHARS,
+  MAX_TIMELINE_ITEM_TITLE_CHARS,
+  MAX_TIMELINE_ITEMS_PER_OP,
+  sanitizeAiTableData,
 } from "../model/brainstormStream.js";
 import {
   AI_META_BOUNDS,
@@ -22,7 +25,7 @@ import {
 } from "../schema/domain.js";
 import { nextMonotonicTimestamp } from "../sync/protocol.js";
 import { wouldCreateCycle } from "./context.js";
-import { convertNodeKind } from "./convert.js";
+import { convertNodeKind, parseMarkdownTable } from "./convert.js";
 import { clampUtf16Safe } from "./tableClamp.js";
 
 export type { GraphOp };
@@ -104,6 +107,14 @@ export interface BrainstormTurnUndoEntry {
   readonly deletedNodes: readonly CanvasNode[];
   /** Pre-turn snapshots of pre-existing edges soft-deleted during this turn. */
   readonly deletedEdges: readonly CanvasEdge[];
+  /**
+   * Optional node IDs whose UUIDs or parent references were remapped via
+   * `remapBrainstormTurnUndoEntry` after an intermediate turn's undo/redo, so
+   * `skipExternallyModified` does not falsely skip freshly re-allocated nodes.
+   */
+  readonly remappedNodeIds?: readonly string[];
+  /** Optional edge IDs remapped via `remapBrainstormTurnUndoEntry`. */
+  readonly remappedEdgeIds?: readonly string[];
 }
 
 export interface ExecuteGraphOpsOptions {
@@ -251,6 +262,8 @@ function mergeKeyPoints(
   return merged;
 }
 
+const FORBIDDEN_TEMP_IDS: ReadonlySet<string> = new Set(["__proto__", "constructor", "prototype"]);
+
 function buildTimelineItemsFromOp(
   inputs: ReadonlyArray<{
     title: string;
@@ -259,12 +272,19 @@ function buildTimelineItemsFromOp(
   }>,
   generateId: (prefix: "node" | "edge" | "item") => string,
 ): TimelineTaskItem[] {
-  const count = inputs.length;
+  const sanitized = inputs
+    .map((item) => ({
+      ...item,
+      title: clampUtf16Safe(item.title.trim(), MAX_TIMELINE_ITEM_TITLE_CHARS),
+    }))
+    .filter((item) => item.title.length > 0)
+    .slice(0, MAX_TIMELINE_ITEMS_PER_OP);
+  const count = sanitized.length;
   if (count === 0) {
     return [];
   }
   const slot = Math.min(0.25, 0.9 / count);
-  return inputs.map((item, idx) => {
+  return sanitized.map((item, idx) => {
     const startRatio = Math.min(0.9, (idx / count) * 0.85);
     const endRatio = Math.min(1, startRatio + Math.max(0.1, slot));
     return createTimelineTaskItem({
@@ -326,7 +346,7 @@ export function createBrainstormTurnExecutor(
   const defaultModel = options.defaultModel ?? "";
   const defaultProviderId = options.defaultProviderId ?? "brainstorm";
 
-  const tempIdToRealId: Record<string, string> = {};
+  const tempIdToRealId = new Map<string, string>();
   const createdNodeIds: string[] = [];
   const createdNodeIdSet = new Set<string>();
   const createdEdgeIds: string[] = [];
@@ -396,12 +416,12 @@ export function createBrainstormTurnExecutor(
     nodeById: ReadonlyMap<string, CanvasNode>,
   ): string | null => {
     const trimmed = rawId.trim();
-    if (trimmed.length === 0) {
+    if (trimmed.length === 0 || FORBIDDEN_TEMP_IDS.has(trimmed)) {
       return null;
     }
     let candidate: string | undefined;
-    if (Object.hasOwn(tempIdToRealId, trimmed)) {
-      candidate = tempIdToRealId[trimmed];
+    if (tempIdToRealId.has(trimmed)) {
+      candidate = tempIdToRealId.get(trimmed);
     } else {
       const aliased = lookupAlias(options.aliasToRealId, trimmed);
       candidate = aliased ?? trimmed;
@@ -498,13 +518,35 @@ export function createBrainstormTurnExecutor(
         let newNode: CanvasNode;
 
         if (kind === "table") {
+          let resolvedTable: TableData | undefined;
+          if (op.table !== undefined) {
+            const sanitized = sanitizeAiTableData(op.table);
+            if (sanitized === null) {
+              return makeSkipped(
+                state,
+                op,
+                "invalid_op",
+                undefined,
+                "create_node 'table' failed TableData schema, non-empty columns, or 256 KiB cap validation",
+              );
+            }
+            resolvedTable = sanitized;
+          } else if (op.content && op.content.trim().length > 0) {
+            const parsedGfm = parseMarkdownTable(op.content);
+            if (parsedGfm !== null) {
+              const sanitized = sanitizeAiTableData(parsedGfm);
+              if (sanitized !== null) {
+                resolvedTable = sanitized;
+              }
+            }
+          }
           newNode = createTableNode({
             id: newNodeId,
             workspaceId: state.workspaceId || workspaceId,
             parentId: resolvedParentId,
             title: op.title,
             content: op.content ?? "",
-            table: op.table,
+            ...(resolvedTable !== undefined ? { table: resolvedTable } : {}),
             isRoot: op.isRoot ?? false,
             createdAt: ts,
             updatedAt: ts,
@@ -552,13 +594,26 @@ export function createBrainstormTurnExecutor(
           });
         }
 
+        if (op.tempId !== undefined) {
+          const trimmedTempId = op.tempId.trim();
+          const collidesWithAlias = lookupAlias(options.aliasToRealId, trimmedTempId) !== undefined;
+          const existingByTemp = nodeById.get(trimmedTempId);
+          const collidesWithActiveReal =
+            existingByTemp !== undefined && existingByTemp.deletedAt === null;
+          if (
+            trimmedTempId.length > 0 &&
+            !FORBIDDEN_TEMP_IDS.has(trimmedTempId) &&
+            !tempIdToRealId.has(trimmedTempId) &&
+            !collidesWithAlias &&
+            !collidesWithActiveReal
+          ) {
+            tempIdToRealId.set(trimmedTempId, newNode.id);
+          }
+        }
+
         nextNodes.push(newNode);
         nodeById.set(newNode.id, newNode);
         nodeIdxById.set(newNode.id, nextNodes.length - 1);
-
-        if (op.tempId) {
-          tempIdToRealId[op.tempId] = newNode.id;
-        }
         createdNodeIds.push(newNode.id);
         createdNodeIdSet.add(newNode.id);
         opCreatedNodeIds.push(newNode.id);
@@ -615,14 +670,56 @@ export function createBrainstormTurnExecutor(
           return makeSkipped(state, op, "not_found", op.nodeId);
         }
 
+        if (op.title !== undefined && op.title.trim().length === 0) {
+          return makeSkipped(
+            state,
+            op,
+            "invalid_op",
+            targetId,
+            "update_node 'title' must be a non-empty string",
+          );
+        }
+
+        let validatedTableUpdate: TableData | undefined;
+        if (op.table !== undefined) {
+          if (existing.kind !== "table") {
+            if (op.title === undefined && op.content === undefined && op.keyPoints === undefined) {
+              return makeSkipped(
+                state,
+                op,
+                "invalid_op",
+                targetId,
+                `Cannot attach table payload to non-table node of kind '${existing.kind}'`,
+              );
+            }
+          } else {
+            const sanitized = sanitizeAiTableData(op.table);
+            if (sanitized === null) {
+              return makeSkipped(
+                state,
+                op,
+                "invalid_op",
+                targetId,
+                "update_node 'table' failed TableData schema, non-empty columns, or 256 KiB cap validation",
+              );
+            }
+            validatedTableUpdate = sanitized;
+          }
+        }
+
         recordPreExistingNodeBeforeMutation(existing);
         const mode = op.mode ?? "replace";
         const oldTitle = existing.title;
-        const nextTitle = op.title !== undefined ? op.title : existing.title;
+        const nextTitle = op.title !== undefined ? op.title.trim() : existing.title;
         let nextContent = existing.content;
         if (op.content !== undefined) {
-          if (mode === "append" && existing.content.trim().length > 0 && op.content.length > 0) {
-            nextContent = `${existing.content}\n\n${op.content}`;
+          if (mode === "append") {
+            if (op.content.trim().length > 0) {
+              nextContent =
+                existing.content.trim().length > 0
+                  ? `${existing.content}\n\n${op.content}`
+                  : op.content;
+            }
           } else {
             nextContent = op.content;
           }
@@ -643,7 +740,9 @@ export function createBrainstormTurnExecutor(
         }
 
         const nextTable: TableData | undefined =
-          op.table !== undefined ? structuredClone(op.table) : existing.table;
+          existing.kind === "table" && validatedTableUpdate !== undefined
+            ? structuredClone(validatedTableUpdate)
+            : existing.table;
 
         const nextSummary =
           existing.kind === "table" && nextTable
@@ -668,7 +767,7 @@ export function createBrainstormTurnExecutor(
         affectedNodeIdSet.add(targetId);
         updatedNodesCount += 1;
 
-        const renamed = op.title !== undefined && op.title !== oldTitle;
+        const renamed = op.title !== undefined && nextTitle !== oldTitle;
         diffEntries.push({
           symbol: "↻",
           description: renamed ? `${oldTitle} → ${nextTitle}` : `${nextTitle}（内容）`,
@@ -697,9 +796,10 @@ export function createBrainstormTurnExecutor(
 
         const cascade = op.cascade ?? false;
         const idsToDelete = new Set<string>([targetId]);
+        const skippedBusyIds = new Set<string>();
 
         if (cascade) {
-          // Traverse active branch edges + parentId children via BFS.
+          // Traverse active branch edges + parentId children via BFS, deduplicating busy descendants.
           const queue: string[] = [targetId];
           let head = 0;
           while (head < queue.length) {
@@ -717,12 +817,7 @@ export function createBrainstormTurnExecutor(
                 const child = nodeById.get(edge.targetNodeId);
                 if (child && child.deletedAt === null && !idsToDelete.has(child.id)) {
                   if (busyIds.has(child.id)) {
-                    skippedEntries.push({
-                      op,
-                      reason: "busy",
-                      targetId: child.id,
-                      detail: "Skipped busy descendant during cascade delete",
-                    });
+                    skippedBusyIds.add(child.id);
                   } else {
                     idsToDelete.add(child.id);
                     queue.push(child.id);
@@ -737,12 +832,7 @@ export function createBrainstormTurnExecutor(
                 !idsToDelete.has(candidate.id)
               ) {
                 if (busyIds.has(candidate.id)) {
-                  skippedEntries.push({
-                    op,
-                    reason: "busy",
-                    targetId: candidate.id,
-                    detail: "Skipped busy descendant during cascade delete",
-                  });
+                  skippedBusyIds.add(candidate.id);
                 } else {
                   idsToDelete.add(candidate.id);
                   queue.push(candidate.id);
@@ -750,6 +840,60 @@ export function createBrainstormTurnExecutor(
               }
             }
           }
+        } else {
+          // Non-cascade delete must detach surviving active children; protect busy children so
+          // busy nodes are never mutated and parentId <-> branch edge invariants never break.
+          for (const candidate of nextNodes) {
+            if (
+              candidate.deletedAt === null &&
+              candidate.id !== targetId &&
+              candidate.parentId === targetId &&
+              busyIds.has(candidate.id)
+            ) {
+              skippedBusyIds.add(candidate.id);
+            }
+          }
+          for (const edge of nextEdges) {
+            if (
+              edge.deletedAt === null &&
+              edge.kind === "branch" &&
+              edge.sourceNodeId === targetId &&
+              busyIds.has(edge.targetNodeId)
+            ) {
+              const child = nodeById.get(edge.targetNodeId);
+              if (child && child.deletedAt === null) {
+                skippedBusyIds.add(child.id);
+              }
+            }
+          }
+        }
+
+        if (skippedBusyIds.size > 0) {
+          let firstSkipped: GraphOpSkippedEntry | undefined;
+          for (const busyChildId of skippedBusyIds) {
+            const entry: GraphOpSkippedEntry = {
+              op,
+              reason: "busy",
+              targetId: busyChildId,
+              detail: cascade
+                ? "Cannot cascade-delete parent while a descendant is busy/edited"
+                : "Cannot delete parent while an active child is busy/edited",
+            };
+            if (!firstSkipped) {
+              firstSkipped = entry;
+            }
+            skippedEntries.push(entry);
+          }
+          return {
+            state,
+            applied: false,
+            ...(firstSkipped !== undefined ? { skipped: firstSkipped } : {}),
+            createdNodeIds: [],
+            updatedNodeIds: [],
+            deletedNodeIds: [],
+            createdEdgeIds: [],
+            deletedEdgeIds: [],
+          };
         }
 
         const ts = now();
@@ -882,6 +1026,68 @@ export function createBrainstormTurnExecutor(
         }
 
         const ts = now();
+
+        // Avoid pointlessly deleting & recreating an identical parent branch edge (which would lose its label).
+        if (newParentId === targetNode.parentId) {
+          const incomingBranchIndices: number[] = [];
+          for (let i = 0; i < nextEdges.length; i += 1) {
+            const edge = nextEdges[i];
+            if (
+              edge &&
+              edge.deletedAt === null &&
+              edge.kind === "branch" &&
+              edge.targetNodeId === targetId
+            ) {
+              incomingBranchIndices.push(i);
+            }
+          }
+
+          if (newParentId === null && incomingBranchIndices.length === 0) {
+            return {
+              state: commitState(),
+              applied: true,
+              createdNodeIds: [],
+              updatedNodeIds: [],
+              deletedNodeIds: [],
+              createdEdgeIds: [],
+              deletedEdgeIds: [],
+            };
+          }
+
+          if (newParentId !== null && incomingBranchIndices.length === 1) {
+            const existingIdx = incomingBranchIndices[0];
+            const existingBranch = existingIdx !== undefined ? nextEdges[existingIdx] : undefined;
+            if (
+              existingIdx !== undefined &&
+              existingBranch &&
+              existingBranch.sourceNodeId === newParentId
+            ) {
+              if (op.edgeLabel !== undefined) {
+                const cleanLabel = sanitizeEdgeLabel(op.edgeLabel);
+                if (existingBranch.label !== cleanLabel) {
+                  recordPreExistingEdgeBeforeMutation(existingBranch);
+                  nextEdges[existingIdx] = {
+                    ...existingBranch,
+                    label: cleanLabel,
+                    updatedAt: nextMonotonicTimestamp(ts, existingBranch.updatedAt),
+                  };
+                  touchedEdgeIdSet.add(existingBranch.id);
+                  affectedNodeIdSet.add(targetId);
+                }
+              }
+              return {
+                state: commitState(),
+                applied: true,
+                createdNodeIds: [],
+                updatedNodeIds: [],
+                deletedNodeIds: [],
+                createdEdgeIds: [],
+                deletedEdgeIds: [],
+              };
+            }
+          }
+        }
+
         recordPreExistingNodeBeforeMutation(targetNode);
 
         // Soft-delete existing active incoming branch edge(s) to targetId.
@@ -993,7 +1199,13 @@ export function createBrainstormTurnExecutor(
 
         if (existingEdgeIdx !== -1) {
           const existingEdge = nextEdges[existingEdgeIdx];
-          if (existingEdge && cleanLabel.length > 0 && existingEdge.label !== cleanLabel) {
+          // Never allow a cross_link op to overwrite an existing branch edge's label.
+          if (
+            existingEdge &&
+            !(existingEdge.kind === "branch" && effectiveKind === "cross_link") &&
+            cleanLabel.length > 0 &&
+            existingEdge.label !== cleanLabel
+          ) {
             recordPreExistingEdgeBeforeMutation(existingEdge);
             nextEdges[existingEdgeIdx] = {
               ...existingEdge,
@@ -1028,6 +1240,26 @@ export function createBrainstormTurnExecutor(
           );
         }
 
+        if (effectiveKind === "branch") {
+          const targetAlreadyHasBranchParent =
+            (tgtNode !== undefined && tgtNode.parentId !== null) ||
+            nextEdges.some(
+              (e) => e.deletedAt === null && e.kind === "branch" && e.targetNodeId === targetId,
+            );
+          if (targetAlreadyHasBranchParent) {
+            return makeSkipped(
+              state,
+              op,
+              "duplicate",
+              targetId,
+              "Target node already has an active parent branch edge",
+            );
+          }
+          if (busyIds.has(targetId)) {
+            return makeSkipped(state, op, "busy", targetId, "Target node is currently busy/edited");
+          }
+        }
+
         const newEdge = createCanvasEdge({
           id: generateId("edge"),
           workspaceId: state.workspaceId || workspaceId,
@@ -1047,12 +1279,7 @@ export function createBrainstormTurnExecutor(
         affectedNodeIdSet.add(targetId);
         createdEdgesCount += 1;
 
-        if (
-          effectiveKind === "branch" &&
-          tgtNode &&
-          tgtNode.parentId === null &&
-          !busyIds.has(targetId)
-        ) {
+        if (effectiveKind === "branch" && tgtNode && tgtNode.parentId === null) {
           recordPreExistingNodeBeforeMutation(tgtNode);
           const updatedTgt: CanvasNode = {
             ...tgtNode,
@@ -1095,9 +1322,7 @@ export function createBrainstormTurnExecutor(
           return makeSkipped(state, op, "not_found", op.targetId);
         }
 
-        const ts = now();
-        let removedAny = false;
-
+        const matchingEdgeIndices: number[] = [];
         for (let i = 0; i < nextEdges.length; i += 1) {
           const edge = nextEdges[i];
           if (!edge || edge.deletedAt !== null) {
@@ -1111,22 +1336,45 @@ export function createBrainstormTurnExecutor(
           if (!directMatch && !reverseCrossMatch) {
             continue;
           }
+          // Check busy target node BEFORE mutating any edge so branch edge & parentId stay consistent.
+          if (edge.kind === "branch" && busyIds.has(edge.targetNodeId)) {
+            return makeSkipped(
+              state,
+              op,
+              "busy",
+              edge.targetNodeId,
+              "Target node of branch edge is currently busy/edited",
+            );
+          }
+          matchingEdgeIndices.push(i);
+        }
 
+        if (matchingEdgeIndices.length === 0) {
+          return makeSkipped(
+            state,
+            op,
+            "not_found",
+            `${sourceId}->${targetId}`,
+            "No active edge found between sourceId and targetId",
+          );
+        }
+
+        const ts = now();
+        for (const i of matchingEdgeIndices) {
+          const edge = nextEdges[i];
+          if (!edge || edge.deletedAt !== null) {
+            continue;
+          }
           recordPreExistingEdgeBeforeDelete(edge);
           const delTs = nextMonotonicTimestamp(ts, edge.updatedAt);
           nextEdges[i] = { ...edge, deletedAt: delTs, updatedAt: delTs };
           opDeletedEdgeIds.push(edge.id);
           touchedEdgeIdSet.add(edge.id);
           deletedEdgesCount += 1;
-          removedAny = true;
 
           if (edge.kind === "branch") {
             const childNode = nodeById.get(edge.targetNodeId);
-            if (
-              childNode &&
-              childNode.parentId === edge.sourceNodeId &&
-              !busyIds.has(childNode.id)
-            ) {
+            if (childNode && childNode.parentId === edge.sourceNodeId) {
               recordPreExistingNodeBeforeMutation(childNode);
               const detached: CanvasNode = {
                 ...childNode,
@@ -1143,16 +1391,6 @@ export function createBrainstormTurnExecutor(
               touchedNodeIdSet.add(detached.id);
             }
           }
-        }
-
-        if (!removedAny) {
-          return makeSkipped(
-            state,
-            op,
-            "not_found",
-            `${sourceId}->${targetId}`,
-            "No active edge found between sourceId and targetId",
-          );
         }
 
         const srcNode = nodeById.get(sourceId);
@@ -1367,7 +1605,7 @@ export function createBrainstormTurnExecutor(
       state: finalState,
       summary: getSummary(),
       undoEntry,
-      tempIdToRealId: { ...tempIdToRealId },
+      tempIdToRealId: Object.fromEntries(tempIdToRealId),
       touchedNodeIds: Array.from(touchedNodeIdSet),
       touchedEdgeIds: Array.from(touchedEdgeIdSet),
     };
@@ -1377,7 +1615,7 @@ export function createBrainstormTurnExecutor(
     apply,
     finalize,
     getSummary,
-    getTempIdMap: () => ({ ...tempIdToRealId }),
+    getTempIdMap: () => Object.fromEntries(tempIdToRealId),
   };
 }
 
@@ -1400,16 +1638,202 @@ export function executeGraphOps(
   return executor.finalize(current);
 }
 
+function hasActiveDuplicateEdge(
+  edges: readonly CanvasEdge[],
+  sourceNodeId: string,
+  targetNodeId: string,
+  kind: CanvasEdgeKind,
+): boolean {
+  return edges.some(
+    (e) =>
+      e.deletedAt === null &&
+      e.kind === kind &&
+      ((e.sourceNodeId === sourceNodeId && e.targetNodeId === targetNodeId) ||
+        (kind === "cross_link" &&
+          e.sourceNodeId === targetNodeId &&
+          e.targetNodeId === sourceNodeId)),
+  );
+}
+
+function hasActiveIncomingBranchEdge(edges: readonly CanvasEdge[], targetNodeId: string): boolean {
+  return edges.some(
+    (e) => e.deletedAt === null && e.kind === "branch" && e.targetNodeId === targetNodeId,
+  );
+}
+
+function remapNodeIdsWithTracking(
+  node: CanvasNode,
+  nodeIdMap: Readonly<Record<string, string>>,
+  trackedRemappedNodes: Set<string>,
+): CanvasNode {
+  const cloned = cloneNode(node);
+  let changed = false;
+
+  if (Object.hasOwn(nodeIdMap, cloned.id)) {
+    const mapped = nodeIdMap[cloned.id];
+    if (mapped && mapped !== cloned.id) {
+      cloned.id = mapped;
+      changed = true;
+    }
+  }
+  if (cloned.parentId !== null && Object.hasOwn(nodeIdMap, cloned.parentId)) {
+    const mapped = nodeIdMap[cloned.parentId];
+    if (mapped && mapped !== cloned.parentId) {
+      cloned.parentId = mapped;
+      changed = true;
+    }
+  }
+  if (
+    cloned.sourceSelection !== undefined &&
+    cloned.sourceSelection !== null &&
+    Object.hasOwn(nodeIdMap, cloned.sourceSelection.sourceNodeId)
+  ) {
+    const mapped = nodeIdMap[cloned.sourceSelection.sourceNodeId];
+    if (mapped && mapped !== cloned.sourceSelection.sourceNodeId) {
+      cloned.sourceSelection = {
+        ...cloned.sourceSelection,
+        sourceNodeId: mapped,
+      };
+      changed = true;
+    }
+  }
+
+  if (changed) {
+    trackedRemappedNodes.add(cloned.id);
+  }
+  return cloned;
+}
+
+function remapEdgeIdsWithTracking(
+  edge: CanvasEdge,
+  nodeIdMap: Readonly<Record<string, string>>,
+  edgeIdMap: Readonly<Record<string, string>>,
+  trackedRemappedEdges: Set<string>,
+): CanvasEdge {
+  const cloned = cloneEdge(edge);
+  let changed = false;
+
+  if (Object.hasOwn(edgeIdMap, cloned.id)) {
+    const mapped = edgeIdMap[cloned.id];
+    if (mapped && mapped !== cloned.id) {
+      cloned.id = mapped;
+      changed = true;
+    }
+  }
+  if (Object.hasOwn(nodeIdMap, cloned.sourceNodeId)) {
+    const mapped = nodeIdMap[cloned.sourceNodeId];
+    if (mapped && mapped !== cloned.sourceNodeId) {
+      cloned.sourceNodeId = mapped;
+      changed = true;
+    }
+  }
+  if (Object.hasOwn(nodeIdMap, cloned.targetNodeId)) {
+    const mapped = nodeIdMap[cloned.targetNodeId];
+    if (mapped && mapped !== cloned.targetNodeId) {
+      cloned.targetNodeId = mapped;
+      changed = true;
+    }
+  }
+
+  if (changed) {
+    trackedRemappedEdges.add(cloned.id);
+  }
+  return cloned;
+}
+
+/**
+ * Pure helper that propagates newly allocated tombstone-safe node/edge UUIDs produced by an
+ * intermediate `undoBrainstormTurn` or `redoBrainstormTurn` across any other
+ * `BrainstormTurnUndoEntry` on the same undo/redo stack.
+ */
+export function remapBrainstormTurnUndoEntry(
+  entry: BrainstormTurnUndoEntry,
+  nodeIdMap: Readonly<Record<string, string>>,
+  edgeIdMap: Readonly<Record<string, string>> = {},
+): BrainstormTurnUndoEntry {
+  const mapNodeId = (id: string): string =>
+    Object.hasOwn(nodeIdMap, id) ? (nodeIdMap[id] ?? id) : id;
+  const mapEdgeId = (id: string): string =>
+    Object.hasOwn(edgeIdMap, id) ? (edgeIdMap[id] ?? id) : id;
+
+  const remappedNodeSet = new Set<string>((entry.remappedNodeIds ?? []).map((id) => mapNodeId(id)));
+  const remappedEdgeSet = new Set<string>((entry.remappedEdgeIds ?? []).map((id) => mapEdgeId(id)));
+
+  const createdNodeIds = entry.createdNodeIds.map((id) => {
+    const mapped = mapNodeId(id);
+    if (mapped !== id) {
+      remappedNodeSet.add(mapped);
+    }
+    return mapped;
+  });
+  const createdEdgeIds = entry.createdEdgeIds.map((id) => {
+    const mapped = mapEdgeId(id);
+    if (mapped !== id) {
+      remappedEdgeSet.add(mapped);
+    }
+    return mapped;
+  });
+
+  const remapNodeRecord = (
+    record: Readonly<Record<string, CanvasNode>>,
+  ): Record<string, CanvasNode> => {
+    const out: Record<string, CanvasNode> = {};
+    for (const [key, node] of Object.entries(record)) {
+      const mappedKey = mapNodeId(key);
+      const remappedNode = remapNodeIdsWithTracking(node, nodeIdMap, remappedNodeSet);
+      if (mappedKey !== key) {
+        remappedNodeSet.add(mappedKey);
+      }
+      out[mappedKey] = remappedNode;
+    }
+    return out;
+  };
+
+  const remapEdgeRecord = (
+    record: Readonly<Record<string, CanvasEdge>>,
+  ): Record<string, CanvasEdge> => {
+    const out: Record<string, CanvasEdge> = {};
+    for (const [key, edge] of Object.entries(record)) {
+      const mappedKey = mapEdgeId(key);
+      const remappedEdge = remapEdgeIdsWithTracking(edge, nodeIdMap, edgeIdMap, remappedEdgeSet);
+      if (mappedKey !== key) {
+        remappedEdgeSet.add(mappedKey);
+      }
+      out[mappedKey] = remappedEdge;
+    }
+    return out;
+  };
+
+  return {
+    ...entry,
+    createdNodeIds,
+    createdEdgeIds,
+    createdNodesSnapshot: remapNodeRecord(entry.createdNodesSnapshot),
+    createdEdgesSnapshot: remapEdgeRecord(entry.createdEdgesSnapshot),
+    previousNodes: remapNodeRecord(entry.previousNodes),
+    afterNodes: remapNodeRecord(entry.afterNodes),
+    previousEdges: remapEdgeRecord(entry.previousEdges),
+    afterEdges: remapEdgeRecord(entry.afterEdges),
+    deletedNodes: entry.deletedNodes.map((n) =>
+      remapNodeIdsWithTracking(n, nodeIdMap, remappedNodeSet),
+    ),
+    deletedEdges: entry.deletedEdges.map((e) =>
+      remapEdgeIdsWithTracking(e, nodeIdMap, edgeIdMap, remappedEdgeSet),
+    ),
+    ...(remappedNodeSet.size > 0 ? { remappedNodeIds: Array.from(remappedNodeSet) } : {}),
+    ...(remappedEdgeSet.size > 0 ? { remappedEdgeIds: Array.from(remappedEdgeSet) } : {}),
+  };
+}
+
 /**
  * Atomically reverses a Brainstorm turn while strictly upholding the Tombstone Non-Resurrection
  * invariant:
- * 1. Soft-deletes nodes & edges created in the turn (skipping externally modified nodes when
- *    `skipExternallyModified` is enabled).
- * 2. Restores pre-existing modified nodes & edges to their pre-turn snapshots with bumped
- *    monotonic timestamps (skipping externally modified nodes).
- * 3. For every node & edge soft-deleted in the turn, allocates a **fresh UUID**, never
- *    resurrects the tombstoned ID, and remaps `parentId`, `sourceSelection.sourceNodeId`, and
- *    edge endpoints across both restored and surviving nodes/edges.
+ * 1. Computes the complete `skippedNodeSet` upfront across both `createdNodeIds` and `previousNodes`.
+ * 2. Soft-deletes non-skipped turn-created nodes, ALL active incident edges (including external edges),
+ *    and detaches any surviving children whose `parentId` pointed to deleted nodes.
+ * 3. Restores pre-existing modified nodes & edges (respecting `skipExternallyModified`).
+ * 4. Restores soft-deleted nodes & edges with FRESH UUIDs, validating `activeNodeIds`,
+ *    `sourceSelection`, and `wouldCreateCycle` DAG acyclicity.
  * Returns a `redoEntry` ready for lossless `redoBrainstormTurn()`.
  */
 export function undoBrainstormTurn(
@@ -1421,6 +1845,9 @@ export function undoBrainstormTurn(
   const generateId = options.generateId ?? defaultGenerateId;
   const skipExternallyModified = options.skipExternallyModified ?? true;
   const ts = now();
+
+  const remappedNodeSet = new Set<string>(entry.remappedNodeIds ?? []);
+  const remappedEdgeSet = new Set<string>(entry.remappedEdgeIds ?? []);
 
   const nextNodes = state.nodes.map(cloneNode);
   const nextEdges = state.edges.map(cloneEdge);
@@ -1441,10 +1868,59 @@ export function undoBrainstormTurn(
 
   const skippedModifiedNodeIds: string[] = [];
   const skippedNodeSet = new Set<string>();
+  const markSkippedNode = (nodeId: string): void => {
+    if (!skippedNodeSet.has(nodeId)) {
+      skippedNodeSet.add(nodeId);
+      skippedModifiedNodeIds.push(nodeId);
+    }
+  };
 
-  // 1. Soft-delete nodes created in this turn (unless externally modified after the turn).
+  // Upfront pass: compute complete skippedNodeSet across BOTH createdNodeIds AND previousNodes.
+  if (skipExternallyModified) {
+    for (const createdId of entry.createdNodeIds) {
+      const idx = nodeIdxById.get(createdId);
+      if (idx === undefined) {
+        continue;
+      }
+      const current = nextNodes[idx];
+      if (!current || current.deletedAt !== null) {
+        continue;
+      }
+      const expectedAfter = entry.createdNodesSnapshot[createdId];
+      if (
+        expectedAfter !== undefined &&
+        !remappedNodeSet.has(createdId) &&
+        current.updatedAt > expectedAfter.updatedAt
+      ) {
+        markSkippedNode(createdId);
+      }
+    }
+    for (const nodeId of Object.keys(entry.previousNodes)) {
+      const idx = nodeIdxById.get(nodeId);
+      if (idx === undefined) {
+        continue;
+      }
+      const current = nextNodes[idx];
+      if (!current || current.deletedAt !== null) {
+        continue;
+      }
+      const expectedAfter = entry.afterNodes[nodeId];
+      if (
+        expectedAfter !== undefined &&
+        !remappedNodeSet.has(nodeId) &&
+        current.updatedAt > expectedAfter.updatedAt
+      ) {
+        markSkippedNode(nodeId);
+      }
+    }
+  }
+
+  // 1. Soft-delete nodes created in this turn (unless skipped).
   const deletedCreatedNodeIds = new Set<string>();
   for (const createdId of entry.createdNodeIds) {
+    if (skippedNodeSet.has(createdId)) {
+      continue;
+    }
     const idx = nodeIdxById.get(createdId);
     if (idx === undefined) {
       continue;
@@ -1453,22 +1929,14 @@ export function undoBrainstormTurn(
     if (!current || current.deletedAt !== null) {
       continue;
     }
-    const expectedAfter = entry.createdNodesSnapshot[createdId];
-    if (
-      skipExternallyModified &&
-      expectedAfter !== undefined &&
-      current.updatedAt > expectedAfter.updatedAt
-    ) {
-      skippedModifiedNodeIds.push(createdId);
-      skippedNodeSet.add(createdId);
-      continue;
-    }
     const delTs = nextMonotonicTimestamp(ts, current.updatedAt);
     nextNodes[idx] = { ...current, deletedAt: delTs, updatedAt: delTs };
     deletedCreatedNodeIds.add(createdId);
   }
 
-  // Soft-delete edges created in this turn (unless attached to a skipped externally modified created node).
+  // 1b. Soft-delete edges created in this turn, tracking which ones were ACTUALLY soft-deleted.
+  const createdEdgeIdSet = new Set<string>(entry.createdEdgeIds);
+  const actuallyDeletedCreatedEdgeIds = new Set<string>();
   for (const createdEdgeId of entry.createdEdgeIds) {
     const idx = edgeIdxById.get(createdEdgeId);
     if (idx === undefined) {
@@ -1478,32 +1946,74 @@ export function undoBrainstormTurn(
     if (!current || current.deletedAt !== null) {
       continue;
     }
-    if (skippedNodeSet.has(current.targetNodeId) && current.kind === "branch") {
+    const srcIdx = nodeIdxById.get(current.sourceNodeId);
+    const srcNode = srcIdx !== undefined ? nextNodes[srcIdx] : undefined;
+    const srcAlive =
+      srcNode !== undefined &&
+      srcNode.deletedAt === null &&
+      !deletedCreatedNodeIds.has(current.sourceNodeId);
+
+    // Keep an incoming branch edge onto a skipped node ONLY if its sourceNodeId stays alive.
+    if (current.kind === "branch" && skippedNodeSet.has(current.targetNodeId) && srcAlive) {
       continue;
     }
     const delTs = nextMonotonicTimestamp(ts, current.updatedAt);
     nextEdges[idx] = { ...current, deletedAt: delTs, updatedAt: delTs };
+    actuallyDeletedCreatedEdgeIds.add(createdEdgeId);
+  }
+
+  // 1c. Soft-delete ALL remaining active incident edges of any deleted created node (including external edges!).
+  if (deletedCreatedNodeIds.size > 0) {
+    for (let i = 0; i < nextEdges.length; i += 1) {
+      const edge = nextEdges[i];
+      if (
+        edge &&
+        edge.deletedAt === null &&
+        (deletedCreatedNodeIds.has(edge.sourceNodeId) ||
+          deletedCreatedNodeIds.has(edge.targetNodeId))
+      ) {
+        const delTs = nextMonotonicTimestamp(ts, edge.updatedAt);
+        nextEdges[i] = { ...edge, deletedAt: delTs, updatedAt: delTs };
+        if (createdEdgeIdSet.has(edge.id)) {
+          actuallyDeletedCreatedEdgeIds.add(edge.id);
+        }
+      }
+    }
+
+    // 1d. Detach any surviving active child node whose parentId or sourceSelection pointed to a deleted node.
+    for (let i = 0; i < nextNodes.length; i += 1) {
+      const node = nextNodes[i];
+      if (!node || node.deletedAt !== null) {
+        continue;
+      }
+      const parentDeleted = node.parentId !== null && deletedCreatedNodeIds.has(node.parentId);
+      const selectionDeleted =
+        node.sourceSelection !== undefined &&
+        node.sourceSelection !== null &&
+        deletedCreatedNodeIds.has(node.sourceSelection.sourceNodeId);
+      if (parentDeleted || selectionDeleted) {
+        nextNodes[i] = {
+          ...node,
+          ...(parentDeleted ? { parentId: null } : {}),
+          ...(parentDeleted || selectionDeleted ? { sourceSelection: null } : {}),
+          updatedAt: nextMonotonicTimestamp(ts, node.updatedAt),
+        } as CanvasNode;
+      }
+    }
   }
 
   // 2. Restore modified pre-existing nodes & edges to pre-turn snapshots.
   const restoredPreviousNodes: Record<string, CanvasNode> = {};
   for (const [nodeId, prevSnapshot] of Object.entries(entry.previousNodes)) {
+    if (skippedNodeSet.has(nodeId)) {
+      continue;
+    }
     const idx = nodeIdxById.get(nodeId);
     if (idx === undefined) {
       continue;
     }
     const current = nextNodes[idx];
     if (!current || current.deletedAt !== null) {
-      continue;
-    }
-    const expectedAfter = entry.afterNodes[nodeId];
-    if (
-      skipExternallyModified &&
-      expectedAfter !== undefined &&
-      current.updatedAt > expectedAfter.updatedAt
-    ) {
-      skippedModifiedNodeIds.push(nodeId);
-      skippedNodeSet.add(nodeId);
       continue;
     }
     const restored: CanvasNode = {
@@ -1524,6 +2034,15 @@ export function undoBrainstormTurn(
     if (!current || current.deletedAt !== null) {
       continue;
     }
+    const expectedAfterEdge = entry.afterEdges[edgeId];
+    if (
+      skipExternallyModified &&
+      expectedAfterEdge !== undefined &&
+      !remappedEdgeSet.has(edgeId) &&
+      current.updatedAt > expectedAfterEdge.updatedAt
+    ) {
+      continue;
+    }
     const restored: CanvasEdge = {
       ...cloneEdge(prevEdge),
       updatedAt: nextMonotonicTimestamp(ts, current.updatedAt),
@@ -1538,7 +2057,7 @@ export function undoBrainstormTurn(
     restoredNodeIdMap[oldNode.id] = generateId("node");
   }
 
-  const restoredDeletedNodes: CanvasNode[] = [];
+  const restoredDeletedNodeIds = new Set<string>();
   for (const oldNode of entry.deletedNodes) {
     const freshId = restoredNodeIdMap[oldNode.id];
     if (!freshId) {
@@ -1571,7 +2090,7 @@ export function undoBrainstormTurn(
 
     nextNodes.push(restoredNode);
     nodeIdxById.set(restoredNode.id, nextNodes.length - 1);
-    restoredDeletedNodes.push(cloneNode(restoredNode));
+    restoredDeletedNodeIds.add(restoredNode.id);
   }
 
   // Remap parentId / sourceSelection on all surviving active nodes pointing to any tombstoned oldId.
@@ -1613,7 +2132,7 @@ export function undoBrainstormTurn(
     }
   }
 
-  // Build active node ID lookup for validating restored edges.
+  // Build active node ID lookup and verify ZERO dangling parentId or invalid sourceSelection.
   const activeNodeIds = new Set<string>();
   for (const node of nextNodes) {
     if (node.deletedAt === null) {
@@ -1621,7 +2140,33 @@ export function undoBrainstormTurn(
     }
   }
 
-  // Restore deleted edges using FRESH UUIDs and remapped node endpoints.
+  for (let i = 0; i < nextNodes.length; i += 1) {
+    const node = nextNodes[i];
+    if (!node || node.deletedAt !== null) {
+      continue;
+    }
+    const deadParent = node.parentId !== null && !activeNodeIds.has(node.parentId);
+    const nextParentId = deadParent ? null : node.parentId;
+    const badSelection =
+      node.sourceSelection !== undefined &&
+      node.sourceSelection !== null &&
+      (!activeNodeIds.has(node.sourceSelection.sourceNodeId) ||
+        node.sourceSelection.sourceNodeId !== nextParentId);
+    if (deadParent || badSelection) {
+      const fixed: CanvasNode = {
+        ...node,
+        parentId: nextParentId,
+        ...(badSelection ? { sourceSelection: null } : {}),
+        updatedAt: nextMonotonicTimestamp(ts, node.updatedAt),
+      } as CanvasNode;
+      nextNodes[i] = fixed;
+      if (Object.hasOwn(restoredPreviousNodes, fixed.id)) {
+        restoredPreviousNodes[fixed.id] = cloneNode(fixed);
+      }
+    }
+  }
+
+  // Restore deleted edges using FRESH UUIDs, enforcing skipped-node protection, dedup, and DAG acyclicity.
   const restoredEdgeIdMap: Record<string, string> = {};
   const restoredDeletedEdges: CanvasEdge[] = [];
   for (const oldEdge of entry.deletedEdges) {
@@ -1634,6 +2179,42 @@ export function undoBrainstormTurn(
     if (!activeNodeIds.has(mappedSrc) || !activeNodeIds.has(mappedTgt) || mappedSrc === mappedTgt) {
       continue;
     }
+    if (hasActiveDuplicateEdge(nextEdges, mappedSrc, mappedTgt, oldEdge.kind)) {
+      continue;
+    }
+    if (oldEdge.kind === "branch") {
+      // Never restore an old conflicting incoming branch edge onto a skipped externally modified node
+      // or onto a node that already has an active incoming branch edge.
+      if (skippedNodeSet.has(mappedTgt) || hasActiveIncomingBranchEdge(nextEdges, mappedTgt)) {
+        continue;
+      }
+      // Enforce DAG acyclicity before restoring any branch edge.
+      if (wouldCreateCycle(nextEdges, mappedSrc, mappedTgt)) {
+        const tgtIdx = nodeIdxById.get(mappedTgt);
+        const tgtNode = tgtIdx !== undefined ? nextNodes[tgtIdx] : undefined;
+        if (
+          tgtIdx !== undefined &&
+          tgtNode &&
+          tgtNode.deletedAt === null &&
+          tgtNode.parentId === mappedSrc
+        ) {
+          const detached: CanvasNode = {
+            ...tgtNode,
+            parentId: null,
+            ...(tgtNode.sourceSelection !== undefined && tgtNode.sourceSelection !== null
+              ? { sourceSelection: null }
+              : {}),
+            updatedAt: nextMonotonicTimestamp(ts, tgtNode.updatedAt),
+          } as CanvasNode;
+          nextNodes[tgtIdx] = detached;
+          if (Object.hasOwn(restoredPreviousNodes, detached.id)) {
+            restoredPreviousNodes[detached.id] = cloneNode(detached);
+          }
+        }
+        continue;
+      }
+    }
+
     const freshEdgeId = generateId("edge");
     restoredEdgeIdMap[oldEdge.id] = freshEdgeId;
     const restoredEdge: CanvasEdge = {
@@ -1648,8 +2229,36 @@ export function undoBrainstormTurn(
     restoredDeletedEdges.push(cloneEdge(restoredEdge));
   }
 
-  // Build a redo entry carrying the freshly allocated IDs so redoBrainstormTurn is 100% lossless!
+  // Capture final state of restored deleted nodes (after parent/cycle validation).
+  const restoredDeletedNodes: CanvasNode[] = [];
+  for (const freshId of restoredDeletedNodeIds) {
+    const idx = nodeIdxById.get(freshId);
+    const node = idx !== undefined ? nextNodes[idx] : undefined;
+    if (node) {
+      restoredDeletedNodes.push(cloneNode(node));
+    }
+  }
+
+  // Build a redo entry carrying ONLY actually soft-deleted created edges & fresh restored IDs!
   const redoCreatedNodeIds = entry.createdNodeIds.filter((id) => deletedCreatedNodeIds.has(id));
+  const redoCreatedEdgeIds = entry.createdEdgeIds.filter((id) =>
+    actuallyDeletedCreatedEdgeIds.has(id),
+  );
+  const redoCreatedNodesSnapshot: Record<string, CanvasNode> = {};
+  for (const id of redoCreatedNodeIds) {
+    const snap = entry.createdNodesSnapshot[id];
+    if (snap) {
+      redoCreatedNodesSnapshot[id] = cloneNode(snap);
+    }
+  }
+  const redoCreatedEdgesSnapshot: Record<string, CanvasEdge> = {};
+  for (const id of redoCreatedEdgeIds) {
+    const snap = entry.createdEdgesSnapshot[id];
+    if (snap) {
+      redoCreatedEdgesSnapshot[id] = cloneEdge(snap);
+    }
+  }
+
   const redoPreviousNodes: Record<string, CanvasNode> = {};
   const redoAfterNodes: Record<string, CanvasNode> = {};
   for (const [id, restoredPrev] of Object.entries(restoredPreviousNodes)) {
@@ -1670,8 +2279,14 @@ export function undoBrainstormTurn(
   }
 
   const redoEntry: BrainstormTurnUndoEntry = {
-    ...entry,
+    turnId: entry.turnId,
+    ...(entry.chatMessageId !== undefined ? { chatMessageId: entry.chatMessageId } : {}),
+    workspaceId: entry.workspaceId,
+    appliedAt: entry.appliedAt,
     createdNodeIds: redoCreatedNodeIds,
+    createdEdgeIds: redoCreatedEdgeIds,
+    createdNodesSnapshot: redoCreatedNodesSnapshot,
+    createdEdgesSnapshot: redoCreatedEdgesSnapshot,
     previousNodes: redoPreviousNodes,
     afterNodes: redoAfterNodes,
     previousEdges: redoPreviousEdges,
@@ -1698,8 +2313,10 @@ export function undoBrainstormTurn(
  * Re-applies an undone Brainstorm turn cleanly while preserving Tombstone Non-Resurrection:
  * - Re-creates previously undone created nodes & edges using **fresh UUIDs** and remaps all
  *   internal `parentId`, `sourceSelection.sourceNodeId`, and edge endpoints.
- * - Re-applies modified pre-existing node & edge updates (skipping externally modified nodes if enabled).
- * - Soft-deletes nodes & edges that were restored during undo.
+ * - Re-applies modified pre-existing node & edge updates (skipping externally modified items if enabled).
+ * - Soft-deletes non-skipped nodes & edges that were restored during undo, detaching surviving
+ *   children and preserving incoming branch edges of skipped nodes.
+ * - Deduplicates edges and enforces `activeNodeIds` and `wouldCreateCycle` DAG acyclicity.
  * Returns a fresh `undoEntry` supporting further `undoBrainstormTurn()` calls.
  */
 export function redoBrainstormTurn(
@@ -1711,6 +2328,9 @@ export function redoBrainstormTurn(
   const generateId = options.generateId ?? defaultGenerateId;
   const skipExternallyModified = options.skipExternallyModified ?? true;
   const ts = now();
+
+  const remappedNodeSet = new Set<string>(redoEntry.remappedNodeIds ?? []);
+  const remappedEdgeSet = new Set<string>(redoEntry.remappedEdgeIds ?? []);
 
   const nextNodes = state.nodes.map(cloneNode);
   const nextEdges = state.edges.map(cloneEdge);
@@ -1730,6 +2350,13 @@ export function redoBrainstormTurn(
   }
 
   const skippedModifiedNodeIds: string[] = [];
+  const skippedNodeSet = new Set<string>();
+  const markSkippedNode = (nodeId: string): void => {
+    if (!skippedNodeSet.has(nodeId)) {
+      skippedNodeSet.add(nodeId);
+      skippedModifiedNodeIds.push(nodeId);
+    }
+  };
 
   // 1. Re-create turn's created nodes using FRESH UUIDs (never resurrect tombstoned IDs).
   const redoNodeIdMap: Record<string, string> = {};
@@ -1793,9 +2420,10 @@ export function redoBrainstormTurn(
     if (
       skipExternallyModified &&
       expectedBefore !== undefined &&
+      !remappedNodeSet.has(nodeId) &&
       current.updatedAt > expectedBefore.updatedAt
     ) {
-      skippedModifiedNodeIds.push(nodeId);
+      markSkippedNode(nodeId);
       continue;
     }
     nextPreviousNodes[nodeId] = cloneNode(current);
@@ -1803,9 +2431,21 @@ export function redoBrainstormTurn(
       afterSnap.parentId !== null && Object.hasOwn(redoNodeIdMap, afterSnap.parentId)
         ? (redoNodeIdMap[afterSnap.parentId] ?? afterSnap.parentId)
         : afterSnap.parentId;
+    const mappedSelection =
+      afterSnap.sourceSelection !== undefined &&
+      afterSnap.sourceSelection !== null &&
+      Object.hasOwn(redoNodeIdMap, afterSnap.sourceSelection.sourceNodeId)
+        ? {
+            ...afterSnap.sourceSelection,
+            sourceNodeId:
+              redoNodeIdMap[afterSnap.sourceSelection.sourceNodeId] ??
+              afterSnap.sourceSelection.sourceNodeId,
+          }
+        : afterSnap.sourceSelection;
     const reapplied: CanvasNode = {
       ...cloneNode(afterSnap),
       parentId: mappedParent,
+      ...(mappedSelection !== undefined ? { sourceSelection: mappedSelection } : {}),
       updatedAt: nextMonotonicTimestamp(ts, current.updatedAt),
     } as CanvasNode;
     nextNodes[idx] = reapplied;
@@ -1821,6 +2461,15 @@ export function redoBrainstormTurn(
     }
     const current = nextEdges[idx];
     if (!current || current.deletedAt !== null) {
+      continue;
+    }
+    const expectedBeforeEdge = redoEntry.previousEdges[edgeId];
+    if (
+      skipExternallyModified &&
+      expectedBeforeEdge !== undefined &&
+      !remappedEdgeSet.has(edgeId) &&
+      current.updatedAt > expectedBeforeEdge.updatedAt
+    ) {
       continue;
     }
     nextPreviousEdges[edgeId] = cloneEdge(current);
@@ -1844,14 +2493,57 @@ export function redoBrainstormTurn(
     if (!current || current.deletedAt !== null) {
       continue;
     }
-    if (skipExternallyModified && current.updatedAt > targetNode.updatedAt) {
-      skippedModifiedNodeIds.push(targetNode.id);
+    if (
+      skipExternallyModified &&
+      !remappedNodeSet.has(targetNode.id) &&
+      current.updatedAt > targetNode.updatedAt
+    ) {
+      markSkippedNode(targetNode.id);
       continue;
     }
     nextDeletedNodes.push(cloneNode(current));
     const delTs = nextMonotonicTimestamp(ts, current.updatedAt);
     nextNodes[idx] = { ...current, deletedAt: delTs, updatedAt: delTs };
     deletedNowNodeIds.add(targetNode.id);
+  }
+
+  // 3b. Detach surviving active child nodes pointing to any node re-deleted in Step 3.
+  if (deletedNowNodeIds.size > 0) {
+    for (let i = 0; i < nextNodes.length; i += 1) {
+      const node = nextNodes[i];
+      if (!node || node.deletedAt !== null) {
+        continue;
+      }
+      const parentDeleted = node.parentId !== null && deletedNowNodeIds.has(node.parentId);
+      const selectionDeleted =
+        node.sourceSelection !== undefined &&
+        node.sourceSelection !== null &&
+        deletedNowNodeIds.has(node.sourceSelection.sourceNodeId);
+      if (parentDeleted || selectionDeleted) {
+        const detached: CanvasNode = {
+          ...node,
+          ...(parentDeleted ? { parentId: null } : {}),
+          ...(parentDeleted || selectionDeleted ? { sourceSelection: null } : {}),
+          updatedAt: nextMonotonicTimestamp(ts, node.updatedAt),
+        } as CanvasNode;
+        nextNodes[i] = detached;
+        if (Object.hasOwn(nextCreatedNodesSnapshot, detached.id)) {
+          nextCreatedNodesSnapshot[detached.id] = cloneNode(detached);
+        }
+        if (Object.hasOwn(nextAfterNodes, detached.id)) {
+          nextAfterNodes[detached.id] = cloneNode(detached);
+        }
+      }
+    }
+  }
+
+  // 3c. Soft-delete edges incident to deletedNowNodeIds or in deletedEdgeTargets,
+  // preserving incoming branch edges of skipped nodes whose endpoints remain alive.
+  const activeNodeIds = new Set<string>();
+  for (const n of nextNodes) {
+    if (n.deletedAt === null) {
+      activeNodeIds.add(n.id);
+    }
   }
 
   const nextDeletedEdges: CanvasEdge[] = [];
@@ -1861,25 +2553,60 @@ export function redoBrainstormTurn(
     if (!edge || edge.deletedAt !== null) {
       continue;
     }
-    if (
-      deletedEdgeTargets.has(edge.id) ||
-      deletedNowNodeIds.has(edge.sourceNodeId) ||
-      deletedNowNodeIds.has(edge.targetNodeId)
-    ) {
+    const touchesDeletedNode =
+      deletedNowNodeIds.has(edge.sourceNodeId) || deletedNowNodeIds.has(edge.targetNodeId);
+    if (touchesDeletedNode) {
+      nextDeletedEdges.push(cloneEdge(edge));
+      const delTs = nextMonotonicTimestamp(ts, edge.updatedAt);
+      nextEdges[i] = { ...edge, deletedAt: delTs, updatedAt: delTs };
+      continue;
+    }
+    if (deletedEdgeTargets.has(edge.id)) {
+      const preserveSkippedIncomingBranch =
+        edge.kind === "branch" &&
+        skippedNodeSet.has(edge.targetNodeId) &&
+        activeNodeIds.has(edge.sourceNodeId) &&
+        activeNodeIds.has(edge.targetNodeId);
+      if (preserveSkippedIncomingBranch) {
+        continue;
+      }
       nextDeletedEdges.push(cloneEdge(edge));
       const delTs = nextMonotonicTimestamp(ts, edge.updatedAt);
       nextEdges[i] = { ...edge, deletedAt: delTs, updatedAt: delTs };
     }
   }
 
-  // 4. Re-create edges created in this turn using FRESH UUIDs and remapped endpoints.
-  const activeNodeIds = new Set<string>();
-  for (const n of nextNodes) {
-    if (n.deletedAt === null) {
-      activeNodeIds.add(n.id);
+  // 3d. Enforce active-parent & sourceSelection invariants on all active nodes.
+  for (let i = 0; i < nextNodes.length; i += 1) {
+    const node = nextNodes[i];
+    if (!node || node.deletedAt !== null) {
+      continue;
+    }
+    const deadParent = node.parentId !== null && !activeNodeIds.has(node.parentId);
+    const nextParentId = deadParent ? null : node.parentId;
+    const badSelection =
+      node.sourceSelection !== undefined &&
+      node.sourceSelection !== null &&
+      (!activeNodeIds.has(node.sourceSelection.sourceNodeId) ||
+        node.sourceSelection.sourceNodeId !== nextParentId);
+    if (deadParent || badSelection) {
+      const fixed: CanvasNode = {
+        ...node,
+        parentId: nextParentId,
+        ...(badSelection ? { sourceSelection: null } : {}),
+        updatedAt: nextMonotonicTimestamp(ts, node.updatedAt),
+      } as CanvasNode;
+      nextNodes[i] = fixed;
+      if (Object.hasOwn(nextCreatedNodesSnapshot, fixed.id)) {
+        nextCreatedNodesSnapshot[fixed.id] = cloneNode(fixed);
+      }
+      if (Object.hasOwn(nextAfterNodes, fixed.id)) {
+        nextAfterNodes[fixed.id] = cloneNode(fixed);
+      }
     }
   }
 
+  // 4. Re-create edges created in this turn using FRESH UUIDs, with dedup and DAG cycle check.
   const redoEdgeIdMap: Record<string, string> = {};
   const nextCreatedEdgeIds: string[] = [];
   const nextCreatedEdgesSnapshot: Record<string, CanvasEdge> = {};
@@ -1897,6 +2624,41 @@ export function redoBrainstormTurn(
     if (!activeNodeIds.has(mappedSrc) || !activeNodeIds.has(mappedTgt) || mappedSrc === mappedTgt) {
       continue;
     }
+    if (hasActiveDuplicateEdge(nextEdges, mappedSrc, mappedTgt, snap.kind)) {
+      continue;
+    }
+    if (snap.kind === "branch") {
+      if (skippedNodeSet.has(mappedTgt) || hasActiveIncomingBranchEdge(nextEdges, mappedTgt)) {
+        continue;
+      }
+      if (wouldCreateCycle(nextEdges, mappedSrc, mappedTgt)) {
+        const tgtIdx = nodeIdxById.get(mappedTgt);
+        const tgtNode = tgtIdx !== undefined ? nextNodes[tgtIdx] : undefined;
+        if (
+          tgtIdx !== undefined &&
+          tgtNode &&
+          tgtNode.deletedAt === null &&
+          tgtNode.parentId === mappedSrc
+        ) {
+          const detached: CanvasNode = {
+            ...tgtNode,
+            parentId: null,
+            ...(tgtNode.sourceSelection !== undefined && tgtNode.sourceSelection !== null
+              ? { sourceSelection: null }
+              : {}),
+            updatedAt: nextMonotonicTimestamp(ts, tgtNode.updatedAt),
+          } as CanvasNode;
+          nextNodes[tgtIdx] = detached;
+          if (Object.hasOwn(nextCreatedNodesSnapshot, detached.id)) {
+            nextCreatedNodesSnapshot[detached.id] = cloneNode(detached);
+          }
+          if (Object.hasOwn(nextAfterNodes, detached.id)) {
+            nextAfterNodes[detached.id] = cloneNode(detached);
+          }
+        }
+        continue;
+      }
+    }
     const freshEdgeId = generateId("edge");
     redoEdgeIdMap[oldEdgeId] = freshEdgeId;
     const recreatedEdge: CanvasEdge = {
@@ -1913,7 +2675,9 @@ export function redoBrainstormTurn(
   }
 
   const nextUndoEntry: BrainstormTurnUndoEntry = {
-    ...redoEntry,
+    turnId: redoEntry.turnId,
+    ...(redoEntry.chatMessageId !== undefined ? { chatMessageId: redoEntry.chatMessageId } : {}),
+    workspaceId: redoEntry.workspaceId,
     appliedAt: ts,
     createdNodeIds: nextCreatedNodeIds,
     createdEdgeIds: nextCreatedEdgeIds,
