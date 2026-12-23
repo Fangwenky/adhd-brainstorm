@@ -1013,4 +1013,199 @@ describe("autoLayout — stable-anchor incremental brainstorm layout engine", ()
       expect(deltaBad.movedNodeIds).toEqual([]);
     });
   });
+
+  describe("[v0.6.1 R2 P1-5 / P2-6] table calibration & fontScaleFactor-aware estimateNodeSize", () => {
+    it("[P1-5] estimates 4-8 row tables and multi-line column headers conservatively >= real DOM height", () => {
+      const table4Rows = createTableNode({
+        id: "tbl-4",
+        workspaceId: "ws-1",
+        title: "方案指标对比",
+        width: 480,
+        height: null,
+        table: {
+          columns: [
+            { id: "c1", label: "评估维度" },
+            { id: "c2", label: "方案 A" },
+            { id: "c3", label: "方案 B" },
+          ],
+          rows: Array.from({ length: 4 }, (_, i) => ({
+            id: `r-${i}`,
+            cells: { c1: `维度 ${i + 1}`, c2: "快速落地", c3: "长期扩展" },
+          })),
+        },
+      });
+      const table8Rows = createTableNode({
+        id: "tbl-8",
+        workspaceId: "ws-1",
+        title: "方案指标对比",
+        width: 480,
+        height: null,
+        table: {
+          columns: table4Rows.table.columns,
+          rows: Array.from({ length: 8 }, (_, i) => ({
+            id: `r-${i}`,
+            cells: { c1: `维度 ${i + 1}`, c2: "快速落地", c3: "长期扩展" },
+          })),
+        },
+      });
+      const tableMultiLineHeaders = createTableNode({
+        id: "tbl-multiline-hdr",
+        workspaceId: "ws-1",
+        title: "方案指标对比",
+        width: 480,
+        height: null,
+        table: {
+          columns: [
+            { id: "c1", label: "核心业务架构评估维度说明" },
+            { id: "c2", label: "方案 A（短期快速上线成本估算）" },
+            { id: "c3", label: "方案 B（长期多租户水平扩展收益）" },
+          ],
+          rows: table4Rows.table.rows,
+        },
+      });
+
+      const h4 = estimateNodeSize(table4Rows).height;
+      const h8 = estimateNodeSize(table8Rows).height;
+      const hMultiHdr = estimateNodeSize(tableMultiLineHeaders).height;
+
+      // 4-row table DOM budget: baseChrome(56) + title(32) + header(36) + 4*row(36) = 268px
+      expect(h4).toBeGreaterThanOrEqual(268);
+      // 8-row table DOM budget: 56 + 32 + 36 + 8*36 = 412px
+      expect(h8).toBeGreaterThanOrEqual(412);
+      expect(h8 - h4).toBeGreaterThanOrEqual(4 * 36);
+      // Multi-line wrapped column headers must expand headerRowH strictly beyond single-line header
+      expect(hMultiHdr).toBeGreaterThanOrEqual(h4 + 19);
+    });
+
+    it("[P2-6] scales note, table, and timeline heights conservatively when fontScaleFactor > 1", () => {
+      const compactNote = makeNode("compact-note", {
+        width: 268,
+        height: null,
+        title: "高密度精简笔记卡片",
+        content: [
+          "这是一段在 268px 宽度下会随大字号显著换行的中文正文内容。",
+          "需要确保 large 和 xlarge 字体倍率不会低估实际渲染高度。",
+          "同时验证自动整理布局在更大字号下仍保留安全间距。",
+        ].join("\n"),
+      });
+      const kpNote = makeNode("kp-note", {
+        width: 268,
+        height: null,
+        title: "核心架构权衡",
+        content: "",
+        aiMeta: {
+          providerId: "demo",
+          model: "demo",
+          status: "completed",
+          timestampLabel: "",
+          keyPoints: [
+            "优先保证离线优先读写与本地低延迟响应",
+            "通过局部增量重排避免全局视口抖动",
+            "在超大字号下为卡片留出充足垂直余量",
+          ],
+          keyPointsSource: "stream",
+        },
+      });
+      const tbl = createTableNode({
+        id: "tbl-scale",
+        workspaceId: "ws-1",
+        title: "字号缩放表格",
+        width: 480,
+        height: null,
+        table: {
+          columns: [
+            { id: "c1", label: "指标名称" },
+            { id: "c2", label: "目标基线" },
+          ],
+          rows: Array.from({ length: 5 }, (_, i) => ({
+            id: `r-${i}`,
+            cells: { c1: `指标 ${i + 1}`, c2: "达标且保留冗余余量" },
+          })),
+        },
+      });
+      const tl = createTimelineTaskNode({
+        id: "tl-scale",
+        workspaceId: "ws-1",
+        title: "字号缩放时间线",
+        width: 480,
+        height: null,
+        timeline: {
+          lane: "字号缩放时间线",
+          description: "记录关键里程碑和上线检查项",
+          items: Array.from({ length: 5 }, (_, i) =>
+            createTimelineTaskItem({
+              id: `it-${i}`,
+              title: `阶段任务与验收检查 ${i + 1}`,
+              status: "todo",
+              priority: "medium",
+              startRatio: i * 0.15,
+              endRatio: Math.min(1, i * 0.15 + 0.2),
+            }),
+          ),
+        },
+      });
+
+      const noteStd = estimateNodeSize(compactNote, { fontScaleFactor: 1 }).height;
+      const noteLarge = estimateNodeSize(compactNote, { fontScaleFactor: 1.125 }).height;
+      const noteXLarge = estimateNodeSize(compactNote, { fontScaleFactor: 1.25 }).height;
+      expect(noteLarge).toBeGreaterThan(noteStd);
+      expect(noteXLarge).toBeGreaterThan(noteLarge);
+
+      expect(estimateNodeSize(kpNote, { fontScaleFactor: 1.25 }).height).toBeGreaterThan(
+        estimateNodeSize(kpNote, { fontScaleFactor: 1 }).height,
+      );
+      expect(estimateNodeSize(tbl, { fontScaleFactor: 1.25 }).height).toBeGreaterThan(
+        estimateNodeSize(tbl, { fontScaleFactor: 1 }).height,
+      );
+      expect(estimateNodeSize(tl, { fontScaleFactor: 1.25 }).height).toBeGreaterThan(
+        estimateNodeSize(tl, { fontScaleFactor: 1 }).height,
+      );
+
+      // organizeWorkspaceLayout propagates fontScaleFactor when resolving node sizes
+      const sibA = makeNode("sib-a", {
+        x: 0,
+        y: 0,
+        width: 268,
+        height: null,
+        title: compactNote.title,
+        content: compactNote.content,
+        isRoot: true,
+        createdAt: 1,
+      });
+      const sibB = makeNode("sib-b", {
+        x: 0,
+        y: 10,
+        width: 268,
+        height: null,
+        title: compactNote.title,
+        content: compactNote.content,
+        parentId: "sib-a",
+        createdAt: 2,
+      });
+      const sibC = makeNode("sib-c", {
+        x: 0,
+        y: 20,
+        width: 268,
+        height: null,
+        title: compactNote.title,
+        content: compactNote.content,
+        parentId: "sib-a",
+        createdAt: 3,
+      });
+      const organized = organizeWorkspaceLayout({
+        nodes: [sibA, sibB, sibC],
+        edges: [makeBranch("e1", "sib-a", "sib-b"), makeBranch("e2", "sib-a", "sib-c")],
+        fontScaleFactor: 1.25,
+      });
+      const posB = organized.positions.get("sib-b");
+      const posC = organized.positions.get("sib-c");
+      expect(posB).toBeDefined();
+      expect(posC).toBeDefined();
+      if (posB && posC) {
+        expect(Math.abs(posC.y - posB.y)).toBeGreaterThanOrEqual(
+          noteXLarge + AUTO_LAYOUT_MIN_GAP_PX,
+        );
+      }
+    });
+  });
 });

@@ -12,6 +12,7 @@ export {
   AUTO_LAYOUT_MAX_VERTICAL_TRAVEL_PX,
   AUTO_LAYOUT_MIN_GAP_PX,
   computeRectAxisGap,
+  type EstimateNodeSizeOptions,
   estimateNodeSize,
   type LayoutDeltaResult,
   type LayoutPoint,

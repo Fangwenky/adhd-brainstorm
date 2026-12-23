@@ -68,6 +68,7 @@ export interface BrainstormControllerOptions {
   /** Commits an incremental or terminal in-memory graph snapshot exclusively to `workspaceId`. */
   readonly applyWorkspaceGraph: (workspaceId: string, next: WorkspaceGraphData) => void;
   readonly getNodeSizes?: (workspaceId: string) => ReadonlyMap<string, NodeSizeInput> | undefined;
+  readonly getFontScaleFactor?: () => number;
   readonly getPinnedNodeIds?: (workspaceId: string) => ReadonlySet<string> | undefined;
   /** Live busy node IDs (currently dragged or edited by user) that AI must NEVER mutate/delete. */
   readonly getBusyNodeIds?: (workspaceId: string) => ReadonlySet<string>;
@@ -593,6 +594,7 @@ export class BrainstormController {
   private readonly getNodeSizes?: (
     workspaceId: string,
   ) => ReadonlyMap<string, NodeSizeInput> | undefined;
+  private readonly getFontScaleFactor?: () => number;
   private readonly getPinnedNodeIds?: (workspaceId: string) => ReadonlySet<string> | undefined;
   private readonly getBusyNodeIds?: (workspaceId: string) => ReadonlySet<string>;
   private readonly getViewportAnchor?: (workspaceId: string) => LayoutPoint | null;
@@ -619,6 +621,7 @@ export class BrainstormController {
     this.getWorkspaceGraph = options.getWorkspaceGraph;
     this.applyWorkspaceGraph = options.applyWorkspaceGraph;
     this.getNodeSizes = options.getNodeSizes;
+    this.getFontScaleFactor = options.getFontScaleFactor;
     this.getPinnedNodeIds = options.getPinnedNodeIds;
     this.getBusyNodeIds = options.getBusyNodeIds;
     this.getViewportAnchor = options.getViewportAnchor;
@@ -1278,6 +1281,8 @@ export class BrainstormController {
         let nextNodes = step.state.nodes.map(cloneNode);
         const nextEdges = step.state.edges.map((e) => ({ ...e }));
 
+        const fontScaleFactor = this.getFontScaleFactor?.();
+        const estimateOpts = fontScaleFactor !== undefined ? { fontScaleFactor } : undefined;
         const rawNodeSizes = this.getNodeSizes?.(targetWorkspaceId);
         let nodeSizes: ReadonlyMap<string, NodeSizeInput> | undefined = rawNodeSizes;
         if (updatedInThisTurn.size > 0 || createdInThisTurn.size > 0) {
@@ -1293,7 +1298,7 @@ export class BrainstormController {
                 (node.height !== null && Number.isFinite(node.height) && node.height > 0
                   ? node.height
                   : 0);
-              const estimated = estimateNodeSize(node);
+              const estimated = estimateNodeSize(node, estimateOpts);
               mergedSizes.set(node.id, {
                 width: existingSize
                   ? Math.max(existingSize.width, estimated.width)
@@ -1320,7 +1325,7 @@ export class BrainstormController {
           const createdIdx = nextNodes.findIndex((n) => n.id === createdId);
           const createdNode = createdIdx >= 0 ? nextNodes[createdIdx] : undefined;
           if (createdNode) {
-            const createdEstimate = estimateNodeSize(createdNode);
+            const createdEstimate = estimateNodeSize(createdNode, estimateOpts);
             const placed = placeNewBrainstormNode({
               parentId: createdNode.parentId,
               newNodeKind: createdNode.kind,
@@ -1333,6 +1338,7 @@ export class BrainstormController {
               nodeSizes,
               pinnedNodeIds: effectivePinned,
               viewportAnchor: this.getViewportAnchor?.(targetWorkspaceId) ?? null,
+              ...(fontScaleFactor !== undefined ? { fontScaleFactor } : {}),
             });
             nextNodes[createdIdx] = {
               ...createdNode,
@@ -1356,6 +1362,7 @@ export class BrainstormController {
             nodeSizes,
             pinnedNodeIds: basePinned,
             busyNodeIds: liveBusyIds,
+            ...(fontScaleFactor !== undefined ? { fontScaleFactor } : {}),
           });
           if (delta.movedNodeIds.length > 0) {
             const moveTs = this.now();
@@ -1393,6 +1400,7 @@ export class BrainstormController {
               edges: nextEdges,
               nodeSizes,
               pinnedNodeIds: effectivePinned,
+              ...(fontScaleFactor !== undefined ? { fontScaleFactor } : {}),
             });
             if (delta.movedNodeIds.length > 0) {
               const moveTs = this.now();
@@ -1430,6 +1438,7 @@ export class BrainstormController {
             respectPinned: true,
             scope: req?.scope ?? op.scope ?? "workspace",
             ...(req?.rootNodeId !== undefined ? { rootNodeId: req.rootNodeId } : {}),
+            ...(fontScaleFactor !== undefined ? { fontScaleFactor } : {}),
           });
           if (delta.movedNodeIds.length > 0) {
             const moveTs = this.now();

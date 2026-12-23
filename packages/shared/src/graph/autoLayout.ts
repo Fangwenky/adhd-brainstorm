@@ -44,6 +44,10 @@ export interface NodeSizeInput {
 
 export type LayoutSize = NodeSizeInput;
 
+export interface EstimateNodeSizeOptions {
+  readonly fontScaleFactor?: number;
+}
+
 export interface RelaxAfterNodeResizeOptions {
   readonly updatedNodeIds: readonly string[];
   readonly nodes: readonly CanvasNode[];
@@ -52,6 +56,7 @@ export interface RelaxAfterNodeResizeOptions {
   readonly pinnedNodeIds?: ReadonlySet<string>;
   readonly busyNodeIds?: ReadonlySet<string>;
   readonly minGap?: number;
+  readonly fontScaleFactor?: number;
 }
 
 export interface LayoutRect {
@@ -75,6 +80,7 @@ export interface PlaceNewBrainstormNodeOptions {
   readonly minGap?: number;
   readonly groupGap?: number;
   readonly maxVerticalTravel?: number;
+  readonly fontScaleFactor?: number;
 }
 
 export interface LayoutReparentedSubtreeOptions {
@@ -89,6 +95,7 @@ export interface LayoutReparentedSubtreeOptions {
   readonly groupGap?: number;
   readonly maxRelaxIterations?: number;
   readonly maxVerticalTravel?: number;
+  readonly fontScaleFactor?: number;
 }
 
 export interface LayoutDeltaResult {
@@ -109,6 +116,7 @@ export interface OrganizeWorkspaceLayoutOptions {
   readonly columnGap?: number;
   readonly siblingGap?: number;
   readonly groupGap?: number;
+  readonly fontScaleFactor?: number;
 }
 
 function finiteOr(value: number | undefined | null, fallback: number): number {
@@ -182,11 +190,15 @@ function estimateWrappedLines(text: string, innerWidthPx: number, fontSizePx: nu
 /**
  * Estimates a realistic conservative upper bound on a card's rendered `(width, height)` in px
  * based on its `kind`, `width`, `title`, `content`, `aiMeta.keyPoints`, `table`, or `timeline`
- * payloads (accounting for CJK character wrapping inside the card width).
+ * payloads (accounting for CJK character wrapping inside the card width and active `fontScaleFactor`).
  */
-export function estimateNodeSize(node: CanvasNode): NodeSizeInput {
+export function estimateNodeSize(
+  node: CanvasNode,
+  options?: EstimateNodeSizeOptions,
+): NodeSizeInput {
   const width = positiveFiniteOr(node.width, DEFAULT_CARD_WIDTHS[node.kind]);
   const floorHeight = AUTO_LAYOUT_CONSERVATIVE_HEIGHTS[node.kind];
+  const scale = positiveFiniteOr(options?.fontScaleFactor, 1);
 
   if (isNoteLikeKind(node.kind)) {
     const nodeHasAi = hasAiAnswer(node);
@@ -204,53 +216,61 @@ export function estimateNodeSize(node: CanvasNode): NodeSizeInput {
     if (keyPoints.length > 0) {
       // Compact v0.6.1 card: .card--note .card__full (24px v-pad) + drag-bar/border cushion (10px)
       const baseChromeH = 34;
-      const metaH = nodeHasAi ? 20 : 0;
-      const titleInnerW = Math.max(80, width - 32 - (node.isRoot ? 14 : 0));
+      const metaH = nodeHasAi ? Math.ceil(20 * scale) : 0;
+      const titleInnerW = Math.max(80, width - 50 - (node.isRoot ? 14 : 0));
       const titleLines = Math.max(
         1,
-        estimateWrappedLines(node.title || "自由笔记", titleInnerW, 17),
+        estimateWrappedLines(node.title || "自由笔记", titleInnerW, 17 * scale),
       );
-      const titleH = titleLines * 24;
+      const titleH = titleLines * (24 * scale);
       const dividerH = 15;
-      const kpInnerW = Math.max(80, width - 44);
+      const kpInnerW = Math.max(80, width - 50);
       let keyPointsH = 0;
       for (const kp of keyPoints) {
-        const lines = Math.max(1, estimateWrappedLines(kp, kpInnerW, 15));
-        keyPointsH += lines * 23;
+        const lines = Math.max(1, estimateWrappedLines(kp, kpInnerW, 15 * scale));
+        keyPointsH += lines * (23 * scale);
       }
-      keyPointsH += Math.max(0, keyPoints.length - 1) * 4;
+      keyPointsH += Math.max(0, keyPoints.length - 1) * (4 * scale);
       const estimated = Math.ceil(baseChromeH + metaH + titleH + dividerH + keyPointsH);
       return { width, height: Math.max(floorHeight, estimated) };
     }
 
     // Plain note browse face (title + capped markdown body)
     const baseChromeH = 30;
-    const metaH = nodeHasAi ? 20 : 0;
-    const innerW = Math.max(80, width - 34);
-    const titleLines = Math.max(1, estimateWrappedLines(node.title || "标题", innerW, 17));
-    const titleH = titleLines * 24 + 8;
+    const metaH = nodeHasAi ? Math.ceil(20 * scale) : 0;
+    const innerW = Math.max(80, width - 50);
+    const titleLines = Math.max(1, estimateWrappedLines(node.title || "标题", innerW, 17 * scale));
+    const titleH = titleLines * (24 * scale) + 8;
     const bodyLines = Math.min(
       MAX_CANVAS_NOTE_BROWSE_LINES,
-      estimateWrappedLines(node.content, innerW, 16),
+      estimateWrappedLines(node.content, innerW, 16 * scale),
     );
-    const bodyH = bodyLines * 25;
+    const bodyH = bodyLines * (27 * scale);
     const estimated = Math.ceil(baseChromeH + metaH + titleH + bodyH);
     return { width, height: Math.max(floorHeight, estimated) };
   }
 
   if (node.kind === "table") {
     const table = node.table;
-    const baseChromeH = 34;
+    // Account for .card__full v-pad + .table-card__meta row + drag/border chrome
+    const baseChromeH = 56;
     const titleLines = Math.max(
       1,
-      estimateWrappedLines(node.title || "未命名表格", Math.max(100, width - 56), 17),
+      estimateWrappedLines(node.title || "未命名表格", Math.max(100, width - 56), 17 * scale),
     );
-    const titleH = titleLines * 24 + 8;
-    const captionH = table?.caption?.trim() ? 20 : 0;
-    const headerRowH = 36;
+    const titleH = titleLines * (24 * scale) + 8;
+    const captionH = table?.caption?.trim() ? Math.ceil(20 * scale) : 0;
     const cols = table?.columns ?? [];
     const colCount = Math.max(1, cols.length);
-    const colInnerW = Math.max(48, (width - 36) / colCount - 16);
+    const colInnerW = Math.max(48, (width - 28) / colCount - 20);
+    let maxHeaderLines = 1;
+    for (const col of cols) {
+      const lines = Math.max(1, estimateWrappedLines(col.label, colInnerW, 13 * scale));
+      if (lines > maxHeaderLines) {
+        maxHeaderLines = lines;
+      }
+    }
+    const headerRowH = maxHeaderLines * (19 * scale) + 17;
     const rows = table?.rows ?? [];
     const visibleRows = rows.slice(0, MAX_CANVAS_TABLE_ROWS);
     let rowsH = 0;
@@ -258,14 +278,14 @@ export function estimateNodeSize(node: CanvasNode): NodeSizeInput {
       let maxCellLines = 1;
       for (const col of cols) {
         const cellVal = Object.hasOwn(row.cells, col.id) ? (row.cells[col.id] ?? "") : "";
-        const lines = Math.max(1, estimateWrappedLines(cellVal, colInnerW, 14));
+        const lines = Math.max(1, estimateWrappedLines(cellVal, colInnerW, 14 * scale));
         if (lines > maxCellLines) {
           maxCellLines = lines;
         }
       }
-      rowsH += maxCellLines * 21 + 14;
+      rowsH += maxCellLines * (21 * scale) + 15;
     }
-    const footerH = rows.length > MAX_CANVAS_TABLE_ROWS ? 26 : 0;
+    const footerH = rows.length > MAX_CANVAS_TABLE_ROWS ? Math.ceil(26 * scale) : 0;
     const estimated = Math.ceil(baseChromeH + titleH + captionH + headerRowH + rowsH + footerH);
     return { width, height: Math.max(floorHeight, estimated) };
   }
@@ -273,24 +293,25 @@ export function estimateNodeSize(node: CanvasNode): NodeSizeInput {
   // timeline_task
   const timeline = node.timeline;
   const baseChromeH = 34;
+  const innerW = Math.max(80, width - 50);
   const titleLines = Math.max(
     1,
-    estimateWrappedLines(node.title || "未命名时间线", Math.max(100, width - 56), 17),
+    estimateWrappedLines(node.title || "未命名时间线", Math.max(80, width - 56), 17 * scale),
   );
-  const titleH = titleLines * 24 + 8;
+  const titleH = titleLines * (24 * scale) + 8;
   const descH = timeline?.description?.trim()
-    ? estimateWrappedLines(timeline.description, Math.max(100, width - 36), 14) * 20 + 6
+    ? estimateWrappedLines(timeline.description, innerW, 14 * scale) * (20 * scale) + 6
     : 0;
-  const axisH = 26;
+  const axisH = Math.ceil(26 * scale);
   const items = timeline?.items ?? [];
   const visibleItems = items.slice(0, MAX_CANVAS_TIMELINE_ITEMS);
-  const labelInnerW = Math.max(80, width * 0.42);
+  const labelInnerW = Math.max(80, Math.min(innerW, width * 0.42));
   let itemsH = 0;
   for (const item of visibleItems) {
-    const lines = Math.max(1, estimateWrappedLines(item.title, labelInnerW, 14));
-    itemsH += lines * 21 + 12;
+    const lines = Math.max(1, estimateWrappedLines(item.title, labelInnerW, 14 * scale));
+    itemsH += lines * (21 * scale) + 12;
   }
-  const footerH = items.length > MAX_CANVAS_TIMELINE_ITEMS ? 26 : 0;
+  const footerH = items.length > MAX_CANVAS_TIMELINE_ITEMS ? Math.ceil(26 * scale) : 0;
   const estimated = Math.ceil(baseChromeH + titleH + descH + axisH + itemsH + footerH);
   return { width, height: Math.max(floorHeight, estimated) };
 }
@@ -304,7 +325,7 @@ export function estimateNodeSize(node: CanvasNode): NodeSizeInput {
 export function resolveLayoutNodeSize(
   node: CanvasNode,
   nodeSizes?: ReadonlyMap<string, NodeSizeInput>,
-  options?: { readonly conservativeUpperBound?: boolean },
+  options?: { readonly conservativeUpperBound?: boolean; readonly fontScaleFactor?: number },
 ): NodeSizeInput {
   const override = nodeSizes?.get(node.id);
   const defaultWidth = DEFAULT_CARD_WIDTHS[node.kind];
@@ -313,14 +334,18 @@ export function resolveLayoutNodeSize(
     override?.height,
     positiveFiniteOr(node.height, 0),
   );
+  const estimateOpts =
+    options?.fontScaleFactor !== undefined
+      ? { fontScaleFactor: options.fontScaleFactor }
+      : undefined;
   if (measuredOrPersistedHeight > 0) {
     if (options?.conservativeUpperBound) {
-      const estimated = estimateNodeSize(node);
+      const estimated = estimateNodeSize(node, estimateOpts);
       return { width, height: Math.max(measuredOrPersistedHeight, estimated.height) };
     }
     return { width, height: measuredOrPersistedHeight };
   }
-  const estimated = estimateNodeSize(node);
+  const estimated = estimateNodeSize(node, estimateOpts);
   return { width, height: estimated.height };
 }
 
@@ -355,8 +380,10 @@ function collectActiveNodeRects(
   nodes: readonly CanvasNode[],
   nodeSizes?: ReadonlyMap<string, NodeSizeInput>,
   excludeIds?: ReadonlySet<string>,
+  fontScaleFactor?: number,
 ): LayoutRect[] {
   const rects: LayoutRect[] = [];
+  const sizeOpts = fontScaleFactor !== undefined ? { fontScaleFactor } : undefined;
   for (const node of nodes) {
     if (node.deletedAt !== null) {
       continue;
@@ -364,7 +391,7 @@ function collectActiveNodeRects(
     if (excludeIds?.has(node.id)) {
       continue;
     }
-    const size = resolveLayoutNodeSize(node, nodeSizes);
+    const size = resolveLayoutNodeSize(node, nodeSizes, sizeOpts);
     rects.push({
       id: node.id,
       x: finiteOr(node.x, 0),
@@ -564,13 +591,20 @@ export function placeNewBrainstormNode(options: PlaceNewBrainstormNodeOptions): 
     finiteOr(options.maxVerticalTravel, AUTO_LAYOUT_MAX_VERTICAL_TRAVEL_PX),
   );
 
-  const obstacles = collectActiveNodeRects(options.nodes, options.nodeSizes);
+  const obstacles = collectActiveNodeRects(
+    options.nodes,
+    options.nodeSizes,
+    undefined,
+    options.fontScaleFactor,
+  );
 
   // Parented branch placement
   if (options.parentId !== null) {
     const parent = options.nodes.find((n) => n.id === options.parentId && n.deletedAt === null);
     if (parent) {
-      const parentSize = resolveLayoutNodeSize(parent, options.nodeSizes);
+      const parentSize = resolveLayoutNodeSize(parent, options.nodeSizes, {
+        fontScaleFactor: options.fontScaleFactor,
+      });
       const parentX = finiteOr(parent.x, 0);
       const parentY = finiteOr(parent.y, 0);
       const parentCenterY = parentY + parentSize.height / 2;
@@ -944,7 +978,11 @@ export function layoutReparentedSubtree(
 
   const rootOrigX = finiteOr(rootNode.x, 0);
   const rootOrigY = finiteOr(rootNode.y, 0);
-  const rootSize = resolveLayoutNodeSize(rootNode, options.nodeSizes);
+  const sizeOpts =
+    options.fontScaleFactor !== undefined
+      ? { fontScaleFactor: options.fontScaleFactor }
+      : undefined;
+  const rootSize = resolveLayoutNodeSize(rootNode, options.nodeSizes, sizeOpts);
 
   const members: SubtreeMemberRel[] = [];
   let relMinX = Infinity;
@@ -954,7 +992,7 @@ export function layoutReparentedSubtree(
     if (!node) {
       continue;
     }
-    const size = resolveLayoutNodeSize(node, options.nodeSizes);
+    const size = resolveLayoutNodeSize(node, options.nodeSizes, sizeOpts);
     const ox = finiteOr(node.x, 0);
     const oy = finiteOr(node.y, 0);
     const relX = ox - rootOrigX;
@@ -972,14 +1010,19 @@ export function layoutReparentedSubtree(
     });
   }
 
-  const stationaryObstacles = collectActiveNodeRects(options.nodes, options.nodeSizes, movableSet);
+  const stationaryObstacles = collectActiveNodeRects(
+    options.nodes,
+    options.nodeSizes,
+    movableSet,
+    options.fontScaleFactor,
+  );
 
   let desiredRootAnchor: LayoutPoint;
   let preferDirection: 1 | -1 = 1;
   let allowUpward = true;
 
   if (newParent) {
-    const parentSize = resolveLayoutNodeSize(newParent, options.nodeSizes);
+    const parentSize = resolveLayoutNodeSize(newParent, options.nodeSizes, sizeOpts);
     const parentX = finiteOr(newParent.x, 0);
     const parentY = finiteOr(newParent.y, 0);
     const parentCenterY = parentY + parentSize.height / 2;
@@ -1193,10 +1236,14 @@ export function organizeWorkspaceLayout(
   }
 
   // Stationary rects: all active nodes NOT being organized + all pinned nodes inside target groups.
+  const sizeOpts =
+    options.fontScaleFactor !== undefined
+      ? { fontScaleFactor: options.fontScaleFactor }
+      : undefined;
   const placedRects: LayoutRect[] = [];
   for (const node of activeNodes) {
     if (!targetMemberIds.has(node.id) || pinned.has(node.id)) {
-      const size = resolveLayoutNodeSize(node, options.nodeSizes);
+      const size = resolveLayoutNodeSize(node, options.nodeSizes, sizeOpts);
       placedRects.push({
         id: node.id,
         x: finiteOr(node.x, 0),
@@ -1326,7 +1373,7 @@ export function organizeWorkspaceLayout(
 
     const buildTree = (id: string, depth: number): TreeLayoutNode => {
       const node = activeById.get(id) as CanvasNode;
-      const size = resolveLayoutNodeSize(node, options.nodeSizes);
+      const size = resolveLayoutNodeSize(node, options.nodeSizes, sizeOpts);
       colMaxWidth.set(depth, Math.max(colMaxWidth.get(depth) ?? 0, size.width));
       const childIds = childrenMap.get(id) ?? [];
       const children = childIds.map((cid) => buildTree(cid, depth + 1));
@@ -1542,6 +1589,9 @@ export function relaxAfterNodeResize(options: RelaxAfterNodeResizeOptions): Layo
     }
     const size = resolveLayoutNodeSize(node, options.nodeSizes, {
       conservativeUpperBound: isUpdated,
+      ...(options.fontScaleFactor !== undefined
+        ? { fontScaleFactor: options.fontScaleFactor }
+        : {}),
     });
     const immovable = isUpdated || pinnedSet.has(node.id) || busySet.has(node.id);
     items.push({
