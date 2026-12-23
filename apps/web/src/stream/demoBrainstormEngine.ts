@@ -3,6 +3,10 @@ import {
   BRAINSTORM_CHAT_MARKER,
   BRAINSTORM_END_OPS_MARKER,
   BRAINSTORM_OPS_MARKER,
+  BRAINSTORM_STEP_INTENT_MARKER,
+  BRAINSTORM_STEP_STATUS_CONTINUE_MARKER,
+  BRAINSTORM_STEP_STATUS_DONE_MARKER,
+  type BrainstormStepStatusSignal,
   type ContextMessage,
   clampUtf16Safe,
   type GraphOp,
@@ -27,18 +31,51 @@ interface ParsedAliasNode {
   readonly kind: string;
   readonly isRoot: boolean;
   readonly isReferenced: boolean;
+  readonly isLeaf: boolean;
+  readonly depth: number | null;
   readonly title: string;
 }
 
 interface DemoScriptPlan {
   readonly chatText: string;
   readonly ops: readonly GraphOp[];
+  readonly stepStatus?: BrainstormStepStatusSignal;
 }
 
 function extractTagContent(text: string, tagName: string): string {
-  const re = new RegExp(`<${tagName}>([\\s\\S]*?)<\\/${tagName}>`, "i");
+  const re = new RegExp(`<${tagName}(?:\\s[^>]*)?>([\\s\\S]*?)<\\/${tagName}>`, "i");
   const match = re.exec(text);
   return match?.[1]?.trim() ?? "";
+}
+
+function extractAliasesFromBracketSection(text: string, linePrefixPattern: RegExp): string[] {
+  const lines = text.split(/\r?\n/);
+  const targetLine = lines.find((line) => linePrefixPattern.test(line));
+  if (!targetLine) {
+    return [];
+  }
+  const openIdx = targetLine.indexOf("[");
+  const closeIdx = targetLine.lastIndexOf("]");
+  if (openIdx === -1 || closeIdx <= openIdx) {
+    return [];
+  }
+  const inside = targetLine.slice(openIdx + 1, closeIdx);
+  if (inside.length === 0) {
+    return [];
+  }
+  const aliases: string[] = [];
+  const seen = new Set<string>();
+  const aliasRe = /\b(N\d+)\b/g;
+  let m = aliasRe.exec(inside);
+  while (m !== null) {
+    const alias = m[1];
+    if (alias && !seen.has(alias)) {
+      seen.add(alias);
+      aliases.push(alias);
+    }
+    m = aliasRe.exec(inside);
+  }
+  return aliases;
 }
 
 function stripProtocolMarkers(text: string): string {
@@ -46,6 +83,8 @@ function stripProtocolMarkers(text: string): string {
     .replaceAll(BRAINSTORM_CHAT_MARKER, "")
     .replaceAll(BRAINSTORM_OPS_MARKER, "")
     .replaceAll(BRAINSTORM_END_OPS_MARKER, "")
+    .replaceAll(BRAINSTORM_STEP_INTENT_MARKER, "")
+    .replace(/<!--\s*STEP_STATUS\s*:\s*(?:continue|done)\s*-->/gi, "")
     .replace(/\s+/g, " ")
     .trim();
 }
@@ -86,12 +125,15 @@ function parseCanvasAliases(canvasState: string): ParsedAliasNode[] {
           : "note";
       const isRoot = metaParts.includes("root");
       const isReferenced = metaParts.includes("@ref");
+      const isLeaf = metaParts.includes("LEAF");
+      const depthPart = metaParts.find((p) => /^d\d+$/.test(p));
+      const depth = depthPart ? Number.parseInt(depthPart.slice(1), 10) : null;
       const rawTitle = (rest.split("::")[0] ?? rest).trim();
       const title = stripProtocolMarkers(rawTitle) || alias;
       const existingIdx = indexByAlias.get(alias);
       if (existingIdx === undefined) {
         indexByAlias.set(alias, results.length);
-        results.push({ alias, kind, isRoot, isReferenced, title });
+        results.push({ alias, kind, isRoot, isReferenced, isLeaf, depth, title });
       } else {
         const prev = results[existingIdx];
         if (prev) {
@@ -100,6 +142,8 @@ function parseCanvasAliases(canvasState: string): ParsedAliasNode[] {
             kind: prev.kind !== "note" ? prev.kind : kind,
             isRoot: prev.isRoot || isRoot,
             isReferenced: prev.isReferenced || isReferenced,
+            isLeaf: prev.isLeaf || isLeaf,
+            depth: prev.depth !== null ? prev.depth : depth,
             title: pickCleanerTitle(prev.title, title, alias),
           };
         }
@@ -133,6 +177,7 @@ export function buildDemoBrainstormScript(messages: readonly ContextMessage[]): 
   const rawContent = lastUser?.content ?? "";
   const canvasState = extractTagContent(rawContent, "canvas_state");
   const userMessage = extractTagContent(rawContent, "user_message") || rawContent.trim();
+  const stepObservation = extractTagContent(rawContent, "step_observation");
   const existingNodes = parseCanvasAliases(canvasState);
   const topic = deriveTopicLabel(userMessage);
 
@@ -248,6 +293,119 @@ export function buildDemoBrainstormScript(messages: readonly ContextMessage[]): 
   const wantsOrganize = /整理|重排|布局|对齐|organize|tidy|layout/.test(lower);
   const wantsReparent = /移动|归类|移到|挂到|reparent|move/.test(lower);
   const wantsTable = /表格|对比|比较|清单|table|compare/.test(lower);
+  const wantsMultiStepExpand =
+    stepObservation.length > 0 ||
+    /每个模块|全部模块|所有模块|全面展开|不断展开|逐层拆解|知识图谱|各扩|分别展开|继续展开|expand all|each module|knowledge graph/.test(
+      lower,
+    );
+
+  // Multi-step batch expansion mode: expands focused/directed 2-3 modules with rich dual-layer
+  // nodes (crisp keyPoints + 80-180 char structured Markdown content) and labeled cross_links.
+  if (wantsMultiStepExpand && existingNodes.length >= 2) {
+    const nodeByAlias = new Map(existingNodes.map((n) => [n.alias, n]));
+    const directiveAliases = extractAliasesFromBracketSection(
+      stepObservation,
+      /^\s*next_directive:/i,
+    );
+    const remainingObsAliases = extractAliasesFromBracketSection(
+      stepObservation,
+      /^\s*remaining_targets:/i,
+    );
+    const prevCreatedAliases = extractAliasesFromBracketSection(
+      stepObservation,
+      /^\s*created_nodes:/i,
+    );
+
+    const leafModules = existingNodes.filter((n) => !n.isRoot && n.isLeaf);
+    const batchAliases =
+      directiveAliases.length > 0
+        ? directiveAliases.filter((a) => nodeByAlias.has(a))
+        : leafModules.length > 0
+          ? leafModules.slice(0, 3).map((n) => n.alias)
+          : existingNodes
+              .filter((n) => !n.isRoot)
+              .slice(0, 3)
+              .map((n) => n.alias);
+
+    if (batchAliases.length > 0) {
+      const ops: GraphOp[] = [];
+      const firstChildTempIdByParent: string[] = [];
+      const crossLinkLabels = ["依赖", "对比", "反馈", "制约"];
+      let tempSeq = 0;
+
+      for (const parentAlias of batchAliases) {
+        const parent = nodeByAlias.get(parentAlias);
+        const rawTitle = parent?.title ?? parentAlias;
+        const cleanLabel = rawTitle.replace(/^\d{1,2}\s*[|｜.\-—:：、]\s*/, "").trim() || rawTitle;
+        const shortLabel =
+          cleanLabel.length <= 12 ? cleanLabel : clampUtf16Safe(cleanLabel, 12).trimEnd();
+
+        tempSeq += 1;
+        const t1 = `t_exp_${tempSeq}`;
+        firstChildTempIdByParent.push(t1);
+        ops.push({
+          op: "create_node",
+          tempId: t1,
+          parentId: parentAlias,
+          kind: "note",
+          title: `${shortLabel} · 核心机制`,
+          keyPoints: [
+            `界定${shortLabel}的输入边界与约束`,
+            `保证关键状态可观测与可回溯`,
+            `降低上下游模块间的隐式耦合`,
+          ],
+          content: `### 核心机制\n围绕「${cleanLabel}」建立显式输入输出契约与状态边界，确保每一步执行都有可验证的结构化结果；通过隔离高频变更逻辑并保留幂等重试能力，降低长链路执行时的漂移与失败风险。`,
+        });
+
+        tempSeq += 1;
+        const t2 = `t_exp_${tempSeq}`;
+        ops.push({
+          op: "create_node",
+          tempId: t2,
+          parentId: parentAlias,
+          kind: "note",
+          title: `${shortLabel} · 工程权衡`,
+          keyPoints: [`平衡响应延迟与结构化质量`, `异常场景触发有界降级与兜底`],
+          content: `### 关键取舍\n在「${cleanLabel}」落地过程中需权衡单步输出密度与稳定性：优先保持结构清晰、要点精炼与上下文紧凑，遇到截断或冲突时及时收敛并向用户透明反馈，避免盲目重试放大成本。`,
+        });
+      }
+
+      // Connect across newly created branch children and optionally link back to earlier step nodes
+      for (let i = 0; i < firstChildTempIdByParent.length - 1; i += 1) {
+        const src = firstChildTempIdByParent[i];
+        const tgt = firstChildTempIdByParent[i + 1];
+        if (src && tgt) {
+          ops.push({
+            op: "connect_nodes",
+            sourceId: src,
+            targetId: tgt,
+            kind: "cross_link",
+            label: crossLinkLabels[i % crossLinkLabels.length] ?? "依赖",
+          });
+        }
+      }
+      const prevAnchor = prevCreatedAliases.find((a) => nodeByAlias.has(a));
+      const firstNew = firstChildTempIdByParent[0];
+      if (prevAnchor && firstNew) {
+        ops.push({
+          op: "connect_nodes",
+          sourceId: firstNew,
+          targetId: prevAnchor,
+          kind: "cross_link",
+          label: "反馈",
+        });
+      }
+
+      const hasMoreRemaining = remainingObsAliases.some((a) => !batchAliases.includes(a));
+      return {
+        chatText: hasMoreRemaining
+          ? "本批模块已补充核心机制与工程权衡，继续推进后续分支。"
+          : "已补全各模块核心机制与跨分支逻辑关系，可按需继续深挖细节。",
+        ops,
+        stepStatus: hasMoreRemaining ? "continue" : "done",
+      };
+    }
+  }
 
   if (wantsOrganize) {
     const ops: GraphOp[] = [
@@ -439,6 +597,11 @@ export function formatDemoBrainstormProtocol(plan: DemoScriptPlan): string {
     }
     lines.push(BRAINSTORM_END_OPS_MARKER);
   }
+  if (plan.stepStatus === "continue") {
+    lines.push(BRAINSTORM_STEP_STATUS_CONTINUE_MARKER);
+  } else if (plan.stepStatus === "done") {
+    lines.push(BRAINSTORM_STEP_STATUS_DONE_MARKER);
+  }
   return lines.join("\n");
 }
 
@@ -512,6 +675,11 @@ export class DemoBrainstormModelAdapter implements ModelAdapter {
       }
       const delta = chars.slice(cursor, cursor + this.chunkSize).join("");
       yield { type: "delta", text: delta };
+    }
+
+    if (req.signal.aborted) {
+      yield { type: "done", finishReason: "aborted" };
+      return;
     }
 
     yield { type: "done", finishReason: "stop" };

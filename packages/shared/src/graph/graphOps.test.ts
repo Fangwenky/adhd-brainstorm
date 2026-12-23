@@ -12,6 +12,7 @@ import {
 import { isValidTableJson } from "../sync/protocol.js";
 import { wouldCreateCycle } from "./context.js";
 import {
+  createBrainstormTurnExecutor,
   executeGraphOps,
   type GraphOp,
   type GraphOpsState,
@@ -1827,5 +1828,195 @@ describe("Pure-function Graph Ops executor & tombstone-safe atomic undo/redo", (
     // Copy-on-write verification: untouched nodes & edges keep exact reference identity!
     expect(res.state.nodes.find((n) => n.id === "uuid-untouched")).toBe(untouched);
     expect(res.state.edges.find((e) => e.id === "edge-untouched")).toBe(untouchedEdge);
+  });
+
+  it("[v0.7-M2] supports executor.updateAliasMap between steps with tempId reset and single atomic undo/redo across steps", () => {
+    const root = createNoteNode({
+      id: "uuid-root",
+      workspaceId: "ws-ms",
+      title: "Root",
+      isRoot: true,
+      createdAt: 1_000,
+      updatedAt: 1_000,
+    });
+    const initial: GraphOpsState = { workspaceId: "ws-ms", nodes: [root], edges: [] };
+    const gens = makeDeterministicGenerators(280_000);
+    const executor = createBrainstormTurnExecutor("ws-ms", {
+      ...gens,
+      aliasToRealId: { N1: "uuid-root" },
+    });
+
+    // Step 1: creates t1 under N1
+    const s1 = executor.apply(initial, {
+      op: "create_node",
+      tempId: "t1",
+      parentId: "N1",
+      title: "Step 1 Node",
+    });
+    expect(s1.applied).toBe(true);
+    const step1NodeId = s1.createdNodeIds[0];
+    expect(step1NodeId).toBeDefined();
+
+    // Refresh alias map for Step 2 (Step 1 node now has real alias N2, and t1 is freed for Step 2!)
+    executor.updateAliasMap({ N1: "uuid-root", N2: step1NodeId ?? "" });
+
+    // Step 2: reuses tempId "t1" AND cross-links to Step 1's node via fresh alias "N2"!
+    const s2a = executor.apply(s1.state, {
+      op: "create_node",
+      tempId: "t1",
+      parentId: "N1",
+      title: "Step 2 Node",
+    });
+    expect(s2a.applied).toBe(true);
+    const step2NodeId = s2a.createdNodeIds[0];
+    expect(step2NodeId).not.toBe(step1NodeId);
+
+    const s2b = executor.apply(s2a.state, {
+      op: "connect_nodes",
+      sourceId: "t1",
+      targetId: "N2",
+      kind: "cross_link",
+      label: "依赖",
+    });
+    expect(s2b.applied).toBe(true);
+    const crossEdge = s2b.state.edges.find((e) => e.kind === "cross_link");
+    expect(crossEdge?.sourceNodeId).toBe(step2NodeId);
+    expect(crossEdge?.targetNodeId).toBe(step1NodeId);
+
+    const finalized = executor.finalize(s2b.state);
+    expect(finalized.undoEntry.createdNodeIds).toHaveLength(2);
+    expect(finalized.undoEntry.createdEdgeIds).toHaveLength(3);
+
+    // 1 single undo atomically reverts BOTH Step 1 and Step 2!
+    const undone = undoBrainstormTurn(finalized.state, finalized.undoEntry, gens);
+    expect(undone.state.nodes.filter((n) => n.deletedAt === null)).toHaveLength(1);
+    expect(undone.state.edges.filter((e) => e.deletedAt === null)).toHaveLength(0);
+
+    // 1 single redo atomically restores BOTH Step 1 and Step 2!
+    const redone = redoBrainstormTurn(undone.state, undone.redoEntry, gens);
+    expect(redone.state.nodes.filter((n) => n.deletedAt === null)).toHaveLength(3);
+    expect(redone.state.edges.filter((e) => e.deletedAt === null)).toHaveLength(3);
+  });
+
+  it("[v0.7-M2 R2 P1-5] treats zero-delta update_node and dedup-merged create_node as idempotent no-ops while keeping tempId chaining", () => {
+    const root = createNoteNode({
+      id: "uuid-root",
+      workspaceId: "ws-1",
+      title: "核心主题",
+      content: "已有正文内容",
+      aiMeta: {
+        providerId: "p1",
+        model: "m1",
+        status: "completed",
+        timestampLabel: "",
+        keyPoints: ["要点 1", "要点 2"],
+      },
+      isRoot: true,
+      createdAt: 1_000,
+      updatedAt: 1_000,
+    });
+    const child = createNoteNode({
+      id: "uuid-child",
+      workspaceId: "ws-1",
+      parentId: "uuid-root",
+      title: "模块 A",
+      content: "模块 A 正文",
+      aiMeta: {
+        providerId: "p1",
+        model: "m1",
+        status: "completed",
+        timestampLabel: "",
+        keyPoints: ["机制 A"],
+      },
+      createdAt: 1_100,
+      updatedAt: 1_100,
+    });
+    const tableNode = createTableNode({
+      id: "uuid-tbl",
+      workspaceId: "ws-1",
+      parentId: "uuid-root",
+      title: "对比表",
+      table: createTableData({
+        columns: [
+          { id: "col-1", label: "方案" },
+          { id: "col-2", label: "延迟" },
+        ],
+        rows: [{ id: "row-1", cells: { "col-1": "A", "col-2": "1ms" } }],
+      }),
+      createdAt: 1_200,
+      updatedAt: 1_200,
+    });
+
+    const initial: GraphOpsState = {
+      workspaceId: "ws-1",
+      nodes: [root, child, tableNode],
+      edges: [],
+    };
+    const gens = makeDeterministicGenerators(280_000);
+    const aliasToRealId = { N1: "uuid-root", N2: "uuid-child", N3: "uuid-tbl" };
+
+    const executor = createBrainstormTurnExecutor("ws-1", { ...gens, aliasToRealId });
+
+    // 1. Identical update_node -> pure zero-delta no-op (state reference preserved, updatedAt untouched!)
+    const u1 = executor.apply(initial, {
+      op: "update_node",
+      nodeId: "N1",
+      title: "核心主题",
+      content: "已有正文内容",
+      keyPoints: ["要点 1", "要点 2"],
+    });
+    expect(u1.applied).toBe(true);
+    expect(u1.state).toBe(initial);
+    expect(u1.updatedNodeIds).toEqual([]);
+    expect(u1.state.nodes.find((n) => n.id === "uuid-root")?.updatedAt).toBe(1_000);
+
+    // 2. Identical table update_node -> zero-delta no-op
+    const u2 = executor.apply(u1.state, {
+      op: "update_node",
+      nodeId: "N3",
+      table: createTableData({
+        columns: [
+          { id: "col-1", label: "方案" },
+          { id: "col-2", label: "延迟" },
+        ],
+        rows: [{ id: "row-1", cells: { "col-1": "A", "col-2": "1ms" } }],
+      }),
+    });
+    expect(u2.applied).toBe(true);
+    expect(u2.state).toBe(initial);
+    expect(u2.updatedNodeIds).toEqual([]);
+
+    // 3. Same-parent dedup create_node with zero new content/keyPoints -> zero-delta no-op YET still binds tempId!
+    const d1 = executor.apply(u2.state, {
+      op: "create_node",
+      tempId: "t_dup",
+      parentId: "N1",
+      title: "模块 A",
+      content: "模块 A 正文",
+      keyPoints: ["机制 A"],
+    });
+    expect(d1.applied).toBe(true);
+    expect(d1.state).toBe(initial);
+    expect(d1.createdNodeIds).toEqual([]);
+    expect(d1.updatedNodeIds).toEqual([]);
+    expect(d1.state.nodes.find((n) => n.id === "uuid-child")?.updatedAt).toBe(1_100);
+    expect(executor.getTempIdMap().t_dup).toBe("uuid-child");
+
+    // 4. Subsequent child referencing t_dup STILL chains onto uuid-child cleanly!
+    const c1 = executor.apply(d1.state, {
+      op: "create_node",
+      tempId: "t_sub",
+      parentId: "t_dup",
+      title: "子机制 A1",
+      content: "真实新增子机制",
+    });
+    expect(c1.applied).toBe(true);
+    expect(c1.createdNodeIds).toHaveLength(1);
+    const finalized = executor.finalize(c1.state);
+    expect(finalized.summary.createdNodes).toBe(1);
+    expect(finalized.summary.updatedNodes).toBe(0); // ZERO fake updates!
+    expect(finalized.summary.entries).toHaveLength(1);
+    expect(finalized.state.nodes.find((n) => n.title === "子机制 A1")?.parentId).toBe("uuid-child");
+    expect(finalized.undoEntry.previousNodes).toEqual({});
   });
 });

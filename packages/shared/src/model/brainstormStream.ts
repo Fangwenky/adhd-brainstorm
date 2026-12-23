@@ -20,9 +20,15 @@ import {
 export const BRAINSTORM_CHAT_MARKER = "<!--CHAT-->";
 export const BRAINSTORM_OPS_MARKER = "<!--GRAPH_OPS-->";
 export const BRAINSTORM_END_OPS_MARKER = "<!--END_OPS-->";
+export const BRAINSTORM_STEP_INTENT_MARKER = "<!--STEP_INTENT-->";
+export const BRAINSTORM_STEP_STATUS_CONTINUE_MARKER = "<!--STEP_STATUS: continue-->";
+export const BRAINSTORM_STEP_STATUS_DONE_MARKER = "<!--STEP_STATUS: done-->";
+
+export type BrainstormStepStatusSignal = "continue" | "done";
 
 export const BRAINSTORM_DETECT_MAX_CHARS = 32;
 export const BRAINSTORM_CHAT_TAIL_HOLD_CHARS = 24;
+export const BRAINSTORM_STEP_INTENT_MAX_CHARS = 4096;
 
 export const MAX_OPS_PER_TURN = 32;
 export const MAX_CREATED_PER_TURN = 16;
@@ -82,12 +88,22 @@ export type GraphOp =
  */
 export const BRAINSTORM_SYSTEM_PROMPT = [
   "You are ADHD-Brainstorm's spatial thinking partner. Respond in the user's language.",
-  "Always structure your response with exact protocol markers:",
+  "Always structure canvas-editing responses in execution-first order with exact protocol markers:",
+  BRAINSTORM_OPS_MARKER,
+  "Emit one single-line valid JSON object per line (NDJSON). Do NOT wrap in markdown code fences.",
+  "Use short node aliases (N1..Nk) from <canvas_state> for existing nodes, and tempId (e.g. t1, t2) to reference nodes created earlier in the same step.",
+  BRAINSTORM_END_OPS_MARKER,
+  `${BRAINSTORM_STEP_STATUS_CONTINUE_MARKER} (when more batches/work remain) OR ${BRAINSTORM_STEP_STATUS_DONE_MARKER} (when finished)`,
   BRAINSTORM_CHAT_MARKER,
-  "Write 1-3 concise sentences (<= 80 characters total) briefly stating your plan or takeaway, with at most 1 short follow-up suggestion.",
-  "NEVER promise or invent exact node/edge counts in <!--CHAT--> before ops are executed.",
+  "Optional 1 concise number-free supplement sentence (<= 80 characters total) explaining the design rationale or next focus.",
+  "NEVER promise or invent exact node/edge counts in <!--CHAT--> before or after ops are executed (the system reports real applied counts automatically).",
   "Put all substantive knowledge, details, comparisons, tables, and plans into canvas nodes—never write long essays in chat.",
-  "If the user only asks a question that requires no canvas edits, omit the ops section completely.",
+  "If the user only asks a question that requires no canvas edits, emit ONLY <!--CHAT--> with your concise answer and omit <!--GRAPH_OPS--> completely.",
+  "Multi-step <step_observation> execution rules:",
+  "- When <step_observation> is present in the user message, read applied, created_nodes, skipped_reasons, intent_check, remaining_targets, and next_directive carefully before emitting ops.",
+  "- Focus strictly on the current batch listed in next_directive (typically 2-3 modules per step) rather than trying to cram everything into one truncated response.",
+  "- If intent_check reports DRIFT_WARNING, you MUST immediately switch to create_node with parentId to generate requested child nodes instead of calling update_node.",
+  "- Reuse fresh N* aliases from <canvas_state> / created_nodes for cross-step references, fix any skipped_reasons, and emit <!--STEP_STATUS: continue--> if targets remain or <!--STEP_STATUS: done--> once complete.",
   "Multi-level mind-map branching & dual-layer knowledge rules:",
   "- When the user presents a topic, concept, system design, or open-ended question, strongly prefer expanding it into a 2-3 level structured branch tree: NEVER dump everything into a single bloated card, and NEVER flatten all ideas into one long column of level-1 siblings.",
   "- Target shape: Core Root Theme (isRoot:true) -> 2-4 Level-1 Main Dimensions -> 2-3 focused Level-2 Child Nodes under key dimensions (mechanisms, trade-offs, examples, or concrete actions) chained via tempId (e.g. t1 root -> t2/t3 L1 -> t4/t5 L2 with parentId:'t2').",
@@ -97,9 +113,6 @@ export const BRAINSTORM_SYSTEM_PROMPT = [
   "- Strict operation distinction: expanding sub-topics or branches MUST use create_node with parentId; enriching or refining an existing card uses update_node. NEVER use update_node as a substitute for creating requested child branches.",
   "- Add 1-3 meaningful cross-branch connect_nodes (kind:'cross_link') with 2-4 char labels (e.g. 依赖, 对比, 制约, 触发) when clear logical relations span branches.",
   "- Restraint rule: when the user asks for a targeted local edit (rename, update, merge, delete, or re-link a specific node), execute ONLY that focused edit without over-branching.",
-  BRAINSTORM_OPS_MARKER,
-  "Emit one single-line valid JSON object per line (NDJSON). Do NOT wrap in markdown code fences.",
-  "Use short node aliases (N1..Nk) from <canvas_state> for existing nodes, and tempId (e.g. t1, t2) to reference nodes created earlier in the same turn.",
   "Supported ops:",
   '- {"op":"create_node","tempId":"t1","kind":"note|table|timeline_task","title":"...","content":"...","keyPoints":["..."],"isRoot":false,"parentId":"N1|t1|null","edgeLabel":"...","table":{...},"timelineItems":[{"title":"...","status":"todo|doing|done","priority":"low|medium|high"}]}',
   '  TableData example: {"columns":[{"id":"col-1","label":"方案"},{"id":"col-2","label":"延迟"}],"rows":[{"id":"row-1","cells":{"col-1":"Redis","col-2":"1ms"}}]}',
@@ -111,15 +124,19 @@ export const BRAINSTORM_SYSTEM_PROMPT = [
   '- {"op":"convert_node_kind","nodeId":"N1","targetKind":"note|table|timeline_task"}',
   '- {"op":"set_root","nodeId":"N1","isRoot":true}',
   '- {"op":"organize_layout","scope":"workspace|group","rootNodeId":"N1"}',
-  "Example 3-level branch tree (every node carries BOTH keyPoints and structured Markdown content):",
+  `Keep cross_link labels concise: 2-4 Chinese characters (max ${MAX_EDGE_LABEL_CHARS} chars, e.g. 依赖, 对比, 制约, 触发).`,
+  "Example execution-first 3-level branch tree (every node carries BOTH keyPoints and structured Markdown content):",
+  BRAINSTORM_OPS_MARKER,
   '{"op":"create_node","tempId":"t1","kind":"note","title":"Agent Harness 架构","keyPoints":["核心循环与边界","可控性与可观测"],"content":"### 核心定位\\nHarness 将模型推理封装为可观测、可中断的规划-执行-校验闭环，通过显式状态边界平衡自主性与稳定性。","isRoot":true}',
   '{"op":"create_node","tempId":"t2","kind":"note","title":"执行循环与工具","keyPoints":["规划-执行-观测闭环","工具权限隔离"],"content":"### 核心机制\\n每轮先验证结构化动作再落地状态，并将执行回执注入下一步观察，避免盲目连发导致错误累积。","parentId":"t1"}',
   '{"op":"create_node","tempId":"t3","kind":"note","title":"状态与上下文治理","keyPoints":["分层记忆压缩","防止上下文漂移"],"content":"### 关键取舍\\n静态规则与工作记忆置前以命中前缀缓存，动态图谱骨架置后，控制上下文长度同时保留全局拓扑感知。","parentId":"t1"}',
   '{"op":"create_node","tempId":"t4","kind":"note","title":"失败恢复与重试","keyPoints":["幂等工具调用","熔断与降级策略"],"content":"### 工程实践\\n对截断或解析失败触发有界纠偏重试，并结合同父防重合并保证重试幂等；连续零进展时立即收敛并提示用户。","parentId":"t2"}',
   '{"op":"create_node","tempId":"t5","kind":"note","title":"沙箱与安全护栏","keyPoints":["最小权限执行","高危操作确认"],"content":"### 安全边界\\n将写操作限制在受控工作区与非锁定节点内，跳过用户正在编辑的卡片，确保任意轮次都可一键原子撤回。","parentId":"t2"}',
   '{"op":"connect_nodes","sourceId":"t4","targetId":"t3","kind":"cross_link","label":"制约"}',
-  `Keep cross_link labels concise: 2-4 Chinese characters (max ${MAX_EDGE_LABEL_CHARS} chars, e.g. 依赖, 对比, 制约, 触发).`,
   BRAINSTORM_END_OPS_MARKER,
+  BRAINSTORM_STEP_STATUS_DONE_MARKER,
+  BRAINSTORM_CHAT_MARKER,
+  "核心思路是先收敛执行闭环与上下文边界，再按需沿具体模块继续深化。",
 ].join("\n");
 
 export interface BrainstormHistoryTurn {
@@ -134,6 +151,8 @@ export interface BuildBrainstormPromptOptions {
   readonly canvasStatePrompt: string;
   readonly userMessage: string;
   readonly systemPrompt?: string;
+  /** Optional deterministic `<step_observation>` XML block appended to the trailing user message for multi-step continuity. */
+  readonly stepObservation?: string | null;
   /** Maximum number of recent historical messages to include when uncompressed (default 20). */
   readonly maxHistoryTurns?: number;
   /** Optional L3 deterministic working memory compression overrides. */
@@ -238,7 +257,11 @@ export function buildBrainstormPromptMessages(
 
   const safeCanvasState = escapePromptControlTags(options.canvasStatePrompt.trim());
   const safeUserMessage = escapePromptControlTags(options.userMessage.trim());
-  const finalUserBlock = `<canvas_state>\n${safeCanvasState}\n</canvas_state>\n\n<user_message>\n${safeUserMessage}\n</user_message>`;
+  const trimmedStepObs = options.stepObservation?.trim() ?? "";
+  const finalUserBlock =
+    trimmedStepObs.length > 0
+      ? `<canvas_state>\n${safeCanvasState}\n</canvas_state>\n\n<user_message>\n${safeUserMessage}\n</user_message>\n\n${trimmedStepObs}`
+      : `<canvas_state>\n${safeCanvasState}\n</canvas_state>\n\n<user_message>\n${safeUserMessage}\n</user_message>`;
 
   if (normalizedHistory.length === 0) {
     messages.push({
@@ -306,6 +329,10 @@ export interface BrainstormStreamSnapshot {
   readonly newOps: readonly GraphOp[];
   readonly skippedOps: readonly BrainstormParserDiagnostic[];
   readonly diagnostics: readonly BrainstormParserDiagnostic[];
+  /** Optional multi-step continuation signal emitted via `<!--STEP_STATUS: continue|done-->`. */
+  readonly stepStatus: BrainstormStepStatusSignal | null;
+  /** Optional raw `<!--STEP_INTENT-->` body when emitted before ops/chat. */
+  readonly stepIntentRaw: string | null;
   readonly done: boolean;
 }
 
@@ -1096,9 +1123,73 @@ function resolveOptionalOpCap(value: number | undefined): number {
   return Math.max(0, Math.floor(value));
 }
 
+const STEP_STATUS_AT_START_RE = /^<!--\s*STEP_STATUS\s*:\s*(continue|done)\s*-->/i;
+const STEP_STATUS_ANYWHERE_RE = /<!--\s*STEP_STATUS\s*:\s*(continue|done)\s*-->/i;
+const STEP_STATUS_MAX_HOLD_CHARS = 40;
+
+function matchStepStatusAt(
+  text: string,
+  index: number,
+): { readonly status: BrainstormStepStatusSignal; readonly length: number } | null {
+  if (text.charCodeAt(index) !== 60 /* '<' */) {
+    return null;
+  }
+  const slice = text.slice(index, index + STEP_STATUS_MAX_HOLD_CHARS);
+  const match = STEP_STATUS_AT_START_RE.exec(slice);
+  if (!match?.[1]) {
+    return null;
+  }
+  const normalized = match[1].toLowerCase();
+  return {
+    status: normalized === "continue" ? "continue" : "done",
+    length: match[0].length,
+  };
+}
+
+function findFirstStepStatus(text: string): {
+  readonly index: number;
+  readonly length: number;
+  readonly status: BrainstormStepStatusSignal;
+} | null {
+  const match = STEP_STATUS_ANYWHERE_RE.exec(text);
+  if (!match?.[1] || match.index === undefined) {
+    return null;
+  }
+  const normalized = match[1].toLowerCase();
+  return {
+    index: match.index,
+    length: match[0].length,
+    status: normalized === "continue" ? "continue" : "done",
+  };
+}
+
+function couldBePartialStepStatus(fragment: string): boolean {
+  if (fragment.length === 0 || fragment.length >= STEP_STATUS_MAX_HOLD_CHARS) {
+    return false;
+  }
+  if (!fragment.startsWith("<")) {
+    return false;
+  }
+  const compact = fragment.replace(/\s+/g, "").toUpperCase();
+  return (
+    "<!--STEP_STATUS:CONTINUE-->".startsWith(compact) ||
+    "<!--STEP_STATUS:DONE-->".startsWith(compact)
+  );
+}
+
+type InternalParserPhase =
+  | "detecting"
+  | "in_step_intent"
+  | "in_chat"
+  | "in_ops"
+  | "after_ops"
+  | "done";
+
 /**
- * Creates an incremental cross-model single-stream Brainstorm parser (`<!--CHAT-->` + NDJSON
- * `<!--GRAPH_OPS-->` + optional `<!--END_OPS-->`) with all 6 fault-tolerance & safety defenses.
+ * Creates an incremental cross-model single-stream Brainstorm parser supporting BOTH classic order
+ * (`<!--CHAT-->` -> `<!--GRAPH_OPS-->` -> `<!--END_OPS-->`) AND inverted order (`<!--STEP_INTENT-->`?
+ * `<!--GRAPH_OPS-->` -> `<!--END_OPS-->` -> `<!--CHAT-->`), plus `<!--STEP_STATUS: continue|done-->`,
+ * with all fault-tolerance & safety defenses.
  *
  * By default (`maxOpsPerTurn` / `maxCreatedPerTurn` omitted), imposes NO artificial low op/node
  * cap (`Infinity`); callers may pass explicit positive finite limits when desired.
@@ -1120,16 +1211,22 @@ export function createBrainstormStreamParser(
     BRAINSTORM_OPS_MARKER.length,
   );
 
-  let phase: BrainstormParserPhase = "detecting";
+  let internalPhase: InternalParserPhase = "detecting";
+  let seenChat = false;
+  let seenOps = false;
   let trailingCR = false;
   let stripLeadingChatNewline = false;
   let detectBuf = "";
+  let stepIntentPending = "";
+  let stepIntentRaw: string | null = null;
+  let stepStatus: BrainstormStepStatusSignal | null = null;
   let chatPending = "";
   let chatText = "";
   let opsBuffer = "";
   let opsScanCursor = 0;
   let opsInString = false;
   let opsEscaped = false;
+  let afterOpsPending = "";
   let deferredUnclosedTail: string | null = null;
   const ops: GraphOp[] = [];
   let createdCount = 0;
@@ -1138,6 +1235,16 @@ export function createBrainstormStreamParser(
 
   let turnChatDelta = "";
   let turnNewOps: GraphOp[] = [];
+
+  const getPublicPhase = (): BrainstormParserPhase => {
+    if (internalPhase === "in_step_intent") {
+      return "detecting";
+    }
+    if (internalPhase === "after_ops") {
+      return "in_ops";
+    }
+    return internalPhase;
+  };
 
   const emitChat = (text: string): void => {
     if (text.length === 0) {
@@ -1265,14 +1372,55 @@ export function createBrainstormStreamParser(
     }
   };
 
+  const feedAfterOps = (text: string, isFlush: boolean): void => {
+    if (internalPhase !== "after_ops") {
+      return;
+    }
+    afterOpsPending += text;
+
+    while (afterOpsPending.length > 0) {
+      const statusMatch = findFirstStepStatus(afterOpsPending);
+      const chatIdx = !seenChat ? afterOpsPending.indexOf(BRAINSTORM_CHAT_MARKER) : -1;
+
+      if (statusMatch !== null && (chatIdx === -1 || statusMatch.index < chatIdx)) {
+        stepStatus = statusMatch.status;
+        afterOpsPending = afterOpsPending.slice(statusMatch.index + statusMatch.length);
+        continue;
+      }
+
+      if (chatIdx !== -1) {
+        seenChat = true;
+        const rest = afterOpsPending.slice(chatIdx + BRAINSTORM_CHAT_MARKER.length);
+        afterOpsPending = "";
+        internalPhase = "in_chat";
+        stripLeadingChatNewline = true;
+        feedInChat(rest, isFlush);
+        return;
+      }
+
+      break;
+    }
+
+    if (isFlush) {
+      afterOpsPending = "";
+      internalPhase = "done";
+      return;
+    }
+
+    // Keep only enough tail to catch chunk-split <!--CHAT--> or <!--STEP_STATUS:...-->
+    if (afterOpsPending.length > STEP_STATUS_MAX_HOLD_CHARS) {
+      afterOpsPending = afterOpsPending.slice(-STEP_STATUS_MAX_HOLD_CHARS);
+    }
+  };
+
   const processOpsBuffer = (isFlush: boolean): void => {
-    if (phase !== "in_ops") {
+    if (internalPhase !== "in_ops") {
       return;
     }
 
     // Single-pass incremental quote/escape-aware scan over opsBuffer in O(L) total time:
-    // handles both complete NDJSON lines and inline/standalone <!--END_OPS--> outside JSON strings
-    // without re-scanning accumulated long lines on every chunk.
+    // handles complete NDJSON lines, inline/standalone <!--END_OPS-->, and <!--STEP_STATUS:...-->
+    // outside JSON strings without re-scanning accumulated long lines on every chunk.
     let lineStart = 0;
     let i = opsScanCursor;
     const len = opsBuffer.length;
@@ -1322,23 +1470,69 @@ export function createBrainstormStreamParser(
 
       if (ch === "<") {
         const remainingLen = len - i;
-        if (remainingLen >= BRAINSTORM_END_OPS_MARKER.length) {
-          if (opsBuffer.startsWith(BRAINSTORM_END_OPS_MARKER, i)) {
-            const beforeEnd = opsBuffer.slice(lineStart, i);
-            opsBuffer = "";
-            opsScanCursor = 0;
-            opsInString = false;
-            opsEscaped = false;
-            if (stripDirtyLineDecorations(beforeEnd).length > 0) {
-              processOpsLine(beforeEnd, true, false);
-            } else {
-              settleDeferredUnclosedTail(true);
-            }
-            phase = "done";
-            return;
+        if (
+          remainingLen >= BRAINSTORM_END_OPS_MARKER.length &&
+          opsBuffer.startsWith(BRAINSTORM_END_OPS_MARKER, i)
+        ) {
+          const beforeEnd = opsBuffer.slice(lineStart, i);
+          const afterEnd = opsBuffer.slice(i + BRAINSTORM_END_OPS_MARKER.length);
+          opsBuffer = "";
+          opsScanCursor = 0;
+          opsInString = false;
+          opsEscaped = false;
+          if (stripDirtyLineDecorations(beforeEnd).length > 0) {
+            processOpsLine(beforeEnd, true, false);
+          } else {
+            settleDeferredUnclosedTail(true);
           }
-        } else if (!isFlush && BRAINSTORM_END_OPS_MARKER.startsWith(opsBuffer.slice(i))) {
-          // Hold at `<` so a chunk-split <!--END_OPS--> is detected once more bytes arrive.
+          internalPhase = "after_ops";
+          feedAfterOps(afterEnd, isFlush);
+          return;
+        }
+
+        if (
+          !seenChat &&
+          remainingLen >= BRAINSTORM_CHAT_MARKER.length &&
+          opsBuffer.startsWith(BRAINSTORM_CHAT_MARKER, i)
+        ) {
+          const beforeChat = opsBuffer.slice(lineStart, i);
+          const afterChat = opsBuffer.slice(i + BRAINSTORM_CHAT_MARKER.length);
+          opsBuffer = "";
+          opsScanCursor = 0;
+          opsInString = false;
+          opsEscaped = false;
+          if (stripDirtyLineDecorations(beforeChat).length > 0) {
+            processOpsLine(beforeChat, true, false);
+          } else {
+            settleDeferredUnclosedTail(true);
+          }
+          seenChat = true;
+          internalPhase = "in_chat";
+          stripLeadingChatNewline = true;
+          feedInChat(afterChat, isFlush);
+          return;
+        }
+
+        const stepStatusMatch = matchStepStatusAt(opsBuffer, i);
+        if (stepStatusMatch !== null) {
+          stepStatus = stepStatusMatch.status;
+          const beforeStatus = opsBuffer.slice(lineStart, i);
+          if (stripDirtyLineDecorations(beforeStatus).length > 0) {
+            processOpsLine(beforeStatus, true, false);
+          }
+          lineStart = i + stepStatusMatch.length;
+          i = lineStart;
+          continue;
+        }
+
+        const tailSlice = opsBuffer.slice(i);
+        if (
+          !isFlush &&
+          (BRAINSTORM_END_OPS_MARKER.startsWith(tailSlice) ||
+            (!seenChat && BRAINSTORM_CHAT_MARKER.startsWith(tailSlice)) ||
+            couldBePartialStepStatus(tailSlice))
+        ) {
+          // Hold at `<` so a chunk-split <!--END_OPS-->, <!--CHAT-->, or <!--STEP_STATUS:...--> is detected once more bytes arrive.
           break;
         }
         i += 1;
@@ -1374,12 +1568,12 @@ export function createBrainstormStreamParser(
       } else {
         settleDeferredUnclosedTail(true);
       }
-      phase = "done";
+      internalPhase = "done";
     }
   };
 
   const feedInOps = (text: string): void => {
-    if (phase !== "in_ops" || text.length === 0) {
+    if (internalPhase !== "in_ops" || text.length === 0) {
       return;
     }
     opsBuffer += text;
@@ -1387,7 +1581,7 @@ export function createBrainstormStreamParser(
   };
 
   const feedInChat = (text: string, isFlush: boolean): void => {
-    if (phase !== "in_chat") {
+    if (internalPhase !== "in_chat") {
       return;
     }
     let incoming = text;
@@ -1399,32 +1593,69 @@ export function createBrainstormStreamParser(
     }
     chatPending += incoming;
 
-    const opsMarkerIdx = chatPending.indexOf(BRAINSTORM_OPS_MARKER);
-    if (opsMarkerIdx !== -1) {
-      const beforeMarker = stripTrailingNewlines(chatPending.slice(0, opsMarkerIdx));
-      emitChat(beforeMarker);
-      let afterMarker = chatPending.slice(opsMarkerIdx + BRAINSTORM_OPS_MARKER.length);
-      if (afterMarker.startsWith("\n")) {
-        afterMarker = afterMarker.slice(1);
+    let strippedTrailingStatus = false;
+    while (chatPending.length > 0) {
+      const opsMarkerIdx = !seenOps ? chatPending.indexOf(BRAINSTORM_OPS_MARKER) : -1;
+      const statusMatch = findFirstStepStatus(chatPending);
+
+      if (statusMatch !== null && (opsMarkerIdx === -1 || statusMatch.index < opsMarkerIdx)) {
+        stepStatus = statusMatch.status;
+        const beforeRaw = chatPending.slice(0, statusMatch.index);
+        let afterRaw = chatPending.slice(statusMatch.index + statusMatch.length);
+        if (afterRaw.startsWith("\n")) {
+          afterRaw = afterRaw.slice(1);
+        }
+        const beforeClean = afterRaw.length === 0 ? stripTrailingNewlines(beforeRaw) : beforeRaw;
+        chatPending = `${beforeClean}${afterRaw}`;
+        strippedTrailingStatus = afterRaw.length === 0;
+        continue;
       }
-      chatPending = "";
-      phase = "in_ops";
-      if (afterMarker.length > 0) {
-        opsBuffer += afterMarker;
+
+      if (opsMarkerIdx !== -1) {
+        const beforeMarker = stripTrailingNewlines(chatPending.slice(0, opsMarkerIdx));
+        emitChat(beforeMarker);
+        let afterMarker = chatPending.slice(opsMarkerIdx + BRAINSTORM_OPS_MARKER.length);
+        if (afterMarker.startsWith("\n")) {
+          afterMarker = afterMarker.slice(1);
+        }
+        chatPending = "";
+        seenOps = true;
+        internalPhase = "in_ops";
+        if (afterMarker.length > 0) {
+          opsBuffer += afterMarker;
+        }
+        processOpsBuffer(isFlush);
+        return;
       }
-      processOpsBuffer(isFlush);
-      return;
+
+      break;
     }
 
     if (isFlush) {
-      emitChat(chatPending);
+      emitChat(strippedTrailingStatus ? stripTrailingNewlines(chatPending) : chatPending);
       chatPending = "";
-      phase = "done";
+      internalPhase = "done";
       return;
     }
 
-    if (chatPending.length > chatTailHoldChars) {
-      const emitLen = chatPending.length - chatTailHoldChars;
+    // Hold enough trailing chars so neither <!--GRAPH_OPS--> nor <!--STEP_STATUS: ...--> can leak.
+    // When `<` is inside the tail window, also walk backward over immediately preceding contiguous
+    // `\n` chars so 1-char streaming and whole-string parsing strip pre-marker newlines identically.
+    const maxHold = Math.max(chatTailHoldChars, STEP_STATUS_MAX_HOLD_CHARS);
+    const searchStart = Math.max(0, chatPending.length - maxHold);
+    const ltIdx = chatPending.indexOf("<", searchStart);
+    let holdStart = chatPending.length - chatTailHoldChars;
+    if (ltIdx !== -1) {
+      let adjustedLt = ltIdx;
+      while (adjustedLt > 0 && chatPending.charCodeAt(adjustedLt - 1) === 10 /* '\n' */) {
+        adjustedLt -= 1;
+      }
+      holdStart = Math.min(holdStart, adjustedLt);
+    }
+    const effectiveHoldLen = chatPending.length - Math.max(0, holdStart);
+
+    if (chatPending.length > effectiveHoldLen) {
+      const emitLen = chatPending.length - effectiveHoldLen;
       const toEmit = sliceUtf16Safe(chatPending, emitLen);
       if (toEmit.length > 0) {
         emitChat(toEmit);
@@ -1433,43 +1664,155 @@ export function createBrainstormStreamParser(
     }
   };
 
-  const feedDetecting = (text: string, isFlush: boolean): void => {
-    detectBuf += text;
+  const extractStepStatusFromIntentBody = (rawText: string): string => {
+    let cleaned = rawText;
+    let statusMatch = findFirstStepStatus(cleaned);
+    while (statusMatch !== null) {
+      stepStatus = statusMatch.status;
+      cleaned = `${cleaned.slice(0, statusMatch.index)}${cleaned.slice(statusMatch.index + statusMatch.length)}`;
+      statusMatch = findFirstStepStatus(cleaned);
+    }
+    return sliceUtf16Safe(cleaned.trim(), BRAINSTORM_STEP_INTENT_MAX_CHARS);
+  };
 
-    const leadingWsLen = detectBuf.length - detectBuf.trimStart().length;
-    const trimmed = detectBuf.slice(leadingWsLen);
+  const feedInStepIntent = (text: string, isFlush: boolean): void => {
+    if (internalPhase !== "in_step_intent") {
+      return;
+    }
+    const prevLen = stepIntentPending.length;
+    stepIntentPending += text;
 
-    if (trimmed.startsWith(BRAINSTORM_CHAT_MARKER)) {
-      const rest = trimmed.slice(BRAINSTORM_CHAT_MARKER.length);
-      detectBuf = "";
-      phase = "in_chat";
+    // Incremental O(L) scan over only the newly arrived window + marker overlap
+    const markerOverlap = Math.max(BRAINSTORM_OPS_MARKER.length, BRAINSTORM_CHAT_MARKER.length);
+    const scanStart = Math.max(0, prevLen - markerOverlap);
+    const opsIdx = stepIntentPending.indexOf(BRAINSTORM_OPS_MARKER, scanStart);
+    const chatIdx = stepIntentPending.indexOf(BRAINSTORM_CHAT_MARKER, scanStart);
+
+    if (opsIdx !== -1 && (chatIdx === -1 || opsIdx < chatIdx)) {
+      const raw = extractStepStatusFromIntentBody(stepIntentPending.slice(0, opsIdx));
+      stepIntentRaw = raw.length > 0 ? raw : null;
+      let rest = stepIntentPending.slice(opsIdx + BRAINSTORM_OPS_MARKER.length);
+      if (rest.startsWith("\n")) {
+        rest = rest.slice(1);
+      }
+      stepIntentPending = "";
+      seenOps = true;
+      internalPhase = "in_ops";
+      if (rest.length > 0) {
+        opsBuffer += rest;
+      }
+      processOpsBuffer(isFlush);
+      return;
+    }
+
+    if (chatIdx !== -1) {
+      const raw = extractStepStatusFromIntentBody(stepIntentPending.slice(0, chatIdx));
+      stepIntentRaw = raw.length > 0 ? raw : null;
+      const rest = stepIntentPending.slice(chatIdx + BRAINSTORM_CHAT_MARKER.length);
+      stepIntentPending = "";
+      seenChat = true;
+      internalPhase = "in_chat";
       stripLeadingChatNewline = true;
       feedInChat(rest, isFlush);
       return;
     }
 
-    if (trimmed.startsWith(BRAINSTORM_OPS_MARKER)) {
-      let rest = trimmed.slice(BRAINSTORM_OPS_MARKER.length);
-      if (rest.startsWith("\n")) {
-        rest = rest.slice(1);
-      }
-      detectBuf = "";
-      phase = "in_ops";
-      opsBuffer += rest;
-      processOpsBuffer(isFlush);
+    // 4 KiB buffer cap: an unclosed/malformed <!--STEP_INTENT--> never swallows the stream or causes O(N^2) work.
+    if (stepIntentPending.length > BRAINSTORM_STEP_INTENT_MAX_CHARS) {
+      const cut = Math.max(0, BRAINSTORM_STEP_INTENT_MAX_CHARS - markerOverlap);
+      const raw = extractStepStatusFromIntentBody(stepIntentPending.slice(0, cut));
+      stepIntentRaw = raw.length > 0 ? raw : null;
+      const overflowTail = stepIntentPending.slice(cut);
+      stepIntentPending = "";
+      seenChat = true;
+      internalPhase = "in_chat";
+      feedInChat(overflowTail, isFlush);
       return;
     }
 
-    const couldBeMarker =
-      trimmed.length === 0 ||
-      BRAINSTORM_CHAT_MARKER.startsWith(trimmed) ||
-      BRAINSTORM_OPS_MARKER.startsWith(trimmed);
+    if (isFlush) {
+      const raw = extractStepStatusFromIntentBody(stepIntentPending);
+      stepIntentRaw = raw.length > 0 ? raw : null;
+      stepIntentPending = "";
+      internalPhase = "done";
+    }
+  };
 
-    if (!couldBeMarker || trimmed.length >= detectMaxChars || isFlush) {
-      const fullBuf = detectBuf;
-      detectBuf = "";
-      phase = "in_chat";
-      feedInChat(fullBuf, isFlush);
+  const feedDetecting = (text: string, isFlush: boolean): void => {
+    detectBuf += text;
+
+    while (internalPhase === "detecting") {
+      const leadingWsLen = detectBuf.length - detectBuf.trimStart().length;
+      const trimmed = detectBuf.slice(leadingWsLen);
+
+      if (trimmed.startsWith(BRAINSTORM_STEP_INTENT_MARKER)) {
+        let rest = trimmed.slice(BRAINSTORM_STEP_INTENT_MARKER.length);
+        if (rest.startsWith("\n")) {
+          rest = rest.slice(1);
+        }
+        detectBuf = "";
+        internalPhase = "in_step_intent";
+        feedInStepIntent(rest, isFlush);
+        return;
+      }
+
+      const statusMatch = matchStepStatusAt(trimmed, 0);
+      if (statusMatch !== null) {
+        stepStatus = statusMatch.status;
+        let rest = trimmed.slice(statusMatch.length);
+        if (rest.startsWith("\n")) {
+          rest = rest.slice(1);
+        }
+        detectBuf = rest;
+        if (rest.length === 0 && isFlush) {
+          internalPhase = "done";
+          return;
+        }
+        continue;
+      }
+
+      if (trimmed.startsWith(BRAINSTORM_CHAT_MARKER)) {
+        const rest = trimmed.slice(BRAINSTORM_CHAT_MARKER.length);
+        detectBuf = "";
+        seenChat = true;
+        internalPhase = "in_chat";
+        stripLeadingChatNewline = true;
+        feedInChat(rest, isFlush);
+        return;
+      }
+
+      if (trimmed.startsWith(BRAINSTORM_OPS_MARKER)) {
+        let rest = trimmed.slice(BRAINSTORM_OPS_MARKER.length);
+        if (rest.startsWith("\n")) {
+          rest = rest.slice(1);
+        }
+        detectBuf = "";
+        seenOps = true;
+        internalPhase = "in_ops";
+        opsBuffer += rest;
+        processOpsBuffer(isFlush);
+        return;
+      }
+
+      const couldBeMarker =
+        trimmed.length === 0 ||
+        BRAINSTORM_CHAT_MARKER.startsWith(trimmed) ||
+        BRAINSTORM_OPS_MARKER.startsWith(trimmed) ||
+        BRAINSTORM_STEP_INTENT_MARKER.startsWith(trimmed) ||
+        couldBePartialStepStatus(trimmed);
+
+      const effectiveDetectLimit = trimmed.startsWith("<")
+        ? Math.max(detectMaxChars, STEP_STATUS_MAX_HOLD_CHARS)
+        : detectMaxChars;
+
+      if (!couldBeMarker || trimmed.length >= effectiveDetectLimit || isFlush) {
+        const fullBuf = detectBuf;
+        detectBuf = "";
+        seenChat = true;
+        internalPhase = "in_chat";
+        feedInChat(fullBuf, isFlush);
+      }
+      return;
     }
   };
 
@@ -1490,20 +1833,22 @@ export function createBrainstormStreamParser(
   };
 
   const buildSnapshot = (): BrainstormStreamSnapshot => ({
-    phase,
+    phase: getPublicPhase(),
     chatText,
     chatDelta: turnChatDelta,
     ops: [...ops],
     newOps: [...turnNewOps],
     skippedOps: [...skippedOps],
     diagnostics: [...diagnostics],
-    done: phase === "done",
+    stepStatus,
+    stepIntentRaw,
+    done: internalPhase === "done",
   });
 
   const push = (chunk: string): BrainstormStreamSnapshot => {
     turnChatDelta = "";
     turnNewOps = [];
-    if (phase === "done" || chunk.length === 0) {
+    if (internalPhase === "done" || chunk.length === 0) {
       return buildSnapshot();
     }
 
@@ -1512,12 +1857,16 @@ export function createBrainstormStreamParser(
       return buildSnapshot();
     }
 
-    if (phase === "detecting") {
+    if (internalPhase === "detecting") {
       feedDetecting(normalized, false);
-    } else if (phase === "in_chat") {
+    } else if (internalPhase === "in_step_intent") {
+      feedInStepIntent(normalized, false);
+    } else if (internalPhase === "in_chat") {
       feedInChat(normalized, false);
-    } else if (phase === "in_ops") {
+    } else if (internalPhase === "in_ops") {
       feedInOps(normalized);
+    } else if (internalPhase === "after_ops") {
+      feedAfterOps(normalized, false);
     }
 
     return buildSnapshot();
@@ -1526,22 +1875,26 @@ export function createBrainstormStreamParser(
   const flush = (): BrainstormStreamSnapshot => {
     turnChatDelta = "";
     turnNewOps = [];
-    if (phase === "done") {
+    if (internalPhase === "done") {
       return buildSnapshot();
     }
 
     const pendingCr = trailingCR ? "\n" : "";
     trailingCR = false;
 
-    if (phase === "detecting") {
+    if (internalPhase === "detecting") {
       feedDetecting(pendingCr, true);
-    } else if (phase === "in_chat") {
+    } else if (internalPhase === "in_step_intent") {
+      feedInStepIntent(pendingCr, true);
+    } else if (internalPhase === "in_chat") {
       feedInChat(pendingCr, true);
-    } else if (phase === "in_ops") {
+    } else if (internalPhase === "in_ops") {
       if (pendingCr.length > 0) {
         opsBuffer += pendingCr;
       }
       processOpsBuffer(true);
+    } else if (internalPhase === "after_ops") {
+      feedAfterOps(pendingCr, true);
     }
 
     return buildSnapshot();
@@ -1552,14 +1905,16 @@ export function createBrainstormStreamParser(
     flush,
     finish: flush,
     getSnapshot: () => ({
-      phase,
+      phase: getPublicPhase(),
       chatText,
       chatDelta: "",
       ops: [...ops],
       newOps: [],
       skippedOps: [...skippedOps],
       diagnostics: [...diagnostics],
-      done: phase === "done",
+      stepStatus,
+      stepIntentRaw,
+      done: internalPhase === "done",
     }),
   };
 }

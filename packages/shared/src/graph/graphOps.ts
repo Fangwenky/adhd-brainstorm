@@ -72,12 +72,39 @@ export interface BrainstormLayoutRequest {
   readonly rootNodeId?: string;
 }
 
+export type BrainstormStepStatus =
+  | "pending"
+  | "running"
+  | "done"
+  | "partial"
+  | "skipped"
+  | "retrying";
+
+export type BrainstormStepReasonCode =
+  | "truncated"
+  | "malformed"
+  | "busy"
+  | "intent_drift"
+  | "stalled"
+  | "all_skipped"
+  | "aborted"
+  | "error"
+  | "max_steps"
+  | "timeout";
+
 export interface BrainstormStepSummary {
   readonly step: number;
+  readonly id?: string;
   readonly goal: string;
+  readonly status?: BrainstormStepStatus;
+  readonly reasonCode?: BrainstormStepReasonCode;
+  readonly reasonText?: string;
+  readonly targetNodeIds?: readonly string[];
   readonly createdNodes: number;
   readonly updatedNodes: number;
   readonly createdEdges: number;
+  readonly deletedNodes?: number;
+  readonly deletedEdges?: number;
   readonly skippedOps: number;
   readonly finishReason: "stop" | "length" | "aborted";
 }
@@ -85,6 +112,20 @@ export interface BrainstormStepSummary {
 export interface BrainstormRemainingTarget {
   readonly nodeId: string;
   readonly title: string;
+}
+
+export type BrainstormSuggestedActionKind =
+  | "continue_expand"
+  | "retry_failed"
+  | "fill_content"
+  | "add_cross_links";
+
+export interface BrainstormSuggestedAction {
+  readonly kind: BrainstormSuggestedActionKind;
+  readonly label: string;
+  readonly prompt: string;
+  readonly primary: boolean;
+  readonly targetNodeIds?: readonly string[];
 }
 
 export interface BrainstormAppliedSummary {
@@ -107,6 +148,8 @@ export interface BrainstormAppliedSummary {
   readonly remainingTargets?: readonly BrainstormRemainingTarget[];
   readonly stepSummaries?: readonly BrainstormStepSummary[];
   readonly factSummary?: string;
+  readonly honestSupplement?: string;
+  readonly suggestedNextActions?: readonly BrainstormSuggestedAction[];
 }
 
 export interface BrainstormTurnUndoEntry {
@@ -177,11 +220,20 @@ export interface ApplySingleOpResult {
   readonly deletedEdgeIds: readonly string[];
 }
 
+export interface UpdateAliasMapOptions {
+  /** Reset step-scoped `tempId` bindings when advancing to a new step (default true). */
+  readonly resetTempIds?: boolean;
+}
+
 export interface BrainstormTurnContext {
   apply(state: GraphOpsState, op: GraphOp): ApplySingleOpResult;
   finalize(finalState: GraphOpsState): ExecuteGraphOpsResult;
   getSummary(): BrainstormAppliedSummary;
   getTempIdMap(): Readonly<Record<string, string>>;
+  updateAliasMap(
+    aliasToRealId: Readonly<Record<string, string>> | ReadonlyMap<string, string>,
+    options?: UpdateAliasMapOptions,
+  ): void;
 }
 
 export interface UndoBrainstormTurnOptions {
@@ -364,6 +416,33 @@ function normalizeSiblingTitle(title: string): string {
   return collapseTitleWhitespace(title).toLowerCase();
 }
 
+function areStringArraysEqual(
+  a: readonly string[] | undefined,
+  b: readonly string[] | undefined,
+): boolean {
+  const arrA = a ?? [];
+  const arrB = b ?? [];
+  if (arrA.length !== arrB.length) {
+    return false;
+  }
+  for (let i = 0; i < arrA.length; i += 1) {
+    if (arrA[i] !== arrB[i]) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function isTableDataEqual(a: TableData | undefined, b: TableData | undefined): boolean {
+  if (a === b) {
+    return true;
+  }
+  if (!a || !b) {
+    return false;
+  }
+  return JSON.stringify(a) === JSON.stringify(b);
+}
+
 function buildTimelineItemsFromOp(
   inputs: ReadonlyArray<{
     title: string;
@@ -445,6 +524,8 @@ export function createBrainstormTurnExecutor(
   const busyIds = options.busyIds ?? new Set<string>();
   const defaultModel = options.defaultModel ?? "";
   const defaultProviderId = options.defaultProviderId ?? "brainstorm";
+  let currentAliasMap: Readonly<Record<string, string>> | ReadonlyMap<string, string> | undefined =
+    options.aliasToRealId;
 
   const tempIdToRealId = new Map<string, string>();
   const createdNodeIds: string[] = [];
@@ -531,7 +612,7 @@ export function createBrainstormTurnExecutor(
       if (tempIdToRealId.has(key)) {
         candidate = tempIdToRealId.get(key);
       } else {
-        const aliased = lookupAlias(options.aliasToRealId, key);
+        const aliased = lookupAlias(currentAliasMap, key);
         candidate = aliased ?? key;
       }
       if (candidate) {
@@ -691,13 +772,11 @@ export function createBrainstormTurnExecutor(
             }
           }
 
-          recordPreExistingNodeBeforeMutation(dupNode);
-
-          // Bind op.tempId -> dupNode.id so subsequent child/connect ops in the same turn chain cleanly!
+          // Bind op.tempId -> dupNode.id BEFORE zero-delta check so subsequent child/connect ops
+          // in the same turn always chain cleanly even when the dedup merge is a zero-delta no-op!
           if (op.tempId !== undefined) {
             const trimmedTempId = op.tempId.trim();
-            const collidesWithAlias =
-              lookupAlias(options.aliasToRealId, trimmedTempId) !== undefined;
+            const collidesWithAlias = lookupAlias(currentAliasMap, trimmedTempId) !== undefined;
             const existingByTemp = nodeById.get(trimmedTempId);
             const collidesWithActiveReal =
               existingByTemp !== undefined && existingByTemp.deletedAt === null;
@@ -712,44 +791,51 @@ export function createBrainstormTurnExecutor(
             }
           }
 
-          const baseDup = cloneNode(dupNode);
-
-          let nextContent = baseDup.content;
+          let nextContent = dupNode.content;
           if (op.content !== undefined && op.content.trim().length > 0) {
             const incomingTrimmed = op.content.trim();
-            if (baseDup.content.trim().length === 0) {
+            if (dupNode.content.trim().length === 0) {
               nextContent = op.content;
-            } else if (!baseDup.content.includes(incomingTrimmed)) {
-              nextContent = `${baseDup.content}\n\n${op.content}`;
+            } else if (!dupNode.content.includes(incomingTrimmed)) {
+              nextContent = `${dupNode.content}\n\n${op.content}`;
             }
           }
+          const contentChanged = nextContent !== dupNode.content;
 
-          let nextAiMeta = baseDup.aiMeta ? { ...baseDup.aiMeta } : undefined;
+          let nextAiMeta = dupNode.aiMeta ? { ...dupNode.aiMeta } : undefined;
+          let keyPointsChanged = false;
           if (
-            isNoteLikeKind(baseDup.kind) &&
+            isNoteLikeKind(dupNode.kind) &&
             op.keyPoints !== undefined &&
             op.keyPoints.length > 0
           ) {
-            const mergedPoints = mergeKeyPoints(baseDup.aiMeta?.keyPoints, op.keyPoints, "append");
-            nextAiMeta = {
-              providerId: baseDup.aiMeta?.providerId ?? defaultProviderId,
-              model: baseDup.aiMeta?.model ?? defaultModel,
-              status: baseDup.aiMeta?.status ?? "completed",
-              timestampLabel: baseDup.aiMeta?.timestampLabel ?? "",
-              ...(baseDup.aiMeta ?? {}),
-              keyPoints: mergedPoints,
-              keyPointsSource: "stream",
-            };
+            const mergedPoints = mergeKeyPoints(dupNode.aiMeta?.keyPoints, op.keyPoints, "append");
+            if (!areStringArraysEqual(dupNode.aiMeta?.keyPoints, mergedPoints)) {
+              keyPointsChanged = true;
+              nextAiMeta = {
+                providerId: dupNode.aiMeta?.providerId ?? defaultProviderId,
+                model: dupNode.aiMeta?.model ?? defaultModel,
+                status: dupNode.aiMeta?.status ?? "completed",
+                timestampLabel: dupNode.aiMeta?.timestampLabel ?? "",
+                ...(dupNode.aiMeta ?? {}),
+                keyPoints: mergedPoints,
+                keyPointsSource: "stream",
+              };
+            }
           }
 
-          const nextTable: TableData | undefined =
-            baseDup.kind === "table" && validatedDupTable !== undefined
-              ? structuredClone(validatedDupTable)
-              : baseDup.table;
+          const tableChanged =
+            dupNode.kind === "table" &&
+            validatedDupTable !== undefined &&
+            !isTableDataEqual(dupNode.table, validatedDupTable);
+          const nextTable: TableData | undefined = tableChanged
+            ? structuredClone(validatedDupTable)
+            : dupNode.table;
 
           let nextTimeline: TimelineTask | undefined;
-          if (baseDup.kind === "timeline_task") {
-            const timelineDup = baseDup as TimelineTaskNode;
+          let timelineChanged = false;
+          if (dupNode.kind === "timeline_task") {
+            const timelineDup = dupNode as TimelineTaskNode;
             if (op.timelineItems && op.timelineItems.length > 0) {
               const incomingItems = buildTimelineItemsFromOp(op.timelineItems, generateId);
               const existingItems = timelineDup.timeline.items;
@@ -762,14 +848,34 @@ export function createBrainstormTurnExecutor(
                   appended.push(item);
                 }
               }
-              nextTimeline = {
-                ...timelineDup.timeline,
-                items: appended,
-              };
+              timelineChanged = appended.length !== existingItems.length;
+              nextTimeline = timelineChanged
+                ? {
+                    ...timelineDup.timeline,
+                    items: appended,
+                  }
+                : timelineDup.timeline;
             } else {
               nextTimeline = timelineDup.timeline;
             }
           }
+
+          // P1-5: Zero-delta idempotent no-op — do NOT mutate dupNode, bump updatedAt,
+          // increment updatedNodesCount, or emit a fake update diff entry!
+          if (!contentChanged && !keyPointsChanged && !tableChanged && !timelineChanged) {
+            return {
+              state,
+              applied: true,
+              createdNodeIds: [],
+              updatedNodeIds: [],
+              deletedNodeIds: [],
+              createdEdgeIds: [],
+              deletedEdgeIds: [],
+            };
+          }
+
+          recordPreExistingNodeBeforeMutation(dupNode);
+          const baseDup = cloneNode(dupNode);
 
           const nextSummary =
             baseDup.kind === "table" && nextTable
@@ -897,7 +1003,7 @@ export function createBrainstormTurnExecutor(
 
         if (op.tempId !== undefined) {
           const trimmedTempId = op.tempId.trim();
-          const collidesWithAlias = lookupAlias(options.aliasToRealId, trimmedTempId) !== undefined;
+          const collidesWithAlias = lookupAlias(currentAliasMap, trimmedTempId) !== undefined;
           const existingByTemp = nodeById.get(trimmedTempId);
           const collidesWithActiveReal =
             existingByTemp !== undefined && existingByTemp.deletedAt === null;
@@ -1008,18 +1114,16 @@ export function createBrainstormTurnExecutor(
           }
         }
 
-        recordPreExistingNodeBeforeMutation(existing);
-        const baseExisting = cloneNode(existing);
         const mode = op.mode ?? "replace";
-        const oldTitle = baseExisting.title;
-        const nextTitle = op.title !== undefined ? op.title.trim() : baseExisting.title;
-        let nextContent = baseExisting.content;
+        const oldTitle = existing.title;
+        const nextTitle = op.title !== undefined ? op.title.trim() : existing.title;
+        let nextContent = existing.content;
         if (op.content !== undefined) {
           if (mode === "append") {
             if (op.content.trim().length > 0) {
               nextContent =
-                baseExisting.content.trim().length > 0
-                  ? `${baseExisting.content}\n\n${op.content}`
+                existing.content.trim().length > 0
+                  ? `${existing.content}\n\n${op.content}`
                   : op.content;
             }
           } else {
@@ -1027,24 +1131,51 @@ export function createBrainstormTurnExecutor(
           }
         }
 
-        let nextAiMeta = baseExisting.aiMeta ? { ...baseExisting.aiMeta } : undefined;
+        const titleChanged = nextTitle !== existing.title;
+        const contentChanged = nextContent !== existing.content;
+
+        let nextAiMeta = existing.aiMeta ? { ...existing.aiMeta } : undefined;
+        let keyPointsChanged = false;
         if (op.keyPoints !== undefined) {
-          const mergedPoints = mergeKeyPoints(baseExisting.aiMeta?.keyPoints, op.keyPoints, mode);
-          nextAiMeta = {
-            providerId: baseExisting.aiMeta?.providerId ?? defaultProviderId,
-            model: baseExisting.aiMeta?.model ?? defaultModel,
-            status: baseExisting.aiMeta?.status ?? "completed",
-            timestampLabel: baseExisting.aiMeta?.timestampLabel ?? "",
-            ...(baseExisting.aiMeta ?? {}),
-            keyPoints: mergedPoints,
-            keyPointsSource: "stream",
+          const mergedPoints = mergeKeyPoints(existing.aiMeta?.keyPoints, op.keyPoints, mode);
+          if (!areStringArraysEqual(existing.aiMeta?.keyPoints, mergedPoints)) {
+            keyPointsChanged = true;
+            nextAiMeta = {
+              providerId: existing.aiMeta?.providerId ?? defaultProviderId,
+              model: existing.aiMeta?.model ?? defaultModel,
+              status: existing.aiMeta?.status ?? "completed",
+              timestampLabel: existing.aiMeta?.timestampLabel ?? "",
+              ...(existing.aiMeta ?? {}),
+              keyPoints: mergedPoints,
+              keyPointsSource: "stream",
+            };
+          }
+        }
+
+        const tableChanged =
+          existing.kind === "table" &&
+          validatedTableUpdate !== undefined &&
+          !isTableDataEqual(existing.table, validatedTableUpdate);
+        const nextTable: TableData | undefined = tableChanged
+          ? structuredClone(validatedTableUpdate)
+          : existing.table;
+
+        // P1-5: Zero-delta idempotent no-op — do NOT mutate existing, bump updatedAt,
+        // increment updatedNodesCount, or emit a fake update diff entry!
+        if (!titleChanged && !contentChanged && !keyPointsChanged && !tableChanged) {
+          return {
+            state,
+            applied: true,
+            createdNodeIds: [],
+            updatedNodeIds: [],
+            deletedNodeIds: [],
+            createdEdgeIds: [],
+            deletedEdgeIds: [],
           };
         }
 
-        const nextTable: TableData | undefined =
-          baseExisting.kind === "table" && validatedTableUpdate !== undefined
-            ? structuredClone(validatedTableUpdate)
-            : baseExisting.table;
+        recordPreExistingNodeBeforeMutation(existing);
+        const baseExisting = cloneNode(existing);
 
         const nextSummary =
           baseExisting.kind === "table" && nextTable
@@ -1923,11 +2054,22 @@ export function createBrainstormTurnExecutor(
     };
   };
 
+  const updateAliasMap = (
+    nextAliasMap: Readonly<Record<string, string>> | ReadonlyMap<string, string>,
+    updateOpts?: UpdateAliasMapOptions,
+  ): void => {
+    currentAliasMap = nextAliasMap;
+    if (updateOpts?.resetTempIds !== false) {
+      tempIdToRealId.clear();
+    }
+  };
+
   return {
     apply,
     finalize,
     getSummary,
     getTempIdMap: () => Object.fromEntries(tempIdToRealId),
+    updateAliasMap,
   };
 }
 
