@@ -626,6 +626,9 @@ export class BrainstormController {
     const layoutPreMoveNodes = new Map<string, CanvasNode>();
     const layoutTouchedNodeIds = new Set<string>();
     const createdInThisTurn = new Set<string>();
+    // Preserve tombstones produced during this turn even if caller's getWorkspaceGraph only keeps active items
+    const deletedNodesInTurn = new Map<string, CanvasNode>();
+    const deletedEdgesInTurn = new Map<string, CanvasEdge>();
     const appliedOps: GraphOp[] = [];
 
     const parser = createBrainstormStreamParser();
@@ -634,10 +637,24 @@ export class BrainstormController {
       // Refresh latest graph in case user performed a non-conflicting manual edit between chunks
       const latestGraph = this.getWorkspaceGraph(targetWorkspaceId);
       if (latestGraph) {
+        const mergedNodes = latestGraph.nodes.map(cloneNode);
+        const presentNodeIds = new Set(mergedNodes.map((n) => n.id));
+        for (const [delId, delNode] of deletedNodesInTurn.entries()) {
+          if (!presentNodeIds.has(delId)) {
+            mergedNodes.push(cloneNode(delNode));
+          }
+        }
+        const mergedEdges = latestGraph.edges.map((e) => ({ ...e }));
+        const presentEdgeIds = new Set(mergedEdges.map((e) => e.id));
+        for (const [delId, delEdge] of deletedEdgesInTurn.entries()) {
+          if (!presentEdgeIds.has(delId)) {
+            mergedEdges.push({ ...delEdge });
+          }
+        }
         currentState = {
           workspaceId: targetWorkspaceId,
-          nodes: latestGraph.nodes.map(cloneNode),
-          edges: latestGraph.edges.map((e) => ({ ...e })),
+          nodes: mergedNodes,
+          edges: mergedEdges,
         };
       }
 
@@ -669,12 +686,20 @@ export class BrainstormController {
       }
       for (const nid of step.deletedNodeIds) {
         active.protectedIds.add(nid);
+        const delNode = step.state.nodes.find((n) => n.id === nid);
+        if (delNode) {
+          deletedNodesInTurn.set(nid, cloneNode(delNode));
+        }
       }
       for (const eid of step.createdEdgeIds) {
         active.protectedIds.add(eid);
       }
       for (const eid of step.deletedEdgeIds) {
         active.protectedIds.add(eid);
+        const delEdge = step.state.edges.find((e) => e.id === eid);
+        if (delEdge) {
+          deletedEdgesInTurn.set(eid, { ...delEdge });
+        }
       }
 
       let nextNodes = step.state.nodes.map(cloneNode);
