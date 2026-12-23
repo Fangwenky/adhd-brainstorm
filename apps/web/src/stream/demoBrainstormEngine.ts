@@ -1,0 +1,435 @@
+import {
+  type AdapterRuntimeContext,
+  BRAINSTORM_CHAT_MARKER,
+  BRAINSTORM_END_OPS_MARKER,
+  BRAINSTORM_OPS_MARKER,
+  type ContextMessage,
+  type GraphOp,
+  type ModelAdapter,
+  type StreamChunk,
+  type StreamRequest,
+} from "@adhd-brainstorm/shared";
+
+export const DEMO_BRAINSTORM_PROFILE_ID = "demo-brainstorm";
+export const DEMO_BRAINSTORM_MODEL_ID = "demo-brainstorm-v06";
+
+export interface DemoBrainstormEngineOptions {
+  /** Number of UTF-16 code units per emitted stream delta chunk (default 28). */
+  readonly chunkSize?: number;
+  /** Optional delay in ms between emitted stream chunks (default 0 for instant deterministic runs). */
+  readonly chunkDelayMs?: number;
+  readonly now?: () => number;
+}
+
+interface ParsedAliasNode {
+  readonly alias: string;
+  readonly kind: string;
+  readonly isRoot: boolean;
+  readonly isReferenced: boolean;
+  readonly title: string;
+}
+
+interface DemoScriptPlan {
+  readonly chatText: string;
+  readonly ops: readonly GraphOp[];
+}
+
+function extractTagContent(text: string, tagName: string): string {
+  const re = new RegExp(`<${tagName}>([\\s\\S]*?)<\\/${tagName}>`, "i");
+  const match = re.exec(text);
+  return match?.[1]?.trim() ?? "";
+}
+
+function parseCanvasAliases(canvasState: string): ParsedAliasNode[] {
+  const results: ParsedAliasNode[] = [];
+  const seen = new Set<string>();
+  const lineRe = /^\[(N\d+)(?:\|([^\]]+))?\]\s*(.+)$/gm;
+  let match: RegExpExecArray | null = lineRe.exec(canvasState);
+  while (match !== null) {
+    const alias = match[1] ?? "";
+    const metaRaw = match[2] ?? "note";
+    const rest = match[3] ?? "";
+    if (alias.length > 0 && !seen.has(alias)) {
+      seen.add(alias);
+      const metaParts = metaRaw.split("|").map((p) => p.trim());
+      const kind = metaParts[0] || "note";
+      const isRoot = metaParts.includes("root");
+      const isReferenced = metaParts.includes("@ref");
+      const title = (rest.split("::")[0] ?? rest).trim() || alias;
+      results.push({ alias, kind, isRoot, isReferenced, title });
+    }
+    match = lineRe.exec(canvasState);
+  }
+  return results;
+}
+
+function deriveTopicLabel(userMessage: string): string {
+  const cleaned = userMessage
+    .replace(/@\S+/g, "")
+    .replace(/[\r\n]+/g, " ")
+    .replace(/[。！？?!.,，、：:；;]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (cleaned.length === 0) {
+    return "核心主题拆解";
+  }
+  return cleaned.length <= 18 ? cleaned : `${cleaned.slice(0, 17).trimEnd()}…`;
+}
+
+/**
+ * Deterministically builds a realistic Brainstorm script (concise Chinese `<= 80` char reply +
+ * structured `GraphOp` NDJSON payload) from the real `<canvas_state>` and `<user_message>`
+ * prompt messages.
+ */
+export function buildDemoBrainstormScript(messages: readonly ContextMessage[]): DemoScriptPlan {
+  const lastUser = [...messages].reverse().find((m) => m.role === "user");
+  const rawContent = lastUser?.content ?? "";
+  const canvasState = extractTagContent(rawContent, "canvas_state");
+  const userMessage = extractTagContent(rawContent, "user_message") || rawContent.trim();
+  const existingNodes = parseCanvasAliases(canvasState);
+  const topic = deriveTopicLabel(userMessage);
+
+  // Turn 1: Empty canvas -> build root theme + 3 structured branches + labeled cross_link
+  if (existingNodes.length === 0) {
+    const chatText = `已围绕「${topic}」生成核心主题与 3 条分支，并标注依赖关系。想先深入哪一条？`;
+    const ops: GraphOp[] = [
+      {
+        op: "create_node",
+        tempId: "t1",
+        kind: "note",
+        title: topic,
+        content: `围绕「${topic}」的核心拆解框架，聚焦目标边界、关键方案与落地风险。`,
+        keyPoints: ["明确核心目标与约束", "对比可行技术路径", "识别关键依赖与风险"],
+        isRoot: true,
+      },
+      {
+        op: "create_node",
+        tempId: "t2",
+        parentId: "t1",
+        kind: "note",
+        title: "目标与核心约束",
+        content: `界定「${topic}」的核心成功指标、资源预算与边界条件，避免范围蔓延。`,
+        keyPoints: ["明确核心验收指标", "识别时间与人力边界"],
+      },
+      {
+        op: "create_node",
+        tempId: "t3",
+        parentId: "t1",
+        kind: "note",
+        title: "核心方案与架构",
+        content: `拆解「${topic}」的主路径实现方案，平衡复杂度、稳定性与迭代速度。`,
+        keyPoints: ["优先轻量可演进结构", "保留关键扩展口"],
+      },
+      {
+        op: "create_node",
+        tempId: "t4",
+        parentId: "t1",
+        kind: "note",
+        title: "风险与落地节奏",
+        content: `列出「${topic}」执行中的主要风险点、验证检查点与分阶段交付节奏。`,
+        keyPoints: ["先验证高风险假设", "按里程碑小步交付"],
+      },
+      {
+        op: "connect_nodes",
+        sourceId: "t3",
+        targetId: "t4",
+        kind: "cross_link",
+        label: "依赖",
+      },
+    ];
+    return { chatText, ops };
+  }
+
+  // Turn 2+: Context-aware follow-up reading actual N1..Nk aliases from <canvas_state>
+  const referenced = existingNodes.find((n) => n.isReferenced);
+  const rootNode = existingNodes.find((n) => n.isRoot) ?? existingNodes[0];
+  const focusNode =
+    referenced ?? (existingNodes.length > 1 ? existingNodes[1] : existingNodes[0]) ?? rootNode;
+  const secondaryNode =
+    existingNodes.find((n) => n.alias !== focusNode?.alias && n.alias !== rootNode?.alias) ??
+    existingNodes.find((n) => n.alias !== focusNode?.alias) ??
+    rootNode;
+
+  const focusAlias = focusNode?.alias ?? "N1";
+  const rootAlias = rootNode?.alias ?? "N1";
+  const secondaryAlias = secondaryNode?.alias ?? rootAlias;
+
+  const lower = userMessage.toLowerCase();
+  const wantsOrganize = /整理|重排|布局|对齐|organize|tidy|layout/.test(lower);
+  const wantsReparent = /移动|归类|移到|挂到|reparent|move/.test(lower);
+  const wantsTable = /表格|对比|比较|清单|table|compare/.test(lower);
+
+  if (wantsOrganize) {
+    const ops: GraphOp[] = [
+      {
+        op: "update_node",
+        nodeId: focusAlias,
+        mode: "append",
+        keyPoints: ["已完成结构化梳理与层级对齐"],
+      },
+      {
+        op: "organize_layout",
+        scope: "workspace",
+      },
+    ];
+    if (secondaryAlias !== focusAlias) {
+      ops.splice(1, 0, {
+        op: "connect_nodes",
+        sourceId: focusAlias,
+        targetId: secondaryAlias,
+        kind: "cross_link",
+        label: "关联",
+      });
+    }
+    return {
+      chatText: "已为你重新整理画布树形层级并补充节点要点，可随时一键撤回。",
+      ops,
+    };
+  }
+
+  if (wantsReparent && existingNodes.length >= 3) {
+    const leafCandidate = existingNodes[existingNodes.length - 1];
+    const targetParent = existingNodes[1];
+    if (
+      leafCandidate &&
+      targetParent &&
+      leafCandidate.alias !== targetParent.alias &&
+      leafCandidate.alias !== rootAlias
+    ) {
+      const ops: GraphOp[] = [
+        {
+          op: "reparent_node",
+          nodeId: leafCandidate.alias,
+          newParentId: targetParent.alias,
+        },
+        {
+          op: "update_node",
+          nodeId: targetParent.alias,
+          mode: "append",
+          keyPoints: [`整合子分支：${leafCandidate.title}`],
+        },
+      ];
+      return {
+        chatText: `已将「${leafCandidate.title}」归入「${targetParent.title}」下方并自动避让。`,
+        ops,
+      };
+    }
+  }
+
+  if (wantsTable) {
+    const ops: GraphOp[] = [
+      {
+        op: "update_node",
+        nodeId: focusAlias,
+        mode: "append",
+        keyPoints: ["已补充横向对比维度"],
+      },
+      {
+        op: "create_node",
+        tempId: "t_tbl",
+        parentId: rootAlias,
+        kind: "table",
+        title: "方案对比矩阵",
+        table: {
+          caption: `${rootNode?.title ?? "方案"}关键维度对比`,
+          columns: [
+            { id: "col-opt", label: "方案", align: "left" },
+            { id: "col-pro", label: "核心优势", align: "left" },
+            { id: "col-risk", label: "主要权衡", align: "left" },
+          ],
+          rows: [
+            {
+              id: "row-1",
+              cells: {
+                "col-opt": "轻量 MVP",
+                "col-pro": "上线快、成本低",
+                "col-risk": "后期需渐进扩展",
+              },
+            },
+            {
+              id: "row-2",
+              cells: {
+                "col-opt": "完备架构",
+                "col-pro": "扩展性与一致性强",
+                "col-risk": "初期研发周期更长",
+              },
+            },
+          ],
+        },
+      },
+      {
+        op: "connect_nodes",
+        sourceId: focusAlias,
+        targetId: "t_tbl",
+        kind: "cross_link",
+        label: "对比",
+      },
+    ];
+    return {
+      chatText: "已生成方案对比表并与当前分支建立「对比」关联，可继续追问细节。",
+      ops,
+    };
+  }
+
+  // Default contextual Turn 2+: update focus node + add refined child + add comparison table + cross_link
+  const ops: GraphOp[] = [
+    {
+      op: "update_node",
+      nodeId: focusAlias,
+      mode: "append",
+      content: `补充方向：围绕「${topic}」进一步细化边界条件与验证标准。`,
+      keyPoints: [`聚焦：${topic}`],
+    },
+    {
+      op: "create_node",
+      tempId: "t_detail",
+      parentId: focusAlias,
+      kind: "note",
+      title: `细化 · ${topic}`,
+      content: `针对「${focusNode?.title ?? focusAlias}」的深化拆解，列出可直接落地的执行动作与验收标准。`,
+      keyPoints: ["拆出可验证的最小步骤", "明确负责人与检查节点"],
+    },
+    {
+      op: "create_node",
+      tempId: "t_table",
+      parentId: rootAlias,
+      kind: "table",
+      title: "方案权衡对比",
+      table: {
+        columns: [
+          { id: "col-dim", label: "评估维度", align: "left" },
+          { id: "col-a", label: "快速验证", align: "left" },
+          { id: "col-b", label: "长期演进", align: "left" },
+        ],
+        rows: [
+          {
+            id: "row-1",
+            cells: {
+              "col-dim": "交付速度",
+              "col-a": "高（1 周内）",
+              "col-b": "中（分期迭代）",
+            },
+          },
+          {
+            id: "row-2",
+            cells: {
+              "col-dim": "维护成本",
+              "col-a": "低",
+              "col-b": "可控且稳定",
+            },
+          },
+        ],
+      },
+    },
+    {
+      op: "connect_nodes",
+      sourceId: "t_detail",
+      targetId: "t_table",
+      kind: "cross_link",
+      label: "对比",
+    },
+  ];
+
+  return {
+    chatText: `已补充「${focusNode?.title ?? focusAlias}」细节、新增对比表并建立关联，还需调整吗？`,
+    ops,
+  };
+}
+
+/**
+ * Serializes a `DemoScriptPlan` into the exact Plan-A `<!--CHAT-->` + NDJSON `<!--GRAPH_OPS-->`
+ * wire format parsed by `createBrainstormStreamParser()`.
+ */
+export function formatDemoBrainstormProtocol(plan: DemoScriptPlan): string {
+  const lines: string[] = [BRAINSTORM_CHAT_MARKER, plan.chatText];
+  if (plan.ops.length > 0) {
+    lines.push(BRAINSTORM_OPS_MARKER);
+    for (const op of plan.ops) {
+      lines.push(JSON.stringify(op));
+    }
+    lines.push(BRAINSTORM_END_OPS_MARKER);
+  }
+  return lines.join("\n");
+}
+
+function waitDelay(ms: number, signal: AbortSignal): Promise<void> {
+  if (ms <= 0 || signal.aborted) {
+    return Promise.resolve();
+  }
+  return new Promise((resolve) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    const timer = setTimeout(() => {
+      signal.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+/**
+ * Zero-key deterministic streaming `ModelAdapter` for Brainstorm Demo mode.
+ * Streams standard `<!--CHAT-->` + NDJSON `<!--GRAPH_OPS-->` + `<!--END_OPS-->` chunks so it
+ * executes through 100% the exact same `BrainstormController` + `brainstormStream` + `graphOps` +
+ * `autoLayout` pipeline as real BYOK models.
+ */
+export class DemoBrainstormModelAdapter implements ModelAdapter {
+  readonly kind = "openai_compat" as const;
+  readonly requiresDesktop = false;
+
+  private readonly chunkSize: number;
+  private readonly chunkDelayMs: number;
+  private readonly now: () => number;
+
+  constructor(options: DemoBrainstormEngineOptions = {}) {
+    this.chunkSize =
+      options.chunkSize !== undefined && Number.isFinite(options.chunkSize)
+        ? Math.max(1, Math.floor(options.chunkSize))
+        : 28;
+    this.chunkDelayMs =
+      options.chunkDelayMs !== undefined && Number.isFinite(options.chunkDelayMs)
+        ? Math.max(0, Math.floor(options.chunkDelayMs))
+        : 0;
+    this.now = options.now ?? (() => Date.now());
+  }
+
+  async *stream(req: StreamRequest, _runtime: AdapterRuntimeContext): AsyncIterable<StreamChunk> {
+    const model = req.model || DEMO_BRAINSTORM_MODEL_ID;
+    yield { type: "start", model, startedAt: this.now() };
+
+    if (req.signal.aborted) {
+      yield { type: "done", finishReason: "aborted" };
+      return;
+    }
+
+    const plan = buildDemoBrainstormScript(req.messages);
+    const wirePayload = formatDemoBrainstormProtocol(plan);
+    const chars = Array.from(wirePayload);
+
+    for (let cursor = 0; cursor < chars.length; cursor += this.chunkSize) {
+      if (req.signal.aborted) {
+        yield { type: "done", finishReason: "aborted" };
+        return;
+      }
+      if (this.chunkDelayMs > 0 && cursor > 0) {
+        await waitDelay(this.chunkDelayMs, req.signal);
+        if (req.signal.aborted) {
+          yield { type: "done", finishReason: "aborted" };
+          return;
+        }
+      }
+      const delta = chars.slice(cursor, cursor + this.chunkSize).join("");
+      yield { type: "delta", text: delta };
+    }
+
+    yield { type: "done", finishReason: "stop" };
+  }
+}
+
+export function createDemoBrainstormAdapter(
+  options?: DemoBrainstormEngineOptions,
+): DemoBrainstormModelAdapter {
+  return new DemoBrainstormModelAdapter(options);
+}
