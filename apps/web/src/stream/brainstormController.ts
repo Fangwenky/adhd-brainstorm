@@ -18,6 +18,8 @@ import {
   type ChatMessage,
   clampUtf16Safe,
   classifyBrainstormIntent,
+  computeDirectChildCountByNodeId,
+  countEffectiveCompletedSteps,
   createBrainstormStreamParser,
   createBrainstormTurnExecutor,
   createChatMessage,
@@ -40,6 +42,7 @@ import {
   organizeWorkspaceLayout,
   type PlannedBrainstormStep,
   type ProviderProfile,
+  partitionBalancedBatches,
   placeNewBrainstormNode,
   planBrainstormSteps,
   type RedoBrainstormTurnResult,
@@ -422,31 +425,116 @@ function clampAppliedSummaryJsonToBytes(
 
   const base = { ...(parsed as Record<string, unknown>) };
 
-  // Always redact plaintext secret tokens inside skipped[*].rawLine / detail even when under maxBytes.
-  let sanitizedSkippedChanged = false;
+  // P1-8: Unconditionally redact plaintext secret tokens across ALL text fields (skipped, stepSummaries,
+  // factSummary, honestSupplement, remainingTargets, suggestedNextActions, entries) even when under maxBytes!
+  let sanitizedChanged = false;
+  const redactField = (val: unknown): unknown => {
+    if (typeof val !== "string") {
+      return val;
+    }
+    const redacted = redactPlaintextSecrets(val);
+    if (redacted !== val) {
+      sanitizedChanged = true;
+    }
+    return redacted;
+  };
+
+  if (typeof base.factSummary === "string") {
+    base.factSummary = redactField(base.factSummary);
+  }
+  if (typeof base.honestSupplement === "string") {
+    base.honestSupplement = redactField(base.honestSupplement);
+  }
   if (Array.isArray(base.skipped)) {
     base.skipped = base.skipped.map((entry) => {
       if (typeof entry !== "object" || entry === null || Array.isArray(entry)) {
         return entry;
       }
       const rec = entry as Record<string, unknown>;
-      const nextRaw =
-        typeof rec.rawLine === "string" ? redactPlaintextSecrets(rec.rawLine) : rec.rawLine;
-      const nextDetail =
-        typeof rec.detail === "string" ? redactPlaintextSecrets(rec.detail) : rec.detail;
-      if (nextRaw !== rec.rawLine || nextDetail !== rec.detail) {
-        sanitizedSkippedChanged = true;
+      const nextRaw = redactField(rec.rawLine);
+      const nextDetail = redactField(rec.detail);
+      const nextTargetId = redactField(rec.targetId);
+      if (nextRaw !== rec.rawLine || nextDetail !== rec.detail || nextTargetId !== rec.targetId) {
         return {
           ...rec,
           ...(typeof nextRaw === "string" ? { rawLine: nextRaw } : {}),
           ...(typeof nextDetail === "string" ? { detail: nextDetail } : {}),
+          ...(typeof nextTargetId === "string" ? { targetId: nextTargetId } : {}),
+        };
+      }
+      return entry;
+    });
+  }
+  if (Array.isArray(base.stepSummaries)) {
+    base.stepSummaries = base.stepSummaries.map((entry) => {
+      if (typeof entry !== "object" || entry === null || Array.isArray(entry)) {
+        return entry;
+      }
+      const rec = entry as Record<string, unknown>;
+      const nextGoal = redactField(rec.goal);
+      const nextReasonText = redactField(rec.reasonText);
+      if (nextGoal !== rec.goal || nextReasonText !== rec.reasonText) {
+        return {
+          ...rec,
+          ...(typeof nextGoal === "string" ? { goal: nextGoal } : {}),
+          ...(typeof nextReasonText === "string" ? { reasonText: nextReasonText } : {}),
+        };
+      }
+      return entry;
+    });
+  }
+  if (Array.isArray(base.remainingTargets)) {
+    base.remainingTargets = base.remainingTargets.map((entry) => {
+      if (typeof entry !== "object" || entry === null || Array.isArray(entry)) {
+        return entry;
+      }
+      const rec = entry as Record<string, unknown>;
+      const nextTitle = redactField(rec.title);
+      if (nextTitle !== rec.title) {
+        return {
+          ...rec,
+          ...(typeof nextTitle === "string" ? { title: nextTitle } : {}),
+        };
+      }
+      return entry;
+    });
+  }
+  if (Array.isArray(base.suggestedNextActions)) {
+    base.suggestedNextActions = base.suggestedNextActions.map((entry) => {
+      if (typeof entry !== "object" || entry === null || Array.isArray(entry)) {
+        return entry;
+      }
+      const rec = entry as Record<string, unknown>;
+      const nextLabel = redactField(rec.label);
+      const nextPrompt = redactField(rec.prompt);
+      if (nextLabel !== rec.label || nextPrompt !== rec.prompt) {
+        return {
+          ...rec,
+          ...(typeof nextLabel === "string" ? { label: nextLabel } : {}),
+          ...(typeof nextPrompt === "string" ? { prompt: nextPrompt } : {}),
+        };
+      }
+      return entry;
+    });
+  }
+  if (Array.isArray(base.entries)) {
+    base.entries = base.entries.map((entry) => {
+      if (typeof entry !== "object" || entry === null || Array.isArray(entry)) {
+        return entry;
+      }
+      const rec = entry as Record<string, unknown>;
+      const nextDesc = redactField(rec.description);
+      if (nextDesc !== rec.description) {
+        return {
+          ...rec,
+          ...(typeof nextDesc === "string" ? { description: nextDesc } : {}),
         };
       }
       return entry;
     });
   }
 
-  const normalizedSummaryJson = sanitizedSkippedChanged ? JSON.stringify(base) : summaryJson;
+  const normalizedSummaryJson = sanitizedChanged ? JSON.stringify(base) : summaryJson;
   if (utf8ByteLength(normalizedSummaryJson) <= maxBytes) {
     return normalizedSummaryJson;
   }
@@ -492,7 +580,48 @@ function clampAppliedSummaryJsonToBytes(
     base.skipped = [];
   }
 
-  // 1b. Clamp honestSupplement, suggestedNextActions, factSummary, stepSummaries, and remainingTargets (v0.7 optional fields).
+  // 1b. P2-8: Compact `targetNodeIds` arrays on `stepSummaries` & `suggestedNextActions` FIRST
+  // before dropping whole sections, then progressively clamp optional v0.7 fields.
+  if (Array.isArray(base.stepSummaries)) {
+    base.stepSummaries = base.stepSummaries.map((entry) => {
+      if (typeof entry !== "object" || entry === null || Array.isArray(entry)) {
+        return entry;
+      }
+      const { targetNodeIds: _dropped, ...rest } = entry as Record<string, unknown>;
+      return {
+        ...rest,
+        ...(typeof rest.goal === "string" ? { goal: clampStringToUtf8Bytes(rest.goal, 128) } : {}),
+        ...(typeof rest.reasonText === "string"
+          ? { reasonText: clampStringToUtf8Bytes(rest.reasonText, 128) }
+          : {}),
+      };
+    });
+    const strCompactSteps = JSON.stringify(base);
+    if (utf8ByteLength(strCompactSteps) <= maxBytes) {
+      return strCompactSteps;
+    }
+  }
+  if (Array.isArray(base.suggestedNextActions)) {
+    base.suggestedNextActions = base.suggestedNextActions.slice(0, 2).map((entry) => {
+      if (typeof entry !== "object" || entry === null || Array.isArray(entry)) {
+        return entry;
+      }
+      const { targetNodeIds: _dropped, ...rest } = entry as Record<string, unknown>;
+      return {
+        ...rest,
+        ...(typeof rest.label === "string"
+          ? { label: clampStringToUtf8Bytes(rest.label, 96) }
+          : {}),
+        ...(typeof rest.prompt === "string"
+          ? { prompt: clampStringToUtf8Bytes(rest.prompt, 256) }
+          : {}),
+      };
+    });
+    const strCompactActions = JSON.stringify(base);
+    if (utf8ByteLength(strCompactActions) <= maxBytes) {
+      return strCompactActions;
+    }
+  }
   if (typeof base.honestSupplement === "string" && utf8ByteLength(base.honestSupplement) > 384) {
     base.honestSupplement = clampStringToUtf8Bytes(base.honestSupplement, 384);
     const strSupp = JSON.stringify(base);
@@ -501,24 +630,6 @@ function clampAppliedSummaryJsonToBytes(
     }
   }
   if (Array.isArray(base.suggestedNextActions)) {
-    const compactActions = base.suggestedNextActions.slice(0, 2).map((entry) => {
-      if (typeof entry !== "object" || entry === null || Array.isArray(entry)) {
-        return entry;
-      }
-      const rec = entry as Record<string, unknown>;
-      return {
-        ...rec,
-        ...(typeof rec.label === "string" ? { label: clampStringToUtf8Bytes(rec.label, 96) } : {}),
-        ...(typeof rec.prompt === "string"
-          ? { prompt: clampStringToUtf8Bytes(rec.prompt, 256) }
-          : {}),
-      };
-    });
-    base.suggestedNextActions = compactActions;
-    const strActions = JSON.stringify(base);
-    if (utf8ByteLength(strActions) <= maxBytes) {
-      return strActions;
-    }
     delete base.suggestedNextActions;
     const strNoActions = JSON.stringify(base);
     if (utf8ByteLength(strNoActions) <= maxBytes) {
@@ -540,21 +651,7 @@ function clampAppliedSummaryJsonToBytes(
     }
   }
   if (Array.isArray(base.stepSummaries)) {
-    const compactSteps = base.stepSummaries.map((entry) => {
-      if (typeof entry !== "object" || entry === null || Array.isArray(entry)) {
-        return entry;
-      }
-      const rec = entry as Record<string, unknown>;
-      return {
-        ...rec,
-        ...(typeof rec.goal === "string" ? { goal: clampStringToUtf8Bytes(rec.goal, 128) } : {}),
-      };
-    });
-    base.stepSummaries = compactSteps;
-    const strSteps = JSON.stringify(base);
-    if (utf8ByteLength(strSteps) <= maxBytes) {
-      return strSteps;
-    }
+    const compactSteps = base.stepSummaries;
     let lo = 0;
     let hi = compactSteps.length;
     while (lo < hi) {
@@ -766,6 +863,9 @@ export function clampChatMessageToBounds(msg: ChatMessage): ChatMessage {
                 : {}),
               ...(typeof rec.stepsPlanned === "number" ? { stepsPlanned: rec.stepsPlanned } : {}),
               ...(typeof rec.truncated === "boolean" ? { truncated: rec.truncated } : {}),
+              ...(typeof rec.intentDriftDetected === "boolean"
+                ? { intentDriftDetected: rec.intentDriftDetected }
+                : {}),
             };
             const withMinimalSummary: ChatMessage = {
               ...clamped,
@@ -1215,19 +1315,92 @@ export class BrainstormController {
   /**
    * Starts a focused follow-up turn targeting persisted `remainingTargets` (works seamlessly even
    * after page reload or cross-device sync since `remainingTargets` lives in `applied_summary_json`).
+   * Filters targets against active non-deleted nodes first and returns cleanly if all targets were deleted (P2-3).
    */
   continueRemainingTargets(input: ContinueRemainingTargetsInput): BrainstormTurnHandle {
-    const targets = input.remainingTargets.filter((t) => t.nodeId.trim().length > 0);
+    const liveGraph = this.getWorkspaceGraph(input.workspaceId);
+    const activeNodeIds =
+      liveGraph !== undefined
+        ? new Set(liveGraph.nodes.filter((n) => n.deletedAt === null).map((n) => n.id))
+        : null;
+    const targets = input.remainingTargets.filter(
+      (t) => t.nodeId.trim().length > 0 && (activeNodeIds === null || activeNodeIds.has(t.nodeId)),
+    );
+    if (targets.length === 0) {
+      const turnId = this.generateId("turn");
+      const userMessageId = this.generateId("msg");
+      const assistantMessageId = this.generateId("msg");
+      const ts = this.now();
+      const model =
+        input.model?.trim() || input.profile?.defaultModel?.trim() || DEMO_BRAINSTORM_MODEL_ID;
+      const isDemo = !(input.profile && input.profile.deletedAt === null);
+      const factSummary = "待继续的目标节点已不存在，无需执行。";
+      const emptySummary: BrainstormAppliedSummary = {
+        createdNodes: 0,
+        updatedNodes: 0,
+        deletedNodes: 0,
+        createdEdges: 0,
+        deletedEdges: 0,
+        skippedOps: 0,
+        entries: [],
+        affectedNodeIds: [],
+        skipped: [],
+        stepsCompleted: 0,
+        stepsPlanned: 0,
+        truncated: false,
+        factSummary,
+      };
+      const userMsg = createChatMessage({
+        id: userMessageId,
+        workspaceId: input.workspaceId,
+        role: "user",
+        content: input.userMessage?.trim() || "继续展开剩余未展开的模块。",
+        referencedNodeIds: [...(input.referencedNodeIds ?? [])],
+        createdAt: ts,
+        updatedAt: ts,
+      });
+      const assistantMsg = createChatMessage({
+        id: assistantMessageId,
+        workspaceId: input.workspaceId,
+        role: "assistant",
+        content: factSummary,
+        opsJson: null,
+        referencedNodeIds: [...(input.referencedNodeIds ?? [])],
+        appliedSummaryJson: JSON.stringify(emptySummary),
+        model,
+        createdAt: ts + 1,
+        updatedAt: ts + 1,
+      });
+      return {
+        turnId,
+        workspaceId: input.workspaceId,
+        userMessageId,
+        assistantMessageId,
+        done: Promise.resolve({
+          turnId,
+          workspaceId: input.workspaceId,
+          status: "completed",
+          model,
+          isDemo,
+          userMessage: userMsg,
+          assistantMessage: assistantMsg,
+          chatText: factSummary,
+          appliedOps: [],
+          summary: emptySummary,
+          finishReason: "stop",
+          undoEntry: null,
+        }),
+        stop: () => false,
+      };
+    }
+
     const rangeLabel = formatTargetRangeLabel(targets.map((t) => t.title));
     const titleList = targets
       .slice(0, 12)
       .map((t) => t.title.trim())
       .filter((t) => t.length > 0)
       .join("、");
-    const defaultPrompt =
-      targets.length > 0
-        ? `继续展开 ${rangeLabel || `剩余 ${targets.length} 个模块`}：请为以下模块使用 create_node 并指定 parentId 生成深入子节点与正文（${titleList}）。`
-        : "继续展开剩余未展开的模块。";
+    const defaultPrompt = `继续展开 ${rangeLabel || `剩余 ${targets.length} 个模块`}：请为以下模块使用 create_node 并指定 parentId 生成深入子节点与正文（${titleList}）。`;
     return this.startTurn({
       ...input,
       userMessage: input.userMessage?.trim() || defaultPrompt,
@@ -1268,6 +1441,9 @@ export class BrainstormController {
       }
       try {
         const parsed = JSON.parse(rec.applied_summary_json) as Partial<BrainstormAppliedSummary>;
+        if (parsed.undone === true) {
+          continue;
+        }
         if (Array.isArray(parsed.remainingTargets)) {
           return parsed.remainingTargets.filter(
             (t): t is BrainstormRemainingTarget =>
@@ -1618,19 +1794,26 @@ export class BrainstormController {
           }
         }
       }
-      const initialChildCountByNodeId = new Map<string, number>();
+      // P0-2: Snapshot turn-start updatedAt for every active node so user edits/drags that blur
+      // between steps (leaving getBusyNodeIds()) are permanently detected and protected!
+      const initialNodeUpdatedAt = new Map<string, number>();
+      const externallyModifiedNodeIds = new Set<string>();
+      for (const n of currentState.nodes) {
+        if (n.deletedAt === null) {
+          initialNodeUpdatedAt.set(n.id, n.updatedAt);
+        }
+      }
+
+      const initialChildCountByNodeId = computeDirectChildCountByNodeId(
+        currentState.nodes,
+        currentState.edges,
+      );
       const initialBodyCharsByNodeId = new Map<string, number>();
       for (const n of currentState.nodes) {
         if (n.deletedAt !== null) {
           continue;
         }
         initialBodyCharsByNodeId.set(n.id, n.content.trim().length);
-        if (n.parentId !== null) {
-          initialChildCountByNodeId.set(
-            n.parentId,
-            (initialChildCountByNodeId.get(n.parentId) ?? 0) + 1,
-          );
-        }
       }
 
       emitIfNotDiscarded({
@@ -1641,7 +1824,8 @@ export class BrainstormController {
         steps: planSteps.map((s) => ({ ...s })),
       });
 
-      // Live busy set refreshed right before every single op and step so concurrent user edits/drags are protected.
+      // Live busy set refreshed right before every single op and step so concurrent user edits/drags
+      // AND externally modified (edited & blurred) nodes are NEVER overwritten or moved!
       const liveBusyIds = new Set<string>();
       const refreshLiveBusyIds = (): void => {
         liveBusyIds.clear();
@@ -1650,6 +1834,9 @@ export class BrainstormController {
           for (const id of currentBusy) {
             liveBusyIds.add(id);
           }
+        }
+        for (const id of externallyModifiedNodeIds) {
+          liveBusyIds.add(id);
         }
       };
 
@@ -1686,6 +1873,20 @@ export class BrainstormController {
         if (!latestGraph) {
           return;
         }
+        // P0-2: Permanently record any active live node whose updatedAt moved ahead of AI's last
+        // written timestamp (or turn-start baseline), even if the user has already blurred it!
+        for (const liveNode of latestGraph.nodes) {
+          if (liveNode.deletedAt !== null) {
+            continue;
+          }
+          const baselineUpdatedAt =
+            aiWrittenNodeUpdatedAt.get(liveNode.id) ??
+            initialNodeUpdatedAt.get(liveNode.id) ??
+            Number.POSITIVE_INFINITY;
+          if (liveNode.updatedAt > baselineUpdatedAt) {
+            externallyModifiedNodeIds.add(liveNode.id);
+          }
+        }
         const mergedNodes = latestGraph.nodes.map(cloneNode);
         const presentNodeIds = new Set(mergedNodes.map((n) => n.id));
         for (const [delId, delNode] of deletedNodesInTurn.entries()) {
@@ -1713,6 +1914,7 @@ export class BrainstormController {
       let activeStepUpdatedNodes = 0;
       let activeStepCreatedEdges = 0;
       let activeStepDeletedNodes = 0;
+      let activeStepDeletedEdges = 0;
       let activeStepCreatedNodeIds: string[] = [];
       let activeStepSkippedEntries: GraphOpSkippedEntry[] = [];
 
@@ -1754,11 +1956,17 @@ export class BrainstormController {
           return;
         }
 
+        // P1-5: Zero-delta idempotent no-op returned the exact untouched input state reference.
+        if (step.state === currentState && op.op !== "organize_layout") {
+          return;
+        }
+
         appliedOps.push(op);
         activeStepCreatedNodes += step.createdNodeIds.length;
         activeStepUpdatedNodes += step.updatedNodeIds.length;
         activeStepCreatedEdges += step.createdEdgeIds.length;
         activeStepDeletedNodes += step.deletedNodeIds.length;
+        activeStepDeletedEdges += step.deletedEdgeIds.length;
         for (const nid of step.createdNodeIds) {
           activeStepCreatedNodeIds.push(nid);
           createdInThisTurn.add(nid);
@@ -1822,6 +2030,9 @@ export class BrainstormController {
         for (const busyId of liveBusyIds) {
           effectivePinned.add(busyId);
         }
+        for (const extId of externallyModifiedNodeIds) {
+          effectivePinned.add(extId);
+        }
 
         const layoutMovedPositions = new Map<string, LayoutPoint>();
         const layoutPreviousPositions = new Map<string, LayoutPoint>();
@@ -1871,7 +2082,7 @@ export class BrainstormController {
             nodes: nextNodes,
             edges: nextEdges,
             nodeSizes,
-            pinnedNodeIds: basePinned,
+            pinnedNodeIds: effectivePinned,
             busyNodeIds: liveBusyIds,
             ...(fontScaleFactor !== undefined ? { fontScaleFactor } : {}),
           });
@@ -2058,27 +2269,12 @@ export class BrainstormController {
           return [];
         }
         const activeNodesById = new Map<string, CanvasNode>();
-        const childCountByParent = new Map<string, number>();
         for (const n of state.nodes) {
-          if (n.deletedAt !== null) {
-            continue;
-          }
-          activeNodesById.set(n.id, n);
-          if (n.parentId !== null) {
-            childCountByParent.set(n.parentId, (childCountByParent.get(n.parentId) ?? 0) + 1);
+          if (n.deletedAt === null) {
+            activeNodesById.set(n.id, n);
           }
         }
-        for (const e of state.edges) {
-          if (e.deletedAt === null && e.kind === "branch" && activeNodesById.has(e.targetNodeId)) {
-            const tgt = activeNodesById.get(e.targetNodeId);
-            if (tgt && tgt.parentId !== e.sourceNodeId) {
-              childCountByParent.set(
-                e.sourceNodeId,
-                (childCountByParent.get(e.sourceNodeId) ?? 0) + 1,
-              );
-            }
-          }
-        }
+        const childCountByParent = computeDirectChildCountByNodeId(state.nodes, state.edges);
 
         const unfinished: string[] = [];
         for (const tid of plannedTargetIds) {
@@ -2149,11 +2345,37 @@ export class BrainstormController {
 
           const targetAttemptCounts = new Map<string, number>();
           const busySkippedTargetIds = new Set<string>();
+          // P0-1: Track substantively enriched previously-empty nodes & cumulative net node growth
+          // across steps for strict monotonic progress checks on unbounded continuation.
+          const enrichedNodeIds = new Set<string>();
+          let cumulativeNetNodeGrowth = 0;
+          let highWaterNetNodeGrowth = 0;
           let consecutiveZeroProgressSteps = 0;
           let driftRepairCountOnBatch = 0;
           let truncationRetryCountOnBatch = 0;
           let nextBatchTargetIds: string[] = [...(planSteps[0]?.targetNodeIds ?? [])];
           let stepObservation: string | null = null;
+
+          const formatDynamicStepGoal = (
+            batchTitles: readonly string[],
+            stepNum: number,
+            fallbackGoal?: string,
+          ): string => {
+            if (batchTitles.length > 0) {
+              const rangeLabel = formatTargetRangeLabel(batchTitles);
+              const verb = intent === "enrich_content" ? "补正文" : "展开";
+              const raw =
+                rangeLabel.length > 0 ? `${verb} ${rangeLabel}` : `${verb}第 ${stepNum} 批`;
+              return raw.length <= 24 ? raw : `${clampUtf16Safe(raw, 23).trimEnd()}…`;
+            }
+            const fallback =
+              fallbackGoal && fallbackGoal.trim().length > 0
+                ? fallbackGoal.trim()
+                : trimmedUserMessage.length > 0
+                  ? trimmedUserMessage
+                  : "处理当前指令";
+            return fallback.length <= 24 ? fallback : `${clampUtf16Safe(fallback, 23).trimEnd()}…`;
+          };
 
           // Multi-step Plan -> Act -> Observe -> Verify -> Converge loop (UNLIMITED on healthy progress!)
           let stepIndex = 0;
@@ -2164,6 +2386,7 @@ export class BrainstormController {
             activeStepUpdatedNodes = 0;
             activeStepCreatedEdges = 0;
             activeStepDeletedNodes = 0;
+            activeStepDeletedEdges = 0;
             activeStepCreatedNodeIds = [];
             activeStepSkippedEntries = [];
 
@@ -2201,7 +2424,9 @@ export class BrainstormController {
               resetTempIds: stepIndex > 1,
             });
 
-            // Ensure planSteps has an entry for this step
+            // P1-11: Whenever `currentBatchTitles.length > 0`, ALWAYS derive `stepGoal` directly from
+            // `currentBatchTitles` instead of indexing into static `initialPlanSteps` which shifts
+            // out of alignment once a repair or truncation-relay step is inserted!
             const currentBatchTitles = currentBatchTargetIds.map(
               (id) =>
                 activeNodeByIdBeforeStep.get(id)?.title ??
@@ -2210,14 +2435,14 @@ export class BrainstormController {
                 id,
             );
             const existingPlanEntry = planSteps[stepIndex - 1];
-            const stepGoal =
-              existingPlanEntry?.goal ??
-              (currentBatchTitles.length > 0
-                ? `${intent === "enrich_content" ? "补正文" : "展开"} ${formatTargetRangeLabel(currentBatchTitles)}`
-                : clampUtf16Safe(trimmedUserMessage, 24));
+            const stepGoal = formatDynamicStepGoal(
+              currentBatchTitles,
+              stepIndex,
+              existingPlanEntry?.goal,
+            );
             const stepPlanEntry: PlannedBrainstormStep = {
               step: stepIndex,
-              id: existingPlanEntry?.id ?? `step-${stepIndex}`,
+              id: `step-${stepIndex}`,
               goal: stepGoal,
               targetNodeIds: currentBatchTargetIds,
               targetTitles: currentBatchTitles,
@@ -2353,7 +2578,7 @@ export class BrainstormController {
                   stepStatus = chunk.code === "ABORTED" ? "aborted" : "error";
                   stepFinishReason = stepStatus === "aborted" ? "aborted" : undefined;
                   errorCode = chunk.code;
-                  errorMessage = chunk.message;
+                  errorMessage = redactPlaintextSecrets(chunk.message);
                   break;
                 } else if (chunk.type === "done") {
                   stepFinishReason = controller.signal.aborted ? "aborted" : chunk.finishReason;
@@ -2402,7 +2627,9 @@ export class BrainstormController {
                 stepStatus = "error";
                 stepFinishReason = undefined;
                 errorCode = "PROVIDER_ERROR";
-                errorMessage = err instanceof Error ? err.message : String(err);
+                errorMessage = redactPlaintextSecrets(
+                  err instanceof Error ? err.message : String(err),
+                );
               }
             }
 
@@ -2441,6 +2668,7 @@ export class BrainstormController {
                     updatedNodes: activeStepUpdatedNodes,
                     createdEdges: activeStepCreatedEdges,
                     deletedNodes: activeStepDeletedNodes,
+                    deletedEdges: activeStepDeletedEdges,
                     skippedOps: activeStepSkippedEntries.length,
                     finishReason: "aborted",
                   },
@@ -2476,6 +2704,7 @@ export class BrainstormController {
                     updatedNodes: activeStepUpdatedNodes,
                     createdEdges: activeStepCreatedEdges,
                     deletedNodes: activeStepDeletedNodes,
+                    deletedEdges: activeStepDeletedEdges,
                     skippedOps: activeStepSkippedEntries.length,
                     finishReason: "aborted",
                   },
@@ -2508,6 +2737,7 @@ export class BrainstormController {
               updatedNodes: activeStepUpdatedNodes,
               createdEdges: activeStepCreatedEdges,
               deletedNodes: activeStepDeletedNodes,
+              deletedEdges: activeStepDeletedEdges,
               skippedOps: activeStepSkippedEntries.length,
               finishReason: resolvedStepFinishReason,
             };
@@ -2535,6 +2765,7 @@ export class BrainstormController {
               activeStepUpdatedNodes === 0 &&
               activeStepCreatedEdges === 0 &&
               activeStepDeletedNodes === 0 &&
+              activeStepDeletedEdges === 0 &&
               activeStepSkippedEntries.length > 0 &&
               activeStepSkippedEntries.every((s) => s.reason === "busy");
 
@@ -2561,6 +2792,22 @@ export class BrainstormController {
 
             // Sync with live graph before observing post-step remaining targets
             syncCurrentStateFromLiveGraph();
+            let newlyEnrichedNodeCount = 0;
+            for (const node of currentState.nodes) {
+              if (node.deletedAt !== null) {
+                continue;
+              }
+              if (
+                initialBodyCharsByNodeId.get(node.id) === 0 &&
+                !enrichedNodeIds.has(node.id) &&
+                node.content.trim().length > 0
+              ) {
+                enrichedNodeIds.add(node.id);
+                newlyEnrichedNodeCount += 1;
+              }
+            }
+            cumulativeNetNodeGrowth += stepOutcome.createdNodes - stepOutcome.deletedNodes;
+
             const allUnfinishedTargetIds = computeUnfinishedTargetIds(currentState);
             const dispatchableRemainingTargetIds = allUnfinishedTargetIds.filter(
               (tid) => !busySkippedTargetIds.has(tid) && (targetAttemptCounts.get(tid) ?? 0) < 2,
@@ -2583,13 +2830,22 @@ export class BrainstormController {
               truncationRetryCountOnBatch,
               aborted: controller.signal.aborted || active.discarded,
               fatalError: false,
+              newlyEnrichedNodeCount,
+              cumulativeNetNodeGrowth,
+              highWaterNetNodeGrowth,
               ...(input.batchSize !== undefined ? { batchSize: input.batchSize } : {}),
               ...(input.maxSteps !== undefined ? { maxSteps: input.maxSteps } : {}),
             });
+            if (cumulativeNetNodeGrowth > highWaterNetNodeGrowth) {
+              highWaterNetNodeGrowth = cumulativeNetNodeGrowth;
+            }
 
             consecutiveZeroProgressSteps = decision.nextZeroProgressCount;
 
             if (decision.action === "converge") {
+              if (dispatchableRemainingTargetIds.length === 0) {
+                planSteps.length = stepIndex;
+              }
               finalStopReason = decision.stopReason;
               break;
             }
@@ -2598,7 +2854,8 @@ export class BrainstormController {
               stepOutcome.createdNodes > 0 ||
               stepOutcome.updatedNodes > 0 ||
               stepOutcome.createdEdges > 0 ||
-              stepOutcome.deletedNodes > 0;
+              stepOutcome.deletedNodes > 0 ||
+              (stepOutcome.deletedEdges ?? 0) > 0;
 
             if (decision.action === "repair_step") {
               driftRepairCountOnBatch += 1;
@@ -2624,6 +2881,51 @@ export class BrainstormController {
             const postStepActiveById = new Map(
               currentState.nodes.filter((n) => n.deletedAt === null).map((n) => [n.id, n]),
             );
+
+            // P1-11: Dynamically refresh subsequent "pending" planned steps from the latest
+            // `decision.targetNodeIds` + remaining `dispatchableRemainingTargetIds` so
+            // `turn_plan_updated` always mirrors the exact remaining modules!
+            planSteps.length = stepIndex;
+            const futureTargetBatches: string[][] = [];
+            const nextStepIds = decision.targetNodeIds.filter((id) => postStepActiveById.has(id));
+            if (nextStepIds.length > 0) {
+              futureTargetBatches.push(nextStepIds);
+              const nextSet = new Set(nextStepIds);
+              const afterNextIds = dispatchableRemainingTargetIds.filter(
+                (id) => !nextSet.has(id) && postStepActiveById.has(id),
+              );
+              for (const batch of partitionBalancedBatches(afterNextIds, input.batchSize)) {
+                futureTargetBatches.push(batch);
+              }
+            } else if (dispatchableRemainingTargetIds.length > 0) {
+              const activeRemaining = dispatchableRemainingTargetIds.filter((id) =>
+                postStepActiveById.has(id),
+              );
+              for (const batch of partitionBalancedBatches(activeRemaining, input.batchSize)) {
+                futureTargetBatches.push(batch);
+              }
+            } else {
+              futureTargetBatches.push([]);
+            }
+            for (let bIdx = 0; bIdx < futureTargetBatches.length; bIdx += 1) {
+              const batchIds = futureTargetBatches[bIdx] ?? [];
+              const plannedStepNum = stepIndex + 1 + bIdx;
+              const batchTitles = batchIds.map(
+                (id) =>
+                  postStepActiveById.get(id)?.title ??
+                  plannedTargetTitleById.get(id) ??
+                  postStepSnap.realIdToAlias[id] ??
+                  id,
+              );
+              planSteps.push({
+                step: plannedStepNum,
+                id: `step-${plannedStepNum}`,
+                goal: formatDynamicStepGoal(batchTitles, plannedStepNum),
+                targetNodeIds: batchIds,
+                targetTitles: batchTitles,
+                status: "pending",
+              });
+            }
             const createdObsNodes: StepObservationCreatedNode[] = [];
             for (const cid of activeStepCreatedNodeIds) {
               const node = postStepActiveById.get(cid);
@@ -2687,6 +2989,9 @@ export class BrainstormController {
           }
         }
       }
+
+      // P0-2: Sync live graph right before terminal finalize() so any post-step user edit/blur is captured!
+      syncCurrentStateFromLiveGraph();
 
       // Finalize turn state & merge layout-moved pre-existing nodes into the SINGLE atomic BrainstormTurnUndoEntry.
       const finalized = executor.finalize(currentState);
@@ -2817,7 +3122,8 @@ export class BrainstormController {
         (e) => e.deletedAt === null && e.kind === "cross_link",
       ).length;
 
-      const stepsCompletedCount = completedStepSummaries.length;
+      // P1-9: Count ONLY steps with status === "done" OR status === "partial" that applied >= 1 effective mutation
+      const stepsCompletedCount = countEffectiveCompletedSteps(completedStepSummaries);
       const stepsPlannedCount = Math.max(planSteps.length, stepsCompletedCount, 1);
 
       const summaryBaseForHonesty: BrainstormAppliedSummary = {
@@ -2848,37 +3154,44 @@ export class BrainstormController {
         !anyIntentDriftDetected &&
         remainingTargets.length === 0;
 
+      // P2-2: Monotonic supplement character budget strictly derived from factSummary.length
       const honestSupplement = sanitizeModelSupplement(
         latestNonEmptyRawChatText,
         summaryBaseForHonesty,
         {
           isPureQa,
-          ...(factSummary.length > 0 && factSummary.length < 56
-            ? { maxChars: Math.max(24, 80 - factSummary.length - 1) }
-            : {}),
+          factSummaryLength: factSummary.length,
         },
       );
 
-      const suggestedNextActions =
-        terminalStatus === "completed" || terminalStatus === "aborted"
-          ? deriveSuggestedNextActions(summaryBaseForHonesty, postTurnSnapshot, {
-              crossLinkCount,
-              intent,
-            })
-          : [];
+      // P1-10: Also derive actionable suggestedNextActions on terminalStatus === "error"
+      const suggestedNextActions = deriveSuggestedNextActions(
+        summaryBaseForHonesty,
+        postTurnSnapshot,
+        {
+          crossLinkCount,
+          intent,
+          status: terminalStatus,
+          isPureQa,
+        },
+      );
 
       const finalSummary: BrainstormAppliedSummary = {
         ...summaryBaseForHonesty,
-        ...(factSummary.length > 0 ? { factSummary } : {}),
-        ...(honestSupplement.length > 0 ? { honestSupplement } : {}),
+        ...(factSummary.length > 0 ? { factSummary: redactPlaintextSecrets(factSummary) } : {}),
+        ...(honestSupplement.length > 0
+          ? { honestSupplement: redactPlaintextSecrets(honestSupplement) }
+          : {}),
         ...(suggestedNextActions.length > 0 ? { suggestedNextActions } : {}),
       };
 
-      const finalChatText = isPureQa
+      // P1-8: Redact plaintext secrets from finalChatText before saving assistantChatMessage
+      const rawFinalChatText = isPureQa
         ? latestNonEmptyRawChatText
         : factSummary.length > 0 && honestSupplement.length > 0
           ? `${factSummary}\n${honestSupplement}`
           : factSummary || honestSupplement;
+      const finalChatText = redactPlaintextSecrets(rawFinalChatText);
 
       const finishedAt = Math.max(startedAt + 1, this.now());
       const assistantChatMessage = clampChatMessageToBounds(
@@ -2945,7 +3258,10 @@ export class BrainstormController {
             continue;
           }
           const aiUpdatedAt = aiWrittenNodeUpdatedAt.get(nid);
-          if (liveNode && aiUpdatedAt !== undefined && liveNode.updatedAt > aiUpdatedAt) {
+          if (
+            externallyModifiedNodeIds.has(nid) ||
+            (liveNode && aiUpdatedAt !== undefined && liveNode.updatedAt > aiUpdatedAt)
+          ) {
             continue;
           }
           nodesToPersist.push(node);

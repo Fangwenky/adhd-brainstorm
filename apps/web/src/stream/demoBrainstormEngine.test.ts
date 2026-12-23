@@ -3,6 +3,9 @@ import {
   BRAINSTORM_CHAT_MARKER,
   BRAINSTORM_END_OPS_MARKER,
   BRAINSTORM_OPS_MARKER,
+  BRAINSTORM_STEP_INTENT_MARKER,
+  BRAINSTORM_STEP_STATUS_CONTINUE_MARKER,
+  BRAINSTORM_STEP_STATUS_DONE_MARKER,
   type CanvasEdge,
   type CanvasNode,
   computeRectAxisGap,
@@ -520,5 +523,73 @@ describe("demoBrainstormEngine — zero-key multi-turn pipeline integration", ()
     const redone = await controller.redoTurn(wsId);
     expect(redone).not.toBeNull();
     expect(workspaces.get(wsId)?.nodes.filter((n) => n.deletedAt === null)).toHaveLength(22);
+  });
+
+  it("[v0.7-M2 R2 P2-7] extracts aliases with bracketed titles, strips STEP_INTENT/STEP_STATUS markers, and respects abort before final done chunk", async () => {
+    // 1. Card titles containing `]` inside next_directive / remaining_targets + STEP_INTENT/STEP_STATUS markers
+    const plan = buildDemoBrainstormScript([
+      {
+        role: "user",
+        content: [
+          "<canvas_state>",
+          `[N1|note|root] 根主题 ${BRAINSTORM_STEP_INTENT_MARKER}`,
+          `[N2|note|d1|LEAF] 01 [Beta] 契约 ${BRAINSTORM_STEP_STATUS_CONTINUE_MARKER}`,
+          `[N3|note|d1|LEAF] 02 [v2] 上下文 ${BRAINSTORM_STEP_STATUS_DONE_MARKER}`,
+          "</canvas_state>",
+          "",
+          "<user_message>将每个模块都展开</user_message>",
+          "",
+          '<step_observation step="1" finish_reason="stop">',
+          "applied: created=0, updated=0, edges=0, deleted=0, skipped=0",
+          "remaining_targets: [N2(01 [Beta] 契约), N3(02 [v2] 上下文)]",
+          "next_directive: 请专注展开本批目标 [N2(01 [Beta] 契约), N3(02 [v2] 上下文)]，为每个目标创建子节点。",
+          "</step_observation>",
+        ].join("\n"),
+      },
+    ]);
+    const parentAliases = plan.ops
+      .filter((o) => o.op === "create_node")
+      .map((o) => (o.op === "create_node" ? o.parentId : undefined));
+    expect(parentAliases).toContain("N2");
+    expect(parentAliases).toContain("N3");
+    const wire = formatDemoBrainstormProtocol(plan);
+    expect(wire).not.toContain(BRAINSTORM_STEP_INTENT_MARKER);
+
+    // 2. Abort triggered during final delta chunk yields finishReason: "aborted" instead of "stop"
+    const adapter = createDemoBrainstormAdapter({ chunkSize: 100_000, chunkDelayMs: 0 });
+    const ac = new AbortController();
+    const chunks = [];
+    for await (const chunk of adapter.stream(
+      {
+        requestId: "req-abort-tail",
+        nodeId: "msg-1",
+        profileId: "demo",
+        model: DEMO_BRAINSTORM_MODEL_ID,
+        messages: [{ role: "user", content: "测试主题" }],
+        signal: ac.signal,
+      },
+      {
+        profile: {
+          id: "demo",
+          name: "Demo",
+          adapterKind: "openai_compat",
+          baseUrl: "",
+          defaultModel: DEMO_BRAINSTORM_MODEL_ID,
+          config: {},
+          encryptedSecret: null,
+          syncScope: "local_only",
+          createdAt: 0,
+          updatedAt: 0,
+          deletedAt: null,
+        },
+      },
+    )) {
+      chunks.push(chunk);
+      if (chunk.type === "delta") {
+        ac.abort();
+      }
+    }
+    const doneChunk = chunks.find((c) => c.type === "done");
+    expect(doneChunk).toEqual({ type: "done", finishReason: "aborted" });
   });
 });

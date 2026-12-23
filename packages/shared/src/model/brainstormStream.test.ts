@@ -1076,4 +1076,107 @@ describe("Brainstorm cross-model single-stream protocol & parser", () => {
     expect(stepMsgs[0]?.content).toBe(BRAINSTORM_SYSTEM_PROMPT);
     expect(stepMsgs[stepMsgs.length - 1]?.content).toContain('<step_observation step="1"');
   });
+
+  it("[v0.7-M2 R2 P1-1 & P1-2] enforces inverted execution-first BRAINSTORM_SYSTEM_PROMPT, 4 KiB STEP_INTENT cap, omitted END_OPS before CHAT, and 1-char vs whole-string newline parity", () => {
+    // 1. P1-1: Static BRAINSTORM_SYSTEM_PROMPT puts <!--GRAPH_OPS--> BEFORE <!--END_OPS-->, STEP_STATUS, and <!--CHAT-->
+    const opsPos = BRAINSTORM_SYSTEM_PROMPT.indexOf(BRAINSTORM_OPS_MARKER);
+    const endOpsPos = BRAINSTORM_SYSTEM_PROMPT.indexOf(BRAINSTORM_END_OPS_MARKER);
+    const statusContinuePos = BRAINSTORM_SYSTEM_PROMPT.indexOf(
+      BRAINSTORM_STEP_STATUS_CONTINUE_MARKER,
+    );
+    const chatPos = BRAINSTORM_SYSTEM_PROMPT.indexOf(BRAINSTORM_CHAT_MARKER);
+    expect(opsPos).toBeGreaterThan(-1);
+    expect(endOpsPos).toBeGreaterThan(opsPos);
+    expect(statusContinuePos).toBeGreaterThan(endOpsPos);
+    expect(chatPos).toBeGreaterThan(statusContinuePos);
+    expect(BRAINSTORM_SYSTEM_PROMPT).toContain("<step_observation>");
+    expect(BRAINSTORM_SYSTEM_PROMPT).toContain("DRIFT_WARNING");
+
+    // 2. P1-2(a): Unclosed >4 KiB <!--STEP_INTENT--> hits 4 KiB buffer cap in linear time without swallowing ops or STEP_STATUS
+    const oversizedIntent =
+      `${BRAINSTORM_STEP_INTENT_MARKER}\n` +
+      `${"意".repeat(5_000)}\n` +
+      `${BRAINSTORM_OPS_MARKER}\n` +
+      '{"op":"set_root","nodeId":"N1","isRoot":true}\n' +
+      `${BRAINSTORM_END_OPS_MARKER}\n` +
+      `${BRAINSTORM_STEP_STATUS_DONE_MARKER}`;
+    const startMs = performance.now();
+    const capParser = createBrainstormStreamParser();
+    for (let i = 0; i < oversizedIntent.length; i += 32) {
+      capParser.push(oversizedIntent.slice(i, i + 32));
+    }
+    const capSnap = capParser.flush();
+    expect(performance.now() - startMs).toBeLessThan(200);
+    expect((capSnap.stepIntentRaw ?? "").length).toBeLessThanOrEqual(4096);
+    expect(capSnap.ops).toEqual([{ op: "set_root", nodeId: "N1", isRoot: true }]);
+    expect(capSnap.stepStatus).toBe("done");
+    expect(capSnap.skippedOps).toEqual([]);
+
+    // STEP_STATUS embedded inside STEP_INTENT before GRAPH_OPS is also extracted cleanly
+    const intentWithStatus = [
+      BRAINSTORM_STEP_INTENT_MARKER,
+      `{"goal":"batch 1"} ${BRAINSTORM_STEP_STATUS_CONTINUE_MARKER}`,
+      BRAINSTORM_OPS_MARKER,
+      '{"op":"organize_layout","scope":"workspace"}',
+      BRAINSTORM_END_OPS_MARKER,
+    ].join("\n");
+    const intentStatusSnap = parseBrainstormStream(intentWithStatus);
+    expect(intentStatusSnap.stepStatus).toBe("continue");
+    expect(intentStatusSnap.stepIntentRaw).toBe('{"goal":"batch 1"}');
+    expect(intentStatusSnap.ops).toHaveLength(1);
+
+    // 3. P1-2(b): Omitted <!--END_OPS--> before <!--CHAT--> transitions cleanly into in_chat (zero malformed_json!)
+    const omittedEndOps = [
+      BRAINSTORM_OPS_MARKER,
+      '{"op":"create_node","tempId":"t1","title":"节点一"}',
+      BRAINSTORM_CHAT_MARKER,
+      "已完成节点补充，未输出 END_OPS 标记。",
+    ].join("\n");
+    const wholeOmitted = parseBrainstormStream(omittedEndOps);
+    expect(wholeOmitted.ops).toHaveLength(1);
+    expect(wholeOmitted.skippedOps).toEqual([]);
+    expect(wholeOmitted.chatText).toBe("已完成节点补充，未输出 END_OPS 标记。");
+
+    const charOmittedParser = createBrainstormStreamParser();
+    for (const ch of omittedEndOps) {
+      charOmittedParser.push(ch);
+    }
+    const charOmitted = charOmittedParser.flush();
+    expect(charOmitted.ops).toEqual(wholeOmitted.ops);
+    expect(charOmitted.skippedOps).toEqual([]);
+    expect(charOmitted.chatText).toBe(wholeOmitted.chatText);
+
+    // 4. P1-2(c): 1-char streaming vs whole-string parity with \n<!--GRAPH_OPS--> and \n<!--STEP_STATUS: continue-->
+    const longChatWithGraphOps =
+      `${BRAINSTORM_CHAT_MARKER}\n` +
+      "这是一段超过二十四个字符的长聊天内容用于验证换行回退窗口完全一致。\n\n" +
+      `${BRAINSTORM_OPS_MARKER}\n` +
+      '{"op":"set_root","nodeId":"N1","isRoot":true}\n' +
+      `${BRAINSTORM_END_OPS_MARKER}`;
+    const wholeParity1 = parseBrainstormStream(longChatWithGraphOps);
+    const charParser1 = createBrainstormStreamParser();
+    for (const ch of longChatWithGraphOps) {
+      charParser1.push(ch);
+    }
+    const charParity1 = charParser1.flush();
+    expect(charParity1.chatText).toBe(wholeParity1.chatText);
+    expect(charParity1.chatText.endsWith("\n")).toBe(false);
+
+    const longChatWithStepStatus =
+      `${BRAINSTORM_OPS_MARKER}\n` +
+      '{"op":"set_root","nodeId":"N1","isRoot":true}\n' +
+      `${BRAINSTORM_END_OPS_MARKER}\n` +
+      `${BRAINSTORM_CHAT_MARKER}\n` +
+      "这是一段超过二十四个字符的补充说明用于验证尾部状态标记换行剥离。\n" +
+      `${BRAINSTORM_STEP_STATUS_CONTINUE_MARKER}`;
+    const wholeParity2 = parseBrainstormStream(longChatWithStepStatus);
+    const charParser2 = createBrainstormStreamParser();
+    for (const ch of longChatWithStepStatus) {
+      charParser2.push(ch);
+    }
+    const charParity2 = charParser2.flush();
+    expect(charParity2.chatText).toBe(wholeParity2.chatText);
+    expect(charParity2.chatText.endsWith("\n")).toBe(false);
+    expect(charParity2.stepStatus).toBe("continue");
+  });
 });

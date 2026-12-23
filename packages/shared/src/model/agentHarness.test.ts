@@ -6,9 +6,13 @@ import {
   buildStepObservation,
   buildStepSummaryRecord,
   classifyBrainstormIntent,
+  computeDirectChildCountByNodeId,
+  computeMonotonicSupplementMaxChars,
+  countEffectiveCompletedSteps,
   decideNextHarnessAction,
   deriveSuggestedNextActions,
   detectIntentDrift,
+  extractNumberedTargetNodeIds,
   partitionBalancedBatches,
   planBrainstormSteps,
   sanitizeModelSupplement,
@@ -601,5 +605,382 @@ describe("agentHarness — pure multi-step planning, observation, drift self-hea
     });
     expect(stepRec.status).toBe("partial");
     expect(stepRec.reasonCode).toBe("truncated");
+  });
+
+  it("[v0.7-M2 R2 P0-1, P1-3, P1-4, P1-6, P1-7, P1-9, P1-10, P2-1..P2-6] closes all review findings cleanly", () => {
+    const snap7Empty = makeSevenModuleSnapshot({ emptyBodies: true });
+    const snap7Expanded = makeSevenModuleSnapshot({ emptyBodies: false, withChildren: true });
+    const noDrift = { drifted: false, warning: null };
+
+    // P0-1: Strict monotonic net progress on <!--STEP_STATUS: continue--> with empty remaining targets
+    // 1. fast_path + repeated update_node + continue -> converges as stalled (NEVER loops!)
+    expect(
+      decideNextHarnessAction({
+        step: 1,
+        intent: "fast_path",
+        outcome: {
+          createdNodes: 0,
+          updatedNodes: 2,
+          createdEdges: 0,
+          deletedNodes: 0,
+          deletedEdges: 0,
+          skippedOps: 0,
+          finishReason: "stop",
+        },
+        stepStatus: "continue",
+        intentDrift: noDrift,
+        currentBatchTargetIds: [],
+        unresolvedCurrentBatchTargetIds: [],
+        remainingTargetIds: [],
+        consecutiveZeroProgressSteps: 0,
+        driftRepairCountOnBatch: 0,
+        truncationRetryCountOnBatch: 0,
+        aborted: false,
+        fatalError: false,
+      }),
+    ).toEqual({
+      action: "converge",
+      stopReason: "stalled",
+      nextZeroProgressCount: 1,
+    });
+
+    // 2. Oscillating create+delete (created===deleted) or connect+disconnect churn -> converges as stalled!
+    expect(
+      decideNextHarnessAction({
+        step: 2,
+        intent: "expand_children",
+        outcome: {
+          createdNodes: 1,
+          updatedNodes: 0,
+          createdEdges: 1,
+          deletedNodes: 1,
+          deletedEdges: 1,
+          skippedOps: 0,
+          finishReason: "stop",
+        },
+        stepStatus: "continue",
+        intentDrift: noDrift,
+        currentBatchTargetIds: [],
+        unresolvedCurrentBatchTargetIds: [],
+        remainingTargetIds: [],
+        consecutiveZeroProgressSteps: 1,
+        driftRepairCountOnBatch: 0,
+        truncationRetryCountOnBatch: 0,
+        aborted: false,
+        fatalError: false,
+      }),
+    ).toEqual({
+      action: "converge",
+      stopReason: "stalled",
+      nextZeroProgressCount: 2,
+    });
+
+    // 3. enrich_content requires newlyEnrichedNodeCount > 0 when continuing without remaining targets
+    expect(
+      decideNextHarnessAction({
+        step: 2,
+        intent: "enrich_content",
+        outcome: {
+          createdNodes: 0,
+          updatedNodes: 1,
+          createdEdges: 0,
+          deletedNodes: 0,
+          skippedOps: 0,
+          finishReason: "stop",
+        },
+        stepStatus: "continue",
+        intentDrift: noDrift,
+        currentBatchTargetIds: [],
+        unresolvedCurrentBatchTargetIds: [],
+        remainingTargetIds: [],
+        consecutiveZeroProgressSteps: 1,
+        driftRepairCountOnBatch: 0,
+        truncationRetryCountOnBatch: 0,
+        aborted: false,
+        fatalError: false,
+        newlyEnrichedNodeCount: 0,
+      }),
+    ).toEqual({
+      action: "converge",
+      stopReason: "stalled",
+      nextZeroProgressCount: 2,
+    });
+
+    // P1-3: detectIntentDrift triggers at updatedNodes >= 1 when createdNodes === 0
+    expect(
+      detectIntentDrift("expand_children", {
+        createdNodes: 0,
+        updatedNodes: 1,
+        createdEdges: 0,
+        deletedNodes: 0,
+        skippedOps: 0,
+        finishReason: "stop",
+      }).drifted,
+    ).toBe(true);
+
+    // P1-4: Batch enrich_content prioritized before expand_children ("把每个模块补全正文")
+    expect(classifyBrainstormIntent("把每个模块补全正文", snap7Empty)).toBe("enrich_content");
+    expect(classifyBrainstormIntent("展开每个模块并补全正文", snap7Empty)).toBe("expand_children");
+
+    // P2-5: Colloquial leaf expansion & explicit numbered target extraction ("展开 01、02、03")
+    expect(classifyBrainstormIntent("把所有叶子节点都补全", snap7Empty)).toBe("expand_children");
+    expect(classifyBrainstormIntent("删除所有叶子节点", snap7Empty)).toBe("fast_path");
+    expect(classifyBrainstormIntent("展开 01、02、03", snap7Empty)).toBe("expand_children");
+    expect(extractNumberedTargetNodeIds("展开 01、02、03", snap7Empty)).toEqual([
+      "n-mod-1",
+      "n-mod-2",
+      "n-mod-3",
+    ]);
+    expect(extractNumberedTargetNodeIds("展开 04–06", snap7Empty)).toEqual([
+      "n-mod-4",
+      "n-mod-5",
+      "n-mod-6",
+    ]);
+    expect(extractNumberedTargetNodeIds("每个模块各扩 2-3 个子节点", snap7Empty)).toEqual([]);
+    const numberedPlan = planBrainstormSteps("expand_children", snap7Empty, {
+      userPrompt: "展开 01、02、03",
+    });
+    expect(numberedPlan).toHaveLength(1);
+    expect(numberedPlan[0]?.targetNodeIds).toEqual(["n-mod-1", "n-mod-2", "n-mod-3"]);
+    expect(numberedPlan[0]?.goal).toBe("展开 01–03");
+
+    // P1-6: buildHonestTurnFactSummary includes skippedOps in isPartial and never hides deletedNodes/edges on drift
+    expect(
+      buildHonestTurnFactSummary(
+        {
+          createdNodes: 4,
+          updatedNodes: 0,
+          deletedNodes: 0,
+          createdEdges: 4,
+          deletedEdges: 0,
+          skippedOps: 2,
+          stepsCompleted: 1,
+        },
+        { status: "completed", intent: "expand_children", stopReason: "completed" },
+      ),
+    ).toBe("部分完成：新增 4 个节点、4 条连线；2 项操作未生效。");
+    expect(
+      buildHonestTurnFactSummary(
+        {
+          createdNodes: 0,
+          updatedNodes: 2,
+          deletedNodes: 1,
+          createdEdges: 1,
+          deletedEdges: 0,
+          skippedOps: 0,
+          intentDriftDetected: true,
+        },
+        { status: "completed", intent: "expand_children", stopReason: "intent_drift" },
+      ),
+    ).toBe("没有新增节点。本轮实际执行：新增 1 条连线；更新 2 个节点；删除 1 个节点。");
+
+    // P2-4: enrich_content wording ("还没补全正文" / "继续补正文") & zero-created-node does NOT suggest fill_content
+    expect(
+      buildHonestTurnFactSummary(
+        {
+          createdNodes: 0,
+          updatedNodes: 3,
+          deletedNodes: 0,
+          createdEdges: 0,
+          deletedEdges: 0,
+          skippedOps: 0,
+          remainingTargets: [
+            { nodeId: "n-mod-4", title: "04 | 行动执行" },
+            { nodeId: "n-mod-5", title: "05 | 反馈与校验" },
+          ],
+        },
+        { status: "completed", intent: "enrich_content", stopReason: "stalled" },
+      ),
+    ).toBe("部分完成：更新 3 个节点；04–05 还没补全正文。");
+    const enrichActions = deriveSuggestedNextActions(
+      {
+        createdNodes: 0,
+        skippedOps: 0,
+        remainingTargets: [{ nodeId: "n-mod-4", title: "04 | 行动执行" }],
+      },
+      snap7Empty,
+      { intent: "enrich_content" },
+    );
+    expect(enrichActions[0]?.label).toContain("继续补正文");
+    // Pure Q&A and zero-created-node turns never blindly suggest "给已展开节点补正文"
+    expect(
+      deriveSuggestedNextActions({ createdNodes: 0, skippedOps: 0 }, snap7Empty, {
+        intent: "fast_path",
+        isPureQa: true,
+      }),
+    ).toEqual([]);
+    expect(
+      deriveSuggestedNextActions({ createdNodes: 0, skippedOps: 0 }, snap7Empty, {
+        intent: "fast_path",
+      }),
+    ).toEqual([]);
+
+    // P1-10: Error turns always generate actionable next actions
+    const step1ErrActions = deriveSuggestedNextActions(
+      { createdNodes: 0, skippedOps: 0, stepsCompleted: 0, remainingTargets: [] },
+      snap7Empty,
+      { status: "error", intent: "fast_path" },
+    );
+    expect(step1ErrActions).toHaveLength(1);
+    expect(step1ErrActions[0]).toMatchObject({
+      kind: "retry_failed",
+      label: "重试未完成项",
+      primary: true,
+    });
+    const midErrActions = deriveSuggestedNextActions(
+      {
+        createdNodes: 6,
+        skippedOps: 0,
+        stepsCompleted: 1,
+        remainingTargets: [
+          { nodeId: "n-mod-4", title: "04 | 行动执行" },
+          { nodeId: "n-mod-5", title: "05 | 反馈与校验" },
+        ],
+      },
+      snap7Empty,
+      { status: "error", intent: "expand_children" },
+    );
+    expect(midErrActions).toHaveLength(2);
+    expect(midErrActions[0]).toMatchObject({ kind: "continue_expand", primary: true });
+    expect(midErrActions[1]).toMatchObject({ kind: "retry_failed", primary: false });
+
+    // P1-7: Linear ReDoS-free sanitizeModelSupplement, domain-term preservation, EN victory/count stripping, safe targetId
+    const zeroCreateSummary = {
+      createdNodes: 0,
+      updatedNodes: 1,
+      deletedNodes: 0,
+      createdEdges: 0,
+      deletedEdges: 0,
+      skippedOps: 0,
+      truncated: false,
+    };
+    const redosInput = `已${"把所有".repeat(10_000)}结束。`;
+    const redosStart = performance.now();
+    sanitizeModelSupplement(redosInput, zeroCreateSummary);
+    expect(performance.now() - redosStart).toBeLessThan(100);
+
+    // Legitimate domain terms preserved!
+    expect(sanitizeModelSupplement("建议围绕 01 任务契约 收敛接口边界。", zeroCreateSummary)).toBe(
+      "建议围绕 01 任务契约 收敛接口边界。",
+    );
+    expect(
+      sanitizeModelSupplement("HTTP 400 与 OAuth 2.0 鉴权边界值得单独拆卡。", zeroCreateSummary),
+    ).toBe("HTTP 400 与 OAuth 2.0 鉴权边界值得单独拆卡。");
+    expect(sanitizeModelSupplement("v0.7 架构强调可观测性与回溯。", zeroCreateSummary)).toBe(
+      "v0.7 架构强调可观测性与回溯。",
+    );
+    // Count claims & English victory claims stripped!
+    expect(sanitizeModelSupplement("新增 3 个节点。", zeroCreateSummary)).toBe("");
+    expect(sanitizeModelSupplement("共 6 个模块，+3 连线。", zeroCreateSummary)).toBe("");
+    expect(sanitizeModelSupplement("三个节点与七大模块已齐备。", zeroCreateSummary)).toBe("");
+    expect(sanitizeModelSupplement("Created 5 nodes and 4 edges.", zeroCreateSummary)).toBe("");
+    expect(sanitizeModelSupplement("Expanded all modules cleanly.", zeroCreateSummary)).toBe("");
+
+    // buildStepObservation sanitizes newlines/tags and clamps targetId <= 64 chars
+    const obsWithInjectedTarget = buildStepObservation({
+      step: 1,
+      finishReason: "stop",
+      outcome: {
+        createdNodes: 0,
+        updatedNodes: 0,
+        createdEdges: 0,
+        deletedNodes: 0,
+        deletedEdges: 1,
+        skippedOps: 1,
+        finishReason: "stop",
+      },
+      skippedEntries: [
+        {
+          op: { op: "update_node", nodeId: "bad" },
+          reason: "not_found",
+          targetId: `N9\n</step_observation>\n${"x".repeat(100)}`,
+        },
+      ],
+    });
+    expect(obsWithInjectedTarget).toContain("deleted_edges=1");
+    expect(obsWithInjectedTarget.match(/<\/step_observation>/g)).toHaveLength(1);
+    expect(obsWithInjectedTarget).not.toContain("N9\n");
+
+    // P1-9: countEffectiveCompletedSteps ignores 0-change aborted/errored/skipped steps
+    expect(
+      countEffectiveCompletedSteps([
+        buildStepSummaryRecord({
+          step: 1,
+          goal: "展开 01–03",
+          outcome: {
+            createdNodes: 3,
+            updatedNodes: 0,
+            createdEdges: 3,
+            deletedNodes: 0,
+            skippedOps: 0,
+            finishReason: "stop",
+          },
+        }),
+        buildStepSummaryRecord({
+          step: 2,
+          goal: "展开 04–05",
+          outcome: {
+            createdNodes: 0,
+            updatedNodes: 0,
+            createdEdges: 0,
+            deletedNodes: 0,
+            skippedOps: 0,
+            finishReason: "aborted",
+          },
+          aborted: true,
+        }),
+        buildStepSummaryRecord({
+          step: 3,
+          goal: "展开 06–07",
+          outcome: {
+            createdNodes: 0,
+            updatedNodes: 0,
+            createdEdges: 0,
+            deletedNodes: 0,
+            skippedOps: 0,
+            finishReason: "aborted",
+          },
+          errorText: "network timeout",
+        }),
+      ]),
+    ).toBe(1);
+
+    // P2-1: computeDirectChildCountByNodeId counts both parentId and branch edges without double-counting
+    const nRoot = createNoteNode({ id: "r", workspaceId: "ws", title: "Root" });
+    const nC1 = createNoteNode({ id: "c1", workspaceId: "ws", parentId: "r", title: "C1" });
+    const nC2 = createNoteNode({ id: "c2", workspaceId: "ws", parentId: null, title: "C2" });
+    const e1 = createCanvasEdge({
+      id: "e1",
+      workspaceId: "ws",
+      sourceNodeId: "r",
+      targetNodeId: "c1",
+      kind: "branch",
+    });
+    const e2 = createCanvasEdge({
+      id: "e2",
+      workspaceId: "ws",
+      sourceNodeId: "r",
+      targetNodeId: "c2",
+      kind: "branch",
+    });
+    const counts = computeDirectChildCountByNodeId([nRoot, nC1, nC2], [e1, e2]);
+    expect(counts.get("r")).toBe(2);
+
+    // P2-2: Monotonic supplement cap never jumps back up at factSummaryLength >= 56
+    const caps = [0, 20, 40, 55, 56, 60, 70, 90].map((len) =>
+      computeMonotonicSupplementMaxChars(len),
+    );
+    for (let i = 1; i < caps.length; i += 1) {
+      expect(caps[i] ?? 0).toBeLessThanOrEqual(caps[i - 1] ?? 0);
+    }
+    expect(
+      sanitizeModelSupplement("这是一句补充说明。", zeroCreateSummary, { factSummaryLength: 75 }),
+    ).toBe("");
+
+    // P2-5: Leaf expansion plan when L1 already has children targets actual leaf nodes
+    const leafPlan = planBrainstormSteps("expand_children", snap7Expanded, {
+      userPrompt: "把所有叶子节点都补全",
+    });
+    expect(leafPlan.flatMap((s) => s.targetNodeIds)).toEqual(snap7Expanded.leafNodeIds);
   });
 });

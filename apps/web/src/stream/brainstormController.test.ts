@@ -10,6 +10,7 @@ import {
   CHAT_MESSAGE_BOUNDS,
   computeRectAxisGap,
   createCanvasEdge,
+  createChatMessage,
   createNoteNode,
   isValidChatMessageSyncPayload,
   type ModelAdapter,
@@ -2163,21 +2164,23 @@ describe("BrainstormController — concurrency, isolation, persistence & atomic 
     expect(persisted.skippedOps).toBe(1);
 
     // Profile config.maxTokens override is respected when set on OpenAI-compat
+    capturedOpenAiMaxTokens.length = 0;
     await controller.startTurn({
       workspaceId: "ws-d1",
       userMessage: "使用自定义上限",
       profile: { ...makeProfile(), config: { maxTokens: 6144 } },
     }).done;
-    expect(capturedOpenAiMaxTokens[1]).toBe(6144);
+    expect(capturedOpenAiMaxTokens[0]).toBe(6144);
 
     // Invalid input.maxTokens (0 / NaN) is ignored and falls back cleanly
+    capturedOpenAiMaxTokens.length = 0;
     await controller.startTurn({
       workspaceId: "ws-d1",
       userMessage: "非法上限校验",
       maxTokens: 0,
       profile: makeProfile(),
     }).done;
-    expect(capturedOpenAiMaxTokens[2]).toBeUndefined();
+    expect(capturedOpenAiMaxTokens[0]).toBeUndefined();
 
     // Unconfigured Anthropic STILL receives default maxTokens: 8192
     await controller.startTurn({
@@ -3093,7 +3096,10 @@ describe("BrainstormController — concurrency, isolation, persistence & atomic 
 
     expect(abortedTurn.status).toBe("aborted");
     expect(abortedTurn.summary.createdNodes).toBe(3); // Step 1 (batch of 3) persisted cleanly!
+    // P1-9: 0-change aborted Step 2 MUST NOT count as completed!
+    expect(abortedTurn.summary.stepsCompleted).toBe(1);
     expect(abortedTurn.summary.factSummary?.startsWith("已停止：")).toBe(true);
+    expect(abortedTurn.summary.factSummary).toContain("前 1 步已生效");
     expect(abortedTurn.summary.remainingTargets).toHaveLength(2); // 04, 05 remain!
     expect(abortedTurn.summary.suggestedNextActions?.[0]?.kind).toBe("continue_expand");
     expect(syncPushSpy).toHaveBeenCalledTimes(1); // Single atomic Outbox push!
@@ -3429,5 +3435,547 @@ describe("BrainstormController — concurrency, isolation, persistence & atomic 
 
     // 3. UndoEntry stripped manually deleted Step-1 node cleanly
     expect(res.undoEntry?.createdNodeIds.includes(step1CreatedNodeId)).toBe(false);
+  });
+
+  it("[v0.7-M2 R2 P0-1] terminates cleanly on <!--STEP_STATUS: continue--> with repeated identical update_node or oscillating create+delete churn", async () => {
+    const storage = new MemoryStorage();
+    let tick = 950_000;
+    let seq = 0;
+
+    // Case A: Repeated identical update_node + <!--STEP_STATUS: continue--> on fast_path
+    const wsIdA = "ws-loop-upd";
+    const seedA = seedModulesWorkspace(wsIdA, 2);
+    const workspacesA = new Map<string, WorkspaceGraphData>([[wsIdA, seedA]]);
+    let callsA = 0;
+    const repeatUpdateAdapter: ModelAdapter = {
+      kind: "openai_compat",
+      requiresDesktop: false,
+      async *stream(req: StreamRequest) {
+        callsA += 1;
+        yield { type: "start", model: req.model, startedAt: tick };
+        yield {
+          type: "delta",
+          text: [
+            BRAINSTORM_OPS_MARKER,
+            JSON.stringify({ op: "update_node", nodeId: "N2", content: "相同正文内容" }),
+            BRAINSTORM_END_OPS_MARKER,
+            BRAINSTORM_STEP_STATUS_CONTINUE_MARKER,
+          ].join("\n"),
+        };
+        yield { type: "done", finishReason: "stop" };
+      },
+    };
+    const ctrlA = new BrainstormController({
+      storage,
+      adapters: new Map([["openai_compat", repeatUpdateAdapter]]),
+      getWorkspaceGraph: (id) => workspacesA.get(id),
+      applyWorkspaceGraph: (id, next) => {
+        workspacesA.set(id, { nodes: [...next.nodes], edges: [...next.edges] });
+      },
+      now: () => {
+        tick += 10;
+        return tick;
+      },
+      generateId: (prefix) => {
+        seq += 1;
+        return `${prefix}_la_${seq}`;
+      },
+    });
+
+    const resA = await ctrlA.startTurn({
+      workspaceId: wsIdA,
+      userMessage: "微调 N2 内容",
+      profile: makeProfile(),
+    }).done;
+    expect(resA.status).toBe("completed");
+    expect(callsA).toBeLessThanOrEqual(2); // Zero infinite loop!
+
+    // Case B: Oscillating create_node + delete_node + <!--STEP_STATUS: continue-->
+    const wsIdB = "ws-loop-osc";
+    const seedB = seedModulesWorkspace(wsIdB, 2);
+    const workspacesB = new Map<string, WorkspaceGraphData>([[wsIdB, seedB]]);
+    let callsB = 0;
+    const oscAdapter: ModelAdapter = {
+      kind: "openai_compat",
+      requiresDesktop: false,
+      async *stream(req: StreamRequest) {
+        callsB += 1;
+        yield { type: "start", model: req.model, startedAt: tick };
+        yield {
+          type: "delta",
+          text: [
+            BRAINSTORM_OPS_MARKER,
+            JSON.stringify({
+              op: "create_node",
+              tempId: "t_osc",
+              parentId: "N2",
+              title: `抖动节点 ${callsB}`,
+              content: "抖动",
+            }),
+            JSON.stringify({ op: "delete_node", nodeId: "t_osc" }),
+            BRAINSTORM_END_OPS_MARKER,
+            BRAINSTORM_STEP_STATUS_CONTINUE_MARKER,
+          ].join("\n"),
+        };
+        yield { type: "done", finishReason: "stop" };
+      },
+    };
+    const ctrlB = new BrainstormController({
+      storage,
+      adapters: new Map([["openai_compat", oscAdapter]]),
+      getWorkspaceGraph: (id) => workspacesB.get(id),
+      applyWorkspaceGraph: (id, next) => {
+        workspacesB.set(id, { nodes: [...next.nodes], edges: [...next.edges] });
+      },
+      now: () => {
+        tick += 10;
+        return tick;
+      },
+      generateId: (prefix) => {
+        seq += 1;
+        return `${prefix}_lb_${seq}`;
+      },
+    });
+    const resB = await ctrlB.startTurn({
+      workspaceId: wsIdB,
+      userMessage: "整理一下这个节点",
+      profile: makeProfile(),
+    }).done;
+    expect(resB.status).toBe("completed");
+    expect(callsB).toBeLessThanOrEqual(2);
+  });
+
+  it("[v0.7-M2 R2 P0-2] protects a node edited/dragged & blurred by user between Step 1 and Step 2 from Step 2 overwrite, autoLayout move, terminal overwrite, AND undoTurn() erasure", async () => {
+    const storage = new MemoryStorage();
+    const wsId = "ws-blur-protect";
+    const workspaces = new Map<string, WorkspaceGraphData>([[wsId, seedModulesWorkspace(wsId, 4)]]);
+    let tick = 1_000_000;
+    let seq = 0;
+
+    let stepCall = 0;
+    const blurRaceAdapter: ModelAdapter = {
+      kind: "openai_compat",
+      requiresDesktop: false,
+      async *stream(req: StreamRequest) {
+        stepCall += 1;
+        yield { type: "start", model: req.model, startedAt: tick };
+        if (stepCall === 1) {
+          yield {
+            type: "delta",
+            text: [
+              BRAINSTORM_OPS_MARKER,
+              JSON.stringify({
+                op: "create_node",
+                tempId: "t1",
+                parentId: "N2",
+                title: "S1 子节点 1",
+                content: "Step 1 正文",
+              }),
+              JSON.stringify({
+                op: "create_node",
+                tempId: "t2",
+                parentId: "N3",
+                title: "S1 子节点 2",
+                content: "Step 1 正文 2",
+              }),
+              JSON.stringify({
+                op: "update_node",
+                nodeId: "N3",
+                content: "AI Step 1 初版正文",
+              }),
+              BRAINSTORM_END_OPS_MARKER,
+            ].join("\n"),
+          };
+        } else {
+          // Step 2 attempts to overwrite N3 (now edited & BLURRED by user!) AND runs organize_layout!
+          yield {
+            type: "delta",
+            text: [
+              BRAINSTORM_OPS_MARKER,
+              JSON.stringify({
+                op: "update_node",
+                nodeId: "N3",
+                content: "AI Step 2 恶意覆盖",
+              }),
+              JSON.stringify({
+                op: "create_node",
+                tempId: "t3",
+                parentId: "N4",
+                title: "S2 子节点 3",
+                content: "Step 2 正文 3",
+              }),
+              JSON.stringify({
+                op: "create_node",
+                tempId: "t4",
+                parentId: "N5",
+                title: "S2 子节点 4",
+                content: "Step 2 正文 4",
+              }),
+              JSON.stringify({ op: "organize_layout", scope: "workspace" }),
+              BRAINSTORM_END_OPS_MARKER,
+            ].join("\n"),
+          };
+        }
+        yield { type: "done", finishReason: "stop" };
+      },
+    };
+
+    const controller = new BrainstormController({
+      storage,
+      adapters: new Map([["openai_compat", blurRaceAdapter]]),
+      getWorkspaceGraph: (id) => workspaces.get(id),
+      applyWorkspaceGraph: (id, next) => {
+        workspaces.set(id, { nodes: [...next.nodes], edges: [...next.edges] });
+      },
+      // Notice getBusyNodeIds() ALWAYS returns EMPTY set (user already blurred the card!)
+      getBusyNodeIds: () => new Set<string>(),
+      now: () => {
+        tick += 10;
+        return tick;
+      },
+      generateId: (prefix) => {
+        seq += 1;
+        return `${prefix}_bp_${seq}`;
+      },
+    });
+
+    const userFinalX = 999;
+    const userFinalY = 888;
+    const targetModId = `${wsId}-mod-2`;
+
+    controller.subscribe((ev) => {
+      if (ev.type === "step_completed" && ev.summary.step === 1) {
+        const live = workspaces.get(wsId);
+        if (!live) return;
+        const userTs = tick + 80_000;
+        workspaces.set(wsId, {
+          nodes: live.nodes.map((n) =>
+            n.id === targetModId
+              ? {
+                  ...n,
+                  content: "用户改完并失焦后的最终内容",
+                  x: userFinalX,
+                  y: userFinalY,
+                  updatedAt: userTs,
+                }
+              : n,
+          ),
+          edges: live.edges,
+        });
+      }
+    });
+
+    const res = await controller.startTurn({
+      workspaceId: wsId,
+      userMessage: "展开全部模块",
+      batchSize: 2,
+      profile: makeProfile(),
+    }).done;
+
+    expect(res.status).toBe("completed");
+    expect(stepCall).toBe(2);
+
+    // 1. Step 2 skipped update_node on edited-and-blurred mod-2 with reason: "busy"!
+    expect(res.summary.skipped.some((s) => s.reason === "busy" && s.targetId === targetModId)).toBe(
+      true,
+    );
+
+    // 2. Both content AND dragged position survived Step 2 + organize_layout!
+    const liveAfterTurn = workspaces.get(wsId)?.nodes.find((n) => n.id === targetModId);
+    expect(liveAfterTurn?.content).toBe("用户改完并失焦后的最终内容");
+    expect(liveAfterTurn?.x).toBe(userFinalX);
+    expect(liveAfterTurn?.y).toBe(userFinalY);
+
+    // 3. Terminal persistence did NOT overwrite mod-2 in storage!
+    expect(await storage.getEntity("nodes", targetModId)).toBeNull();
+
+    // 4. undoTurn() preserves user's edit & position on mod-2 while reverting AI-created nodes!
+    const undone = await controller.undoTurn(wsId);
+    expect(undone).not.toBeNull();
+    expect(undone?.partial).toBe(true);
+    expect(undone?.skippedModifiedNodeIds).toContain(targetModId);
+    const liveAfterUndo = workspaces.get(wsId)?.nodes.find((n) => n.id === targetModId);
+    expect(liveAfterUndo?.content).toBe("用户改完并失焦后的最终内容");
+    expect(liveAfterUndo?.x).toBe(userFinalX);
+    expect(liveAfterUndo?.y).toBe(userFinalY);
+    expect(
+      workspaces.get(wsId)?.nodes.filter((n) => n.deletedAt === null && n.title.startsWith("S1 ")),
+    ).toHaveLength(0);
+  });
+
+  it("[v0.7-M2 R2 P1-8, P1-10, P1-11, P2-3, P2-8] redacts secrets across error/chat/summary, emits error suggestedNextActions, aligns dynamic stepGoal on repair, filters deleted continueRemainingTargets, and compacts targetNodeIds", async () => {
+    const storage = new MemoryStorage();
+    let tick = 1_100_000;
+    let seq = 0;
+
+    // 1. P1-8 + P1-10: Secret inside thrown provider error & mid-turn error suggestedNextActions
+    const secret = "sk-ant-api03-SUPERSECRETKEY987654321";
+    const wsErr = "ws-err-secret";
+    const workspacesErr = new Map<string, WorkspaceGraphData>([
+      [wsErr, seedModulesWorkspace(wsErr, 4)],
+    ]);
+    let errCall = 0;
+    const errorAdapter: ModelAdapter = {
+      kind: "openai_compat",
+      requiresDesktop: false,
+      async *stream(req: StreamRequest) {
+        errCall += 1;
+        yield { type: "start", model: req.model, startedAt: tick };
+        if (errCall === 1) {
+          throw new Error(`Upstream 401 unauthorized with key ${secret}`);
+        }
+        if (errCall === 2) {
+          yield {
+            type: "delta",
+            text: [
+              BRAINSTORM_OPS_MARKER,
+              JSON.stringify({
+                op: "create_node",
+                tempId: "t1",
+                parentId: "N2",
+                title: "S1 正常节点",
+                content: "正文",
+              }),
+              JSON.stringify({
+                op: "create_node",
+                tempId: "t2",
+                parentId: "N3",
+                title: "S1 正常节点 2",
+                content: "正文 2",
+              }),
+              BRAINSTORM_END_OPS_MARKER,
+              BRAINSTORM_CHAT_MARKER,
+              `不要泄漏 ${secret} 密钥。`,
+            ].join("\n"),
+          };
+          yield { type: "done", finishReason: "stop" };
+          return;
+        }
+        yield {
+          type: "error",
+          code: "PROVIDER_ERROR",
+          message: `Proxy failed key=${secret}`,
+          retryable: true,
+        };
+      },
+    };
+    const errCtrl = new BrainstormController({
+      storage,
+      adapters: new Map([["openai_compat", errorAdapter]]),
+      getWorkspaceGraph: (id) => workspacesErr.get(id),
+      applyWorkspaceGraph: (id, next) => {
+        workspacesErr.set(id, { nodes: [...next.nodes], edges: [...next.edges] });
+      },
+      now: () => {
+        tick += 10;
+        return tick;
+      },
+      generateId: (prefix) => {
+        seq += 1;
+        return `${prefix}_es_${seq}`;
+      },
+    });
+
+    // Step 1 error -> secret redacted everywhere AND emits retry_failed (primary: true)
+    const step1ErrRes = await errCtrl.startTurn({
+      workspaceId: wsErr,
+      userMessage: "回答一个问题",
+      profile: makeProfile(),
+    }).done;
+    expect(step1ErrRes.status).toBe("error");
+    expect(step1ErrRes.errorMessage).not.toContain(secret);
+    expect(step1ErrRes.errorMessage).toContain("[REDACTED]");
+    expect(step1ErrRes.chatText).not.toContain(secret);
+    expect(step1ErrRes.assistantMessage.content).not.toContain(secret);
+    expect(step1ErrRes.assistantMessage.appliedSummaryJson ?? "").not.toContain(secret);
+    expect(step1ErrRes.summary.suggestedNextActions).toHaveLength(1);
+    expect(step1ErrRes.summary.suggestedNextActions?.[0]).toMatchObject({
+      kind: "retry_failed",
+      label: "重试未完成项",
+      primary: true,
+    });
+
+    // Mid-turn error (Step 1 succeeded on 01-02, Step 2 errored on 03-04) -> continue_expand (primary) + retry_failed
+    const midErrRes = await errCtrl.startTurn({
+      workspaceId: wsErr,
+      userMessage: "展开全部模块",
+      batchSize: 2,
+      profile: makeProfile(),
+    }).done;
+    expect(midErrRes.status).toBe("error");
+    expect(midErrRes.summary.stepsCompleted).toBe(1);
+    expect(midErrRes.chatText).not.toContain(secret);
+    expect(midErrRes.assistantMessage.appliedSummaryJson ?? "").not.toContain(secret);
+    expect(midErrRes.summary.suggestedNextActions).toHaveLength(2);
+    expect(midErrRes.summary.suggestedNextActions?.[0]).toMatchObject({
+      kind: "continue_expand",
+      primary: true,
+    });
+    expect(midErrRes.summary.suggestedNextActions?.[1]).toMatchObject({
+      kind: "retry_failed",
+      primary: false,
+    });
+
+    // 2. P2-3: loadLatestRemainingTargets skips undone messages & continueRemainingTargets filters deleted targets
+    const remBeforeUndo = await errCtrl.loadLatestRemainingTargets(wsErr);
+    expect(remBeforeUndo).toHaveLength(2);
+    await errCtrl.undoTurn(wsErr);
+    const remAfterUndo = await errCtrl.loadLatestRemainingTargets(wsErr);
+    expect(remAfterUndo).toEqual([]);
+
+    // Delete all remaining target nodes -> continueRemainingTargets returns cleanly with 0 LLM calls!
+    const callsBeforeContinue = errCall;
+    const remIdSet = new Set(remBeforeUndo.map((r) => r.nodeId));
+    const curWs = workspacesErr.get(wsErr);
+    if (curWs) {
+      workspacesErr.set(wsErr, {
+        nodes: curWs.nodes.map((n) => (remIdSet.has(n.id) ? { ...n, deletedAt: tick } : n)),
+        edges: curWs.edges,
+      });
+    }
+    const deletedContinueRes = await errCtrl.continueRemainingTargets({
+      workspaceId: wsErr,
+      remainingTargets: remBeforeUndo,
+      profile: makeProfile(),
+    }).done;
+    expect(deletedContinueRes.status).toBe("completed");
+    expect(deletedContinueRes.appliedOps).toEqual([]);
+    expect(errCall).toBe(callsBeforeContinue);
+
+    // 3. P1-11: stepGoal alignment on repair_step + subsequent batch step & dynamic turn_plan_updated refresh
+    const wsAlign = "ws-step-align";
+    const workspacesAlign = new Map<string, WorkspaceGraphData>([
+      [wsAlign, seedModulesWorkspace(wsAlign, 4)],
+    ]);
+    let alignCall = 0;
+    const alignAdapter: ModelAdapter = {
+      kind: "openai_compat",
+      requiresDesktop: false,
+      async *stream(req: StreamRequest) {
+        alignCall += 1;
+        yield { type: "start", model: req.model, startedAt: tick };
+        if (alignCall === 1) {
+          // Step 1 drifts on 01-02 (update_node only)
+          yield {
+            type: "delta",
+            text: [
+              BRAINSTORM_OPS_MARKER,
+              JSON.stringify({ op: "update_node", nodeId: "N2", content: "漂移更新 1" }),
+              BRAINSTORM_END_OPS_MARKER,
+            ].join("\n"),
+          };
+        } else {
+          const aliases = extractDirectiveTargetAliases(req);
+          const ops = aliases.map((alias, idx) =>
+            JSON.stringify({
+              op: "create_node",
+              tempId: `ta_${idx}`,
+              parentId: alias,
+              title: `${alias} 子卡`,
+              content: "正常展开",
+            }),
+          );
+          yield {
+            type: "delta",
+            text: [BRAINSTORM_OPS_MARKER, ...ops, BRAINSTORM_END_OPS_MARKER].join("\n"),
+          };
+        }
+        yield { type: "done", finishReason: "stop" };
+      },
+    };
+    const alignEvents: BrainstormControllerEvent[] = [];
+    const alignCtrl = new BrainstormController({
+      storage,
+      adapters: new Map([["openai_compat", alignAdapter]]),
+      getWorkspaceGraph: (id) => workspacesAlign.get(id),
+      applyWorkspaceGraph: (id, next) => {
+        workspacesAlign.set(id, { nodes: [...next.nodes], edges: [...next.edges] });
+      },
+      now: () => {
+        tick += 10;
+        return tick;
+      },
+      generateId: (prefix) => {
+        seq += 1;
+        return `${prefix}_al_${seq}`;
+      },
+    });
+    alignCtrl.subscribe((e) => alignEvents.push(e));
+
+    const alignRes = await alignCtrl.startTurn({
+      workspaceId: wsAlign,
+      userMessage: "展开全部模块",
+      batchSize: 2,
+      profile: makeProfile(),
+    }).done;
+    expect(alignRes.status).toBe("completed");
+    expect(alignCall).toBe(3); // Step 1 (drift 01-02) -> Step 2 (repair 01-02) -> Step 3 (batch 03-04)
+    const stepStartedEvents = alignEvents.filter((e) => e.type === "step_started");
+    expect(stepStartedEvents).toHaveLength(3);
+    expect(stepStartedEvents[0]?.goal).toBe("展开 01–02");
+    expect(stepStartedEvents[1]?.goal).toBe("展开 01–02"); // Repair step goal matches 01-02, NOT shifted 03-04!
+    expect(stepStartedEvents[2]?.goal).toBe("展开 03–04");
+
+    // 4. P2-8: clampChatMessageToBounds compacts targetNodeIds first and preserves intentDriftDetected
+    const bloatedIds = Array.from({ length: 1400 }, (_, i) => `node_very_long_uuid_${i}`);
+    const bloatedSummary = {
+      createdNodes: 0,
+      updatedNodes: 2,
+      deletedNodes: 0,
+      createdEdges: 0,
+      deletedEdges: 0,
+      skippedOps: 0,
+      entries: [],
+      affectedNodeIds: [],
+      skipped: [],
+      intentDriftDetected: true,
+      stepSummaries: [
+        {
+          step: 1,
+          goal: "展开 01–02",
+          status: "partial",
+          reasonCode: "intent_drift",
+          reasonText: `包含密钥 ${secret}`,
+          targetNodeIds: bloatedIds,
+          createdNodes: 0,
+          updatedNodes: 2,
+          createdEdges: 0,
+          skippedOps: 0,
+          finishReason: "stop",
+        },
+      ],
+      suggestedNextActions: [
+        {
+          kind: "retry_failed",
+          label: "重试未完成项",
+          prompt: `重试 ${secret}`,
+          primary: true,
+          targetNodeIds: bloatedIds,
+        },
+      ],
+    };
+    const clampedMsg = clampChatMessageToBounds(
+      createChatMessage({
+        id: "msg-clamp-p28",
+        workspaceId: wsAlign,
+        role: "assistant",
+        content: "没有新增节点。",
+        appliedSummaryJson: JSON.stringify(bloatedSummary),
+        createdAt: tick,
+        updatedAt: tick,
+      }),
+    );
+    expect(clampedMsg.appliedSummaryJson ?? "").not.toContain(secret);
+    const parsedClamped = JSON.parse(clampedMsg.appliedSummaryJson ?? "{}") as {
+      intentDriftDetected?: boolean;
+      stepSummaries?: Array<{ targetNodeIds?: string[]; reasonText?: string }>;
+      suggestedNextActions?: Array<{ targetNodeIds?: string[]; prompt?: string }>;
+    };
+    expect(parsedClamped.intentDriftDetected).toBe(true);
+    // Compacted targetNodeIds while KEEPING stepSummaries & suggestedNextActions intact!
+    expect(parsedClamped.stepSummaries).toHaveLength(1);
+    expect(parsedClamped.stepSummaries?.[0]?.targetNodeIds).toBeUndefined();
+    expect(parsedClamped.suggestedNextActions).toHaveLength(1);
+    expect(parsedClamped.suggestedNextActions?.[0]?.targetNodeIds).toBeUndefined();
   });
 });

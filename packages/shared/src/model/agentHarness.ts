@@ -9,6 +9,7 @@ import type {
 } from "../graph/graphOps.js";
 import type { WorkspaceGraphSnapshot } from "../graph/graphSnapshot.js";
 import { clampUtf16Safe } from "../graph/tableClamp.js";
+import type { CanvasEdge, CanvasNode } from "../schema/domain.js";
 import type { BrainstormStepStatusSignal } from "./brainstormStream.js";
 import { escapePromptControlTags } from "./promptTags.js";
 
@@ -43,6 +44,7 @@ export interface HarnessStepOutcome {
   readonly updatedNodes: number;
   readonly createdEdges: number;
   readonly deletedNodes: number;
+  readonly deletedEdges?: number;
   readonly skippedOps: number;
   readonly finishReason: "stop" | "length" | "aborted";
 }
@@ -102,6 +104,15 @@ export interface DecideNextHarnessActionInput {
   readonly truncationRetryCountOnBatch: number;
   readonly aborted: boolean;
   readonly fatalError: boolean;
+  /**
+   * Number of previously un-enriched empty-body nodes substantively enriched in THIS step
+   * (used for monotonic progress verification on `"enrich_content"` when `remainingTargetIds` is empty).
+   */
+  readonly newlyEnrichedNodeCount?: number;
+  /** Cumulative net node delta (`created - deleted`) across the turn including this step. */
+  readonly cumulativeNetNodeGrowth?: number;
+  /** Highest net node delta (`created - deleted`) reached BEFORE this step. */
+  readonly highWaterNetNodeGrowth?: number;
   /** Optional explicit step limit ONLY when caller/test supplies one; defaults to unlimited (Infinity). */
   readonly maxSteps?: number;
   /** Optional explicit batch size override; defaults to balanced 2–3 targets per step. */
@@ -144,19 +155,24 @@ export interface BuildHonestFactSummaryOptions {
 export interface SanitizeModelSupplementOptions {
   readonly isPureQa?: boolean;
   readonly maxChars?: number;
+  /** Optional length of the prepended `factSummary`; computes a monotonic remaining budget within 80 chars. */
+  readonly factSummaryLength?: number;
 }
 
 export interface DeriveSuggestedNextActionsOptions {
   readonly crossLinkCount?: number;
   readonly intent?: BrainstormIntentKind;
+  readonly status?: "completed" | "aborted" | "error";
+  readonly isPureQa?: boolean;
 }
 
 const MAX_STEP_GOAL_CHARS = 24;
 const DEFAULT_STALL_GUARD_LIMIT = 2;
 const DEFAULT_MAX_SUPPLEMENT_CHARS = 80;
+const MIN_VIABLE_SUPPLEMENT_CHARS = 12;
 
 const MULTI_MODULE_EXPAND_PATTERN =
-  /(?:每个模块|全部模块|所有模块|各模块|各个模块|全面展开|不断展开|逐层展开|逐层拆解|持续展开|深入展开所有|知识图谱|完整图谱|各扩|分别展开|全部展开|所有分支|每个分支|继续展开|\b(?:expand\s+all|each\s+module|every\s+module|all\s+modules|knowledge\s+graph|expand\s+remaining|all\s+branches)\b)/i;
+  /(?:每个模块|全部模块|所有模块|各模块|各个模块|全面展开|不断展开|逐层展开|逐层拆解|持续展开|深入展开所有|知识图谱|完整图谱|各扩|分别展开|全部展开|所有分支|每个分支|继续展开|(?:(?:把|将)?(?:所有|全部|每个|各个?)叶子(?:节点|卡片)?(?:都)?(?:补全|完善|补齐|展开|细化|扩充|深化))|(?:(?:补全|完善|补齐|展开|细化|扩充|深化)(?:所有|全部|每个|各个?)叶子(?:节点|卡片)?)|\b(?:expand\s+all|each\s+module|every\s+module|all\s+modules|knowledge\s+graph|expand\s+remaining|all\s+branches|all\s+leaf\s+nodes?)\b)/i;
 
 const BROAD_EXPAND_PATTERN =
   /(?:展开|拆解|细化|延伸|深化|扩充|扩展|\b(?:expand|elaborate|break\s+down|deepen)\b)/i;
@@ -167,11 +183,49 @@ const ENRICH_CONTENT_PATTERN =
 const LOCAL_OR_QA_PATTERN =
   /(?:重命名|改名|改一下标题|删掉|删除|移除|断开|连接|连线|整理布局|重排|一键整理|什么是|为什么|怎么理解|解释一下|\b(?:rename|delete|remove|disconnect|connect|organize|tidy|layout|what\s+is|why\s+is|explain)\b)/i;
 
-const NUMERIC_OR_COUNT_CLAIM_PATTERN =
-  /(?:\d|[零〇一二两三四五六七八九十百千万几若干]\s*[余多来]?\s*[个条层步批项处种张组份类分支模块节点连线关系卡片维度])/i;
+// P1-7: Strictly linear-time count-claim detectors targeting ONLY graph/op stat prefixes &
+// quantifiers so legitimate domain terms (`01 任务契约`, `HTTP 400`, `OAuth 2.0`, `v0.7`) survive!
+const SIGNED_DELTA_COUNT_PATTERN = /(?:^|[\s(（,，、;；:：])(?:\+|−|-(?=[0-9０-９]))\s*[0-9０-９]+/;
 
-const FALSE_EXPANSION_VICTORY_PATTERN =
-  /(?:已(?:经)?(?:为|把|将)?.*(?:全部|所有|各个|每个|全面)?.*(?:展开|扩展|拆解|新增|创建|生成))/i;
+const ZH_STAT_PREFIX_COUNT_PATTERN =
+  /(?:共(?:计)?|总计|合计|新增(?:了)?|创建(?:了)?|生成(?:了)?|更新(?:了)?|删除(?:了)?|移除(?:了)?|补齐(?:了)?|各扩(?:为)?|扩(?:展|充|为))\s*[0-9０-９零〇一二两三四五六七八九十百千万几若干多]+/;
+
+const ZH_QUANTIFIER_COUNT_PATTERN =
+  /(?:[0-9０-９]+(?:\s*[-–—~～到至]\s*[0-9０-９]+)?|[零〇一二两三四五六七八九十百千万几若干多]+)\s*[余多来大]?\s*(?:[个条层步批项处种张组份类]\s*)?(?:子?节点|知识节点|连线|跨分支(?:连线|关系)?|分支|模块|卡片|操作|步骤)/;
+
+const ZH_NUMERAL_UNIT_PATTERN =
+  /[零〇一二两三四五六七八九十百千万几若干]+\s*[余多来]?\s*[条层步批项处种张组份]/;
+
+const EN_GRAPH_COUNT_PATTERN =
+  /\b(?:[0-9]+(?:\s*[-–—~]\s*[0-9]+)?|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|multiple|several|all)\s+(?:new\s+|child\s+|sub-?)?(?:nodes?|edges?|links?|cross[_-]?links?|branches?|modules?|cards?|ops?|operations?|steps?|items?)\b/i;
+
+const EN_STAT_VERB_COUNT_PATTERN =
+  /\b(?:added|created|updated|deleted|removed|skipped|total)\s+[0-9]+\b/i;
+
+// P1-7: Strictly linear-time (zero nested quantifiers) false-victory claim detectors (ZH + EN)
+const FALSE_EXPANSION_VICTORY_ZH_PATTERN =
+  /(?:已(?:经)?|完成(?:了)?|成功)[^。！？!?\n]{0,40}(?:展开|扩展|拆解|新增|创建|生成|补建|扩充)/;
+
+const FALSE_EXPANSION_VICTORY_EN_PATTERN =
+  /\b(?:expanded|added|created|generated|built)\s+(?:all|every|each|multiple|several|new\s+(?:nodes?|branches?|children|modules?)|(?:[a-z0-9_-]+\s+){0,2}(?:nodes?|edges?|branches?|modules?|cards?|children))\b/i;
+
+function containsCountClaim(sentence: string): boolean {
+  return (
+    SIGNED_DELTA_COUNT_PATTERN.test(sentence) ||
+    ZH_STAT_PREFIX_COUNT_PATTERN.test(sentence) ||
+    ZH_QUANTIFIER_COUNT_PATTERN.test(sentence) ||
+    ZH_NUMERAL_UNIT_PATTERN.test(sentence) ||
+    EN_GRAPH_COUNT_PATTERN.test(sentence) ||
+    EN_STAT_VERB_COUNT_PATTERN.test(sentence)
+  );
+}
+
+function containsFalseExpansionVictory(sentence: string): boolean {
+  return (
+    FALSE_EXPANSION_VICTORY_ZH_PATTERN.test(sentence) ||
+    FALSE_EXPANSION_VICTORY_EN_PATTERN.test(sentence)
+  );
+}
 
 function sanitizeInline(text: string): string {
   return text
@@ -221,6 +275,188 @@ function extractLeadingModuleCode(title: string): string | null {
 
 function stripLeadingModuleCode(title: string): string {
   return title.replace(/^\d{1,2}\s*[|｜.\-—:：、]\s*/, "").trim();
+}
+
+const COUNT_OR_UNIT_SUFFIX_RE =
+  /^\s*(?:个|条|层|步|批|项|字|次|倍|分钟|小时|天|周|月|年|%|px|ms|nodes?|edges?|steps?|chars?)/i;
+
+/**
+ * Extracts explicit numbered module targets mentioned in a prompt (e.g. `"展开 01、02、03"`,
+ * `"展开 04–06"`, `"给 01, 03 补全正文"`) by matching leading module codes in `snapshot.moduleCoverage`
+ * while excluding counts (`2-3 个`), versions (`v0.7`, `2.0`), and status codes (`HTTP 400`).
+ */
+export function extractNumberedTargetNodeIds(
+  userPrompt: string,
+  snapshot: WorkspaceGraphSnapshot,
+): string[] {
+  const prompt = sanitizeInline(userPrompt);
+  if (prompt.length === 0 || snapshot.moduleCoverage.length === 0) {
+    return [];
+  }
+
+  const codeIntToNodeId = new Map<number, string>();
+  for (const mod of snapshot.moduleCoverage) {
+    const code = extractLeadingModuleCode(mod.title);
+    if (code !== null) {
+      const parsed = Number.parseInt(code, 10);
+      if (Number.isFinite(parsed) && !codeIntToNodeId.has(parsed)) {
+        codeIntToNodeId.set(parsed, mod.nodeId);
+      }
+    }
+  }
+  if (codeIntToNodeId.size === 0) {
+    return [];
+  }
+
+  const matchedIds: string[] = [];
+  const seen = new Set<string>();
+  const addCode = (num: number): void => {
+    const nodeId = codeIntToNodeId.get(num);
+    if (nodeId && !seen.has(nodeId)) {
+      seen.add(nodeId);
+      matchedIds.push(nodeId);
+    }
+  };
+
+  // Mask out version strings (e.g. v0.7, 2.0) and count ranges/counts (e.g. 2-3 个子节点, 80-180 字)
+  const masked = prompt
+    .replace(/\b[vV]\d+(?:\.\d+)+\b/g, " ")
+    .replace(/\b\d+\.\d+\b/g, " ")
+    .replace(
+      /\d{1,3}\s*[-–—~～到至]\s*\d{1,3}\s*(?:个|条|层|步|批|项|字|次|倍|分钟|小时|天|周|月|年|%|px|ms|nodes?|edges?|steps?|chars?)/gi,
+      " ",
+    );
+
+  // 1. Expand explicit numeric ranges like `01–03`, `01-03`, `04 到 06`
+  const rangeRe = /(?:^|[^\d.])(\d{1,2})\s*(?:[-–—~～到至])\s*(\d{1,2})(?!\d)/g;
+  let rangeMatch = rangeRe.exec(masked);
+  while (rangeMatch !== null) {
+    const afterRange = masked.slice(rangeMatch.index + rangeMatch[0].length);
+    if (!COUNT_OR_UNIT_SUFFIX_RE.test(afterRange)) {
+      const start = Number.parseInt(rangeMatch[1] ?? "", 10);
+      const end = Number.parseInt(rangeMatch[2] ?? "", 10);
+      if (start >= 1 && end > start && end - start <= 20) {
+        let allKnown = true;
+        for (let n = start; n <= end; n += 1) {
+          if (!codeIntToNodeId.has(n)) {
+            allKnown = false;
+            break;
+          }
+        }
+        if (allKnown) {
+          for (let n = start; n <= end; n += 1) {
+            addCode(n);
+          }
+        }
+      }
+    }
+    rangeMatch = rangeRe.exec(masked);
+  }
+
+  // 2. Match individual numbered codes like `01、02、03` or `01, 03`
+  const singleRe = /(?:^|[^\d.A-Za-z])(\d{1,2})(?!\d)/g;
+  let singleMatch = singleRe.exec(masked);
+  while (singleMatch !== null) {
+    const afterSingle = masked.slice(singleMatch.index + singleMatch[0].length);
+    if (!COUNT_OR_UNIT_SUFFIX_RE.test(afterSingle)) {
+      const num = Number.parseInt(singleMatch[1] ?? "", 10);
+      if (Number.isFinite(num)) {
+        addCode(num);
+      }
+    }
+    singleMatch = singleRe.exec(masked);
+  }
+
+  return matchedIds;
+}
+
+/**
+ * Shared direct-child counter across `parentId` links and active `branch` edges so turn-start
+ * baselines (`initialChildCountByNodeId`) and post-step completion checks (`computeUnfinishedTargetIds`)
+ * always use the exact same counting definition (P2-1).
+ */
+export function computeDirectChildCountByNodeId(
+  nodes: readonly CanvasNode[],
+  edges: readonly CanvasEdge[],
+): Map<string, number> {
+  const activeNodesById = new Map<string, CanvasNode>();
+  const childCountByParent = new Map<string, number>();
+  for (const n of nodes) {
+    if (n.deletedAt !== null) {
+      continue;
+    }
+    activeNodesById.set(n.id, n);
+  }
+  const countedPairs = new Set<string>();
+  for (const n of activeNodesById.values()) {
+    if (n.parentId !== null && activeNodesById.has(n.parentId) && n.parentId !== n.id) {
+      const pairKey = `${n.parentId}->${n.id}`;
+      if (!countedPairs.has(pairKey)) {
+        countedPairs.add(pairKey);
+        childCountByParent.set(n.parentId, (childCountByParent.get(n.parentId) ?? 0) + 1);
+      }
+    }
+  }
+  for (const e of edges) {
+    if (
+      e.deletedAt === null &&
+      e.kind === "branch" &&
+      activeNodesById.has(e.sourceNodeId) &&
+      activeNodesById.has(e.targetNodeId) &&
+      e.sourceNodeId !== e.targetNodeId
+    ) {
+      const pairKey = `${e.sourceNodeId}->${e.targetNodeId}`;
+      if (!countedPairs.has(pairKey)) {
+        countedPairs.add(pairKey);
+        childCountByParent.set(e.sourceNodeId, (childCountByParent.get(e.sourceNodeId) ?? 0) + 1);
+      }
+    }
+  }
+  return childCountByParent;
+}
+
+/**
+ * Counts ONLY steps that genuinely completed (`status === "done"`) OR partially applied at least
+ * one effective graph mutation (`status === "partial"` with `>= 1` mutation), excluding 0-change
+ * aborted/errored/skipped steps (P1-9).
+ */
+export function countEffectiveCompletedSteps(
+  stepSummaries: readonly BrainstormStepSummary[],
+): number {
+  let count = 0;
+  for (const s of stepSummaries) {
+    const madeMutation =
+      s.createdNodes > 0 ||
+      s.updatedNodes > 0 ||
+      s.createdEdges > 0 ||
+      (s.deletedNodes ?? 0) > 0 ||
+      (s.deletedEdges ?? 0) > 0;
+    if (s.status === "done" || (s.status === "partial" && madeMutation)) {
+      count += 1;
+    }
+  }
+  return count;
+}
+
+/**
+ * Computes a monotonically non-increasing character cap for `honestSupplement` given `factSummaryLength`
+ * so longer fact summaries never cause the supplement budget to jump back up (P2-2).
+ */
+export function computeMonotonicSupplementMaxChars(
+  factSummaryLength: number,
+  totalBudget: number = DEFAULT_MAX_SUPPLEMENT_CHARS,
+): number {
+  const safeBudget = Number.isFinite(totalBudget)
+    ? Math.max(0, Math.floor(totalBudget))
+    : DEFAULT_MAX_SUPPLEMENT_CHARS;
+  const safeFactLen = Number.isFinite(factSummaryLength)
+    ? Math.max(0, Math.floor(factSummaryLength))
+    : 0;
+  if (safeFactLen === 0) {
+    return safeBudget;
+  }
+  const remaining = safeBudget - safeFactLen - 1;
+  return remaining >= MIN_VIABLE_SUPPLEMENT_CHARS ? remaining : 0;
 }
 
 /**
@@ -316,28 +552,43 @@ export function classifyBrainstormIntent(
   );
   const referencedIds = (options.referencedNodeIds ?? []).filter((id) => id.trim().length > 0);
 
-  if (explicitTargets.length >= 2) {
-    return ENRICH_CONTENT_PATTERN.test(prompt) && !MULTI_MODULE_EXPAND_PATTERN.test(prompt)
-      ? "enrich_content"
-      : "expand_children";
-  }
-
   const hasMultiModuleExpand = MULTI_MODULE_EXPAND_PATTERN.test(prompt);
   const hasEnrichContent = ENRICH_CONTENT_PATTERN.test(prompt);
   const hasBroadExpand = BROAD_EXPAND_PATTERN.test(prompt);
   const hasLocalOrQa = LOCAL_OR_QA_PATTERN.test(prompt);
+
+  if (explicitTargets.length >= 2) {
+    return hasEnrichContent && !hasBroadExpand ? "enrich_content" : "expand_children";
+  }
 
   // Explicit single-node @reference without global multi-module intent -> targeted fast_path.
   if (referencedIds.length === 1 && !hasMultiModuleExpand) {
     return "fast_path";
   }
 
+  // P1-4: Prioritize batch enrich_content before expand_children so prompts like
+  // "把每个模块补全正文" accurately classify as enrich_content!
+  if (
+    hasEnrichContent &&
+    !hasBroadExpand &&
+    (snapshot.emptyBodyNodeIds.length > 0 || explicitTargets.length > 0)
+  ) {
+    return "enrich_content";
+  }
+
   if (hasMultiModuleExpand) {
     return "expand_children";
   }
 
-  if (hasEnrichContent && (snapshot.emptyBodyNodeIds.length > 0 || explicitTargets.length > 0)) {
-    return "enrich_content";
+  // P2-5: Explicit numbered targets (e.g. "展开 01、02、03" or "给 01、03 补全正文")
+  const numberedTargets = extractNumberedTargetNodeIds(prompt, snapshot);
+  if (numberedTargets.length >= 2) {
+    if (hasEnrichContent && !hasBroadExpand) {
+      return "enrich_content";
+    }
+    if (hasBroadExpand) {
+      return "expand_children";
+    }
   }
 
   if (hasLocalOrQa && !hasBroadExpand) {
@@ -398,28 +649,42 @@ export function planBrainstormSteps(
         });
       }
     }
-  } else if (intent === "expand_children") {
-    const unexpandedModules = snapshot.moduleCoverage.filter((m) => m.isLeaf);
-    if (unexpandedModules.length > 0) {
-      targets = unexpandedModules.map((m) => ({ nodeId: m.nodeId, title: m.title }));
-    } else if (snapshot.moduleCoverage.length >= 2) {
-      targets = [...snapshot.moduleCoverage]
-        .sort(
-          (a, b) =>
-            a.maxSubtreeDepth - b.maxSubtreeDepth || a.directChildCount - b.directChildCount,
-        )
-        .map((m) => ({ nodeId: m.nodeId, title: m.title }));
-    } else if (snapshot.leafNodeIds.length >= 2) {
-      targets = snapshot.leafNodeIds.map((id) => ({
+  } else {
+    const numberedTargets = extractNumberedTargetNodeIds(rawPrompt, snapshot);
+    if (numberedTargets.length > 0) {
+      targets = numberedTargets.map((id) => ({
+        nodeId: id,
+        title: lookupTitle(id, snapshot, options.nodeTitleById),
+      }));
+    } else if (intent === "expand_children") {
+      const wantsAllLeaves = /(?:叶子|leaf)/i.test(rawPrompt);
+      const unexpandedModules = snapshot.moduleCoverage.filter((m) => m.isLeaf);
+      if (unexpandedModules.length > 0) {
+        targets = unexpandedModules.map((m) => ({ nodeId: m.nodeId, title: m.title }));
+      } else if (wantsAllLeaves && snapshot.leafNodeIds.length > 0) {
+        targets = snapshot.leafNodeIds.map((id) => ({
+          nodeId: id,
+          title: lookupTitle(id, snapshot, options.nodeTitleById),
+        }));
+      } else if (snapshot.moduleCoverage.length >= 2) {
+        targets = [...snapshot.moduleCoverage]
+          .sort(
+            (a, b) =>
+              a.maxSubtreeDepth - b.maxSubtreeDepth || a.directChildCount - b.directChildCount,
+          )
+          .map((m) => ({ nodeId: m.nodeId, title: m.title }));
+      } else if (snapshot.leafNodeIds.length >= 2) {
+        targets = snapshot.leafNodeIds.map((id) => ({
+          nodeId: id,
+          title: lookupTitle(id, snapshot, options.nodeTitleById),
+        }));
+      }
+    } else if (intent === "enrich_content") {
+      targets = snapshot.emptyBodyNodeIds.map((id) => ({
         nodeId: id,
         title: lookupTitle(id, snapshot, options.nodeTitleById),
       }));
     }
-  } else if (intent === "enrich_content") {
-    targets = snapshot.emptyBodyNodeIds.map((id) => ({
-      nodeId: id,
-      title: lookupTitle(id, snapshot, options.nodeTitleById),
-    }));
   }
 
   if (targets.length === 0) {
@@ -450,7 +715,7 @@ export function planBrainstormSteps(
 
 /**
  * Detects intent drift when the user asked to expand child branches (`expand_children`)
- * but the step created 0 nodes and only updated `>= 2` existing nodes.
+ * but the step created 0 nodes and only updated `>= 1` existing node (P1-3).
  */
 export function detectIntentDrift(
   intent: BrainstormIntentKind,
@@ -459,7 +724,7 @@ export function detectIntentDrift(
   if (
     intent === "expand_children" &&
     stepOutcome.createdNodes === 0 &&
-    stepOutcome.updatedNodes >= 2
+    stepOutcome.updatedNodes >= 1
   ) {
     return {
       drifted: true,
@@ -479,9 +744,11 @@ export function buildStepObservation(input: BuildStepObservationInput): string {
     input.totalPlannedSteps !== undefined && input.totalPlannedSteps >= input.step
       ? `${input.step}/${input.totalPlannedSteps}`
       : `${input.step}`;
+  const deletedEdgesCount = input.outcome.deletedEdges ?? 0;
+  const deletedEdgesPart = deletedEdgesCount > 0 ? `, deleted_edges=${deletedEdgesCount}` : "";
   const lines: string[] = [
     `<step_observation step="${stepAttr}" finish_reason="${input.finishReason}">`,
-    `applied: created=${input.outcome.createdNodes}, updated=${input.outcome.updatedNodes}, edges=${input.outcome.createdEdges}, deleted=${input.outcome.deletedNodes}, skipped=${input.outcome.skippedOps}`,
+    `applied: created=${input.outcome.createdNodes}, updated=${input.outcome.updatedNodes}, edges=${input.outcome.createdEdges}, deleted=${input.outcome.deletedNodes}${deletedEdgesPart}, skipped=${input.outcome.skippedOps}`,
   ];
 
   if (input.createdNodes && input.createdNodes.length > 0) {
@@ -505,7 +772,9 @@ export function buildStepObservation(input: BuildStepObservationInput): string {
         : "";
     for (const entry of input.skippedEntries.slice(0, 6)) {
       const opKind = entry.op?.op ?? "op";
-      const targetPart = entry.targetId ? `(${escapePromptControlTags(entry.targetId)})` : "";
+      const targetPart = entry.targetId
+        ? `(${escapePromptControlTags(clampWithEllipsis(sanitizeInline(entry.targetId), 64))})`
+        : "";
       const detailPart = entry.detail
         ? ` (${escapePromptControlTags(clampWithEllipsis(sanitizeInline(entry.detail), 80))})`
         : "";
@@ -607,14 +876,46 @@ export function decideNextHarnessAction(input: DecideNextHarnessActionInput): Ha
     };
   }
 
+  const deletedEdges = input.outcome.deletedEdges ?? 0;
   const rawGraphProgress =
     input.outcome.createdNodes > 0 ||
     input.outcome.updatedNodes > 0 ||
     input.outcome.createdEdges > 0 ||
-    input.outcome.deletedNodes > 0;
-  // Intent drift on expand_children (0 created, only updated) counts as zero expansion progress
-  // so repeated drift cleanly trips the pathological stall guard instead of looping forever.
-  const madeProgress = input.intentDrift.drifted ? false : rawGraphProgress;
+    input.outcome.deletedNodes > 0 ||
+    deletedEdges > 0;
+
+  const unresolvedUnion = dedupeIds([
+    ...input.unresolvedCurrentBatchTargetIds,
+    ...input.remainingTargetIds,
+  ]);
+  const isUnboundedContinuation =
+    unresolvedUnion.length === 0 &&
+    (input.stepStatus === "continue" || input.outcome.finishReason === "length");
+
+  // P0-1: When `remainingTargetIds` is empty and continuation is driven ONLY by `<!--STEP_STATUS: continue-->`
+  // or a truncation relay, enforce strict monotonic net progress so oscillating create/delete,
+  // connect/disconnect, or repeated update_node calls can NEVER loop indefinitely!
+  let madeProgress: boolean;
+  if (input.intentDrift.drifted) {
+    madeProgress = false;
+  } else if (isUnboundedContinuation) {
+    if (input.intent === "enrich_content") {
+      madeProgress =
+        input.newlyEnrichedNodeCount !== undefined
+          ? input.newlyEnrichedNodeCount > 0
+          : input.outcome.updatedNodes > 0;
+    } else {
+      const netNodeGrowth = input.outcome.createdNodes - input.outcome.deletedNodes;
+      const exceedsHighWater =
+        input.cumulativeNetNodeGrowth !== undefined && input.highWaterNetNodeGrowth !== undefined
+          ? input.cumulativeNetNodeGrowth > input.highWaterNetNodeGrowth
+          : true;
+      madeProgress = netNodeGrowth > 0 && exceedsHighWater;
+    }
+  } else {
+    madeProgress = rawGraphProgress;
+  }
+
   const nextZeroProgressCount = madeProgress ? 0 : input.consecutiveZeroProgressSteps + 1;
 
   const stallLimit =
@@ -627,14 +928,14 @@ export function decideNextHarnessAction(input: DecideNextHarnessActionInput): Ha
       ? Math.floor(input.maxSteps)
       : Number.POSITIVE_INFINITY;
 
-  // Pathological stall guard (e.g. 2 consecutive steps with 0 effective progress)
+  // Pathological stall guard (e.g. 2 consecutive steps with 0 effective/monotonic progress)
   if (nextZeroProgressCount >= stallLimit) {
     const stopReason: HarnessStopReason =
       input.intentDrift.drifted || input.driftRepairCountOnBatch > 0
         ? "intent_drift"
         : input.outcome.finishReason === "length"
           ? "truncated"
-          : input.outcome.skippedOps > 0
+          : input.outcome.skippedOps > 0 && !rawGraphProgress
             ? "all_skipped"
             : "stalled";
     return {
@@ -643,11 +944,6 @@ export function decideNextHarnessAction(input: DecideNextHarnessActionInput): Ha
       nextZeroProgressCount,
     };
   }
-
-  const unresolvedUnion = dedupeIds([
-    ...input.unresolvedCurrentBatchTargetIds,
-    ...input.remainingTargetIds,
-  ]);
 
   // Caller-supplied explicit maxSteps boundary (default is Infinity!)
   if (input.step >= effectiveMaxSteps) {
@@ -715,12 +1011,19 @@ export function decideNextHarnessAction(input: DecideNextHarnessActionInput): Ha
     };
   }
 
-  // 4. Autonomous model-signaled continuation (`<!--STEP_STATUS: continue-->`) when making real progress
-  if (input.stepStatus === "continue" && madeProgress) {
+  // 4. Autonomous model-signaled continuation (`<!--STEP_STATUS: continue-->`) ONLY on strict monotonic progress
+  if (input.stepStatus === "continue") {
+    if (madeProgress) {
+      return {
+        action: "continue_step",
+        reason: "model_continue",
+        targetNodeIds: [],
+        nextZeroProgressCount,
+      };
+    }
     return {
-      action: "continue_step",
-      reason: "model_continue",
-      targetNodeIds: [],
+      action: "converge",
+      stopReason: "stalled",
       nextZeroProgressCount,
     };
   }
@@ -798,17 +1101,21 @@ export function buildHonestTurnFactSummary(
   const remainingRange = formatRemainingTargetsSummary(summary.remainingTargets);
   const stepsCompleted = summary.stepsCompleted ?? 0;
 
+  const skippedClause = summary.skippedOps > 0 ? `；${summary.skippedOps} 项操作未生效` : "";
+
   if (options.status === "aborted") {
     if (hasAnyMutation) {
       const stepPrefix = stepsCompleted > 0 ? `前 ${stepsCompleted} 步已生效，` : "";
-      return `已停止：${stepPrefix}${mutationText}。`;
+      return `已停止：${stepPrefix}${mutationText}${skippedClause}。`;
     }
-    return "已停止：这一轮没有改动图谱。";
+    return summary.skippedOps > 0
+      ? `已停止：这一轮没有改动图谱${skippedClause}。`
+      : "已停止：这一轮没有改动图谱。";
   }
 
   if (options.status === "error") {
     if (hasAnyMutation) {
-      return `部分完成：${mutationText}；后续步骤执行出错。`;
+      return `部分完成：${mutationText}${skippedClause}；后续步骤执行出错。`;
     }
     const shortErr = options.errorMessage
       ? clampWithEllipsis(sanitizeInline(options.errorMessage), 48)
@@ -818,13 +1125,18 @@ export function buildHonestTurnFactSummary(
       : "这一轮没有改动图谱。执行出错。";
   }
 
-  // Exact Designer §2.3 & Turn-3 bug rule: user asked to expand children, but 0 created & only updated!
+  // Exact Designer §2.3 & Turn-3 bug rule: user asked to expand children, but 0 created & updated > 0!
+  // P1-6: ONLY use "只更新了 N 个节点的正文" when NO nodes/edges were deleted or created; otherwise
+  // truthfully report `本轮实际执行：${mutationText}` so deleted nodes or edge edits are never hidden.
   if (
     (options.intent === "expand_children" || summary.intentDriftDetected === true) &&
     summary.createdNodes === 0 &&
     summary.updatedNodes > 0
   ) {
-    return `没有新增节点。只更新了 ${summary.updatedNodes} 个节点的正文。`;
+    if (summary.deletedNodes === 0 && summary.createdEdges === 0 && summary.deletedEdges === 0) {
+      return `没有新增节点。只更新了 ${summary.updatedNodes} 个节点的正文${skippedClause}。`;
+    }
+    return `没有新增节点。本轮实际执行：${mutationText}${skippedClause}。`;
   }
 
   if (!hasAnyMutation) {
@@ -851,6 +1163,7 @@ export function buildHonestTurnFactSummary(
 
   const isPartial =
     (summary.remainingTargets?.length ?? 0) > 0 ||
+    summary.skippedOps > 0 ||
     summary.truncated === true ||
     options.stopReason === "truncated" ||
     options.stopReason === "stalled" ||
@@ -858,10 +1171,15 @@ export function buildHonestTurnFactSummary(
     options.stopReason === "intent_drift";
 
   if (isPartial) {
+    const parts: string[] = [mutationText];
     if (remainingRange.length > 0) {
-      return `部分完成：${mutationText}；${remainingRange} 还没展开。`;
+      const pendingVerb = options.intent === "enrich_content" ? "还没补全正文" : "还没展开";
+      parts.push(`${remainingRange} ${pendingVerb}`);
     }
-    return `部分完成：${mutationText}。`;
+    if (summary.skippedOps > 0) {
+      parts.push(`${summary.skippedOps} 项操作未生效`);
+    }
+    return `部分完成：${parts.join("；")}。`;
   }
 
   return `完成：${mutationText}。`;
@@ -870,9 +1188,9 @@ export function buildHonestTurnFactSummary(
 /**
  * Filters raw model chat text when graph operations were executed:
  * - Pure Q&A turns preserve the model's full answer verbatim.
- * - Graph-mutating turns keep at most 1 concise non-numeric sentence (`<= 80` chars) and discard
- *   any sentence containing digits or Chinese numeral count claims so the model can NEVER contradict
- *   the real applied diff receipt.
+ * - Graph-mutating turns keep at most 1 concise supplement sentence within the monotonic budget and
+ *   discard any sentence with graph/op count claims or false expansion-victory claims while
+ *   preserving legitimate domain terms (`01 任务契约`, `HTTP 400`, `OAuth 2.0`, `v0.7`).
  */
 export function sanitizeModelSupplement(
   rawChatText: string,
@@ -897,9 +1215,14 @@ export function sanitizeModelSupplement(
   }
 
   const maxChars =
-    options.maxChars !== undefined && Number.isFinite(options.maxChars) && options.maxChars >= 1
-      ? Math.floor(options.maxChars)
-      : DEFAULT_MAX_SUPPLEMENT_CHARS;
+    options.maxChars !== undefined && Number.isFinite(options.maxChars)
+      ? Math.max(0, Math.floor(options.maxChars))
+      : options.factSummaryLength !== undefined
+        ? computeMonotonicSupplementMaxChars(options.factSummaryLength)
+        : DEFAULT_MAX_SUPPLEMENT_CHARS;
+  if (maxChars <= 0) {
+    return "";
+  }
 
   const sentenceMatches = trimmed.match(/[^。！？!?\n]+[。！？!?]?/g) ?? [trimmed];
   for (const rawSentence of sentenceMatches) {
@@ -907,10 +1230,10 @@ export function sanitizeModelSupplement(
     if (sentence.length === 0) {
       continue;
     }
-    if (NUMERIC_OR_COUNT_CLAIM_PATTERN.test(sentence)) {
+    if (containsCountClaim(sentence)) {
       continue;
     }
-    if (summary.createdNodes === 0 && FALSE_EXPANSION_VICTORY_PATTERN.test(sentence)) {
+    if (summary.createdNodes === 0 && containsFalseExpansionVictory(sentence)) {
       continue;
     }
     return clampWithEllipsis(sentence, maxChars);
@@ -930,21 +1253,35 @@ export function deriveSuggestedNextActions(
     | "skippedOps"
     | "truncated"
     | "intentDriftDetected"
+    | "stepsCompleted"
     | "remainingTargets"
     | "stepSummaries"
   >,
   postSnapshot: WorkspaceGraphSnapshot,
   options: DeriveSuggestedNextActionsOptions = {},
 ): BrainstormSuggestedAction[] {
-  const actions: BrainstormSuggestedAction[] = [];
+  if (options.isPureQa === true) {
+    return [];
+  }
 
+  const actions: BrainstormSuggestedAction[] = [];
   const remainingTargets = summary.remainingTargets ?? [];
-  if (remainingTargets.length > 0) {
+  const isStep1EmptyError =
+    options.status === "error" && summary.createdNodes === 0 && (summary.stepsCompleted ?? 0) === 0;
+
+  // On mid-turn error (some progress already applied) or normal/aborted turns with remaining targets,
+  // offer the primary resume action; on Step 1 error with nothing applied yet, surface retry_failed first.
+  if (remainingTargets.length > 0 && !isStep1EmptyError) {
     const rangeLabel = formatTargetRangeLabel(remainingTargets.map((t) => t.title));
+    const isEnrich = options.intent === "enrich_content";
     const label = clampWithEllipsis(
-      rangeLabel.length > 0
-        ? `继续展开 ${rangeLabel}`
-        : `继续展开剩余 ${remainingTargets.length} 项`,
+      isEnrich
+        ? rangeLabel.length > 0
+          ? `继续补正文 ${rangeLabel}`
+          : `继续补正文剩余 ${remainingTargets.length} 项`
+        : rangeLabel.length > 0
+          ? `继续展开 ${rangeLabel}`
+          : `继续展开剩余 ${remainingTargets.length} 项`,
       28,
     );
     const titleList = remainingTargets
@@ -954,7 +1291,9 @@ export function deriveSuggestedNextActions(
     actions.push({
       kind: "continue_expand",
       label,
-      prompt: `继续展开以下未展开的模块，每个模块新增 2-3 个包含要点与正文的子节点：${titleList}`,
+      prompt: isEnrich
+        ? `继续为以下节点补全 80-180 字的结构化 Markdown 正文与要点：${titleList}`
+        : `继续展开以下未展开的模块，每个模块新增 2-3 个包含要点与正文的子节点：${titleList}`,
       primary: true,
       targetNodeIds: remainingTargets.map((t) => t.nodeId),
     });
@@ -968,6 +1307,7 @@ export function deriveSuggestedNextActions(
       s.finishReason === "length",
   );
   const hasFailedOrDrifted =
+    options.status === "error" ||
     summary.truncated === true ||
     summary.intentDriftDetected === true ||
     summary.skippedOps > 0 ||
@@ -975,20 +1315,30 @@ export function deriveSuggestedNextActions(
     (options.intent === "expand_children" && summary.createdNodes === 0);
 
   if (hasFailedOrDrifted && actions.length < 2) {
-    const failedTargetIds = dedupeIds(
-      failedSteps.flatMap((s) => (s.targetNodeIds ? [...s.targetNodeIds] : [])),
-    );
+    const failedTargetIds = dedupeIds([
+      ...failedSteps.flatMap((s) => (s.targetNodeIds ? [...s.targetNodeIds] : [])),
+      ...(isStep1EmptyError ? remainingTargets.map((t) => t.nodeId) : []),
+    ]);
     actions.push({
       kind: "retry_failed",
       label: "重试未完成项",
       prompt:
-        "请重试上一轮未完成或被跳过的展开项，使用 create_node 并指定 parentId 生成新的子节点与结构化正文。",
+        options.intent === "enrich_content"
+          ? "请重试上一轮未完成或失败的正文补全项，使用 update_node 补充 80-180 字结构化正文与要点。"
+          : "请重试上一轮未完成或被跳过的展开项，使用 create_node 并指定 parentId 生成新的子节点与结构化正文。",
       primary: actions.length === 0,
       ...(failedTargetIds.length > 0 ? { targetNodeIds: failedTargetIds } : {}),
     });
   }
 
-  if (postSnapshot.emptyBodyNodeIds.length > 0 && actions.length < 2) {
+  // P2-4: Only suggest "给已展开节点补正文" when this turn actually created nodes (never blindly on
+  // pure Q&A or zero-created-node turns just because historical empty-body nodes exist elsewhere).
+  if (
+    options.status !== "error" &&
+    summary.createdNodes > 0 &&
+    postSnapshot.emptyBodyNodeIds.length > 0 &&
+    actions.length < 2
+  ) {
     actions.push({
       kind: "fill_content",
       label: "给已展开节点补正文",
@@ -1005,7 +1355,13 @@ export function deriveSuggestedNextActions(
   const crossLinkThreshold = Math.max(2, Math.floor(postSnapshot.moduleCoverage.length / 2));
   const hasFewCrossLinks = (options.crossLinkCount ?? 0) < crossLinkThreshold;
 
-  if (allL1ExpandedToDepth2 && hasFewCrossLinks && actions.length < 2) {
+  if (
+    options.status !== "error" &&
+    summary.createdNodes > 0 &&
+    allL1ExpandedToDepth2 &&
+    hasFewCrossLinks &&
+    actions.length < 2
+  ) {
     actions.push({
       kind: "add_cross_links",
       label: "补齐跨分支关系",
@@ -1033,11 +1389,13 @@ export function buildStepSummaryRecord(params: {
   readonly errorText?: string;
 }): BrainstormStepSummary {
   const { outcome } = params;
+  const deletedEdges = outcome.deletedEdges ?? 0;
   const madeMutation =
     outcome.createdNodes > 0 ||
     outcome.updatedNodes > 0 ||
     outcome.createdEdges > 0 ||
-    outcome.deletedNodes > 0;
+    outcome.deletedNodes > 0 ||
+    deletedEdges > 0;
 
   let status: BrainstormStepStatus = "done";
   let reasonCode: BrainstormStepReasonCode | undefined;
@@ -1084,6 +1442,7 @@ export function buildStepSummaryRecord(params: {
     updatedNodes: outcome.updatedNodes,
     createdEdges: outcome.createdEdges,
     ...(outcome.deletedNodes > 0 ? { deletedNodes: outcome.deletedNodes } : {}),
+    ...(deletedEdges > 0 ? { deletedEdges } : {}),
     skippedOps: outcome.skippedOps,
     finishReason: outcome.finishReason,
   };

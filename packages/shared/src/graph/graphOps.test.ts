@@ -1897,4 +1897,126 @@ describe("Pure-function Graph Ops executor & tombstone-safe atomic undo/redo", (
     expect(redone.state.nodes.filter((n) => n.deletedAt === null)).toHaveLength(3);
     expect(redone.state.edges.filter((e) => e.deletedAt === null)).toHaveLength(3);
   });
+
+  it("[v0.7-M2 R2 P1-5] treats zero-delta update_node and dedup-merged create_node as idempotent no-ops while keeping tempId chaining", () => {
+    const root = createNoteNode({
+      id: "uuid-root",
+      workspaceId: "ws-1",
+      title: "核心主题",
+      content: "已有正文内容",
+      aiMeta: {
+        providerId: "p1",
+        model: "m1",
+        status: "completed",
+        timestampLabel: "",
+        keyPoints: ["要点 1", "要点 2"],
+      },
+      isRoot: true,
+      createdAt: 1_000,
+      updatedAt: 1_000,
+    });
+    const child = createNoteNode({
+      id: "uuid-child",
+      workspaceId: "ws-1",
+      parentId: "uuid-root",
+      title: "模块 A",
+      content: "模块 A 正文",
+      aiMeta: {
+        providerId: "p1",
+        model: "m1",
+        status: "completed",
+        timestampLabel: "",
+        keyPoints: ["机制 A"],
+      },
+      createdAt: 1_100,
+      updatedAt: 1_100,
+    });
+    const tableNode = createTableNode({
+      id: "uuid-tbl",
+      workspaceId: "ws-1",
+      parentId: "uuid-root",
+      title: "对比表",
+      table: createTableData({
+        columns: [
+          { id: "col-1", label: "方案" },
+          { id: "col-2", label: "延迟" },
+        ],
+        rows: [{ id: "row-1", cells: { "col-1": "A", "col-2": "1ms" } }],
+      }),
+      createdAt: 1_200,
+      updatedAt: 1_200,
+    });
+
+    const initial: GraphOpsState = {
+      workspaceId: "ws-1",
+      nodes: [root, child, tableNode],
+      edges: [],
+    };
+    const gens = makeDeterministicGenerators(280_000);
+    const aliasToRealId = { N1: "uuid-root", N2: "uuid-child", N3: "uuid-tbl" };
+
+    const executor = createBrainstormTurnExecutor("ws-1", { ...gens, aliasToRealId });
+
+    // 1. Identical update_node -> pure zero-delta no-op (state reference preserved, updatedAt untouched!)
+    const u1 = executor.apply(initial, {
+      op: "update_node",
+      nodeId: "N1",
+      title: "核心主题",
+      content: "已有正文内容",
+      keyPoints: ["要点 1", "要点 2"],
+    });
+    expect(u1.applied).toBe(true);
+    expect(u1.state).toBe(initial);
+    expect(u1.updatedNodeIds).toEqual([]);
+    expect(u1.state.nodes.find((n) => n.id === "uuid-root")?.updatedAt).toBe(1_000);
+
+    // 2. Identical table update_node -> zero-delta no-op
+    const u2 = executor.apply(u1.state, {
+      op: "update_node",
+      nodeId: "N3",
+      table: createTableData({
+        columns: [
+          { id: "col-1", label: "方案" },
+          { id: "col-2", label: "延迟" },
+        ],
+        rows: [{ id: "row-1", cells: { "col-1": "A", "col-2": "1ms" } }],
+      }),
+    });
+    expect(u2.applied).toBe(true);
+    expect(u2.state).toBe(initial);
+    expect(u2.updatedNodeIds).toEqual([]);
+
+    // 3. Same-parent dedup create_node with zero new content/keyPoints -> zero-delta no-op YET still binds tempId!
+    const d1 = executor.apply(u2.state, {
+      op: "create_node",
+      tempId: "t_dup",
+      parentId: "N1",
+      title: "模块 A",
+      content: "模块 A 正文",
+      keyPoints: ["机制 A"],
+    });
+    expect(d1.applied).toBe(true);
+    expect(d1.state).toBe(initial);
+    expect(d1.createdNodeIds).toEqual([]);
+    expect(d1.updatedNodeIds).toEqual([]);
+    expect(d1.state.nodes.find((n) => n.id === "uuid-child")?.updatedAt).toBe(1_100);
+    expect(executor.getTempIdMap().t_dup).toBe("uuid-child");
+
+    // 4. Subsequent child referencing t_dup STILL chains onto uuid-child cleanly!
+    const c1 = executor.apply(d1.state, {
+      op: "create_node",
+      tempId: "t_sub",
+      parentId: "t_dup",
+      title: "子机制 A1",
+      content: "真实新增子机制",
+    });
+    expect(c1.applied).toBe(true);
+    expect(c1.createdNodeIds).toHaveLength(1);
+    const finalized = executor.finalize(c1.state);
+    expect(finalized.summary.createdNodes).toBe(1);
+    expect(finalized.summary.updatedNodes).toBe(0); // ZERO fake updates!
+    expect(finalized.summary.entries).toHaveLength(1);
+    expect(finalized.state.nodes.find((n) => n.title === "子机制 A1")?.parentId).toBe("uuid-child");
+    expect(finalized.undoEntry.previousNodes).toEqual({});
+  });
 });

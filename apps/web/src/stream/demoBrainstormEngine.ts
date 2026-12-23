@@ -3,6 +3,7 @@ import {
   BRAINSTORM_CHAT_MARKER,
   BRAINSTORM_END_OPS_MARKER,
   BRAINSTORM_OPS_MARKER,
+  BRAINSTORM_STEP_INTENT_MARKER,
   BRAINSTORM_STEP_STATUS_CONTINUE_MARKER,
   BRAINSTORM_STEP_STATUS_DONE_MARKER,
   type BrainstormStepStatusSignal,
@@ -47,9 +48,18 @@ function extractTagContent(text: string, tagName: string): string {
   return match?.[1]?.trim() ?? "";
 }
 
-function extractAliasesFromBracketSection(text: string, labelPattern: RegExp): string[] {
-  const match = labelPattern.exec(text);
-  const inside = match?.[1] ?? "";
+function extractAliasesFromBracketSection(text: string, linePrefixPattern: RegExp): string[] {
+  const lines = text.split(/\r?\n/);
+  const targetLine = lines.find((line) => linePrefixPattern.test(line));
+  if (!targetLine) {
+    return [];
+  }
+  const openIdx = targetLine.indexOf("[");
+  const closeIdx = targetLine.lastIndexOf("]");
+  if (openIdx === -1 || closeIdx <= openIdx) {
+    return [];
+  }
+  const inside = targetLine.slice(openIdx + 1, closeIdx);
   if (inside.length === 0) {
     return [];
   }
@@ -73,6 +83,8 @@ function stripProtocolMarkers(text: string): string {
     .replaceAll(BRAINSTORM_CHAT_MARKER, "")
     .replaceAll(BRAINSTORM_OPS_MARKER, "")
     .replaceAll(BRAINSTORM_END_OPS_MARKER, "")
+    .replaceAll(BRAINSTORM_STEP_INTENT_MARKER, "")
+    .replace(/<!--\s*STEP_STATUS\s*:\s*(?:continue|done)\s*-->/gi, "")
     .replace(/\s+/g, " ")
     .trim();
 }
@@ -293,15 +305,15 @@ export function buildDemoBrainstormScript(messages: readonly ContextMessage[]): 
     const nodeByAlias = new Map(existingNodes.map((n) => [n.alias, n]));
     const directiveAliases = extractAliasesFromBracketSection(
       stepObservation,
-      /next_directive:[^\n]*\[([^\]]+)\]/i,
+      /^\s*next_directive:/i,
     );
     const remainingObsAliases = extractAliasesFromBracketSection(
       stepObservation,
-      /remaining_targets:\s*\[([^\]]+)\]/i,
+      /^\s*remaining_targets:/i,
     );
     const prevCreatedAliases = extractAliasesFromBracketSection(
       stepObservation,
-      /created_nodes:\s*\[([^\]]+)\]/i,
+      /^\s*created_nodes:/i,
     );
 
     const leafModules = existingNodes.filter((n) => !n.isRoot && n.isLeaf);
@@ -663,6 +675,11 @@ export class DemoBrainstormModelAdapter implements ModelAdapter {
       }
       const delta = chars.slice(cursor, cursor + this.chunkSize).join("");
       yield { type: "delta", text: delta };
+    }
+
+    if (req.signal.aborted) {
+      yield { type: "done", finishReason: "aborted" };
+      return;
     }
 
     yield { type: "done", finishReason: "stop" };
