@@ -210,20 +210,23 @@ export function hitTestRoutedEdge(
   px: number,
   py: number,
   currentHoveredEdgeId: string | null,
+  currentXButtonPos?: readonly [number, number] | null,
 ): EdgeHoverHit | null {
   let best: EdgeHoverHit | null = null;
   for (const edge of edges) {
     const dist = distanceToBezier(px, py, edge.curve);
-    const distToMid = Math.hypot(px - edge.mid[0], py - edge.mid[1]);
-    const keepForX = currentHoveredEdgeId === edge.id && distToMid <= EDGE_CONNECT_METRICS.xKeepPx;
+    const xPos =
+      currentHoveredEdgeId === edge.id && currentXButtonPos ? currentXButtonPos : edge.mid;
+    const distToX = Math.hypot(px - xPos[0], py - xPos[1]);
+    const keepForX = currentHoveredEdgeId === edge.id && distToX <= EDGE_CONNECT_METRICS.xKeepPx;
 
     if (dist <= EDGE_CONNECT_METRICS.lineHitPx || keepForX) {
-      const score = keepForX ? Math.min(dist, distToMid * 0.25) : dist;
+      const score = keepForX ? Math.min(dist, distToX * 0.25) : dist;
       if (!best || score < best.distancePx) {
         best = {
           edge,
           distancePx: score,
-          withinXButton: distToMid <= EDGE_CONNECT_METRICS.xHitPx,
+          withinXButton: distToX <= EDGE_CONNECT_METRICS.xHitPx,
         };
       }
     }

@@ -103,6 +103,55 @@ export function computeEdgeLabelRect(
 }
 
 /**
+ * Estimates screen width (px) for an edge label when Canvas 2D `measureText` is unavailable.
+ * Distinguishes wide CJK/fullwidth glyphs (~11px) from narrow ASCII glyphs (~6.5px).
+ */
+export function estimateEdgeLabelTextWidth(
+  label: string,
+  fontSize = EDGE_LABEL_FONT_SIZE_PX,
+): number {
+  let width = 0;
+  for (const ch of label) {
+    const cp = ch.codePointAt(0) ?? 0;
+    const isWide = cp > 0x7f;
+    width += isWide ? fontSize : fontSize * 0.6;
+  }
+  return width;
+}
+
+/**
+ * Computes the screen coordinates for the hover/selected `×` disconnect button.
+ * When the edge has a non-empty relationship label, offsets the `×` button cleanly outside
+ * the top edge of the label pill bounds so it never obscures short labels (e.g. `依赖`, `对比`).
+ */
+export function computeEdgeDisconnectButtonPos(
+  midX: number,
+  midY: number,
+  rawLabel: string | undefined,
+  options?: {
+    readonly textWidth?: number;
+    readonly buttonRadiusPx?: number;
+    readonly gapPx?: number;
+  },
+): Point2D {
+  const label = rawLabel?.trim() ?? "";
+  if (label.length === 0) {
+    return { x: midX, y: midY };
+  }
+  const textWidth =
+    options?.textWidth !== undefined && Number.isFinite(options.textWidth)
+      ? options.textWidth
+      : estimateEdgeLabelTextWidth(label);
+  const pill = computeEdgeLabelRect(midX, midY, textWidth);
+  const buttonRadius = options?.buttonRadiusPx ?? EDGE_CONNECT_METRICS.xSizePx / 2;
+  const gap = Math.max(0, options?.gapPx ?? 4);
+  return {
+    x: midX,
+    y: Math.round(pill.y - gap - buttonRadius),
+  };
+}
+
+/**
  * Pure visibility predicate for edge midpoint relationship labels (Designer spec §4):
  * - Hidden when label is empty.
  * - ALWAYS visible when the edge is hovered or selected (overrides zoom & card-overlap rules).

@@ -4,9 +4,11 @@ import {
   Canvas2DRenderer,
   CROSS_LINK_INK_ALPHA,
   CROSS_LINK_LINE_WIDTH_PX,
+  computeEdgeDisconnectButtonPos,
   computeEdgeLabelRect,
   EDGE_LABEL_MIN_ZOOM,
   EDGE_LABEL_OVERLAP_MARGIN_PX,
+  estimateEdgeLabelTextWidth,
   evaluateCubicBezierMidpoint,
   shouldRenderEdgeLabel,
   type WorkspaceRenderFrame,
@@ -289,5 +291,20 @@ describe("canvasRenderer — cross_link monochrome styling & edge relationship l
     expect(mockHovered.fillTexts).toHaveLength(1);
     expect(mockHovered.fillTexts[0]?.text).toBe("依赖");
     expect(mockHovered.fillTexts[0]?.fillStyle).toBe(theme.ink1);
+  });
+
+  it("[R2 P2-5] offsets the × disconnect button outside the label pill bounds when edge has a non-empty label", () => {
+    // Unlabeled edge -> exact midpoint
+    expect(computeEdgeDisconnectButtonPos(300, 150, "")).toEqual({ x: 300, y: 150 });
+    expect(computeEdgeDisconnectButtonPos(300, 150, "   ")).toEqual({ x: 300, y: 150 });
+
+    // Short Chinese label ("依赖" / "对比") -> button circle stays strictly outside label pill
+    const label = "依赖";
+    const pill = computeEdgeLabelRect(300, 150, estimateEdgeLabelTextWidth(label));
+    const btnPos = computeEdgeDisconnectButtonPos(300, 150, label);
+    const buttonRadius = 10;
+
+    expect(btnPos.x).toBe(300);
+    expect(btnPos.y + buttonRadius).toBeLessThan(pill.y);
   });
 });
