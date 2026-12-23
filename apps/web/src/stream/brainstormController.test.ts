@@ -1139,4 +1139,306 @@ describe("BrainstormController — concurrency, isolation, persistence & atomic 
     expect(observedRuntimes[1]?.proxyUrl).toBe("https://worker.example.dev/api/proxy");
     expect(observedRuntimes[1]?.fallbackProxyUrl).toBeUndefined();
   });
+
+  it("[R3 P1-1] never persists or revives (via undo+redo) AI-created nodes/edges manually deleted by user mid-stream while preserving AI soft deletes", async () => {
+    const storage = new MemoryStorage();
+    let tick = 50_000;
+    const nextNow = () => {
+      tick += 10;
+      return tick;
+    };
+
+    const root = createNoteNode({
+      id: "n-root-r3",
+      workspaceId: "ws-r3-p11",
+      title: "Root",
+      x: 0,
+      y: 0,
+      isRoot: true,
+      createdAt: 1_000,
+      updatedAt: 1_000,
+    });
+    const toBeAiDeleted = createNoteNode({
+      id: "n-ai-del-r3",
+      workspaceId: "ws-r3-p11",
+      title: "Obsolete Card",
+      x: 320,
+      y: 0,
+      createdAt: 1_001,
+      updatedAt: 1_001,
+    });
+    await storage.putEntity("nodes", canvasNodeToSyncInput(root), { skipOutbox: true });
+    await storage.putEntity("nodes", canvasNodeToSyncInput(toBeAiDeleted), { skipOutbox: true });
+
+    const workspaces = new Map<string, WorkspaceGraphData>([
+      ["ws-r3-p11", { nodes: [root, toBeAiDeleted], edges: [] }],
+    ]);
+
+    const chunk1 = [
+      BRAINSTORM_CHAT_MARKER,
+      "正在生成节点和连线。",
+      BRAINSTORM_OPS_MARKER,
+      JSON.stringify({
+        op: "create_node",
+        tempId: "tKeep",
+        parentId: "N1",
+        title: "Keep Me",
+      }),
+      JSON.stringify({
+        op: "create_node",
+        tempId: "tDel",
+        parentId: "N1",
+        title: "User Deleted Mid-Stream",
+      }),
+      JSON.stringify({
+        op: "create_edge",
+        sourceNodeId: "N1",
+        targetNodeId: "tDel",
+        label: "依赖",
+      }),
+      JSON.stringify({
+        op: "delete_node",
+        nodeId: "N2",
+      }),
+    ].join("\n");
+    const chunk2 = `\n${BRAINSTORM_END_OPS_MARKER}`;
+
+    let userDeletedNodeId = "";
+    let userDeletedEdgeIds: string[] = [];
+    let survivingCreatedNodeId = "";
+
+    const adapter = makeScriptedAdapter([chunk1, chunk2], {
+      onBeforeChunk(index) {
+        if (index === 1) {
+          // Simulate the user manually removing the AI-created node `tDel` & its incident edges
+          // from live workspace state BEFORE the stream finishes!
+          const cur = workspaces.get("ws-r3-p11");
+          if (!cur) return;
+          const keepNode = cur.nodes.find((n) => n.title === "Keep Me");
+          const targetNode = cur.nodes.find((n) => n.title === "User Deleted Mid-Stream");
+          survivingCreatedNodeId = keepNode?.id ?? "";
+          userDeletedNodeId = targetNode?.id ?? "";
+          const incidentEdges = cur.edges.filter(
+            (e) => e.sourceNodeId === userDeletedNodeId || e.targetNodeId === userDeletedNodeId,
+          );
+          userDeletedEdgeIds = incidentEdges.map((e) => e.id);
+          const delEdgeSet = new Set(userDeletedEdgeIds);
+          workspaces.set("ws-r3-p11", {
+            nodes: cur.nodes.filter((n) => n.id !== userDeletedNodeId),
+            edges: cur.edges.filter((e) => !delEdgeSet.has(e.id)),
+          });
+        }
+      },
+    });
+
+    const controller = new BrainstormController({
+      storage,
+      adapters: new Map([["openai_compat", adapter]]),
+      getWorkspaceGraph: (wsId) => workspaces.get(wsId),
+      applyWorkspaceGraph: (wsId, next) => {
+        workspaces.set(wsId, { nodes: [...next.nodes], edges: [...next.edges] });
+      },
+      now: nextNow,
+    });
+
+    const result = await controller.startTurn({
+      workspaceId: "ws-r3-p11",
+      userMessage: "生成并清理",
+      profile: makeProfile(),
+    }).done;
+
+    expect(result.status).toBe("completed");
+    expect(userDeletedNodeId).toBeTruthy();
+    expect(userDeletedEdgeIds.length).toBeGreaterThanOrEqual(1);
+    expect(survivingCreatedNodeId).toBeTruthy();
+
+    // 1. User-deleted AI-created node & edges MUST NOT be persisted to storage (not even as tombstones)!
+    expect(await storage.getEntity("nodes", userDeletedNodeId)).toBeNull();
+    for (const eid of userDeletedEdgeIds) {
+      expect(await storage.getEntity("edges", eid)).toBeNull();
+    }
+
+    // 2. Surviving AI-created node IS persisted AND AI-initiated soft-delete of n-ai-del-r3 IS persisted!
+    const keptStored = await storage.getEntity("nodes", survivingCreatedNodeId);
+    expect(keptStored).not.toBeNull();
+    expect(keptStored?.deleted_at).toBeNull();
+    const aiDeletedStored = await storage.getEntity("nodes", "n-ai-del-r3");
+    expect(aiDeletedStored?.deleted_at).not.toBeNull();
+
+    // 3. UndoEntry MUST have stripped the manually deleted node & edges cleanly!
+    expect(result.undoEntry).not.toBeNull();
+    expect(result.undoEntry?.createdNodeIds).not.toContain(userDeletedNodeId);
+    expect(Object.hasOwn(result.undoEntry?.createdNodesSnapshot ?? {}, userDeletedNodeId)).toBe(
+      false,
+    );
+    expect(Object.hasOwn(result.undoEntry?.afterNodes ?? {}, userDeletedNodeId)).toBe(false);
+    for (const eid of userDeletedEdgeIds) {
+      expect(result.undoEntry?.createdEdgeIds).not.toContain(eid);
+      expect(Object.hasOwn(result.undoEntry?.createdEdgesSnapshot ?? {}, eid)).toBe(false);
+      expect(Object.hasOwn(result.undoEntry?.afterEdges ?? {}, eid)).toBe(false);
+    }
+
+    // 4. Subsequent undoTurn() + redoTurn() MUST NEVER revive the manually deleted node or edges!
+    const undoOut = await controller.undoTurn("ws-r3-p11");
+    expect(undoOut).not.toBeNull();
+    const activeAfterUndo =
+      workspaces.get("ws-r3-p11")?.nodes.filter((n) => n.deletedAt === null) ?? [];
+    expect(activeAfterUndo.some((n) => n.title === "User Deleted Mid-Stream")).toBe(false);
+    expect(activeAfterUndo.some((n) => n.title === "Keep Me")).toBe(false);
+    expect(activeAfterUndo.some((n) => n.title === "Obsolete Card")).toBe(true);
+
+    const redoOut = await controller.redoTurn("ws-r3-p11");
+    expect(redoOut).not.toBeNull();
+    const activeAfterRedo =
+      workspaces.get("ws-r3-p11")?.nodes.filter((n) => n.deletedAt === null) ?? [];
+    const activeEdgesAfterRedo =
+      workspaces.get("ws-r3-p11")?.edges.filter((e) => e.deletedAt === null) ?? [];
+    expect(activeAfterRedo.some((n) => n.title === "User Deleted Mid-Stream")).toBe(false);
+    expect(activeAfterRedo.some((n) => n.title === "Keep Me")).toBe(true);
+    expect(activeAfterRedo.some((n) => n.title === "Obsolete Card")).toBe(false);
+    expect(activeEdgesAfterRedo.some((e) => e.label === "依赖")).toBe(false);
+
+    const storedNodesAfterRedo = await storage.listEntities("nodes", {
+      workspaceId: "ws-r3-p11",
+    });
+    expect(storedNodesAfterRedo.some((n) => n.title === "User Deleted Mid-Stream")).toBe(false);
+    const storedEdgesAfterRedo = await storage.listEntities("edges", {
+      workspaceId: "ws-r3-p11",
+    });
+    expect(storedEdgesAfterRedo.some((e) => e.label === "依赖")).toBe(false);
+  });
+
+  it("[R3 P2-1] releases activeTurns & protected sync IDs BEFORE emitting turn_aborted on BOTH pre-aborted early-return paths", async () => {
+    const storage = new MemoryStorage();
+    const workspaces = new Map<string, WorkspaceGraphData>([
+      ["ws-r3-p21", { nodes: [], edges: [] }],
+    ]);
+
+    const controller = new BrainstormController({
+      storage,
+      adapters: new Map([
+        [
+          "openai_compat",
+          makeScriptedAdapter([
+            [
+              BRAINSTORM_CHAT_MARKER,
+              "后续回合完成。",
+              BRAINSTORM_OPS_MARKER,
+              JSON.stringify({ op: "create_node", tempId: "tNext", title: "Follow Up" }),
+              BRAINSTORM_END_OPS_MARKER,
+            ].join("\n"),
+          ]),
+        ],
+      ]),
+      getWorkspaceGraph: (wsId) => workspaces.get(wsId),
+      applyWorkspaceGraph: (wsId, next) => {
+        workspaces.set(wsId, { nodes: [...next.nodes], edges: [...next.edges] });
+      },
+    });
+
+    // Path 1: Signal already aborted before startTurn() -> turn_aborted listener MUST see unlocked state
+    // AND be able to start a brand-new turn synchronously inside the callback!
+    let path1ObservedStreaming: boolean | null = null;
+    let path1ObservedProtectedCount = -1;
+    const followUpBox1: { current: ReturnType<BrainstormController["startTurn"]> | null } = {
+      current: null,
+    };
+    const unsub1 = controller.subscribe((evt) => {
+      if (evt.type === "turn_aborted" && path1ObservedStreaming === null) {
+        path1ObservedStreaming = controller.isStreaming("ws-r3-p21");
+        path1ObservedProtectedCount = controller.getProtectedSyncIds("ws-r3-p21").size;
+        followUpBox1.current = controller.startTurn({
+          workspaceId: "ws-r3-p21",
+          userMessage: "回调中发起的新回合1",
+          profile: makeProfile(),
+        });
+      }
+    });
+
+    const preAborted = new AbortController();
+    preAborted.abort();
+    const res1 = await controller.startTurn({
+      workspaceId: "ws-r3-p21",
+      userMessage: "路径1预取消",
+      profile: makeProfile(),
+      signal: preAborted.signal,
+    }).done;
+    unsub1();
+
+    expect(res1.status).toBe("aborted");
+    expect(path1ObservedStreaming).toBe(false);
+    expect(path1ObservedProtectedCount).toBe(0);
+    expect(followUpBox1.current).not.toBeNull();
+    if (!followUpBox1.current) {
+      throw new Error("Expected follow-up turn handle 1");
+    }
+    const followUpRes1 = await followUpBox1.current.done;
+    expect(followUpRes1.status).toBe("completed");
+    expect(controller.canUndo("ws-r3-p21")).toBe(true);
+
+    // Path 2: Aborted while waiting on waitForWorkspaceQueue (e.g., an in-flight undoTurn holding queue)
+    let releaseQueue!: () => void;
+    let enteredQueue!: () => void;
+    const enteredQueuePromise = new Promise<void>((resolve) => {
+      enteredQueue = resolve;
+    });
+    const releaseQueuePromise = new Promise<void>((resolve) => {
+      releaseQueue = resolve;
+    });
+    const origDeleteEntity = storage.deleteEntity.bind(storage);
+    let pauseNextDelete = true;
+    storage.deleteEntity = async (entity, id, opts) => {
+      if (pauseNextDelete && entity === "nodes") {
+        pauseNextDelete = false;
+        enteredQueue();
+        await releaseQueuePromise;
+      }
+      return origDeleteEntity(entity, id, opts);
+    };
+
+    const pendingUndo = controller.undoTurn("ws-r3-p21");
+    await enteredQueuePromise;
+
+    let path2ObservedStreaming: boolean | null = null;
+    let path2ObservedProtectedCount = -1;
+    const followUpBox2: { current: ReturnType<BrainstormController["startTurn"]> | null } = {
+      current: null,
+    };
+    const unsub2 = controller.subscribe((evt) => {
+      if (evt.type === "turn_aborted" && path2ObservedStreaming === null) {
+        path2ObservedStreaming = controller.isStreaming("ws-r3-p21");
+        path2ObservedProtectedCount = controller.getProtectedSyncIds("ws-r3-p21").size;
+        followUpBox2.current = controller.startTurn({
+          workspaceId: "ws-r3-p21",
+          userMessage: "回调中发起的新回合2",
+          profile: makeProfile(),
+        });
+      }
+    });
+
+    const queuedTurn = controller.startTurn({
+      workspaceId: "ws-r3-p21",
+      userMessage: "路径2队列中取消",
+      profile: makeProfile(),
+    });
+    // Let startTurn advance past resolveAdapterAndProfile into waitForWorkspaceQueue, then stop it!
+    await Promise.resolve();
+    await Promise.resolve();
+    controller.stop("ws-r3-p21");
+    releaseQueue();
+
+    await pendingUndo;
+    const res2 = await queuedTurn.done;
+    unsub2();
+
+    expect(res2.status).toBe("aborted");
+    expect(path2ObservedStreaming).toBe(false);
+    expect(path2ObservedProtectedCount).toBe(0);
+    expect(followUpBox2.current).not.toBeNull();
+    if (!followUpBox2.current) {
+      throw new Error("Expected follow-up turn handle 2");
+    }
+    const followUpRes2 = await followUpBox2.current.done;
+    expect(followUpRes2.status).toBe("completed");
+  });
 });

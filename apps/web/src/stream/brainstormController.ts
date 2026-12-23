@@ -976,6 +976,14 @@ export class BrainstormController {
       }
     };
 
+    const releaseActiveTurn = (): void => {
+      active.protectedIds.clear();
+      const currentActive = this.activeTurns.get(targetWorkspaceId);
+      if (currentActive?.turnId === turnId) {
+        this.activeTurns.delete(targetWorkspaceId);
+      }
+    };
+
     try {
       const startedAt = this.now();
       const trimmedUserMessage = input.userMessage.trim();
@@ -1043,12 +1051,15 @@ export class BrainstormController {
             }
             await this.persistGraphDeltaAndChat([], [], [userChatMessage, abortedAssistant]);
           });
+          releaseActiveTurn();
           emitIfNotDiscarded({
             type: "turn_aborted",
             workspaceId: targetWorkspaceId,
             turnId,
             result: abortedResult,
           });
+        } else {
+          releaseActiveTurn();
         }
         return abortedResult;
       }
@@ -1103,12 +1114,15 @@ export class BrainstormController {
             }
             await this.persistGraphDeltaAndChat([], [], [userChatMessage, abortedAssistant]);
           });
+          releaseActiveTurn();
           emitIfNotDiscarded({
             type: "turn_aborted",
             workspaceId: targetWorkspaceId,
             turnId,
             result: abortedResult,
           });
+        } else {
+          releaseActiveTurn();
         }
         return abortedResult;
       }
@@ -1691,36 +1705,133 @@ export class BrainstormController {
         if (active.discarded) {
           return;
         }
-        // P0-1: Re-read live graph right before terminal persistence and SKIP persisting any
-        // node or edge whose live.updatedAt > aiWrittenUpdatedAt (user edited/dragged mid-stream).
+        // P0-1 & R3 P1-1: Re-read live graph right before terminal persistence:
+        // - Never revive nodes/edges (created or modified) that the user manually deleted mid-stream;
+        //   keep AI-initiated soft deletes (deletedAt !== null) persisting normally.
+        // - Skip persisting any node or edge whose live.updatedAt > aiWrittenUpdatedAt (user edited/dragged mid-stream).
         const liveGraph = this.getWorkspaceGraph(targetWorkspaceId);
         const liveNodeById = new Map((liveGraph?.nodes ?? []).map((n) => [n.id, n]));
         const liveEdgeById = new Map((liveGraph?.edges ?? []).map((e) => [e.id, e]));
 
+        const manuallyDeletedNodeIds = new Set<string>();
         const nodesToPersist: CanvasNode[] = [];
         for (const nid of allTouchedNodeIds) {
-          const aiUpdatedAt = aiWrittenNodeUpdatedAt.get(nid);
+          const node = aiWrittenNodeSnapshots.get(nid) ?? finalNodeById.get(nid);
+          if (!node) {
+            continue;
+          }
           const liveNode = liveNodeById.get(nid);
+          if (
+            node.deletedAt === null &&
+            liveGraph !== undefined &&
+            (!liveNode || liveNode.deletedAt !== null)
+          ) {
+            manuallyDeletedNodeIds.add(nid);
+            continue;
+          }
+          const aiUpdatedAt = aiWrittenNodeUpdatedAt.get(nid);
           if (liveNode && aiUpdatedAt !== undefined && liveNode.updatedAt > aiUpdatedAt) {
             continue;
           }
-          const node = aiWrittenNodeSnapshots.get(nid) ?? finalNodeById.get(nid);
-          if (node) {
-            nodesToPersist.push(node);
-          }
+          nodesToPersist.push(node);
         }
+
+        const manuallyDeletedEdgeIds = new Set<string>();
         const edgesToPersist: CanvasEdge[] = [];
         for (const eid of allTouchedEdgeIds) {
-          const aiUpdatedAt = aiWrittenEdgeUpdatedAt.get(eid);
+          const edge = aiWrittenEdgeSnapshots.get(eid) ?? finalEdgeById.get(eid);
+          if (!edge) {
+            continue;
+          }
           const liveEdge = liveEdgeById.get(eid);
+          if (
+            edge.deletedAt === null &&
+            liveGraph !== undefined &&
+            (!liveEdge || liveEdge.deletedAt !== null)
+          ) {
+            manuallyDeletedEdgeIds.add(eid);
+            continue;
+          }
+          const aiUpdatedAt = aiWrittenEdgeUpdatedAt.get(eid);
           if (liveEdge && aiUpdatedAt !== undefined && liveEdge.updatedAt > aiUpdatedAt) {
             continue;
           }
-          const edge = aiWrittenEdgeSnapshots.get(eid) ?? finalEdgeById.get(eid);
-          if (edge) {
-            edgesToPersist.push(edge);
+          edgesToPersist.push(edge);
+        }
+
+        if (liveGraph !== undefined) {
+          for (const createdNid of fullUndoEntry.createdNodeIds) {
+            const liveNode = liveNodeById.get(createdNid);
+            if (!liveNode || liveNode.deletedAt !== null) {
+              manuallyDeletedNodeIds.add(createdNid);
+            }
+          }
+          for (const createdEid of fullUndoEntry.createdEdgeIds) {
+            const liveEdge = liveEdgeById.get(createdEid);
+            if (!liveEdge || liveEdge.deletedAt !== null) {
+              manuallyDeletedEdgeIds.add(createdEid);
+            }
           }
         }
+
+        const sanitizedUndoEntry: BrainstormTurnUndoEntry =
+          manuallyDeletedNodeIds.size === 0 && manuallyDeletedEdgeIds.size === 0
+            ? fullUndoEntry
+            : (() => {
+                const nextCreatedNodeIds = fullUndoEntry.createdNodeIds.filter(
+                  (id) => !manuallyDeletedNodeIds.has(id),
+                );
+                const nextCreatedEdgeIds = fullUndoEntry.createdEdgeIds.filter(
+                  (id) => !manuallyDeletedEdgeIds.has(id),
+                );
+                const nextCreatedNodesSnapshot: Record<string, CanvasNode> = {};
+                for (const [id, snap] of Object.entries(fullUndoEntry.createdNodesSnapshot)) {
+                  if (!manuallyDeletedNodeIds.has(id)) {
+                    nextCreatedNodesSnapshot[id] = snap;
+                  }
+                }
+                const nextCreatedEdgesSnapshot: Record<string, CanvasEdge> = {};
+                for (const [id, snap] of Object.entries(fullUndoEntry.createdEdgesSnapshot)) {
+                  if (!manuallyDeletedEdgeIds.has(id)) {
+                    nextCreatedEdgesSnapshot[id] = snap;
+                  }
+                }
+                const nextPreviousNodes: Record<string, CanvasNode> = {};
+                for (const [id, snap] of Object.entries(fullUndoEntry.previousNodes)) {
+                  if (!manuallyDeletedNodeIds.has(id)) {
+                    nextPreviousNodes[id] = snap;
+                  }
+                }
+                const nextAfterNodes: Record<string, CanvasNode> = {};
+                for (const [id, snap] of Object.entries(fullUndoEntry.afterNodes)) {
+                  if (!manuallyDeletedNodeIds.has(id)) {
+                    nextAfterNodes[id] = snap;
+                  }
+                }
+                const nextPreviousEdges: Record<string, CanvasEdge> = {};
+                for (const [id, snap] of Object.entries(fullUndoEntry.previousEdges)) {
+                  if (!manuallyDeletedEdgeIds.has(id)) {
+                    nextPreviousEdges[id] = snap;
+                  }
+                }
+                const nextAfterEdges: Record<string, CanvasEdge> = {};
+                for (const [id, snap] of Object.entries(fullUndoEntry.afterEdges)) {
+                  if (!manuallyDeletedEdgeIds.has(id)) {
+                    nextAfterEdges[id] = snap;
+                  }
+                }
+                return {
+                  ...fullUndoEntry,
+                  createdNodeIds: nextCreatedNodeIds,
+                  createdEdgeIds: nextCreatedEdgeIds,
+                  createdNodesSnapshot: nextCreatedNodesSnapshot,
+                  createdEdgesSnapshot: nextCreatedEdgesSnapshot,
+                  previousNodes: nextPreviousNodes,
+                  afterNodes: nextAfterNodes,
+                  previousEdges: nextPreviousEdges,
+                  afterEdges: nextAfterEdges,
+                };
+              })();
 
         // Single atomic terminal batch persistence + at most 1 Outbox sync push!
         await this.persistGraphDeltaAndChat(nodesToPersist, edgesToPersist, [
@@ -1728,21 +1839,18 @@ export class BrainstormController {
           assistantChatMessage,
         ]);
 
-        if (!active.discarded && hasGraphMutations(fullUndoEntry)) {
+        if (!active.discarded && hasGraphMutations(sanitizedUndoEntry)) {
           const stack = this.undoStacks.get(targetWorkspaceId) ?? [];
-          stack.push(fullUndoEntry);
+          stack.push(sanitizedUndoEntry);
           this.undoStacks.set(targetWorkspaceId, stack);
           this.redoStacks.delete(targetWorkspaceId);
-          persistedUndoEntry = fullUndoEntry;
+          persistedUndoEntry = sanitizedUndoEntry;
         }
       });
 
       // Release active turn BEFORE emitting terminal event so listeners (like flushDeferredHydration)
       // immediately see empty getProtectedSyncIds() and non-streaming state!
-      const currentActive = this.activeTurns.get(targetWorkspaceId);
-      if (currentActive?.turnId === turnId) {
-        this.activeTurns.delete(targetWorkspaceId);
-      }
+      releaseActiveTurn();
 
       const result: BrainstormTurnResult = {
         turnId,
@@ -1790,10 +1898,7 @@ export class BrainstormController {
       return result;
     } finally {
       // P0-2: Guarantee activeTurns & protectedSyncIds cleanup on EVERY exception path!
-      const currentActive = this.activeTurns.get(targetWorkspaceId);
-      if (currentActive?.turnId === turnId) {
-        this.activeTurns.delete(targetWorkspaceId);
-      }
+      releaseActiveTurn();
     }
   }
 

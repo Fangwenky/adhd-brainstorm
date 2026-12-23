@@ -9,6 +9,11 @@ import { act, cleanup, fireEvent, render, waitFor } from "@testing-library/react
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { MemoryStorage } from "./adapters/memoryStorage.js";
 import { chatMessageToSyncInput } from "./adapters/storage.js";
+import {
+  computeEdgeDisconnectButtonPos,
+  computeEdgeLabelRect,
+  estimateEdgeLabelTextWidth,
+} from "./canvas/canvasRenderer.js";
 import { SpatialApp } from "./components/SpatialApp.js";
 import {
   canvasEdgeToSyncInput,
@@ -773,6 +778,288 @@ describe("ADHD-Brainstorm v0.6-M2: SpatialApp headless BrainstormController wiri
     await waitFor(() => {
       expect(container.querySelector('[data-node-id="node-p14-remote"]')).not.toBeNull();
       expect(container.querySelectorAll("[data-node-id]").length).toBe(midStreamCreatedCount + 1);
+    });
+  });
+
+  it("[R3 P1-2 & P2-2] unifies offset buttonPos across hover/select/hit-test/render so clicking label pill at mid never deletes edge while clicking offset × (desktop & 32px touch) disconnects cleanly", async () => {
+    const rafCallbacks: FrameRequestCallback[] = [];
+    vi.spyOn(window, "requestAnimationFrame").mockImplementation((cb: FrameRequestCallback) => {
+      rafCallbacks.push(cb);
+      return rafCallbacks.length;
+    });
+    const flushRaf = (timeMs: number) => {
+      const batch = rafCallbacks.splice(0, rafCallbacks.length);
+      for (const cb of batch) {
+        cb(timeMs);
+      }
+    };
+
+    const dispatchPointer = (
+      target: EventTarget,
+      type: "pointerdown" | "pointermove" | "pointerup",
+      opts: {
+        readonly pointerType: "mouse" | "touch";
+        readonly clientX: number;
+        readonly clientY: number;
+        readonly pointerId?: number;
+        readonly button?: number;
+        readonly buttons?: number;
+        readonly isPrimary?: boolean;
+      },
+    ) => {
+      const evt = new Event(type, { bubbles: true, cancelable: true }) as PointerEvent;
+      Object.defineProperties(evt, {
+        pointerType: { value: opts.pointerType, configurable: true },
+        pointerId: { value: opts.pointerId ?? 1, configurable: true },
+        clientX: { value: opts.clientX, configurable: true },
+        clientY: { value: opts.clientY, configurable: true },
+        isPrimary: { value: opts.isPrimary ?? true, configurable: true },
+        button: { value: opts.button ?? 0, configurable: true },
+        buttons: {
+          value: opts.buttons ?? (type === "pointerup" ? 0 : type === "pointerdown" ? 1 : 0),
+          configurable: true,
+        },
+      });
+      target.dispatchEvent(evt);
+    };
+
+    const storage = new MemoryStorage();
+    const now = Date.now();
+    const ws = createWorkspace({
+      id: "ws-r3-edge-label",
+      title: "Edge Label Disconnect WS",
+      summary: "Verify offset disconnect button hit/hover/render parity",
+      x: 0,
+      y: 0,
+      createdAt: now,
+      updatedAt: now,
+    });
+    const nodeA = createNoteNode({
+      id: "node-lbl-a",
+      workspaceId: ws.id,
+      title: "Card A",
+      x: 0,
+      y: 0,
+      createdAt: now,
+      updatedAt: now,
+    });
+    const nodeB = createNoteNode({
+      id: "node-lbl-b",
+      workspaceId: ws.id,
+      title: "Card B",
+      x: 560,
+      y: 0,
+      createdAt: now + 1,
+      updatedAt: now + 1,
+    });
+    const labeledEdge = createCanvasEdge({
+      id: "edge-dep-label",
+      workspaceId: ws.id,
+      sourceNodeId: nodeA.id,
+      targetNodeId: nodeB.id,
+      kind: "cross_link",
+      label: "依赖",
+      createdAt: now + 2,
+      updatedAt: now + 2,
+    });
+
+    await storage.putEntity("workspaces", workspaceToSyncInput(ws), { skipOutbox: true });
+    await storage.putEntity("nodes", canvasNodeToSyncInput(nodeA), { skipOutbox: true });
+    await storage.putEntity("nodes", canvasNodeToSyncInput(nodeB), { skipOutbox: true });
+    await storage.putEntity("edges", canvasEdgeToSyncInput(labeledEdge), { skipOutbox: true });
+
+    const { container } = render(
+      <SpatialApp initialWorkspaceId={ws.id} storage={storage} fetchImpl={createOfflineFetch()} />,
+    );
+
+    await waitFor(() => {
+      expect(container.querySelector('[data-node-id="node-lbl-a"]')).not.toBeNull();
+      expect(container.querySelector('[data-node-id="node-lbl-b"]')).not.toBeNull();
+    });
+
+    // Step RAF so camera transform & routedWsEdgesRef are populated with edge-dep-label
+    const wsLayer = container.querySelector<HTMLElement>(".workspace-layer") as HTMLElement;
+    const worldEl = wsLayer.querySelector<HTMLElement>(".world-container") as HTMLElement;
+    const disconnectBtn = container.querySelector<HTMLButtonElement>(
+      "[data-edge-disconnect-btn]",
+    ) as HTMLButtonElement;
+    expect(wsLayer).not.toBeNull();
+    expect(worldEl).not.toBeNull();
+    expect(disconnectBtn).not.toBeNull();
+
+    act(() => {
+      flushRaf(100);
+      flushRaf(120);
+    });
+
+    // Compute exact screen midpoint of the horizontal A -> B edge from the live camera transform
+    const match = /translate\(([-\d.]+)px,\s*([-\d.]+)px\)\s*scale\(([-\d.]+)\)/.exec(
+      worldEl.style.transform,
+    );
+    expect(match).not.toBeNull();
+    const camX = Number(match?.[1] ?? 0);
+    const camY = Number(match?.[2] ?? 0);
+    const camZ = Number(match?.[3] ?? 1);
+
+    const midX = ((nodeA.x + nodeA.width + nodeB.x) / 2) * camZ + camX;
+    const midY = (nodeA.y + 210 / 2) * camZ + camY;
+    const expectedDesktopBtn = computeEdgeDisconnectButtonPos(midX, midY, "依赖");
+    const expectedTouchBtn = computeEdgeDisconnectButtonPos(midX, midY, "依赖", {
+      buttonRadiusPx: 16,
+    });
+    const labelPill = computeEdgeLabelRect(midX, midY, estimateEdgeLabelTextWidth("依赖"));
+    // P2-2: Verify 32px touch circle (radius 16px) clears the top edge of the "依赖" label pill strictly
+    expect(expectedTouchBtn.y + 16).toBeLessThan(labelPill.y);
+    expect(expectedTouchBtn.y).toBeLessThan(expectedDesktopBtn.y);
+
+    // 1. Desktop hover onto the edge curve -> × button renders at offset expectedDesktopBtn (NOT at mid)
+    act(() => {
+      dispatchPointer(document, "pointermove", {
+        pointerType: "mouse",
+        clientX: midX,
+        clientY: midY,
+        buttons: 0,
+      });
+      flushRaf(150);
+    });
+    expect(disconnectBtn.style.display).toBe("block");
+    expect(disconnectBtn.classList.contains("is-touch-mode")).toBe(false);
+    expect(Number.parseFloat(disconnectBtn.style.left)).toBeCloseTo(expectedDesktopBtn.x, 1);
+    expect(Number.parseFloat(disconnectBtn.style.top)).toBeCloseTo(expectedDesktopBtn.y, 1);
+
+    // 2. P1-2: Clicking directly on the "依赖" label pill at `mid` MUST NOT disconnect the edge!
+    act(() => {
+      dispatchPointer(wsLayer, "pointerdown", {
+        pointerType: "mouse",
+        clientX: midX,
+        clientY: midY,
+        button: 0,
+        buttons: 1,
+      });
+      dispatchPointer(wsLayer, "pointerup", {
+        pointerType: "mouse",
+        clientX: midX,
+        clientY: midY,
+        button: 0,
+        buttons: 0,
+      });
+    });
+    expect((await storage.getEntity("edges", labeledEdge.id))?.deleted_at).toBeNull();
+    expect(container.querySelector("[data-edge-undo-pill]")).toBeNull();
+
+    // 3. Moving pointer onto offset `buttonPos` keeps × visible and hovered (never hijacked)
+    act(() => {
+      dispatchPointer(document, "pointermove", {
+        pointerType: "mouse",
+        clientX: expectedDesktopBtn.x,
+        clientY: expectedDesktopBtn.y,
+        buttons: 0,
+      });
+      flushRaf(220);
+    });
+    expect(disconnectBtn.style.display).toBe("block");
+    expect(disconnectBtn.classList.contains("is-hovered")).toBe(true);
+
+    // 4. P1-2: Clicking at offset `buttonPos` via Priority 1b DOES disconnect the edge!
+    act(() => {
+      dispatchPointer(wsLayer, "pointerdown", {
+        pointerType: "mouse",
+        clientX: expectedDesktopBtn.x,
+        clientY: expectedDesktopBtn.y,
+        button: 0,
+        buttons: 1,
+      });
+      dispatchPointer(wsLayer, "pointerup", {
+        pointerType: "mouse",
+        clientX: expectedDesktopBtn.x,
+        clientY: expectedDesktopBtn.y,
+        button: 0,
+        buttons: 0,
+      });
+    });
+    await waitFor(async () => {
+      expect((await storage.getEntity("edges", labeledEdge.id))?.deleted_at).not.toBeNull();
+    });
+    expect(container.querySelector("[data-edge-undo-pill]")).not.toBeNull();
+
+    // 5. Restore edge via ⌘Z so we can verify P2-2 touch-mode offset rendering & touch tap disconnect!
+    await act(async () => {
+      fireEvent.keyDown(window, { key: "z", metaKey: true });
+    });
+    let restoredEdgeId = "";
+    await waitFor(async () => {
+      const activeEdges = await storage.listEntities("edges", { workspaceId: ws.id });
+      expect(activeEdges).toHaveLength(1);
+      restoredEdgeId = activeEdges[0]?.id ?? "";
+      expect(restoredEdgeId).toBeTruthy();
+      expect(activeEdges[0]?.label).toBe("依赖");
+    });
+
+    // Re-route edges after restore
+    act(() => {
+      flushRaf(400);
+    });
+
+    // 6. P2-2: Touch-tap the labeled edge curve -> × button enters touch mode positioned with buttonRadiusPx: 16!
+    act(() => {
+      dispatchPointer(wsLayer, "pointerdown", {
+        pointerType: "touch",
+        pointerId: 301,
+        clientX: midX,
+        clientY: midY,
+      });
+      dispatchPointer(wsLayer, "pointerup", {
+        pointerType: "touch",
+        pointerId: 301,
+        clientX: midX,
+        clientY: midY,
+      });
+    });
+    expect(disconnectBtn.style.display).toBe("block");
+    expect(disconnectBtn.classList.contains("is-touch-mode")).toBe(true);
+    expect(Number.parseFloat(disconnectBtn.style.left)).toBeCloseTo(expectedTouchBtn.x, 1);
+    expect(Number.parseFloat(disconnectBtn.style.top)).toBeCloseTo(expectedTouchBtn.y, 1);
+
+    // Subsequent RAF tick MUST preserve the exact touch-mode buttonRadiusPx: 16 offset!
+    act(() => {
+      flushRaf(450);
+    });
+    expect(Number.parseFloat(disconnectBtn.style.top)).toBeCloseTo(expectedTouchBtn.y, 1);
+
+    // 7. Touch-tapping the label pill at `mid` MUST NOT disconnect the edge!
+    act(() => {
+      dispatchPointer(wsLayer, "pointerdown", {
+        pointerType: "touch",
+        pointerId: 302,
+        clientX: midX,
+        clientY: midY,
+      });
+      dispatchPointer(wsLayer, "pointerup", {
+        pointerType: "touch",
+        pointerId: 302,
+        clientX: midX,
+        clientY: midY,
+      });
+    });
+    expect((await storage.getEntity("edges", restoredEdgeId))?.deleted_at).toBeNull();
+
+    // 8. Touch-tapping the offset 32px touch × button position DOES disconnect the edge!
+    act(() => {
+      dispatchPointer(wsLayer, "pointerdown", {
+        pointerType: "touch",
+        pointerId: 303,
+        clientX: expectedTouchBtn.x,
+        clientY: expectedTouchBtn.y,
+      });
+      dispatchPointer(wsLayer, "pointerup", {
+        pointerType: "touch",
+        pointerId: 303,
+        clientX: expectedTouchBtn.x,
+        clientY: expectedTouchBtn.y,
+      });
+    });
+    await waitFor(async () => {
+      expect((await storage.getEntity("edges", restoredEdgeId))?.deleted_at).not.toBeNull();
     });
   });
 });

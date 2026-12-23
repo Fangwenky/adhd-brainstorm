@@ -1710,6 +1710,31 @@ export function SpatialApp({
     }
   }, []);
 
+  const resolveEdgeDisconnectBtnPos = useCallback(
+    (
+      boardKind: "atlas" | "workspace",
+      edgeId: string,
+      mid: readonly [number, number],
+      touchMode = false,
+    ): readonly [number, number] => {
+      if (boardKind !== "workspace") {
+        return mid;
+      }
+      const wsId = activeWorkspaceIdRef.current;
+      const edgeMeta = wsId
+        ? workspaceContentRef.current[wsId]?.edges.find((e) => e.id === edgeId)
+        : undefined;
+      const pos = computeEdgeDisconnectButtonPos(
+        mid[0],
+        mid[1],
+        edgeMeta?.label,
+        touchMode ? { buttonRadiusPx: 16 } : undefined,
+      );
+      return [pos.x, pos.y];
+    },
+    [],
+  );
+
   const clearLongPressActionTarget = useCallback(() => {
     longPressActionTargetRef.current = null;
     setLongPressActionTarget(null);
@@ -6581,12 +6606,26 @@ export function SpatialApp({
         const visibleXMid =
           visibleXRouted?.mid ??
           (hoveredEdgeRef.current?.board === activeBoard ? hoveredEdgeRef.current.mid : null);
+        const visibleXTouchMode =
+          visibleXEdgeId !== null &&
+          selectedEdgeRef.current?.board === activeBoard &&
+          selectedEdgeRef.current.edgeId === visibleXEdgeId &&
+          selectedEdgeTouchModeRef.current;
+        const visibleXBtnPos =
+          visibleXEdgeId !== null && visibleXMid !== null
+            ? resolveEdgeDisconnectBtnPos(
+                activeBoard,
+                visibleXEdgeId,
+                visibleXMid,
+                visibleXTouchMode,
+              )
+            : null;
         const pointerInVisibleX =
-          visibleXMid !== null &&
+          visibleXBtnPos !== null &&
           !hotspotSuppressed &&
           ptr.inside &&
           ptr.buttons === 0 &&
-          Math.hypot(ptr.x - visibleXMid[0], ptr.y - visibleXMid[1]) <=
+          Math.hypot(ptr.x - visibleXBtnPos[0], ptr.y - visibleXBtnPos[1]) <=
             EDGE_CONNECT_METRICS.xKeepPx;
 
         const boardRects = activeBoard === "atlas" ? getAtlasCardRects() : getWorkspaceCardRects();
@@ -6646,26 +6685,14 @@ export function SpatialApp({
           }
         }
 
-        const resolveDisconnectBtnPos = (
-          boardKind: "atlas" | "workspace",
-          edgeId: string,
-          mid: readonly [number, number],
-        ): readonly [number, number] => {
-          if (boardKind !== "workspace") {
-            return mid;
-          }
-          const wsId = activeWorkspaceIdRef.current;
-          const edgeMeta = wsId
-            ? workspaceContentRef.current[wsId]?.edges.find((e) => e.id === edgeId)
-            : undefined;
-          const pos = computeEdgeDisconnectButtonPos(mid[0], mid[1], edgeMeta?.label);
-          return [pos.x, pos.y];
-        };
-
-        // Edge hover & × midpoint disconnect button (suppressed while hotspot or drag is active)
+        // Edge hover & × midpoint disconnect button (suppressed while hotspot, drag, or touch-selected mode is active)
         const activeHotspot = Boolean(edgeHotRef.current?.active);
         const canHoverEdge =
-          !hotspotSuppressed && !activeHotspot && ptr.buttons === 0 && ptr.inside;
+          !hotspotSuppressed &&
+          !activeHotspot &&
+          !selectedEdgeTouchModeRef.current &&
+          ptr.buttons === 0 &&
+          ptr.inside;
         const currentHover =
           hoveredEdgeRef.current?.board === activeBoard ? hoveredEdgeRef.current : null;
         const edgeHit = canHoverEdge
@@ -6679,7 +6706,12 @@ export function SpatialApp({
           : null;
 
         if (edgeHit) {
-          const btnPos = resolveDisconnectBtnPos(activeBoard, edgeHit.edge.id, edgeHit.edge.mid);
+          const btnPos = resolveEdgeDisconnectBtnPos(
+            activeBoard,
+            edgeHit.edge.id,
+            edgeHit.edge.mid,
+            false,
+          );
           hoveredEdgeRef.current = {
             board: activeBoard,
             edgeId: edgeHit.edge.id,
@@ -6699,7 +6731,12 @@ export function SpatialApp({
         } else if (selectedEdgeRef.current?.board === activeBoard) {
           const selRouted = routedList.find((r) => r.id === selectedEdgeRef.current?.edgeId);
           if (selRouted && edgeDisconnectBtnRef.current) {
-            const btnPos = resolveDisconnectBtnPos(activeBoard, selRouted.id, selRouted.mid);
+            const btnPos = resolveEdgeDisconnectBtnPos(
+              activeBoard,
+              selRouted.id,
+              selRouted.mid,
+              selectedEdgeTouchModeRef.current,
+            );
             hoveredEdgeRef.current = {
               board: activeBoard,
               edgeId: selRouted.id,
@@ -6760,6 +6797,7 @@ export function SpatialApp({
     getWorkspaceCardRects,
     isNodeActivelyStreaming,
     persistNodeToStorage,
+    resolveEdgeDisconnectBtnPos,
     syncFrozenCards,
     syncVisibleNodeIds,
   ]);
@@ -6862,10 +6900,19 @@ export function SpatialApp({
       const visibleXMid =
         visibleXRouted?.mid ??
         (hoveredEdgeRef.current?.board === board ? hoveredEdgeRef.current.mid : null);
+      const visibleXTouchMode =
+        visibleXEdgeId !== null &&
+        selectedEdgeRef.current?.board === board &&
+        selectedEdgeRef.current.edgeId === visibleXEdgeId &&
+        selectedEdgeTouchModeRef.current;
+      const visibleXBtnPos =
+        visibleXEdgeId !== null && visibleXMid !== null
+          ? resolveEdgeDisconnectBtnPos(board, visibleXEdgeId, visibleXMid, visibleXTouchMode)
+          : null;
       const pointerInVisibleX =
-        visibleXMid !== null &&
+        visibleXBtnPos !== null &&
         !suppressed &&
-        Math.hypot(e.clientX - visibleXMid[0], e.clientY - visibleXMid[1]) <=
+        Math.hypot(e.clientX - visibleXBtnPos[0], e.clientY - visibleXBtnPos[1]) <=
           EDGE_CONNECT_METRICS.xKeepPx;
 
       const boardRects = board === "atlas" ? getAtlasCardRects() : getWorkspaceCardRects();
@@ -7033,24 +7080,57 @@ export function SpatialApp({
         mode === "atlas" ? "atlas" : mode === "workspace" ? "workspace" : null;
       if (!board) return;
 
-      // P1-1 Priority 1b: If pointer is inside a currently visible × button's 14px hit radius,
+      // P1-1 Priority 1b: If pointer is inside a currently visible × button's hit radius,
       // prioritize × over nearby card edge hotspots even on synthetic/overlay pointerdowns.
+      // Always hit-test against the resolved offset buttonPos (never raw mid on labeled edges).
       const visibleXTarget =
         hoveredEdgeRef.current?.board === board
-          ? hoveredEdgeRef.current
+          ? (() => {
+              const isTouch =
+                selectedEdgeTouchModeRef.current &&
+                selectedEdgeRef.current?.board === board &&
+                selectedEdgeRef.current.edgeId === hoveredEdgeRef.current.edgeId;
+              return {
+                board,
+                edgeId: hoveredEdgeRef.current.edgeId,
+                mid: hoveredEdgeRef.current.mid,
+                buttonPos: resolveEdgeDisconnectBtnPos(
+                  board,
+                  hoveredEdgeRef.current.edgeId,
+                  hoveredEdgeRef.current.mid,
+                  isTouch,
+                ),
+                touchMode: isTouch,
+              };
+            })()
           : selectedEdgeRef.current?.board === board
             ? (() => {
                 const list =
                   board === "atlas" ? routedAtlasEdgesRef.current : routedWsEdgesRef.current;
                 const found = list.find((r) => r.id === selectedEdgeRef.current?.edgeId);
-                return found ? { board, edgeId: found.id, mid: found.mid } : null;
+                if (!found) {
+                  return null;
+                }
+                const isTouch = selectedEdgeTouchModeRef.current;
+                return {
+                  board,
+                  edgeId: found.id,
+                  mid: found.mid,
+                  buttonPos: resolveEdgeDisconnectBtnPos(board, found.id, found.mid, isTouch),
+                  touchMode: isTouch,
+                };
               })()
             : null;
+      const visibleXHitRadius = visibleXTarget?.touchMode
+        ? Math.max(EDGE_CONNECT_METRICS.xHitPx, 22)
+        : EDGE_CONNECT_METRICS.xHitPx;
       if (
         visibleXTarget &&
         e.button === 0 &&
-        Math.hypot(e.clientX - visibleXTarget.mid[0], e.clientY - visibleXTarget.mid[1]) <=
-          EDGE_CONNECT_METRICS.xHitPx
+        Math.hypot(
+          e.clientX - visibleXTarget.buttonPos[0],
+          e.clientY - visibleXTarget.buttonPos[1],
+        ) <= visibleXHitRadius
       ) {
         e.preventDefault();
         e.stopPropagation();
@@ -7140,29 +7220,23 @@ export function SpatialApp({
           selectedEdgeRef.current = { board, edgeId: edgeHit.edge.id };
           selectedEdgeTouchModeRef.current = false;
           setSelectedEdgeActive(true);
-          const wsId = board === "workspace" ? activeWorkspaceIdRef.current : null;
-          const edgeMeta = wsId
-            ? workspaceContentRef.current[wsId]?.edges.find((ed) => ed.id === edgeHit.edge.id)
-            : undefined;
-          const offsetBtn =
-            board === "workspace"
-              ? computeEdgeDisconnectButtonPos(
-                  edgeHit.edge.mid[0],
-                  edgeHit.edge.mid[1],
-                  edgeMeta?.label,
-                )
-              : { x: edgeHit.edge.mid[0], y: edgeHit.edge.mid[1] };
+          const btnPos = resolveEdgeDisconnectBtnPos(
+            board,
+            edgeHit.edge.id,
+            edgeHit.edge.mid,
+            false,
+          );
           hoveredEdgeRef.current = {
             board,
             edgeId: edgeHit.edge.id,
             mid: edgeHit.edge.mid,
-            buttonPos: [offsetBtn.x, offsetBtn.y],
+            buttonPos: btnPos,
             lastSeenMs: performance.now(),
           };
           if (edgeDisconnectBtnRef.current) {
             edgeDisconnectBtnRef.current.style.display = "block";
-            edgeDisconnectBtnRef.current.style.left = `${offsetBtn.x}px`;
-            edgeDisconnectBtnRef.current.style.top = `${offsetBtn.y}px`;
+            edgeDisconnectBtnRef.current.style.left = `${btnPos[0]}px`;
+            edgeDisconnectBtnRef.current.style.top = `${btnPos[1]}px`;
             edgeDisconnectBtnRef.current.classList.remove("is-touch-mode");
           }
           return;
@@ -7319,6 +7393,7 @@ export function SpatialApp({
     getAtlasCardRects,
     getWorkspaceCardRects,
     isBoardPairConnected,
+    resolveEdgeDisconnectBtnPos,
   ]);
 
   // Focus inline draft canvas editor when opened (avoids a11y autoFocus attribute)
@@ -14430,6 +14505,27 @@ export function SpatialApp({
 
         const routedList =
           board === "atlas" ? routedAtlasEdgesRef.current : routedWsEdgesRef.current;
+
+        // R3 P2-2: If a touch-selected edge's × button is currently visible, hit-test its
+        // offset 32px touch position (44×44px target = 22px radius) BEFORE curve selection so
+        // tapping the offset touch × disconnects while tapping the label pill at mid never does.
+        if (selectedEdgeRef.current?.board === board && selectedEdgeTouchModeRef.current) {
+          const selId = selectedEdgeRef.current.edgeId;
+          const selRouted = routedList.find((r) => r.id === selId);
+          const selMid =
+            selRouted?.mid ??
+            (hoveredEdgeRef.current?.board === board && hoveredEdgeRef.current.edgeId === selId
+              ? hoveredEdgeRef.current.mid
+              : null);
+          if (selMid) {
+            const touchBtnPos = resolveEdgeDisconnectBtnPos(board, selId, selMid, true);
+            if (Math.hypot(result.x - touchBtnPos[0], result.y - touchBtnPos[1]) <= 22) {
+              disconnectEdge(board, selId, selMid);
+              return;
+            }
+          }
+        }
+
         const edgeHit = hitTestTouchEdge(
           routedList,
           result.x,
@@ -14440,25 +14536,18 @@ export function SpatialApp({
           selectedEdgeRef.current = { board, edgeId: edgeHit.id };
           selectedEdgeTouchModeRef.current = true;
           setSelectedEdgeActive(true);
-          const wsId = board === "workspace" ? activeWorkspaceIdRef.current : null;
-          const edgeMeta = wsId
-            ? workspaceContentRef.current[wsId]?.edges.find((ed) => ed.id === edgeHit.id)
-            : undefined;
-          const offsetBtn =
-            board === "workspace"
-              ? computeEdgeDisconnectButtonPos(edgeHit.mid[0], edgeHit.mid[1], edgeMeta?.label)
-              : { x: edgeHit.mid[0], y: edgeHit.mid[1] };
+          const btnPos = resolveEdgeDisconnectBtnPos(board, edgeHit.id, edgeHit.mid, true);
           hoveredEdgeRef.current = {
             board,
             edgeId: edgeHit.id,
             mid: edgeHit.mid,
-            buttonPos: [offsetBtn.x, offsetBtn.y],
+            buttonPos: btnPos,
             lastSeenMs: now,
           };
           if (edgeDisconnectBtnRef.current) {
             edgeDisconnectBtnRef.current.style.display = "block";
-            edgeDisconnectBtnRef.current.style.left = `${offsetBtn.x}px`;
-            edgeDisconnectBtnRef.current.style.top = `${offsetBtn.y}px`;
+            edgeDisconnectBtnRef.current.style.left = `${btnPos[0]}px`;
+            edgeDisconnectBtnRef.current.style.top = `${btnPos[1]}px`;
             edgeDisconnectBtnRef.current.classList.add("is-touch-mode");
             edgeDisconnectBtnRef.current.classList.remove("is-hovered");
           }
@@ -14554,6 +14643,7 @@ export function SpatialApp({
     clearTouchLongPressTimer,
     closeRightPanel,
     completeMagneticLink,
+    disconnectEdge,
     enterWorkspace,
     exitEditingNode,
     getAtlasCardRects,
@@ -14563,6 +14653,7 @@ export function SpatialApp({
     openRightPanelForNode,
     persistNodeToStorage,
     persistWorkspaceToStorage,
+    resolveEdgeDisconnectBtnPos,
     rollbackTouchDrag,
     setLeftSidebarVisibility,
     spawnAtlasDraftAtScreenPoint,
