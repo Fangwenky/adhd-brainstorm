@@ -93,6 +93,9 @@
   --magnet: 24px;
   --line-w: 1.25px;
   --line-hover-w: 2px;
+  --cross-link-w: 1px;
+  --cross-link-a: 0.24;
+  --edge-label-min-zoom: 0.75;
   --rubber-w: 1.5px;
   --line-hit: 6px;
   --x-size: 20px;

@@ -1,5 +1,6 @@
 import {
   type CanvasEdge,
+  type CanvasEdgeKind,
   type CanvasNode,
   hasAiAnswer,
   isNoteLikeKind,
@@ -10,9 +11,127 @@ import {
 import type { CameraState, Point2D } from "./camera.js";
 import { worldToScreen } from "./camera.js";
 import { EDGE_CONNECT_METRICS } from "./edgeConnect.js";
-import { approximateBezierLength, type CubicBezier, type RoutedEdge } from "./edgeRouting.js";
+import {
+  approximateBezierLength,
+  type CubicBezier,
+  evalBezier,
+  type RoutedEdge,
+} from "./edgeRouting.js";
 import type { LodMetrics } from "./lod.js";
 import { clamp, lerp, smoothstep } from "./math.js";
+
+/** Minimum camera zoom at which non-hovered edge relationship labels remain visible. */
+export const EDGE_LABEL_MIN_ZOOM = 0.75;
+
+/** Extra outer clearance margin (px) around an edge label pill for card-overlap auto-hide checks. */
+export const EDGE_LABEL_OVERLAP_MARGIN_PX = 4;
+
+/** Edge label pill geometry tokens (Designer spec §4). */
+export const EDGE_LABEL_FONT =
+  '500 11px Inter, "SF Pro Text", -apple-system, BlinkMacSystemFont, "PingFang SC", system-ui, sans-serif';
+export const EDGE_LABEL_FONT_SIZE_PX = 11;
+export const EDGE_LABEL_PADDING_X_PX = 6;
+export const EDGE_LABEL_PADDING_Y_PX = 2;
+export const EDGE_LABEL_RADIUS_PX = 4;
+export const EDGE_LABEL_FADE_IN_MS = 120;
+
+/** Cross-link monochrome stroke style (Designer spec §4: solid 1px, 24% ink — NEVER dashed). */
+export const CROSS_LINK_LINE_WIDTH_PX = 1;
+export const CROSS_LINK_INK_ALPHA = 0.24;
+
+export interface EdgeLabelRect {
+  readonly x: number;
+  readonly y: number;
+  readonly w: number;
+  readonly h: number;
+  readonly radius: number;
+}
+
+export interface EdgeLabelCardRect {
+  readonly x: number;
+  readonly y: number;
+  readonly w: number;
+  readonly h: number;
+}
+
+export interface ShouldRenderEdgeLabelParams {
+  readonly label: string;
+  readonly zoom: number;
+  readonly labelRect: Readonly<EdgeLabelRect>;
+  readonly cardRects: readonly EdgeLabelCardRect[];
+  readonly isHoveredOrSelected: boolean;
+  readonly minZoom?: number;
+  readonly overlapMarginPx?: number;
+}
+
+/**
+ * Evaluates the exact cubic Bézier midpoint (`t = 0.5`) for horizontal relationship label placement.
+ */
+export function evaluateCubicBezierMidpoint(curve: CubicBezier): Point2D {
+  const [x, y] = evalBezier(curve, 0.5);
+  return { x, y };
+}
+
+/**
+ * Computes the centered rounded-rectangle knockout pill bounding box for an edge label.
+ */
+export function computeEdgeLabelRect(
+  midX: number,
+  midY: number,
+  textWidth: number,
+  options?: {
+    readonly paddingX?: number;
+    readonly paddingY?: number;
+    readonly fontSize?: number;
+    readonly radius?: number;
+  },
+): EdgeLabelRect {
+  const paddingX = options?.paddingX ?? EDGE_LABEL_PADDING_X_PX;
+  const paddingY = options?.paddingY ?? EDGE_LABEL_PADDING_Y_PX;
+  const fontSize = options?.fontSize ?? EDGE_LABEL_FONT_SIZE_PX;
+  const radius = options?.radius ?? EDGE_LABEL_RADIUS_PX;
+  const safeTextW = Math.max(0, Number.isFinite(textWidth) ? textWidth : 0);
+  const w = safeTextW + paddingX * 2;
+  const h = Math.ceil(fontSize * 1.25) + paddingY * 2;
+  return {
+    x: midX - w / 2,
+    y: midY - h / 2,
+    w,
+    h,
+    radius,
+  };
+}
+
+/**
+ * Pure visibility predicate for edge midpoint relationship labels (Designer spec §4):
+ * - Hidden when label is empty.
+ * - ALWAYS visible when the edge is hovered or selected (overrides zoom & card-overlap rules).
+ * - Otherwise hidden when `zoom < 0.75` OR when the label pill expanded by `4px` overlaps any active card rect.
+ */
+export function shouldRenderEdgeLabel(params: ShouldRenderEdgeLabelParams): boolean {
+  if (params.label.trim().length === 0) {
+    return false;
+  }
+  if (params.isHoveredOrSelected) {
+    return true;
+  }
+  const minZoom = params.minZoom ?? EDGE_LABEL_MIN_ZOOM;
+  if (!Number.isFinite(params.zoom) || params.zoom < minZoom) {
+    return false;
+  }
+  const margin = Math.max(0, params.overlapMarginPx ?? EDGE_LABEL_OVERLAP_MARGIN_PX);
+  const lx1 = params.labelRect.x - margin;
+  const ly1 = params.labelRect.y - margin;
+  const lx2 = params.labelRect.x + params.labelRect.w + margin;
+  const ly2 = params.labelRect.y + params.labelRect.h + margin;
+
+  for (const card of params.cardRects) {
+    if (lx1 < card.x + card.w && lx2 > card.x && ly1 < card.y + card.h && ly2 > card.y) {
+      return false;
+    }
+  }
+  return true;
+}
 
 export interface FadingEdgeGhost {
   readonly curve: CubicBezier;
@@ -240,6 +359,7 @@ export class Canvas2DRenderer implements CanvasRenderer {
     bornAtMs: number | undefined,
     nowMs: number,
     reducedMotion: boolean,
+    edgeKind: CanvasEdgeKind = "branch",
   ): void {
     ctx.lineCap = "round";
     if (!reducedMotion && bornAtMs !== undefined) {
@@ -257,12 +377,85 @@ export class Canvas2DRenderer implements CanvasRenderer {
       ctx.lineDashOffset = 0;
     }
 
+    const isCrossLink = edgeKind === "cross_link";
+    const baseLineWidth = isCrossLink ? CROSS_LINK_LINE_WIDTH_PX : 1.25;
+    const baseAlpha = isCrossLink ? CROSS_LINK_INK_ALPHA : 0.32;
+
     traceCubicBezier(ctx, curve);
-    ctx.lineWidth = highlighted ? 2 : 1.25;
-    ctx.strokeStyle = this.theme.inkAlpha((highlighted ? 0.8 : 0.32) * opacityMult);
+    ctx.lineWidth = highlighted ? 2 : baseLineWidth;
+    ctx.strokeStyle = this.theme.inkAlpha((highlighted ? 0.8 : baseAlpha) * opacityMult);
     ctx.stroke();
     ctx.setLineDash([]);
     ctx.lineDashOffset = 0;
+  }
+
+  private drawEdgeRelationshipLabel(
+    ctx: CanvasRenderingContext2D,
+    curve: CubicBezier,
+    rawLabel: string,
+    zoom: number,
+    cardRects: readonly EdgeLabelCardRect[],
+    isHoveredOrSelected: boolean,
+    opacityMult: number,
+    bornAtMs: number | undefined,
+    nowMs: number,
+    reducedMotion: boolean,
+  ): void {
+    const label = rawLabel.trim();
+    if (label.length === 0) {
+      return;
+    }
+
+    let fadeAlpha = 1;
+    if (!reducedMotion && bornAtMs !== undefined) {
+      const elapsedAfterDraw = nowMs - bornAtMs - EDGE_CONNECT_METRICS.drawInMs;
+      if (elapsedAfterDraw <= 0) {
+        return;
+      }
+      fadeAlpha = clamp(elapsedAfterDraw / EDGE_LABEL_FADE_IN_MS, 0, 1);
+    }
+
+    const mid = evaluateCubicBezierMidpoint(curve);
+    ctx.font = EDGE_LABEL_FONT;
+    const measuredWidth =
+      typeof ctx.measureText === "function"
+        ? ctx.measureText(label).width
+        : label.length * EDGE_LABEL_FONT_SIZE_PX;
+    const pill = computeEdgeLabelRect(mid.x, mid.y, measuredWidth);
+
+    if (
+      !shouldRenderEdgeLabel({
+        label,
+        zoom,
+        labelRect: pill,
+        cardRects,
+        isHoveredOrSelected,
+      })
+    ) {
+      return;
+    }
+
+    const prevAlpha = ctx.globalAlpha;
+    const effectiveAlpha = clamp(opacityMult * fadeAlpha, 0, 1);
+    if (effectiveAlpha < 1) {
+      ctx.globalAlpha = prevAlpha * effectiveAlpha;
+    }
+
+    // Surface-canvas rounded knockout pill (no border) so the curve cleanly breaks behind the label.
+    ctx.beginPath();
+    drawRoundedRectPath(ctx, pill.x, pill.y, pill.w, pill.h, pill.radius);
+    ctx.fillStyle = this.theme.canvas;
+    ctx.fill();
+
+    // Horizontal monochrome text (never rotated): ink-1 when hovered/selected, ink-2 otherwise.
+    ctx.fillStyle = isHoveredOrSelected ? this.theme.ink1 : this.theme.ink2;
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.fillText(label, mid.x, mid.y);
+
+    if (effectiveAlpha < 1) {
+      ctx.globalAlpha = prevAlpha;
+    }
   }
 
   renderAtlas(frame: AtlasRenderFrame): void {
@@ -341,13 +534,34 @@ export class Canvas2DRenderer implements CanvasRenderer {
     // 1. Fading disconnected edges
     this.drawFadingGhosts(ctx, frame.fadingEdges, frame.nowMs, 1, frame.reducedMotion);
 
-    // 2. Unified binary routed edges (identical 1.25px 32% ink style for both branch and cross_link)
+    const edgeById = new Map<string, CanvasEdge>();
+    for (const edge of frame.edges) {
+      if (edge.deletedAt === null) {
+        edgeById.set(edge.id, edge);
+      }
+    }
+    const cardScreenRects: EdgeLabelCardRect[] = Array.from(rectById.values());
+
+    interface PendingLabelDraw {
+      readonly curve: CubicBezier;
+      readonly label: string;
+      readonly isHoveredOrSelected: boolean;
+      readonly opacityMult: number;
+      readonly bornAtMs: number | undefined;
+    }
+    const pendingLabels: PendingLabelDraw[] = [];
+
+    // 2. Routed edges: branch (1.25px 32% ink) & cross_link (solid 1px 24% ink, NEVER dashed)
     for (const routed of frame.routedEdges) {
       const a = rectById.get(routed.sourceId);
       const b = rectById.get(routed.targetId);
       if (!a || !b) {
         continue;
       }
+
+      const edgeMeta = edgeById.get(routed.id);
+      const edgeKind: CanvasEdgeKind = edgeMeta?.kind ?? "branch";
+      const edgeLabel = edgeMeta?.label.trim() ?? "";
 
       const curve: CubicBezier =
         u > 0.001
@@ -369,24 +583,37 @@ export class Canvas2DRenderer implements CanvasRenderer {
       );
       const dimmedByGroupHighlight = groupMembers !== null && !inHighlightedGroup;
 
+      const isHoveredOrSelected =
+        routed.id === frame.hoveredEdgeId || routed.id === frame.selectedEdgeId;
       const highlighted =
         inHighlightedGroup ||
-        routed.id === frame.hoveredEdgeId ||
-        routed.id === frame.selectedEdgeId ||
+        isHoveredOrSelected ||
         (frame.highlightedEdgeTargetId !== null &&
           routed.targetId === frame.highlightedEdgeTargetId);
 
       const edgeOpacityMult = dimmedByGroupHighlight ? 0.45 : 1;
+      const bornAtMs = frame.bornAtMsByEdgeId.get(routed.id);
 
       this.drawRoutedEdgeCurve(
         ctx,
         curve,
         highlighted,
         edgeOpacityMult,
-        frame.bornAtMsByEdgeId.get(routed.id),
+        bornAtMs,
         frame.nowMs,
         frame.reducedMotion,
+        edgeKind,
       );
+
+      if (edgeLabel.length > 0) {
+        pendingLabels.push({
+          curve,
+          label: edgeLabel,
+          isHoveredOrSelected,
+          opacityMult: edgeOpacityMult,
+          bornAtMs,
+        });
+      }
 
       // Preserve subtle 2.5px ink origin dot for AI branch edges spawned from a quoted sourceSelection
       if (routed.hasSourceAnchorDot && u < 0.05) {
@@ -395,6 +622,22 @@ export class Canvas2DRenderer implements CanvasRenderer {
         ctx.arc(curve[0], curve[1], 2.5, 0, Math.PI * 2);
         ctx.fill();
       }
+    }
+
+    // 2b. Edge midpoint relationship labels drawn on top of curves with surface.canvas knockout pills
+    for (const item of pendingLabels) {
+      this.drawEdgeRelationshipLabel(
+        ctx,
+        item.curve,
+        item.label,
+        z,
+        cardScreenRects,
+        item.isHoveredOrSelected,
+        item.opacityMult,
+        item.bornAtMs,
+        frame.nowMs,
+        frame.reducedMotion,
+      );
     }
 
     // 3. Live rubber-band connecting curve
