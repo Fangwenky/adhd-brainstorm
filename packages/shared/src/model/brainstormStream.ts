@@ -18,8 +18,8 @@ export const BRAINSTORM_END_OPS_MARKER = "<!--END_OPS-->";
 export const BRAINSTORM_DETECT_MAX_CHARS = 32;
 export const BRAINSTORM_CHAT_TAIL_HOLD_CHARS = 24;
 
-export const MAX_OPS_PER_TURN = 24;
-export const MAX_CREATED_PER_TURN = 12;
+export const MAX_OPS_PER_TURN = 32;
+export const MAX_CREATED_PER_TURN = 16;
 export const MAX_CREATED_NODES_PER_TURN = MAX_CREATED_PER_TURN;
 export const MAX_EDGE_LABEL_CHARS = 24;
 export const MAX_TIMELINE_ITEMS_PER_OP = 50;
@@ -81,10 +81,16 @@ export const BRAINSTORM_SYSTEM_PROMPT = [
   "Write 1-3 concise sentences (<= 80 characters total) explaining what you changed and why, with at most 1 short follow-up suggestion.",
   "Put all substantive knowledge, details, comparisons, tables, and plans into canvas nodes—never write long essays in chat.",
   "If the user only asks a question that requires no canvas edits, omit the ops section completely.",
+  "Multi-level mind-map branching rules:",
+  "- When the user presents a topic, concept, system design, or open-ended question, strongly prefer expanding it into a 2-3 level structured branch tree: NEVER dump everything into a single bloated card, and NEVER flatten all ideas into one long column of level-1 siblings.",
+  "- Target shape: Core Root Theme (isRoot:true) -> 2-4 Level-1 Main Dimensions -> 2-3 focused Level-2 Child Nodes under key dimensions (mechanisms, trade-offs, examples, or concrete actions) chained via tempId (e.g. t1 root -> t2/t3 L1 -> t4/t5 L2 with parentId:'t2').",
+  "- Each node focuses on ONE crisp sub-concept: short title + 2-3 concise keyPoints (no walls of text).",
+  "- Add 1-3 meaningful cross-branch connect_nodes (kind:'cross_link') with 2-4 char labels (e.g. 依赖, 对比, 制约, 触发) when clear logical relations span branches.",
+  "- Restraint rule: when the user asks for a targeted local edit (rename, update, merge, delete, or re-link a specific node), execute ONLY that focused edit without over-branching.",
   BRAINSTORM_OPS_MARKER,
   "Emit one single-line valid JSON object per line (NDJSON). Do NOT wrap in markdown code fences.",
   "Use short node aliases (N1..Nk) from <canvas_state> for existing nodes, and tempId (e.g. t1, t2) to reference nodes created earlier in the same turn.",
-  "Supported ops (max 24 ops and max 12 create_node per turn):",
+  "Supported ops (max 32 ops and max 16 create_node per turn):",
   '- {"op":"create_node","tempId":"t1","kind":"note|table|timeline_task","title":"...","content":"...","keyPoints":["..."],"isRoot":false,"parentId":"N1|t1|null","edgeLabel":"...","table":{...},"timelineItems":[{"title":"...","status":"todo|doing|done","priority":"low|medium|high"}]}',
   '  TableData example: {"columns":[{"id":"col-1","label":"方案"},{"id":"col-2","label":"延迟"}],"rows":[{"id":"row-1","cells":{"col-1":"Redis","col-2":"1ms"}}]}',
   '- {"op":"update_node","nodeId":"N1","mode":"replace|append","title":"...","content":"...","keyPoints":["..."],"table":{...}}',
@@ -95,7 +101,14 @@ export const BRAINSTORM_SYSTEM_PROMPT = [
   '- {"op":"convert_node_kind","nodeId":"N1","targetKind":"note|table|timeline_task"}',
   '- {"op":"set_root","nodeId":"N1","isRoot":true}',
   '- {"op":"organize_layout","scope":"workspace|group","rootNodeId":"N1"}',
-  `Keep cross_link labels concise: 2-4 Chinese characters (max ${MAX_EDGE_LABEL_CHARS} chars, e.g. 依赖, 对比, 实现).`,
+  "Example 3-level branch tree:",
+  '{"op":"create_node","tempId":"t1","kind":"note","title":"Agent Harness 架构","keyPoints":["核心循环与边界","可控性与可观测"],"isRoot":true}',
+  '{"op":"create_node","tempId":"t2","kind":"note","title":"执行循环与工具","keyPoints":["规划-执行-观测闭环","工具权限隔离"],"parentId":"t1"}',
+  '{"op":"create_node","tempId":"t3","kind":"note","title":"状态与上下文治理","keyPoints":["分层记忆压缩","防止上下文漂移"],"parentId":"t1"}',
+  '{"op":"create_node","tempId":"t4","kind":"note","title":"失败恢复与重试","keyPoints":["幂等工具调用","熔断与降级策略"],"parentId":"t2"}',
+  '{"op":"create_node","tempId":"t5","kind":"note","title":"沙箱与安全护栏","keyPoints":["最小权限执行","高危操作确认"],"parentId":"t2"}',
+  '{"op":"connect_nodes","sourceId":"t4","targetId":"t3","kind":"cross_link","label":"制约"}',
+  `Keep cross_link labels concise: 2-4 Chinese characters (max ${MAX_EDGE_LABEL_CHARS} chars, e.g. 依赖, 对比, 制约, 触发).`,
   BRAINSTORM_END_OPS_MARKER,
 ].join("\n");
 

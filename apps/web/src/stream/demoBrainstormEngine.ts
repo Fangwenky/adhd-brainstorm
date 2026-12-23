@@ -100,16 +100,16 @@ export function buildDemoBrainstormScript(messages: readonly ContextMessage[]): 
   const existingNodes = parseCanvasAliases(canvasState);
   const topic = deriveTopicLabel(userMessage);
 
-  // Turn 1: Empty canvas -> build root theme + 3 structured branches + labeled cross_link
+  // Turn 1: Empty canvas -> build 3-level branching mind map (1 root -> 3 L1 -> 4 L2 + 2 cross_links)
   if (existingNodes.length === 0) {
-    const chatText = `已围绕「${topic}」生成核心主题与 3 条分支，并标注依赖关系。想先深入哪一条？`;
+    const chatText = `已围绕「${topic}」展开 3 层思维分支（8 节点、2 处跨分支关联）。想先深入哪一支？`;
     const ops: GraphOp[] = [
       {
         op: "create_node",
         tempId: "t1",
         kind: "note",
         title: topic,
-        content: `围绕「${topic}」的核心拆解框架，聚焦目标边界、关键方案与落地风险。`,
+        content: `围绕「${topic}」的核心拆解框架，聚焦目标边界、核心方案与落地风险。`,
         keyPoints: ["明确核心目标与约束", "对比可行技术路径", "识别关键依赖与风险"],
         isRoot: true,
       },
@@ -141,11 +141,54 @@ export function buildDemoBrainstormScript(messages: readonly ContextMessage[]): 
         keyPoints: ["先验证高风险假设", "按里程碑小步交付"],
       },
       {
+        op: "create_node",
+        tempId: "t5",
+        parentId: "t2",
+        kind: "note",
+        title: "关键验收指标",
+        content: `将「${topic}」的抽象目标收敛为可量化指标与边界阈值。`,
+        keyPoints: ["定义核心性能与质量基线", "明确非目标与裁剪原则"],
+      },
+      {
+        op: "create_node",
+        tempId: "t6",
+        parentId: "t3",
+        kind: "note",
+        title: "模块拆分与边界",
+        content: `按职责拆分核心模块，降低耦合度并支持独立演进与测试。`,
+        keyPoints: ["清晰划分输入输出契约", "隔离高频变更逻辑"],
+      },
+      {
+        op: "create_node",
+        tempId: "t7",
+        parentId: "t3",
+        kind: "note",
+        title: "状态与扩展机制",
+        content: `设计稳定的状态流转与插件扩展点，支撑后续需求演进。`,
+        keyPoints: ["保持单一数据源与可回溯", "预留渐进式扩展接口"],
+      },
+      {
+        op: "create_node",
+        tempId: "t8",
+        parentId: "t4",
+        kind: "note",
+        title: "里程碑与回滚预案",
+        content: `制定分阶段验证里程碑与低成本回滚方案，控制上线风险。`,
+        keyPoints: ["小步灰度与关键指标监测", "预置一键回退与降级开关"],
+      },
+      {
         op: "connect_nodes",
         sourceId: "t3",
         targetId: "t4",
         kind: "cross_link",
         label: "依赖",
+      },
+      {
+        op: "connect_nodes",
+        sourceId: "t5",
+        targetId: "t6",
+        kind: "cross_link",
+        label: "制约",
       },
     ];
     return { chatText, ops };

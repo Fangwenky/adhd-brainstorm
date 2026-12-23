@@ -4,12 +4,15 @@ import {
   AUTO_LAYOUT_COLUMN_GAP_PX,
   AUTO_LAYOUT_CONSERVATIVE_HEIGHTS,
   AUTO_LAYOUT_MIN_GAP_PX,
+  BRAINSTORM_SYSTEM_PROMPT,
   CARD_WIDTH_BOUNDS,
   createNoteNode,
   createTableNode,
   createTimelineTaskNode,
   DEFAULT_CARD_WIDTHS,
   estimateNodeSize,
+  MAX_CREATED_PER_TURN,
+  MAX_OPS_PER_TURN,
 } from "@adhd-brainstorm/shared";
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -19,6 +22,7 @@ import { shouldAllowNativeWheelScroll } from "./canvas/gestures.js";
 import { NoteCard } from "./components/NoteCard.js";
 import { TableCard } from "./components/TableCard.js";
 import { TimelineTaskCard } from "./components/TimelineTaskCard.js";
+import { buildDemoBrainstormScript } from "./stream/demoBrainstormEngine.js";
 
 function createOfflineFetch(): typeof fetch {
   return vi.fn(async () => {
@@ -405,5 +409,37 @@ describe("ADHD-Brainstorm v0.6.1 — Wheel-to-Zoom, Compact Cards, Title-Only Mi
     });
     // Discrete LOD crossing immediately triggered live height sync for edge routing!
     expect(mockHeightReadCount).toBeGreaterThan(readsBeforeZoomOut);
+  });
+
+  it("[Deliverable 4] raises single-turn circuit breakers to 16 creates / 32 ops, encodes 3-level mind-map branching in BRAINSTORM_SYSTEM_PROMPT, and emits a 3-level Demo Turn 1 tree", () => {
+    expect(MAX_CREATED_PER_TURN).toBe(16);
+    expect(MAX_OPS_PER_TURN).toBe(32);
+
+    expect(BRAINSTORM_SYSTEM_PROMPT).toContain("max 32 ops and max 16 create_node per turn");
+    expect(BRAINSTORM_SYSTEM_PROMPT).toContain("2-3 level structured branch tree");
+    expect(BRAINSTORM_SYSTEM_PROMPT).toContain("Restraint rule");
+    expect(BRAINSTORM_SYSTEM_PROMPT).toContain('"parentId":"t2"');
+    expect(BRAINSTORM_SYSTEM_PROMPT).toContain('"kind":"cross_link"');
+
+    const plan = buildDemoBrainstormScript([
+      {
+        role: "user",
+        content: "<canvas_state>\n(empty)\n</canvas_state>\n\n<user_message>Agent Harness 设计</user_message>",
+      },
+    ]);
+    expect(plan.chatText.length).toBeLessThanOrEqual(80);
+    const creates = plan.ops.filter((op) => op.op === "create_node");
+    const links = plan.ops.filter((op) => op.op === "connect_nodes");
+    expect(creates).toHaveLength(8);
+    expect(links).toHaveLength(2);
+    // Verify 3-level hierarchy: t1 root -> t2/t3/t4 L1 -> t5/t6/t7/t8 L2
+    const l1Ids = new Set(
+      creates.filter((op) => op.op === "create_node" && op.parentId === "t1").map((op) => op.tempId),
+    );
+    expect(l1Ids.size).toBe(3);
+    const l2Nodes = creates.filter(
+      (op) => op.op === "create_node" && op.parentId !== undefined && op.parentId !== null && l1Ids.has(op.parentId),
+    );
+    expect(l2Nodes).toHaveLength(4);
   });
 });
