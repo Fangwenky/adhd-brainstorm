@@ -10,6 +10,10 @@ import {
 } from "../schema/domain.js";
 import { isValidTableJson } from "../sync/protocol.js";
 import type { ContextMessage } from "./adapter.js";
+import {
+  type CompressBrainstormHistoryOptions,
+  compressBrainstormHistory,
+} from "./workingMemory.js";
 
 export const BRAINSTORM_CHAT_MARKER = "<!--CHAT-->";
 export const BRAINSTORM_OPS_MARKER = "<!--GRAPH_OPS-->";
@@ -128,13 +132,15 @@ export interface BuildBrainstormPromptOptions {
   readonly canvasStatePrompt: string;
   readonly userMessage: string;
   readonly systemPrompt?: string;
-  /** Maximum number of recent historical turns to include (default 20). */
+  /** Maximum number of recent historical messages to include when uncompressed (default 20). */
   readonly maxHistoryTurns?: number;
+  /** Optional L3 deterministic working memory compression overrides. */
+  readonly workingMemory?: CompressBrainstormHistoryOptions;
 }
 
 function escapePromptXmlTags(text: string): string {
   return text.replace(
-    /<(\/?)(canvas_state|user_message)(\s*)>/gi,
+    /<(\/?)(working_memory|canvas_state|user_message)(\s*)>/gi,
     (_match, slash: string, tag: string, ws: string) => `&lt;${slash}${tag}${ws}&gt;`,
   );
 }
@@ -167,10 +173,25 @@ export function buildBrainstormPromptMessages(
 
   const maxHistory = finiteBoundedInt(options.maxHistoryTurns, 20, 0);
   const history = options.history ?? [];
-  const slicedHistory = maxHistory > 0 ? history.slice(-maxHistory) : [];
+
+  let workingMemoryBlock: string | null = null;
+  let effectiveHistory: readonly BrainstormHistoryTurn[] = [];
+
+  if (maxHistory > 0 && history.length > 0) {
+    const compressed = compressBrainstormHistory(history, options.workingMemory);
+    workingMemoryBlock = compressed.workingMemoryBlock;
+    if (workingMemoryBlock !== null) {
+      effectiveHistory =
+        options.maxHistoryTurns !== undefined && Number.isFinite(options.maxHistoryTurns)
+          ? compressed.recentHistory.slice(-maxHistory)
+          : compressed.recentHistory;
+    } else {
+      effectiveHistory = history.slice(-maxHistory);
+    }
+  }
 
   const historyMessages: ContextMessage[] = [];
-  for (const turn of slicedHistory) {
+  for (const turn of effectiveHistory) {
     const cleanText = turn.content.trim();
     if (turn.role === "assistant") {
       const summary = turn.changeSummaryText?.trim() ?? "";
@@ -192,11 +213,25 @@ export function buildBrainstormPromptMessages(
   while (startIdx < historyMessages.length && historyMessages[startIdx]?.role === "assistant") {
     startIdx += 1;
   }
-  for (let i = startIdx; i < historyMessages.length; i += 1) {
-    const msg = historyMessages[i];
-    if (msg) {
-      messages.push(msg);
+  const normalizedHistory = historyMessages.slice(startIdx);
+
+  if (workingMemoryBlock !== null) {
+    const firstMsg = normalizedHistory[0];
+    if (firstMsg && firstMsg.role === "user") {
+      normalizedHistory[0] = {
+        role: "user",
+        content: `${workingMemoryBlock}\n\n${firstMsg.content}`,
+      };
+    } else {
+      normalizedHistory.unshift({
+        role: "user",
+        content: workingMemoryBlock,
+      });
     }
+  }
+
+  for (const msg of normalizedHistory) {
+    messages.push(msg);
   }
 
   const safeCanvasState = escapePromptXmlTags(options.canvasStatePrompt.trim());
