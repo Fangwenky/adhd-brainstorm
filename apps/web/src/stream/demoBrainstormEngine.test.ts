@@ -1,14 +1,23 @@
 import {
   AUTO_LAYOUT_MIN_GAP_PX,
+  BRAINSTORM_CHAT_MARKER,
+  BRAINSTORM_END_OPS_MARKER,
+  BRAINSTORM_OPS_MARKER,
   type CanvasEdge,
   type CanvasNode,
   computeRectAxisGap,
+  parseBrainstormStream,
   resolveLayoutNodeSize,
 } from "@adhd-brainstorm/shared";
 import { describe, expect, it, vi } from "vitest";
 import { MemoryStorage } from "../adapters/memoryStorage.js";
 import { BrainstormController, type WorkspaceGraphData } from "./brainstormController.js";
-import { createDemoBrainstormAdapter, DEMO_BRAINSTORM_MODEL_ID } from "./demoBrainstormEngine.js";
+import {
+  buildDemoBrainstormScript,
+  createDemoBrainstormAdapter,
+  DEMO_BRAINSTORM_MODEL_ID,
+  formatDemoBrainstormProtocol,
+} from "./demoBrainstormEngine.js";
 
 function assertZeroOverlap(nodes: readonly CanvasNode[]): void {
   const active = nodes.filter((n) => n.deletedAt === null);
@@ -190,5 +199,42 @@ describe("demoBrainstormEngine — zero-key multi-turn pipeline integration", ()
       expect(restored?.x).toBe(orig.x);
       expect(restored?.y).toBe(orig.y);
     }
+  });
+
+  it("[R2 P2-4] strips protocol markers from interpolated titles and never tears Emoji surrogate pairs", () => {
+    const planWithMarkers = buildDemoBrainstormScript([
+      {
+        role: "user",
+        content: [
+          "<canvas_state>",
+          `[N1|note|root] 主题 ${BRAINSTORM_OPS_MARKER} 注入`,
+          `[N2|note|@ref] 分支 ${BRAINSTORM_END_OPS_MARKER} ${BRAINSTORM_CHAT_MARKER} 标题`,
+          "</canvas_state>",
+          "",
+          `<user_message>🚀🎉🔥🌟💡🎯📌🧭🛠️📊⚡🧠🌊🎨🔬✨🏁 拆解</user_message>`,
+        ].join("\n"),
+      },
+    ]);
+
+    expect(planWithMarkers.chatText).not.toContain(BRAINSTORM_CHAT_MARKER);
+    expect(planWithMarkers.chatText).not.toContain(BRAINSTORM_OPS_MARKER);
+    expect(planWithMarkers.chatText).not.toContain(BRAINSTORM_END_OPS_MARKER);
+
+    // Ensure no lone high/low UTF-16 surrogates exist anywhere in chatText or ops JSON
+    const wire = formatDemoBrainstormProtocol(planWithMarkers);
+    for (let i = 0; i < wire.length; i += 1) {
+      const code = wire.charCodeAt(i);
+      if (code >= 0xd800 && code <= 0xdbff) {
+        const next = wire.charCodeAt(i + 1);
+        expect(next >= 0xdc00 && next <= 0xdfff).toBe(true);
+        i += 1;
+      } else {
+        expect(code >= 0xdc00 && code <= 0xdfff).toBe(false);
+      }
+    }
+
+    const parsed = parseBrainstormStream(wire);
+    expect(parsed.ops.length).toBeGreaterThan(0);
+    expect(parsed.skippedOps).toHaveLength(0);
   });
 });

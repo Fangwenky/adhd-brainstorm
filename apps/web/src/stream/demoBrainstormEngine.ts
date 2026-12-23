@@ -4,6 +4,7 @@ import {
   BRAINSTORM_END_OPS_MARKER,
   BRAINSTORM_OPS_MARKER,
   type ContextMessage,
+  clampUtf16Safe,
   type GraphOp,
   type ModelAdapter,
   type StreamChunk,
@@ -40,6 +41,15 @@ function extractTagContent(text: string, tagName: string): string {
   return match?.[1]?.trim() ?? "";
 }
 
+function stripProtocolMarkers(text: string): string {
+  return text
+    .replaceAll(BRAINSTORM_CHAT_MARKER, "")
+    .replaceAll(BRAINSTORM_OPS_MARKER, "")
+    .replaceAll(BRAINSTORM_END_OPS_MARKER, "")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
 function parseCanvasAliases(canvasState: string): ParsedAliasNode[] {
   const results: ParsedAliasNode[] = [];
   const seen = new Set<string>();
@@ -55,7 +65,8 @@ function parseCanvasAliases(canvasState: string): ParsedAliasNode[] {
       const kind = metaParts[0] || "note";
       const isRoot = metaParts.includes("root");
       const isReferenced = metaParts.includes("@ref");
-      const title = (rest.split("::")[0] ?? rest).trim() || alias;
+      const rawTitle = (rest.split("::")[0] ?? rest).trim();
+      const title = stripProtocolMarkers(rawTitle) || alias;
       results.push({ alias, kind, isRoot, isReferenced, title });
     }
     match = lineRe.exec(canvasState);
@@ -64,7 +75,7 @@ function parseCanvasAliases(canvasState: string): ParsedAliasNode[] {
 }
 
 function deriveTopicLabel(userMessage: string): string {
-  const cleaned = userMessage
+  const cleaned = stripProtocolMarkers(userMessage)
     .replace(/@\S+/g, "")
     .replace(/[\r\n]+/g, " ")
     .replace(/[。！？?!.,，、：:；;]+/g, " ")
@@ -73,7 +84,7 @@ function deriveTopicLabel(userMessage: string): string {
   if (cleaned.length === 0) {
     return "核心主题拆解";
   }
-  return cleaned.length <= 18 ? cleaned : `${cleaned.slice(0, 17).trimEnd()}…`;
+  return cleaned.length <= 18 ? cleaned : `${clampUtf16Safe(cleaned, 17).trimEnd()}…`;
 }
 
 /**

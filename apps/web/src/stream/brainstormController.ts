@@ -8,13 +8,16 @@ import {
   buildBrainstormPromptMessages,
   type CanvasEdge,
   type CanvasNode,
+  CHAT_MESSAGE_BOUNDS,
   type ChatMessage,
+  clampUtf16Safe,
   createBrainstormStreamParser,
   createBrainstormTurnExecutor,
   createChatMessage,
   type GraphOp,
   type GraphOpSkippedEntry,
   type GraphOpsState,
+  isValidChatMessageSyncPayload,
   type LayoutPoint,
   layoutReparentedSubtree,
   type ModelAdapter,
@@ -86,6 +89,7 @@ export interface StartBrainstormTurnInput {
   readonly history?: readonly BrainstormHistoryTurn[];
   readonly temperature?: number;
   readonly maxTokens?: number;
+  readonly signal?: AbortSignal;
 }
 
 export interface BrainstormTurnResult {
@@ -203,6 +207,279 @@ interface ActiveTurnState {
   readonly assistantMessageId: string;
   readonly controller: AbortController;
   readonly protectedIds: Set<string>;
+  discarded: boolean;
+  done?: Promise<BrainstormTurnResult>;
+}
+
+const UTF8_ENCODER = new TextEncoder();
+
+function utf8ByteLength(value: string): number {
+  return UTF8_ENCODER.encode(value).byteLength;
+}
+
+function clampStringToUtf8Bytes(value: string, maxBytes: number): string {
+  if (maxBytes <= 0 || value.length === 0) {
+    return "";
+  }
+  if (value.length * 3 <= maxBytes || utf8ByteLength(value) <= maxBytes) {
+    return value;
+  }
+  let lo = 0;
+  let hi = value.length;
+  while (lo < hi) {
+    const mid = (lo + hi + 1) >> 1;
+    const candidate = clampUtf16Safe(value, mid);
+    if (utf8ByteLength(candidate) <= maxBytes) {
+      lo = mid;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  return clampUtf16Safe(value, lo);
+}
+
+function clampReferencedNodeIdsToBytes(ids: readonly string[], maxBytes: number): string[] {
+  const cleaned = ids.filter((id) => typeof id === "string" && id.length > 0);
+  if (cleaned.length === 0) {
+    return [];
+  }
+  if (utf8ByteLength(JSON.stringify(cleaned)) <= maxBytes) {
+    return cleaned;
+  }
+  let lo = 0;
+  let hi = cleaned.length;
+  while (lo < hi) {
+    const mid = (lo + hi + 1) >> 1;
+    if (utf8ByteLength(JSON.stringify(cleaned.slice(0, mid))) <= maxBytes) {
+      lo = mid;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  return cleaned.slice(0, lo);
+}
+
+function compactOpForStorage(op: unknown): unknown {
+  if (typeof op !== "object" || op === null || Array.isArray(op)) {
+    return op;
+  }
+  const rec = op as Record<string, unknown>;
+  const compact: Record<string, unknown> = {};
+  for (const [key, val] of Object.entries(rec)) {
+    if (key === "table") {
+      continue;
+    }
+    if (key === "content" && typeof val === "string" && utf8ByteLength(val) > 512) {
+      compact[key] = clampStringToUtf8Bytes(val, 512);
+    } else if (key === "title" && typeof val === "string" && utf8ByteLength(val) > 256) {
+      compact[key] = clampStringToUtf8Bytes(val, 256);
+    } else {
+      compact[key] = val;
+    }
+  }
+  return compact;
+}
+
+function clampOpsJsonToBytes(opsJson: string | null, maxBytes: number): string | null {
+  if (opsJson === null) {
+    return null;
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(opsJson);
+  } catch {
+    return "[]";
+  }
+  if (!Array.isArray(parsed)) {
+    return "[]";
+  }
+  if (utf8ByteLength(opsJson) <= maxBytes) {
+    return opsJson;
+  }
+
+  // First try compacting heavy op fields (e.g. large table payloads or long content) while preserving op history.
+  const compacted = parsed.map((item) => compactOpForStorage(item));
+  const compactedStr = JSON.stringify(compacted);
+  if (utf8ByteLength(compactedStr) <= maxBytes) {
+    return compactedStr;
+  }
+
+  // Next drop oldest ops from the front until serialized JSON fits within maxBytes.
+  const kept = [...compacted];
+  while (kept.length > 0) {
+    kept.shift();
+    const candidate = JSON.stringify(kept);
+    if (utf8ByteLength(candidate) <= maxBytes) {
+      return candidate;
+    }
+  }
+  return "[]";
+}
+
+function clampAppliedSummaryJsonToBytes(
+  summaryJson: string | null,
+  maxBytes: number,
+): string | null {
+  if (summaryJson === null) {
+    return null;
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(summaryJson);
+  } catch {
+    return "{}";
+  }
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+    return "{}";
+  }
+  if (utf8ByteLength(summaryJson) <= maxBytes) {
+    return summaryJson;
+  }
+
+  const base = { ...(parsed as Record<string, unknown>) };
+
+  // 1. Compact skipped entries (drop heavy embedded op payloads first, then trim array).
+  if (Array.isArray(base.skipped)) {
+    base.skipped = base.skipped.map((entry) => {
+      if (typeof entry !== "object" || entry === null || Array.isArray(entry)) {
+        return entry;
+      }
+      const rec = entry as Record<string, unknown>;
+      return {
+        reason: rec.reason,
+        ...(typeof rec.targetId === "string"
+          ? { targetId: clampStringToUtf8Bytes(rec.targetId, 128) }
+          : {}),
+        ...(typeof rec.detail === "string"
+          ? { detail: clampStringToUtf8Bytes(rec.detail, 256) }
+          : {}),
+      };
+    });
+    const str1 = JSON.stringify(base);
+    if (utf8ByteLength(str1) <= maxBytes) {
+      return str1;
+    }
+    base.skipped = [];
+    const str2 = JSON.stringify(base);
+    if (utf8ByteLength(str2) <= maxBytes) {
+      return str2;
+    }
+  }
+
+  // 2. Trim diff entries progressively while preserving counts & undone status.
+  if (Array.isArray(base.entries)) {
+    const entries = base.entries.map((entry) => {
+      if (typeof entry !== "object" || entry === null || Array.isArray(entry)) {
+        return entry;
+      }
+      const rec = entry as Record<string, unknown>;
+      return {
+        ...rec,
+        ...(typeof rec.description === "string"
+          ? { description: clampStringToUtf8Bytes(rec.description, 160) }
+          : {}),
+      };
+    });
+    let lo = 0;
+    let hi = entries.length;
+    while (lo < hi) {
+      const mid = (lo + hi + 1) >> 1;
+      const candidate = JSON.stringify({ ...base, entries: entries.slice(0, mid) });
+      if (utf8ByteLength(candidate) <= maxBytes) {
+        lo = mid;
+      } else {
+        hi = mid - 1;
+      }
+    }
+    base.entries = entries.slice(0, lo);
+    const str3 = JSON.stringify(base);
+    if (utf8ByteLength(str3) <= maxBytes) {
+      return str3;
+    }
+    base.entries = [];
+  }
+
+  // 3. Trim affectedNodeIds if still oversized.
+  if (Array.isArray(base.affectedNodeIds)) {
+    const ids = base.affectedNodeIds.filter((id): id is string => typeof id === "string");
+    let lo = 0;
+    let hi = ids.length;
+    while (lo < hi) {
+      const mid = (lo + hi + 1) >> 1;
+      const candidate = JSON.stringify({ ...base, affectedNodeIds: ids.slice(0, mid) });
+      if (utf8ByteLength(candidate) <= maxBytes) {
+        lo = mid;
+      } else {
+        hi = mid - 1;
+      }
+    }
+    base.affectedNodeIds = ids.slice(0, lo);
+    const str4 = JSON.stringify(base);
+    if (utf8ByteLength(str4) <= maxBytes) {
+      return str4;
+    }
+  }
+
+  // 4. Final guaranteed-compact scalar fallback preserving counts and undone flags.
+  const minimal: Record<string, unknown> = {
+    createdNodes: typeof base.createdNodes === "number" ? base.createdNodes : 0,
+    updatedNodes: typeof base.updatedNodes === "number" ? base.updatedNodes : 0,
+    deletedNodes: typeof base.deletedNodes === "number" ? base.deletedNodes : 0,
+    createdEdges: typeof base.createdEdges === "number" ? base.createdEdges : 0,
+    deletedEdges: typeof base.deletedEdges === "number" ? base.deletedEdges : 0,
+    skippedOps: typeof base.skippedOps === "number" ? base.skippedOps : 0,
+    entries: [],
+    affectedNodeIds: [],
+    skipped: [],
+  };
+  if (typeof base.undone === "boolean") {
+    minimal.undone = base.undone;
+  }
+  if (typeof base.partialUndoSkippedCount === "number") {
+    minimal.partialUndoSkippedCount = base.partialUndoSkippedCount;
+  }
+  const minimalStr = JSON.stringify(minimal);
+  return utf8ByteLength(minimalStr) <= maxBytes ? minimalStr : "{}";
+}
+
+export function clampChatMessageToBounds(msg: ChatMessage): ChatMessage {
+  let clamped: ChatMessage = {
+    ...msg,
+    content: clampStringToUtf8Bytes(msg.content, CHAT_MESSAGE_BOUNDS.maxContentBytes),
+    opsJson: clampOpsJsonToBytes(msg.opsJson, CHAT_MESSAGE_BOUNDS.maxOpsJsonBytes),
+    referencedNodeIds: clampReferencedNodeIdsToBytes(
+      msg.referencedNodeIds,
+      CHAT_MESSAGE_BOUNDS.maxReferencedNodeIdsJsonBytes,
+    ),
+    appliedSummaryJson: clampAppliedSummaryJsonToBytes(
+      msg.appliedSummaryJson,
+      CHAT_MESSAGE_BOUNDS.maxAppliedSummaryJsonBytes,
+    ),
+    model: clampUtf16Safe(msg.model, CHAT_MESSAGE_BOUNDS.maxModelChars),
+  };
+
+  // Final defense-in-depth check against full sync payload validator (e.g., forbidden keys or secret-shaped fields in AI ops).
+  if (!isValidChatMessageSyncPayload(chatMessageToSyncInput(clamped), clamped.deletedAt !== null)) {
+    const withEmptyOps: ChatMessage = {
+      ...clamped,
+      opsJson: clamped.opsJson !== null ? "[]" : null,
+    };
+    if (
+      isValidChatMessageSyncPayload(
+        chatMessageToSyncInput(withEmptyOps),
+        withEmptyOps.deletedAt !== null,
+      )
+    ) {
+      clamped = withEmptyOps;
+    } else {
+      clamped = {
+        ...withEmptyOps,
+        appliedSummaryJson: withEmptyOps.appliedSummaryJson !== null ? "{}" : null,
+      };
+    }
+  }
+
+  return clamped;
 }
 
 const DEMO_FALLBACK_PROFILE: ProviderProfile = {
@@ -321,6 +598,7 @@ export class BrainstormController {
   private readonly activeTurns = new Map<string, ActiveTurnState>();
   private readonly undoStacks = new Map<string, BrainstormTurnUndoEntry[]>();
   private readonly redoStacks = new Map<string, BrainstormTurnUndoEntry[]>();
+  private readonly workspaceQueues = new Map<string, Promise<void>>();
   private readonly listeners = new Set<BrainstormControllerListener>();
 
   constructor(options: BrainstormControllerOptions) {
@@ -380,8 +658,60 @@ export class BrainstormController {
     }
   }
 
+  /**
+   * Aborts any active turn for `workspaceId`, marks it discarded so zero graph/storage/stack/event
+   * side effects escape, awaits its settlement, and clears its undo/redo stacks.
+   */
+  async abortAndDiscard(workspaceId: string): Promise<void> {
+    this.undoStacks.delete(workspaceId);
+    this.redoStacks.delete(workspaceId);
+    const active = this.activeTurns.get(workspaceId);
+    if (active) {
+      active.discarded = true;
+      if (!active.controller.signal.aborted) {
+        active.controller.abort();
+      }
+      if (active.done) {
+        await active.done.catch(() => {});
+      }
+    }
+    await this.runSerializedForWorkspace(workspaceId, async () => {
+      this.undoStacks.delete(workspaceId);
+      this.redoStacks.delete(workspaceId);
+    });
+  }
+
+  /**
+   * Aborts all active turns across all workspaces, marks them discarded, awaits settlement of
+   * every active turn and serialized workspace queue, and clears ALL undo/redo stacks.
+   */
+  async abortAllAndClear(): Promise<void> {
+    const actives = Array.from(this.activeTurns.values());
+    this.undoStacks.clear();
+    this.redoStacks.clear();
+    for (const active of actives) {
+      active.discarded = true;
+      if (!active.controller.signal.aborted) {
+        active.controller.abort();
+      }
+    }
+    await Promise.allSettled(
+      actives
+        .map((active) => active.done)
+        .filter((p): p is Promise<BrainstormTurnResult> => p !== undefined),
+    );
+    await Promise.allSettled(Array.from(this.workspaceQueues.values()));
+    this.undoStacks.clear();
+    this.redoStacks.clear();
+  }
+
   dispose(): void {
-    this.stopAll();
+    for (const active of this.activeTurns.values()) {
+      active.discarded = true;
+      if (!active.controller.signal.aborted) {
+        active.controller.abort();
+      }
+    }
     this.listeners.clear();
   }
 
@@ -408,6 +738,10 @@ export class BrainstormController {
     return (this.undoStacks.get(workspaceId)?.length ?? 0) > 0;
   }
 
+  hasUndoTurn(workspaceId: string, turnId: string): boolean {
+    return (this.undoStacks.get(workspaceId) ?? []).some((entry) => entry.turnId === turnId);
+  }
+
   canRedo(workspaceId: string): boolean {
     return (this.redoStacks.get(workspaceId)?.length ?? 0) > 0;
   }
@@ -423,6 +757,66 @@ export class BrainstormController {
   clearWorkspaceHistory(workspaceId: string): void {
     this.undoStacks.delete(workspaceId);
     this.redoStacks.delete(workspaceId);
+  }
+
+  /**
+   * Publicly remaps Brainstorm undo/redo stack entries for `workspaceId` when external manual
+   * undo operations (e.g. card/edge delete undo in `SpatialApp`) allocate fresh tombstone-safe UUIDs.
+   */
+  remapWorkspaceUndoRedoStacks(
+    workspaceId: string,
+    nodeIdMap: Readonly<Record<string, string>>,
+    edgeIdMap: Readonly<Record<string, string>>,
+    postState?: GraphOpsState,
+  ): void {
+    if (
+      Object.keys(nodeIdMap).length === 0 &&
+      Object.keys(edgeIdMap).length === 0 &&
+      postState === undefined
+    ) {
+      return;
+    }
+    const opts = postState ? { postState } : undefined;
+    const undoStack = this.undoStacks.get(workspaceId);
+    if (undoStack && undoStack.length > 0) {
+      this.undoStacks.set(
+        workspaceId,
+        undoStack.map((entry) => remapBrainstormTurnUndoEntry(entry, nodeIdMap, edgeIdMap, opts)),
+      );
+    }
+    const redoStack = this.redoStacks.get(workspaceId);
+    if (redoStack && redoStack.length > 0) {
+      this.redoStacks.set(
+        workspaceId,
+        redoStack.map((entry) => remapBrainstormTurnUndoEntry(entry, nodeIdMap, edgeIdMap, opts)),
+      );
+    }
+  }
+
+  private runSerializedForWorkspace<T>(workspaceId: string, task: () => Promise<T>): Promise<T> {
+    const prev = this.workspaceQueues.get(workspaceId) ?? Promise.resolve();
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const nextChain = prev.catch(() => {}).then(() => gate);
+    this.workspaceQueues.set(workspaceId, nextChain);
+    return prev
+      .catch(() => {})
+      .then(() => task())
+      .finally(() => {
+        release();
+        if (this.workspaceQueues.get(workspaceId) === nextChain) {
+          this.workspaceQueues.delete(workspaceId);
+        }
+      });
+  }
+
+  private async waitForWorkspaceQueue(workspaceId: string): Promise<void> {
+    const pending = this.workspaceQueues.get(workspaceId);
+    if (pending) {
+      await pending.catch(() => {});
+    }
   }
 
   /**
@@ -442,6 +836,21 @@ export class BrainstormController {
     const assistantMessageId = this.generateId("msg");
     const abortController = new AbortController();
 
+    let unlinkExternalSignal: (() => void) | undefined;
+    if (input.signal) {
+      if (input.signal.aborted) {
+        abortController.abort();
+      } else {
+        const onExternalAbort = () => {
+          abortController.abort();
+        };
+        input.signal.addEventListener("abort", onExternalAbort, { once: true });
+        unlinkExternalSignal = () => {
+          input.signal?.removeEventListener("abort", onExternalAbort);
+        };
+      }
+    }
+
     const activeState: ActiveTurnState = {
       turnId,
       targetWorkspaceId,
@@ -449,10 +858,14 @@ export class BrainstormController {
       assistantMessageId,
       controller: abortController,
       protectedIds: new Set<string>([userMessageId, assistantMessageId]),
+      discarded: false,
     };
     this.activeTurns.set(targetWorkspaceId, activeState);
 
-    const done = this.executeTurn(input, activeState);
+    const done = this.executeTurn(input, activeState).finally(() => {
+      unlinkExternalSignal?.();
+    });
+    activeState.done = done;
 
     return {
       turnId,
@@ -498,7 +911,10 @@ export class BrainstormController {
     }
 
     for (const msg of chatMessagesToPersist) {
-      await this.storage.saveChatMessage(chatMessageToSyncInput(msg), { now: msg.updatedAt });
+      const safeMsg = clampChatMessageToBounds(msg);
+      await this.storage.saveChatMessage(chatMessageToSyncInput(safeMsg), {
+        now: safeMsg.updatedAt,
+      });
     }
 
     await this.triggerSingleSyncPush();
@@ -554,212 +970,380 @@ export class BrainstormController {
     const targetWorkspaceId = active.targetWorkspaceId;
     const { turnId, userMessageId, assistantMessageId, controller } = active;
 
-    const startedAt = this.now();
-    const trimmedUserMessage = input.userMessage.trim();
-    const referencedNodeIds = [...(input.referencedNodeIds ?? [])];
-
-    const userChatMessage = createChatMessage({
-      id: userMessageId,
-      workspaceId: targetWorkspaceId,
-      role: "user",
-      content: trimmedUserMessage,
-      referencedNodeIds,
-      createdAt: startedAt,
-      updatedAt: startedAt,
-    });
-
-    const { adapter, profile, model, isDemo } = await this.resolveAdapterAndProfile(input);
-
-    this.emit({
-      type: "turn_started",
-      workspaceId: targetWorkspaceId,
-      turnId,
-      userMessageId,
-      assistantMessageId,
-      model,
-      isDemo,
-    });
-
-    const initialGraph = this.getWorkspaceGraph(targetWorkspaceId) ?? { nodes: [], edges: [] };
-    let currentState: GraphOpsState = {
-      workspaceId: targetWorkspaceId,
-      nodes: initialGraph.nodes.map(cloneNode),
-      edges: initialGraph.edges.map((e) => ({ ...e })),
-    };
-
-    const snapshot = serializeWorkspaceGraphForAi(currentState.nodes, currentState.edges, {
-      referencedNodeIds,
-      selectedNodeId: input.selectedNodeId ?? null,
-    });
-
-    const history = input.history ?? (await this.loadWorkspaceHistory(targetWorkspaceId));
-    const messages = buildBrainstormPromptMessages({
-      history,
-      canvasStatePrompt: snapshot.promptText,
-      userMessage: trimmedUserMessage,
-    });
-
-    // Live busy set refreshed right before every single op so concurrent user edits/drags are protected.
-    const liveBusyIds = new Set<string>();
-    const refreshLiveBusyIds = (): void => {
-      liveBusyIds.clear();
-      const currentBusy = this.getBusyNodeIds?.(targetWorkspaceId);
-      if (currentBusy) {
-        for (const id of currentBusy) {
-          liveBusyIds.add(id);
-        }
+    const emitIfNotDiscarded = (event: BrainstormControllerEvent): void => {
+      if (!active.discarded) {
+        this.emit(event);
       }
     };
 
-    const executor = createBrainstormTurnExecutor(targetWorkspaceId, {
-      turnId,
-      chatMessageId: assistantMessageId,
-      aliasToRealId: snapshot.aliasToRealId,
-      busyIds: liveBusyIds,
-      now: this.now,
-      generateId: (prefix) => this.generateId(prefix),
-      defaultModel: model,
-      defaultProviderId: profile.id,
-    });
+    try {
+      const startedAt = this.now();
+      const trimmedUserMessage = input.userMessage.trim();
+      const referencedNodeIds = [...(input.referencedNodeIds ?? [])];
 
-    // Track pre-move snapshots for nodes shifted purely by autoLayout (reparent descendants / organize_layout)
-    const layoutPreMoveNodes = new Map<string, CanvasNode>();
-    const layoutTouchedNodeIds = new Set<string>();
-    const createdInThisTurn = new Set<string>();
-    // Preserve tombstones produced during this turn even if caller's getWorkspaceGraph only keeps active items
-    const deletedNodesInTurn = new Map<string, CanvasNode>();
-    const deletedEdgesInTurn = new Map<string, CanvasEdge>();
-    const appliedOps: GraphOp[] = [];
-
-    const parser = createBrainstormStreamParser();
-
-    const applyParsedOp = (op: GraphOp): void => {
-      // Refresh latest graph in case user performed a non-conflicting manual edit between chunks
-      const latestGraph = this.getWorkspaceGraph(targetWorkspaceId);
-      if (latestGraph) {
-        const mergedNodes = latestGraph.nodes.map(cloneNode);
-        const presentNodeIds = new Set(mergedNodes.map((n) => n.id));
-        for (const [delId, delNode] of deletedNodesInTurn.entries()) {
-          if (!presentNodeIds.has(delId)) {
-            mergedNodes.push(cloneNode(delNode));
-          }
-        }
-        const mergedEdges = latestGraph.edges.map((e) => ({ ...e }));
-        const presentEdgeIds = new Set(mergedEdges.map((e) => e.id));
-        for (const [delId, delEdge] of deletedEdgesInTurn.entries()) {
-          if (!presentEdgeIds.has(delId)) {
-            mergedEdges.push({ ...delEdge });
-          }
-        }
-        currentState = {
+      const userChatMessage = clampChatMessageToBounds(
+        createChatMessage({
+          id: userMessageId,
           workspaceId: targetWorkspaceId,
-          nodes: mergedNodes,
-          edges: mergedEdges,
+          role: "user",
+          content: trimmedUserMessage,
+          referencedNodeIds,
+          createdAt: startedAt,
+          updatedAt: startedAt,
+        }),
+      );
+
+      const { adapter, profile, model, isDemo } = await this.resolveAdapterAndProfile(input);
+
+      // P2-8: Short-circuit immediately if already aborted/discarded before loading history or streaming.
+      if (controller.signal.aborted || active.discarded) {
+        const finishedAt = Math.max(startedAt + 1, this.now());
+        const emptySummary: BrainstormAppliedSummary = {
+          createdNodes: 0,
+          updatedNodes: 0,
+          deletedNodes: 0,
+          createdEdges: 0,
+          deletedEdges: 0,
+          skippedOps: 0,
+          entries: [],
+          affectedNodeIds: [],
+          skipped: [],
         };
-      }
-
-      refreshLiveBusyIds();
-      const preOpNodes = currentState.nodes;
-      const preOpEdges = currentState.edges;
-      const step = executor.apply(currentState, op);
-
-      if (!step.applied) {
-        if (step.skipped) {
-          this.emit({
-            type: "op_skipped",
+        const abortedAssistant = clampChatMessageToBounds(
+          createChatMessage({
+            id: assistantMessageId,
+            workspaceId: targetWorkspaceId,
+            role: "assistant",
+            content: "",
+            opsJson: null,
+            referencedNodeIds,
+            appliedSummaryJson: JSON.stringify(emptySummary),
+            model,
+            createdAt: finishedAt,
+            updatedAt: finishedAt,
+          }),
+        );
+        const abortedResult: BrainstormTurnResult = {
+          turnId,
+          workspaceId: targetWorkspaceId,
+          status: "aborted",
+          model,
+          isDemo,
+          userMessage: userChatMessage,
+          assistantMessage: abortedAssistant,
+          chatText: "",
+          appliedOps: [],
+          summary: emptySummary,
+          undoEntry: null,
+        };
+        if (!active.discarded) {
+          await this.runSerializedForWorkspace(targetWorkspaceId, async () => {
+            if (active.discarded) {
+              return;
+            }
+            await this.persistGraphDeltaAndChat([], [], [userChatMessage, abortedAssistant]);
+          });
+          emitIfNotDiscarded({
+            type: "turn_aborted",
             workspaceId: targetWorkspaceId,
             turnId,
-            skipped: step.skipped,
-            summary: executor.getSummary(),
+            result: abortedResult,
           });
         }
-        return;
+        return abortedResult;
       }
 
-      appliedOps.push(op);
-      for (const nid of step.createdNodeIds) {
-        createdInThisTurn.add(nid);
-        active.protectedIds.add(nid);
-      }
-      for (const nid of step.updatedNodeIds) {
-        active.protectedIds.add(nid);
-      }
-      for (const nid of step.deletedNodeIds) {
-        active.protectedIds.add(nid);
-        const delNode = step.state.nodes.find((n) => n.id === nid);
-        if (delNode) {
-          deletedNodesInTurn.set(nid, cloneNode(delNode));
-        }
-      }
-      for (const eid of step.createdEdgeIds) {
-        active.protectedIds.add(eid);
-      }
-      for (const eid of step.deletedEdgeIds) {
-        active.protectedIds.add(eid);
-        const delEdge = step.state.edges.find((e) => e.id === eid);
-        if (delEdge) {
-          deletedEdgesInTurn.set(eid, { ...delEdge });
-        }
-      }
+      // Wait for any prior serialized undo/redo on this workspace to finish before snapshotting graph/history.
+      await this.waitForWorkspaceQueue(targetWorkspaceId);
 
-      let nextNodes = step.state.nodes.map(cloneNode);
-      const nextEdges = step.state.edges.map((e) => ({ ...e }));
-
-      const nodeSizes = this.getNodeSizes?.(targetWorkspaceId);
-      const basePinned = this.getPinnedNodeIds?.(targetWorkspaceId);
-      const effectivePinned = new Set<string>(basePinned ?? []);
-      for (const busyId of liveBusyIds) {
-        effectivePinned.add(busyId);
-      }
-
-      const layoutMovedPositions = new Map<string, LayoutPoint>();
-      const layoutPreviousPositions = new Map<string, LayoutPoint>();
-      const createdNodeOrigins = new Map<string, LayoutPoint>();
-
-      // Incremental auto-layout integration
-      if (op.op === "create_node" && step.createdNodeIds.length > 0) {
-        const createdId = step.createdNodeIds[0];
-        const createdIdx = nextNodes.findIndex((n) => n.id === createdId);
-        const createdNode = createdIdx >= 0 ? nextNodes[createdIdx] : undefined;
-        if (createdNode) {
-          const placed = placeNewBrainstormNode({
-            parentId: createdNode.parentId,
-            newNodeKind: createdNode.kind,
-            newNodeSize: {
-              width: createdNode.width,
-              ...(createdNode.height !== null ? { height: createdNode.height } : {}),
-            },
-            nodes: preOpNodes,
-            edges: preOpEdges,
-            nodeSizes,
-            pinnedNodeIds: effectivePinned,
-            viewportAnchor: this.getViewportAnchor?.(targetWorkspaceId) ?? null,
-          });
-          nextNodes[createdIdx] = {
-            ...createdNode,
-            x: placed.x,
-            y: placed.y,
-          };
-          if (createdNode.parentId !== null) {
-            const parentNode = preOpNodes.find(
-              (n) => n.id === createdNode.parentId && n.deletedAt === null,
-            );
-            if (parentNode) {
-              createdNodeOrigins.set(createdNode.id, { x: parentNode.x, y: parentNode.y });
+      if (controller.signal.aborted || active.discarded) {
+        const finishedAt = Math.max(startedAt + 1, this.now());
+        const emptySummary: BrainstormAppliedSummary = {
+          createdNodes: 0,
+          updatedNodes: 0,
+          deletedNodes: 0,
+          createdEdges: 0,
+          deletedEdges: 0,
+          skippedOps: 0,
+          entries: [],
+          affectedNodeIds: [],
+          skipped: [],
+        };
+        const abortedAssistant = clampChatMessageToBounds(
+          createChatMessage({
+            id: assistantMessageId,
+            workspaceId: targetWorkspaceId,
+            role: "assistant",
+            content: "",
+            opsJson: null,
+            referencedNodeIds,
+            appliedSummaryJson: JSON.stringify(emptySummary),
+            model,
+            createdAt: finishedAt,
+            updatedAt: finishedAt,
+          }),
+        );
+        const abortedResult: BrainstormTurnResult = {
+          turnId,
+          workspaceId: targetWorkspaceId,
+          status: "aborted",
+          model,
+          isDemo,
+          userMessage: userChatMessage,
+          assistantMessage: abortedAssistant,
+          chatText: "",
+          appliedOps: [],
+          summary: emptySummary,
+          undoEntry: null,
+        };
+        if (!active.discarded) {
+          await this.runSerializedForWorkspace(targetWorkspaceId, async () => {
+            if (active.discarded) {
+              return;
             }
+            await this.persistGraphDeltaAndChat([], [], [userChatMessage, abortedAssistant]);
+          });
+          emitIfNotDiscarded({
+            type: "turn_aborted",
+            workspaceId: targetWorkspaceId,
+            turnId,
+            result: abortedResult,
+          });
+        }
+        return abortedResult;
+      }
+
+      emitIfNotDiscarded({
+        type: "turn_started",
+        workspaceId: targetWorkspaceId,
+        turnId,
+        userMessageId,
+        assistantMessageId,
+        model,
+        isDemo,
+      });
+
+      const initialGraph = this.getWorkspaceGraph(targetWorkspaceId) ?? { nodes: [], edges: [] };
+      let currentState: GraphOpsState = {
+        workspaceId: targetWorkspaceId,
+        nodes: initialGraph.nodes.map(cloneNode),
+        edges: initialGraph.edges.map((e) => ({ ...e })),
+      };
+
+      const snapshot = serializeWorkspaceGraphForAi(currentState.nodes, currentState.edges, {
+        referencedNodeIds,
+        selectedNodeId: input.selectedNodeId ?? null,
+      });
+
+      // Live busy set refreshed right before every single op so concurrent user edits/drags are protected.
+      const liveBusyIds = new Set<string>();
+      const refreshLiveBusyIds = (): void => {
+        liveBusyIds.clear();
+        const currentBusy = this.getBusyNodeIds?.(targetWorkspaceId);
+        if (currentBusy) {
+          for (const id of currentBusy) {
+            liveBusyIds.add(id);
           }
         }
-      } else if (op.op === "reparent_node" && step.updatedNodeIds.length > 0) {
-        const targetId = step.updatedNodeIds[0];
-        const targetNode = nextNodes.find((n) => n.id === targetId && n.deletedAt === null);
-        if (targetNode) {
-          const delta = layoutReparentedSubtree({
-            nodeId: targetNode.id,
-            newParentId: targetNode.parentId,
+      };
+
+      const executor = createBrainstormTurnExecutor(targetWorkspaceId, {
+        turnId,
+        chatMessageId: assistantMessageId,
+        aliasToRealId: snapshot.aliasToRealId,
+        busyIds: liveBusyIds,
+        now: this.now,
+        generateId: (prefix) => this.generateId(prefix),
+        defaultModel: model,
+        defaultProviderId: profile.id,
+      });
+
+      // Track pre-move snapshots for nodes shifted purely by autoLayout (reparent descendants / organize_layout)
+      const layoutPreMoveNodes = new Map<string, CanvasNode>();
+      const layoutTouchedNodeIds = new Set<string>();
+      const createdInThisTurn = new Set<string>();
+      // Preserve tombstones produced during this turn even if caller's getWorkspaceGraph only keeps active items
+      const deletedNodesInTurn = new Map<string, CanvasNode>();
+      const deletedEdgesInTurn = new Map<string, CanvasEdge>();
+      // P0-1: Track exact AI-written timestamps & snapshots so concurrent user edits are never overwritten
+      // and skipExternallyModified baselines never absorb a user's newer live.updatedAt!
+      const aiWrittenNodeUpdatedAt = new Map<string, number>();
+      const aiWrittenEdgeUpdatedAt = new Map<string, number>();
+      const aiWrittenNodeSnapshots = new Map<string, CanvasNode>();
+      const aiWrittenEdgeSnapshots = new Map<string, CanvasEdge>();
+      const appliedOps: GraphOp[] = [];
+
+      const parser = createBrainstormStreamParser();
+
+      const applyParsedOp = (op: GraphOp): void => {
+        if (active.discarded) {
+          return;
+        }
+        // Refresh latest graph in case user performed a non-conflicting manual edit between chunks
+        const latestGraph = this.getWorkspaceGraph(targetWorkspaceId);
+        if (latestGraph) {
+          const mergedNodes = latestGraph.nodes.map(cloneNode);
+          const presentNodeIds = new Set(mergedNodes.map((n) => n.id));
+          for (const [delId, delNode] of deletedNodesInTurn.entries()) {
+            if (!presentNodeIds.has(delId)) {
+              mergedNodes.push(cloneNode(delNode));
+            }
+          }
+          const mergedEdges = latestGraph.edges.map((e) => ({ ...e }));
+          const presentEdgeIds = new Set(mergedEdges.map((e) => e.id));
+          for (const [delId, delEdge] of deletedEdgesInTurn.entries()) {
+            if (!presentEdgeIds.has(delId)) {
+              mergedEdges.push({ ...delEdge });
+            }
+          }
+          currentState = {
+            workspaceId: targetWorkspaceId,
+            nodes: mergedNodes,
+            edges: mergedEdges,
+          };
+        }
+
+        refreshLiveBusyIds();
+        const preOpNodes = currentState.nodes;
+        const preOpEdges = currentState.edges;
+        const preOpNodeById = new Map(preOpNodes.map((n) => [n.id, n]));
+        const preOpEdgeById = new Map(preOpEdges.map((e) => [e.id, e]));
+        const step = executor.apply(currentState, op);
+
+        if (!step.applied) {
+          if (step.skipped) {
+            emitIfNotDiscarded({
+              type: "op_skipped",
+              workspaceId: targetWorkspaceId,
+              turnId,
+              skipped: step.skipped,
+              summary: executor.getSummary(),
+            });
+          }
+          return;
+        }
+
+        appliedOps.push(op);
+        for (const nid of step.createdNodeIds) {
+          createdInThisTurn.add(nid);
+          active.protectedIds.add(nid);
+        }
+        for (const nid of step.updatedNodeIds) {
+          active.protectedIds.add(nid);
+        }
+        for (const nid of step.deletedNodeIds) {
+          active.protectedIds.add(nid);
+          const delNode = step.state.nodes.find((n) => n.id === nid);
+          if (delNode) {
+            deletedNodesInTurn.set(nid, cloneNode(delNode));
+          }
+        }
+        for (const eid of step.createdEdgeIds) {
+          active.protectedIds.add(eid);
+        }
+        for (const eid of step.deletedEdgeIds) {
+          active.protectedIds.add(eid);
+          const delEdge = step.state.edges.find((e) => e.id === eid);
+          if (delEdge) {
+            deletedEdgesInTurn.set(eid, { ...delEdge });
+          }
+        }
+
+        let nextNodes = step.state.nodes.map(cloneNode);
+        const nextEdges = step.state.edges.map((e) => ({ ...e }));
+
+        const nodeSizes = this.getNodeSizes?.(targetWorkspaceId);
+        const basePinned = this.getPinnedNodeIds?.(targetWorkspaceId);
+        const effectivePinned = new Set<string>(basePinned ?? []);
+        for (const busyId of liveBusyIds) {
+          effectivePinned.add(busyId);
+        }
+
+        const layoutMovedPositions = new Map<string, LayoutPoint>();
+        const layoutPreviousPositions = new Map<string, LayoutPoint>();
+        const createdNodeOrigins = new Map<string, LayoutPoint>();
+
+        // Incremental auto-layout integration
+        if (op.op === "create_node" && step.createdNodeIds.length > 0) {
+          const createdId = step.createdNodeIds[0];
+          const createdIdx = nextNodes.findIndex((n) => n.id === createdId);
+          const createdNode = createdIdx >= 0 ? nextNodes[createdIdx] : undefined;
+          if (createdNode) {
+            const placed = placeNewBrainstormNode({
+              parentId: createdNode.parentId,
+              newNodeKind: createdNode.kind,
+              newNodeSize: {
+                width: createdNode.width,
+                ...(createdNode.height !== null ? { height: createdNode.height } : {}),
+              },
+              nodes: preOpNodes,
+              edges: preOpEdges,
+              nodeSizes,
+              pinnedNodeIds: effectivePinned,
+              viewportAnchor: this.getViewportAnchor?.(targetWorkspaceId) ?? null,
+            });
+            nextNodes[createdIdx] = {
+              ...createdNode,
+              x: placed.x,
+              y: placed.y,
+            };
+            if (createdNode.parentId !== null) {
+              const parentNode = preOpNodes.find(
+                (n) => n.id === createdNode.parentId && n.deletedAt === null,
+              );
+              if (parentNode) {
+                createdNodeOrigins.set(createdNode.id, { x: parentNode.x, y: parentNode.y });
+              }
+            }
+          }
+        } else if (op.op === "reparent_node" && step.updatedNodeIds.length > 0) {
+          const targetId = step.updatedNodeIds[0];
+          const targetNode = nextNodes.find((n) => n.id === targetId && n.deletedAt === null);
+          if (targetNode) {
+            const delta = layoutReparentedSubtree({
+              nodeId: targetNode.id,
+              newParentId: targetNode.parentId,
+              nodes: nextNodes,
+              edges: nextEdges,
+              nodeSizes,
+              pinnedNodeIds: effectivePinned,
+            });
+            if (delta.movedNodeIds.length > 0) {
+              const moveTs = this.now();
+              nextNodes = nextNodes.map((node) => {
+                const targetPos = delta.positions.get(node.id);
+                if (!targetPos) {
+                  return node;
+                }
+                if (!createdInThisTurn.has(node.id) && !layoutPreMoveNodes.has(node.id)) {
+                  layoutPreMoveNodes.set(node.id, cloneNode(node));
+                }
+                layoutTouchedNodeIds.add(node.id);
+                active.protectedIds.add(node.id);
+                layoutMovedPositions.set(node.id, targetPos);
+                const prevPos = delta.previousPositions.get(node.id);
+                if (prevPos) {
+                  layoutPreviousPositions.set(node.id, prevPos);
+                }
+                return {
+                  ...node,
+                  x: targetPos.x,
+                  y: targetPos.y,
+                  updatedAt: nextMonotonicTimestamp(moveTs, node.updatedAt),
+                };
+              });
+            }
+          }
+        } else if (op.op === "organize_layout") {
+          const req = executor.getSummary().layoutRequest;
+          const delta = organizeWorkspaceLayout({
             nodes: nextNodes,
             edges: nextEdges,
             nodeSizes,
             pinnedNodeIds: effectivePinned,
+            respectPinned: true,
+            scope: req?.scope ?? op.scope ?? "workspace",
+            ...(req?.rootNodeId !== undefined ? { rootNodeId: req.rootNodeId } : {}),
           });
           if (delta.movedNodeIds.length > 0) {
             const moveTs = this.now();
@@ -787,290 +1371,430 @@ export class BrainstormController {
             });
           }
         }
-      } else if (op.op === "organize_layout") {
-        const req = executor.getSummary().layoutRequest;
-        const delta = organizeWorkspaceLayout({
+
+        // P0-1: Record exact AI-written timestamps & snapshots for every node/edge mutated by this op.
+        const opMutatedNodeIds = new Set<string>([
+          ...step.createdNodeIds,
+          ...step.updatedNodeIds,
+          ...step.deletedNodeIds,
+          ...layoutMovedPositions.keys(),
+        ]);
+        for (const node of nextNodes) {
+          const pre = preOpNodeById.get(node.id);
+          if (
+            opMutatedNodeIds.has(node.id) ||
+            !pre ||
+            pre.updatedAt !== node.updatedAt ||
+            pre.deletedAt !== node.deletedAt
+          ) {
+            aiWrittenNodeUpdatedAt.set(node.id, node.updatedAt);
+            aiWrittenNodeSnapshots.set(node.id, cloneNode(node));
+            active.protectedIds.add(node.id);
+          }
+        }
+        const opMutatedEdgeIds = new Set<string>([...step.createdEdgeIds, ...step.deletedEdgeIds]);
+        for (const edge of nextEdges) {
+          const pre = preOpEdgeById.get(edge.id);
+          if (
+            opMutatedEdgeIds.has(edge.id) ||
+            !pre ||
+            pre.updatedAt !== edge.updatedAt ||
+            pre.deletedAt !== edge.deletedAt
+          ) {
+            aiWrittenEdgeUpdatedAt.set(edge.id, edge.updatedAt);
+            aiWrittenEdgeSnapshots.set(edge.id, { ...edge });
+            active.protectedIds.add(edge.id);
+          }
+        }
+
+        currentState = {
+          workspaceId: targetWorkspaceId,
           nodes: nextNodes,
           edges: nextEdges,
-          nodeSizes,
-          pinnedNodeIds: effectivePinned,
-          respectPinned: true,
-          scope: req?.scope ?? op.scope ?? "workspace",
-          ...(req?.rootNodeId !== undefined ? { rootNodeId: req.rootNodeId } : {}),
-        });
-        if (delta.movedNodeIds.length > 0) {
-          const moveTs = this.now();
-          nextNodes = nextNodes.map((node) => {
-            const targetPos = delta.positions.get(node.id);
-            if (!targetPos) {
-              return node;
-            }
-            if (!createdInThisTurn.has(node.id) && !layoutPreMoveNodes.has(node.id)) {
-              layoutPreMoveNodes.set(node.id, cloneNode(node));
-            }
-            layoutTouchedNodeIds.add(node.id);
-            active.protectedIds.add(node.id);
-            layoutMovedPositions.set(node.id, targetPos);
-            const prevPos = delta.previousPositions.get(node.id);
-            if (prevPos) {
-              layoutPreviousPositions.set(node.id, prevPos);
-            }
-            return {
-              ...node,
-              x: targetPos.x,
-              y: targetPos.y,
-              updatedAt: nextMonotonicTimestamp(moveTs, node.updatedAt),
-            };
-          });
-        }
-      }
+        };
 
-      currentState = {
-        workspaceId: targetWorkspaceId,
-        nodes: nextNodes,
-        edges: nextEdges,
+        if (active.discarded) {
+          return;
+        }
+
+        // Update in-memory workspace state ONLY (zero mid-stream D1/Outbox writes!)
+        this.applyWorkspaceGraph(targetWorkspaceId, {
+          nodes: currentState.nodes,
+          edges: currentState.edges,
+        });
+
+        emitIfNotDiscarded({
+          type: "op_applied",
+          workspaceId: targetWorkspaceId,
+          turnId,
+          op,
+          result: { ...step, state: currentState },
+          layoutMovedPositions,
+          layoutPreviousPositions,
+          createdNodeOrigins,
+          summary: executor.getSummary(),
+        });
       };
 
-      // Update in-memory workspace state ONLY (zero mid-stream D1/Outbox writes!)
-      this.applyWorkspaceGraph(targetWorkspaceId, {
-        nodes: currentState.nodes,
-        edges: currentState.edges,
-      });
+      let terminalStatus: "completed" | "aborted" | "error" = "completed";
+      let errorCode: StreamErrorCode | undefined;
+      let errorMessage: string | undefined;
 
-      this.emit({
-        type: "op_applied",
-        workspaceId: targetWorkspaceId,
-        turnId,
-        op,
-        result: { ...step, state: currentState },
-        layoutMovedPositions,
-        layoutPreviousPositions,
-        createdNodeOrigins,
-        summary: executor.getSummary(),
-      });
-    };
-
-    const streamRequest: StreamRequest = {
-      requestId: turnId,
-      nodeId: assistantMessageId,
-      profileId: profile.id,
-      model,
-      messages,
-      ...(input.temperature !== undefined ? { temperature: input.temperature } : {}),
-      ...(input.maxTokens !== undefined ? { maxTokens: input.maxTokens } : {}),
-      enablePromptCache: this.getEnablePromptCache?.() ?? true,
-      signal: controller.signal,
-    };
-
-    const runtime: AdapterRuntimeContext = {
-      profile,
-      ...(this.resolveSecret ? { resolveSecret: this.resolveSecret } : {}),
-      ...(this.getProxyUrl?.() ? { proxyUrl: this.getProxyUrl() } : {}),
-      ...(this.getAuthToken?.() ? { authToken: this.getAuthToken() ?? undefined } : {}),
-      ...(this.fetchImpl ? { fetchImpl: this.fetchImpl } : {}),
-    };
-
-    let terminalStatus: "completed" | "aborted" | "error" = "completed";
-    let errorCode: StreamErrorCode | undefined;
-    let errorMessage: string | undefined;
-
-    try {
-      for await (const chunk of adapter.stream(streamRequest, runtime)) {
-        if (controller.signal.aborted) {
-          terminalStatus = "aborted";
-          break;
-        }
-        if (chunk.type === "delta" && chunk.text.length > 0) {
-          const parsed = parser.push(chunk.text);
-          if (parsed.chatDelta.length > 0) {
-            this.emit({
-              type: "chat_delta",
-              workspaceId: targetWorkspaceId,
-              turnId,
-              assistantMessageId,
-              delta: parsed.chatDelta,
-              chatText: parsed.chatText,
-            });
-          }
-          for (const op of parsed.newOps) {
-            if (controller.signal.aborted) {
-              terminalStatus = "aborted";
-              break;
-            }
-            applyParsedOp(op);
-          }
-          if (terminalStatus === "aborted") {
-            break;
-          }
-        } else if (chunk.type === "error") {
-          terminalStatus = chunk.code === "ABORTED" ? "aborted" : "error";
-          errorCode = chunk.code;
-          errorMessage = chunk.message;
-          break;
-        } else if (chunk.type === "done") {
-          if (chunk.finishReason === "aborted" || controller.signal.aborted) {
-            terminalStatus = "aborted";
-          }
-          break;
-        }
-      }
-
-      if (controller.signal.aborted) {
-        terminalStatus = "aborted";
-      }
-
-      // Only flush & attempt trailing brace repair on clean completion; on abort/error, discard broken partial tail ops!
-      if (terminalStatus === "completed") {
-        const finalParsed = parser.finish();
-        if (finalParsed.chatDelta.length > 0) {
-          this.emit({
-            type: "chat_delta",
-            workspaceId: targetWorkspaceId,
-            turnId,
-            assistantMessageId,
-            delta: finalParsed.chatDelta,
-            chatText: finalParsed.chatText,
-          });
-        }
-        for (const op of finalParsed.newOps) {
-          applyParsedOp(op);
-        }
-      }
-    } catch (err) {
-      if (controller.signal.aborted) {
+      // P2-8: If a turn_started listener or concurrent stop() aborted before history/stream, skip both!
+      if (controller.signal.aborted || active.discarded) {
         terminalStatus = "aborted";
       } else {
-        terminalStatus = "error";
-        errorCode = "PROVIDER_ERROR";
-        errorMessage = err instanceof Error ? err.message : String(err);
+        const history = input.history ?? (await this.loadWorkspaceHistory(targetWorkspaceId));
+        if (controller.signal.aborted || active.discarded) {
+          terminalStatus = "aborted";
+        } else {
+          const messages = buildBrainstormPromptMessages({
+            history,
+            canvasStatePrompt: snapshot.promptText,
+            userMessage: trimmedUserMessage,
+          });
+
+          const streamRequest: StreamRequest = {
+            requestId: turnId,
+            nodeId: assistantMessageId,
+            profileId: profile.id,
+            model,
+            messages,
+            ...(input.temperature !== undefined ? { temperature: input.temperature } : {}),
+            ...(input.maxTokens !== undefined ? { maxTokens: input.maxTokens } : {}),
+            enablePromptCache: this.getEnablePromptCache?.() ?? true,
+            signal: controller.signal,
+          };
+
+          const rawProxyUrl = this.getProxyUrl?.()?.trim();
+          const resolvedProxyUrl = rawProxyUrl && rawProxyUrl.length > 0 ? rawProxyUrl : undefined;
+          const proxyUrl = profile.config.useProxy === true ? resolvedProxyUrl : undefined;
+          const fallbackProxyUrl = profile.config.useProxy !== true ? resolvedProxyUrl : undefined;
+          const rawAuthToken = this.getAuthToken?.()?.trim();
+          const authToken = rawAuthToken && rawAuthToken.length > 0 ? rawAuthToken : undefined;
+
+          const runtime: AdapterRuntimeContext = {
+            profile,
+            ...(this.resolveSecret ? { resolveSecret: this.resolveSecret } : {}),
+            ...(proxyUrl !== undefined ? { proxyUrl } : {}),
+            ...(fallbackProxyUrl !== undefined ? { fallbackProxyUrl } : {}),
+            ...(authToken !== undefined ? { authToken } : {}),
+            ...(this.fetchImpl ? { fetchImpl: this.fetchImpl } : {}),
+          };
+
+          try {
+            for await (const chunk of adapter.stream(streamRequest, runtime)) {
+              if (controller.signal.aborted || active.discarded) {
+                terminalStatus = "aborted";
+                break;
+              }
+              if (chunk.type === "delta" && chunk.text.length > 0) {
+                const parsed = parser.push(chunk.text);
+                if (parsed.chatDelta.length > 0) {
+                  emitIfNotDiscarded({
+                    type: "chat_delta",
+                    workspaceId: targetWorkspaceId,
+                    turnId,
+                    assistantMessageId,
+                    delta: parsed.chatDelta,
+                    chatText: parsed.chatText,
+                  });
+                }
+                for (const op of parsed.newOps) {
+                  if (controller.signal.aborted || active.discarded) {
+                    terminalStatus = "aborted";
+                    break;
+                  }
+                  applyParsedOp(op);
+                }
+                if (terminalStatus === "aborted") {
+                  break;
+                }
+              } else if (chunk.type === "error") {
+                terminalStatus = chunk.code === "ABORTED" ? "aborted" : "error";
+                errorCode = chunk.code;
+                errorMessage = chunk.message;
+                break;
+              } else if (chunk.type === "done") {
+                if (chunk.finishReason === "aborted" || controller.signal.aborted) {
+                  terminalStatus = "aborted";
+                }
+                break;
+              }
+            }
+
+            if (controller.signal.aborted || active.discarded) {
+              terminalStatus = "aborted";
+            }
+
+            // Only flush & attempt trailing brace repair on clean completion; on abort/error, discard broken partial tail ops!
+            if (terminalStatus === "completed" && !active.discarded) {
+              const finalParsed = parser.finish();
+              if (finalParsed.chatDelta.length > 0) {
+                emitIfNotDiscarded({
+                  type: "chat_delta",
+                  workspaceId: targetWorkspaceId,
+                  turnId,
+                  assistantMessageId,
+                  delta: finalParsed.chatDelta,
+                  chatText: finalParsed.chatText,
+                });
+              }
+              for (const op of finalParsed.newOps) {
+                if (controller.signal.aborted || active.discarded) {
+                  terminalStatus = "aborted";
+                  break;
+                }
+                applyParsedOp(op);
+              }
+            }
+          } catch (err) {
+            if (controller.signal.aborted || active.discarded) {
+              terminalStatus = "aborted";
+            } else {
+              terminalStatus = "error";
+              errorCode = "PROVIDER_ERROR";
+              errorMessage = err instanceof Error ? err.message : String(err);
+            }
+          }
+        }
       }
-    }
 
-    // Finalize turn state & merge layout-moved pre-existing nodes into the atomic BrainstormTurnUndoEntry.
-    const finalized = executor.finalize(currentState);
-    const finalNodeById = new Map(currentState.nodes.map((n) => [n.id, n]));
-    const finalEdgeById = new Map(currentState.edges.map((e) => [e.id, e]));
+      // Finalize turn state & merge layout-moved pre-existing nodes into the atomic BrainstormTurnUndoEntry.
+      const finalized = executor.finalize(currentState);
+      const finalNodeById = new Map(currentState.nodes.map((n) => [n.id, n]));
+      const finalEdgeById = new Map(currentState.edges.map((e) => [e.id, e]));
 
-    const deletedNodeIdSet = new Set(finalized.undoEntry.deletedNodes.map((n) => n.id));
-    const createdNodeIdSet = new Set(finalized.undoEntry.createdNodeIds);
+      const deletedNodeIdSet = new Set(finalized.undoEntry.deletedNodes.map((n) => n.id));
+      const createdNodeIdSet = new Set(finalized.undoEntry.createdNodeIds);
 
-    const mergedPreviousNodes: Record<string, CanvasNode> = {
-      ...finalized.undoEntry.previousNodes,
-    };
-    const mergedAfterNodes: Record<string, CanvasNode> = {
-      ...finalized.undoEntry.afterNodes,
-    };
-
-    for (const [nodeId, preMoveSnap] of layoutPreMoveNodes.entries()) {
-      if (createdNodeIdSet.has(nodeId) || deletedNodeIdSet.has(nodeId)) {
-        continue;
+      const mergedPreviousNodes: Record<string, CanvasNode> = {};
+      for (const [nodeId, prevSnap] of Object.entries(finalized.undoEntry.previousNodes)) {
+        mergedPreviousNodes[nodeId] = cloneNode(prevSnap);
       }
-      if (!Object.hasOwn(mergedPreviousNodes, nodeId)) {
-        mergedPreviousNodes[nodeId] = cloneNode(preMoveSnap);
+      const mergedAfterNodes: Record<string, CanvasNode> = {};
+      for (const [nodeId, afterSnap] of Object.entries(finalized.undoEntry.afterNodes)) {
+        // P0-1: Always preserve AI's written baseline in afterNodes (never absorb user's newer live.updatedAt).
+        const aiSnap = aiWrittenNodeSnapshots.get(nodeId);
+        mergedAfterNodes[nodeId] = cloneNode(aiSnap ?? afterSnap);
       }
-      const postNode = finalNodeById.get(nodeId);
-      if (postNode) {
-        mergedAfterNodes[nodeId] = cloneNode(postNode);
+
+      // P1-3: Preserve earliest pre-layout coordinates when same turn moves a node AND updates/deletes it.
+      for (const [nodeId, preMoveSnap] of layoutPreMoveNodes.entries()) {
+        if (createdNodeIdSet.has(nodeId)) {
+          continue;
+        }
+        if (deletedNodeIdSet.has(nodeId)) {
+          continue;
+        }
+        if (Object.hasOwn(mergedPreviousNodes, nodeId)) {
+          const existingPrev = mergedPreviousNodes[nodeId];
+          if (existingPrev) {
+            mergedPreviousNodes[nodeId] = {
+              ...existingPrev,
+              x: preMoveSnap.x,
+              y: preMoveSnap.y,
+            };
+          }
+        } else {
+          mergedPreviousNodes[nodeId] = cloneNode(preMoveSnap);
+        }
+        const aiPostNode = aiWrittenNodeSnapshots.get(nodeId) ?? finalNodeById.get(nodeId);
+        if (aiPostNode) {
+          mergedAfterNodes[nodeId] = cloneNode(aiPostNode);
+        }
       }
-    }
 
-    const fullUndoEntry: BrainstormTurnUndoEntry = {
-      ...finalized.undoEntry,
-      previousNodes: mergedPreviousNodes,
-      afterNodes: mergedAfterNodes,
-    };
+      const mergedDeletedNodes: CanvasNode[] = finalized.undoEntry.deletedNodes.map((delNode) => {
+        const preMoveSnap = layoutPreMoveNodes.get(delNode.id);
+        if (preMoveSnap) {
+          return {
+            ...cloneNode(delNode),
+            x: preMoveSnap.x,
+            y: preMoveSnap.y,
+          };
+        }
+        return cloneNode(delNode);
+      });
 
-    const allTouchedNodeIds = new Set<string>([
-      ...finalized.touchedNodeIds,
-      ...layoutTouchedNodeIds,
-    ]);
-    const allTouchedEdgeIds = new Set<string>(finalized.touchedEdgeIds);
-
-    const finalChatText = parser.getSnapshot().chatText.trim();
-    const finishedAt = Math.max(startedAt + 1, this.now());
-    const assistantChatMessage = createChatMessage({
-      id: assistantMessageId,
-      workspaceId: targetWorkspaceId,
-      role: "assistant",
-      content: finalChatText,
-      opsJson: appliedOps.length > 0 ? JSON.stringify(appliedOps) : null,
-      referencedNodeIds,
-      appliedSummaryJson: JSON.stringify(finalized.summary),
-      model,
-      createdAt: finishedAt,
-      updatedAt: finishedAt,
-    });
-
-    const nodesToPersist: CanvasNode[] = [];
-    for (const nid of allTouchedNodeIds) {
-      const node = finalNodeById.get(nid);
-      if (node) {
-        nodesToPersist.push(node);
+      const mergedCreatedNodesSnapshot: Record<string, CanvasNode> = {};
+      for (const [nodeId, snap] of Object.entries(finalized.undoEntry.createdNodesSnapshot)) {
+        const aiSnap = aiWrittenNodeSnapshots.get(nodeId);
+        mergedCreatedNodesSnapshot[nodeId] = cloneNode(aiSnap ?? snap);
       }
-    }
-    const edgesToPersist: CanvasEdge[] = [];
-    for (const eid of allTouchedEdgeIds) {
-      const edge = finalEdgeById.get(eid);
-      if (edge) {
-        edgesToPersist.push(edge);
-      }
-    }
 
-    let persistedUndoEntry: BrainstormTurnUndoEntry | null = null;
-    try {
-      // Single atomic terminal batch persistence + at most 1 Outbox sync push!
-      await this.persistGraphDeltaAndChat(nodesToPersist, edgesToPersist, [
-        userChatMessage,
-        assistantChatMessage,
+      const mergedAfterEdges: Record<string, CanvasEdge> = {};
+      for (const [edgeId, afterSnap] of Object.entries(finalized.undoEntry.afterEdges)) {
+        const aiSnap = aiWrittenEdgeSnapshots.get(edgeId);
+        mergedAfterEdges[edgeId] = { ...(aiSnap ?? afterSnap) };
+      }
+
+      const mergedCreatedEdgesSnapshot: Record<string, CanvasEdge> = {};
+      for (const [edgeId, snap] of Object.entries(finalized.undoEntry.createdEdgesSnapshot)) {
+        const aiSnap = aiWrittenEdgeSnapshots.get(edgeId);
+        mergedCreatedEdgesSnapshot[edgeId] = { ...(aiSnap ?? snap) };
+      }
+
+      const fullUndoEntry: BrainstormTurnUndoEntry = {
+        ...finalized.undoEntry,
+        createdNodesSnapshot: mergedCreatedNodesSnapshot,
+        createdEdgesSnapshot: mergedCreatedEdgesSnapshot,
+        previousNodes: mergedPreviousNodes,
+        afterNodes: mergedAfterNodes,
+        afterEdges: mergedAfterEdges,
+        deletedNodes: mergedDeletedNodes,
+      };
+
+      const allTouchedNodeIds = new Set<string>([
+        ...finalized.touchedNodeIds,
+        ...layoutTouchedNodeIds,
       ]);
+      const allTouchedEdgeIds = new Set<string>(finalized.touchedEdgeIds);
 
-      if (hasGraphMutations(fullUndoEntry)) {
-        const stack = this.undoStacks.get(targetWorkspaceId) ?? [];
-        stack.push(fullUndoEntry);
-        this.undoStacks.set(targetWorkspaceId, stack);
-        this.redoStacks.delete(targetWorkspaceId);
-        persistedUndoEntry = fullUndoEntry;
+      const finalChatText = parser.getSnapshot().chatText.trim();
+      const finishedAt = Math.max(startedAt + 1, this.now());
+      const assistantChatMessage = clampChatMessageToBounds(
+        createChatMessage({
+          id: assistantMessageId,
+          workspaceId: targetWorkspaceId,
+          role: "assistant",
+          content: finalChatText,
+          opsJson: appliedOps.length > 0 ? JSON.stringify(appliedOps) : null,
+          referencedNodeIds,
+          appliedSummaryJson: JSON.stringify(finalized.summary),
+          model,
+          createdAt: finishedAt,
+          updatedAt: finishedAt,
+        }),
+      );
+
+      // P0-3: If discarded (workspace deleted / clear-local-data / reset-demo), skip ALL persistence,
+      // stack writes, and outgoing events cleanly.
+      if (active.discarded) {
+        return {
+          turnId,
+          workspaceId: targetWorkspaceId,
+          status: "aborted",
+          model,
+          isDemo,
+          userMessage: userChatMessage,
+          assistantMessage: assistantChatMessage,
+          chatText: finalChatText,
+          appliedOps,
+          summary: finalized.summary,
+          undoEntry: null,
+        };
       }
+
+      let persistedUndoEntry: BrainstormTurnUndoEntry | null = null;
+      await this.runSerializedForWorkspace(targetWorkspaceId, async () => {
+        if (active.discarded) {
+          return;
+        }
+        // P0-1: Re-read live graph right before terminal persistence and SKIP persisting any
+        // node or edge whose live.updatedAt > aiWrittenUpdatedAt (user edited/dragged mid-stream).
+        const liveGraph = this.getWorkspaceGraph(targetWorkspaceId);
+        const liveNodeById = new Map((liveGraph?.nodes ?? []).map((n) => [n.id, n]));
+        const liveEdgeById = new Map((liveGraph?.edges ?? []).map((e) => [e.id, e]));
+
+        const nodesToPersist: CanvasNode[] = [];
+        for (const nid of allTouchedNodeIds) {
+          const aiUpdatedAt = aiWrittenNodeUpdatedAt.get(nid);
+          const liveNode = liveNodeById.get(nid);
+          if (liveNode && aiUpdatedAt !== undefined && liveNode.updatedAt > aiUpdatedAt) {
+            continue;
+          }
+          const node = aiWrittenNodeSnapshots.get(nid) ?? finalNodeById.get(nid);
+          if (node) {
+            nodesToPersist.push(node);
+          }
+        }
+        const edgesToPersist: CanvasEdge[] = [];
+        for (const eid of allTouchedEdgeIds) {
+          const aiUpdatedAt = aiWrittenEdgeUpdatedAt.get(eid);
+          const liveEdge = liveEdgeById.get(eid);
+          if (liveEdge && aiUpdatedAt !== undefined && liveEdge.updatedAt > aiUpdatedAt) {
+            continue;
+          }
+          const edge = aiWrittenEdgeSnapshots.get(eid) ?? finalEdgeById.get(eid);
+          if (edge) {
+            edgesToPersist.push(edge);
+          }
+        }
+
+        // Single atomic terminal batch persistence + at most 1 Outbox sync push!
+        await this.persistGraphDeltaAndChat(nodesToPersist, edgesToPersist, [
+          userChatMessage,
+          assistantChatMessage,
+        ]);
+
+        if (!active.discarded && hasGraphMutations(fullUndoEntry)) {
+          const stack = this.undoStacks.get(targetWorkspaceId) ?? [];
+          stack.push(fullUndoEntry);
+          this.undoStacks.set(targetWorkspaceId, stack);
+          this.redoStacks.delete(targetWorkspaceId);
+          persistedUndoEntry = fullUndoEntry;
+        }
+      });
+
+      // Release active turn BEFORE emitting terminal event so listeners (like flushDeferredHydration)
+      // immediately see empty getProtectedSyncIds() and non-streaming state!
+      const currentActive = this.activeTurns.get(targetWorkspaceId);
+      if (currentActive?.turnId === turnId) {
+        this.activeTurns.delete(targetWorkspaceId);
+      }
+
+      const result: BrainstormTurnResult = {
+        turnId,
+        workspaceId: targetWorkspaceId,
+        status: active.discarded ? "aborted" : terminalStatus,
+        model,
+        isDemo,
+        userMessage: userChatMessage,
+        assistantMessage: assistantChatMessage,
+        chatText: finalChatText,
+        appliedOps,
+        summary: finalized.summary,
+        undoEntry: persistedUndoEntry,
+        ...(errorCode !== undefined ? { errorCode } : {}),
+        ...(errorMessage !== undefined ? { errorMessage } : {}),
+      };
+
+      if (!active.discarded) {
+        if (terminalStatus === "completed") {
+          emitIfNotDiscarded({
+            type: "turn_completed",
+            workspaceId: targetWorkspaceId,
+            turnId,
+            result,
+          });
+        } else if (terminalStatus === "aborted") {
+          emitIfNotDiscarded({
+            type: "turn_aborted",
+            workspaceId: targetWorkspaceId,
+            turnId,
+            result,
+          });
+        } else {
+          emitIfNotDiscarded({
+            type: "turn_error",
+            workspaceId: targetWorkspaceId,
+            turnId,
+            ...(errorCode !== undefined ? { errorCode } : {}),
+            errorMessage: errorMessage ?? "Brainstorm stream failed",
+            result,
+          });
+        }
+      }
+
+      return result;
     } finally {
-      // Release protected sync IDs ONLY AFTER terminal persistence finishes!
+      // P0-2: Guarantee activeTurns & protectedSyncIds cleanup on EVERY exception path!
       const currentActive = this.activeTurns.get(targetWorkspaceId);
       if (currentActive?.turnId === turnId) {
         this.activeTurns.delete(targetWorkspaceId);
       }
     }
-
-    const result: BrainstormTurnResult = {
-      turnId,
-      workspaceId: targetWorkspaceId,
-      status: terminalStatus,
-      model,
-      isDemo,
-      userMessage: userChatMessage,
-      assistantMessage: assistantChatMessage,
-      chatText: finalChatText,
-      appliedOps,
-      summary: finalized.summary,
-      undoEntry: persistedUndoEntry,
-      ...(errorCode !== undefined ? { errorCode } : {}),
-      ...(errorMessage !== undefined ? { errorMessage } : {}),
-    };
-
-    if (terminalStatus === "completed") {
-      this.emit({ type: "turn_completed", workspaceId: targetWorkspaceId, turnId, result });
-    } else if (terminalStatus === "aborted") {
-      this.emit({ type: "turn_aborted", workspaceId: targetWorkspaceId, turnId, result });
-    } else {
-      this.emit({
-        type: "turn_error",
-        workspaceId: targetWorkspaceId,
-        turnId,
-        ...(errorCode !== undefined ? { errorCode } : {}),
-        errorMessage: errorMessage ?? "Brainstorm stream failed",
-        result,
-      });
-    }
-
-    return result;
   }
 
   private async updateChatMessageUndoneFlag(
@@ -1104,11 +1828,11 @@ export class BrainstormController {
       delete summaryObj.partialUndoSkippedCount;
     }
     const updatedAt = nextMonotonicTimestamp(this.now(), domain.updatedAt);
-    return {
+    return clampChatMessageToBounds({
       ...domain,
       appliedSummaryJson: JSON.stringify(summaryObj),
       updatedAt,
-    };
+    });
   }
 
   private remapStacksForWorkspace(
@@ -1117,24 +1841,7 @@ export class BrainstormController {
     edgeIdMap: Readonly<Record<string, string>>,
     postState: GraphOpsState,
   ): void {
-    const undoStack = this.undoStacks.get(workspaceId);
-    if (undoStack && undoStack.length > 0) {
-      this.undoStacks.set(
-        workspaceId,
-        undoStack.map((entry) =>
-          remapBrainstormTurnUndoEntry(entry, nodeIdMap, edgeIdMap, { postState }),
-        ),
-      );
-    }
-    const redoStack = this.redoStacks.get(workspaceId);
-    if (redoStack && redoStack.length > 0) {
-      this.redoStacks.set(
-        workspaceId,
-        redoStack.map((entry) =>
-          remapBrainstormTurnUndoEntry(entry, nodeIdMap, edgeIdMap, { postState }),
-        ),
-      );
-    }
+    this.remapWorkspaceUndoRedoStacks(workspaceId, nodeIdMap, edgeIdMap, postState);
   }
 
   /**
@@ -1143,87 +1850,92 @@ export class BrainstormController {
    * ID/timestamp remapping, `applied_summary_json.undone = true`, and 1 atomic sync push.
    */
   async undoTurn(workspaceId: string, turnId?: string): Promise<BrainstormUndoRedoOutcome | null> {
-    if (this.activeTurns.has(workspaceId)) {
-      return null;
-    }
-    const stack = this.undoStacks.get(workspaceId);
-    if (!stack || stack.length === 0) {
-      return null;
-    }
+    return this.runSerializedForWorkspace(workspaceId, async () => {
+      if (this.activeTurns.has(workspaceId)) {
+        return null;
+      }
+      const stack = this.undoStacks.get(workspaceId);
+      if (!stack || stack.length === 0) {
+        return null;
+      }
 
-    const idx =
-      turnId !== undefined ? stack.findIndex((e) => e.turnId === turnId) : stack.length - 1;
-    if (idx < 0) {
-      return null;
-    }
-    const [entry] = stack.splice(idx, 1);
-    if (!entry) {
-      return null;
-    }
+      const idx =
+        turnId !== undefined ? stack.findIndex((e) => e.turnId === turnId) : stack.length - 1;
+      if (idx < 0) {
+        return null;
+      }
+      const entry = stack[idx];
+      if (!entry) {
+        return null;
+      }
 
-    const beforeGraph = this.getWorkspaceGraph(workspaceId) ?? { nodes: [], edges: [] };
-    const beforeState: GraphOpsState = {
-      workspaceId,
-      nodes: beforeGraph.nodes,
-      edges: beforeGraph.edges,
-    };
+      const beforeGraph = this.getWorkspaceGraph(workspaceId) ?? { nodes: [], edges: [] };
+      const beforeState: GraphOpsState = {
+        workspaceId,
+        nodes: beforeGraph.nodes,
+        edges: beforeGraph.edges,
+      };
 
-    const undoResult = undoBrainstormTurn(beforeState, entry, {
-      now: this.now,
-      generateId: (prefix) => this.generateId(prefix),
-      skipExternallyModified: true,
+      const undoResult = undoBrainstormTurn(beforeState, entry, {
+        now: this.now,
+        generateId: (prefix) => this.generateId(prefix),
+        skipExternallyModified: true,
+      });
+
+      const { changedNodes, changedEdges } = diffGraphEntities(beforeGraph, {
+        nodes: undoResult.state.nodes,
+        edges: undoResult.state.edges,
+      });
+      const updatedChatMsg = await this.updateChatMessageUndoneFlag(
+        entry.chatMessageId,
+        true,
+        undoResult.skippedModifiedNodeIds.length,
+      );
+
+      // P1-2: Persist BEFORE mutating in-memory graph & stacks so storage failure leaves zero half-mutated state!
+      await this.persistGraphDeltaAndChat(
+        changedNodes,
+        changedEdges,
+        updatedChatMsg ? [updatedChatMsg] : [],
+      );
+
+      stack.splice(idx, 1);
+
+      // Remap all remaining entries on BOTH undoStack and redoStack before pushing new redoEntry
+      this.remapStacksForWorkspace(
+        workspaceId,
+        undoResult.restoredNodeIdMap,
+        undoResult.restoredEdgeIdMap,
+        undoResult.state,
+      );
+
+      const redoStack = this.redoStacks.get(workspaceId) ?? [];
+      redoStack.push(undoResult.redoEntry);
+      this.redoStacks.set(workspaceId, redoStack);
+
+      this.applyWorkspaceGraph(workspaceId, {
+        nodes: undoResult.state.nodes,
+        edges: undoResult.state.edges,
+      });
+
+      this.emit({
+        type: "turn_undone",
+        workspaceId,
+        turnId: entry.turnId,
+        ...(entry.chatMessageId !== undefined ? { chatMessageId: entry.chatMessageId } : {}),
+        undoResult,
+      });
+
+      return {
+        workspaceId,
+        turnId: entry.turnId,
+        ...(entry.chatMessageId !== undefined ? { chatMessageId: entry.chatMessageId } : {}),
+        partial: undoResult.partial,
+        skippedModifiedNodeIds: undoResult.skippedModifiedNodeIds,
+        nodeIdMap: undoResult.restoredNodeIdMap,
+        edgeIdMap: undoResult.restoredEdgeIdMap,
+      };
     });
-
-    this.applyWorkspaceGraph(workspaceId, {
-      nodes: undoResult.state.nodes,
-      edges: undoResult.state.edges,
-    });
-
-    // Remap all remaining entries on BOTH undoStack and redoStack before pushing new redoEntry
-    this.remapStacksForWorkspace(
-      workspaceId,
-      undoResult.restoredNodeIdMap,
-      undoResult.restoredEdgeIdMap,
-      undoResult.state,
-    );
-
-    const redoStack = this.redoStacks.get(workspaceId) ?? [];
-    redoStack.push(undoResult.redoEntry);
-    this.redoStacks.set(workspaceId, redoStack);
-
-    const { changedNodes, changedEdges } = diffGraphEntities(beforeGraph, {
-      nodes: undoResult.state.nodes,
-      edges: undoResult.state.edges,
-    });
-    const updatedChatMsg = await this.updateChatMessageUndoneFlag(
-      entry.chatMessageId,
-      true,
-      undoResult.skippedModifiedNodeIds.length,
-    );
-
-    await this.persistGraphDeltaAndChat(
-      changedNodes,
-      changedEdges,
-      updatedChatMsg ? [updatedChatMsg] : [],
-    );
-
-    this.emit({
-      type: "turn_undone",
-      workspaceId,
-      turnId: entry.turnId,
-      ...(entry.chatMessageId !== undefined ? { chatMessageId: entry.chatMessageId } : {}),
-      undoResult,
-    });
-
-    return {
-      workspaceId,
-      turnId: entry.turnId,
-      ...(entry.chatMessageId !== undefined ? { chatMessageId: entry.chatMessageId } : {}),
-      partial: undoResult.partial,
-      skippedModifiedNodeIds: undoResult.skippedModifiedNodeIds,
-      nodeIdMap: undoResult.restoredNodeIdMap,
-      edgeIdMap: undoResult.restoredEdgeIdMap,
-    };
   }
 
   /**
@@ -1232,81 +1944,92 @@ export class BrainstormController {
    * ID/timestamp remapping, `applied_summary_json.undone = false`, and 1 atomic sync push.
    */
   async redoTurn(workspaceId: string, turnId?: string): Promise<BrainstormUndoRedoOutcome | null> {
-    if (this.activeTurns.has(workspaceId)) {
-      return null;
-    }
-    const redoStack = this.redoStacks.get(workspaceId);
-    if (!redoStack || redoStack.length === 0) {
-      return null;
-    }
+    return this.runSerializedForWorkspace(workspaceId, async () => {
+      if (this.activeTurns.has(workspaceId)) {
+        return null;
+      }
+      const redoStack = this.redoStacks.get(workspaceId);
+      if (!redoStack || redoStack.length === 0) {
+        return null;
+      }
 
-    const idx =
-      turnId !== undefined ? redoStack.findIndex((e) => e.turnId === turnId) : redoStack.length - 1;
-    if (idx < 0) {
-      return null;
-    }
-    const [redoEntry] = redoStack.splice(idx, 1);
-    if (!redoEntry) {
-      return null;
-    }
+      const idx =
+        turnId !== undefined
+          ? redoStack.findIndex((e) => e.turnId === turnId)
+          : redoStack.length - 1;
+      if (idx < 0) {
+        return null;
+      }
+      const redoEntry = redoStack[idx];
+      if (!redoEntry) {
+        return null;
+      }
 
-    const beforeGraph = this.getWorkspaceGraph(workspaceId) ?? { nodes: [], edges: [] };
-    const beforeState: GraphOpsState = {
-      workspaceId,
-      nodes: beforeGraph.nodes,
-      edges: beforeGraph.edges,
-    };
+      const beforeGraph = this.getWorkspaceGraph(workspaceId) ?? { nodes: [], edges: [] };
+      const beforeState: GraphOpsState = {
+        workspaceId,
+        nodes: beforeGraph.nodes,
+        edges: beforeGraph.edges,
+      };
 
-    const redoResult = redoBrainstormTurn(beforeState, redoEntry, {
-      now: this.now,
-      generateId: (prefix) => this.generateId(prefix),
-      skipExternallyModified: true,
+      const redoResult = redoBrainstormTurn(beforeState, redoEntry, {
+        now: this.now,
+        generateId: (prefix) => this.generateId(prefix),
+        skipExternallyModified: true,
+      });
+
+      const { changedNodes, changedEdges } = diffGraphEntities(beforeGraph, {
+        nodes: redoResult.state.nodes,
+        edges: redoResult.state.edges,
+      });
+      const updatedChatMsg = await this.updateChatMessageUndoneFlag(redoEntry.chatMessageId, false);
+
+      // P1-2: Persist BEFORE mutating in-memory graph & stacks so storage failure leaves zero half-mutated state!
+      await this.persistGraphDeltaAndChat(
+        changedNodes,
+        changedEdges,
+        updatedChatMsg ? [updatedChatMsg] : [],
+      );
+
+      redoStack.splice(idx, 1);
+
+      this.remapStacksForWorkspace(
+        workspaceId,
+        redoResult.redoNodeIdMap,
+        redoResult.redoEdgeIdMap,
+        redoResult.state,
+      );
+
+      const undoStack = this.undoStacks.get(workspaceId) ?? [];
+      undoStack.push(redoResult.undoEntry);
+      this.undoStacks.set(workspaceId, undoStack);
+
+      this.applyWorkspaceGraph(workspaceId, {
+        nodes: redoResult.state.nodes,
+        edges: redoResult.state.edges,
+      });
+
+      this.emit({
+        type: "turn_redone",
+        workspaceId,
+        turnId: redoEntry.turnId,
+        ...(redoEntry.chatMessageId !== undefined
+          ? { chatMessageId: redoEntry.chatMessageId }
+          : {}),
+        redoResult,
+      });
+
+      return {
+        workspaceId,
+        turnId: redoEntry.turnId,
+        ...(redoEntry.chatMessageId !== undefined
+          ? { chatMessageId: redoEntry.chatMessageId }
+          : {}),
+        partial: redoResult.partial,
+        skippedModifiedNodeIds: redoResult.skippedModifiedNodeIds,
+        nodeIdMap: redoResult.redoNodeIdMap,
+        edgeIdMap: redoResult.redoEdgeIdMap,
+      };
     });
-
-    this.applyWorkspaceGraph(workspaceId, {
-      nodes: redoResult.state.nodes,
-      edges: redoResult.state.edges,
-    });
-
-    this.remapStacksForWorkspace(
-      workspaceId,
-      redoResult.redoNodeIdMap,
-      redoResult.redoEdgeIdMap,
-      redoResult.state,
-    );
-
-    const undoStack = this.undoStacks.get(workspaceId) ?? [];
-    undoStack.push(redoResult.undoEntry);
-    this.undoStacks.set(workspaceId, undoStack);
-
-    const { changedNodes, changedEdges } = diffGraphEntities(beforeGraph, {
-      nodes: redoResult.state.nodes,
-      edges: redoResult.state.edges,
-    });
-    const updatedChatMsg = await this.updateChatMessageUndoneFlag(redoEntry.chatMessageId, false);
-
-    await this.persistGraphDeltaAndChat(
-      changedNodes,
-      changedEdges,
-      updatedChatMsg ? [updatedChatMsg] : [],
-    );
-
-    this.emit({
-      type: "turn_redone",
-      workspaceId,
-      turnId: redoEntry.turnId,
-      ...(redoEntry.chatMessageId !== undefined ? { chatMessageId: redoEntry.chatMessageId } : {}),
-      redoResult,
-    });
-
-    return {
-      workspaceId,
-      turnId: redoEntry.turnId,
-      ...(redoEntry.chatMessageId !== undefined ? { chatMessageId: redoEntry.chatMessageId } : {}),
-      partial: redoResult.partial,
-      skippedModifiedNodeIds: redoResult.skippedModifiedNodeIds,
-      nodeIdMap: redoResult.redoNodeIdMap,
-      edgeIdMap: redoResult.redoEdgeIdMap,
-    };
   }
 }
