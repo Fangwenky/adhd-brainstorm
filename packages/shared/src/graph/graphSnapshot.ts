@@ -250,8 +250,13 @@ function assembleSections(
     sections.push(`# Other Nodes\n${body.join("\n")}`);
   }
   if (edgeItems.length > 0 || omittedEdgeCount > 0) {
-    const suffix = omittedEdgeCount > 0 ? `, ... (+${omittedEdgeCount} more)` : "";
-    sections.push(`# Edges\n${edgeItems.join(", ")}${suffix}`);
+    const edgeLine =
+      edgeItems.length > 0
+        ? omittedEdgeCount > 0
+          ? `${edgeItems.join(", ")}, ... (+${omittedEdgeCount} more)`
+          : edgeItems.join(", ")
+        : `... (+${omittedEdgeCount} more)`;
+    sections.push(`# Edges\n${edgeLine}`);
   }
   return sections.join("\n\n");
 }
@@ -269,7 +274,10 @@ export function serializeWorkspaceGraphForAi(
   edges: readonly CanvasEdge[],
   options: SerializeWorkspaceGraphOptions = {},
 ): WorkspaceGraphSnapshot {
-  const maxChars = Math.max(1, Math.floor(options.maxChars ?? DEFAULT_GRAPH_SNAPSHOT_MAX_CHARS));
+  const maxChars =
+    options.maxChars !== undefined && Number.isFinite(options.maxChars)
+      ? Math.max(1, Math.floor(options.maxChars))
+      : DEFAULT_GRAPH_SNAPSHOT_MAX_CHARS;
 
   // 1. Filter active nodes & sort deterministically by (createdAt ASC, id ASC)
   const activeNodes = nodes.filter((n) => n.deletedAt === null).sort(compareByCreatedAtAndId);
@@ -289,14 +297,14 @@ export function serializeWorkspaceGraphForAi(
   }
 
   if (activeNodes.length === 0) {
-    const emptyText = truncateWithEllipsis("(empty canvas)", maxChars).text;
+    const emptyRes = truncateWithEllipsis("(empty canvas)", maxChars);
     return {
-      promptText: emptyText,
+      promptText: emptyRes.text,
       aliasToRealId,
       realIdToAlias,
       tier1NodeIds: [],
-      truncated: false,
-      charCount: emptyText.length,
+      truncated: emptyRes.truncated,
+      charCount: emptyRes.text.length,
     };
   }
 
@@ -456,12 +464,27 @@ export function serializeWorkspaceGraphForAi(
   }
 
   // Stage 4 (Extreme budget / huge 100+ node graph):
-  // Guarantee EVERY @referencedNodeId is preserved; greedily pack remaining Tier 1 neighbors,
-  // prioritized edges, and Tier 2 nodes strictly within `maxChars`.
+  // Pack strictly in priority order: refNodes > selectedNode > 1-hop neighbors.
+  // Reserve omission footer space FIRST, then dynamically allocate per-@ref budget so even
+  // under extreme narrow `maxChars`, ALL `[N#|@ref]` identifiers are preserved at minimum.
   const refNodes = tier1Nodes.filter((n) => referencedSet.has(n.id));
-  const nonRefTier1Nodes = tier1Nodes.filter((n) => !referencedSet.has(n.id));
+  const selectedOnlyNodes =
+    selectedId !== null && !referencedSet.has(selectedId)
+      ? tier1Nodes.filter((n) => n.id === selectedId)
+      : [];
+  const neighborTier1Nodes = tier1Nodes.filter(
+    (n) => !referencedSet.has(n.id) && n.id !== selectedId,
+  );
+  const orderedNonRefTier1Nodes = [...selectedOnlyNodes, ...neighborTier1Nodes];
+  const totalNonRefNodes = orderedNonRefTier1Nodes.length + tier2Nodes.length;
 
-  // Choose referenced node body budget so all @referencedNodeIds always fit.
+  // Prioritize edges connected to focus/Tier 1 nodes first
+  const prioritizedEdges = [...activeEdges].sort((a, b) => {
+    const aFocus = tier1Set.has(a.sourceNodeId) || tier1Set.has(a.targetNodeId) ? 0 : 1;
+    const bFocus = tier1Set.has(b.sourceNodeId) || tier1Set.has(b.targetNodeId) ? 0 : 1;
+    return aFocus - bFocus || compareByCreatedAtAndId(a, b);
+  });
+
   const buildRefLines = (bodyBudget: number, titleBudget: number): string[] =>
     refNodes.map(
       (node) =>
@@ -475,46 +498,155 @@ export function serializeWorkspaceGraphForAi(
         ).text,
     );
 
-  let refLines = buildRefLines(120, 64);
-  if (assembleSections(refLines, [], []).length > maxChars) {
-    refLines = buildRefLines(40, 40);
-  }
-  if (assembleSections(refLines, [], []).length > maxChars) {
-    refLines = buildRefLines(0, 24);
-  }
+  const buildRefFullTagLines = (): string[] =>
+    refNodes.map((node) => {
+      const alias = realIdToAlias[node.id] ?? node.id;
+      const visibleKind = normalizeVisibleNodeKind(node.kind);
+      const tags = [alias, visibleKind];
+      if (node.isRoot) {
+        tags.push("root");
+      }
+      tags.push("@ref");
+      if (node.aiMeta?.editedByUser === true) {
+        tags.push("edited");
+      }
+      return `[${tags.join("|")}]`;
+    });
 
-  const chosenTier1Lines: string[] = [...refLines];
-  for (const neighbor of nonRefTier1Nodes) {
-    const alias = realIdToAlias[neighbor.id] ?? neighbor.id;
-    const line = formatTier1Node(neighbor, alias, false, 0, false, 32).text;
-    const trial = assembleSections(
-      [...chosenTier1Lines, line],
-      [],
-      [],
-      tier2Nodes.length,
-      activeEdges.length,
-    );
-    if (trial.length <= maxChars) {
-      chosenTier1Lines.push(line);
+  const buildRefMinimalIdLines = (): string[] =>
+    refNodes.map((node) => `[${realIdToAlias[node.id] ?? node.id}|@ref]`);
+
+  let refLines: string[] = [];
+  if (refNodes.length > 0) {
+    const fitsWithFooters = (lines: readonly string[]): boolean =>
+      assembleSections(lines, [], [], totalNonRefNodes, prioritizedEdges.length).length <= maxChars;
+
+    const candidates: Array<() => string[]> = [
+      () => buildRefLines(120, 64),
+      () => buildRefLines(40, 40),
+      () => buildRefLines(0, 24),
+      () => {
+        // Dynamically allocate remaining budget after reserving omission footers FIRST.
+        const footerOnly = assembleSections([], [], [], totalNonRefNodes, prioritizedEdges.length);
+        const focusHeaderOverhead =
+          "# Focus Nodes\n".length + (footerOnly.length > 0 ? 2 : 0) + (refNodes.length - 1);
+        const availForRefs = Math.max(0, maxChars - footerOnly.length - focusHeaderOverhead);
+        const perRefBudget = Math.floor(availForRefs / refNodes.length);
+        const fullTagHeaders = buildRefFullTagLines();
+        return refNodes.map((node, idx) => {
+          const alias = realIdToAlias[node.id] ?? node.id;
+          const header = fullTagHeaders[idx] ?? `[${alias}|@ref]`;
+          const titleRoom = perRefBudget - header.length - 1;
+          if (titleRoom >= 2) {
+            return formatTier1Node(node, alias, true, 0, false, titleRoom).text;
+          }
+          if (header.length <= perRefBudget) {
+            return header;
+          }
+          return `[${alias}|@ref]`;
+        });
+      },
+      () => buildRefFullTagLines(),
+      () => buildRefMinimalIdLines(),
+    ];
+
+    let matched = false;
+    for (const buildCandidate of candidates) {
+      const candidateLines = buildCandidate();
+      if (fitsWithFooters(candidateLines)) {
+        refLines = candidateLines;
+        matched = true;
+        break;
+      }
+    }
+
+    if (!matched) {
+      // Extreme narrow maxChars: drop omission footers to guarantee ALL [N#|@ref] identifiers survive!
+      const minimalLines = buildRefMinimalIdLines();
+      const focusOnly = assembleSections(minimalLines, [], [], 0, 0);
+      if (focusOnly.length <= maxChars) {
+        return {
+          promptText: focusOnly,
+          aliasToRealId,
+          realIdToAlias,
+          tier1NodeIds: refNodes.map((n) => n.id),
+          truncated: true,
+          charCount: focusOnly.length,
+        };
+      }
+      const compactInline = minimalLines.join(" ");
+      if (compactInline.length <= maxChars) {
+        return {
+          promptText: compactInline,
+          aliasToRealId,
+          realIdToAlias,
+          tier1NodeIds: refNodes.map((n) => n.id),
+          truncated: true,
+          charCount: compactInline.length,
+        };
+      }
+      const clamped = truncateWithEllipsis(compactInline, maxChars).text;
+      const survivingRefIds = refNodes
+        .filter((n) => {
+          const alias = realIdToAlias[n.id] ?? n.id;
+          return clamped.includes(`[${alias}|`);
+        })
+        .map((n) => n.id);
+      return {
+        promptText: clamped,
+        aliasToRealId,
+        realIdToAlias,
+        tier1NodeIds: survivingRefIds,
+        truncated: true,
+        charCount: clamped.length,
+      };
     }
   }
 
-  // Prioritize edges connected to focus/Tier 1 nodes first
-  const prioritizedEdges = [...activeEdges].sort((a, b) => {
-    const aFocus = tier1Set.has(a.sourceNodeId) || tier1Set.has(a.targetNodeId) ? 0 : 1;
-    const bFocus = tier1Set.has(b.sourceNodeId) || tier1Set.has(b.targetNodeId) ? 0 : 1;
-    return aFocus - bFocus || compareByCreatedAtAndId(a, b);
-  });
+  const chosenTier1Lines: string[] = [...refLines];
+  const writtenTier1NodeIds: string[] = refNodes.map((n) => n.id);
+  let writtenNonRefTier1Count = 0;
 
+  for (const node of orderedNonRefTier1Nodes) {
+    const alias = realIdToAlias[node.id] ?? node.id;
+    let line = formatTier1Node(node, alias, false, 0, false, 32).text;
+    let trial = assembleSections(
+      [...chosenTier1Lines, line],
+      [],
+      [],
+      totalNonRefNodes - (writtenNonRefTier1Count + 1),
+      prioritizedEdges.length,
+    );
+    if (trial.length > maxChars && node.id === selectedId) {
+      line = formatTier1Node(node, alias, false, 0, false, 12).text;
+      trial = assembleSections(
+        [...chosenTier1Lines, line],
+        [],
+        [],
+        totalNonRefNodes - (writtenNonRefTier1Count + 1),
+        prioritizedEdges.length,
+      );
+    }
+    if (trial.length <= maxChars) {
+      chosenTier1Lines.push(line);
+      writtenTier1NodeIds.push(node.id);
+      writtenNonRefTier1Count += 1;
+    } else {
+      // Preserve strict priority order: never let a lower-priority neighbor jump ahead.
+      break;
+    }
+  }
+
+  const droppedNonRefTier1Count = orderedNonRefTier1Nodes.length - writtenNonRefTier1Count;
   const chosenTier2Lines: string[] = [];
   const chosenEdgeItems: string[] = [];
 
-  // Interleave budget: reserve up to 35% of remaining budget for edges and rest for Tier 2 titles
+  // Interleave budget: reserve up to 40% of remaining budget for edges and rest for Tier 2 titles
   const baseWithOmitted = assembleSections(
     chosenTier1Lines,
     [],
     [],
-    tier2Nodes.length,
+    droppedNonRefTier1Count + tier2Nodes.length,
     prioritizedEdges.length,
   );
   const remainingBudget = Math.max(0, maxChars - baseWithOmitted.length);
@@ -538,7 +670,7 @@ export function serializeWorkspaceGraphForAi(
       chosenTier1Lines,
       chosenTier2Lines,
       [...chosenEdgeItems, formatted],
-      tier2Nodes.length - chosenTier2Lines.length,
+      droppedNonRefTier1Count + (tier2Nodes.length - chosenTier2Lines.length),
       prioritizedEdges.length - (chosenEdgeItems.length + 1),
     );
     if (trial.length <= maxChars) {
@@ -560,7 +692,7 @@ export function serializeWorkspaceGraphForAi(
       chosenTier1Lines,
       [...chosenTier2Lines, line],
       chosenEdgeItems,
-      tier2Nodes.length - (chosenTier2Lines.length + 1),
+      droppedNonRefTier1Count + (tier2Nodes.length - (chosenTier2Lines.length + 1)),
       prioritizedEdges.length - chosenEdgeItems.length,
     );
     if (trial.length <= maxChars) {
@@ -584,7 +716,7 @@ export function serializeWorkspaceGraphForAi(
       chosenTier1Lines,
       chosenTier2Lines,
       [...chosenEdgeItems, formatted],
-      tier2Nodes.length - chosenTier2Lines.length,
+      droppedNonRefTier1Count + (tier2Nodes.length - chosenTier2Lines.length),
       prioritizedEdges.length - (chosenEdgeItems.length + 1),
     );
     if (trial.length <= maxChars) {
@@ -598,20 +730,25 @@ export function serializeWorkspaceGraphForAi(
     chosenTier1Lines,
     chosenTier2Lines,
     chosenEdgeItems,
-    tier2Nodes.length - chosenTier2Lines.length,
+    droppedNonRefTier1Count + (tier2Nodes.length - chosenTier2Lines.length),
     prioritizedEdges.length - chosenEdgeItems.length,
   );
 
   // Absolute hard safety clamp for pathological tiny `maxChars` values
+  let finalTier1NodeIds = writtenTier1NodeIds;
   if (finalText.length > maxChars) {
     finalText = truncateWithEllipsis(finalText, maxChars).text;
+    finalTier1NodeIds = writtenTier1NodeIds.filter((id) => {
+      const alias = realIdToAlias[id] ?? id;
+      return finalText.includes(`[${alias}|`);
+    });
   }
 
   return {
     promptText: finalText,
     aliasToRealId,
     realIdToAlias,
-    tier1NodeIds,
+    tier1NodeIds: finalTier1NodeIds,
     truncated: true,
     charCount: finalText.length,
   };

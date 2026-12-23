@@ -1,10 +1,14 @@
+import { fitTableDataToByteCap } from "../graph/tableClamp.js";
 import {
   AI_META_BOUNDS,
   isTableData,
+  type TableColumn,
   type TableData,
+  type TableRow,
   type TimelinePriority,
   type TimelineTaskStatus,
 } from "../schema/domain.js";
+import { isValidTableJson } from "../sync/protocol.js";
 import type { ContextMessage } from "./adapter.js";
 
 export const BRAINSTORM_CHAT_MARKER = "<!--CHAT-->";
@@ -18,6 +22,8 @@ export const MAX_OPS_PER_TURN = 24;
 export const MAX_CREATED_PER_TURN = 12;
 export const MAX_CREATED_NODES_PER_TURN = MAX_CREATED_PER_TURN;
 export const MAX_EDGE_LABEL_CHARS = 24;
+export const MAX_TIMELINE_ITEMS_PER_OP = 50;
+export const MAX_TIMELINE_ITEM_TITLE_CHARS = 200;
 
 export type GraphOpNodeKind = "note" | "table" | "timeline_task";
 
@@ -80,6 +86,7 @@ export const BRAINSTORM_SYSTEM_PROMPT = [
   "Use short node aliases (N1..Nk) from <canvas_state> for existing nodes, and tempId (e.g. t1, t2) to reference nodes created earlier in the same turn.",
   "Supported ops (max 24 ops and max 12 create_node per turn):",
   '- {"op":"create_node","tempId":"t1","kind":"note|table|timeline_task","title":"...","content":"...","keyPoints":["..."],"isRoot":false,"parentId":"N1|t1|null","edgeLabel":"...","table":{...},"timelineItems":[{"title":"...","status":"todo|doing|done","priority":"low|medium|high"}]}',
+  '  TableData example: {"columns":[{"id":"col-1","label":"方案"},{"id":"col-2","label":"延迟"}],"rows":[{"id":"row-1","cells":{"col-1":"Redis","col-2":"1ms"}}]}',
   '- {"op":"update_node","nodeId":"N1","mode":"replace|append","title":"...","content":"...","keyPoints":["..."],"table":{...}}',
   '- {"op":"delete_node","nodeId":"N1","cascade":false}',
   '- {"op":"reparent_node","nodeId":"N2","newParentId":"N1|null","edgeLabel":"..."}',
@@ -108,18 +115,26 @@ export interface BuildBrainstormPromptOptions {
   readonly maxHistoryTurns?: number;
 }
 
-function escapePromptXmlClosingTags(text: string): string {
+function escapePromptXmlTags(text: string): string {
   return text.replace(
-    /<\/(canvas_state|user_message)(\s*)>/gi,
-    (_match, tag: string, ws: string) => `&lt;/${tag}${ws}&gt;`,
+    /<(\/?)(canvas_state|user_message)(\s*)>/gi,
+    (_match, slash: string, tag: string, ws: string) => `&lt;${slash}${tag}${ws}&gt;`,
   );
+}
+
+function finiteBoundedInt(value: number | undefined, fallback: number, min = 0): number {
+  if (value === undefined || !Number.isFinite(value)) {
+    return fallback;
+  }
+  return Math.max(min, Math.floor(value));
 }
 
 /**
  * Builds Prompt-Caching-friendly Brainstorm messages:
  * 1. `system`: 100% static `BRAINSTORM_SYSTEM_PROMPT`.
  * 2. `history[0..N-1]`: byte-stable historical user/assistant turns (`cleanChatText` + concise
- *    `[画布变更: ...]` tag on assistant turns when present).
+ *    `[画布变更: ...]` tag on assistant turns when present), with any leading `assistant` turns
+ *    dropped after slicing so providers like Anthropic never see an initial assistant turn.
  * 3. Final `user` message: `<canvas_state>...</canvas_state>\n\n<user_message>...</user_message>`.
  *    Dynamic canvas state ONLY lives in the trailing user turn so system + history prefix stays byte-stable.
  */
@@ -133,10 +148,11 @@ export function buildBrainstormPromptMessages(
     },
   ];
 
-  const maxHistory = Math.max(0, Math.floor(options.maxHistoryTurns ?? 20));
+  const maxHistory = finiteBoundedInt(options.maxHistoryTurns, 20, 0);
   const history = options.history ?? [];
   const slicedHistory = maxHistory > 0 ? history.slice(-maxHistory) : [];
 
+  const historyMessages: ContextMessage[] = [];
   for (const turn of slicedHistory) {
     const cleanText = turn.content.trim();
     if (turn.role === "assistant") {
@@ -148,15 +164,26 @@ export function buildBrainstormPromptMessages(
             : `[画布变更: ${summary}]`
           : cleanText;
       if (combined.length > 0) {
-        messages.push({ role: "assistant", content: combined });
+        historyMessages.push({ role: "assistant", content: combined });
       }
     } else if (cleanText.length > 0) {
-      messages.push({ role: "user", content: cleanText });
+      historyMessages.push({ role: "user", content: cleanText });
     }
   }
 
-  const safeCanvasState = escapePromptXmlClosingTags(options.canvasStatePrompt.trim());
-  const safeUserMessage = escapePromptXmlClosingTags(options.userMessage.trim());
+  let startIdx = 0;
+  while (startIdx < historyMessages.length && historyMessages[startIdx]?.role === "assistant") {
+    startIdx += 1;
+  }
+  for (let i = startIdx; i < historyMessages.length; i += 1) {
+    const msg = historyMessages[i];
+    if (msg) {
+      messages.push(msg);
+    }
+  }
+
+  const safeCanvasState = escapePromptXmlTags(options.canvasStatePrompt.trim());
+  const safeUserMessage = escapePromptXmlTags(options.userMessage.trim());
   messages.push({
     role: "user",
     content: `<canvas_state>\n${safeCanvasState}\n</canvas_state>\n\n<user_message>\n${safeUserMessage}\n</user_message>`,
@@ -278,6 +305,63 @@ function normalizeKeyPoints(raw: unknown): string[] | null {
   return out;
 }
 
+/**
+ * Normalizes and validates an AI-supplied `TableData` payload:
+ * 1. Rejects non-TableData or 0-column tables.
+ * 2. Deterministically remaps column IDs to `col-1..col-k` (and remaps row cell keys) so
+ *    LLM-invented IDs such as `"token"` or `"secret"` never trigger secret-key detectors.
+ * 3. Fits oversized tables to the 256 KiB UTF-8 JSON cap via `fitTableDataToByteCap` and
+ *    verifies `isTableData(result) && isValidTableJson(JSON.stringify(result))`.
+ */
+export function sanitizeAiTableData(raw: unknown): TableData | null {
+  if (!isTableData(raw) || raw.columns.length === 0) {
+    return null;
+  }
+
+  const colIdMap = new Map<string, string>();
+  const normalizedColumns: TableColumn[] = raw.columns.map((col, idx) => {
+    const nextId = `col-${idx + 1}`;
+    colIdMap.set(col.id, nextId);
+    return {
+      ...col,
+      id: nextId,
+    };
+  });
+
+  const normalizedRows: TableRow[] = raw.rows.map((row) => {
+    const nextCells: Record<string, string> = {};
+    for (const [oldColId, cellVal] of Object.entries(row.cells)) {
+      const mappedId = colIdMap.get(oldColId);
+      if (mappedId !== undefined) {
+        nextCells[mappedId] = cellVal;
+      }
+    }
+    return {
+      id: row.id,
+      cells: nextCells,
+    };
+  });
+
+  const normalizedTable: TableData = {
+    columns: normalizedColumns,
+    rows: normalizedRows,
+    ...(raw.caption !== undefined ? { caption: raw.caption } : {}),
+  };
+
+  const fitted = fitTableDataToByteCap(normalizedTable);
+  if (!fitted || fitted.columns.length === 0 || !isTableData(fitted)) {
+    return null;
+  }
+  try {
+    if (!isValidTableJson(JSON.stringify(fitted))) {
+      return null;
+    }
+  } catch {
+    return null;
+  }
+  return fitted;
+}
+
 function normalizeTimelineItems(raw: unknown): CreateNodeTimelineItemInput[] | null {
   if (!Array.isArray(raw)) {
     return null;
@@ -299,11 +383,13 @@ function normalizeTimelineItems(raw: unknown): CreateNodeTimelineItemInput[] | n
     ) {
       return null;
     }
-    out.push({
-      title: item.title.trim(),
-      ...(item.status !== undefined ? { status: item.status as TimelineTaskStatus } : {}),
-      ...(item.priority !== undefined ? { priority: item.priority as TimelinePriority } : {}),
-    });
+    if (out.length < MAX_TIMELINE_ITEMS_PER_OP) {
+      out.push({
+        title: sliceUtf16Safe(item.title.trim(), MAX_TIMELINE_ITEM_TITLE_CHARS),
+        ...(item.status !== undefined ? { status: item.status as TimelineTaskStatus } : {}),
+        ...(item.priority !== undefined ? { priority: item.priority as TimelinePriority } : {}),
+      });
+    }
   }
   return out;
 }
@@ -350,8 +436,17 @@ export function validateAndNormalizeGraphOp(
       if (raw.edgeLabel !== undefined && typeof raw.edgeLabel !== "string") {
         return { ok: false, detail: "create_node 'edgeLabel' must be string" };
       }
-      if (raw.table !== undefined && !isTableData(raw.table)) {
-        return { ok: false, detail: "create_node 'table' failed TableData schema validation" };
+      let sanitizedTable: TableData | undefined;
+      if (raw.table !== undefined) {
+        const fitted = sanitizeAiTableData(raw.table);
+        if (fitted === null) {
+          return {
+            ok: false,
+            detail:
+              "create_node 'table' failed TableData schema, non-empty columns, or 256 KiB byte-cap validation",
+          };
+        }
+        sanitizedTable = fitted;
       }
       let timelineItems: CreateNodeTimelineItemInput[] | undefined;
       if (raw.timelineItems !== undefined) {
@@ -376,7 +471,7 @@ export function validateAndNormalizeGraphOp(
             ? { parentId: raw.parentId === null ? null : raw.parentId.trim() }
             : {}),
           ...(edgeLabel !== undefined ? { edgeLabel } : {}),
-          ...(raw.table !== undefined ? { table: raw.table } : {}),
+          ...(sanitizedTable !== undefined ? { table: sanitizedTable } : {}),
           ...(timelineItems !== undefined ? { timelineItems } : {}),
         },
       };
@@ -389,8 +484,11 @@ export function validateAndNormalizeGraphOp(
       if (raw.mode !== undefined && raw.mode !== "replace" && raw.mode !== "append") {
         return { ok: false, detail: "update_node 'mode' must be 'replace' or 'append'" };
       }
-      if (raw.title !== undefined && typeof raw.title !== "string") {
-        return { ok: false, detail: "update_node 'title' must be string" };
+      if (raw.title !== undefined && !isNonEmptyString(raw.title)) {
+        return {
+          ok: false,
+          detail: "update_node 'title' must be a non-empty string when provided",
+        };
       }
       if (raw.content !== undefined && typeof raw.content !== "string") {
         return { ok: false, detail: "update_node 'content' must be string" };
@@ -403,14 +501,23 @@ export function validateAndNormalizeGraphOp(
         }
         keyPoints = normalized;
       }
-      if (raw.table !== undefined && !isTableData(raw.table)) {
-        return { ok: false, detail: "update_node 'table' failed TableData schema validation" };
+      let sanitizedTable: TableData | undefined;
+      if (raw.table !== undefined) {
+        const fitted = sanitizeAiTableData(raw.table);
+        if (fitted === null) {
+          return {
+            ok: false,
+            detail:
+              "update_node 'table' failed TableData schema, non-empty columns, or 256 KiB byte-cap validation",
+          };
+        }
+        sanitizedTable = fitted;
       }
       if (
         raw.title === undefined &&
         raw.content === undefined &&
         keyPoints === undefined &&
-        raw.table === undefined
+        sanitizedTable === undefined
       ) {
         return {
           ok: false,
@@ -423,10 +530,10 @@ export function validateAndNormalizeGraphOp(
           op: "update_node",
           nodeId: raw.nodeId.trim(),
           ...(raw.mode !== undefined ? { mode: raw.mode } : {}),
-          ...(raw.title !== undefined ? { title: raw.title } : {}),
+          ...(raw.title !== undefined ? { title: raw.title.trim() } : {}),
           ...(raw.content !== undefined ? { content: raw.content } : {}),
           ...(keyPoints !== undefined ? { keyPoints } : {}),
-          ...(raw.table !== undefined ? { table: raw.table } : {}),
+          ...(sanitizedTable !== undefined ? { table: sanitizedTable } : {}),
         },
       };
     }
@@ -569,6 +676,108 @@ export function validateAndNormalizeGraphOp(
   }
 }
 
+function isWhitespaceCharCode(code: number): boolean {
+  return (
+    code === 32 || // ' '
+    code === 9 || // '\t'
+    code === 10 || // '\n'
+    code === 13 || // '\r'
+    code === 11 || // '\v'
+    code === 12 || // '\f'
+    code === 0xa0 || // NBSP
+    code === 0xfeff // BOM
+  );
+}
+
+/** Linear O(N) removal of trailing ``` or ~~~ fence delimiters + preceding whitespace. */
+function stripTrailingFence(text: string): string {
+  const len = text.length;
+  if (len < 3) {
+    return text;
+  }
+  const lastCode = text.charCodeAt(len - 1);
+  if (lastCode !== 96 /* '`' */ && lastCode !== 126 /* '~' */) {
+    return text;
+  }
+  let end = len;
+  while (end > 0 && text.charCodeAt(end - 1) === lastCode) {
+    end -= 1;
+  }
+  if (len - end < 3) {
+    return text;
+  }
+  while (end > 0 && isWhitespaceCharCode(text.charCodeAt(end - 1))) {
+    end -= 1;
+  }
+  return text.slice(0, end);
+}
+
+/** Linear O(N) removal of trailing commas and trailing whitespace. */
+function stripTrailingCommasAndWhitespace(text: string): string {
+  let end = text.length;
+  while (end > 0 && isWhitespaceCharCode(text.charCodeAt(end - 1))) {
+    end -= 1;
+  }
+  let commaEnd = end;
+  while (commaEnd > 0 && text.charCodeAt(commaEnd - 1) === 44 /* ',' */) {
+    commaEnd -= 1;
+  }
+  if (commaEnd < end) {
+    end = commaEnd;
+    while (end > 0 && isWhitespaceCharCode(text.charCodeAt(end - 1))) {
+      end -= 1;
+    }
+  }
+  return end === text.length ? text : text.slice(0, end);
+}
+
+/** Linear O(N) removal of trailing `\n` characters. */
+function stripTrailingNewlines(text: string): string {
+  let end = text.length;
+  while (end > 0 && text.charCodeAt(end - 1) === 10 /* '\n' */) {
+    end -= 1;
+  }
+  return end === text.length ? text : text.slice(0, end);
+}
+
+/**
+ * Quote/escape-aware scanner for `<!--END_OPS-->` so a JSON string field containing
+ * `"<!--END_OPS-->"` literally never prematurely terminates op parsing.
+ */
+function findEndOpsMarkerOutsideStrings(buffer: string): number {
+  let inString = false;
+  let escaped = false;
+  for (let i = 0; i < buffer.length; i += 1) {
+    const ch = buffer[i];
+    if (ch === undefined) {
+      break;
+    }
+    if (inString) {
+      if (escaped) {
+        escaped = false;
+      } else if (ch === "\\") {
+        escaped = true;
+      } else if (ch === '"') {
+        inString = false;
+      } else if (ch === "\n") {
+        // Raw newlines cannot appear inside valid JSON strings; reset so an unclosed quote
+        // on one malformed line never swallows the real <!--END_OPS--> marker on a later line.
+        inString = false;
+        escaped = false;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+      continue;
+    }
+    if (ch === "<" && buffer.startsWith(BRAINSTORM_END_OPS_MARKER, i)) {
+      return i;
+    }
+  }
+  return -1;
+}
+
 /**
  * Cleans common LLM formatting artifacts from an NDJSON line:
  * - markdown code fences (```json, ```jsonl, ```, ~~~)
@@ -586,10 +795,7 @@ function stripDirtyLineDecorations(rawLine: string): string {
     return "";
   }
   // Inline fence prefix/suffix glued to JSON
-  line = line
-    .replace(/^(?:`{3,}|~{3,})(?:jsonl|json)?\s*/i, "")
-    .replace(/\s*(?:`{3,}|~{3,})$/, "")
-    .trim();
+  line = stripTrailingFence(line.replace(/^(?:`{3,}|~{3,})(?:jsonl|json)?\s*/i, "")).trim();
   // Pure JSON array wrapper lines
   if (line === "[" || line === "]" || line === "],") {
     return "";
@@ -605,7 +811,7 @@ function stripDirtyLineDecorations(rawLine: string): string {
     line = line.slice(0, -1).trimEnd();
   }
   // Trailing comma(s)
-  line = line.replace(/,+\s*$/, "").trim();
+  line = stripTrailingCommasAndWhitespace(line).trim();
   return line;
 }
 
@@ -677,11 +883,11 @@ function splitJsonObjectsFromLine(cleaned: string): {
 function tryRepairTrailingBraces(
   rawFragment: string,
 ): { parsed: unknown; repaired: boolean } | null {
-  const base = rawFragment.trim().replace(/,+\s*$/, "");
+  const base = stripTrailingCommasAndWhitespace(rawFragment.trim());
   if (!base.startsWith("{")) {
     return null;
   }
-  for (const suffix of ["}", "}}"]) {
+  for (const suffix of ["}", "}}", "]}", "}]}"]) {
     try {
       const parsed: unknown = JSON.parse(`${base}${suffix}`);
       return { parsed, repaired: true };
@@ -699,22 +905,18 @@ function tryRepairTrailingBraces(
 export function createBrainstormStreamParser(
   options: BrainstormStreamParserOptions = {},
 ): BrainstormStreamParser {
-  const maxOpsPerTurn = Math.max(0, Math.floor(options.maxOpsPerTurn ?? MAX_OPS_PER_TURN));
-  const maxCreatedPerTurn = Math.max(
-    0,
-    Math.floor(options.maxCreatedPerTurn ?? MAX_CREATED_PER_TURN),
-  );
-  const maxEdgeLabelChars = Math.max(
-    1,
-    Math.floor(options.maxEdgeLabelChars ?? MAX_EDGE_LABEL_CHARS),
-  );
-  const detectMaxChars = Math.max(
+  const maxOpsPerTurn = finiteBoundedInt(options.maxOpsPerTurn, MAX_OPS_PER_TURN, 0);
+  const maxCreatedPerTurn = finiteBoundedInt(options.maxCreatedPerTurn, MAX_CREATED_PER_TURN, 0);
+  const maxEdgeLabelChars = finiteBoundedInt(options.maxEdgeLabelChars, MAX_EDGE_LABEL_CHARS, 1);
+  const detectMaxChars = finiteBoundedInt(
+    options.detectMaxChars,
+    BRAINSTORM_DETECT_MAX_CHARS,
     BRAINSTORM_OPS_MARKER.length,
-    Math.floor(options.detectMaxChars ?? BRAINSTORM_DETECT_MAX_CHARS),
   );
-  const chatTailHoldChars = Math.max(
+  const chatTailHoldChars = finiteBoundedInt(
+    options.chatTailHoldChars,
+    BRAINSTORM_CHAT_TAIL_HOLD_CHARS,
     BRAINSTORM_OPS_MARKER.length,
-    Math.floor(options.chatTailHoldChars ?? BRAINSTORM_CHAT_TAIL_HOLD_CHARS),
   );
 
   let phase: BrainstormParserPhase = "detecting";
@@ -724,6 +926,7 @@ export function createBrainstormStreamParser(
   let chatPending = "";
   let chatText = "";
   let opsBuffer = "";
+  let deferredUnclosedTail: string | null = null;
   const ops: GraphOp[] = [];
   let createdCount = 0;
   const skippedOps: BrainstormParserDiagnostic[] = [];
@@ -784,11 +987,37 @@ export function createBrainstormStreamParser(
     turnNewOps.push(validated.op);
   };
 
-  const processOpsLine = (rawLine: string, allowBraceRepair: boolean): void => {
+  const settleDeferredUnclosedTail = (allowRepair: boolean): void => {
+    if (deferredUnclosedTail === null) {
+      return;
+    }
+    const tail = deferredUnclosedTail;
+    deferredUnclosedTail = null;
+    if (allowRepair) {
+      const repaired = tryRepairTrailingBraces(tail);
+      if (repaired) {
+        acceptParsedCandidate(repaired.parsed, tail, true);
+        return;
+      }
+    }
+    recordSkipped({
+      reason: "malformed_json",
+      rawLine: tail,
+    });
+  };
+
+  const processOpsLine = (
+    rawLine: string,
+    allowBraceRepair: boolean,
+    deferUnclosed = false,
+  ): void => {
     const cleaned = stripDirtyLineDecorations(rawLine);
     if (cleaned.length === 0) {
       return;
     }
+
+    // Any subsequent non-empty op line proves the previously deferred tail was NOT the final line.
+    settleDeferredUnclosedTail(false);
 
     const { objects, unclosedTail } = splitJsonObjectsFromLine(cleaned);
     for (const candidate of objects) {
@@ -817,6 +1046,9 @@ export function createBrainstormStreamParser(
           acceptParsedCandidate(repaired.parsed, unclosedTail, true);
           return;
         }
+      } else if (deferUnclosed) {
+        deferredUnclosedTail = unclosedTail;
+        return;
       }
       recordSkipped({
         reason: "malformed_json",
@@ -830,16 +1062,27 @@ export function createBrainstormStreamParser(
       return;
     }
 
-    // Check for inline or full-line <!--END_OPS--> marker at any position.
-    const endMarkerIdx = opsBuffer.indexOf(BRAINSTORM_END_OPS_MARKER);
+    // Check for inline or full-line <!--END_OPS--> marker outside JSON strings.
+    const endMarkerIdx = findEndOpsMarkerOutsideStrings(opsBuffer);
     if (endMarkerIdx !== -1) {
       const beforeEnd = opsBuffer.slice(0, endMarkerIdx);
       opsBuffer = "";
       const lines = beforeEnd.split("\n");
-      for (let i = 0; i < lines.length; i += 1) {
-        const line = lines[i] ?? "";
-        const isLast = i === lines.length - 1;
-        processOpsLine(line, isLast);
+      let lastNonEmptyIdx = -1;
+      for (let i = lines.length - 1; i >= 0; i -= 1) {
+        if (stripDirtyLineDecorations(lines[i] ?? "").length > 0) {
+          lastNonEmptyIdx = i;
+          break;
+        }
+      }
+      if (lastNonEmptyIdx === -1) {
+        // <!--END_OPS--> arrived on its own line immediately after an earlier buffered op line.
+        settleDeferredUnclosedTail(true);
+      } else {
+        for (let i = 0; i < lines.length; i += 1) {
+          const line = lines[i] ?? "";
+          processOpsLine(line, i === lastNonEmptyIdx, false);
+        }
       }
       phase = "done";
       return;
@@ -849,15 +1092,17 @@ export function createBrainstormStreamParser(
     while (newlineIdx !== -1) {
       const line = opsBuffer.slice(0, newlineIdx);
       opsBuffer = opsBuffer.slice(newlineIdx + 1);
-      processOpsLine(line, false);
+      processOpsLine(line, false, true);
       newlineIdx = opsBuffer.indexOf("\n");
     }
 
     if (isFlush) {
       const remaining = opsBuffer;
       opsBuffer = "";
-      if (remaining.trim().length > 0) {
-        processOpsLine(remaining, true);
+      if (stripDirtyLineDecorations(remaining).length > 0) {
+        processOpsLine(remaining, true, false);
+      } else {
+        settleDeferredUnclosedTail(true);
       }
       phase = "done";
     }
@@ -886,7 +1131,7 @@ export function createBrainstormStreamParser(
 
     const opsMarkerIdx = chatPending.indexOf(BRAINSTORM_OPS_MARKER);
     if (opsMarkerIdx !== -1) {
-      const beforeMarker = chatPending.slice(0, opsMarkerIdx).replace(/\n+$/, "");
+      const beforeMarker = stripTrailingNewlines(chatPending.slice(0, opsMarkerIdx));
       emitChat(beforeMarker);
       let afterMarker = chatPending.slice(opsMarkerIdx + BRAINSTORM_OPS_MARKER.length);
       if (afterMarker.startsWith("\n")) {
@@ -910,8 +1155,11 @@ export function createBrainstormStreamParser(
 
     if (chatPending.length > chatTailHoldChars) {
       const emitLen = chatPending.length - chatTailHoldChars;
-      emitChat(chatPending.slice(0, emitLen));
-      chatPending = chatPending.slice(emitLen);
+      const toEmit = sliceUtf16Safe(chatPending, emitLen);
+      if (toEmit.length > 0) {
+        emitChat(toEmit);
+        chatPending = chatPending.slice(toEmit.length);
+      }
     }
   };
 
@@ -947,7 +1195,7 @@ export function createBrainstormStreamParser(
       BRAINSTORM_CHAT_MARKER.startsWith(trimmed) ||
       BRAINSTORM_OPS_MARKER.startsWith(trimmed);
 
-    if (!couldBeMarker || detectBuf.length >= detectMaxChars || isFlush) {
+    if (!couldBeMarker || trimmed.length >= detectMaxChars || isFlush) {
       const fullBuf = detectBuf;
       detectBuf = "";
       phase = "in_chat";

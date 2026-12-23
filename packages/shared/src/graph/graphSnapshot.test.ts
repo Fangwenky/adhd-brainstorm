@@ -272,4 +272,147 @@ describe("Budgeted short-alias canvas snapshot serializer", () => {
     expect(tightSnap.promptText).toContain("[N42|note|@ref]");
     expect(tightSnap.promptText).toContain("[N99|note|@ref]");
   });
+
+  it("[v0.6 R2 P1-10/P2-5/P2-6] enforces Stage 4 priority (ref > selected > neighbor), narrow @ref preservation, accurate omission & tier1NodeIds, NaN guard, empty truncation, and clean edge footer", () => {
+    // 1. Empty workspace truncated under tiny maxChars returns truncated: true
+    const emptyTruncated = serializeWorkspaceGraphForAi([], [], { maxChars: 5 });
+    expect(emptyTruncated.truncated).toBe(true);
+    expect(emptyTruncated.promptText.length).toBeLessThanOrEqual(5);
+
+    const emptyUntruncated = serializeWorkspaceGraphForAi([], [], { maxChars: 100 });
+    expect(emptyUntruncated.truncated).toBe(false);
+
+    // 2. Build a graph with 1 @ref, 1 selectedNode (created later), 4 1-hop neighbors, and 2 tier2 nodes
+    const nNeighbor1 = createNoteNode({
+      id: "n-nbr-1",
+      workspaceId: "ws-1",
+      title: "First Neighbor With Very Long Title For Stage 4",
+      content: "Body ".repeat(80),
+      createdAt: 1_000,
+      updatedAt: 1_000,
+    });
+    const nNeighbor2 = createNoteNode({
+      id: "n-nbr-2",
+      workspaceId: "ws-1",
+      title: "Second Neighbor With Very Long Title For Stage 4",
+      content: "Body ".repeat(80),
+      createdAt: 1_100,
+      updatedAt: 1_100,
+    });
+    const nSelected = createNoteNode({
+      id: "n-selected",
+      workspaceId: "ws-1",
+      title: "Selected Focus Card",
+      content: "Selected body ".repeat(80),
+      createdAt: 1_200,
+      updatedAt: 1_200,
+    });
+    const nRefA = createNoteNode({
+      id: "n-ref-a",
+      workspaceId: "ws-1",
+      title: "Referenced Alpha Card",
+      content: "Ref A body ".repeat(80),
+      createdAt: 1_300,
+      updatedAt: 1_300,
+    });
+    const nRefB = createNoteNode({
+      id: "n-ref-b",
+      workspaceId: "ws-1",
+      title: "Referenced Beta Card",
+      content: "Ref B body ".repeat(80),
+      createdAt: 1_400,
+      updatedAt: 1_400,
+    });
+    const nTier2 = createNoteNode({
+      id: "n-t2",
+      workspaceId: "ws-1",
+      title: "Distant Node",
+      content: "Far ".repeat(80),
+      createdAt: 1_500,
+      updatedAt: 1_500,
+    });
+
+    const edges: CanvasEdge[] = [
+      createCanvasEdge({
+        id: "e1",
+        workspaceId: "ws-1",
+        sourceNodeId: "n-selected",
+        targetNodeId: "n-nbr-1",
+        kind: "branch",
+        createdAt: 1_200,
+        updatedAt: 1_200,
+      }),
+      createCanvasEdge({
+        id: "e2",
+        workspaceId: "ws-1",
+        sourceNodeId: "n-selected",
+        targetNodeId: "n-nbr-2",
+        kind: "branch",
+        createdAt: 1_201,
+        updatedAt: 1_201,
+      }),
+    ];
+
+    const allNodes = [nNeighbor1, nNeighbor2, nSelected, nRefA, nRefB, nTier2];
+
+    // Budget sized so refA, refB, and selected fit, while neighbors & tier2 are omitted:
+    // Priority MUST pick selected (N3) ahead of earlier-created neighbors (N1, N2)!
+    const prioritySnap = serializeWorkspaceGraphForAi(allNodes, edges, {
+      maxChars: 210,
+      referencedNodeIds: ["n-ref-a", "n-ref-b"],
+      selectedNodeId: "n-selected",
+    });
+    expect(prioritySnap.promptText.length).toBeLessThanOrEqual(210);
+    expect(prioritySnap.promptText).toContain("[N4|");
+    expect(prioritySnap.promptText).toContain("[N5|");
+    expect(prioritySnap.promptText).toContain("[N3|");
+    // tier1NodeIds contains ONLY node IDs actually written into promptText!
+    expect(prioritySnap.tier1NodeIds).toContain("n-ref-a");
+    expect(prioritySnap.tier1NodeIds).toContain("n-ref-b");
+    expect(prioritySnap.tier1NodeIds).toContain("n-selected");
+    for (const writtenId of prioritySnap.tier1NodeIds) {
+      const alias = prioritySnap.realIdToAlias[writtenId] ?? "";
+      expect(prioritySnap.promptText).toContain(`[${alias}|`);
+    }
+    // Dropped non-ref Tier 1 neighbors are accurately counted in the omitted-node count!
+    const droppedNonRefTier1 =
+      2 - prioritySnap.tier1NodeIds.filter((id) => id.startsWith("n-nbr-")).length;
+    const tier2Written = prioritySnap.promptText.includes("[N6]") ? 1 : 0;
+    const expectedOmitted = droppedNonRefTier1 + (1 - tier2Written);
+    expect(droppedNonRefTier1).toBe(2);
+    expect(prioritySnap.promptText).toContain(`+${expectedOmitted} more nodes omitted`);
+
+    // Tighter budget where 0 edges fit: # Edges must NOT prepend a leading ", " and omitted count = 3
+    const zeroEdgeSnap = serializeWorkspaceGraphForAi(allNodes, edges, {
+      maxChars: 155,
+      referencedNodeIds: ["n-ref-a", "n-ref-b"],
+      selectedNodeId: "n-selected",
+    });
+    expect(zeroEdgeSnap.promptText.length).toBeLessThanOrEqual(155);
+    expect(zeroEdgeSnap.promptText).toContain("[N4|");
+    expect(zeroEdgeSnap.promptText).toContain("[N5|");
+    expect(zeroEdgeSnap.promptText).not.toContain("# Edges\n, ");
+    if (zeroEdgeSnap.promptText.includes("# Edges\n")) {
+      expect(zeroEdgeSnap.promptText).toContain("# Edges\n... (+2 more)");
+    }
+
+    // Extreme narrow maxChars: ALL [N#|@ref] identifiers preserved!
+    const ultraNarrowSnap = serializeWorkspaceGraphForAi(allNodes, edges, {
+      maxChars: 40,
+      referencedNodeIds: ["n-ref-a", "n-ref-b"],
+      selectedNodeId: "n-selected",
+    });
+    expect(ultraNarrowSnap.promptText.length).toBeLessThanOrEqual(40);
+    expect(ultraNarrowSnap.promptText).toContain("[N4|@ref]");
+    expect(ultraNarrowSnap.promptText).toContain("[N5|@ref]");
+    expect(ultraNarrowSnap.tier1NodeIds).toEqual(["n-ref-a", "n-ref-b"]);
+
+    // NaN / Infinity maxChars falls back safely to default 7_000
+    const nanSnap = serializeWorkspaceGraphForAi(allNodes, edges, {
+      maxChars: Number.NaN,
+      referencedNodeIds: ["n-ref-a"],
+    });
+    expect(nanSnap.promptText.length).toBeLessThanOrEqual(DEFAULT_GRAPH_SNAPSHOT_MAX_CHARS);
+    expect(nanSnap.promptText).toContain("[N4|note|@ref]");
+  });
 });

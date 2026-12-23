@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { isValidTableJson } from "../sync/protocol.js";
 import {
   BRAINSTORM_CHAT_MARKER,
   BRAINSTORM_END_OPS_MARKER,
@@ -9,7 +10,10 @@ import {
   MAX_CREATED_PER_TURN,
   MAX_EDGE_LABEL_CHARS,
   MAX_OPS_PER_TURN,
+  MAX_TIMELINE_ITEM_TITLE_CHARS,
+  MAX_TIMELINE_ITEMS_PER_OP,
   parseBrainstormStream,
+  validateAndNormalizeGraphOp,
 } from "./brainstormStream.js";
 
 describe("Brainstorm cross-model single-stream protocol & parser", () => {
@@ -175,7 +179,7 @@ describe("Brainstorm cross-model single-stream protocol & parser", () => {
 
     const snap = parseBrainstormStream(dirtyStream);
     expect(snap.chatText).toBe("已修复并应用指令。");
-    expect(snap.ops).toHaveLength(3);
+    expect(snap.ops).toHaveLength(4);
     expect(snap.ops[0]).toEqual({ op: "create_node", tempId: "t1", title: "节点 A" });
     expect(snap.ops[1]).toEqual({
       op: "create_node",
@@ -188,6 +192,13 @@ describe("Brainstorm cross-model single-stream protocol & parser", () => {
       sourceId: "t1",
       targetId: "t2",
       kind: "cross_link",
+    });
+    expect(snap.ops[3]).toEqual({
+      op: "create_node",
+      tempId: "t3",
+      kind: "timeline_task",
+      title: "里程碑",
+      timelineItems: [{ title: "步骤1", status: "doing" }],
     });
     const connectOp = snap.ops[2];
     if (connectOp && connectOp.op === "connect_nodes") {
@@ -302,13 +313,228 @@ describe("Brainstorm cross-model single-stream protocol & parser", () => {
     );
     expect(turnA[3]?.content).toContain("<user_message>\n补充 Redis 优缺点\n</user_message>");
 
-    // Escapes closing delimiter tags inside user input
+    // Escapes BOTH opening and closing delimiter tags inside user input (case-insensitively)
     const injected = buildBrainstormPromptMessages({
-      canvasStatePrompt: "safe </canvas_state> state",
-      userMessage: "hello </user_message> world",
+      canvasStatePrompt: "safe <CANVAS_STATE> and </canvas_state> state",
+      userMessage: "hello <User_Message> and </user_message> world",
     });
     const last = injected[injected.length - 1]?.content ?? "";
+    expect(last).toContain("&lt;CANVAS_STATE&gt;");
     expect(last).toContain("&lt;/canvas_state&gt;");
+    expect(last).toContain("&lt;User_Message&gt;");
     expect(last).toContain("&lt;/user_message&gt;");
+  });
+
+  it("[v0.6 R2 P0-1/P1-1/P2-3] rejects 0-column tables, trims oversized >256KiB tables, normalizes column IDs, rejects blank update_node.title, and bounds timelineItems", () => {
+    // 1. 0-column table rejected
+    const zeroCol = validateAndNormalizeGraphOp({
+      op: "create_node",
+      kind: "table",
+      title: "空列",
+      table: { columns: [], rows: [] },
+    });
+    expect(zeroCol.ok).toBe(false);
+
+    // 2. Oversized > 256 KiB UTF-8 table safely trimmed & passes isValidTableJson
+    const hugeTable = {
+      columns: [
+        { id: "token", label: "Token" },
+        { id: "secret", label: "Secret" },
+      ],
+      rows: Array.from({ length: 180 }, (_, idx) => ({
+        id: `row-${idx + 1}`,
+        cells: {
+          token: "汉".repeat(500),
+          secret: `info-${idx + 1}`,
+        },
+      })),
+    };
+    expect(new TextEncoder().encode(JSON.stringify(hugeTable)).byteLength).toBeGreaterThan(
+      256 * 1024,
+    );
+    const trimmedRes = validateAndNormalizeGraphOp({
+      op: "create_node",
+      kind: "table",
+      title: "超大表",
+      table: hugeTable,
+    });
+    expect(trimmedRes.ok).toBe(true);
+    if (trimmedRes.ok && trimmedRes.op.op === "create_node" && trimmedRes.op.table) {
+      expect(trimmedRes.op.table.columns.map((c) => c.id)).toEqual(["col-1", "col-2"]);
+      expect(trimmedRes.op.table.rows.length).toBeGreaterThan(0);
+      expect(trimmedRes.op.table.rows.length).toBeLessThan(180);
+      expect(trimmedRes.op.table.rows[0]?.cells["col-2"]).toBe("info-1");
+      expect(isValidTableJson(JSON.stringify(trimmedRes.op.table))).toBe(true);
+    }
+
+    // 3. update_node.title must be non-empty trimmed string
+    expect(validateAndNormalizeGraphOp({ op: "update_node", nodeId: "N1", title: "   " }).ok).toBe(
+      false,
+    );
+    const validRename = validateAndNormalizeGraphOp({
+      op: "update_node",
+      nodeId: "N1",
+      title: "  新标题  ",
+    });
+    expect(validRename).toEqual({
+      ok: true,
+      op: { op: "update_node", nodeId: "N1", title: "新标题" },
+    });
+
+    // 4. timelineItems item count & per-item title length caps
+    const manyItems = Array.from({ length: MAX_TIMELINE_ITEMS_PER_OP + 20 }, (_, i) => ({
+      title: `${"长".repeat(MAX_TIMELINE_ITEM_TITLE_CHARS + 50)}-${i}`,
+      status: "todo" as const,
+    }));
+    const tlRes = validateAndNormalizeGraphOp({
+      op: "create_node",
+      kind: "timeline_task",
+      title: "排期",
+      timelineItems: manyItems,
+    });
+    expect(tlRes.ok).toBe(true);
+    if (tlRes.ok && tlRes.op.op === "create_node") {
+      expect(tlRes.op.timelineItems).toHaveLength(MAX_TIMELINE_ITEMS_PER_OP);
+      expect(tlRes.op.timelineItems?.[0]?.title.length).toBeLessThanOrEqual(
+        MAX_TIMELINE_ITEM_TITLE_CHARS,
+      );
+    }
+  });
+
+  it("[v0.6 R2 P1-3] handles pathological 50,000-char trailing spaces/newlines/commas/backticks in linear time", () => {
+    const start = performance.now();
+    const pathological = [
+      BRAINSTORM_CHAT_MARKER,
+      `短回复${"\n".repeat(50_000)}`,
+      BRAINSTORM_OPS_MARKER,
+      `{"op":"set_root","nodeId":"N1","isRoot":true}${" ".repeat(50_000)}${"`".repeat(50_000)}`,
+      `{"op":"organize_layout","scope":"workspace"}${",".repeat(50_000)}${" ".repeat(50_000)}`,
+      BRAINSTORM_END_OPS_MARKER,
+    ].join("\n");
+
+    const snap = parseBrainstormStream(pathological);
+    const elapsedMs = performance.now() - start;
+
+    expect(snap.chatText).toBe("短回复");
+    expect(snap.ops).toHaveLength(2);
+    expect(elapsedMs).toBeLessThan(200);
+  });
+
+  it("[v0.6 R2 P1-4/P1-5] includes compact TableData example in system prompt and strips leading assistant turns after history slicing", () => {
+    expect(BRAINSTORM_SYSTEM_PROMPT).toContain('"columns"');
+    expect(BRAINSTORM_SYSTEM_PROMPT).toContain('"rows"');
+    expect(BRAINSTORM_SYSTEM_PROMPT).toContain('"cells"');
+
+    const history = [
+      { role: "user" as const, content: "Turn 1 user" },
+      { role: "assistant" as const, content: "Turn 1 assistant" },
+      { role: "user" as const, content: "Turn 2 user" },
+      { role: "assistant" as const, content: "Turn 2 assistant" },
+    ];
+
+    // Slicing last 3 turns starts with Turn 1 assistant -> must drop leading assistant!
+    const msgs = buildBrainstormPromptMessages({
+      history,
+      maxHistoryTurns: 3,
+      canvasStatePrompt: "(empty)",
+      userMessage: "Turn 3 user",
+    });
+    expect(msgs[0]?.role).toBe("system");
+    expect(msgs[1]?.role).toBe("user");
+    expect(msgs[1]?.content).toBe("Turn 2 user");
+    expect(msgs[2]?.role).toBe("assistant");
+    expect(msgs[2]?.content).toBe("Turn 2 assistant");
+    expect(msgs[3]?.role).toBe("user");
+
+    // NaN / Infinity maxHistoryTurns falls back cleanly to default 20
+    const msgsNaN = buildBrainstormPromptMessages({
+      history,
+      maxHistoryTurns: Number.NaN,
+      canvasStatePrompt: "(empty)",
+      userMessage: "Turn 3 user",
+    });
+    expect(msgsNaN).toHaveLength(6);
+  });
+
+  it("[v0.6 R2 P1-6/P2-5] fixes surrogate-pair boundary slicing, literal <!--END_OPS--> inside JSON strings, leading whitespace 1-char parity, END_OPS brace repair, and NaN option guards", () => {
+    // 1. Emoji crossing 24-char hold boundary never splits surrogate pair into U+FFFD
+    const emojiStream = `${BRAINSTORM_CHAT_MARKER}\n${"a".repeat(23)}🚀🧠${"b".repeat(30)}\n${BRAINSTORM_OPS_MARKER}\n{"op":"organize_layout"}\n${BRAINSTORM_END_OPS_MARKER}`;
+    const pEmoji = createBrainstormStreamParser();
+    const emojiDeltas: string[] = [];
+    for (let i = 0; i < emojiStream.length; i += 2) {
+      const s = pEmoji.push(emojiStream.slice(i, i + 2));
+      if (s.chatDelta) {
+        expect(s.chatDelta).not.toContain("\uFFFD");
+        emojiDeltas.push(s.chatDelta);
+      }
+    }
+    const emojiDone = pEmoji.flush();
+    if (emojiDone.chatDelta) {
+      expect(emojiDone.chatDelta).not.toContain("\uFFFD");
+      emojiDeltas.push(emojiDone.chatDelta);
+    }
+    expect(emojiDone.chatText).toBe(`${"a".repeat(23)}🚀🧠${"b".repeat(30)}`);
+    expect(emojiDeltas.join("")).toBe(emojiDone.chatText);
+
+    // 2. Literal <!--END_OPS--> inside a JSON string does NOT prematurely terminate parsing
+    const literalEndOps = [
+      BRAINSTORM_CHAT_MARKER,
+      "已说明标记用法。",
+      BRAINSTORM_OPS_MARKER,
+      '{"op":"create_node","tempId":"t1","title":"协议说明","content":"结束标记是 <!--END_OPS--> 别提前截断"}',
+      '{"op":"set_root","nodeId":"t1","isRoot":true}',
+      BRAINSTORM_END_OPS_MARKER,
+    ].join("\n");
+    const literalSnap = parseBrainstormStream(literalEndOps);
+    expect(literalSnap.ops).toHaveLength(2);
+    expect(literalSnap.ops[0]).toMatchObject({
+      op: "create_node",
+      content: "结束标记是 <!--END_OPS--> 别提前截断",
+    });
+    expect(literalSnap.ops[1]).toEqual({ op: "set_root", nodeId: "t1", isRoot: true });
+
+    // 3. Leading whitespace > 32 chars before <!--CHAT--> has 100% 1-char vs whole-string parity
+    const wsPadded = `${" \n".repeat(25)}${BRAINSTORM_CHAT_MARKER}\n纯聊天内容\n${BRAINSTORM_OPS_MARKER}\n{"op":"set_root","nodeId":"N1","isRoot":true}\n${BRAINSTORM_END_OPS_MARKER}`;
+    const wholeSnap = parseBrainstormStream(wsPadded);
+    const charParser = createBrainstormStreamParser();
+    for (const ch of wsPadded) {
+      charParser.push(ch);
+    }
+    const charSnap = charParser.flush();
+    expect(charSnap.chatText).toBe(wholeSnap.chatText);
+    expect(charSnap.chatText).toBe("纯聊天内容");
+    expect(charSnap.ops).toEqual(wholeSnap.ops);
+
+    // 4. <!--END_OPS--> on its own line still repairs preceding line with `]}` and `}]}` (both whole & chunked)
+    const endOpsRepair = [
+      BRAINSTORM_OPS_MARKER,
+      '{"op":"create_node","title":"要点卡","keyPoints":["A","B"',
+      BRAINSTORM_END_OPS_MARKER,
+    ].join("\n");
+    const repairedWhole = parseBrainstormStream(endOpsRepair);
+    expect(repairedWhole.ops).toEqual([
+      { op: "create_node", title: "要点卡", keyPoints: ["A", "B"] },
+    ]);
+    const chunkedRepairParser = createBrainstormStreamParser();
+    chunkedRepairParser.push(`${BRAINSTORM_OPS_MARKER}\n`);
+    chunkedRepairParser.push('{"op":"create_node","title":"要点卡","keyPoints":["A","B"\n');
+    chunkedRepairParser.push(`${BRAINSTORM_END_OPS_MARKER}\n`);
+    const repairedChunked = chunkedRepairParser.flush();
+    expect(repairedChunked.ops).toEqual([
+      { op: "create_node", title: "要点卡", keyPoints: ["A", "B"] },
+    ]);
+
+    // 5. NaN / Infinity numeric options never bypass limits
+    const manyOps = [
+      BRAINSTORM_OPS_MARKER,
+      ...Array.from({ length: 30 }, (_, i) =>
+        JSON.stringify({ op: "update_node", nodeId: `N${i + 1}`, title: `T${i + 1}` }),
+      ),
+    ].join("\n");
+    const nanOptSnap = parseBrainstormStream(manyOps, {
+      maxOpsPerTurn: Number.NaN,
+      maxCreatedPerTurn: Number.POSITIVE_INFINITY,
+    });
+    expect(nanOptSnap.ops).toHaveLength(MAX_OPS_PER_TURN);
   });
 });
