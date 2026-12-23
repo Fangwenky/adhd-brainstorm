@@ -142,10 +142,21 @@ function compareNodesDeterministic(a: CanvasNode, b: CanvasNode): number {
   return 0;
 }
 
-const MAX_CANVAS_NOTE_KEY_POINTS = 6;
+const MAX_CANVAS_NOTE_KEY_POINTS = 3;
 const MAX_CANVAS_NOTE_BROWSE_LINES = 8;
 const MAX_CANVAS_TABLE_ROWS = 8;
 const MAX_CANVAS_TIMELINE_ITEMS = 8;
+const NOTE_BODY_HINT_CHAR_THRESHOLD = 120;
+
+function isBrainstormGeneratedNoteLike(node: CanvasNode): boolean {
+  if (!hasAiAnswer(node)) {
+    return false;
+  }
+  if ((node.prompt?.trim().length ?? 0) > 0) {
+    return false;
+  }
+  return node.aiMeta?.status !== "streaming" && node.aiMeta?.status !== "queued";
+}
 
 function estimateTextVisualWidthPx(text: string, fontSizePx: number): number {
   let width = 0;
@@ -202,6 +213,9 @@ export function estimateNodeSize(
 
   if (isNoteLikeKind(node.kind)) {
     const nodeHasAi = hasAiAnswer(node);
+    const isStreamingOrQueued =
+      node.aiMeta?.status === "streaming" || node.aiMeta?.status === "queued";
+    const isBrainstormCard = isBrainstormGeneratedNoteLike(node);
     const explicitKeyPoints = (node.aiMeta?.keyPoints ?? [])
       .map((p) => p.trim())
       .filter((p) => p.length > 0)
@@ -209,14 +223,16 @@ export function estimateNodeSize(
     const keyPoints =
       explicitKeyPoints.length > 0
         ? explicitKeyPoints
-        : nodeHasAi && node.aiMeta?.status !== "streaming" && node.content.trim().length > 0
+        : nodeHasAi && !isStreamingOrQueued && node.content.trim().length > 0
           ? extractFallbackKeyPoints(node.content, 4).slice(0, MAX_CANVAS_NOTE_KEY_POINTS)
           : [];
 
     if (keyPoints.length > 0) {
-      // Compact v0.6.1 card: .card--note .card__full (24px v-pad) + drag-bar/border cushion (10px)
-      const baseChromeH = 34;
-      const metaH = nodeHasAi ? Math.ceil(20 * scale) : 0;
+      // Compact v0.7 card: .card--note .card__full (24px v-pad) + drag-bar/border cushion.
+      // Brainstorm cards hide the top model·time meta row and conditionally show a 11px body hint
+      // ("正文 · N 字") when body > 120 chars.
+      const baseChromeH = isBrainstormCard ? 42 : 34;
+      const metaH = nodeHasAi && !isBrainstormCard ? Math.ceil(20 * scale) : 0;
       const titleInnerW = Math.max(80, width - 50 - (node.isRoot ? 14 : 0));
       const titleLines = Math.max(
         1,
@@ -231,13 +247,16 @@ export function estimateNodeSize(
         keyPointsH += lines * (23 * scale);
       }
       keyPointsH += Math.max(0, keyPoints.length - 1) * (4 * scale);
-      const estimated = Math.ceil(baseChromeH + metaH + titleH + dividerH + keyPointsH);
+      const hasBodyHint =
+        !isStreamingOrQueued && node.content.trim().length > NOTE_BODY_HINT_CHAR_THRESHOLD;
+      const bodyHintH = hasBodyHint ? Math.ceil(22 * scale) : 0;
+      const estimated = Math.ceil(baseChromeH + metaH + titleH + dividerH + keyPointsH + bodyHintH);
       return { width, height: Math.max(floorHeight, estimated) };
     }
 
     // Plain note browse face (title + capped markdown body)
     const baseChromeH = 30;
-    const metaH = nodeHasAi ? Math.ceil(20 * scale) : 0;
+    const metaH = nodeHasAi && !isBrainstormCard ? Math.ceil(20 * scale) : 0;
     const innerW = Math.max(80, width - 50);
     const titleLines = Math.max(1, estimateWrappedLines(node.title || "标题", innerW, 17 * scale));
     const titleH = titleLines * (24 * scale) + 8;

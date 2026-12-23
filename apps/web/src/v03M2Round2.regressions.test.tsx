@@ -14,6 +14,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { App } from "./App.js";
 import { MemoryStorage } from "./adapters/memoryStorage.js";
 import { AuthGateModal, LOCAL_TRIAL_STORAGE_KEY } from "./components/AuthGateModal.js";
+import { CHAT_CHIP_USER_MSG_IDS_KEY } from "./components/BrainstormChatPanel.js";
 import { mountCm6Editor } from "./components/cm6EditorLoader.js";
 import { ModelSettingsContent } from "./components/ModelDrawer.js";
 import { NoteCard } from "./components/NoteCard.js";
@@ -379,6 +380,7 @@ describe("ADHD-Brainstorm PR #18 Round 2 Regressions (4 P0 + 12 P1 + 7 P2)", () 
       LOCAL_PREFERENCES_STORAGE_KEY,
       JSON.stringify({ theme: "star", enablePromptCache: false }),
     );
+    window.localStorage.setItem(CHAT_CHIP_USER_MSG_IDS_KEY, JSON.stringify(["chip-msg-1"]));
 
     const cloudFetch = createCloudMockFetch({ initialAuthenticated: true });
     render(<App storage={storage} fetchImpl={cloudFetch} />);
@@ -412,6 +414,7 @@ describe("ADHD-Brainstorm PR #18 Round 2 Regressions (4 P0 + 12 P1 + 7 P2)", () 
       // localStorage keys cleared
       expect(window.localStorage.getItem(LOCAL_PREFERENCES_STORAGE_KEY)).toBeNull();
       expect(window.localStorage.getItem(LOCAL_TRIAL_STORAGE_KEY)).toBeNull();
+      expect(window.localStorage.getItem(CHAT_CHIP_USER_MSG_IDS_KEY)).toBeNull();
     });
   });
 

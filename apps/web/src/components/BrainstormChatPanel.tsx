@@ -1,8 +1,16 @@
-import type {
-  BrainstormAppliedSummary,
-  BrainstormDiffEntry,
-  CanvasNode,
-  ChatMessage,
+import {
+  type BrainstormAppliedSummary,
+  type BrainstormDiffEntry,
+  type BrainstormRemainingTarget,
+  type BrainstormStepReasonCode,
+  type BrainstormStepStatus,
+  type BrainstormStepSummary,
+  type BrainstormSuggestedAction,
+  type CanvasEdge,
+  type CanvasNode,
+  type ChatMessage,
+  type GraphOpSkipReason,
+  serializeWorkspaceGraphForAi,
 } from "@adhd-brainstorm/shared";
 import {
   Fragment,
@@ -23,6 +31,21 @@ import type { AvailableModelOption } from "./AiBranchCard.js";
 import { CardKindGlyph } from "./CardKindGlyph.js";
 import { SafeMarkdown } from "./SafeMarkdown.js";
 
+export interface BrainstormLiveStepState {
+  readonly step: number;
+  readonly id: string;
+  readonly goal: string;
+  readonly status: BrainstormStepStatus;
+  readonly targetNodeIds: readonly string[];
+  readonly createdNodes: number;
+  readonly updatedNodes: number;
+  readonly createdEdges: number;
+  readonly skippedOps: number;
+  readonly reasonCode?: BrainstormStepReasonCode;
+  readonly reasonText?: string;
+  readonly finishReason?: "stop" | "length" | "aborted";
+}
+
 export interface BrainstormLiveStreamState {
   readonly turnId: string;
   readonly userMessageId: string;
@@ -35,6 +58,10 @@ export interface BrainstormLiveStreamState {
   readonly status: "streaming" | "error" | "aborted";
   readonly errorMessage?: string;
   readonly summary: BrainstormAppliedSummary | null;
+  readonly stepsPlanned?: number;
+  readonly currentStep?: number;
+  readonly steps?: readonly BrainstormLiveStepState[];
+  readonly chipTriggered?: boolean;
 }
 
 export interface BrainstormFailedTurnInfo {
@@ -45,12 +72,21 @@ export interface BrainstormFailedTurnInfo {
   readonly partialCompleted: boolean;
 }
 
+export const CHAT_CHIP_USER_MSG_IDS_KEY = "adhd-brainstorm:v07:chip-user-msg-ids";
+
+export interface BrainstormChatJumpRequest {
+  readonly messageId: string;
+  readonly seq: number;
+}
+
 export interface BrainstormChatPanelProps {
   readonly workspaceId: string;
   readonly nodes: readonly CanvasNode[];
+  readonly edges?: readonly CanvasEdge[];
   readonly messages: readonly ChatMessage[];
   readonly streamingState: BrainstormLiveStreamState | null;
   readonly failedTurnByMessageId?: Readonly<Record<string, BrainstormFailedTurnInfo>>;
+  readonly chipTriggeredUserMsgIds?: ReadonlySet<string>;
   readonly selectedNode: CanvasNode | null;
   readonly pinnedFocusNodeId: string | null;
   readonly onPinFocusNode?: (nodeId: string) => void;
@@ -77,6 +113,12 @@ export interface BrainstormChatPanelProps {
   readonly canRedoMessage: (chatMessageId: string) => boolean;
   readonly getRedoDisabledTitle?: (chatMessageId: string) => string | undefined;
   readonly onSendMessage: (text: string, referencedNodeIds: readonly string[]) => boolean;
+  readonly onExecuteNextAction?: (
+    action: BrainstormSuggestedAction,
+    sourceSummary: BrainstormAppliedSummary,
+    sourceMessageId: string,
+  ) => boolean;
+  readonly onPreviewTargetNodes?: (nodeIds: readonly string[]) => void;
   readonly onStopStreaming: () => void;
   readonly onRetryTurn: (
     userContent: string,
@@ -90,12 +132,284 @@ export interface BrainstormChatPanelProps {
   readonly onOpenCard: (nodeId: string) => void;
   readonly onMentionOpenChange?: (open: boolean) => void;
   readonly mentionCloseSignal?: number;
+  readonly onContextPopoverOpenChange?: (open: boolean) => void;
+  readonly contextPopoverCloseSignal?: number;
+  readonly jumpToMessageRequest?: BrainstormChatJumpRequest | null;
+  readonly onConsumeJumpRequest?: () => void;
   readonly onEditableFocusChange?: (focused: boolean) => void;
   readonly onBodyPointerDown?: (e: ReactPointerEvent<HTMLDivElement>) => void;
 }
 
 const MAX_RECEIPT_COLLAPSED_ROWS = 5;
+const MAX_MERGED_UPDATES_INLINE = 3;
 const MAX_MENTION_CANDIDATES = 6;
+const MAX_STREAMING_VISIBLE_STEPS = 4;
+const EMPTY_EDGES: readonly CanvasEdge[] = [];
+
+const FACT_SUMMARY_PREFIX_RE = /^(部分完成：|完成：|已停止：|没有新增节点。|这一轮没有改动图谱。)/;
+
+function splitFactSummaryPrefix(fact: string): {
+  readonly prefix: string;
+  readonly rest: string;
+} {
+  const trimmed = fact.trim();
+  const match = FACT_SUMMARY_PREFIX_RE.exec(trimmed);
+  if (!match?.[1]) {
+    return { prefix: "", rest: trimmed };
+  }
+  return {
+    prefix: match[1],
+    rest: trimmed.slice(match[1].length),
+  };
+}
+
+function formatSkipReasonLabel(reason: GraphOpSkipReason | string): string {
+  switch (reason) {
+    case "busy":
+      return "节点被你锁定";
+    case "not_found":
+      return "目标节点不存在";
+    case "malformed_json":
+    case "invalid_schema":
+    case "invalid_op":
+      return "格式错误";
+    case "cycle":
+    case "self_loop":
+      return "会形成环路";
+    case "duplicate":
+      return "重复操作";
+    case "max_created_exceeded":
+      return "超出单步节点上限";
+    default:
+      return "操作未生效";
+  }
+}
+
+function resolveStepReasonText(step: {
+  readonly status?: BrainstormStepStatus;
+  readonly reasonCode?: BrainstormStepReasonCode;
+  readonly reasonText?: string;
+  readonly skippedOps?: number;
+  readonly finishReason?: "stop" | "length" | "aborted";
+}): string | null {
+  if (step.reasonText && step.reasonText.trim().length > 0) {
+    return step.reasonText.trim();
+  }
+  if (step.status === "done" || step.status === "pending" || step.status === "running") {
+    return null;
+  }
+  switch (step.reasonCode) {
+    case "truncated":
+      return "输出被截断";
+    case "busy":
+      return "节点被你锁定";
+    case "aborted":
+      return "用户已停止";
+    case "malformed":
+      return "格式错误";
+    case "all_skipped":
+      return "操作均未生效";
+    case "intent_drift":
+      return "未新增子节点";
+    case "stalled":
+      return "未产生新进展";
+    case "max_steps":
+      return "达到步数上限";
+    case "timeout":
+      return "请求超时";
+    case "error":
+      return "执行出错";
+    default:
+      if (step.finishReason === "length") return "输出被截断";
+      if ((step.skippedOps ?? 0) > 0) return `${step.skippedOps} 项操作未生效`;
+      return null;
+  }
+}
+
+function formatStepMetric(
+  step: {
+    readonly status?: BrainstormStepStatus;
+    readonly createdNodes: number;
+    readonly updatedNodes: number;
+    readonly createdEdges: number;
+  },
+  isLiveRunning: boolean,
+): string {
+  const status = step.status ?? "done";
+  if (status === "pending") {
+    return "";
+  }
+  if (step.createdNodes > 0) {
+    return isLiveRunning ? `+${step.createdNodes}` : `+${step.createdNodes} 节点`;
+  }
+  if (step.updatedNodes > 0) {
+    return `↻${step.updatedNodes}`;
+  }
+  if (step.createdEdges > 0) {
+    return `+${step.createdEdges} 连线`;
+  }
+  if (isLiveRunning || status === "running" || status === "retrying") {
+    return "";
+  }
+  return "+0";
+}
+
+function StepStatusGlyph({ status }: { readonly status: BrainstormStepStatus }) {
+  if (status === "running" || status === "retrying") {
+    return (
+      <span
+        className="chat-steps__glyph chat-steps__glyph--running"
+        data-step-status={status}
+        aria-hidden="true"
+      >
+        <span className="chat-steps__breath-dot" />
+      </span>
+    );
+  }
+  if (status === "done") {
+    return (
+      <span
+        className="chat-steps__glyph chat-steps__glyph--done"
+        data-step-status="done"
+        aria-hidden="true"
+      >
+        <svg viewBox="0 0 12 12" width="12" height="12" aria-hidden="true">
+          <circle cx="6" cy="6" r="5.5" fill="currentColor" />
+          <path
+            d="M3.6 6.2 5.2 7.8 8.5 4.4"
+            fill="none"
+            stroke="var(--on-ink)"
+            strokeWidth="1.4"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+          />
+        </svg>
+      </span>
+    );
+  }
+  if (status === "partial") {
+    return (
+      <span
+        className="chat-steps__glyph chat-steps__glyph--partial"
+        data-step-status="partial"
+        aria-hidden="true"
+      >
+        <svg viewBox="0 0 12 12" width="12" height="12" aria-hidden="true">
+          <circle cx="6" cy="6" r="4.9" fill="none" stroke="currentColor" strokeWidth="1.2" />
+          <path d="M6 1.1 A4.9 4.9 0 0 0 6 10.9 Z" fill="currentColor" />
+        </svg>
+      </span>
+    );
+  }
+  if (status === "skipped") {
+    return (
+      <span
+        className="chat-steps__glyph chat-steps__glyph--skipped"
+        data-step-status="skipped"
+        aria-hidden="true"
+      >
+        <svg viewBox="0 0 12 12" width="12" height="12" aria-hidden="true">
+          <circle cx="6" cy="6" r="4.9" fill="none" stroke="currentColor" strokeWidth="1.2" />
+          <line
+            x1="2.7"
+            y1="9.3"
+            x2="9.3"
+            y2="2.7"
+            stroke="currentColor"
+            strokeWidth="1.2"
+            strokeLinecap="round"
+          />
+        </svg>
+      </span>
+    );
+  }
+  return (
+    <span
+      className="chat-steps__glyph chat-steps__glyph--pending"
+      data-step-status="pending"
+      aria-hidden="true"
+    >
+      <svg viewBox="0 0 12 12" width="12" height="12" aria-hidden="true">
+        <circle cx="6" cy="6" r="4.9" fill="none" stroke="currentColor" strokeWidth="1.2" />
+      </svg>
+    </span>
+  );
+}
+
+type MergedReceiptRow =
+  | {
+      readonly kind: "single";
+      readonly entry: BrainstormDiffEntry;
+    }
+  | {
+      readonly kind: "merged_content_updates";
+      readonly symbol: "↻";
+      readonly nodes: readonly {
+        readonly nodeId: string;
+        readonly title: string;
+      }[];
+    };
+
+function buildMergedReceiptRows(entries: readonly BrainstormDiffEntry[]): MergedReceiptRow[] {
+  const contentUpdateEntries: BrainstormDiffEntry[] = [];
+  const uniqueNodes: Array<{ readonly nodeId: string; readonly title: string }> = [];
+  const seenIds = new Set<string>();
+  for (const entry of entries) {
+    if (entry.symbol === "↻" && !entry.deleted && entry.description.endsWith("（内容）")) {
+      contentUpdateEntries.push(entry);
+      if (!seenIds.has(entry.nodeId)) {
+        seenIds.add(entry.nodeId);
+        const cleanTitle = entry.description.replace(/（内容）$/, "").trim() || entry.description;
+        uniqueNodes.push({ nodeId: entry.nodeId, title: cleanTitle });
+      }
+    }
+  }
+  if (uniqueNodes.length < 2) {
+    return entries.map((entry) => ({ kind: "single", entry }));
+  }
+
+  const contentUpdateSet = new Set(contentUpdateEntries);
+  const rows: MergedReceiptRow[] = [];
+  let insertedMerged = false;
+
+  for (const entry of entries) {
+    if (contentUpdateSet.has(entry)) {
+      if (!insertedMerged) {
+        insertedMerged = true;
+        rows.push({
+          kind: "merged_content_updates",
+          symbol: "↻",
+          nodes: uniqueNodes,
+        });
+      }
+      continue;
+    }
+    rows.push({ kind: "single", entry });
+  }
+  return rows;
+}
+
+function hasAbnormalStepSummaries(summary: BrainstormAppliedSummary): boolean {
+  if (
+    summary.truncated === true ||
+    summary.skippedOps > 0 ||
+    summary.intentDriftDetected === true
+  ) {
+    return true;
+  }
+  if ((summary.stepsPlanned ?? 0) > 1) {
+    return true;
+  }
+  const steps = summary.stepSummaries ?? [];
+  return steps.some(
+    (s) =>
+      (s.status !== undefined && s.status !== "done") ||
+      s.reasonCode !== undefined ||
+      (s.reasonText !== undefined && s.reasonText.trim().length > 0) ||
+      s.skippedOps > 0 ||
+      s.finishReason !== "stop",
+  );
+}
 
 const EMPTY_CANVAS_CHIPS: readonly string[] = [
   "把脑子里的想法都倒出来",
@@ -146,6 +460,37 @@ function parseAppliedSummary(summaryJson: string | null): BrainstormAppliedSumma
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
       return null;
     }
+    const stepSummaries = Array.isArray(parsed.stepSummaries)
+      ? parsed.stepSummaries.filter(
+          (item): item is BrainstormStepSummary =>
+            typeof item === "object" &&
+            item !== null &&
+            typeof item.step === "number" &&
+            typeof item.goal === "string",
+        )
+      : undefined;
+    const remainingTargets = Array.isArray(parsed.remainingTargets)
+      ? parsed.remainingTargets.filter(
+          (item): item is BrainstormRemainingTarget =>
+            typeof item === "object" &&
+            item !== null &&
+            typeof item.nodeId === "string" &&
+            typeof item.title === "string",
+        )
+      : undefined;
+    const suggestedNextActions = Array.isArray(parsed.suggestedNextActions)
+      ? parsed.suggestedNextActions
+          .filter(
+            (item): item is BrainstormSuggestedAction =>
+              typeof item === "object" &&
+              item !== null &&
+              typeof item.kind === "string" &&
+              typeof item.label === "string" &&
+              typeof item.prompt === "string" &&
+              typeof item.primary === "boolean",
+          )
+          .slice(0, 2)
+      : undefined;
     return {
       createdNodes: typeof parsed.createdNodes === "number" ? parsed.createdNodes : 0,
       updatedNodes: typeof parsed.updatedNodes === "number" ? parsed.updatedNodes : 0,
@@ -162,6 +507,23 @@ function parseAppliedSummary(summaryJson: string | null): BrainstormAppliedSumma
       ...(typeof parsed.partialUndoSkippedCount === "number"
         ? { partialUndoSkippedCount: parsed.partialUndoSkippedCount }
         : {}),
+      ...(typeof parsed.stepsCompleted === "number"
+        ? { stepsCompleted: parsed.stepsCompleted }
+        : {}),
+      ...(typeof parsed.stepsPlanned === "number" ? { stepsPlanned: parsed.stepsPlanned } : {}),
+      ...(typeof parsed.truncated === "boolean" ? { truncated: parsed.truncated } : {}),
+      ...(typeof parsed.intentDriftDetected === "boolean"
+        ? { intentDriftDetected: parsed.intentDriftDetected }
+        : {}),
+      ...(remainingTargets && remainingTargets.length > 0 ? { remainingTargets } : {}),
+      ...(stepSummaries && stepSummaries.length > 0 ? { stepSummaries } : {}),
+      ...(typeof parsed.factSummary === "string" && parsed.factSummary.trim().length > 0
+        ? { factSummary: parsed.factSummary.trim() }
+        : {}),
+      ...(typeof parsed.honestSupplement === "string" && parsed.honestSupplement.trim().length > 0
+        ? { honestSupplement: parsed.honestSupplement.trim() }
+        : {}),
+      ...(suggestedNextActions && suggestedNextActions.length > 0 ? { suggestedNextActions } : {}),
     };
   } catch {
     return null;
@@ -175,6 +537,7 @@ function formatReceiptStats(summary: BrainstormAppliedSummary): string {
   if (summary.updatedNodes > 0) parts.push(`↻${summary.updatedNodes}`);
   if (summary.deletedNodes > 0) parts.push(`−${summary.deletedNodes} 节点`);
   if (summary.deletedEdges > 0) parts.push(`−${summary.deletedEdges} 连线`);
+  if (summary.skippedOps > 0) parts.push(`⊘${summary.skippedOps} 未生效`);
   return parts.join(" · ");
 }
 
@@ -188,7 +551,9 @@ function hasReceiptChanges(
     summary.updatedNodes > 0 ||
     summary.deletedNodes > 0 ||
     summary.createdEdges > 0 ||
-    summary.deletedEdges > 0
+    summary.deletedEdges > 0 ||
+    summary.skippedOps > 0 ||
+    summary.truncated === true
   );
 }
 
@@ -378,12 +743,14 @@ function renderUserContentWithMentions(
 export const BrainstormChatPanel = memo(function BrainstormChatPanel({
   workspaceId,
   nodes,
+  edges = EMPTY_EDGES,
   messages,
   streamingState,
   failedTurnByMessageId,
+  chipTriggeredUserMsgIds,
   selectedNode,
   pinnedFocusNodeId,
-  onPinFocusNode,
+  onPinFocusNode: _onPinFocusNode,
   onClearFocusNode,
   isViewingHistoricalThread = false,
   onReturnToLatestThread,
@@ -407,6 +774,8 @@ export const BrainstormChatPanel = memo(function BrainstormChatPanel({
   canRedoMessage,
   getRedoDisabledTitle,
   onSendMessage,
+  onExecuteNextAction,
+  onPreviewTargetNodes,
   onStopStreaming,
   onRetryTurn,
   onUndoMessage,
@@ -416,18 +785,29 @@ export const BrainstormChatPanel = memo(function BrainstormChatPanel({
   onOpenCard,
   onMentionOpenChange,
   mentionCloseSignal = 0,
+  onContextPopoverOpenChange,
+  contextPopoverCloseSignal = 0,
+  jumpToMessageRequest = null,
+  onConsumeJumpRequest,
   onEditableFocusChange,
   onBodyPointerDown,
 }: BrainstormChatPanelProps) {
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const inputBoxRef = useRef<HTMLDivElement | null>(null);
+  const contextRowRef = useRef<HTMLDivElement | null>(null);
+  const contextPopoverRef = useRef<HTMLDivElement | null>(null);
   const mentionMenuRef = useRef<HTMLDivElement | null>(null);
   const modelMenuWrapRef = useRef<HTMLDivElement | null>(null);
   const composingRef = useRef(false);
   const lastCompositionEndAtRef = useRef<number>(0);
   const lastAutoFocusSeqRef = useRef<number>(0);
   const lastMentionCloseSignalRef = useRef<number>(mentionCloseSignal);
+  const lastContextCloseSignalRef = useRef<number>(contextPopoverCloseSignal);
+  const lastJumpSeqRef = useRef<number>(0);
+  const highlightTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const chipDispatchLockRef = useRef<boolean>(false);
+  const chipDispatchLockTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const prevDraftTextRef = useRef<string>(draftText);
   const stickyBottomRef = useRef<boolean>(true);
   const trackedMentionsByWsRef = useRef<
@@ -435,7 +815,21 @@ export const BrainstormChatPanel = memo(function BrainstormChatPanel({
   >(new Map());
 
   const [expandedReceipts, setExpandedReceipts] = useState<Readonly<Record<string, boolean>>>({});
+  const [expandedMergedUpdates, setExpandedMergedUpdates] = useState<
+    Readonly<Record<string, boolean>>
+  >({});
+  const [stepCardExpandedOverrides, setStepCardExpandedOverrides] = useState<
+    Readonly<Record<string, boolean>>
+  >({});
+  const [highlightedMessageId, setHighlightedMessageId] = useState<string | null>(null);
   const [modelMenuOpen, setModelMenuOpen] = useState(false);
+  const [contextPopoverOpen, setContextPopoverOpen] = useState(false);
+  const [contextPopoverAnchorRect, setContextPopoverAnchorRect] = useState<{
+    readonly left: number;
+    readonly bottom: number;
+    readonly width: number;
+    readonly maxHeight: number;
+  } | null>(null);
   const [mentionTrigger, setMentionTrigger] = useState<ActiveMentionTrigger | null>(null);
   const [mentionActiveIdx, setMentionActiveIdx] = useState(0);
   const [mentionAnchorRect, setMentionAnchorRect] = useState<{
@@ -446,6 +840,7 @@ export const BrainstormChatPanel = memo(function BrainstormChatPanel({
   } | null>(null);
 
   const activeNodes = useMemo(() => nodes.filter((n) => n.deletedAt === null), [nodes]);
+  const activeEdges = useMemo(() => edges.filter((e) => e.deletedAt === null), [edges]);
 
   const nodeById = useMemo(() => {
     const map = new Map<string, CanvasNode>();
@@ -467,6 +862,14 @@ export const BrainstormChatPanel = memo(function BrainstormChatPanel({
   }, [activeNodes, mentionTrigger]);
 
   const mentionMenuVisible = !inert && mentionTrigger !== null && mentionCandidates.length > 0;
+  const contextPopoverVisible = !inert && !compactMobileMode && contextPopoverOpen;
+
+  // Mutual exclusion: opening @ mention closes context popover
+  useEffect(() => {
+    if (mentionMenuVisible && contextPopoverOpen) {
+      setContextPopoverOpen(false);
+    }
+  }, [contextPopoverOpen, mentionMenuVisible]);
 
   // Report mention popover state to parent (for Android back-nav Tier 1 LIFO)
   useEffect(() => {
@@ -476,19 +879,121 @@ export const BrainstormChatPanel = memo(function BrainstormChatPanel({
     };
   }, [mentionMenuVisible, onMentionOpenChange]);
 
-  // Close overlays immediately when panel becomes inert (e.g. AuthGateModal visible) or workspace changes
+  // Report context popover state to parent (for Android back-nav Tier 1 LIFO)
+  useEffect(() => {
+    onContextPopoverOpenChange?.(contextPopoverVisible);
+    return () => {
+      onContextPopoverOpenChange?.(false);
+    };
+  }, [contextPopoverVisible, onContextPopoverOpenChange]);
+
+  // Close overlays & clear target previews immediately when panel becomes inert, compact, or workspace changes
   useEffect(() => {
     if (inert) {
       setMentionTrigger(null);
+      setContextPopoverOpen(false);
       setModelMenuOpen(false);
+      onPreviewTargetNodes?.([]);
     }
-  }, [inert]);
+  }, [inert, onPreviewTargetNodes]);
+
+  useEffect(() => {
+    if (compactMobileMode) {
+      setContextPopoverOpen(false);
+    }
+  }, [compactMobileMode]);
+
+  const clearChipDispatchLockTimer = useCallback(() => {
+    if (chipDispatchLockTimerRef.current !== null) {
+      clearTimeout(chipDispatchLockTimerRef.current);
+      chipDispatchLockTimerRef.current = null;
+    }
+  }, []);
 
   useEffect(() => {
     void workspaceId;
     setMentionTrigger(null);
+    setContextPopoverOpen(false);
     setModelMenuOpen(false);
-  }, [workspaceId]);
+    setStepCardExpandedOverrides({});
+    clearChipDispatchLockTimer();
+    chipDispatchLockRef.current = false;
+    if (highlightTimerRef.current !== null) {
+      clearTimeout(highlightTimerRef.current);
+      highlightTimerRef.current = null;
+    }
+    setHighlightedMessageId(null);
+    onPreviewTargetNodes?.([]);
+  }, [clearChipDispatchLockTimer, onPreviewTargetNodes, workspaceId]);
+
+  useEffect(() => {
+    return () => {
+      onPreviewTargetNodes?.([]);
+      clearChipDispatchLockTimer();
+      chipDispatchLockRef.current = false;
+      if (highlightTimerRef.current !== null) {
+        clearTimeout(highlightTimerRef.current);
+        highlightTimerRef.current = null;
+      }
+    };
+  }, [clearChipDispatchLockTimer, onPreviewTargetNodes]);
+
+  // Programmatic close trigger for context popover (Android hardware back button)
+  useEffect(() => {
+    if (contextPopoverCloseSignal !== lastContextCloseSignalRef.current) {
+      lastContextCloseSignalRef.current = contextPopoverCloseSignal;
+      setContextPopoverOpen(false);
+    }
+  }, [contextPopoverCloseSignal]);
+
+  // Jump-to-message scroll + brief monochrome pulse highlight (from Card Detail "第 N 轮生成")
+  useEffect(() => {
+    if (!jumpToMessageRequest || jumpToMessageRequest.seq === lastJumpSeqRef.current) {
+      return;
+    }
+    if (compactMobileMode) return;
+    lastJumpSeqRef.current = jumpToMessageRequest.seq;
+    const targetMsgId = jumpToMessageRequest.messageId;
+    const container = scrollRef.current;
+    const scrollAndPulse = () => {
+      const escapedMsgId =
+        typeof CSS !== "undefined" && typeof CSS.escape === "function"
+          ? CSS.escape(targetMsgId)
+          : targetMsgId.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
+      const msgEl = container?.querySelector<HTMLElement>(`[data-chat-msg-id="${escapedMsgId}"]`);
+      if (msgEl) {
+        stickyBottomRef.current = false;
+        const reducedMotion =
+          typeof document !== "undefined" &&
+          (document.documentElement.classList.contains("reduced-motion") ||
+            document.documentElement.dataset.motion === "reduced" ||
+            document.documentElement.dataset.reducedMotion === "true");
+        if (typeof msgEl.scrollIntoView === "function") {
+          try {
+            msgEl.scrollIntoView({
+              behavior: reducedMotion ? "auto" : "smooth",
+              block: "center",
+            });
+          } catch {
+            // Ignore in JSDOM
+          }
+        }
+        setHighlightedMessageId(targetMsgId);
+        if (highlightTimerRef.current !== null) {
+          clearTimeout(highlightTimerRef.current);
+        }
+        highlightTimerRef.current = setTimeout(
+          () => {
+            highlightTimerRef.current = null;
+            setHighlightedMessageId((cur) => (cur === targetMsgId ? null : cur));
+          },
+          reducedMotion ? 450 : 1400,
+        );
+      }
+    };
+    scrollAndPulse();
+    onConsumeJumpRequest?.();
+  }, [compactMobileMode, jumpToMessageRequest, onConsumeJumpRequest]);
 
   // Auto-close @ mention menu when draftText changes and no longer contains the active trigger token
   useEffect(() => {
@@ -537,7 +1042,15 @@ export const BrainstormChatPanel = memo(function BrainstormChatPanel({
     const bottom = Math.max(12, layoutH - effectiveTop + 8);
     const availableAbove = effectiveTop - topSafeInset - 8;
     const maxHeight = Math.max(48, Math.min(240, availableAbove));
-    setMentionAnchorRect({ left, bottom, width, maxHeight });
+    setMentionAnchorRect((prev) =>
+      prev &&
+      prev.left === left &&
+      prev.bottom === bottom &&
+      prev.width === width &&
+      prev.maxHeight === maxHeight
+        ? prev
+        : { left, bottom, width, maxHeight },
+    );
   }, []);
 
   useLayoutEffect(() => {
@@ -641,6 +1154,157 @@ export const BrainstormChatPanel = memo(function BrainstormChatPanel({
     };
   }, [inert, mentionMenuVisible]);
 
+  // Measure anchor rect & dynamic maxHeight for portaled context popover ("Agent 这一轮看到的")
+  const refreshContextPopoverAnchorRect = useCallback(() => {
+    const anchorEl = contextRowRef.current ?? inputBoxRef.current;
+    if (!anchorEl || typeof window === "undefined") return;
+    const rect = anchorEl.getBoundingClientRect();
+    const vv = window.visualViewport;
+    const vvTop = vv?.offsetTop ?? 0;
+    const vvLeft = vv?.offsetLeft ?? 0;
+    const vvHeight = vv?.height ?? (window.innerHeight || 900);
+    const vvWidth = vv?.width ?? (window.innerWidth || 1440);
+    const layoutH = window.innerHeight || vvHeight;
+    const width = Math.min(330, Math.max(200, vvWidth - 24));
+    const minLeft = vvLeft + 12;
+    const maxLeft = Math.max(minLeft, vvLeft + vvWidth - width - 12);
+    const left = rect.width > 0 ? Math.max(minLeft, Math.min(rect.left, maxLeft)) : minLeft;
+    const effectiveTop = rect.top > 0 ? rect.top : vvTop + vvHeight - 108;
+    const topSafeInset = vvTop + 12;
+    const bottom = Math.max(12, layoutH - effectiveTop + 8);
+    const availableAbove = effectiveTop - topSafeInset - 8;
+    const maxHeight = Math.max(96, Math.min(360, availableAbove));
+    setContextPopoverAnchorRect((prev) =>
+      prev &&
+      prev.left === left &&
+      prev.bottom === bottom &&
+      prev.width === width &&
+      prev.maxHeight === maxHeight
+        ? prev
+        : { left, bottom, width, maxHeight },
+    );
+  }, []);
+
+  useLayoutEffect(() => {
+    if (!contextPopoverVisible) return;
+    void activeNodes.length;
+    void compactMobileMode;
+    refreshContextPopoverAnchorRect();
+    if (typeof window === "undefined") return;
+    const vv = window.visualViewport;
+    let pendingRafId: number | null = null;
+    const scheduleRefresh = () => {
+      refreshContextPopoverAnchorRect();
+      if (typeof window.requestAnimationFrame === "function") {
+        if (pendingRafId !== null) {
+          window.cancelAnimationFrame(pendingRafId);
+        }
+        pendingRafId = window.requestAnimationFrame(() => {
+          pendingRafId = null;
+          refreshContextPopoverAnchorRect();
+        });
+      }
+    };
+    const handleWindowScroll = (ev: Event) => {
+      const target = ev.target;
+      if (
+        target instanceof Node &&
+        (contextPopoverRef.current?.contains(target) || scrollRef.current?.contains(target))
+      ) {
+        return;
+      }
+      scheduleRefresh();
+    };
+    window.addEventListener("resize", scheduleRefresh);
+    window.addEventListener("scroll", handleWindowScroll, true);
+    vv?.addEventListener("resize", scheduleRefresh);
+    vv?.addEventListener("scroll", scheduleRefresh);
+
+    const panelEl =
+      (contextRowRef.current ?? inputBoxRef.current)?.closest<HTMLElement>(".unified-panel") ??
+      null;
+    const onPanelTransitionEnd = (e: TransitionEvent) => {
+      if (
+        e.target === panelEl &&
+        (!e.propertyName ||
+          e.propertyName === "height" ||
+          e.propertyName === "max-height" ||
+          e.propertyName === "transform")
+      ) {
+        scheduleRefresh();
+      }
+    };
+    panelEl?.addEventListener("transitionend", onPanelTransitionEnd);
+
+    let mo: MutationObserver | null = null;
+    if (panelEl && typeof MutationObserver !== "undefined") {
+      mo = new MutationObserver(() => {
+        if (panelEl.classList.contains("is-sheet-dragging")) {
+          setContextPopoverOpen(false);
+        } else {
+          scheduleRefresh();
+        }
+      });
+      mo.observe(panelEl, { attributes: true, attributeFilter: ["class"] });
+    }
+
+    let ro: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== "undefined") {
+      ro = new ResizeObserver(() => {
+        refreshContextPopoverAnchorRect();
+      });
+      if (contextRowRef.current) ro.observe(contextRowRef.current);
+      if (panelEl) ro.observe(panelEl);
+    }
+    return () => {
+      if (pendingRafId !== null && typeof window.cancelAnimationFrame === "function") {
+        window.cancelAnimationFrame(pendingRafId);
+        pendingRafId = null;
+      }
+      window.removeEventListener("resize", scheduleRefresh);
+      window.removeEventListener("scroll", handleWindowScroll, true);
+      vv?.removeEventListener("resize", scheduleRefresh);
+      vv?.removeEventListener("scroll", scheduleRefresh);
+      panelEl?.removeEventListener("transitionend", onPanelTransitionEnd);
+      mo?.disconnect();
+      ro?.disconnect();
+    };
+  }, [
+    activeNodes.length,
+    compactMobileMode,
+    contextPopoverVisible,
+    refreshContextPopoverAnchorRect,
+  ]);
+
+  // Close context popover on outside pointerdown (capture) or Escape (capture, keeping panel open)
+  useEffect(() => {
+    if (!contextPopoverVisible || inert) return;
+    const onOutsidePointerDown = (e: PointerEvent) => {
+      const target = e.target;
+      if (!(target instanceof Node)) return;
+      if (contextPopoverRef.current?.contains(target) || contextRowRef.current?.contains(target)) {
+        return;
+      }
+      setContextPopoverOpen(false);
+    };
+    const onEscapeKeyDown = (e: KeyboardEvent) => {
+      if (composingRef.current || e.isComposing || e.keyCode === 229) {
+        return;
+      }
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        setContextPopoverOpen(false);
+      }
+    };
+    document.addEventListener("pointerdown", onOutsidePointerDown, true);
+    window.addEventListener("keydown", onEscapeKeyDown, true);
+    return () => {
+      document.removeEventListener("pointerdown", onOutsidePointerDown, true);
+      window.removeEventListener("keydown", onEscapeKeyDown, true);
+    };
+  }, [contextPopoverVisible, inert]);
+
   // Close model dropdown on outside pointerdown or Escape
   useEffect(() => {
     if (!modelMenuOpen || inert) return;
@@ -702,13 +1366,16 @@ export const BrainstormChatPanel = memo(function BrainstormChatPanel({
     }
   }, [compactMobileMode, savedScrollTopRef, workspaceId]);
 
-  // Auto-scroll to bottom when new messages or streaming text arrive if user was near bottom
+  // Auto-scroll to bottom when new messages or streaming text/steps arrive if user was near bottom
   const streamTextLen = streamingState?.chatText.length ?? 0;
   const streamOpsLen = streamingState?.appliedOpsCount ?? 0;
+  const streamTurnId = streamingState?.turnId ?? null;
+  const streamStepsLen = streamingState?.steps?.length ?? 0;
   useEffect(() => {
     const el = scrollRef.current;
     if (!el || compactMobileMode || !stickyBottomRef.current) return;
-    if (messages.length + streamTextLen + streamOpsLen < 0) return;
+    if (messages.length + streamTextLen + streamOpsLen + streamStepsLen < 0) return;
+    void streamTurnId;
     el.scrollTop = el.scrollHeight;
     savedScrollTopRef?.current.set(workspaceId, el.scrollTop);
   }, [
@@ -716,7 +1383,9 @@ export const BrainstormChatPanel = memo(function BrainstormChatPanel({
     messages.length,
     savedScrollTopRef,
     streamOpsLen,
+    streamStepsLen,
     streamTextLen,
+    streamTurnId,
     workspaceId,
   ]);
 
@@ -731,6 +1400,27 @@ export const BrainstormChatPanel = memo(function BrainstormChatPanel({
   }, [compactMobileMode, draftText, isMobile]);
 
   const isStreaming = streamingState?.status === "streaming";
+  const streamingStatus = streamingState?.status ?? null;
+
+  // Release rapid-click chip dispatch lock and clear hover preview when streaming state settles
+  useEffect(() => {
+    void streamingStatus;
+    if (isStreaming) {
+      clearChipDispatchLockTimer();
+      onPreviewTargetNodes?.([]);
+      setContextPopoverOpen(false);
+    } else {
+      clearChipDispatchLockTimer();
+      chipDispatchLockRef.current = false;
+    }
+  }, [clearChipDispatchLockTimer, isStreaming, onPreviewTargetNodes, streamingStatus]);
+
+  // Also release chip dispatch lock whenever messages update (e.g. fast completion or new turn appended)
+  useEffect(() => {
+    void messages.length;
+    clearChipDispatchLockTimer();
+    chipDispatchLockRef.current = false;
+  }, [clearChipDispatchLockTimer, messages.length]);
 
   // Effective focus node: pinned focus > selectedNode > last referenced node > root node
   const effectiveFocusNode = useMemo<CanvasNode | null>(() => {
@@ -790,9 +1480,16 @@ export const BrainstormChatPanel = memo(function BrainstormChatPanel({
           draftText.slice(mentionTrigger.endIndex);
         nextCaret = mentionTrigger.startIndex + token.length;
       } else {
-        const caret = el ? (el.selectionStart ?? draftText.length) : draftText.length;
-        const prefix = draftText.slice(0, caret);
-        const suffix = draftText.slice(caret);
+        const isFocused =
+          typeof document !== "undefined" && el !== null && document.activeElement === el;
+        const rawStart = el?.selectionStart ?? draftText.length;
+        const rawEnd = el?.selectionEnd ?? rawStart;
+        const shouldAppendToEnd =
+          !isFocused && rawStart === 0 && rawEnd === 0 && draftText.length > 0;
+        const selStart = shouldAppendToEnd ? draftText.length : rawStart;
+        const selEnd = shouldAppendToEnd ? draftText.length : Math.max(selStart, rawEnd);
+        const prefix = draftText.slice(0, selStart);
+        const suffix = draftText.slice(selEnd);
         const needsSpace = prefix.length > 0 && !/\s$/.test(prefix);
         const insertion = `${needsSpace ? " " : ""}${token}`;
         nextText = prefix + insertion + suffix;
@@ -835,9 +1532,15 @@ export const BrainstormChatPanel = memo(function BrainstormChatPanel({
     const title = getNodeDisplayTitle(selectedNode);
     const tokenNoSpace = `@${title}`;
     const el = textareaRef.current;
-    const caret = el ? (el.selectionStart ?? draftText.length) : draftText.length;
-    const prefix = draftText.slice(0, caret);
-    const suffix = draftText.slice(caret);
+    const isFocused =
+      typeof document !== "undefined" && el !== null && document.activeElement === el;
+    const rawStart = el?.selectionStart ?? draftText.length;
+    const rawEnd = el?.selectionEnd ?? rawStart;
+    const shouldAppendToEnd = !isFocused && rawStart === 0 && rawEnd === 0 && draftText.length > 0;
+    const selStart = shouldAppendToEnd ? draftText.length : rawStart;
+    const selEnd = shouldAppendToEnd ? draftText.length : Math.max(selStart, rawEnd);
+    const prefix = draftText.slice(0, selStart);
+    const suffix = draftText.slice(selEnd);
     const needsSpace = prefix.length > 0 && !/\s$/.test(prefix);
     const insertion = `${needsSpace ? " " : ""}${tokenNoSpace} `;
     const nextText = prefix + insertion + suffix;
@@ -1071,6 +1774,314 @@ export const BrainstormChatPanel = memo(function BrainstormChatPanel({
     [onDraftChange],
   );
 
+  const contextSnapshot = useMemo(
+    () =>
+      serializeWorkspaceGraphForAi(activeNodes, activeEdges, {
+        referencedNodeIds,
+        selectedNodeId: effectiveFocusNode?.id ?? null,
+      }),
+    [activeEdges, activeNodes, effectiveFocusNode?.id, referencedNodeIds],
+  );
+
+  const moduleCoverageStats = useMemo(() => {
+    const modules = contextSnapshot.moduleCoverage;
+    const expandedCount = modules.filter((m) => !m.isLeaf).length;
+    return {
+      modules,
+      expandedCount,
+      totalCount: modules.length,
+    };
+  }, [contextSnapshot.moduleCoverage]);
+
+  const latestAssistantEntry = useMemo<{
+    readonly message: ChatMessage;
+    readonly summary: BrainstormAppliedSummary | null;
+  } | null>(() => {
+    for (let i = messages.length - 1; i >= 0; i -= 1) {
+      const m = messages[i];
+      if (m && m.role === "assistant") {
+        return { message: m, summary: parseAppliedSummary(m.appliedSummaryJson) };
+      }
+    }
+    return null;
+  }, [messages]);
+
+  const latestAssistantMessageId = latestAssistantEntry?.message.id ?? null;
+  const lastMessageId = messages[messages.length - 1]?.id ?? null;
+  const isLatestMessageAssistant =
+    latestAssistantMessageId !== null && lastMessageId === latestAssistantMessageId;
+
+  // Clear canvas target dashed preview immediately whenever next-step chips hide or unmount
+  useEffect(() => {
+    void compactMobileMode;
+    void isViewingHistoricalThread;
+    void latestAssistantMessageId;
+    void isLatestMessageAssistant;
+    onPreviewTargetNodes?.([]);
+    return () => {
+      onPreviewTargetNodes?.([]);
+    };
+  }, [
+    compactMobileMode,
+    isLatestMessageAssistant,
+    isViewingHistoricalThread,
+    latestAssistantMessageId,
+    onPreviewTargetNodes,
+  ]);
+
+  const activeStreamingStep = useMemo<BrainstormLiveStepState | null>(() => {
+    if (streamingState?.status !== "streaming") return null;
+    const steps = streamingState.steps ?? [];
+    if (steps.length === 0) return null;
+    const running = steps.find((s) => s.status === "running" || s.status === "retrying");
+    if (running) return running;
+    const byCurrent = streamingState.currentStep
+      ? steps.find((s) => s.step === streamingState.currentStep)
+      : undefined;
+    return byCurrent ?? steps[steps.length - 1] ?? null;
+  }, [streamingState]);
+
+  const handleNextActionChipClick = useCallback(
+    (
+      action: BrainstormSuggestedAction,
+      sourceSummary: BrainstormAppliedSummary,
+      sourceMessageId: string,
+    ) => {
+      if (inert || isStreaming || chipDispatchLockRef.current) return;
+      chipDispatchLockRef.current = true;
+      onPreviewTargetNodes?.([]);
+      setContextPopoverOpen(false);
+      setMentionTrigger(null);
+      stickyBottomRef.current = true;
+
+      let accepted = false;
+      try {
+        if (onExecuteNextAction) {
+          accepted = onExecuteNextAction(action, sourceSummary, sourceMessageId);
+        } else {
+          const validRefs = (action.targetNodeIds ?? [])
+            .map((id) => resolveCurrentNodeId(id, nodeIdRemap))
+            .filter((id) => nodeById.has(id));
+          accepted = onSendMessage(action.label, validRefs);
+        }
+      } finally {
+        clearChipDispatchLockTimer();
+        if (!accepted) {
+          chipDispatchLockRef.current = false;
+        } else {
+          chipDispatchLockTimerRef.current = setTimeout(() => {
+            chipDispatchLockTimerRef.current = null;
+            chipDispatchLockRef.current = false;
+          }, 500);
+        }
+      }
+    },
+    [
+      clearChipDispatchLockTimer,
+      inert,
+      isStreaming,
+      nodeById,
+      nodeIdRemap,
+      onExecuteNextAction,
+      onPreviewTargetNodes,
+      onSendMessage,
+    ],
+  );
+
+  const handleContextModuleSelect = useCallback(
+    (nodeId: string, fallbackTitle: string) => {
+      const resolvedId = resolveCurrentNodeId(nodeId, nodeIdRemap);
+      const targetNode = nodeById.get(resolvedId);
+      setContextPopoverOpen(false);
+      if (targetNode) {
+        onLocateNode(targetNode.id);
+        insertMentionCandidate(targetNode);
+      } else {
+        onLocateNode(resolvedId);
+        const token = `@${fallbackTitle} `;
+        const sep = draftText.length > 0 && !/\s$/.test(draftText) ? " " : "";
+        onDraftChange(`${draftText}${sep}${token}`);
+      }
+    },
+    [draftText, insertMentionCandidate, nodeById, nodeIdRemap, onDraftChange, onLocateNode],
+  );
+
+  const renderStepCard = useCallback(
+    (params: {
+      readonly keyId: string;
+      readonly mode: "streaming" | "completed";
+      readonly steps: readonly {
+        readonly step: number;
+        readonly id?: string;
+        readonly goal: string;
+        readonly status?: BrainstormStepStatus;
+        readonly createdNodes: number;
+        readonly updatedNodes: number;
+        readonly createdEdges: number;
+        readonly skippedOps: number;
+        readonly reasonCode?: BrainstormStepReasonCode;
+        readonly reasonText?: string;
+        readonly finishReason?: "stop" | "length" | "aborted";
+      }[];
+      readonly stepsPlanned: number;
+      readonly stepsCompleted?: number;
+      readonly currentStep?: number;
+      readonly defaultExpanded: boolean;
+    }) => {
+      const { keyId, mode, steps, stepsPlanned, stepsCompleted, currentStep, defaultExpanded } =
+        params;
+      const isLive = mode === "streaming";
+      const totalSteps = Math.max(stepsPlanned, steps.length);
+      const isExpanded = isLive ? true : (stepCardExpandedOverrides[keyId] ?? defaultExpanded);
+
+      const completedCount =
+        stepsCompleted ??
+        steps.filter((s) => (s.status ?? "done") === "done" || s.status === "partial").length;
+
+      let displayedSteps = steps;
+      let hiddenLeadingStepCount = 0;
+      let hiddenStepCount = 0;
+      if (isLive && steps.length > MAX_STREAMING_VISIBLE_STEPS) {
+        const runningIdx = steps.findIndex(
+          (s) => s.status === "running" || s.status === "retrying",
+        );
+        const startIdx =
+          runningIdx > 2 ? Math.min(runningIdx - 1, Math.max(0, steps.length - 3)) : 0;
+        displayedSteps = steps.slice(startIdx, startIdx + 3);
+        hiddenLeadingStepCount = startIdx;
+        hiddenStepCount = Math.max(0, steps.length - (startIdx + displayedSteps.length));
+      }
+
+      const activeStepNum =
+        currentStep && currentStep > 0
+          ? currentStep
+          : (steps.find((s) => s.status === "running" || s.status === "retrying")?.step ??
+            Math.max(1, steps.length));
+
+      return (
+        <div
+          className={`chat-steps ${isLive ? "is-streaming" : "is-completed"} ${isExpanded ? "is-expanded" : "is-collapsed"}`.trim()}
+          data-chat-step-card={keyId}
+          data-step-card-mode={mode}
+          data-step-card-expanded={isExpanded ? "true" : "false"}
+        >
+          <div className="chat-steps__head">
+            <div className="chat-steps__title-group">
+              {isLive ? (
+                <>
+                  <span className="chat-steps__title">
+                    {totalSteps > 1 ? "正在展开" : "正在执行"}
+                  </span>
+                  {totalSteps > 0 ? (
+                    <span className="chat-steps__counter" data-step-counter="true">
+                      步骤 {Math.min(activeStepNum, totalSteps)} / {totalSteps}
+                    </span>
+                  ) : null}
+                </>
+              ) : (
+                <>
+                  <span className="chat-steps__title">执行步骤</span>
+                  <span className="chat-steps__counter" data-step-counter="true">
+                    {completedCount} / {Math.max(1, totalSteps)} 完成
+                  </span>
+                </>
+              )}
+            </div>
+
+            {isLive ? (
+              <button
+                type="button"
+                className="chat-steps__action-btn"
+                data-step-stop-btn="true"
+                onClick={onStopStreaming}
+              >
+                停止
+              </button>
+            ) : (
+              <button
+                type="button"
+                className="chat-steps__action-btn"
+                data-step-toggle={keyId}
+                aria-expanded={isExpanded}
+                onClick={() =>
+                  setStepCardExpandedOverrides((prev) => ({
+                    ...prev,
+                    [keyId]: !isExpanded,
+                  }))
+                }
+              >
+                {isExpanded ? "收起" : "展开"}
+              </button>
+            )}
+          </div>
+
+          {isExpanded ? (
+            <ul className="chat-steps__list" data-step-list="true">
+              {hiddenLeadingStepCount > 0 ? (
+                <li className="chat-steps__more-hint" data-step-prev-hint="true">
+                  前 {hiddenLeadingStepCount} 步已完成
+                </li>
+              ) : null}
+              {displayedSteps.length === 0 && isLive ? (
+                <li className="chat-steps__row" data-step-row="preparing">
+                  <div className="chat-steps__row-main">
+                    <StepStatusGlyph status="running" />
+                    <span className="chat-steps__goal">正在规划执行步骤…</span>
+                  </div>
+                </li>
+              ) : (
+                displayedSteps.map((st) => {
+                  const status: BrainstormStepStatus = st.status ?? "done";
+                  const metric = formatStepMetric(
+                    st,
+                    isLive && (status === "running" || status === "retrying"),
+                  );
+                  const reasonText = resolveStepReasonText({ ...st, status });
+                  const showReason =
+                    reasonText !== null &&
+                    (status === "partial" ||
+                      status === "skipped" ||
+                      status === "retrying" ||
+                      Boolean(st.reasonText));
+
+                  return (
+                    <li
+                      key={`${keyId}-step-${st.id ?? st.step}-${st.goal}`}
+                      className={`chat-steps__row is-${status}`}
+                      data-step-row={st.step}
+                      data-step-row-status={status}
+                    >
+                      <div className="chat-steps__row-main">
+                        <StepStatusGlyph status={status} />
+                        <span className="chat-steps__goal">{st.goal}</span>
+                        {metric ? (
+                          <span className="chat-steps__metric" data-step-metric={st.step}>
+                            {metric}
+                          </span>
+                        ) : null}
+                      </div>
+                      {showReason ? (
+                        <div className="chat-steps__reason" data-step-reason={st.step}>
+                          {reasonText}
+                        </div>
+                      ) : null}
+                    </li>
+                  );
+                })
+              )}
+              {hiddenStepCount > 0 ? (
+                <li className="chat-steps__more-hint" data-step-more-hint="true">
+                  还有 {hiddenStepCount} 步
+                </li>
+              ) : null}
+            </ul>
+          ) : null}
+        </div>
+      );
+    },
+    [onStopStreaming, stepCardExpandedOverrides],
+  );
+
   const renderReceiptCard = useCallback(
     (
       messageId: string,
@@ -1079,11 +2090,16 @@ export const BrainstormChatPanel = memo(function BrainstormChatPanel({
       partialCompleted: boolean,
     ) => {
       const isUndone = summary.undone === true;
+      const isMultiStep = (summary.stepSummaries?.length ?? 0) > 1;
       const isExpanded = Boolean(expandedReceipts[messageId]);
-      const visibleEntries = isExpanded
-        ? summary.entries
-        : summary.entries.slice(0, MAX_RECEIPT_COLLAPSED_ROWS);
-      const hiddenCount = Math.max(0, summary.entries.length - visibleEntries.length);
+
+      const mergedRows = buildMergedReceiptRows(summary.entries);
+      const visibleRows = isExpanded
+        ? mergedRows
+        : isMultiStep
+          ? []
+          : mergedRows.slice(0, MAX_RECEIPT_COLLAPSED_ROWS);
+      const hiddenCount = isMultiStep ? 0 : Math.max(0, mergedRows.length - visibleRows.length);
       const statsText = formatReceiptStats(summary);
 
       const resolvedAffectedIds = summary.affectedNodeIds
@@ -1095,22 +2111,132 @@ export const BrainstormChatPanel = memo(function BrainstormChatPanel({
 
       const headerSuffix = isUndone ? " · 已撤回" : partialCompleted ? " · 部分完成" : "";
 
+      const warningParts: string[] = [];
+      if (summary.truncated === true) {
+        warningParts.push("输出被截断");
+      }
+      if (summary.skippedOps > 0) {
+        const topReasons = Array.from(
+          new Set(summary.skipped.map((s) => formatSkipReasonLabel(s.reason))),
+        ).slice(0, 2);
+        const reasonSuffix = topReasons.length > 0 ? `（${topReasons.join("、")}）` : "";
+        warningParts.push(`${summary.skippedOps} 项操作被跳过${reasonSuffix}`);
+      }
+      const warningText = warningParts.join(" · ");
+
       return (
         <div
-          className={`chat-receipt ${isUndone ? "is-undone" : ""}`.trim()}
+          className={`chat-receipt ${isUndone ? "is-undone" : ""} ${isMultiStep && !isExpanded ? "is-collapsed" : ""}`.trim()}
           data-chat-receipt={messageId}
           data-receipt-undone={isUndone ? "true" : "false"}
+          data-receipt-expanded={isExpanded ? "true" : "false"}
+          data-receipt-multistep={isMultiStep ? "true" : "false"}
         >
           <div className="chat-receipt__head">
-            <span className="chat-receipt__title">
-              图谱 · 第 {turnNumber} 轮{headerSuffix}
-            </span>
-            {statsText ? <span className="chat-receipt__stats">{statsText}</span> : null}
+            <div className="chat-receipt__head-left">
+              <span className="chat-receipt__title">
+                图谱 · 第 {turnNumber} 轮{headerSuffix}
+              </span>
+              {statsText ? <span className="chat-receipt__stats">{statsText}</span> : null}
+            </div>
+            {isMultiStep && mergedRows.length > 0 ? (
+              <button
+                type="button"
+                className="chat-receipt__toggle-btn"
+                data-receipt-toggle={messageId}
+                aria-expanded={isExpanded}
+                onClick={() =>
+                  setExpandedReceipts((prev) => ({ ...prev, [messageId]: !isExpanded }))
+                }
+              >
+                {isExpanded ? "收起" : "展开"}
+              </button>
+            ) : null}
           </div>
 
-          {visibleEntries.length > 0 ? (
+          {warningText.length > 0 ? (
+            <div className="chat-receipt__warning" data-receipt-warning="true" role="status">
+              {warningText}
+            </div>
+          ) : null}
+
+          {visibleRows.length > 0 ? (
             <ul className="chat-receipt__list">
-              {visibleEntries.map((entry, idx) => {
+              {visibleRows.map((row, idx) => {
+                if (row.kind === "merged_content_updates") {
+                  const mergedKey = `${messageId}-merged-${idx}`;
+                  const showAllMerged =
+                    Boolean(expandedMergedUpdates[mergedKey]) || (isMultiStep && isExpanded);
+                  const shownNodes = showAllMerged
+                    ? row.nodes
+                    : row.nodes.slice(0, MAX_MERGED_UPDATES_INLINE);
+                  const hiddenMergedCount = Math.max(0, row.nodes.length - shownNodes.length);
+                  return (
+                    <li
+                      key={mergedKey}
+                      className="chat-receipt__row chat-receipt__row--merged"
+                      data-receipt-merged-updates="true"
+                    >
+                      <span className="chat-receipt__sym" aria-hidden="true">
+                        {row.symbol}
+                      </span>
+                      <span className="chat-receipt__merged-body">
+                        <span className="chat-receipt__merged-lead">
+                          {row.nodes.length} 个节点补充了正文：
+                        </span>
+                        {shownNodes.map((item, nIdx) => {
+                          const resolvedId = resolveCurrentNodeId(item.nodeId, nodeIdRemap);
+                          const exists = nodeById.has(resolvedId);
+                          return (
+                            <Fragment key={`${mergedKey}-n-${item.nodeId}`}>
+                              {nIdx > 0 ? (
+                                <span className="chat-receipt__merged-sep" aria-hidden="true">
+                                  {" "}
+                                  ·{" "}
+                                </span>
+                              ) : null}
+                              {exists ? (
+                                <button
+                                  type="button"
+                                  className="chat-receipt__node-btn"
+                                  data-receipt-node-id={resolvedId}
+                                  onClick={() => onLocateNode(resolvedId)}
+                                >
+                                  {item.title}
+                                </button>
+                              ) : (
+                                <span className="chat-receipt__plain">{item.title}</span>
+                              )}
+                            </Fragment>
+                          );
+                        })}
+                        {hiddenMergedCount > 0 ? (
+                          <>
+                            <span className="chat-receipt__merged-sep" aria-hidden="true">
+                              {" "}
+                              ·{" "}
+                            </span>
+                            <button
+                              type="button"
+                              className="chat-receipt__merged-more"
+                              data-receipt-merged-expand={messageId}
+                              onClick={() =>
+                                setExpandedMergedUpdates((prev) => ({
+                                  ...prev,
+                                  [mergedKey]: true,
+                                }))
+                              }
+                            >
+                              … 其余 {hiddenMergedCount} 个
+                            </button>
+                          </>
+                        ) : null}
+                      </span>
+                    </li>
+                  );
+                }
+
+                const entry = row.entry;
                 const resolvedId = resolveCurrentNodeId(entry.nodeId, nodeIdRemap);
                 const exists = !entry.deleted && nodeById.has(resolvedId);
                 return (
@@ -1140,7 +2266,7 @@ export const BrainstormChatPanel = memo(function BrainstormChatPanel({
             </ul>
           ) : null}
 
-          {hiddenCount > 0 ? (
+          {!isMultiStep && hiddenCount > 0 ? (
             <button
               type="button"
               className="chat-receipt__more"
@@ -1149,7 +2275,7 @@ export const BrainstormChatPanel = memo(function BrainstormChatPanel({
             >
               还有 {hiddenCount} 项 ›
             </button>
-          ) : isExpanded && summary.entries.length > MAX_RECEIPT_COLLAPSED_ROWS ? (
+          ) : !isMultiStep && isExpanded && mergedRows.length > MAX_RECEIPT_COLLAPSED_ROWS ? (
             <button
               type="button"
               className="chat-receipt__more"
@@ -1217,6 +2343,7 @@ export const BrainstormChatPanel = memo(function BrainstormChatPanel({
     [
       canRedoMessage,
       canUndoMessage,
+      expandedMergedUpdates,
       expandedReceipts,
       getRedoDisabledTitle,
       getUndoDisabledTitle,
@@ -1230,26 +2357,79 @@ export const BrainstormChatPanel = memo(function BrainstormChatPanel({
     ],
   );
 
-  // Latest assistant reply for mobile soft-keyboard compact mode (max 3 lines)
-  const latestAssistantReplyText = useMemo(() => {
-    if (streamingState && streamingState.status === "streaming") {
-      if (streamingState.appliedOpsCount > 0) {
-        return `正在整理图谱… ${streamingState.appliedOpsCount}${
-          streamingState.totalOpsSeen > streamingState.appliedOpsCount
-            ? ` / ${streamingState.totalOpsSeen}`
-            : ""
-        }`;
-      }
-      return streamingState.chatText.trim() || "正在思考…";
+  // Compact mobile soft-keyboard line (streaming 1-line step progress, or completed factSummary + primary chip)
+  const compactStreamingLabel = useMemo(() => {
+    if (streamingState?.status !== "streaming") return "";
+    const total = Math.max(streamingState.stepsPlanned ?? 0, streamingState.steps?.length ?? 0);
+    if (activeStreamingStep) {
+      return total > 0
+        ? `步骤 ${activeStreamingStep.step} / ${total} · ${activeStreamingStep.goal}`
+        : activeStreamingStep.goal;
     }
-    for (let i = messages.length - 1; i >= 0; i -= 1) {
-      const m = messages[i];
-      if (m && m.role === "assistant" && m.content.trim().length > 0) {
-        return m.content.trim();
-      }
+    if (streamingState.appliedOpsCount > 0) {
+      return `正在整理图谱… 已应用 ${streamingState.appliedOpsCount} 项`;
     }
-    return "";
-  }, [messages, streamingState]);
+    return "正在规划执行步骤…";
+  }, [activeStreamingStep, streamingState]);
+
+  const compactLatestCompleted = useMemo<{
+    readonly text: string;
+    readonly primaryAction: BrainstormSuggestedAction | null;
+    readonly summary: BrainstormAppliedSummary | null;
+    readonly messageId: string | null;
+  }>(() => {
+    if (!latestAssistantEntry) {
+      return { text: "", primaryAction: null, summary: null, messageId: null };
+    }
+    const { message, summary } = latestAssistantEntry;
+    const factText = summary?.factSummary?.trim() ?? "";
+    const fallbackText = message.content.trim().split(/\r?\n/)[0]?.trim() ?? "";
+    const primaryAction =
+      isLatestMessageAssistant &&
+      !isViewingHistoricalThread &&
+      summary?.suggestedNextActions?.length
+        ? (summary.suggestedNextActions.find((a) => a.primary) ?? null)
+        : null;
+    return {
+      text: factText || fallbackText,
+      primaryAction,
+      summary,
+      messageId: message.id,
+    };
+  }, [isLatestMessageAssistant, isViewingHistoricalThread, latestAssistantEntry]);
+
+  // Context row display label (Designer §4.1)
+  const contextRowDisplayLabel = useMemo(() => {
+    if (isStreaming && activeStreamingStep) {
+      const total = Math.max(streamingState?.stepsPlanned ?? 0, streamingState?.steps?.length ?? 0);
+      return total > 0
+        ? `步骤 ${activeStreamingStep.step} / ${total} · ${activeStreamingStep.goal}`
+        : activeStreamingStep.goal;
+    }
+    const focusTitle = effectiveFocusNode ? getNodeDisplayTitle(effectiveFocusNode) : "";
+    const { expandedCount, totalCount } = moduleCoverageStats;
+    if (focusTitle.length > 0) {
+      if (totalCount > 0 && expandedCount < totalCount) {
+        return `聚焦 ${focusTitle} · 已展开 ${expandedCount} / ${totalCount} 个模块`;
+      }
+      if (totalCount > 0 && expandedCount >= totalCount) {
+        return `聚焦 ${focusTitle} · 共 ${activeNodes.length} 个节点`;
+      }
+      return `聚焦 ${focusTitle} · ${activeNodes.length} 个节点`;
+    }
+    if (totalCount > 0 && expandedCount < totalCount) {
+      return `已展开 ${expandedCount} / ${totalCount} 个模块`;
+    }
+    return `${activeNodes.length} 个节点`;
+  }, [
+    activeNodes.length,
+    activeStreamingStep,
+    effectiveFocusNode,
+    isStreaming,
+    moduleCoverageStats,
+    streamingState?.steps?.length,
+    streamingState?.stepsPlanned,
+  ]);
 
   const showStarterChips =
     !compactMobileMode && messages.length === 0 && !streamingState && draftText.trim().length === 0;
@@ -1278,16 +2458,61 @@ export const BrainstormChatPanel = memo(function BrainstormChatPanel({
         </div>
       ) : null}
 
-      {/* Mobile Compact Soft-Keyboard Preview (<= 3 lines latest reply or streaming status) */}
+      {/* Mobile Compact Soft-Keyboard Preview (Designer §5.3: 1-line live step + stop OR factSummary + primary chip) */}
       {compactMobileMode ? (
         <div className="brainstorm-chat__compact-preview" data-chat-compact-preview="true">
           {isStreaming ? (
-            <div className="brainstorm-chat__stream-line">
+            <div
+              className="brainstorm-chat__compact-row brainstorm-chat__compact-row--streaming"
+              data-chat-compact-streaming="true"
+            >
               <span className="brainstorm-chat__breath-dot" aria-hidden="true" />
-              <span className="brainstorm-chat__compact-text">{latestAssistantReplyText}</span>
+              <span className="brainstorm-chat__compact-line">{compactStreamingLabel}</span>
+              <button
+                type="button"
+                className="brainstorm-chat__compact-stop-btn"
+                data-compact-stop-btn="true"
+                onClick={onStopStreaming}
+              >
+                停止
+              </button>
             </div>
-          ) : latestAssistantReplyText ? (
-            <p className="brainstorm-chat__compact-text">{latestAssistantReplyText}</p>
+          ) : compactLatestCompleted.text ? (
+            <div
+              className="brainstorm-chat__compact-row brainstorm-chat__compact-row--done"
+              data-chat-compact-done="true"
+            >
+              <span className="brainstorm-chat__compact-line">{compactLatestCompleted.text}</span>
+              {compactLatestCompleted.primaryAction &&
+              compactLatestCompleted.summary &&
+              compactLatestCompleted.messageId ? (
+                <button
+                  type="button"
+                  className={`brainstorm-chat__compact-chip ${compactLatestCompleted.primaryAction.primary ? "" : "brainstorm-chat__compact-chip--secondary"}`.trim()}
+                  data-compact-next-chip="true"
+                  data-compact-next-primary={
+                    compactLatestCompleted.primaryAction.primary ? "true" : "false"
+                  }
+                  onClick={() => {
+                    if (
+                      compactLatestCompleted.primaryAction &&
+                      compactLatestCompleted.summary &&
+                      compactLatestCompleted.messageId
+                    ) {
+                      handleNextActionChipClick(
+                        compactLatestCompleted.primaryAction,
+                        compactLatestCompleted.summary,
+                        compactLatestCompleted.messageId,
+                      );
+                    }
+                  }}
+                >
+                  <span className="chat-next-chip__label">
+                    {compactLatestCompleted.primaryAction.label}
+                  </span>
+                </button>
+              ) : null}
+            </div>
           ) : (
             <p className="brainstorm-chat__compact-placeholder">
               输入想法，实时在上方画布长出思维导图…
@@ -1319,10 +2544,20 @@ export const BrainstormChatPanel = memo(function BrainstormChatPanel({
           ) : null}
 
           {messages.map((msg) => {
+            const isHighlighted = highlightedMessageId === msg.id;
             if (msg.role === "user") {
+              const isChipMsg = Boolean(chipTriggeredUserMsgIds?.has(msg.id));
               return (
-                <div key={msg.id} className="chat-msg chat-msg--user" data-chat-msg-id={msg.id}>
-                  <div className="chat-msg__bubble">
+                <div
+                  key={msg.id}
+                  className={`chat-msg chat-msg--user ${isHighlighted ? "is-highlighted" : ""}`.trim()}
+                  data-chat-msg-id={msg.id}
+                  data-chat-msg-highlighted={isHighlighted ? "true" : undefined}
+                >
+                  <div
+                    className={`chat-msg__bubble ${isChipMsg ? "chat-msg__bubble--chip" : ""}`.trim()}
+                    data-chat-bubble-style={isChipMsg ? "outlined-chip" : "solid"}
+                  >
                     {renderUserContentWithMentions(
                       msg.content,
                       msg.referencedNodeIds,
@@ -1340,14 +2575,74 @@ export const BrainstormChatPanel = memo(function BrainstormChatPanel({
             const summary = parseAppliedSummary(msg.appliedSummaryJson);
             const failedInfo = failedTurnByMessageId?.[msg.id];
             const showReceipt = hasReceiptChanges(summary);
+            const hasFactSummary = Boolean(summary?.factSummary && summary.factSummary.length > 0);
+            const factParts =
+              hasFactSummary && summary?.factSummary
+                ? splitFactSummaryPrefix(summary.factSummary)
+                : null;
+            const honestSupplement =
+              hasFactSummary &&
+              summary?.honestSupplement &&
+              summary.honestSupplement !== summary.factSummary
+                ? summary.honestSupplement
+                : null;
+
+            const stepSummaries = summary?.stepSummaries ?? [];
+            const showStepCard =
+              summary !== null &&
+              stepSummaries.length > 0 &&
+              (stepSummaries.length > 1 || hasAbnormalStepSummaries(summary));
+
+            const isLatestAssistant = msg.id === latestAssistantMessageId;
+            const suggestedActions =
+              isLatestAssistant &&
+              isLatestMessageAssistant &&
+              !isStreaming &&
+              !isViewingHistoricalThread &&
+              summary
+                ? (summary.suggestedNextActions ?? []).slice(0, 2)
+                : [];
+            let primaryClaimed = false;
 
             return (
-              <div key={msg.id} className="chat-msg chat-msg--ai" data-chat-msg-id={msg.id}>
-                {msg.content.trim().length > 0 ? (
+              <div
+                key={msg.id}
+                className={`chat-msg chat-msg--ai ${isHighlighted ? "is-highlighted" : ""}`.trim()}
+                data-chat-msg-id={msg.id}
+                data-chat-msg-highlighted={isHighlighted ? "true" : undefined}
+              >
+                {hasFactSummary && factParts ? (
+                  <div className="chat-msg__fact-block">
+                    <p className="chat-msg__fact" data-chat-fact-summary="true">
+                      {factParts.prefix ? (
+                        <strong className="chat-msg__fact-prefix">{factParts.prefix}</strong>
+                      ) : null}
+                      <span>{factParts.rest}</span>
+                    </p>
+                    {honestSupplement ? (
+                      <p className="chat-msg__supplement" data-chat-honest-supplement="true">
+                        {honestSupplement}
+                      </p>
+                    ) : null}
+                  </div>
+                ) : msg.content.trim().length > 0 ? (
                   <div className="chat-msg__ai-text">
                     <SafeMarkdown content={msg.content} />
                   </div>
                 ) : null}
+
+                {showStepCard && summary
+                  ? renderStepCard({
+                      keyId: msg.id,
+                      mode: "completed",
+                      steps: stepSummaries,
+                      stepsPlanned: Math.max(summary.stepsPlanned ?? 0, stepSummaries.length),
+                      ...(summary.stepsCompleted !== undefined
+                        ? { stepsCompleted: summary.stepsCompleted }
+                        : {}),
+                      defaultExpanded: isLatestAssistant && !isStreaming,
+                    })
+                  : null}
 
                 {showReceipt
                   ? renderReceiptCard(
@@ -1358,7 +2653,46 @@ export const BrainstormChatPanel = memo(function BrainstormChatPanel({
                     )
                   : null}
 
-                {failedInfo ? (
+                {suggestedActions.length > 0 && summary ? (
+                  <div className="chat-next-actions" data-chat-next-actions="true">
+                    {suggestedActions.map((action) => {
+                      const isPrimary = action.primary && !primaryClaimed;
+                      if (isPrimary) {
+                        primaryClaimed = true;
+                      }
+                      const resolvedTargets = (action.targetNodeIds ?? [])
+                        .map((id) => resolveCurrentNodeId(id, nodeIdRemap))
+                        .filter((id) => nodeById.has(id));
+                      return (
+                        <button
+                          key={`${msg.id}-next-${action.kind}-${action.label}`}
+                          type="button"
+                          className={`chat-next-chip ${isPrimary ? "chat-next-chip--primary" : "chat-next-chip--secondary"}`}
+                          data-chat-next-chip={action.kind}
+                          data-chat-next-primary={isPrimary ? "true" : "false"}
+                          disabled={isStreaming}
+                          onMouseEnter={() => {
+                            if (resolvedTargets.length > 0) {
+                              onPreviewTargetNodes?.(resolvedTargets);
+                            }
+                          }}
+                          onMouseLeave={() => onPreviewTargetNodes?.([])}
+                          onFocus={() => {
+                            if (resolvedTargets.length > 0) {
+                              onPreviewTargetNodes?.(resolvedTargets);
+                            }
+                          }}
+                          onBlur={() => onPreviewTargetNodes?.([])}
+                          onClick={() => handleNextActionChipClick(action, summary, msg.id)}
+                        >
+                          <span className="chat-next-chip__label">{action.label}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                ) : null}
+
+                {failedInfo && !suggestedActions.some((a) => a.kind === "retry_failed") ? (
                   <div className="chat-msg__error-row" data-chat-error-row={msg.id}>
                     <span>
                       {failedInfo.errorMessage?.trim()
@@ -1391,7 +2725,7 @@ export const BrainstormChatPanel = memo(function BrainstormChatPanel({
             );
           })}
 
-          {/* Live in-flight turn (not yet persisted to storage) */}
+          {/* Live in-flight turn: single in-place step card ONLY (raw unverified model draft hidden during streaming) */}
           {streamingState && streamingState.status === "streaming" ? (
             <>
               {!messages.some((m) => m.id === streamingState.userMessageId) ? (
@@ -1399,7 +2733,12 @@ export const BrainstormChatPanel = memo(function BrainstormChatPanel({
                   className="chat-msg chat-msg--user"
                   data-chat-msg-id={streamingState.userMessageId}
                 >
-                  <div className="chat-msg__bubble">
+                  <div
+                    className={`chat-msg__bubble ${streamingState.chipTriggered ? "chat-msg__bubble--chip" : ""}`.trim()}
+                    data-chat-bubble-style={
+                      streamingState.chipTriggered ? "outlined-chip" : "solid"
+                    }
+                  >
                     {renderUserContentWithMentions(
                       streamingState.userContent,
                       streamingState.userReferencedNodeIds,
@@ -1416,27 +2755,19 @@ export const BrainstormChatPanel = memo(function BrainstormChatPanel({
                 data-chat-streaming="true"
                 data-chat-msg-id={streamingState.assistantMessageId}
               >
-                <div className="chat-msg__ai-text">
-                  {streamingState.chatText.length > 0 ? (
-                    <SafeMarkdown
-                      content={streamingState.chatText}
-                      showCaret={streamingState.appliedOpsCount === 0}
-                    />
-                  ) : (
-                    <span className="chat-msg__cursor" role="status" aria-label="生成中" />
-                  )}
-                </div>
-
-                {streamingState.appliedOpsCount > 0 || streamingState.totalOpsSeen > 0 ? (
-                  <div className="brainstorm-chat__stream-line" data-chat-ops-progress="true">
-                    <span className="brainstorm-chat__breath-dot" aria-hidden="true" />
-                    <span>
-                      {streamingState.totalOpsSeen > streamingState.appliedOpsCount
-                        ? `正在整理图谱… ${streamingState.appliedOpsCount} / ${streamingState.totalOpsSeen}`
-                        : `正在整理图谱… 已应用 ${streamingState.appliedOpsCount} 项变更`}
-                    </span>
-                  </div>
-                ) : null}
+                {renderStepCard({
+                  keyId: `live-${streamingState.turnId}`,
+                  mode: "streaming",
+                  steps: streamingState.steps ?? [],
+                  stepsPlanned: Math.max(
+                    streamingState.stepsPlanned ?? 0,
+                    streamingState.steps?.length ?? 0,
+                  ),
+                  ...(streamingState.currentStep !== undefined
+                    ? { currentStep: streamingState.currentStep }
+                    : {}),
+                  defaultExpanded: true,
+                })}
               </div>
             </>
           ) : null}
@@ -1462,52 +2793,31 @@ export const BrainstormChatPanel = memo(function BrainstormChatPanel({
           </div>
         ) : null}
 
-        {/* Context Row (hidden in compact mobile keyboard mode) */}
+        {/* Context Row (clickable dotted-underline trigger for "Agent 这一轮看到的"; hidden in compact mobile keyboard mode) */}
         {!compactMobileMode ? (
-          <div className="brainstorm-chat__context-row" data-chat-context-row="true">
+          <div
+            ref={contextRowRef}
+            className="brainstorm-chat__context-row"
+            data-chat-context-row="true"
+          >
             <div className="brainstorm-chat__context-left">
-              <span>{activeNodes.length} 个节点</span>
-              {effectiveFocusNode
-                ? (() => {
-                    const resolvedPinnedFocusId = pinnedFocusNodeId
-                      ? resolveCurrentNodeId(pinnedFocusNodeId, nodeIdRemap)
-                      : null;
-                    const hasActivePinnedFocus =
-                      resolvedPinnedFocusId !== null && nodeById.has(resolvedPinnedFocusId);
-                    const isEffectiveFocusPinned =
-                      hasActivePinnedFocus && resolvedPinnedFocusId === effectiveFocusNode.id;
-                    return (
-                      <>
-                        <span aria-hidden="true">·</span>
-                        <button
-                          type="button"
-                          className={`brainstorm-chat__focus-btn ${isEffectiveFocusPinned ? "is-pinned" : ""}`.trim()}
-                          data-chat-focus-btn="true"
-                          data-focus-pinned={isEffectiveFocusPinned ? "true" : "false"}
-                          title={
-                            hasActivePinnedFocus || selectedNode
-                              ? "点击清除聚焦"
-                              : "点击固定聚焦该节点"
-                          }
-                          onClick={() => {
-                            if (hasActivePinnedFocus || selectedNode) {
-                              onClearFocusNode();
-                            } else if (onPinFocusNode) {
-                              onPinFocusNode(effectiveFocusNode.id);
-                            } else {
-                              onClearFocusNode();
-                            }
-                          }}
-                        >
-                          <span className="brainstorm-chat__focus-label">
-                            {isEffectiveFocusPinned ? "已聚焦" : "聚焦"}{" "}
-                            {getNodeDisplayTitle(effectiveFocusNode)}
-                          </span>
-                        </button>
-                      </>
-                    );
-                  })()
-                : null}
+              <button
+                type="button"
+                className={`brainstorm-chat__focus-btn brainstorm-chat__context-trigger ${contextPopoverVisible ? "is-open" : ""}`.trim()}
+                data-chat-focus-btn="true"
+                data-chat-context-trigger="true"
+                aria-haspopup="dialog"
+                aria-expanded={contextPopoverVisible}
+                title="查看 Agent 这一轮看到的上下文"
+                onClick={() => {
+                  if (inert) return;
+                  setMentionTrigger(null);
+                  setModelMenuOpen(false);
+                  setContextPopoverOpen((prev) => !prev);
+                }}
+              >
+                <span className="brainstorm-chat__focus-label">{contextRowDisplayLabel}</span>
+              </button>
             </div>
 
             <div ref={modelMenuWrapRef} className="brainstorm-chat__model-wrap">
@@ -1521,6 +2831,7 @@ export const BrainstormChatPanel = memo(function BrainstormChatPanel({
                     aria-expanded={modelMenuOpen && !inert}
                     onClick={() => {
                       if (inert) return;
+                      setContextPopoverOpen(false);
                       setModelMenuOpen((prev) => !prev);
                     }}
                   >
@@ -1758,6 +3069,98 @@ export const BrainstormChatPanel = memo(function BrainstormChatPanel({
             return typeof document !== "undefined"
               ? createPortal(menuNode, document.body)
               : menuNode;
+          })()
+        : null}
+
+      {/* Portaled Context Transparency Popover ("Agent 这一轮看到的", z-index 45, inert-safe) */}
+      {contextPopoverVisible && contextPopoverAnchorRect
+        ? (() => {
+            const scopeDesc = effectiveFocusNode ? "聚焦节点及其下两层" : "当前画布全貌";
+            const recentMsgCount = Math.min(messages.length, 20);
+            const hasPinned = Boolean(
+              pinnedFocusNodeId &&
+                nodeById.has(resolveCurrentNodeId(pinnedFocusNodeId, nodeIdRemap)),
+            );
+            const popoverNode = (
+              <div
+                ref={contextPopoverRef}
+                className="brainstorm-context-popover"
+                role="dialog"
+                aria-label="Agent 这一轮看到的"
+                data-chat-context-popover="true"
+                data-ui-overlay="true"
+                style={{
+                  left: `${contextPopoverAnchorRect.left}px`,
+                  bottom: `${contextPopoverAnchorRect.bottom}px`,
+                  width: `${contextPopoverAnchorRect.width}px`,
+                  maxHeight: `${contextPopoverAnchorRect.maxHeight}px`,
+                }}
+                onPointerDown={(e) => {
+                  e.stopPropagation();
+                }}
+              >
+                <div className="brainstorm-context-popover__head">
+                  <div className="brainstorm-context-popover__title">Agent 这一轮看到的</div>
+                  {hasPinned ? (
+                    <button
+                      type="button"
+                      className="brainstorm-context-popover__clear-btn"
+                      data-context-clear-focus="true"
+                      onClick={() => {
+                        onClearFocusNode();
+                        setContextPopoverOpen(false);
+                      }}
+                    >
+                      清除聚焦
+                    </button>
+                  ) : null}
+                </div>
+                <div className="brainstorm-context-popover__meta" data-context-popover-meta="true">
+                  {scopeDesc} · {activeNodes.length} 个节点 · 最近 {recentMsgCount} 条消息
+                </div>
+
+                {moduleCoverageStats.modules.length > 0 ? (
+                  <ul className="brainstorm-context-popover__list" data-context-module-list="true">
+                    {moduleCoverageStats.modules.map((mod) => {
+                      const depthDots = Math.min(3, Math.max(1, mod.maxSubtreeDepth));
+                      return (
+                        <li key={mod.nodeId} className="brainstorm-context-popover__row">
+                          <button
+                            type="button"
+                            className={`brainstorm-context-popover__item ${mod.isLeaf ? "is-leaf" : "is-expanded"}`}
+                            data-context-module-id={mod.nodeId}
+                            data-context-module-depth={depthDots}
+                            onClick={() => handleContextModuleSelect(mod.nodeId, mod.title)}
+                          >
+                            <span className="brainstorm-context-popover__name">{mod.title}</span>
+                            <span
+                              className="brainstorm-context-popover__dots"
+                              role="img"
+                              aria-label={`深度 ${depthDots} / 3`}
+                            >
+                              {[1, 2, 3].map((level) => (
+                                <span
+                                  key={level}
+                                  className={`brainstorm-context-popover__dot ${level <= depthDots ? "is-filled" : ""}`.trim()}
+                                  aria-hidden="true"
+                                />
+                              ))}
+                            </span>
+                          </button>
+                        </li>
+                      );
+                    })}
+                  </ul>
+                ) : (
+                  <div className="brainstorm-context-popover__empty">
+                    当前画布暂无一级模块（共 {activeNodes.length} 个节点）
+                  </div>
+                )}
+              </div>
+            );
+            return typeof document !== "undefined"
+              ? createPortal(popoverNode, document.body)
+              : popoverNode;
           })()
         : null}
     </div>

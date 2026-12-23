@@ -94,8 +94,17 @@ export interface UnifiedRightPanelHandle {
   readonly flush: () => void;
 }
 
+export interface NodeChatProvenance {
+  readonly messageId: string;
+  readonly turnNumber: number;
+  readonly model?: string | null;
+  readonly createdAt?: number;
+}
+
 export interface UnifiedRightPanelProps {
   readonly node: CanvasNode | null;
+  readonly nodeChatProvenance?: NodeChatProvenance | null;
+  readonly onJumpToChatMessage?: (messageId: string) => void;
   /** v0.6-M3 single right-panel segmented mode (`"chat"` | `"card"`). Optional for standalone card tests. */
   readonly panelOpen?: boolean;
   readonly panelMode?: RightPanelMode;
@@ -351,6 +360,8 @@ function hasNonEmptySelection(): boolean {
 
 export const UnifiedRightPanel = memo(function UnifiedRightPanel({
   node,
+  nodeChatProvenance = null,
+  onJumpToChatMessage,
   panelOpen,
   panelMode = "card",
   onChangePanelMode,
@@ -2037,8 +2048,9 @@ export const UnifiedRightPanel = memo(function UnifiedRightPanel({
   const metaParts: string[] = [];
   if (node.kind === "note" || node.kind === "ai_branch") {
     if (nodeHasAi && node.aiMeta) {
-      if (node.aiMeta.model.trim().length > 0) {
-        metaParts.push(node.aiMeta.model.trim());
+      const resolvedModel = node.aiMeta.model.trim() || nodeChatProvenance?.model?.trim() || "";
+      if (resolvedModel.length > 0) {
+        metaParts.push(resolvedModel);
       }
       const statusText =
         aiStatus === "streaming"
@@ -2049,23 +2061,31 @@ export const UnifiedRightPanel = memo(function UnifiedRightPanel({
               ? "出错"
               : aiStatus === "aborted"
                 ? "已停止"
-                : node.aiMeta.timestampLabel || formatClockLabel(node.updatedAt);
+                : node.aiMeta.timestampLabel.trim() ||
+                  formatClockLabel(nodeChatProvenance?.createdAt ?? node.createdAt);
       metaParts.push(statusText);
-      metaParts.push(`${node.content.trim().length.toLocaleString("en-US")} 字`);
+      if (!nodeChatProvenance) {
+        metaParts.push(`${node.content.trim().length.toLocaleString("en-US")} 字`);
+      }
       if (hasCacheHit) metaParts.push("已缓存");
       if (isEditedAnswer) metaParts.push("已编辑");
+    } else if (nodeChatProvenance) {
+      if (nodeChatProvenance.model && nodeChatProvenance.model.trim().length > 0) {
+        metaParts.push(nodeChatProvenance.model.trim());
+      }
+      metaParts.push(formatClockLabel(nodeChatProvenance.createdAt ?? node.createdAt));
     } else {
       metaParts.push("笔记");
       metaParts.push(formatClockLabel(node.updatedAt));
       metaParts.push(`${node.content.trim().length.toLocaleString("en-US")} 字`);
     }
   } else if (node.kind === "table") {
-    metaParts.push("表格");
-    metaParts.push(formatClockLabel(node.updatedAt));
+    metaParts.push(nodeChatProvenance?.model?.trim() || "表格");
+    metaParts.push(formatClockLabel(nodeChatProvenance?.createdAt ?? node.updatedAt));
     metaParts.push(`${node.table.columns.length} 列 × ${node.table.rows.length} 行`);
   } else {
-    metaParts.push("时间线");
-    metaParts.push(formatClockLabel(node.updatedAt));
+    metaParts.push(nodeChatProvenance?.model?.trim() || "时间线");
+    metaParts.push(formatClockLabel(nodeChatProvenance?.createdAt ?? node.updatedAt));
     metaParts.push(`共 ${node.timeline.items.length} 项`);
   }
 
@@ -2398,8 +2418,36 @@ export const UnifiedRightPanel = memo(function UnifiedRightPanel({
           {/* ==================== TAB 1: DETAIL ==================== */}
           {effectiveTab === "detail" ? (
             <>
-              <div className="unified-panel__meta-row">
-                <span className="unified-panel__meta">{metaParts.join(" · ")}</span>
+              <div className="unified-panel__meta-row" data-panel-meta-row="true">
+                <span className="unified-panel__meta">
+                  <span>{metaParts.join(" · ")}</span>
+                  {nodeChatProvenance ? (
+                    <>
+                      <span aria-hidden="true"> · </span>
+                      {onJumpToChatMessage ? (
+                        <button
+                          type="button"
+                          className="unified-panel__provenance-btn"
+                          data-jump-to-chat-turn={nodeChatProvenance.turnNumber}
+                          data-jump-to-chat-msg={nodeChatProvenance.messageId}
+                          onClick={() => {
+                            flushAllDrafts();
+                            setMenuOpen(false);
+                            setLocalTouchSelectionActive(false);
+                            onClearSelection?.();
+                            onJumpToChatMessage(nodeChatProvenance.messageId);
+                          }}
+                        >
+                          第 {nodeChatProvenance.turnNumber} 轮生成
+                        </button>
+                      ) : (
+                        <span data-jump-to-chat-turn={nodeChatProvenance.turnNumber}>
+                          第 {nodeChatProvenance.turnNumber} 轮生成
+                        </span>
+                      )}
+                    </>
+                  ) : null}
+                </span>
                 {isNoteLike && contextCrossLinkNodes.length > 0 ? (
                   <button
                     type="button"

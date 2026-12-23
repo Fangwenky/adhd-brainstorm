@@ -766,9 +766,9 @@ describe("autoLayout — stable-anchor incremental brainstorm layout engine", ()
       expect(s1.width).toBe(268);
       expect(s1.height).toBeGreaterThanOrEqual(140);
       expect(s2.height).toBeGreaterThanOrEqual(180);
-      expect(s5.height).toBeGreaterThanOrEqual(290);
       expect(s2.height).toBeGreaterThan(s1.height);
-      expect(s5.height).toBeGreaterThan(s2.height);
+      // Card face caps visible keyPoints to 3 (matching NoteCard MAX_CANVAS_KEY_POINTS = 3)
+      expect(s5.height).toBe(s2.height);
 
       // Plain note without keyPoints grows when markdown lines are appended
       const shortPlain = makeNode("plain", {
@@ -1206,6 +1206,93 @@ describe("autoLayout — stable-anchor incremental brainstorm layout engine", ()
           noteXLarge + AUTO_LAYOUT_MIN_GAP_PX,
         );
       }
+    });
+  });
+
+  describe("[v0.7-M3] Brainstorm card hidden meta row & conditional >120 char body hint height calibration", () => {
+    it("accounts for conditional '正文 · N 字' height when body exceeds 120 chars and keeps siblings collision-free after update_node", () => {
+      const shortBodyNote = makeNode("bs-cal", {
+        width: 268,
+        height: null,
+        title: "01 任务契约",
+        content: "简短说明",
+        aiMeta: {
+          providerId: "p1",
+          model: "MiniMax-M3.1-Flash",
+          status: "completed",
+          timestampLabel: "20:13",
+          keyPoints: [
+            "输入：目标、环境、约束与边界条件",
+            "失败策略：澄清、拒绝、降级与回滚",
+            "验收标准：明确可度量的完成定义",
+          ],
+          keyPointsSource: "stream",
+        },
+      });
+      const longBodyNote = makeNode("bs-cal", {
+        ...shortBodyNote,
+        content: "任务契约是 Agent 与使用者之间明确目标边界、权限约束与失败降级策略的协议。".repeat(
+          6,
+        ),
+      });
+      const manualPromptNote = makeNode("manual-cal", {
+        ...shortBodyNote,
+        prompt: "什么是任务契约？",
+      });
+
+      const hShort = estimateNodeSize(shortBodyNote).height;
+      const hLong = estimateNodeSize(longBodyNote).height;
+      const hManual = estimateNodeSize(manualPromptNote).height;
+
+      // Body > 120 chars adds ~22px for static '正文 · N 字' footer without over-padding short cards
+      expect(hLong).toBeGreaterThan(hShort);
+      expect(hLong - hShort).toBeGreaterThanOrEqual(20);
+      expect(hLong - hShort).toBeLessThanOrEqual(28);
+      // Manual Ask AI card (keeps top model·time meta row) estimates taller than Brainstorm card (hides face meta)
+      expect(hManual).toBeGreaterThan(hShort);
+
+      // Queued Brainstorm card retains top status/meta row and does not reserve completed body hint height
+      const queuedNote = makeNode("bs-queued", {
+        ...shortBodyNote,
+        aiMeta: {
+          providerId: "p1",
+          model: "MiniMax-M3.1-Flash",
+          status: "queued",
+          timestampLabel: "20:13",
+          keyPoints: [
+            "输入：目标、环境、约束与边界条件",
+            "失败策略：澄清、拒绝、降级与回滚",
+            "验收标准：明确可度量的完成定义",
+          ],
+          keyPointsSource: "stream",
+        },
+      });
+      expect(estimateNodeSize(queuedNote).height).toBeGreaterThan(hShort);
+
+      // Reflow after update_node adds long body pushes sibling down cleanly with >= 24px clearance
+      const sib = makeNode("bs-sib", {
+        x: 336,
+        y: hShort + AUTO_LAYOUT_MIN_GAP_PX,
+        width: 268,
+        height: null,
+        parentId: "root",
+        title: "02 上下文装配",
+        content: "短内容",
+      });
+      const root = makeNode("root", { x: 0, y: 0, width: 268, height: null, isRoot: true });
+      const updatedAtPos = { ...longBodyNote, x: 336, y: 0, parentId: "root" };
+      const delta = relaxAfterNodeResize({
+        updatedNodeIds: [updatedAtPos.id],
+        nodes: [root, updatedAtPos, sib],
+        edges: [makeBranch("e-r-1", "root", updatedAtPos.id), makeBranch("e-r-2", "root", sib.id)],
+        nodeSizes: new Map([
+          [updatedAtPos.id, { width: 268, height: hShort }],
+          [sib.id, { width: 268, height: 140 }],
+        ]),
+      });
+      expect(delta.movedNodeIds).toContain("bs-sib");
+      const nextSibY = delta.positions.get("bs-sib")?.y ?? 0;
+      expect(nextSibY).toBeGreaterThanOrEqual(hLong + AUTO_LAYOUT_MIN_GAP_PX);
     });
   });
 });

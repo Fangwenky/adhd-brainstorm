@@ -39,6 +39,7 @@ export interface TableCardProps {
   readonly flashing?: boolean;
   readonly pulsing?: boolean;
   readonly growing?: boolean;
+  readonly previewOutline?: boolean;
   readonly dragging: boolean;
   readonly streaming?: boolean;
   readonly aiError?: string | null;
@@ -110,6 +111,7 @@ export const TableCard = memo(function TableCard({
   flashing = false,
   pulsing = false,
   growing = false,
+  previewOutline = false,
   dragging,
   streaming = false,
   aiError = null,
@@ -581,6 +583,7 @@ export const TableCard = memo(function TableCard({
       data-node-kind="table"
       data-editing={editing ? "true" : "false"}
       data-reading-active={readingOpen ? "true" : "false"}
+      data-preview-target={previewOutline ? "true" : undefined}
       className={[
         "card",
         "card--table",
@@ -590,6 +593,7 @@ export const TableCard = memo(function TableCard({
         flashing ? "is-flashing" : "",
         pulsing ? "is-pulsing" : "",
         growing ? "is-growing" : "",
+        previewOutline ? "is-preview-target" : "",
         dragging ? "is-dragging" : "",
         streaming ? "is-streaming" : "",
         menuOpen ? "has-menu-open" : "",

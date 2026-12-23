@@ -24,6 +24,7 @@ import {
 } from "../adapters/storage.js";
 import type { AvailableModelOption } from "../components/AiBranchCard.js";
 import { LOCAL_TRIAL_STORAGE_KEY } from "../components/AuthGateModal.js";
+import { CHAT_CHIP_USER_MSG_IDS_KEY } from "../components/BrainstormChatPanel.js";
 import type { SaveProviderProfileInput } from "../components/ModelDrawer.js";
 import {
   MasterKeyStore,
@@ -1961,6 +1962,7 @@ export function useCloudAndModelRuntime({
                 window.localStorage.removeItem(LOCAL_TRIAL_STORAGE_KEY);
                 window.localStorage.removeItem(DISMISSED_LEGACY_VAULT_STORAGE_KEY);
                 window.localStorage.removeItem(SESSION_EXPIRES_STORAGE_KEY);
+                window.localStorage.removeItem(CHAT_CHIP_USER_MSG_IDS_KEY);
               } catch {
                 // Ignore storage access errors
               }
