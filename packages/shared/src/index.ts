@@ -77,7 +77,9 @@ export {
   undoBrainstormTurn,
 } from "./graph/graphOps.js";
 export {
+  buildGraphSnapshot,
   DEFAULT_GRAPH_SNAPSHOT_MAX_CHARS,
+  type GraphModuleCoverage,
   type SerializeWorkspaceGraphOptions,
   serializeWorkspaceGraphForAi,
   type WorkspaceGraphSnapshot,
