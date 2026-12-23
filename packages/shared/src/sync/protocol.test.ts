@@ -733,4 +733,63 @@ describe("sync protocol deterministic LWW & contracts", () => {
       }),
     ).toBe(false);
   });
+
+  it("[v0.7-M1 D2] accepts both legacy v0.6 and extended v0.7 applied_summary_json payloads without schema migration", () => {
+    // Legacy v0.6 payload (none of the v0.7 optional fields present)
+    expect(
+      isValidChatMessageSyncPayload({
+        workspace_id: "ws-1",
+        role: "assistant",
+        content: "旧版回执",
+        applied_summary_json: JSON.stringify({
+          createdNodes: 2,
+          updatedNodes: 1,
+          deletedNodes: 0,
+          createdEdges: 2,
+          deletedEdges: 0,
+          skippedOps: 0,
+          entries: [],
+          affectedNodeIds: ["n1", "n2"],
+          skipped: [],
+        }),
+      }),
+    ).toBe(true);
+
+    // Extended v0.7 payload with stepsCompleted, truncated, stepSummaries, remainingTargets, factSummary
+    expect(
+      isValidChatMessageSyncPayload({
+        workspace_id: "ws-1",
+        role: "assistant",
+        content: "部分完成",
+        applied_summary_json: JSON.stringify({
+          createdNodes: 6,
+          updatedNodes: 0,
+          deletedNodes: 0,
+          createdEdges: 6,
+          deletedEdges: 0,
+          skippedOps: 1,
+          entries: [],
+          affectedNodeIds: ["n1"],
+          skipped: [{ reason: "malformed_json", detail: "bad line" }],
+          stepsCompleted: 2,
+          stepsPlanned: 3,
+          truncated: true,
+          intentDriftDetected: false,
+          remainingTargets: [{ nodeId: "n4", title: "03 | 决策与规划" }],
+          stepSummaries: [
+            {
+              step: 1,
+              goal: "展开 01–02",
+              createdNodes: 6,
+              updatedNodes: 0,
+              createdEdges: 6,
+              skippedOps: 1,
+              finishReason: "length",
+            },
+          ],
+          factSummary: "部分完成：新增 6 个节点、6 条连线。",
+        }),
+      }),
+    ).toBe(true);
+  });
 });

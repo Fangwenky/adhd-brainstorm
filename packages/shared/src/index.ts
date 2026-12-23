@@ -56,6 +56,8 @@ export {
   type BrainstormDiffEntry,
   type BrainstormDiffSymbol,
   type BrainstormLayoutRequest,
+  type BrainstormRemainingTarget,
+  type BrainstormStepSummary,
   type BrainstormTurnContext,
   type BrainstormTurnUndoEntry,
   createBrainstormTurnExecutor,

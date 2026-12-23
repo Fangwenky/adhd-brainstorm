@@ -345,9 +345,9 @@ function clampAppliedSummaryJsonToBytes(
 
   const base = { ...(parsed as Record<string, unknown>) };
 
-  // 1. Compact skipped entries (drop heavy embedded op payloads first, then trim array).
+  // 1. Compact skipped entries (drop heavy embedded op/rawLine payloads first, then trim array).
   if (Array.isArray(base.skipped)) {
-    base.skipped = base.skipped.map((entry) => {
+    const compactSkipped = base.skipped.map((entry) => {
       if (typeof entry !== "object" || entry === null || Array.isArray(entry)) {
         return entry;
       }
@@ -362,14 +362,113 @@ function clampAppliedSummaryJsonToBytes(
           : {}),
       };
     });
+    base.skipped = compactSkipped;
     const str1 = JSON.stringify(base);
     if (utf8ByteLength(str1) <= maxBytes) {
       return str1;
     }
-    base.skipped = [];
+    let lo = 0;
+    let hi = compactSkipped.length;
+    while (lo < hi) {
+      const mid = (lo + hi + 1) >> 1;
+      const candidate = JSON.stringify({ ...base, skipped: compactSkipped.slice(0, mid) });
+      if (utf8ByteLength(candidate) <= maxBytes) {
+        lo = mid;
+      } else {
+        hi = mid - 1;
+      }
+    }
+    base.skipped = compactSkipped.slice(0, lo);
     const str2 = JSON.stringify(base);
     if (utf8ByteLength(str2) <= maxBytes) {
       return str2;
+    }
+    base.skipped = [];
+  }
+
+  // 1b. Clamp factSummary, stepSummaries, and remainingTargets (v0.7 optional fields).
+  if (typeof base.factSummary === "string" && utf8ByteLength(base.factSummary) > 512) {
+    base.factSummary = clampStringToUtf8Bytes(base.factSummary, 512);
+    const strFact = JSON.stringify(base);
+    if (utf8ByteLength(strFact) <= maxBytes) {
+      return strFact;
+    }
+  }
+  if (Array.isArray(base.stepSummaries)) {
+    const compactSteps = base.stepSummaries.map((entry) => {
+      if (typeof entry !== "object" || entry === null || Array.isArray(entry)) {
+        return entry;
+      }
+      const rec = entry as Record<string, unknown>;
+      return {
+        ...rec,
+        ...(typeof rec.goal === "string" ? { goal: clampStringToUtf8Bytes(rec.goal, 128) } : {}),
+      };
+    });
+    base.stepSummaries = compactSteps;
+    const strSteps = JSON.stringify(base);
+    if (utf8ByteLength(strSteps) <= maxBytes) {
+      return strSteps;
+    }
+    let lo = 0;
+    let hi = compactSteps.length;
+    while (lo < hi) {
+      const mid = (lo + hi + 1) >> 1;
+      const candidate = JSON.stringify({ ...base, stepSummaries: compactSteps.slice(0, mid) });
+      if (utf8ByteLength(candidate) <= maxBytes) {
+        lo = mid;
+      } else {
+        hi = mid - 1;
+      }
+    }
+    base.stepSummaries = compactSteps.slice(0, lo);
+    const strStepsTrim = JSON.stringify(base);
+    if (utf8ByteLength(strStepsTrim) <= maxBytes) {
+      return strStepsTrim;
+    }
+    delete base.stepSummaries;
+  }
+  if (Array.isArray(base.remainingTargets)) {
+    const compactTargets = base.remainingTargets.map((entry) => {
+      if (typeof entry !== "object" || entry === null || Array.isArray(entry)) {
+        return entry;
+      }
+      const rec = entry as Record<string, unknown>;
+      return {
+        ...rec,
+        ...(typeof rec.title === "string"
+          ? { title: clampStringToUtf8Bytes(rec.title, 128) }
+          : {}),
+      };
+    });
+    base.remainingTargets = compactTargets;
+    const strTargets = JSON.stringify(base);
+    if (utf8ByteLength(strTargets) <= maxBytes) {
+      return strTargets;
+    }
+    let lo = 0;
+    let hi = compactTargets.length;
+    while (lo < hi) {
+      const mid = (lo + hi + 1) >> 1;
+      const candidate = JSON.stringify({ ...base, remainingTargets: compactTargets.slice(0, mid) });
+      if (utf8ByteLength(candidate) <= maxBytes) {
+        lo = mid;
+      } else {
+        hi = mid - 1;
+      }
+    }
+    base.remainingTargets = compactTargets.slice(0, lo);
+    const strTargetsTrim = JSON.stringify(base);
+    if (utf8ByteLength(strTargetsTrim) <= maxBytes) {
+      return strTargetsTrim;
+    }
+    delete base.remainingTargets;
+  }
+  if (typeof base.factSummary === "string") {
+    delete base.factSummary;
+    const strNoFact = JSON.stringify(base);
+    if (utf8ByteLength(strNoFact) <= maxBytes) {
+      return strNoFact;
     }
   }
 
@@ -444,6 +543,18 @@ function clampAppliedSummaryJsonToBytes(
   }
   if (typeof base.partialUndoSkippedCount === "number") {
     minimal.partialUndoSkippedCount = base.partialUndoSkippedCount;
+  }
+  if (typeof base.stepsCompleted === "number") {
+    minimal.stepsCompleted = base.stepsCompleted;
+  }
+  if (typeof base.stepsPlanned === "number") {
+    minimal.stepsPlanned = base.stepsPlanned;
+  }
+  if (typeof base.truncated === "boolean") {
+    minimal.truncated = base.truncated;
+  }
+  if (typeof base.intentDriftDetected === "boolean") {
+    minimal.intentDriftDetected = base.intentDriftDetected;
   }
   const minimalStr = JSON.stringify(minimal);
   return utf8ByteLength(minimalStr) <= maxBytes ? minimalStr : "{}";
@@ -1746,7 +1857,27 @@ export class BrainstormController {
       ]);
       const allTouchedEdgeIds = new Set<string>(finalized.touchedEdgeIds);
 
-      const finalChatText = parser.getSnapshot().chatText.trim();
+      const finalParserSnap = parser.getSnapshot();
+      const parserSkippedEntries: GraphOpSkippedEntry[] = finalParserSnap.skippedOps.map(
+        (diag) => ({
+          reason: diag.reason,
+          ...(diag.detail !== undefined ? { detail: diag.detail } : {}),
+          ...(diag.rawLine.length > 0
+            ? { rawLine: clampStringToUtf8Bytes(diag.rawLine, 256) }
+            : {}),
+        }),
+      );
+      const mergedSkipped: GraphOpSkippedEntry[] = [
+        ...finalized.summary.skipped,
+        ...parserSkippedEntries,
+      ];
+      const finalSummary: BrainstormAppliedSummary = {
+        ...finalized.summary,
+        skippedOps: mergedSkipped.length,
+        skipped: mergedSkipped,
+      };
+
+      const finalChatText = finalParserSnap.chatText.trim();
       const finishedAt = Math.max(startedAt + 1, this.now());
       const assistantChatMessage = clampChatMessageToBounds(
         createChatMessage({
@@ -1756,7 +1887,7 @@ export class BrainstormController {
           content: finalChatText,
           opsJson: appliedOps.length > 0 ? JSON.stringify(appliedOps) : null,
           referencedNodeIds,
-          appliedSummaryJson: JSON.stringify(finalized.summary),
+          appliedSummaryJson: JSON.stringify(finalSummary),
           model,
           createdAt: finishedAt,
           updatedAt: finishedAt,
@@ -1776,7 +1907,7 @@ export class BrainstormController {
           assistantMessage: assistantChatMessage,
           chatText: finalChatText,
           appliedOps,
-          summary: finalized.summary,
+          summary: finalSummary,
           undoEntry: null,
         };
       }
@@ -1943,7 +2074,7 @@ export class BrainstormController {
         assistantMessage: assistantChatMessage,
         chatText: finalChatText,
         appliedOps,
-        summary: finalized.summary,
+        summary: finalSummary,
         undoEntry: persistedUndoEntry,
         ...(errorCode !== undefined ? { errorCode } : {}),
         ...(errorMessage !== undefined ? { errorMessage } : {}),

@@ -46,10 +46,11 @@ export type GraphOpSkipReason =
   | BrainstormDiagnosticReason;
 
 export interface GraphOpSkippedEntry {
-  readonly op: GraphOp;
+  readonly op?: GraphOp;
   readonly reason: GraphOpSkipReason;
   readonly targetId?: string;
   readonly detail?: string;
+  readonly rawLine?: string;
 }
 
 export type BrainstormDiffSymbol = "+" | "↻" | "~" | "−";
@@ -67,6 +68,21 @@ export interface BrainstormLayoutRequest {
   readonly rootNodeId?: string;
 }
 
+export interface BrainstormStepSummary {
+  readonly step: number;
+  readonly goal: string;
+  readonly createdNodes: number;
+  readonly updatedNodes: number;
+  readonly createdEdges: number;
+  readonly skippedOps: number;
+  readonly finishReason: "stop" | "length" | "aborted";
+}
+
+export interface BrainstormRemainingTarget {
+  readonly nodeId: string;
+  readonly title: string;
+}
+
 export interface BrainstormAppliedSummary {
   readonly createdNodes: number;
   readonly updatedNodes: number;
@@ -80,6 +96,13 @@ export interface BrainstormAppliedSummary {
   readonly layoutRequest?: BrainstormLayoutRequest;
   readonly undone?: boolean;
   readonly partialUndoSkippedCount?: number;
+  readonly stepsCompleted?: number;
+  readonly stepsPlanned?: number;
+  readonly truncated?: boolean;
+  readonly intentDriftDetected?: boolean;
+  readonly remainingTargets?: readonly BrainstormRemainingTarget[];
+  readonly stepSummaries?: readonly BrainstormStepSummary[];
+  readonly factSummary?: string;
 }
 
 export interface BrainstormTurnUndoEntry {

@@ -1967,4 +1967,114 @@ describe("BrainstormController — concurrency, isolation, persistence & atomic 
     // Free sibling skipped cleanly below BOTH pinned and busy immovable obstacles (428 + 180 + 24 = 632)
     expect(afterNodes.find((n) => n.id === "n-free")?.y).toBeGreaterThanOrEqual(632);
   });
+
+  it("[v0.7-M1 D2] merges parser.skippedOps into persisted applied_summary_json alongside executor-skipped ops and clamps oversized v0.7 fields safely", async () => {
+    const storage = new MemoryStorage();
+    const workspaces = new Map<string, WorkspaceGraphData>([
+      ["ws-d2", { nodes: [], edges: [] }],
+    ]);
+
+    const payload = [
+      BRAINSTORM_CHAT_MARKER,
+      "已尝试建图。",
+      BRAINSTORM_OPS_MARKER,
+      JSON.stringify({ op: "create_node", tempId: "t1", title: "有效根节点", isRoot: true }),
+      // Malformed JSON dropped by parser
+      "{not valid json at all",
+      // Invalid schema dropped by parser
+      JSON.stringify({ op: "create_node", title: "" }),
+      // Valid schema but target missing -> dropped by executor
+      JSON.stringify({ op: "update_node", nodeId: "N999", title: "Ghost" }),
+      BRAINSTORM_END_OPS_MARKER,
+    ].join("\n");
+
+    const controller = new BrainstormController({
+      storage,
+      adapters: new Map([["openai_compat", makeScriptedAdapter([payload])]]),
+      getWorkspaceGraph: (wsId) => workspaces.get(wsId),
+      applyWorkspaceGraph: (wsId, next) => {
+        workspaces.set(wsId, { nodes: [...next.nodes], edges: [...next.edges] });
+      },
+    });
+
+    const res = await controller.startTurn({
+      workspaceId: "ws-d2",
+      userMessage: "建图测试",
+      profile: makeProfile(),
+    }).done;
+
+    expect(res.status).toBe("completed");
+    expect(res.summary.createdNodes).toBe(1);
+    expect(res.summary.skippedOps).toBe(3);
+    expect(res.summary.skipped.map((s) => s.reason)).toEqual([
+      "not_found",
+      "malformed_json",
+      "invalid_schema",
+    ]);
+
+    const stored = await storage.getEntity("chat_messages", res.assistantMessage.id);
+    expect(stored).not.toBeNull();
+    const persistedSummary = JSON.parse(stored?.applied_summary_json ?? "{}") as {
+      skippedOps?: number;
+      skipped?: Array<{ reason: string }>;
+    };
+    expect(persistedSummary.skippedOps).toBe(3);
+    expect(persistedSummary.skipped?.map((s) => s.reason)).toEqual([
+      "not_found",
+      "malformed_json",
+      "invalid_schema",
+    ]);
+
+    // Verify oversized v0.7 fields (stepSummaries, remainingTargets, factSummary, skipped) clamp cleanly within 32 KiB
+    const hugeSummary = {
+      createdNodes: 20,
+      updatedNodes: 5,
+      deletedNodes: 0,
+      createdEdges: 18,
+      deletedEdges: 0,
+      skippedOps: 100,
+      entries: [],
+      affectedNodeIds: [],
+      skipped: Array.from({ length: 120 }, (_, i) => ({
+        reason: "malformed_json",
+        rawLine: `{"op":"create_node","title":"${"坏".repeat(200)}-${i}"}`,
+        detail: `detail-${"错".repeat(120)}`,
+      })),
+      stepsCompleted: 4,
+      stepsPlanned: 6,
+      truncated: true,
+      intentDriftDetected: false,
+      factSummary: "事实总结：".repeat(300),
+      stepSummaries: Array.from({ length: 80 }, (_, i) => ({
+        step: i + 1,
+        goal: `步骤目标-${"长".repeat(120)}`,
+        createdNodes: 2,
+        updatedNodes: 0,
+        createdEdges: 2,
+        skippedOps: 0,
+        finishReason: "stop" as const,
+      })),
+      remainingTargets: Array.from({ length: 150 }, (_, i) => ({
+        nodeId: `node-${i}`,
+        title: `剩余模块-${"题".repeat(80)}`,
+      })),
+    };
+    const clamped = clampChatMessageToBounds({
+      ...res.assistantMessage,
+      appliedSummaryJson: JSON.stringify(hugeSummary),
+    });
+    expect(clamped.appliedSummaryJson).not.toBeNull();
+    expect(new TextEncoder().encode(clamped.appliedSummaryJson ?? "").byteLength).toBeLessThanOrEqual(
+      CHAT_MESSAGE_BOUNDS.maxAppliedSummaryJsonBytes,
+    );
+    expect(isValidChatMessageSyncPayload(chatMessageToSyncInput(clamped), false)).toBe(true);
+    const parsedClamped = JSON.parse(clamped.appliedSummaryJson ?? "{}") as {
+      skippedOps?: number;
+      truncated?: boolean;
+      stepsCompleted?: number;
+    };
+    expect(parsedClamped.skippedOps).toBe(100);
+    expect(parsedClamped.truncated).toBe(true);
+    expect(parsedClamped.stepsCompleted).toBe(4);
+  });
 });
