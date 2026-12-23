@@ -35,6 +35,7 @@ import { formatClockLabel, generateStorageId } from "../adapters/storage.js";
 import { exportDocumentToMarkdown } from "../export/markdownExport.js";
 import { useIsMobileViewport } from "../hooks/useIsMobileViewport.js";
 import type { AnchorLinkTarget, AvailableModelOption } from "./AiBranchCard.js";
+import { BrainstormChatPanel, type BrainstormChatPanelProps } from "./BrainstormChatPanel.js";
 import { CARD_KIND_META, CardKindGlyph, ORDERED_CARD_KINDS } from "./CardKindGlyph.js";
 import type { Cm6AnchorSpan } from "./cm6EditorLoader.js";
 import {
@@ -55,14 +56,24 @@ import {
   type UnifiedMarkdownEditorHandle,
 } from "./UnifiedMarkdownEditor.js";
 
+export type RightPanelMode = "chat" | "card";
 export type RightPanelTab = "detail" | "points" | "settings";
 export type DetailEditTarget = "none" | "user" | "answer";
 export type TimelineRangePreset = "week" | "two_weeks" | "month";
 
 export interface RightPanelState {
+  readonly open: boolean;
+  readonly mode: RightPanelMode;
   readonly nodeId: string | null;
   readonly activeTab: RightPanelTab;
   readonly detailEditing: DetailEditTarget;
+}
+
+export interface ChatHistoryThreadOption {
+  readonly id: string;
+  readonly label: string;
+  readonly count: number;
+  readonly active: boolean;
 }
 
 export interface ActiveTableCell {
@@ -84,6 +95,19 @@ export interface UnifiedRightPanelHandle {
 
 export interface UnifiedRightPanelProps {
   readonly node: CanvasNode | null;
+  /** v0.6-M3 single right-panel segmented mode (`"chat"` | `"card"`). Optional for standalone card tests. */
+  readonly panelOpen?: boolean;
+  readonly panelMode?: RightPanelMode;
+  readonly onChangePanelMode?: (mode: RightPanelMode) => void;
+  readonly brainstormSessionActive?: boolean;
+  readonly chatPanelProps?: Omit<
+    BrainstormChatPanelProps,
+    "isMobile" | "compactMobileMode" | "inert" | "onEditableFocusChange" | "onBodyPointerDown"
+  >;
+  readonly onNewChat?: () => void;
+  readonly onOrganizeLayout?: () => void;
+  readonly chatHistoryThreads?: readonly ChatHistoryThreadOption[];
+  readonly onSelectChatThread?: (threadId: string) => void;
   readonly activeTab: RightPanelTab;
   readonly detailEditing: DetailEditTarget;
   readonly canvasEditingThisNode: boolean;
@@ -326,6 +350,15 @@ function hasNonEmptySelection(): boolean {
 
 export const UnifiedRightPanel = memo(function UnifiedRightPanel({
   node,
+  panelOpen,
+  panelMode = "card",
+  onChangePanelMode,
+  brainstormSessionActive = false,
+  chatPanelProps,
+  onNewChat,
+  onOrganizeLayout,
+  chatHistoryThreads = [],
+  onSelectChatThread,
   activeTab,
   detailEditing,
   canvasEditingThisNode,
@@ -408,6 +441,16 @@ export const UnifiedRightPanel = memo(function UnifiedRightPanel({
   const [tableBoundsNotice, setTableBoundsNotice] = useState<string | null>(null);
   const [internalSheetSnap, setInternalSheetSnap] = useState<MobileSheetSnap>("half");
   const [localTouchSelectionActive, setLocalTouchSelectionActive] = useState(false);
+  const [kbOpen, setKbOpen] = useState<boolean>(() =>
+    typeof document !== "undefined" ? document.documentElement.dataset.kbOpen === "true" : false,
+  );
+  const [chatHistorySubmenuOpen, setChatHistorySubmenuOpen] = useState(false);
+
+  const effectiveMode: RightPanelMode = panelMode;
+  const effectiveOpen = panelOpen ?? node !== null;
+  const isChatMode = effectiveMode === "chat";
+  const compactChatMobile =
+    isMobile && isChatMode && kbOpen && (mobileSheetSnap ?? internalSheetSnap) !== "full";
 
   const effectiveSheetSnap: MobileSheetSnap = mobileSheetSnap ?? internalSheetSnap;
   const effectiveSheetSnapRef = useRef<MobileSheetSnap>(effectiveSheetSnap);
@@ -757,16 +800,31 @@ export const UnifiedRightPanel = memo(function UnifiedRightPanel({
   useEffect(() => {
     if (inert) {
       setMenuOpen(false);
+      setChatHistorySubmenuOpen(false);
     }
   }, [inert]);
 
+  // Reset submenu when menu closes or mode switches
+  useEffect(() => {
+    if (!menuOpen) {
+      setChatHistorySubmenuOpen(false);
+    }
+  }, [menuOpen]);
+
+  useEffect(() => {
+    if (effectiveMode) {
+      setMenuOpen(false);
+      setChatHistorySubmenuOpen(false);
+    }
+  }, [effectiveMode]);
+
   // Report mobile ··· action sheet open state to parent (for Android back-nav Tier 1 LIFO)
   useEffect(() => {
-    onMobileMenuOpenChange?.(isMobile && menuOpen && !inert && nodeId !== null);
+    onMobileMenuOpenChange?.(isMobile && menuOpen && !inert && effectiveOpen);
     return () => {
       onMobileMenuOpenChange?.(false);
     };
-  }, [inert, isMobile, menuOpen, nodeId, onMobileMenuOpenChange]);
+  }, [effectiveOpen, inert, isMobile, menuOpen, onMobileMenuOpenChange]);
 
   // Programmatic close trigger for mobile ··· action sheet (Android back button)
   useEffect(() => {
@@ -778,14 +836,17 @@ export const UnifiedRightPanel = memo(function UnifiedRightPanel({
     }
   }, [menuOpen, mobileMenuCloseSignal]);
 
-  // Auto-promote mobile bottom sheet from half -> full whenever soft keyboard opens (`data-kb-open="true"`).
+  // Track mobile soft-keyboard state (`data-kb-open="true"`):
+  // - In "card" mode: preserve v0.5 auto-promotion half -> full.
+  // - In "chat" mode: keep half snap in compact chat mode (<= 45% vvh) so live canvas stays visible above keyboard!
   useEffect(() => {
-    if (!isMobile || !nodeId || typeof document === "undefined") {
+    if (!isMobile || !effectiveOpen || typeof document === "undefined") {
       return;
     }
     const root = document.documentElement;
     let prevKbOpen = root.dataset.kbOpen === "true";
-    if (prevKbOpen && effectiveSheetSnapRef.current === "half") {
+    setKbOpen(prevKbOpen);
+    if (!isChatMode && prevKbOpen && effectiveSheetSnapRef.current === "half") {
       setSheetSnapRef.current("full");
     }
     if (typeof MutationObserver === "undefined") {
@@ -793,7 +854,8 @@ export const UnifiedRightPanel = memo(function UnifiedRightPanel({
     }
     const observer = new MutationObserver(() => {
       const nextKbOpen = root.dataset.kbOpen === "true";
-      if (nextKbOpen && !prevKbOpen && effectiveSheetSnapRef.current === "half") {
+      setKbOpen(nextKbOpen);
+      if (!isChatMode && nextKbOpen && !prevKbOpen && effectiveSheetSnapRef.current === "half") {
         setSheetSnapRef.current("full");
       }
       prevKbOpen = nextKbOpen;
@@ -802,7 +864,7 @@ export const UnifiedRightPanel = memo(function UnifiedRightPanel({
     return () => {
       observer.disconnect();
     };
-  }, [isMobile, nodeId]);
+  }, [effectiveOpen, isChatMode, isMobile]);
 
   // Reset mobile touch selection bar when entering edit or switching tabs
   useEffect(() => {
@@ -923,7 +985,7 @@ export const UnifiedRightPanel = memo(function UnifiedRightPanel({
 
   // 60fps zero-per-frame-setState bottom-sheet drag listener (grabber/header + body scrollTop <= 0 pull-down)
   useEffect(() => {
-    if (!isMobile || !nodeId || typeof window === "undefined") {
+    if (!isMobile || !effectiveOpen || typeof window === "undefined") {
       return;
     }
     const onPointerMove = (e: globalThis.PointerEvent) => {
@@ -1056,7 +1118,7 @@ export const UnifiedRightPanel = memo(function UnifiedRightPanel({
       window.removeEventListener("blur", onWindowBlur);
       bodyEl?.removeEventListener("touchmove", onBodyTouchMove);
     };
-  }, [isMobile, nodeId, readMobileSafeAreaTop, readMobileViewportHeight]);
+  }, [effectiveOpen, isMobile, readMobileSafeAreaTop, readMobileViewportHeight]);
 
   const startSheetDrag = useCallback(
     (e: ReactPointerEvent<HTMLElement>, source: "handle" | "body") => {
@@ -1079,7 +1141,8 @@ export const UnifiedRightPanel = memo(function UnifiedRightPanel({
         ) {
           return;
         }
-        if ((bodyRef.current?.scrollTop ?? 0) > 0) {
+        const scrollEl = e.currentTarget as HTMLElement;
+        if ((scrollEl?.scrollTop ?? bodyRef.current?.scrollTop ?? 0) > 0) {
           return;
         }
       }
@@ -1618,8 +1681,305 @@ export const UnifiedRightPanel = memo(function UnifiedRightPanel({
     setTimelineTaskDraft("");
   };
 
-  if (!node) {
+  const handleModeSwitch = useCallback(
+    (nextMode: RightPanelMode) => {
+      if (nextMode === effectiveMode) return;
+      flushAllDrafts();
+      setMenuOpen(false);
+      setLocalTouchSelectionActive(false);
+      onClearSelection?.();
+      onChangePanelMode?.(nextMode);
+    },
+    [effectiveMode, flushAllDrafts, onChangePanelMode, onClearSelection],
+  );
+
+  if (!effectiveOpen || (!isChatMode && !node && !onChangePanelMode)) {
     return null;
+  }
+
+  const reducedMotionActive =
+    typeof document !== "undefined" &&
+    (document.documentElement.classList.contains("reduced-motion") ||
+      document.documentElement.dataset.motion === "reduced" ||
+      document.documentElement.dataset.reducedMotion === "true" ||
+      (typeof window !== "undefined" &&
+        typeof window.matchMedia === "function" &&
+        window.matchMedia("(prefers-reduced-motion: reduce)").matches));
+  const animateSheetSnap = shouldAnimateSheetSnap(reducedMotionActive);
+
+  // ==================== CHAT MODE OR EMPTY CARD STATE (Single Right-Panel Container) ====================
+  if (isChatMode || !node) {
+    return (
+      <aside
+        ref={panelRef}
+        className={`unified-panel ${isMobile ? "is-mobile-sheet" : ""} ${compactChatMobile ? "is-chat-compact" : ""}`.trim()}
+        aria-label={isChatMode ? "Brainstorm 对话右侧栏" : "融合右侧栏"}
+        data-unified-panel="true"
+        data-panel-mode={effectiveMode}
+        data-mobile-sheet={isMobile ? "true" : undefined}
+        data-sheet-snap={isMobile ? effectiveSheetSnap : undefined}
+        data-sheet-animate={isMobile ? (animateSheetSnap ? "true" : "false") : undefined}
+        data-chat-compact={compactChatMobile ? "true" : undefined}
+        data-ui-overlay="true"
+        inert={inert}
+        aria-hidden={inert || undefined}
+        onPointerDown={(e) => e.stopPropagation()}
+        onDoubleClick={(e) => e.stopPropagation()}
+        onFocusCapture={(e) => {
+          if (isEditablePanelTarget(e.target)) {
+            onEditableFocusChange?.(true);
+          }
+        }}
+        onBlurCapture={(e) => {
+          const nextTarget = e.relatedTarget;
+          const stillEditingInPanel = Boolean(
+            nextTarget instanceof Node &&
+              panelRef.current?.contains(nextTarget) &&
+              isEditablePanelTarget(nextTarget),
+          );
+          if (!stillEditingInPanel) {
+            onEditableFocusChange?.(false);
+          }
+        }}
+      >
+        {isMobile ? (
+          <div
+            className="unified-panel__grabber"
+            data-sheet-grabber="true"
+            aria-hidden="true"
+            onPointerDown={(e) => startSheetDrag(e, "handle")}
+          >
+            <span className="unified-panel__grabber-pill" />
+          </div>
+        ) : null}
+
+        <div
+          className="unified-panel__head"
+          onPointerDown={isMobile ? (e) => startSheetDrag(e, "handle") : undefined}
+        >
+          {onChangePanelMode ? (
+            <fieldset
+              className="unstyled-fieldset unified-panel__mode-seg"
+              aria-label="面板视图切换"
+              data-panel-mode-seg="true"
+            >
+              <button
+                type="button"
+                className={`unified-panel__mode-btn ${isChatMode ? "is-active" : ""}`.trim()}
+                data-panel-mode-btn="chat"
+                aria-pressed={isChatMode}
+                onClick={() => handleModeSwitch("chat")}
+              >
+                对话
+              </button>
+              <button
+                type="button"
+                className={`unified-panel__mode-btn ${!isChatMode ? "is-active" : ""}`.trim()}
+                data-panel-mode-btn="card"
+                aria-pressed={!isChatMode}
+                onClick={() => handleModeSwitch("card")}
+              >
+                卡片
+              </button>
+            </fieldset>
+          ) : null}
+
+          <div className="unified-panel__head-actions">
+            {isChatMode && onNewChat ? (
+              <button
+                type="button"
+                className="unified-panel__head-btn unified-panel__new-chat-btn"
+                data-chat-new-btn="true"
+                onClick={onNewChat}
+              >
+                新对话
+              </button>
+            ) : null}
+
+            {isChatMode ? (
+              <div ref={menuWrapRef} className="unified-panel__menu-wrap">
+                <button
+                  type="button"
+                  className="unified-panel__head-btn"
+                  aria-label="侧栏更多操作"
+                  aria-haspopup="menu"
+                  aria-expanded={menuOpen && !inert}
+                  onClick={() => {
+                    if (inert) return;
+                    setMenuOpen((prev) => !prev);
+                  }}
+                >
+                  ···
+                </button>
+
+                {menuOpen && !isMobile && !inert ? (
+                  <div
+                    className="popover-menu unified-panel__menu"
+                    role="menu"
+                    aria-label="对话更多操作"
+                  >
+                    {onOrganizeLayout ? (
+                      <button
+                        type="button"
+                        role="menuitem"
+                        className="popover-menu__item"
+                        data-chat-organize-layout="true"
+                        onClick={() => {
+                          setMenuOpen(false);
+                          onOrganizeLayout();
+                        }}
+                      >
+                        <span>一键整理布局</span>
+                      </button>
+                    ) : null}
+                    {chatHistoryThreads.length > 1 && onSelectChatThread ? (
+                      <>
+                        <hr className="popover-menu__sep" />
+                        <button
+                          type="button"
+                          role="menuitem"
+                          className="popover-menu__item"
+                          onClick={() => setChatHistorySubmenuOpen((prev) => !prev)}
+                        >
+                          <span>历史对话 ({chatHistoryThreads.length})</span>
+                          <span aria-hidden="true">{chatHistorySubmenuOpen ? "▴" : "▾"}</span>
+                        </button>
+                        {chatHistorySubmenuOpen
+                          ? chatHistoryThreads.map((thread) => (
+                              <button
+                                key={thread.id}
+                                type="button"
+                                role="menuitemradio"
+                                aria-checked={thread.active}
+                                className={`popover-menu__item unified-panel__history-item ${thread.active ? "is-active" : ""}`.trim()}
+                                onClick={() => {
+                                  setMenuOpen(false);
+                                  onSelectChatThread(thread.id);
+                                }}
+                              >
+                                <span>{thread.label}</span>
+                                <span className="unified-panel__history-count">{thread.count}</span>
+                              </button>
+                            ))
+                          : null}
+                      </>
+                    ) : null}
+                  </div>
+                ) : null}
+              </div>
+            ) : null}
+
+            <button
+              type="button"
+              className="unified-panel__head-btn unified-panel__close-btn"
+              aria-label="关闭右侧栏"
+              onClick={handleClosePanel}
+            >
+              ×
+            </button>
+          </div>
+        </div>
+
+        {isChatMode && chatPanelProps ? (
+          <BrainstormChatPanel
+            {...chatPanelProps}
+            isMobile={isMobile}
+            compactMobileMode={compactChatMobile}
+            inert={inert}
+            onEditableFocusChange={onEditableFocusChange}
+            onBodyPointerDown={isMobile ? (e) => startSheetDrag(e, "body") : undefined}
+          />
+        ) : (
+          <div className="unified-panel__empty-card" data-panel-empty-card="true">
+            <p className="unified-panel__empty-card-title">未选中卡片</p>
+            <p className="unified-panel__empty-card-desc">
+              点击画布上的任意卡片查看详情，或回到对话继续头脑风暴。
+            </p>
+            {onChangePanelMode ? (
+              <button
+                type="button"
+                className="unified-panel__empty-card-btn"
+                data-back-to-chat-btn="true"
+                onClick={() => handleModeSwitch("chat")}
+              >
+                ‹ 返回对话
+              </button>
+            ) : null}
+          </div>
+        )}
+
+        {/* Mobile Bottom Action Sheet for Chat ··· Menu (portaled to document.body, inert-safe) */}
+        {isMobile && isChatMode && menuOpen && !inert
+          ? (() => {
+              const actionSheet = (
+                <div
+                  className="mobile-action-sheet-layer"
+                  data-mobile-action-sheet="chat-menu"
+                  data-ui-overlay="true"
+                  onPointerDown={(e) => e.stopPropagation()}
+                >
+                  <button
+                    type="button"
+                    className="mobile-action-sheet__scrim"
+                    aria-label="关闭菜单"
+                    tabIndex={-1}
+                    onClick={() => setMenuOpen(false)}
+                  />
+                  <div className="mobile-action-sheet" role="menu" aria-label="对话更多操作">
+                    {onOrganizeLayout ? (
+                      <button
+                        type="button"
+                        role="menuitem"
+                        className="mobile-action-sheet__item"
+                        data-chat-organize-layout="true"
+                        onClick={() => {
+                          setMenuOpen(false);
+                          onOrganizeLayout();
+                        }}
+                      >
+                        一键整理布局
+                      </button>
+                    ) : null}
+                    {chatHistoryThreads.length > 1 && onSelectChatThread
+                      ? chatHistoryThreads.map((thread) => (
+                          <button
+                            key={thread.id}
+                            type="button"
+                            role="menuitemradio"
+                            aria-checked={thread.active}
+                            className="mobile-action-sheet__item"
+                            onClick={() => {
+                              setMenuOpen(false);
+                              onSelectChatThread(thread.id);
+                            }}
+                          >
+                            <span>
+                              {thread.label}（{thread.count} 条）
+                            </span>
+                            {thread.active ? (
+                              <span className="mobile-action-sheet__badge">当前</span>
+                            ) : null}
+                          </button>
+                        ))
+                      : null}
+                    <div className="mobile-action-sheet__gap" aria-hidden="true" />
+                    <button
+                      type="button"
+                      className="mobile-action-sheet__cancel"
+                      onClick={() => setMenuOpen(false)}
+                    >
+                      取消
+                    </button>
+                  </div>
+                </div>
+              );
+              return typeof document !== "undefined"
+                ? createPortal(actionSheet, document.body)
+                : actionSheet;
+            })()
+          : null}
+      </aside>
+    );
   }
 
   const displayTitle = getPanelDisplayTitle(node);
@@ -1750,22 +2110,13 @@ export const UnifiedRightPanel = memo(function UnifiedRightPanel({
     !canvasEditingThisNode &&
     selectionMatchesNode;
 
-  const reducedMotionActive =
-    typeof document !== "undefined" &&
-    (document.documentElement.classList.contains("reduced-motion") ||
-      document.documentElement.dataset.motion === "reduced" ||
-      document.documentElement.dataset.reducedMotion === "true" ||
-      (typeof window !== "undefined" &&
-        typeof window.matchMedia === "function" &&
-        window.matchMedia("(prefers-reduced-motion: reduce)").matches));
-  const animateSheetSnap = shouldAnimateSheetSnap(reducedMotionActive);
-
   return (
     <aside
       ref={panelRef}
       className={`unified-panel ${isMobile ? "is-mobile-sheet" : ""}`.trim()}
       aria-label="融合右侧栏"
       data-unified-panel="true"
+      data-panel-mode="card"
       data-mobile-sheet={isMobile ? "true" : undefined}
       data-sheet-snap={isMobile ? effectiveSheetSnap : undefined}
       data-sheet-animate={isMobile ? (animateSheetSnap ? "true" : "false") : undefined}
@@ -1811,17 +2162,44 @@ export const UnifiedRightPanel = memo(function UnifiedRightPanel({
         className="unified-panel__head"
         onPointerDown={isMobile ? (e) => startSheetDrag(e, "handle") : undefined}
       >
-        <div className="unified-panel__title-wrap">
-          <CardKindGlyph
-            kind={node.kind}
-            hasAiAnswer={nodeHasAi}
-            streaming={isStreaming}
-            size={13}
-          />
-          <h2 className="unified-panel__title" title={displayTitle}>
-            {displayTitle}
-          </h2>
-        </div>
+        {onChangePanelMode ? (
+          <fieldset
+            className="unstyled-fieldset unified-panel__mode-seg"
+            aria-label="面板视图切换"
+            data-panel-mode-seg="true"
+          >
+            <button
+              type="button"
+              className="unified-panel__mode-btn"
+              data-panel-mode-btn="chat"
+              aria-pressed={false}
+              onClick={() => handleModeSwitch("chat")}
+            >
+              对话
+            </button>
+            <button
+              type="button"
+              className="unified-panel__mode-btn is-active"
+              data-panel-mode-btn="card"
+              aria-pressed={true}
+              onClick={() => handleModeSwitch("card")}
+            >
+              卡片
+            </button>
+          </fieldset>
+        ) : (
+          <div className="unified-panel__title-wrap">
+            <CardKindGlyph
+              kind={node.kind}
+              hasAiAnswer={nodeHasAi}
+              streaming={isStreaming}
+              size={13}
+            />
+            <h2 className="unified-panel__title" title={displayTitle}>
+              {displayTitle}
+            </h2>
+          </div>
+        )}
 
         <div className="unified-panel__head-actions">
           {!isMobile ? (
@@ -1914,30 +2292,57 @@ export const UnifiedRightPanel = memo(function UnifiedRightPanel({
         </div>
       </div>
 
-      {/* Tab Bar (36px) */}
-      <div className="unified-panel__tabs" role="tablist" aria-label="右侧栏标签页">
-        {tabs.map((tab) => {
-          const isSelected = effectiveTab === tab.id;
-          return (
-            <button
-              key={tab.id}
-              type="button"
-              role="tab"
-              aria-selected={isSelected}
-              data-panel-tab-btn={tab.id}
-              className={`unified-panel__tab ${isSelected ? "is-active" : ""}`}
-              onClick={() => handleTabSwitch(tab.id)}
-            >
-              <span>{tab.label}</span>
-              {tab.id === "points" && (tab.count ?? 0) > 0 ? (
-                <span className="unified-panel__tab-count" data-points-count={tab.count}>
-                  {tab.count}
-                </span>
-              ) : null}
-            </button>
-          );
-        })}
+      {/* Tab Bar (36px desktop / 40px mobile) with compact ‹ 对话 back button */}
+      <div className="unified-panel__tabs-bar">
+        {onChangePanelMode ? (
+          <button
+            type="button"
+            className="unified-panel__back-chat-btn"
+            data-back-to-chat-btn="true"
+            aria-label="返回对话"
+            onClick={() => handleModeSwitch("chat")}
+          >
+            ‹ 对话
+          </button>
+        ) : null}
+        <div className="unified-panel__tabs" role="tablist" aria-label="右侧栏标签页">
+          {tabs.map((tab) => {
+            const isSelected = effectiveTab === tab.id;
+            return (
+              <button
+                key={tab.id}
+                type="button"
+                role="tab"
+                aria-selected={isSelected}
+                data-panel-tab-btn={tab.id}
+                className={`unified-panel__tab ${isSelected ? "is-active" : ""}`}
+                onClick={() => handleTabSwitch(tab.id)}
+              >
+                <span>{tab.label}</span>
+                {tab.id === "points" && (tab.count ?? 0) > 0 ? (
+                  <span className="unified-panel__tab-count" data-points-count={tab.count}>
+                    {tab.count}
+                  </span>
+                ) : null}
+              </button>
+            );
+          })}
+        </div>
       </div>
+
+      {onChangePanelMode ? (
+        <div className="unified-panel__card-title-row">
+          <CardKindGlyph
+            kind={node.kind}
+            hasAiAnswer={nodeHasAi}
+            streaming={isStreaming}
+            size={13}
+          />
+          <h2 className="unified-panel__title" title={displayTitle}>
+            {displayTitle}
+          </h2>
+        </div>
+      ) : null}
 
       {/* Scrollable Body */}
       <div
@@ -3191,14 +3596,23 @@ export const UnifiedRightPanel = memo(function UnifiedRightPanel({
               </button>
             </div>
           ) : (
-            <div className="unified-panel__composer">
+            <div
+              className="unified-panel__composer"
+              data-brainstorm-followup={brainstormSessionActive ? "true" : undefined}
+            >
               <textarea
                 ref={followUpInputRef}
                 className="unified-panel__input"
                 aria-label="追问输入框"
                 data-followup-input="true"
                 rows={1}
-                placeholder={isMobile ? "追问…" : "追问，生成一张子卡片…"}
+                placeholder={
+                  brainstormSessionActive
+                    ? "围绕它继续聊…"
+                    : isMobile
+                      ? "追问…"
+                      : "追问，生成一张子卡片…"
+                }
                 value={followUpText}
                 onFocus={(e) => {
                   if (isMobile) {
@@ -3241,11 +3655,29 @@ export const UnifiedRightPanel = memo(function UnifiedRightPanel({
                 type="button"
                 className="unified-panel__send-btn"
                 data-followup-send-btn="true"
-                aria-label={isMobile ? (isStreaming ? "生成中" : "发送追问") : undefined}
+                aria-label={
+                  isMobile
+                    ? isStreaming
+                      ? "生成中"
+                      : brainstormSessionActive
+                        ? "围绕它继续聊"
+                        : "发送追问"
+                    : brainstormSessionActive
+                      ? "围绕它继续聊"
+                      : undefined
+                }
                 disabled={isStreaming || followUpText.trim().length === 0}
                 onClick={handleSubmitFollowUp}
               >
-                {isMobile ? (isStreaming ? "…" : "↑") : isStreaming ? "生成中…" : "发送 ⌘↵"}
+                {isMobile
+                  ? isStreaming
+                    ? "…"
+                    : "↑"
+                  : isStreaming
+                    ? "生成中…"
+                    : brainstormSessionActive
+                      ? "围绕它继续聊"
+                      : "发送 ⌘↵"}
               </button>
             </div>
           )}
