@@ -1967,4 +1967,516 @@ describe("BrainstormController — concurrency, isolation, persistence & atomic 
     // Free sibling skipped cleanly below BOTH pinned and busy immovable obstacles (428 + 180 + 24 = 632)
     expect(afterNodes.find((n) => n.id === "n-free")?.y).toBeGreaterThanOrEqual(632);
   });
+
+  it("[v0.7-M1 D2] merges parser.skippedOps into persisted applied_summary_json alongside executor-skipped ops and clamps oversized v0.7 fields safely", async () => {
+    const storage = new MemoryStorage();
+    const workspaces = new Map<string, WorkspaceGraphData>([["ws-d2", { nodes: [], edges: [] }]]);
+
+    const payload = [
+      BRAINSTORM_CHAT_MARKER,
+      "已尝试建图。",
+      BRAINSTORM_OPS_MARKER,
+      JSON.stringify({ op: "create_node", tempId: "t1", title: "有效根节点", isRoot: true }),
+      // Malformed JSON dropped by parser
+      "{not valid json at all",
+      // Invalid schema dropped by parser
+      JSON.stringify({ op: "create_node", title: "" }),
+      // Valid schema but target missing -> dropped by executor
+      JSON.stringify({ op: "update_node", nodeId: "N999", title: "Ghost" }),
+      BRAINSTORM_END_OPS_MARKER,
+    ].join("\n");
+
+    const controller = new BrainstormController({
+      storage,
+      adapters: new Map([["openai_compat", makeScriptedAdapter([payload])]]),
+      getWorkspaceGraph: (wsId) => workspaces.get(wsId),
+      applyWorkspaceGraph: (wsId, next) => {
+        workspaces.set(wsId, { nodes: [...next.nodes], edges: [...next.edges] });
+      },
+    });
+
+    const res = await controller.startTurn({
+      workspaceId: "ws-d2",
+      userMessage: "建图测试",
+      profile: makeProfile(),
+    }).done;
+
+    expect(res.status).toBe("completed");
+    expect(res.summary.createdNodes).toBe(1);
+    expect(res.summary.skippedOps).toBe(3);
+    expect(res.summary.skipped.map((s) => s.reason)).toEqual([
+      "not_found",
+      "malformed_json",
+      "invalid_schema",
+    ]);
+
+    const stored = await storage.getEntity("chat_messages", res.assistantMessage.id);
+    expect(stored).not.toBeNull();
+    const persistedSummary = JSON.parse(stored?.applied_summary_json ?? "{}") as {
+      skippedOps?: number;
+      skipped?: Array<{ reason: string }>;
+    };
+    expect(persistedSummary.skippedOps).toBe(3);
+    expect(persistedSummary.skipped?.map((s) => s.reason)).toEqual([
+      "not_found",
+      "malformed_json",
+      "invalid_schema",
+    ]);
+
+    // Verify oversized v0.7 fields (stepSummaries, remainingTargets, factSummary, skipped) clamp cleanly within 32 KiB
+    const hugeSummary = {
+      createdNodes: 20,
+      updatedNodes: 5,
+      deletedNodes: 0,
+      createdEdges: 18,
+      deletedEdges: 0,
+      skippedOps: 100,
+      entries: [],
+      affectedNodeIds: [],
+      skipped: Array.from({ length: 120 }, (_, i) => ({
+        reason: "malformed_json",
+        rawLine: `{"op":"create_node","title":"${"坏".repeat(200)}-${i}"}`,
+        detail: `detail-${"错".repeat(120)}`,
+      })),
+      stepsCompleted: 4,
+      stepsPlanned: 6,
+      truncated: true,
+      intentDriftDetected: false,
+      factSummary: "事实总结：".repeat(300),
+      stepSummaries: Array.from({ length: 80 }, (_, i) => ({
+        step: i + 1,
+        goal: `步骤目标-${"长".repeat(120)}`,
+        createdNodes: 2,
+        updatedNodes: 0,
+        createdEdges: 2,
+        skippedOps: 0,
+        finishReason: "stop" as const,
+      })),
+      remainingTargets: Array.from({ length: 150 }, (_, i) => ({
+        nodeId: `node-${i}`,
+        title: `剩余模块-${"题".repeat(80)}`,
+      })),
+    };
+    const clamped = clampChatMessageToBounds({
+      ...res.assistantMessage,
+      appliedSummaryJson: JSON.stringify(hugeSummary),
+    });
+    expect(clamped.appliedSummaryJson).not.toBeNull();
+    expect(
+      new TextEncoder().encode(clamped.appliedSummaryJson ?? "").byteLength,
+    ).toBeLessThanOrEqual(CHAT_MESSAGE_BOUNDS.maxAppliedSummaryJsonBytes);
+    expect(isValidChatMessageSyncPayload(chatMessageToSyncInput(clamped), false)).toBe(true);
+    const parsedClamped = JSON.parse(clamped.appliedSummaryJson ?? "{}") as {
+      skippedOps?: number;
+      truncated?: boolean;
+      stepsCompleted?: number;
+    };
+    expect(parsedClamped.skippedOps).toBe(100);
+    expect(parsedClamped.truncated).toBe(true);
+    expect(parsedClamped.stepsCompleted).toBe(4);
+  });
+
+  it("[v0.7-M1 D1 & R2 P1-1] omits maxTokens on unconfigured OpenAI-compat, defaults to 8192 on Anthropic, honors explicit overrides, and propagates finishReason='length'", async () => {
+    const storage = new MemoryStorage();
+    const workspaces = new Map<string, WorkspaceGraphData>([["ws-d1", { nodes: [], edges: [] }]]);
+
+    const capturedOpenAiMaxTokens: Array<number | undefined> = [];
+    const capturedAnthropicMaxTokens: Array<number | undefined> = [];
+    const lengthTruncatedAdapter: ModelAdapter = {
+      kind: "openai_compat",
+      requiresDesktop: false,
+      async *stream(req: StreamRequest) {
+        capturedOpenAiMaxTokens.push(req.maxTokens);
+        yield { type: "start", model: req.model, startedAt: Date.now() };
+        yield {
+          type: "delta",
+          text:
+            `${BRAINSTORM_CHAT_MARKER}\n部分展开。\n${BRAINSTORM_OPS_MARKER}\n` +
+            `${JSON.stringify({ op: "create_node", tempId: "t1", title: "完整节点", isRoot: true })}\n` +
+            '{"op":"create_node","tempId":"t2","parentId":"t1","title":"被截断未闭合',
+        };
+        yield { type: "done", finishReason: "length" };
+      },
+    };
+    const anthropicCaptureAdapter: ModelAdapter = {
+      kind: "anthropic",
+      requiresDesktop: false,
+      async *stream(req: StreamRequest) {
+        capturedAnthropicMaxTokens.push(req.maxTokens);
+        yield { type: "start", model: req.model, startedAt: Date.now() };
+        yield { type: "delta", text: `${BRAINSTORM_CHAT_MARKER}\n完成。` };
+        yield { type: "done", finishReason: "stop" };
+      },
+    };
+
+    const controller = new BrainstormController({
+      storage,
+      adapters: new Map([
+        ["openai_compat", lengthTruncatedAdapter],
+        ["anthropic", anthropicCaptureAdapter],
+      ]),
+      getWorkspaceGraph: (wsId) => workspaces.get(wsId),
+      applyWorkspaceGraph: (wsId, next) => {
+        workspaces.set(wsId, { nodes: [...next.nodes], edges: [...next.edges] });
+      },
+    });
+
+    const res = await controller.startTurn({
+      workspaceId: "ws-d1",
+      userMessage: "展开七个模块",
+      profile: makeProfile(),
+    }).done;
+
+    // Unconfigured OpenAI-compat MUST NOT force maxTokens: 8192
+    expect(capturedOpenAiMaxTokens[0]).toBeUndefined();
+    expect(res.status).toBe("completed");
+    expect(res.finishReason).toBe("length");
+    expect(res.summary.createdNodes).toBe(1);
+    expect(res.summary.truncated).toBe(true);
+    expect(res.summary.stepsCompleted).toBe(1);
+    expect(res.summary.stepsPlanned).toBe(1);
+    expect(res.summary.stepSummaries).toHaveLength(1);
+    expect(res.summary.stepSummaries?.[0]).toMatchObject({
+      step: 1,
+      goal: "展开七个模块",
+      createdNodes: 1,
+      finishReason: "length",
+    });
+    // The unclosed truncated JSON line is also captured in skippedOps!
+    expect(res.summary.skippedOps).toBe(1);
+    expect(res.summary.skipped[0]?.reason).toBe("malformed_json");
+
+    // Verify persisted in storage
+    const stored = await storage.getEntity("chat_messages", res.assistantMessage.id);
+    const persisted = JSON.parse(stored?.applied_summary_json ?? "{}") as {
+      truncated?: boolean;
+      stepSummaries?: Array<{ finishReason: string }>;
+      skippedOps?: number;
+    };
+    expect(persisted.truncated).toBe(true);
+    expect(persisted.stepSummaries?.[0]?.finishReason).toBe("length");
+    expect(persisted.skippedOps).toBe(1);
+
+    // Profile config.maxTokens override is respected when set on OpenAI-compat
+    await controller.startTurn({
+      workspaceId: "ws-d1",
+      userMessage: "使用自定义上限",
+      profile: { ...makeProfile(), config: { maxTokens: 6144 } },
+    }).done;
+    expect(capturedOpenAiMaxTokens[1]).toBe(6144);
+
+    // Invalid input.maxTokens (0 / NaN) is ignored and falls back cleanly
+    await controller.startTurn({
+      workspaceId: "ws-d1",
+      userMessage: "非法上限校验",
+      maxTokens: 0,
+      profile: makeProfile(),
+    }).done;
+    expect(capturedOpenAiMaxTokens[2]).toBeUndefined();
+
+    // Unconfigured Anthropic STILL receives default maxTokens: 8192
+    await controller.startTurn({
+      workspaceId: "ws-d1",
+      userMessage: "Anthropic 默认值测试",
+      profile: {
+        ...makeProfile(),
+        adapterKind: "anthropic",
+        baseUrl: "https://api.anthropic.com",
+        defaultModel: "claude-sonnet-4-5",
+      },
+    }).done;
+    expect(capturedAnthropicMaxTokens[0]).toBe(8192);
+  });
+
+  it("[v0.7-M1 R2 P2-1 & P2-2] redacts secrets in skipped rawLine, downgrades appliedSummaryJson before opsJson, and records stepsCompleted=0 without 'stop' on error or pre-stream abort", async () => {
+    const storage = new MemoryStorage();
+    const workspaces = new Map<string, WorkspaceGraphData>([["ws-r2", { nodes: [], edges: [] }]]);
+
+    // 1. Malformed op containing a plaintext secret in rawLine is redacted before persistence & sync validation
+    const secretToken = "sk-ant-api03-SECRETTOKEN1234567890";
+    const secretPayload = [
+      BRAINSTORM_CHAT_MARKER,
+      "部分指令成功。",
+      BRAINSTORM_OPS_MARKER,
+      JSON.stringify({ op: "create_node", tempId: "t1", title: "安全节点", isRoot: true }),
+      `{"op":"create_node","title":"broken ${secretToken}`,
+      BRAINSTORM_END_OPS_MARKER,
+    ].join("\n");
+
+    const controller = new BrainstormController({
+      storage,
+      adapters: new Map([["openai_compat", makeScriptedAdapter([secretPayload])]]),
+      getWorkspaceGraph: (wsId) => workspaces.get(wsId),
+      applyWorkspaceGraph: (wsId, next) => {
+        workspaces.set(wsId, { nodes: [...next.nodes], edges: [...next.edges] });
+      },
+    });
+
+    const resSecret = await controller.startTurn({
+      workspaceId: "ws-r2",
+      userMessage: "测试脱敏",
+      profile: makeProfile(),
+    }).done;
+    expect(resSecret.status).toBe("completed");
+    expect(resSecret.assistantMessage.opsJson).not.toBe("[]");
+    expect(resSecret.assistantMessage.appliedSummaryJson).not.toContain(secretToken);
+    expect(resSecret.assistantMessage.appliedSummaryJson).toContain("[REDACTED]");
+    expect(
+      isValidChatMessageSyncPayload(chatMessageToSyncInput(resSecret.assistantMessage), false),
+    ).toBe(true);
+
+    // 2. clampChatMessageToBounds downgrades appliedSummaryJson FIRST (preserving valid opsJson!)
+    const badSummaryWithValidOps = clampChatMessageToBounds({
+      ...resSecret.assistantMessage,
+      appliedSummaryJson: JSON.stringify({
+        createdNodes: 1,
+        updatedNodes: 0,
+        deletedNodes: 0,
+        createdEdges: 0,
+        deletedEdges: 0,
+        skippedOps: 1,
+        entries: [],
+        affectedNodeIds: [],
+        skipped: [{ reason: "invalid_op", op: { apiKey: "forbidden-key-name" } }],
+      }),
+    });
+    expect(badSummaryWithValidOps.opsJson).toBe(resSecret.assistantMessage.opsJson);
+    expect(
+      isValidChatMessageSyncPayload(chatMessageToSyncInput(badSummaryWithValidOps), false),
+    ).toBe(true);
+    const downgraded = JSON.parse(badSummaryWithValidOps.appliedSummaryJson ?? "{}") as {
+      skipped?: unknown[];
+      createdNodes?: number;
+    };
+    expect(downgraded.createdNodes).toBe(1);
+    expect(downgraded.skipped).toEqual([]);
+
+    // 3. Error turn: stepsCompleted = 0, finishReason = undefined (NOT "stop"), no misleading stepSummaries
+    const errorAdapter: ModelAdapter = {
+      kind: "openai_compat",
+      requiresDesktop: false,
+      async *stream() {
+        yield {
+          type: "error",
+          code: "PROVIDER_ERROR",
+          message: "HTTP 500 upstream failure",
+          retryable: true,
+        };
+      },
+    };
+    const errController = new BrainstormController({
+      storage,
+      adapters: new Map([["openai_compat", errorAdapter]]),
+      getWorkspaceGraph: (wsId) => workspaces.get(wsId),
+      applyWorkspaceGraph: (wsId, next) => {
+        workspaces.set(wsId, { nodes: [...next.nodes], edges: [...next.edges] });
+      },
+    });
+    const errRes = await errController.startTurn({
+      workspaceId: "ws-r2",
+      userMessage: "触发错误",
+      profile: makeProfile(),
+    }).done;
+    expect(errRes.status).toBe("error");
+    expect(errRes.finishReason).toBeUndefined();
+    expect(errRes.summary.stepsCompleted).toBe(0);
+    expect(errRes.summary.stepSummaries).toBeUndefined();
+
+    // 4. Turn aborted BEFORE streaming ever started (in turn_started listener): stepsCompleted = 0, finishReason = "aborted"
+    let streamInvoked = false;
+    const neverCalledAdapter: ModelAdapter = {
+      kind: "openai_compat",
+      requiresDesktop: false,
+      async *stream() {
+        streamInvoked = true;
+        yield { type: "done", finishReason: "stop" };
+      },
+    };
+    const abortController = new BrainstormController({
+      storage,
+      adapters: new Map([["openai_compat", neverCalledAdapter]]),
+      getWorkspaceGraph: (wsId) => workspaces.get(wsId),
+      applyWorkspaceGraph: (wsId, next) => {
+        workspaces.set(wsId, { nodes: [...next.nodes], edges: [...next.edges] });
+      },
+    });
+    abortController.subscribe((ev) => {
+      if (ev.type === "turn_started") {
+        abortController.stop(ev.workspaceId);
+      }
+    });
+    const preAbortRes = await abortController.startTurn({
+      workspaceId: "ws-r2",
+      userMessage: "启动前中止",
+      profile: makeProfile(),
+    }).done;
+    expect(streamInvoked).toBe(false);
+    expect(preAbortRes.status).toBe("aborted");
+    expect(preAbortRes.finishReason).toBe("aborted");
+    expect(preAbortRes.summary.stepsCompleted).toBe(0);
+    expect(preAbortRes.summary.stepSummaries).toBeUndefined();
+  });
+
+  it("[v0.7-M1 R2 P2-6] executes create_node same-parent dedup merge + relaxAfterNodeResize + atomic undoTurn/redoTurn end-to-end", async () => {
+    const storage = new MemoryStorage();
+    let tick = 300_000;
+    let seq = 0;
+
+    const root = createNoteNode({
+      id: "n-root",
+      workspaceId: "ws-dedup-e2e",
+      x: 0,
+      y: 0,
+      width: 340,
+      height: 160,
+      title: "Agent Harness",
+      isRoot: true,
+      createdAt: 1_000,
+      updatedAt: 1_000,
+    });
+    const sibTop = createNoteNode({
+      id: "n-sib-top",
+      workspaceId: "ws-dedup-e2e",
+      parentId: "n-root",
+      x: 420,
+      y: 0,
+      width: 340,
+      height: 160,
+      title: "Context Assembly",
+      content: "初始说明。",
+      aiMeta: {
+        providerId: "p1",
+        model: "m1",
+        status: "completed",
+        timestampLabel: "",
+        keyPoints: ["要点 1"],
+      },
+      createdAt: 1_100,
+      updatedAt: 1_100,
+    });
+    const sibBelow = createNoteNode({
+      id: "n-sib-below",
+      workspaceId: "ws-dedup-e2e",
+      parentId: "n-root",
+      x: 420,
+      y: 196,
+      width: 340,
+      height: 160,
+      title: "Tool Execution",
+      content: "下方同级卡片。",
+      createdAt: 1_200,
+      updatedAt: 1_200,
+    });
+
+    const workspaces = new Map<string, WorkspaceGraphData>([
+      [
+        "ws-dedup-e2e",
+        {
+          nodes: [root, sibTop, sibBelow],
+          edges: [
+            createCanvasEdge({
+              id: "e-root-top",
+              workspaceId: "ws-dedup-e2e",
+              sourceNodeId: "n-root",
+              targetNodeId: "n-sib-top",
+              kind: "branch",
+              createdAt: 1_100,
+              updatedAt: 1_100,
+            }),
+            createCanvasEdge({
+              id: "e-root-below",
+              workspaceId: "ws-dedup-e2e",
+              sourceNodeId: "n-root",
+              targetNodeId: "n-sib-below",
+              kind: "branch",
+              createdAt: 1_200,
+              updatedAt: 1_200,
+            }),
+          ],
+        },
+      ],
+    ]);
+
+    const payload = [
+      BRAINSTORM_CHAT_MARKER,
+      "已去重合并上下文模块并重排下方卡片。",
+      BRAINSTORM_OPS_MARKER,
+      JSON.stringify({
+        op: "create_node",
+        tempId: "t_dup",
+        parentId: "N1",
+        kind: "note",
+        title: "  context   assembly ",
+        keyPoints: [
+          "要点 2：L1 树状骨架与预算压缩策略",
+          "要点 3：L2 焦点节点与一跳邻居装配",
+          "要点 4：L3 确定性工作记忆防漂移",
+          "要点 5：统一 XML 控制标签注入转义",
+        ],
+        content: "通过 L1/L2/L3 分层上下文工程，在严格预算下保留全局拓扑与近期轮次细节。",
+      }),
+      BRAINSTORM_END_OPS_MARKER,
+    ].join("\n");
+
+    const controller = new BrainstormController({
+      storage,
+      adapters: new Map([["openai_compat", makeScriptedAdapter([payload])]]),
+      getWorkspaceGraph: (wsId) => workspaces.get(wsId),
+      applyWorkspaceGraph: (wsId, next) => {
+        workspaces.set(wsId, { nodes: [...next.nodes], edges: [...next.edges] });
+      },
+      now: () => {
+        tick += 10;
+        return tick;
+      },
+      generateId: (prefix) => {
+        seq += 1;
+        return `${prefix}_dedup_${seq}`;
+      },
+    });
+
+    const turn = await controller.startTurn({
+      workspaceId: "ws-dedup-e2e",
+      userMessage: "补充上下文装配细节",
+      profile: makeProfile(),
+    }).done;
+
+    expect(turn.status).toBe("completed");
+    // Merged into existing sibling instead of creating a duplicate!
+    expect(turn.summary.createdNodes).toBe(0);
+    expect(turn.summary.updatedNodes).toBe(1);
+
+    const afterTurnNodes =
+      workspaces.get("ws-dedup-e2e")?.nodes.filter((n) => n.deletedAt === null) ?? [];
+    expect(afterTurnNodes).toHaveLength(3);
+    const mergedTop = afterTurnNodes.find((n) => n.id === "n-sib-top");
+    const shiftedBelow = afterTurnNodes.find((n) => n.id === "n-sib-below");
+    expect(mergedTop?.aiMeta?.keyPoints).toHaveLength(5);
+    expect(mergedTop?.content).toContain("L1/L2/L3 分层上下文工程");
+    // relaxAfterNodeResize pushed sibBelow downward to prevent overlap!
+    expect(shiftedBelow?.y).toBeGreaterThan(196);
+    const shiftedY = shiftedBelow?.y ?? 0;
+
+    // Atomic undo restores BOTH merged node content/keyPoints AND sibBelow original y=196!
+    const undone = await controller.undoTurn("ws-dedup-e2e");
+    expect(undone).not.toBeNull();
+    const afterUndoNodes =
+      workspaces.get("ws-dedup-e2e")?.nodes.filter((n) => n.deletedAt === null) ?? [];
+    const topAfterUndo = afterUndoNodes.find((n) => n.id === "n-sib-top");
+    const belowAfterUndo = afterUndoNodes.find((n) => n.id === "n-sib-below");
+    expect(topAfterUndo?.content).toBe("初始说明。");
+    expect(topAfterUndo?.aiMeta?.keyPoints).toEqual(["要点 1"]);
+    expect(belowAfterUndo?.y).toBe(196);
+
+    // Atomic redo re-applies BOTH merged content/keyPoints AND shifted sibBelow y!
+    const redone = await controller.redoTurn("ws-dedup-e2e");
+    expect(redone).not.toBeNull();
+    const afterRedoNodes =
+      workspaces.get("ws-dedup-e2e")?.nodes.filter((n) => n.deletedAt === null) ?? [];
+    const topAfterRedo = afterRedoNodes.find((n) => n.id === "n-sib-top");
+    const belowAfterRedo = afterRedoNodes.find((n) => n.id === "n-sib-below");
+    expect(topAfterRedo?.aiMeta?.keyPoints).toHaveLength(5);
+    expect(topAfterRedo?.content).toContain("L1/L2/L3 分层上下文工程");
+    expect(belowAfterRedo?.y).toBe(shiftedY);
+  });
 });

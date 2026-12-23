@@ -4,6 +4,7 @@ import {
   type ApplySingleOpResult,
   type BrainstormAppliedSummary,
   type BrainstormHistoryTurn,
+  type BrainstormStepSummary,
   type BrainstormTurnUndoEntry,
   buildBrainstormPromptMessages,
   type CanvasEdge,
@@ -51,6 +52,8 @@ import {
   DEMO_BRAINSTORM_MODEL_ID,
   DEMO_BRAINSTORM_PROFILE_ID,
 } from "./demoBrainstormEngine.js";
+
+export const DEFAULT_BRAINSTORM_MAX_TOKENS = 8192;
 
 export interface WorkspaceGraphData {
   readonly nodes: readonly CanvasNode[];
@@ -108,6 +111,7 @@ export interface BrainstormTurnResult {
   readonly chatText: string;
   readonly appliedOps: readonly GraphOp[];
   readonly summary: BrainstormAppliedSummary;
+  readonly finishReason?: "stop" | "length" | "aborted";
   readonly undoEntry: BrainstormTurnUndoEntry | null;
   readonly errorCode?: StreamErrorCode;
   readonly errorMessage?: string;
@@ -219,6 +223,19 @@ interface ActiveTurnState {
 }
 
 const UTF8_ENCODER = new TextEncoder();
+
+const REDACT_PLAINTEXT_SECRET_PATTERN =
+  /(?:sk-ant-[A-Za-z0-9_-]{10,}|sk-proj-[A-Za-z0-9_-]{10,}|sk-or-v1-[A-Za-z0-9_-]{10,}|sk_live_[A-Za-z0-9_-]{10,}|sk_test_[A-Za-z0-9_-]{10,}|sk-[A-Za-z0-9_-]{16,}|AIza[0-9A-Za-z_-]{20,})/g;
+
+function redactPlaintextSecrets(value: string): string {
+  return value.replace(REDACT_PLAINTEXT_SECRET_PATTERN, "[REDACTED]");
+}
+
+function normalizePositiveMaxTokens(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isFinite(value) && value >= 1
+    ? Math.floor(value)
+    : undefined;
+}
 
 function utf8ByteLength(value: string): number {
   return UTF8_ENCODER.encode(value).byteLength;
@@ -339,15 +356,41 @@ function clampAppliedSummaryJsonToBytes(
   if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
     return "{}";
   }
-  if (utf8ByteLength(summaryJson) <= maxBytes) {
-    return summaryJson;
-  }
 
   const base = { ...(parsed as Record<string, unknown>) };
 
-  // 1. Compact skipped entries (drop heavy embedded op payloads first, then trim array).
+  // Always redact plaintext secret tokens inside skipped[*].rawLine / detail even when under maxBytes.
+  let sanitizedSkippedChanged = false;
   if (Array.isArray(base.skipped)) {
     base.skipped = base.skipped.map((entry) => {
+      if (typeof entry !== "object" || entry === null || Array.isArray(entry)) {
+        return entry;
+      }
+      const rec = entry as Record<string, unknown>;
+      const nextRaw =
+        typeof rec.rawLine === "string" ? redactPlaintextSecrets(rec.rawLine) : rec.rawLine;
+      const nextDetail =
+        typeof rec.detail === "string" ? redactPlaintextSecrets(rec.detail) : rec.detail;
+      if (nextRaw !== rec.rawLine || nextDetail !== rec.detail) {
+        sanitizedSkippedChanged = true;
+        return {
+          ...rec,
+          ...(typeof nextRaw === "string" ? { rawLine: nextRaw } : {}),
+          ...(typeof nextDetail === "string" ? { detail: nextDetail } : {}),
+        };
+      }
+      return entry;
+    });
+  }
+
+  const normalizedSummaryJson = sanitizedSkippedChanged ? JSON.stringify(base) : summaryJson;
+  if (utf8ByteLength(normalizedSummaryJson) <= maxBytes) {
+    return normalizedSummaryJson;
+  }
+
+  // 1. Compact skipped entries (drop heavy embedded op/rawLine payloads first, then trim array).
+  if (Array.isArray(base.skipped)) {
+    const compactSkipped = base.skipped.map((entry) => {
       if (typeof entry !== "object" || entry === null || Array.isArray(entry)) {
         return entry;
       }
@@ -362,14 +405,111 @@ function clampAppliedSummaryJsonToBytes(
           : {}),
       };
     });
+    base.skipped = compactSkipped;
     const str1 = JSON.stringify(base);
     if (utf8ByteLength(str1) <= maxBytes) {
       return str1;
     }
-    base.skipped = [];
+    let lo = 0;
+    let hi = compactSkipped.length;
+    while (lo < hi) {
+      const mid = (lo + hi + 1) >> 1;
+      const candidate = JSON.stringify({ ...base, skipped: compactSkipped.slice(0, mid) });
+      if (utf8ByteLength(candidate) <= maxBytes) {
+        lo = mid;
+      } else {
+        hi = mid - 1;
+      }
+    }
+    base.skipped = compactSkipped.slice(0, lo);
     const str2 = JSON.stringify(base);
     if (utf8ByteLength(str2) <= maxBytes) {
       return str2;
+    }
+    base.skipped = [];
+  }
+
+  // 1b. Clamp factSummary, stepSummaries, and remainingTargets (v0.7 optional fields).
+  if (typeof base.factSummary === "string" && utf8ByteLength(base.factSummary) > 512) {
+    base.factSummary = clampStringToUtf8Bytes(base.factSummary, 512);
+    const strFact = JSON.stringify(base);
+    if (utf8ByteLength(strFact) <= maxBytes) {
+      return strFact;
+    }
+  }
+  if (Array.isArray(base.stepSummaries)) {
+    const compactSteps = base.stepSummaries.map((entry) => {
+      if (typeof entry !== "object" || entry === null || Array.isArray(entry)) {
+        return entry;
+      }
+      const rec = entry as Record<string, unknown>;
+      return {
+        ...rec,
+        ...(typeof rec.goal === "string" ? { goal: clampStringToUtf8Bytes(rec.goal, 128) } : {}),
+      };
+    });
+    base.stepSummaries = compactSteps;
+    const strSteps = JSON.stringify(base);
+    if (utf8ByteLength(strSteps) <= maxBytes) {
+      return strSteps;
+    }
+    let lo = 0;
+    let hi = compactSteps.length;
+    while (lo < hi) {
+      const mid = (lo + hi + 1) >> 1;
+      const candidate = JSON.stringify({ ...base, stepSummaries: compactSteps.slice(0, mid) });
+      if (utf8ByteLength(candidate) <= maxBytes) {
+        lo = mid;
+      } else {
+        hi = mid - 1;
+      }
+    }
+    base.stepSummaries = compactSteps.slice(0, lo);
+    const strStepsTrim = JSON.stringify(base);
+    if (utf8ByteLength(strStepsTrim) <= maxBytes) {
+      return strStepsTrim;
+    }
+    delete base.stepSummaries;
+  }
+  if (Array.isArray(base.remainingTargets)) {
+    const compactTargets = base.remainingTargets.map((entry) => {
+      if (typeof entry !== "object" || entry === null || Array.isArray(entry)) {
+        return entry;
+      }
+      const rec = entry as Record<string, unknown>;
+      return {
+        ...rec,
+        ...(typeof rec.title === "string" ? { title: clampStringToUtf8Bytes(rec.title, 128) } : {}),
+      };
+    });
+    base.remainingTargets = compactTargets;
+    const strTargets = JSON.stringify(base);
+    if (utf8ByteLength(strTargets) <= maxBytes) {
+      return strTargets;
+    }
+    let lo = 0;
+    let hi = compactTargets.length;
+    while (lo < hi) {
+      const mid = (lo + hi + 1) >> 1;
+      const candidate = JSON.stringify({ ...base, remainingTargets: compactTargets.slice(0, mid) });
+      if (utf8ByteLength(candidate) <= maxBytes) {
+        lo = mid;
+      } else {
+        hi = mid - 1;
+      }
+    }
+    base.remainingTargets = compactTargets.slice(0, lo);
+    const strTargetsTrim = JSON.stringify(base);
+    if (utf8ByteLength(strTargetsTrim) <= maxBytes) {
+      return strTargetsTrim;
+    }
+    delete base.remainingTargets;
+  }
+  if (typeof base.factSummary === "string") {
+    delete base.factSummary;
+    const strNoFact = JSON.stringify(base);
+    if (utf8ByteLength(strNoFact) <= maxBytes) {
+      return strNoFact;
     }
   }
 
@@ -445,6 +585,18 @@ function clampAppliedSummaryJsonToBytes(
   if (typeof base.partialUndoSkippedCount === "number") {
     minimal.partialUndoSkippedCount = base.partialUndoSkippedCount;
   }
+  if (typeof base.stepsCompleted === "number") {
+    minimal.stepsCompleted = base.stepsCompleted;
+  }
+  if (typeof base.stepsPlanned === "number") {
+    minimal.stepsPlanned = base.stepsPlanned;
+  }
+  if (typeof base.truncated === "boolean") {
+    minimal.truncated = base.truncated;
+  }
+  if (typeof base.intentDriftDetected === "boolean") {
+    minimal.intentDriftDetected = base.intentDriftDetected;
+  }
   const minimalStr = JSON.stringify(minimal);
   return utf8ByteLength(minimalStr) <= maxBytes ? minimalStr : "{}";
 }
@@ -465,25 +617,94 @@ export function clampChatMessageToBounds(msg: ChatMessage): ChatMessage {
     model: clampUtf16Safe(msg.model, CHAT_MESSAGE_BOUNDS.maxModelChars),
   };
 
-  // Final defense-in-depth check against full sync payload validator (e.g., forbidden keys or secret-shaped fields in AI ops).
+  // Final defense-in-depth check against full sync payload validator (e.g., forbidden keys or
+  // secret-shaped fields). Always try downgrading appliedSummaryJson FIRST (drop skipped details ->
+  // minimal counts -> "{}") so a bad diagnostic/skipped entry never discards valid opsJson!
   if (!isValidChatMessageSyncPayload(chatMessageToSyncInput(clamped), clamped.deletedAt !== null)) {
-    const withEmptyOps: ChatMessage = {
-      ...clamped,
-      opsJson: clamped.opsJson !== null ? "[]" : null,
-    };
-    if (
+    const isSyncValid = (candidate: ChatMessage): boolean =>
       isValidChatMessageSyncPayload(
-        chatMessageToSyncInput(withEmptyOps),
-        withEmptyOps.deletedAt !== null,
-      )
-    ) {
-      clamped = withEmptyOps;
-    } else {
-      clamped = {
-        ...withEmptyOps,
-        appliedSummaryJson: withEmptyOps.appliedSummaryJson !== null ? "{}" : null,
-      };
+        chatMessageToSyncInput(candidate),
+        candidate.deletedAt !== null,
+      );
+
+    let repaired: ChatMessage | null = null;
+
+    if (clamped.appliedSummaryJson !== null) {
+      try {
+        const parsedSummary: unknown = JSON.parse(clamped.appliedSummaryJson);
+        if (
+          typeof parsedSummary === "object" &&
+          parsedSummary !== null &&
+          !Array.isArray(parsedSummary)
+        ) {
+          const rec = parsedSummary as Record<string, unknown>;
+          const withoutSkipped: ChatMessage = {
+            ...clamped,
+            appliedSummaryJson: JSON.stringify({ ...rec, skipped: [] }),
+          };
+          if (isSyncValid(withoutSkipped)) {
+            repaired = withoutSkipped;
+          } else {
+            const minimalSummary: Record<string, unknown> = {
+              createdNodes: typeof rec.createdNodes === "number" ? rec.createdNodes : 0,
+              updatedNodes: typeof rec.updatedNodes === "number" ? rec.updatedNodes : 0,
+              deletedNodes: typeof rec.deletedNodes === "number" ? rec.deletedNodes : 0,
+              createdEdges: typeof rec.createdEdges === "number" ? rec.createdEdges : 0,
+              deletedEdges: typeof rec.deletedEdges === "number" ? rec.deletedEdges : 0,
+              skippedOps: typeof rec.skippedOps === "number" ? rec.skippedOps : 0,
+              entries: [],
+              affectedNodeIds: [],
+              skipped: [],
+              ...(typeof rec.undone === "boolean" ? { undone: rec.undone } : {}),
+              ...(typeof rec.partialUndoSkippedCount === "number"
+                ? { partialUndoSkippedCount: rec.partialUndoSkippedCount }
+                : {}),
+              ...(typeof rec.stepsCompleted === "number"
+                ? { stepsCompleted: rec.stepsCompleted }
+                : {}),
+              ...(typeof rec.stepsPlanned === "number" ? { stepsPlanned: rec.stepsPlanned } : {}),
+              ...(typeof rec.truncated === "boolean" ? { truncated: rec.truncated } : {}),
+            };
+            const withMinimalSummary: ChatMessage = {
+              ...clamped,
+              appliedSummaryJson: JSON.stringify(minimalSummary),
+            };
+            if (isSyncValid(withMinimalSummary)) {
+              repaired = withMinimalSummary;
+            }
+          }
+        }
+      } catch {
+        // Fall through to empty-object summary downgrade
+      }
+
+      if (repaired === null) {
+        const withEmptySummary: ChatMessage = {
+          ...clamped,
+          appliedSummaryJson: "{}",
+        };
+        if (isSyncValid(withEmptySummary)) {
+          repaired = withEmptySummary;
+        }
+      }
     }
+
+    if (repaired === null) {
+      const withEmptyOps: ChatMessage = {
+        ...clamped,
+        opsJson: clamped.opsJson !== null ? "[]" : null,
+      };
+      if (isSyncValid(withEmptyOps)) {
+        repaired = withEmptyOps;
+      } else {
+        repaired = {
+          ...withEmptyOps,
+          appliedSummaryJson: withEmptyOps.appliedSummaryJson !== null ? "{}" : null,
+        };
+      }
+    }
+
+    clamped = repaired;
   }
 
   return clamped;
@@ -1029,6 +1250,9 @@ export class BrainstormController {
           entries: [],
           affectedNodeIds: [],
           skipped: [],
+          stepsCompleted: 0,
+          stepsPlanned: 1,
+          truncated: false,
         };
         const abortedAssistant = clampChatMessageToBounds(
           createChatMessage({
@@ -1055,6 +1279,7 @@ export class BrainstormController {
           chatText: "",
           appliedOps: [],
           summary: emptySummary,
+          finishReason: "aborted",
           undoEntry: null,
         };
         if (!active.discarded) {
@@ -1092,6 +1317,9 @@ export class BrainstormController {
           entries: [],
           affectedNodeIds: [],
           skipped: [],
+          stepsCompleted: 0,
+          stepsPlanned: 1,
+          truncated: false,
         };
         const abortedAssistant = clampChatMessageToBounds(
           createChatMessage({
@@ -1118,6 +1346,7 @@ export class BrainstormController {
           chatText: "",
           appliedOps: [],
           summary: emptySummary,
+          finishReason: "aborted",
           undoEntry: null,
         };
         if (!active.discarded) {
@@ -1354,7 +1583,10 @@ export class BrainstormController {
               }
             }
           }
-        } else if (op.op === "update_node" && step.updatedNodeIds.length > 0) {
+        } else if (
+          (op.op === "update_node" || op.op === "create_node") &&
+          step.updatedNodeIds.length > 0
+        ) {
           const delta = relaxAfterNodeResize({
             updatedNodeIds: step.updatedNodeIds,
             nodes: nextNodes,
@@ -1532,22 +1764,33 @@ export class BrainstormController {
       };
 
       let terminalStatus: "completed" | "aborted" | "error" = "completed";
+      let finishReason: "stop" | "length" | "aborted" | undefined;
+      let streamStarted = false;
       let errorCode: StreamErrorCode | undefined;
       let errorMessage: string | undefined;
 
       // P2-8: If a turn_started listener or concurrent stop() aborted before history/stream, skip both!
       if (controller.signal.aborted || active.discarded) {
         terminalStatus = "aborted";
+        finishReason = "aborted";
       } else {
         const history = input.history ?? (await this.loadWorkspaceHistory(targetWorkspaceId));
         if (controller.signal.aborted || active.discarded) {
           terminalStatus = "aborted";
+          finishReason = "aborted";
         } else {
           const messages = buildBrainstormPromptMessages({
             history,
             canvasStatePrompt: snapshot.promptText,
             userMessage: trimmedUserMessage,
           });
+
+          const inputMaxTokens = normalizePositiveMaxTokens(input.maxTokens);
+          const profileMaxTokens = normalizePositiveMaxTokens(profile.config.maxTokens);
+          const resolvedMaxTokens =
+            inputMaxTokens ??
+            profileMaxTokens ??
+            (profile.adapterKind === "anthropic" ? DEFAULT_BRAINSTORM_MAX_TOKENS : undefined);
 
           const streamRequest: StreamRequest = {
             requestId: turnId,
@@ -1556,7 +1799,7 @@ export class BrainstormController {
             model,
             messages,
             ...(input.temperature !== undefined ? { temperature: input.temperature } : {}),
-            ...(input.maxTokens !== undefined ? { maxTokens: input.maxTokens } : {}),
+            ...(resolvedMaxTokens !== undefined ? { maxTokens: resolvedMaxTokens } : {}),
             enablePromptCache: this.getEnablePromptCache?.() ?? true,
             signal: controller.signal,
           };
@@ -1581,7 +1824,17 @@ export class BrainstormController {
             for await (const chunk of adapter.stream(streamRequest, runtime)) {
               if (controller.signal.aborted || active.discarded) {
                 terminalStatus = "aborted";
+                finishReason = "aborted";
                 break;
+              }
+              if (
+                chunk.type === "start" ||
+                chunk.type === "delta" ||
+                chunk.type === "thinking" ||
+                chunk.type === "usage" ||
+                chunk.type === "done"
+              ) {
+                streamStarted = true;
               }
               if (chunk.type === "delta" && chunk.text.length > 0) {
                 const parsed = parser.push(chunk.text);
@@ -1598,6 +1851,7 @@ export class BrainstormController {
                 for (const op of parsed.newOps) {
                   if (controller.signal.aborted || active.discarded) {
                     terminalStatus = "aborted";
+                    finishReason = "aborted";
                     break;
                   }
                   applyParsedOp(op);
@@ -1607,11 +1861,13 @@ export class BrainstormController {
                 }
               } else if (chunk.type === "error") {
                 terminalStatus = chunk.code === "ABORTED" ? "aborted" : "error";
+                finishReason = terminalStatus === "aborted" ? "aborted" : undefined;
                 errorCode = chunk.code;
                 errorMessage = chunk.message;
                 break;
               } else if (chunk.type === "done") {
-                if (chunk.finishReason === "aborted" || controller.signal.aborted) {
+                finishReason = controller.signal.aborted ? "aborted" : chunk.finishReason;
+                if (finishReason === "aborted") {
                   terminalStatus = "aborted";
                 }
                 break;
@@ -1620,10 +1876,14 @@ export class BrainstormController {
 
             if (controller.signal.aborted || active.discarded) {
               terminalStatus = "aborted";
+              finishReason = "aborted";
             }
 
             // Only flush & attempt trailing brace repair on clean completion; on abort/error, discard broken partial tail ops!
             if (terminalStatus === "completed" && !active.discarded) {
+              if (finishReason === undefined) {
+                finishReason = "stop";
+              }
               const finalParsed = parser.finish();
               if (finalParsed.chatDelta.length > 0) {
                 emitIfNotDiscarded({
@@ -1638,6 +1898,7 @@ export class BrainstormController {
               for (const op of finalParsed.newOps) {
                 if (controller.signal.aborted || active.discarded) {
                   terminalStatus = "aborted";
+                  finishReason = "aborted";
                   break;
                 }
                 applyParsedOp(op);
@@ -1646,8 +1907,10 @@ export class BrainstormController {
           } catch (err) {
             if (controller.signal.aborted || active.discarded) {
               terminalStatus = "aborted";
+              finishReason = "aborted";
             } else {
               terminalStatus = "error";
+              finishReason = undefined;
               errorCode = "PROVIDER_ERROR";
               errorMessage = err instanceof Error ? err.message : String(err);
             }
@@ -1746,7 +2009,55 @@ export class BrainstormController {
       ]);
       const allTouchedEdgeIds = new Set<string>(finalized.touchedEdgeIds);
 
-      const finalChatText = parser.getSnapshot().chatText.trim();
+      if (terminalStatus === "aborted" || active.discarded) {
+        finishReason = "aborted";
+      } else if (terminalStatus === "error") {
+        finishReason = undefined;
+      } else if (finishReason === undefined) {
+        finishReason = "stop";
+      }
+
+      const finalParserSnap = parser.getSnapshot();
+      const parserSkippedEntries: GraphOpSkippedEntry[] = finalParserSnap.skippedOps.map(
+        (diag) => ({
+          reason: diag.reason,
+          ...(diag.detail !== undefined ? { detail: redactPlaintextSecrets(diag.detail) } : {}),
+          ...(diag.rawLine.length > 0
+            ? { rawLine: clampStringToUtf8Bytes(redactPlaintextSecrets(diag.rawLine), 256) }
+            : {}),
+        }),
+      );
+      const mergedSkipped: GraphOpSkippedEntry[] = [
+        ...finalized.summary.skipped,
+        ...parserSkippedEntries,
+      ];
+      const didExecuteStep =
+        terminalStatus === "completed" || (terminalStatus === "aborted" && streamStarted);
+      const stepSummaries: readonly BrainstormStepSummary[] | undefined =
+        didExecuteStep && finishReason !== undefined
+          ? [
+              {
+                step: 1,
+                goal: clampUtf16Safe(trimmedUserMessage, 80),
+                createdNodes: finalized.summary.createdNodes,
+                updatedNodes: finalized.summary.updatedNodes,
+                createdEdges: finalized.summary.createdEdges,
+                skippedOps: mergedSkipped.length,
+                finishReason,
+              },
+            ]
+          : undefined;
+      const finalSummary: BrainstormAppliedSummary = {
+        ...finalized.summary,
+        skippedOps: mergedSkipped.length,
+        skipped: mergedSkipped,
+        stepsCompleted: didExecuteStep ? 1 : 0,
+        stepsPlanned: 1,
+        truncated: finishReason === "length",
+        ...(stepSummaries !== undefined ? { stepSummaries } : {}),
+      };
+
+      const finalChatText = finalParserSnap.chatText.trim();
       const finishedAt = Math.max(startedAt + 1, this.now());
       const assistantChatMessage = clampChatMessageToBounds(
         createChatMessage({
@@ -1756,7 +2067,7 @@ export class BrainstormController {
           content: finalChatText,
           opsJson: appliedOps.length > 0 ? JSON.stringify(appliedOps) : null,
           referencedNodeIds,
-          appliedSummaryJson: JSON.stringify(finalized.summary),
+          appliedSummaryJson: JSON.stringify(finalSummary),
           model,
           createdAt: finishedAt,
           updatedAt: finishedAt,
@@ -1776,7 +2087,8 @@ export class BrainstormController {
           assistantMessage: assistantChatMessage,
           chatText: finalChatText,
           appliedOps,
-          summary: finalized.summary,
+          summary: finalSummary,
+          ...(finishReason !== undefined ? { finishReason } : {}),
           undoEntry: null,
         };
       }
@@ -1943,7 +2255,8 @@ export class BrainstormController {
         assistantMessage: assistantChatMessage,
         chatText: finalChatText,
         appliedOps,
-        summary: finalized.summary,
+        summary: finalSummary,
+        ...(finishReason !== undefined ? { finishReason } : {}),
         undoEntry: persistedUndoEntry,
         ...(errorCode !== undefined ? { errorCode } : {}),
         ...(errorMessage !== undefined ? { errorMessage } : {}),

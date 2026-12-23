@@ -50,24 +50,60 @@ function stripProtocolMarkers(text: string): string {
     .trim();
 }
 
+function pickCleanerTitle(prevTitle: string, nextTitle: string, alias: string): string {
+  if (prevTitle === alias && nextTitle !== alias) {
+    return nextTitle;
+  }
+  if (nextTitle === alias && prevTitle !== alias) {
+    return prevTitle;
+  }
+  const prevTruncated = prevTitle.endsWith("…");
+  const nextTruncated = nextTitle.endsWith("…");
+  if (prevTruncated && !nextTruncated) {
+    return nextTitle;
+  }
+  if (!prevTruncated && nextTruncated) {
+    return prevTitle;
+  }
+  return nextTitle.length > prevTitle.length ? nextTitle : prevTitle;
+}
+
 function parseCanvasAliases(canvasState: string): ParsedAliasNode[] {
   const results: ParsedAliasNode[] = [];
-  const seen = new Set<string>();
-  const lineRe = /^\[(N\d+)(?:\|([^\]]+))?\]\s*(.+)$/gm;
+  const indexByAlias = new Map<string, number>();
+  const lineRe = /^(?:\s*-\s+)?\[(N\d+)(?:\|([^\]]+))?\]\s*(.+)$/gm;
   let match: RegExpExecArray | null = lineRe.exec(canvasState);
   while (match !== null) {
     const alias = match[1] ?? "";
     const metaRaw = match[2] ?? "note";
     const rest = match[3] ?? "";
-    if (alias.length > 0 && !seen.has(alias)) {
-      seen.add(alias);
+    if (alias.length > 0) {
       const metaParts = metaRaw.split("|").map((p) => p.trim());
-      const kind = metaParts[0] || "note";
+      const kind = metaParts.includes("table")
+        ? "table"
+        : metaParts.includes("timeline_task")
+          ? "timeline_task"
+          : "note";
       const isRoot = metaParts.includes("root");
       const isReferenced = metaParts.includes("@ref");
       const rawTitle = (rest.split("::")[0] ?? rest).trim();
       const title = stripProtocolMarkers(rawTitle) || alias;
-      results.push({ alias, kind, isRoot, isReferenced, title });
+      const existingIdx = indexByAlias.get(alias);
+      if (existingIdx === undefined) {
+        indexByAlias.set(alias, results.length);
+        results.push({ alias, kind, isRoot, isReferenced, title });
+      } else {
+        const prev = results[existingIdx];
+        if (prev) {
+          results[existingIdx] = {
+            ...prev,
+            kind: prev.kind !== "note" ? prev.kind : kind,
+            isRoot: prev.isRoot || isRoot,
+            isReferenced: prev.isReferenced || isReferenced,
+            title: pickCleanerTitle(prev.title, title, alias),
+          };
+        }
+      }
     }
     match = lineRe.exec(canvasState);
   }

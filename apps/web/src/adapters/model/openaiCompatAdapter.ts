@@ -8,14 +8,26 @@ import {
 } from "@adhd-brainstorm/shared";
 import {
   asNonNegativeInt,
+  asPositiveInt,
   executeStreamingFetch,
   mapThrownErrorToStreamError,
   normalizeBaseUrl,
+  type StreamingFetchResult,
   sanitizeErrorMessage,
 } from "./common.js";
 import { parseSseStream } from "./sseParser.js";
 
 export const DEFAULT_OPENAI_BASE_URL = "https://api.openai.com/v1";
+const OPENAI_MAX_TOKENS_ERROR_PATTERN =
+  /\bmax[_\s-]?tokens\b|\bmax[_\s-]?completion[_\s-]?tokens\b|\bcontext[_\s-]?length\b|\bmaximum\s+context\b/i;
+
+function isOpenAiMaxTokensHttp400Error(
+  fetched: Extract<StreamingFetchResult, { ok: false }>,
+): boolean {
+  return (
+    fetched.httpStatus === 400 && OPENAI_MAX_TOKENS_ERROR_PATTERN.test(fetched.errorChunk.message)
+  );
+}
 
 function buildChatCompletionsUrl(baseUrl: string | undefined, fallback: string): string {
   const normalized = normalizeBaseUrl(baseUrl, fallback);
@@ -78,11 +90,12 @@ export class OpenAICompatAdapter implements ModelAdapter {
     if (req.temperature !== undefined) {
       body.temperature = req.temperature;
     }
-    if (req.maxTokens !== undefined) {
-      body.max_tokens = req.maxTokens;
+    const validMaxTokens = asPositiveInt(req.maxTokens);
+    if (validMaxTokens !== undefined) {
+      body.max_tokens = validMaxTokens;
     }
 
-    const fetched = await executeStreamingFetch({
+    let fetched = await executeStreamingFetch({
       targetUrl,
       headers,
       body,
@@ -90,6 +103,41 @@ export class OpenAICompatAdapter implements ModelAdapter {
       signal: req.signal,
       secretsToRedact: secrets,
     });
+
+    // Symmetric single-retry HTTP 400 fallback when `max_tokens` was explicitly sent and the
+    // upstream gateway rejects it (e.g. GPT-5/o3 requiring `max_completion_tokens` or smaller
+    // context limits): retry AT MOST ONCE omitting `max_tokens`.
+    if (
+      validMaxTokens !== undefined &&
+      !fetched.ok &&
+      !req.signal.aborted &&
+      isOpenAiMaxTokensHttp400Error(fetched)
+    ) {
+      const retryBody: Record<string, unknown> = { ...body };
+      delete retryBody.max_tokens;
+      const retryRuntime: AdapterRuntimeContext =
+        fetched.usedProxy &&
+        runtime.profile.config.useProxy !== true &&
+        typeof runtime.fallbackProxyUrl === "string" &&
+        runtime.fallbackProxyUrl.trim().length > 0
+          ? {
+              ...runtime,
+              profile: {
+                ...runtime.profile,
+                config: { ...runtime.profile.config, useProxy: true },
+              },
+              proxyUrl: runtime.fallbackProxyUrl.trim(),
+            }
+          : runtime;
+      fetched = await executeStreamingFetch({
+        targetUrl,
+        headers,
+        body: retryBody,
+        runtime: retryRuntime,
+        signal: req.signal,
+        secretsToRedact: secrets,
+      });
+    }
 
     if (!fetched.ok) {
       yield fetched.errorChunk;
@@ -158,6 +206,8 @@ export class OpenAICompatAdapter implements ModelAdapter {
             }
             if (choice.finish_reason === "length") {
               finishReason = "length";
+            } else if (choice.finish_reason === "stop") {
+              finishReason = "stop";
             }
           }
         }

@@ -219,6 +219,16 @@ export function asNonNegativeInt(value: unknown): number | undefined {
 }
 
 /**
+ * Coerces a numeric limit (e.g. `maxTokens`) into a safe positive finite integer (`>= 1`),
+ * returning `undefined` for `0`, negative numbers, `NaN`, `Infinity`, or non-numbers.
+ */
+export function asPositiveInt(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isFinite(value) && value >= 1
+    ? Math.floor(value)
+    : undefined;
+}
+
+/**
  * Redacts all known API secrets (raw, trimmed, and URL-encoded forms) from error messages so user
  * keys can NEVER leak into logs, UI errors, or thrown exceptions.
  */

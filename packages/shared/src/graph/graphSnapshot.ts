@@ -1,19 +1,35 @@
+import { escapePromptControlTags } from "../model/promptTags.js";
 import {
   type CanvasEdge,
   type CanvasNode,
+  isNoteLikeKind,
   normalizeVisibleNodeKind,
   type TableNode,
   type TimelineTaskNode,
 } from "../schema/domain.js";
 import { serializeTableToMarkdown } from "./convert.js";
+import { deriveWorkspaceGroups } from "./groups.js";
 import { clampUtf16Safe } from "./tableClamp.js";
 
-export const DEFAULT_GRAPH_SNAPSHOT_MAX_CHARS = 7_000;
+export const DEFAULT_GRAPH_SNAPSHOT_MAX_CHARS = 8_500;
 
 export interface SerializeWorkspaceGraphOptions {
   readonly maxChars?: number;
   readonly referencedNodeIds?: readonly string[];
+  readonly focusTargetNodeIds?: readonly string[];
   readonly selectedNodeId?: string | null;
+}
+
+export interface GraphModuleCoverage {
+  readonly nodeId: string;
+  readonly alias: string;
+  readonly title: string;
+  readonly depth: number;
+  readonly maxSubtreeDepth: number;
+  readonly directChildCount: number;
+  readonly totalDescendantCount: number;
+  readonly bodyChars: number;
+  readonly isLeaf: boolean;
 }
 
 export interface WorkspaceGraphSnapshot {
@@ -23,7 +39,23 @@ export interface WorkspaceGraphSnapshot {
   readonly tier1NodeIds: readonly string[];
   readonly truncated: boolean;
   readonly charCount: number;
+  readonly moduleCoverage: readonly GraphModuleCoverage[];
+  readonly leafNodeIds: readonly string[];
+  readonly emptyBodyNodeIds: readonly string[];
 }
+
+interface OutlineNodeMeta {
+  readonly node: CanvasNode;
+  readonly alias: string;
+  readonly depth: number;
+  directChildCount: number;
+  totalDescendantCount: number;
+  maxSubtreeDepth: number;
+  readonly bodyChars: number;
+  isLeaf: boolean;
+}
+
+type OutlineMode = "full" | "title_only" | "compact" | "ultra_compact";
 
 function compareByCreatedAtAndId(
   a: { readonly createdAt: number; readonly id: string },
@@ -44,10 +76,12 @@ function compareByCreatedAtAndId(
 }
 
 function sanitizeInline(text: string): string {
-  return text
-    .replace(/[\r\n]+/g, " ")
-    .replace(/\s+/g, " ")
-    .trim();
+  return escapePromptControlTags(
+    text
+      .replace(/[\r\n]+/g, " ")
+      .replace(/\s+/g, " ")
+      .trim(),
+  );
 }
 
 function truncateWithEllipsis(
@@ -108,6 +142,17 @@ function formatNodeBodyRaw(node: CanvasNode): string {
   return node.content.trim();
 }
 
+function formatNodeBodySafe(node: CanvasNode): string {
+  return escapePromptControlTags(formatNodeBodyRaw(node));
+}
+
+function computeBodyChars(node: CanvasNode): number {
+  if (isNoteLikeKind(node.kind)) {
+    return node.content.trim().length;
+  }
+  return formatNodeBodyRaw(node).length;
+}
+
 function formatTier1Node(
   node: CanvasNode,
   alias: string,
@@ -148,9 +193,9 @@ function formatTier1Node(
   }
 
   if (bodyMaxChars > 0) {
-    const rawBody = formatNodeBodyRaw(node);
-    if (rawBody.length > 0) {
-      const bodyRes = truncateWithEllipsis(rawBody, bodyMaxChars);
+    const safeBody = formatNodeBodySafe(node);
+    if (safeBody.length > 0) {
+      const bodyRes = truncateWithEllipsis(safeBody, bodyMaxChars);
       lines.push(`  ${bodyRes.text.replace(/\n/g, "\n  ")}`);
       if (bodyRes.truncated) {
         truncated = true;
@@ -161,24 +206,55 @@ function formatTier1Node(
   return { text: lines.join("\n"), truncated };
 }
 
-function formatTier2Node(
-  node: CanvasNode,
-  alias: string,
-  mode: "full" | "title_only" | "ultra_compact",
+function formatOutlineNode(
+  entry: OutlineNodeMeta,
+  mode: OutlineMode,
 ): { text: string; truncated: boolean } {
+  const { node, alias, depth, directChildCount, bodyChars, isLeaf } = entry;
+  const indent = "  ".repeat(Math.min(depth, 6));
   const visibleKind = normalizeVisibleNodeKind(node.kind);
   const rawTitle = sanitizeInline(node.title) || alias;
-  const rootSuffix = node.isRoot ? "|root" : "";
 
   if (mode === "ultra_compact") {
-    const titleRes = truncateWithEllipsis(rawTitle, 24);
-    return { text: `[${alias}] ${titleRes.text}`, truncated: true };
+    const tags = [alias, `d${depth}`, `ch:${directChildCount}`];
+    if (isLeaf) {
+      tags.push("LEAF");
+    }
+    const titleRes = truncateWithEllipsis(rawTitle, 18);
+    return {
+      text: `${indent}- [${tags.join("|")}] ${titleRes.text}`,
+      truncated: true,
+    };
+  }
+
+  const tags: string[] = [alias];
+  if (visibleKind !== "note") {
+    tags.push(visibleKind);
+  }
+  if (node.isRoot) {
+    tags.push("root");
+  }
+  tags.push(`d${depth}`, `ch:${directChildCount}`);
+  if (isLeaf) {
+    tags.push("LEAF");
+  }
+  tags.push(`body:${bodyChars}c`);
+  const tagHeader = `[${tags.join("|")}]`;
+
+  if (mode === "compact") {
+    const titleRes = truncateWithEllipsis(rawTitle, 28);
+    return {
+      text: `${indent}- ${tagHeader} ${titleRes.text}`,
+      truncated:
+        titleRes.truncated ||
+        (node.aiMeta?.keyPoints !== undefined && node.aiMeta.keyPoints.length > 0),
+    };
   }
 
   if (mode === "title_only") {
     const titleRes = truncateWithEllipsis(rawTitle, 48);
     return {
-      text: `[${alias}|${visibleKind}${rootSuffix}] ${titleRes.text}`,
+      text: `${indent}- ${tagHeader} ${titleRes.text}`,
       truncated:
         titleRes.truncated ||
         (node.aiMeta?.keyPoints !== undefined && node.aiMeta.keyPoints.length > 0),
@@ -190,22 +266,22 @@ function formatTier2Node(
     ?.map((p) => sanitizeInline(p))
     .filter((p) => p.length > 0);
   if (keyPoints && keyPoints.length > 0) {
-    const kpRes = truncateWithEllipsis(keyPoints.join("; "), 96);
+    const kpRes = truncateWithEllipsis(keyPoints.join("; "), 80);
     return {
-      text: `[${alias}|${visibleKind}${rootSuffix}] ${titleRes.text} :: ${kpRes.text}`,
+      text: `${indent}- ${tagHeader} ${titleRes.text} :: ${kpRes.text}`,
       truncated: titleRes.truncated || kpRes.truncated,
     };
   }
   const summary = sanitizeInline(node.summary);
   if (summary.length > 0 && summary !== rawTitle) {
-    const sumRes = truncateWithEllipsis(summary, 64);
+    const sumRes = truncateWithEllipsis(summary, 56);
     return {
-      text: `[${alias}|${visibleKind}${rootSuffix}] ${titleRes.text} :: ${sumRes.text}`,
+      text: `${indent}- ${tagHeader} ${titleRes.text} :: ${sumRes.text}`,
       truncated: titleRes.truncated || sumRes.truncated,
     };
   }
   return {
-    text: `[${alias}|${visibleKind}${rootSuffix}] ${titleRes.text}`,
+    text: `${indent}- ${tagHeader} ${titleRes.text}`,
     truncated: titleRes.truncated,
   };
 }
@@ -234,22 +310,22 @@ function formatEdgeCompact(
 }
 
 function assembleSections(
+  outlineLines: readonly string[],
   tier1Lines: readonly string[],
-  tier2Lines: readonly string[],
   edgeItems: readonly string[],
-  omittedTier2Count = 0,
+  omittedOutlineCount = 0,
   omittedEdgeCount = 0,
 ): string {
   const sections: string[] = [];
+  if (outlineLines.length > 0 || omittedOutlineCount > 0) {
+    const body = [...outlineLines];
+    if (omittedOutlineCount > 0) {
+      body.push(`... (+${omittedOutlineCount} more nodes omitted)`);
+    }
+    sections.push(`# Tree Outline\n${body.join("\n")}`);
+  }
   if (tier1Lines.length > 0) {
     sections.push(`# Focus Nodes\n${tier1Lines.join("\n")}`);
-  }
-  if (tier2Lines.length > 0 || omittedTier2Count > 0) {
-    const body = [...tier2Lines];
-    if (omittedTier2Count > 0) {
-      body.push(`... (+${omittedTier2Count} more nodes omitted)`);
-    }
-    sections.push(`# Other Nodes\n${body.join("\n")}`);
   }
   if (edgeItems.length > 0 || omittedEdgeCount > 0) {
     const edgeLine =
@@ -263,12 +339,200 @@ function assembleSections(
   return sections.join("\n\n");
 }
 
+function buildDfsOutlineAndCoverage(
+  activeNodes: readonly CanvasNode[],
+  activeEdges: readonly CanvasEdge[],
+  activeNodeById: ReadonlyMap<string, CanvasNode>,
+  realIdToAlias: Readonly<Record<string, string>>,
+): {
+  readonly outlineEntries: readonly OutlineNodeMeta[];
+  readonly moduleCoverage: readonly GraphModuleCoverage[];
+  readonly leafNodeIds: readonly string[];
+  readonly emptyBodyNodeIds: readonly string[];
+} {
+  const { groups } = deriveWorkspaceGroups({ nodes: activeNodes, edges: activeEdges });
+  const visited = new Set<string>();
+  const outlineEntries: OutlineNodeMeta[] = [];
+
+  for (const group of groups) {
+    const memberSet = new Set<string>(group.memberIds);
+    const parentByChild = new Map<string, string>();
+    // Only protect an explicit root node from accepting incoming edges; for 0-root components
+    // (`rootNodeId === null`), allow ALL nodes to receive incoming parent links so creating a
+    // child earlier than its parent never flattens the hierarchy!
+    const protectedRootId = group.rootNodeId;
+
+    // Primary parent links from active directed branch edges inside this group
+    for (const edge of activeEdges) {
+      if (
+        edge.kind === "branch" &&
+        memberSet.has(edge.sourceNodeId) &&
+        memberSet.has(edge.targetNodeId) &&
+        edge.sourceNodeId !== edge.targetNodeId &&
+        edge.targetNodeId !== protectedRootId &&
+        !parentByChild.has(edge.targetNodeId)
+      ) {
+        parentByChild.set(edge.targetNodeId, edge.sourceNodeId);
+      }
+    }
+
+    // Secondary parent links from node.parentId inside this group
+    for (const memberId of group.memberIds) {
+      if (memberId === protectedRootId || parentByChild.has(memberId)) {
+        continue;
+      }
+      const node = activeNodeById.get(memberId);
+      if (
+        node &&
+        node.parentId !== null &&
+        node.parentId !== memberId &&
+        memberSet.has(node.parentId)
+      ) {
+        parentByChild.set(memberId, node.parentId);
+      }
+    }
+
+    const compareMemberIds = (aId: string, bId: string): number => {
+      const aNode = activeNodeById.get(aId);
+      const bNode = activeNodeById.get(bId);
+      if (aNode && bNode) {
+        return compareByCreatedAtAndId(aNode, bNode);
+      }
+      return aId < bId ? -1 : aId > bId ? 1 : 0;
+    };
+
+    const childrenByParent = new Map<string, string[]>();
+    for (const [childId, parentId] of parentByChild.entries()) {
+      const list = childrenByParent.get(parentId) ?? [];
+      list.push(childId);
+      childrenByParent.set(parentId, list);
+    }
+    for (const list of childrenByParent.values()) {
+      list.sort(compareMemberIds);
+    }
+
+    const dfs = (nodeId: string, depth: number): OutlineNodeMeta | null => {
+      if (visited.has(nodeId)) {
+        return null;
+      }
+      const node = activeNodeById.get(nodeId);
+      if (!node) {
+        return null;
+      }
+      visited.add(nodeId);
+
+      const entry: OutlineNodeMeta = {
+        node,
+        alias: realIdToAlias[node.id] ?? node.id,
+        depth,
+        directChildCount: 0,
+        totalDescendantCount: 0,
+        maxSubtreeDepth: depth,
+        bodyChars: computeBodyChars(node),
+        isLeaf: true,
+      };
+      outlineEntries.push(entry);
+
+      const candidateChildren = childrenByParent.get(nodeId) ?? [];
+      let directCount = 0;
+      let descendantCount = 0;
+      let maxDepth = depth;
+
+      for (const childId of candidateChildren) {
+        const childEntry = dfs(childId, depth + 1);
+        if (childEntry) {
+          directCount += 1;
+          descendantCount += 1 + childEntry.totalDescendantCount;
+          if (childEntry.maxSubtreeDepth > maxDepth) {
+            maxDepth = childEntry.maxSubtreeDepth;
+          }
+        }
+      }
+
+      entry.directChildCount = directCount;
+      entry.totalDescendantCount = descendantCount;
+      entry.maxSubtreeDepth = maxDepth;
+      entry.isLeaf = directCount === 0;
+      return entry;
+    };
+
+    if (protectedRootId !== null) {
+      dfs(protectedRootId, 0);
+    }
+
+    // Start DFS from all zero-in-degree nodes deterministically by (createdAt ASC, id ASC)
+    const zeroInDegreeIds = group.memberIds
+      .filter((id) => !visited.has(id) && !parentByChild.has(id))
+      .sort(compareMemberIds);
+    for (const seedId of zeroInDegreeIds) {
+      if (!visited.has(seedId)) {
+        dfs(seedId, 0);
+      }
+    }
+
+    // Fallback to remaining unvisited group members ONLY for pure cycles
+    const remaining = group.memberIds.filter((id) => !visited.has(id)).sort(compareMemberIds);
+    for (const memberId of remaining) {
+      if (!visited.has(memberId)) {
+        dfs(memberId, 0);
+      }
+    }
+  }
+
+  // Defensive pass for any active node not covered by groups
+  for (const node of activeNodes) {
+    if (!visited.has(node.id)) {
+      visited.add(node.id);
+      outlineEntries.push({
+        node,
+        alias: realIdToAlias[node.id] ?? node.id,
+        depth: 0,
+        directChildCount: 0,
+        totalDescendantCount: 0,
+        maxSubtreeDepth: 0,
+        bodyChars: computeBodyChars(node),
+        isLeaf: true,
+      });
+    }
+  }
+
+  const moduleCoverage: GraphModuleCoverage[] = [];
+  const leafNodeIds: string[] = [];
+  const emptyBodyNodeIds: string[] = [];
+
+  for (const entry of outlineEntries) {
+    if (entry.depth === 1) {
+      moduleCoverage.push({
+        nodeId: entry.node.id,
+        alias: entry.alias,
+        title: entry.node.title,
+        depth: entry.depth,
+        maxSubtreeDepth: entry.maxSubtreeDepth,
+        directChildCount: entry.directChildCount,
+        totalDescendantCount: entry.totalDescendantCount,
+        bodyChars: entry.bodyChars,
+        isLeaf: entry.isLeaf,
+      });
+    }
+    if (entry.isLeaf) {
+      leafNodeIds.push(entry.node.id);
+    }
+    if (isNoteLikeKind(entry.node.kind) && entry.bodyChars === 0) {
+      emptyBodyNodeIds.push(entry.node.id);
+    }
+  }
+
+  return { outlineEntries, moduleCoverage, leafNodeIds, emptyBodyNodeIds };
+}
+
 /**
- * Serializes a workspace canvas graph into a Token-budgeted prompt snapshot using deterministic
- * short aliases (`N1..Nk` sorted by `createdAt ASC, id ASC`) and 3-tier progressive compression.
+ * Serializes a workspace canvas graph into a Token-budgeted L1/L2 prompt snapshot using deterministic
+ * short aliases (`N1..Nk` sorted by `createdAt ASC, id ASC`), an indented L1 Tree Topology Outline
+ * with structural coverage signals (`[N#|root?|d#|ch:#|LEAF?|body:#c]`), L2 Focused Context,
+ * compact cross-link / edge topology, and progressive budget tightening.
  *
  * Guarantees:
- * - Strictly `promptText.length <= maxChars` (default `7_000`).
+ * - Strictly `promptText.length <= maxChars` (default `8_500`).
  * - Never drops any `@referencedNodeIds`.
  */
 export function serializeWorkspaceGraphForAi(
@@ -307,6 +571,9 @@ export function serializeWorkspaceGraphForAi(
       tier1NodeIds: [],
       truncated: emptyRes.truncated,
       charCount: emptyRes.text.length,
+      moduleCoverage: [],
+      leafNodeIds: [],
+      emptyBodyNodeIds: [],
     };
   }
 
@@ -319,11 +586,21 @@ export function serializeWorkspaceGraphForAi(
     )
     .sort(compareByCreatedAtAndId);
 
-  // 2. Determine Tier 1 (@referencedNodeIds + selectedNodeId + their 1-hop neighbors)
+  // 2. Build L1 DFS Tree Topology Outline & structured coverage metadata
+  const { outlineEntries, moduleCoverage, leafNodeIds, emptyBodyNodeIds } =
+    buildDfsOutlineAndCoverage(activeNodes, activeEdges, activeNodeById, realIdToAlias);
+
+  // 3. Determine L2 Focus Nodes (@referencedNodeIds + focusTargetNodeIds + selectedNodeId + 1-hop neighbors)
   const referencedSet = new Set<string>();
   for (const rawId of options.referencedNodeIds ?? []) {
     if (activeNodeById.has(rawId)) {
       referencedSet.add(rawId);
+    }
+  }
+  const focusTargetSet = new Set<string>();
+  for (const rawId of options.focusTargetNodeIds ?? []) {
+    if (activeNodeById.has(rawId)) {
+      focusTargetSet.add(rawId);
     }
   }
   const selectedId =
@@ -331,7 +608,7 @@ export function serializeWorkspaceGraphForAi(
       ? options.selectedNodeId
       : null;
 
-  const focusSeeds = new Set<string>(referencedSet);
+  const focusSeeds = new Set<string>([...referencedSet, ...focusTargetSet]);
   if (selectedId) {
     focusSeeds.add(selectedId);
   }
@@ -357,19 +634,35 @@ export function serializeWorkspaceGraphForAi(
   }
 
   const tier1Nodes = activeNodes.filter((n) => tier1Set.has(n.id));
-  const tier2Nodes = activeNodes.filter((n) => !tier1Set.has(n.id));
   const tier1NodeIds = tier1Nodes.map((n) => n.id);
+
+  // Under tighter stages, branch edges are already represented by indentation in L1 Tree Outline,
+  // so only cross_link and labeled branch edges need explicit listing in # Edges.
+  const crossAndLabeledEdges = activeEdges.filter(
+    (e) => e.kind === "cross_link" || sanitizeInline(e.label).length > 0,
+  );
 
   // Helper to evaluate a complete compression stage
   const renderStage = (config: {
+    outlineMode: OutlineMode;
     refBodyChars: number;
     tier1BodyChars: number;
     tier1KeyPoints: boolean;
-    tier2Mode: "full" | "title_only" | "ultra_compact";
     compactEdges: boolean;
+    crossAndLabeledEdgesOnly: boolean;
     markTruncated: boolean;
   }): { text: string; truncated: boolean } => {
     let anyTruncated = config.markTruncated;
+
+    const outlineLines: string[] = [];
+    for (const entry of outlineEntries) {
+      const res = formatOutlineNode(entry, config.outlineMode);
+      outlineLines.push(res.text);
+      if (res.truncated) {
+        anyTruncated = true;
+      }
+    }
+
     const t1Lines: string[] = [];
     for (const node of tier1Nodes) {
       const alias = realIdToAlias[node.id] ?? node.id;
@@ -387,18 +680,9 @@ export function serializeWorkspaceGraphForAi(
       }
     }
 
-    const t2Lines: string[] = [];
-    for (const node of tier2Nodes) {
-      const alias = realIdToAlias[node.id] ?? node.id;
-      const res = formatTier2Node(node, alias, config.tier2Mode);
-      t2Lines.push(res.text);
-      if (res.truncated) {
-        anyTruncated = true;
-      }
-    }
-
+    const edgeSource = config.crossAndLabeledEdgesOnly ? crossAndLabeledEdges : activeEdges;
     const edgeItems: string[] = [];
-    for (const edge of activeEdges) {
+    for (const edge of edgeSource) {
       const formatted = formatEdgeCompact(edge, realIdToAlias, config.compactEdges);
       if (formatted) {
         edgeItems.push(formatted);
@@ -406,47 +690,61 @@ export function serializeWorkspaceGraphForAi(
     }
 
     return {
-      text: assembleSections(t1Lines, t2Lines, edgeItems),
+      text: assembleSections(outlineLines, t1Lines, edgeItems),
       truncated: anyTruncated,
     };
   };
 
-  // Progressive stages:
-  // Stage 0: Full Tier 1 (600 chars) + Full Tier 2 (title + keyPoints) + Full Tier 3 edges
-  // Stage 1: Shrink Tier 1 excerpts (600 -> 200 chars, keep @ref at 300)
-  // Stage 2: Drop Tier 2 keyPoints (keep titles + full edges)
-  // Stage 3: Shrink non-ref Tier 1 (200 -> 80), ultra-compact Tier 2, compact edges
+  // Progressive compression stages:
+  // Stage 0: Full L1 outline (with keyPoints) + Full L2 focus (600c) + Full edges
+  // Stage 1: Full L1 outline + Shrank L2 focus (300c @ref / 200c other) + Cross/labeled edges
+  // Stage 2: Title-only L1 outline + L2 focus (240c @ref / 160c other) + Cross/labeled edges
+  // Stage 3: Compact L1 outline (preserves [N#|d#|ch:#|LEAF|body:#c]) + Compact L2 + Compact cross/labeled edges
+  // Stage 4a: Ultra-compact L1 outline + Minimal L2 + Compact cross/labeled edges
   const stages = [
     {
+      outlineMode: "full" as const,
       refBodyChars: 600,
       tier1BodyChars: 600,
       tier1KeyPoints: true,
-      tier2Mode: "full" as const,
       compactEdges: false,
+      crossAndLabeledEdgesOnly: false,
       markTruncated: false,
     },
     {
+      outlineMode: "full" as const,
       refBodyChars: 300,
       tier1BodyChars: 200,
       tier1KeyPoints: true,
-      tier2Mode: "full" as const,
       compactEdges: false,
+      crossAndLabeledEdgesOnly: true,
       markTruncated: true,
     },
     {
+      outlineMode: "title_only" as const,
       refBodyChars: 240,
-      tier1BodyChars: 200,
+      tier1BodyChars: 160,
       tier1KeyPoints: true,
-      tier2Mode: "title_only" as const,
       compactEdges: false,
+      crossAndLabeledEdgesOnly: true,
       markTruncated: true,
     },
     {
+      outlineMode: "compact" as const,
       refBodyChars: 200,
       tier1BodyChars: 80,
       tier1KeyPoints: false,
-      tier2Mode: "ultra_compact" as const,
       compactEdges: true,
+      crossAndLabeledEdgesOnly: true,
+      markTruncated: true,
+    },
+    {
+      outlineMode: "ultra_compact" as const,
+      refBodyChars: 140,
+      tier1BodyChars: 40,
+      tier1KeyPoints: false,
+      compactEdges: true,
+      crossAndLabeledEdgesOnly: true,
       markTruncated: true,
     },
   ];
@@ -461,30 +759,43 @@ export function serializeWorkspaceGraphForAi(
         tier1NodeIds,
         truncated: candidate.truncated,
         charCount: candidate.text.length,
+        moduleCoverage,
+        leafNodeIds,
+        emptyBodyNodeIds,
       };
     }
   }
 
-  // Stage 4 (Extreme budget / huge 100+ node graph):
-  // Pack strictly in priority order: refNodes > selectedNode > 1-hop neighbors.
+  // Stage 5 (Extreme narrow budget / huge 100+ node graph):
+  // Pack strictly in priority order: @ref > focusTarget > selected > 1-hop neighbors > L1 outline > edges.
   // Reserve omission footer space FIRST, then dynamically allocate per-@ref budget so even
   // under extreme narrow `maxChars`, ALL `[N#|@ref]` identifiers are preserved at minimum.
   const refNodes = tier1Nodes.filter((n) => referencedSet.has(n.id));
+  const focusTargetOnlyNodes = tier1Nodes.filter(
+    (n) => !referencedSet.has(n.id) && focusTargetSet.has(n.id),
+  );
   const selectedOnlyNodes =
-    selectedId !== null && !referencedSet.has(selectedId)
+    selectedId !== null && !referencedSet.has(selectedId) && !focusTargetSet.has(selectedId)
       ? tier1Nodes.filter((n) => n.id === selectedId)
       : [];
   const neighborTier1Nodes = tier1Nodes.filter(
-    (n) => !referencedSet.has(n.id) && n.id !== selectedId,
+    (n) => !referencedSet.has(n.id) && !focusTargetSet.has(n.id) && n.id !== selectedId,
   );
-  const orderedNonRefTier1Nodes = [...selectedOnlyNodes, ...neighborTier1Nodes];
-  const totalNonRefNodes = orderedNonRefTier1Nodes.length + tier2Nodes.length;
+  const orderedNonRefTier1Nodes = [
+    ...focusTargetOnlyNodes,
+    ...selectedOnlyNodes,
+    ...neighborTier1Nodes,
+  ];
+  const nonTier1OutlineEntries = outlineEntries.filter((e) => !tier1Set.has(e.node.id));
+  const totalNonRefNodes = orderedNonRefTier1Nodes.length + nonTier1OutlineEntries.length;
 
-  // Prioritize edges connected to focus/Tier 1 nodes first
+  // Prioritize cross_link & focus-connected edges first
   const prioritizedEdges = [...activeEdges].sort((a, b) => {
     const aFocus = tier1Set.has(a.sourceNodeId) || tier1Set.has(a.targetNodeId) ? 0 : 1;
     const bFocus = tier1Set.has(b.sourceNodeId) || tier1Set.has(b.targetNodeId) ? 0 : 1;
-    return aFocus - bFocus || compareByCreatedAtAndId(a, b);
+    const aCross = a.kind === "cross_link" ? 0 : 1;
+    const bCross = b.kind === "cross_link" ? 0 : 1;
+    return aFocus - bFocus || aCross - bCross || compareByCreatedAtAndId(a, b);
   });
 
   const buildRefLines = (bodyBudget: number, titleBudget: number): string[] =>
@@ -521,14 +832,13 @@ export function serializeWorkspaceGraphForAi(
   let refLines: string[] = [];
   if (refNodes.length > 0) {
     const fitsWithFooters = (lines: readonly string[]): boolean =>
-      assembleSections(lines, [], [], totalNonRefNodes, prioritizedEdges.length).length <= maxChars;
+      assembleSections([], lines, [], totalNonRefNodes, prioritizedEdges.length).length <= maxChars;
 
     const candidates: Array<() => string[]> = [
       () => buildRefLines(120, 64),
       () => buildRefLines(40, 40),
       () => buildRefLines(0, 24),
       () => {
-        // Dynamically allocate remaining budget after reserving omission footers FIRST.
         const footerOnly = assembleSections([], [], [], totalNonRefNodes, prioritizedEdges.length);
         const focusHeaderOverhead =
           "# Focus Nodes\n".length + (footerOnly.length > 0 ? 2 : 0) + (refNodes.length - 1);
@@ -565,7 +875,7 @@ export function serializeWorkspaceGraphForAi(
     if (!matched) {
       // Extreme narrow maxChars: drop omission footers to guarantee ALL [N#|@ref] identifiers survive!
       const minimalLines = buildRefMinimalIdLines();
-      const focusOnly = assembleSections(minimalLines, [], [], 0, 0);
+      const focusOnly = assembleSections([], minimalLines, [], 0, 0);
       if (focusOnly.length <= maxChars) {
         return {
           promptText: focusOnly,
@@ -574,6 +884,9 @@ export function serializeWorkspaceGraphForAi(
           tier1NodeIds: refNodes.map((n) => n.id),
           truncated: true,
           charCount: focusOnly.length,
+          moduleCoverage,
+          leafNodeIds,
+          emptyBodyNodeIds,
         };
       }
       const compactInline = minimalLines.join(" ");
@@ -585,6 +898,9 @@ export function serializeWorkspaceGraphForAi(
           tier1NodeIds: refNodes.map((n) => n.id),
           truncated: true,
           charCount: compactInline.length,
+          moduleCoverage,
+          leafNodeIds,
+          emptyBodyNodeIds,
         };
       }
       const clamped = truncateWithEllipsis(compactInline, maxChars).text;
@@ -601,6 +917,9 @@ export function serializeWorkspaceGraphForAi(
         tier1NodeIds: survivingRefIds,
         truncated: true,
         charCount: clamped.length,
+        moduleCoverage,
+        leafNodeIds,
+        emptyBodyNodeIds,
       };
     }
   }
@@ -613,17 +932,17 @@ export function serializeWorkspaceGraphForAi(
     const alias = realIdToAlias[node.id] ?? node.id;
     let line = formatTier1Node(node, alias, false, 0, false, 32).text;
     let trial = assembleSections(
-      [...chosenTier1Lines, line],
       [],
+      [...chosenTier1Lines, line],
       [],
       totalNonRefNodes - (writtenNonRefTier1Count + 1),
       prioritizedEdges.length,
     );
-    if (trial.length > maxChars && node.id === selectedId) {
+    if (trial.length > maxChars && (node.id === selectedId || focusTargetSet.has(node.id))) {
       line = formatTier1Node(node, alias, false, 0, false, 12).text;
       trial = assembleSections(
-        [...chosenTier1Lines, line],
         [],
+        [...chosenTier1Lines, line],
         [],
         totalNonRefNodes - (writtenNonRefTier1Count + 1),
         prioritizedEdges.length,
@@ -634,25 +953,24 @@ export function serializeWorkspaceGraphForAi(
       writtenTier1NodeIds.push(node.id);
       writtenNonRefTier1Count += 1;
     } else {
-      // Preserve strict priority order: never let a lower-priority neighbor jump ahead.
       break;
     }
   }
 
   const droppedNonRefTier1Count = orderedNonRefTier1Nodes.length - writtenNonRefTier1Count;
-  const chosenTier2Lines: string[] = [];
+  const chosenOutlineLines: string[] = [];
   const chosenEdgeItems: string[] = [];
 
-  // Interleave budget: reserve up to 40% of remaining budget for edges and rest for Tier 2 titles
+  // Interleave budget: reserve up to 35% of remaining budget for edges and rest for L1 tree outline
   const baseWithOmitted = assembleSections(
+    [],
     chosenTier1Lines,
     [],
-    [],
-    droppedNonRefTier1Count + tier2Nodes.length,
+    droppedNonRefTier1Count + nonTier1OutlineEntries.length,
     prioritizedEdges.length,
   );
   const remainingBudget = Math.max(0, maxChars - baseWithOmitted.length);
-  const edgeBudgetCap = Math.floor(remainingBudget * 0.4);
+  const edgeBudgetCap = Math.floor(remainingBudget * 0.35);
 
   let usedEdgeChars = 0;
   for (let i = 0; i < prioritizedEdges.length; i += 1) {
@@ -669,10 +987,10 @@ export function serializeWorkspaceGraphForAi(
       break;
     }
     const trial = assembleSections(
+      chosenOutlineLines,
       chosenTier1Lines,
-      chosenTier2Lines,
       [...chosenEdgeItems, formatted],
-      droppedNonRefTier1Count + (tier2Nodes.length - chosenTier2Lines.length),
+      droppedNonRefTier1Count + (nonTier1OutlineEntries.length - chosenOutlineLines.length),
       prioritizedEdges.length - (chosenEdgeItems.length + 1),
     );
     if (trial.length <= maxChars) {
@@ -683,22 +1001,21 @@ export function serializeWorkspaceGraphForAi(
     }
   }
 
-  for (let i = 0; i < tier2Nodes.length; i += 1) {
-    const node = tier2Nodes[i];
-    if (!node) {
+  for (let i = 0; i < nonTier1OutlineEntries.length; i += 1) {
+    const entry = nonTier1OutlineEntries[i];
+    if (!entry) {
       continue;
     }
-    const alias = realIdToAlias[node.id] ?? node.id;
-    const line = formatTier2Node(node, alias, "ultra_compact").text;
+    const line = formatOutlineNode(entry, "ultra_compact").text;
     const trial = assembleSections(
+      [...chosenOutlineLines, line],
       chosenTier1Lines,
-      [...chosenTier2Lines, line],
       chosenEdgeItems,
-      droppedNonRefTier1Count + (tier2Nodes.length - (chosenTier2Lines.length + 1)),
+      droppedNonRefTier1Count + (nonTier1OutlineEntries.length - (chosenOutlineLines.length + 1)),
       prioritizedEdges.length - chosenEdgeItems.length,
     );
     if (trial.length <= maxChars) {
-      chosenTier2Lines.push(line);
+      chosenOutlineLines.push(line);
     } else {
       break;
     }
@@ -715,10 +1032,10 @@ export function serializeWorkspaceGraphForAi(
       continue;
     }
     const trial = assembleSections(
+      chosenOutlineLines,
       chosenTier1Lines,
-      chosenTier2Lines,
       [...chosenEdgeItems, formatted],
-      droppedNonRefTier1Count + (tier2Nodes.length - chosenTier2Lines.length),
+      droppedNonRefTier1Count + (nonTier1OutlineEntries.length - chosenOutlineLines.length),
       prioritizedEdges.length - (chosenEdgeItems.length + 1),
     );
     if (trial.length <= maxChars) {
@@ -729,10 +1046,10 @@ export function serializeWorkspaceGraphForAi(
   }
 
   let finalText = assembleSections(
+    chosenOutlineLines,
     chosenTier1Lines,
-    chosenTier2Lines,
     chosenEdgeItems,
-    droppedNonRefTier1Count + (tier2Nodes.length - chosenTier2Lines.length),
+    droppedNonRefTier1Count + (nonTier1OutlineEntries.length - chosenOutlineLines.length),
     prioritizedEdges.length - chosenEdgeItems.length,
   );
 
@@ -753,5 +1070,10 @@ export function serializeWorkspaceGraphForAi(
     tier1NodeIds: finalTier1NodeIds,
     truncated: true,
     charCount: finalText.length,
+    moduleCoverage,
+    leafNodeIds,
+    emptyBodyNodeIds,
   };
 }
+
+export const buildGraphSnapshot = serializeWorkspaceGraphForAi;

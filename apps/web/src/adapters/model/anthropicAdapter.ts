@@ -7,16 +7,31 @@ import type {
 } from "@adhd-brainstorm/shared";
 import {
   asNonNegativeInt,
+  asPositiveInt,
   executeStreamingFetch,
   mapThrownErrorToStreamError,
   normalizeBaseUrl,
+  type StreamingFetchResult,
   sanitizeErrorMessage,
 } from "./common.js";
 import { parseSseStream } from "./sseParser.js";
 
 export const DEFAULT_ANTHROPIC_BASE_URL = "https://api.anthropic.com";
 export const ANTHROPIC_API_VERSION = "2023-06-01";
-const DEFAULT_ANTHROPIC_MAX_TOKENS = 4096;
+export const DEFAULT_ANTHROPIC_MAX_TOKENS = 8192;
+const FALLBACK_ANTHROPIC_MAX_TOKENS = 4096;
+const MAX_TOKENS_ERROR_PATTERN = /\bmax[_\s-]?tokens\b|\bmax_output_tokens\b/i;
+
+function isMaxTokensHttp400Error(
+  fetched: Extract<StreamingFetchResult, { ok: false }>,
+  attemptedMaxTokens: number,
+): boolean {
+  return (
+    fetched.httpStatus === 400 &&
+    attemptedMaxTokens > FALLBACK_ANTHROPIC_MAX_TOKENS &&
+    MAX_TOKENS_ERROR_PATTERN.test(fetched.errorChunk.message)
+  );
+}
 
 function buildAnthropicMessagesUrl(baseUrl: string | undefined): string {
   const normalized = normalizeBaseUrl(baseUrl, DEFAULT_ANTHROPIC_BASE_URL);
@@ -121,33 +136,51 @@ export class AnthropicAdapter implements ModelAdapter {
     });
 
     const configuredMaxTokens =
-      typeof runtime.profile.config.maxTokens === "number" &&
-      Number.isFinite(runtime.profile.config.maxTokens) &&
-      runtime.profile.config.maxTokens > 0
-        ? Math.floor(runtime.profile.config.maxTokens)
-        : DEFAULT_ANTHROPIC_MAX_TOKENS;
+      asPositiveInt(runtime.profile.config.maxTokens) ?? DEFAULT_ANTHROPIC_MAX_TOKENS;
 
-    const body: Record<string, unknown> = {
-      model,
-      messages,
-      max_tokens: req.maxTokens ?? configuredMaxTokens,
-      stream: true,
+    let activeMaxTokens = asPositiveInt(req.maxTokens) ?? configuredMaxTokens;
+    let useCompatPayload = false;
+
+    const buildRequestBody = (maxTokens: number, compatPlain: boolean): Record<string, unknown> => {
+      const payload: Record<string, unknown> = {
+        model,
+        messages: compatPlain ? mergedMessages : messages,
+        max_tokens: maxTokens,
+        stream: true,
+      };
+      if (systemParts.length > 0) {
+        const systemText = systemParts.join("\n\n");
+        payload.system =
+          !compatPlain && enablePromptCache
+            ? [
+                {
+                  type: "text",
+                  text: systemText,
+                  cache_control: { type: "ephemeral" },
+                },
+              ]
+            : systemText;
+      }
+      if (req.temperature !== undefined) {
+        payload.temperature = req.temperature;
+      }
+      return payload;
     };
-    if (systemParts.length > 0) {
-      const systemText = systemParts.join("\n\n");
-      body.system = enablePromptCache
-        ? [
-            {
-              type: "text",
-              text: systemText,
-              cache_control: { type: "ephemeral" },
+
+    const resolveRetryRuntime = (usedProxy: boolean | undefined): AdapterRuntimeContext =>
+      usedProxy &&
+      runtime.profile.config.useProxy !== true &&
+      typeof runtime.fallbackProxyUrl === "string" &&
+      runtime.fallbackProxyUrl.trim().length > 0
+        ? {
+            ...runtime,
+            profile: {
+              ...runtime.profile,
+              config: { ...runtime.profile.config, useProxy: true },
             },
-          ]
-        : systemText;
-    }
-    if (req.temperature !== undefined) {
-      body.temperature = req.temperature;
-    }
+            proxyUrl: runtime.fallbackProxyUrl.trim(),
+          }
+        : runtime;
 
     const sentPromptCachePayload =
       enablePromptCache && (systemParts.length > 0 || cacheBreakpointIdx >= 0);
@@ -155,11 +188,29 @@ export class AnthropicAdapter implements ModelAdapter {
     let fetched = await executeStreamingFetch({
       targetUrl,
       headers,
-      body,
+      body: buildRequestBody(activeMaxTokens, useCompatPayload),
       runtime,
       signal: req.signal,
       secretsToRedact: secrets,
     });
+
+    let retriedMaxTokens = false;
+    let retriedCompat = false;
+
+    // Single-retry safety fallback when an Anthropic-compatible gateway rejects max_tokens > 4096
+    // with HTTP 400 mentioning max_tokens / max tokens / max_output_tokens.
+    if (!fetched.ok && !req.signal.aborted && isMaxTokensHttp400Error(fetched, activeMaxTokens)) {
+      retriedMaxTokens = true;
+      activeMaxTokens = FALLBACK_ANTHROPIC_MAX_TOKENS;
+      fetched = await executeStreamingFetch({
+        targetUrl,
+        headers,
+        body: buildRequestBody(activeMaxTokens, useCompatPayload),
+        runtime: resolveRetryRuntime(fetched.usedProxy),
+        signal: req.signal,
+        secretsToRedact: secrets,
+      });
+    }
 
     // Anthropic-compatible gateways (e.g. MiniMax) may reject `cache_control` or block-array
     // `system` with HTTP 400 / 422. Retry ONCE cleanly with plain-string `system` and zero
@@ -167,43 +218,41 @@ export class AnthropicAdapter implements ModelAdapter {
     if (
       !fetched.ok &&
       sentPromptCachePayload &&
+      !retriedCompat &&
       (fetched.httpStatus === 400 || fetched.httpStatus === 422) &&
+      !MAX_TOKENS_ERROR_PATTERN.test(fetched.errorChunk.message) &&
       !req.signal.aborted
     ) {
-      const compatBody: Record<string, unknown> = {
-        model,
-        messages: mergedMessages,
-        max_tokens: req.maxTokens ?? configuredMaxTokens,
-        stream: true,
-      };
-      if (systemParts.length > 0) {
-        compatBody.system = systemParts.join("\n\n");
-      }
-      if (req.temperature !== undefined) {
-        compatBody.temperature = req.temperature;
-      }
-      const retryRuntime: AdapterRuntimeContext =
-        fetched.usedProxy &&
-        runtime.profile.config.useProxy !== true &&
-        typeof runtime.fallbackProxyUrl === "string" &&
-        runtime.fallbackProxyUrl.trim().length > 0
-          ? {
-              ...runtime,
-              profile: {
-                ...runtime.profile,
-                config: { ...runtime.profile.config, useProxy: true },
-              },
-              proxyUrl: runtime.fallbackProxyUrl.trim(),
-            }
-          : runtime;
+      retriedCompat = true;
+      useCompatPayload = true;
       fetched = await executeStreamingFetch({
         targetUrl,
         headers,
-        body: compatBody,
-        runtime: retryRuntime,
+        body: buildRequestBody(activeMaxTokens, useCompatPayload),
+        runtime: resolveRetryRuntime(fetched.usedProxy),
         signal: req.signal,
         secretsToRedact: secrets,
       });
+
+      // If the gateway first rejected cache_control and then rejects max_tokens > 4096, allow ONE
+      // max_tokens fallback to 4096 on the plain-compat payload (never looping).
+      if (
+        !fetched.ok &&
+        !req.signal.aborted &&
+        !retriedMaxTokens &&
+        isMaxTokensHttp400Error(fetched, activeMaxTokens)
+      ) {
+        retriedMaxTokens = true;
+        activeMaxTokens = FALLBACK_ANTHROPIC_MAX_TOKENS;
+        fetched = await executeStreamingFetch({
+          targetUrl,
+          headers,
+          body: buildRequestBody(activeMaxTokens, useCompatPayload),
+          runtime: resolveRetryRuntime(fetched.usedProxy),
+          signal: req.signal,
+          secretsToRedact: secrets,
+        });
+      }
     }
 
     if (!fetched.ok) {
@@ -301,8 +350,15 @@ export class AnthropicAdapter implements ModelAdapter {
         }
 
         if (eventType === "message_delta") {
-          if (isPlainRecord(payload.delta) && payload.delta.stop_reason === "max_tokens") {
-            finishReason = "length";
+          if (isPlainRecord(payload.delta) && typeof payload.delta.stop_reason === "string") {
+            if (payload.delta.stop_reason === "max_tokens") {
+              finishReason = "length";
+            } else if (
+              payload.delta.stop_reason === "end_turn" ||
+              payload.delta.stop_reason === "stop_sequence"
+            ) {
+              finishReason = "stop";
+            }
           }
           if (isPlainRecord(payload.usage)) {
             const parsedInput = asNonNegativeInt(payload.usage.input_tokens);

@@ -19,9 +19,13 @@ import {
   createTimelineTaskNode,
   deriveSummary,
   isNoteLikeKind,
+  normalizeVisibleNodeKind,
   summarizeTableData,
+  summarizeTimelineTasks,
   type TableData,
+  type TimelineTask,
   type TimelineTaskItem,
+  type TimelineTaskNode,
 } from "../schema/domain.js";
 import { nextMonotonicTimestamp } from "../sync/protocol.js";
 import { wouldCreateCycle } from "./context.js";
@@ -46,10 +50,11 @@ export type GraphOpSkipReason =
   | BrainstormDiagnosticReason;
 
 export interface GraphOpSkippedEntry {
-  readonly op: GraphOp;
+  readonly op?: GraphOp;
   readonly reason: GraphOpSkipReason;
   readonly targetId?: string;
   readonly detail?: string;
+  readonly rawLine?: string;
 }
 
 export type BrainstormDiffSymbol = "+" | "↻" | "~" | "−";
@@ -67,6 +72,21 @@ export interface BrainstormLayoutRequest {
   readonly rootNodeId?: string;
 }
 
+export interface BrainstormStepSummary {
+  readonly step: number;
+  readonly goal: string;
+  readonly createdNodes: number;
+  readonly updatedNodes: number;
+  readonly createdEdges: number;
+  readonly skippedOps: number;
+  readonly finishReason: "stop" | "length" | "aborted";
+}
+
+export interface BrainstormRemainingTarget {
+  readonly nodeId: string;
+  readonly title: string;
+}
+
 export interface BrainstormAppliedSummary {
   readonly createdNodes: number;
   readonly updatedNodes: number;
@@ -80,6 +100,13 @@ export interface BrainstormAppliedSummary {
   readonly layoutRequest?: BrainstormLayoutRequest;
   readonly undone?: boolean;
   readonly partialUndoSkippedCount?: number;
+  readonly stepsCompleted?: number;
+  readonly stepsPlanned?: number;
+  readonly truncated?: boolean;
+  readonly intentDriftDetected?: boolean;
+  readonly remainingTargets?: readonly BrainstormRemainingTarget[];
+  readonly stepSummaries?: readonly BrainstormStepSummary[];
+  readonly factSummary?: string;
 }
 
 export interface BrainstormTurnUndoEntry {
@@ -266,6 +293,77 @@ function mergeKeyPoints(
 
 const FORBIDDEN_TEMP_IDS: ReadonlySet<string> = new Set(["__proto__", "constructor", "prototype"]);
 
+const BRACKET_PAIRS: ReadonlyArray<readonly [string, string]> = [
+  ["[", "]"],
+  ["(", ")"],
+  ["（", "）"],
+  ["【", "】"],
+];
+
+function normalizeNodeIdAlias(raw: string): string {
+  let s = raw.trim();
+  // 1. Strip optional leading list prefixes (`- `, `* `) and leading `@` / `#`.
+  let changed = true;
+  while (changed && s.length > 0) {
+    changed = false;
+    const listStripped = s.replace(/^[-*]\s+/, "");
+    if (listStripped !== s) {
+      s = listStripped.trim();
+      changed = true;
+      continue;
+    }
+    if (s.startsWith("@") || s.startsWith("#")) {
+      s = s.slice(1).trim();
+      changed = true;
+    }
+  }
+  if (s.length === 0) {
+    return "";
+  }
+
+  // 2. Paired bracket prefix (`[...]`, `(...)`, `（...）`, `【...】`): extract inner content
+  //    of the first paired bracket and strip anything from the first `|` onward.
+  for (const [open, close] of BRACKET_PAIRS) {
+    if (s.startsWith(open)) {
+      const closeIdx = s.indexOf(close, open.length);
+      if (closeIdx > open.length) {
+        let inner = s.slice(open.length, closeIdx).trim();
+        while (inner.startsWith("@") || inner.startsWith("#")) {
+          inner = inner.slice(1).trim();
+        }
+        const pipeIdx = inner.indexOf("|");
+        if (pipeIdx > 0) {
+          inner = inner.slice(0, pipeIdx).trim();
+        }
+        return inner;
+      }
+    }
+  }
+
+  // 3. Otherwise strip from the first `|` onward; if it matches a short-alias or tempId prefix
+  //    followed by a separator (`N2: 标题`, `N2 标题`, `t1 - 标题`), extract group 1.
+  const pipeIdx = s.indexOf("|");
+  if (pipeIdx > 0) {
+    s = s.slice(0, pipeIdx).trim();
+  }
+  const shortAliasMatch = /^((?:N|t)\d+)(?:\s*[:：\-—]|\s+)/i.exec(s);
+  if (shortAliasMatch?.[1]) {
+    return shortAliasMatch[1];
+  }
+  return s;
+}
+
+function collapseTitleWhitespace(title: string): string {
+  return title
+    .replace(/[\r\n]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function normalizeSiblingTitle(title: string): string {
+  return collapseTitleWhitespace(title).toLowerCase();
+}
+
 function buildTimelineItemsFromOp(
   inputs: ReadonlyArray<{
     title: string;
@@ -421,21 +519,48 @@ export function createBrainstormTurnExecutor(
     if (trimmed.length === 0 || FORBIDDEN_TEMP_IDS.has(trimmed)) {
       return null;
     }
-    let candidate: string | undefined;
-    if (tempIdToRealId.has(trimmed)) {
-      candidate = tempIdToRealId.get(trimmed);
-    } else {
-      const aliased = lookupAlias(options.aliasToRealId, trimmed);
-      candidate = aliased ?? trimmed;
+
+    const candidates: string[] = [trimmed];
+    const normalized = normalizeNodeIdAlias(trimmed);
+    if (normalized.length > 0 && normalized !== trimmed && !FORBIDDEN_TEMP_IDS.has(normalized)) {
+      candidates.push(normalized);
     }
-    if (!candidate) {
+
+    for (const key of candidates) {
+      let candidate: string | undefined;
+      if (tempIdToRealId.has(key)) {
+        candidate = tempIdToRealId.get(key);
+      } else {
+        const aliased = lookupAlias(options.aliasToRealId, key);
+        candidate = aliased ?? key;
+      }
+      if (candidate) {
+        const found = nodeById.get(candidate);
+        if (found && found.deletedAt === null) {
+          return found.id;
+        }
+      }
+    }
+
+    // Fallback unique-title resolution: exact whitespace-collapsed title match against active non-deleted nodes.
+    // Resolves ONLY when EXACTLY ONE active node matches (never guesses on 0 or >=2 matches).
+    const normalizedTrimmedTitle = collapseTitleWhitespace(trimmed);
+    if (normalizedTrimmedTitle.length === 0) {
       return null;
     }
-    const found = nodeById.get(candidate);
-    if (!found || found.deletedAt !== null) {
-      return null;
+    let uniqueTitleMatchId: string | null = null;
+    for (const node of nodeById.values()) {
+      if (node.deletedAt !== null) {
+        continue;
+      }
+      if (collapseTitleWhitespace(node.title) === normalizedTrimmedTitle) {
+        if (uniqueTitleMatchId !== null) {
+          return null;
+        }
+        uniqueTitleMatchId = node.id;
+      }
     }
-    return found.id;
+    return uniqueTitleMatchId;
   };
 
   const makeSkipped = (
@@ -465,8 +590,9 @@ export function createBrainstormTurnExecutor(
   };
 
   const apply = (state: GraphOpsState, op: GraphOp): ApplySingleOpResult => {
-    const nextNodes = state.nodes.map(cloneNode);
-    const nextEdges = state.edges.map(cloneEdge);
+    // Copy-on-write: shallow-copy arrays and only clone individual nodes/edges when mutated.
+    const nextNodes: CanvasNode[] = [...state.nodes];
+    const nextEdges: CanvasEdge[] = [...state.edges];
     const nodeById = new Map<string, CanvasNode>();
     const nodeIdxById = new Map<string, number>();
     for (let i = 0; i < nextNodes.length; i += 1) {
@@ -512,6 +638,179 @@ export function createBrainstormTurnExecutor(
             );
           }
           resolvedParentId = foundParent;
+        }
+
+        // Same-parent deduplication merge: if an active sibling with the same normalized non-empty
+        // title AND matching visible node kind already exists under `resolvedParentId`, merge into
+        // it as an append update instead of spawning a duplicate twin.
+        const requestedVisibleKind = normalizeVisibleNodeKind(op.kind ?? "note");
+        const normalizedNewTitle = normalizeSiblingTitle(op.title);
+        const dupNode =
+          normalizedNewTitle.length > 0
+            ? nextNodes.find(
+                (n) =>
+                  n.deletedAt === null &&
+                  n.parentId === resolvedParentId &&
+                  normalizeVisibleNodeKind(n.kind) === requestedVisibleKind &&
+                  normalizeSiblingTitle(n.title) === normalizedNewTitle,
+              )
+            : undefined;
+        if (dupNode) {
+          if (busyIds.has(dupNode.id)) {
+            return makeSkipped(
+              state,
+              op,
+              "busy",
+              dupNode.id,
+              "Duplicate sibling node is currently busy/edited",
+            );
+          }
+
+          let validatedDupTable: TableData | undefined;
+          if (dupNode.kind === "table") {
+            if (op.table !== undefined) {
+              const sanitized = sanitizeAiTableData(op.table);
+              if (sanitized === null) {
+                return makeSkipped(
+                  state,
+                  op,
+                  "invalid_op",
+                  dupNode.id,
+                  "create_node dedup merge 'table' failed TableData schema, non-empty columns, or 256 KiB cap validation",
+                );
+              }
+              validatedDupTable = sanitized;
+            } else if (op.content && op.content.trim().length > 0) {
+              const parsedGfm = parseMarkdownTable(op.content);
+              if (parsedGfm !== null) {
+                const sanitized = sanitizeAiTableData(parsedGfm);
+                if (sanitized !== null) {
+                  validatedDupTable = sanitized;
+                }
+              }
+            }
+          }
+
+          recordPreExistingNodeBeforeMutation(dupNode);
+
+          // Bind op.tempId -> dupNode.id so subsequent child/connect ops in the same turn chain cleanly!
+          if (op.tempId !== undefined) {
+            const trimmedTempId = op.tempId.trim();
+            const collidesWithAlias =
+              lookupAlias(options.aliasToRealId, trimmedTempId) !== undefined;
+            const existingByTemp = nodeById.get(trimmedTempId);
+            const collidesWithActiveReal =
+              existingByTemp !== undefined && existingByTemp.deletedAt === null;
+            if (
+              trimmedTempId.length > 0 &&
+              !FORBIDDEN_TEMP_IDS.has(trimmedTempId) &&
+              !tempIdToRealId.has(trimmedTempId) &&
+              !collidesWithAlias &&
+              !collidesWithActiveReal
+            ) {
+              tempIdToRealId.set(trimmedTempId, dupNode.id);
+            }
+          }
+
+          const baseDup = cloneNode(dupNode);
+
+          let nextContent = baseDup.content;
+          if (op.content !== undefined && op.content.trim().length > 0) {
+            const incomingTrimmed = op.content.trim();
+            if (baseDup.content.trim().length === 0) {
+              nextContent = op.content;
+            } else if (!baseDup.content.includes(incomingTrimmed)) {
+              nextContent = `${baseDup.content}\n\n${op.content}`;
+            }
+          }
+
+          let nextAiMeta = baseDup.aiMeta ? { ...baseDup.aiMeta } : undefined;
+          if (
+            isNoteLikeKind(baseDup.kind) &&
+            op.keyPoints !== undefined &&
+            op.keyPoints.length > 0
+          ) {
+            const mergedPoints = mergeKeyPoints(baseDup.aiMeta?.keyPoints, op.keyPoints, "append");
+            nextAiMeta = {
+              providerId: baseDup.aiMeta?.providerId ?? defaultProviderId,
+              model: baseDup.aiMeta?.model ?? defaultModel,
+              status: baseDup.aiMeta?.status ?? "completed",
+              timestampLabel: baseDup.aiMeta?.timestampLabel ?? "",
+              ...(baseDup.aiMeta ?? {}),
+              keyPoints: mergedPoints,
+              keyPointsSource: "stream",
+            };
+          }
+
+          const nextTable: TableData | undefined =
+            baseDup.kind === "table" && validatedDupTable !== undefined
+              ? structuredClone(validatedDupTable)
+              : baseDup.table;
+
+          let nextTimeline: TimelineTask | undefined;
+          if (baseDup.kind === "timeline_task") {
+            const timelineDup = baseDup as TimelineTaskNode;
+            if (op.timelineItems && op.timelineItems.length > 0) {
+              const incomingItems = buildTimelineItemsFromOp(op.timelineItems, generateId);
+              const existingItems = timelineDup.timeline.items;
+              const seenTitles = new Set(existingItems.map((it) => it.title.trim().toLowerCase()));
+              const appended: TimelineTaskItem[] = [...existingItems];
+              for (const item of incomingItems) {
+                const key = item.title.trim().toLowerCase();
+                if (!seenTitles.has(key)) {
+                  seenTitles.add(key);
+                  appended.push(item);
+                }
+              }
+              nextTimeline = {
+                ...timelineDup.timeline,
+                items: appended,
+              };
+            } else {
+              nextTimeline = timelineDup.timeline;
+            }
+          }
+
+          const nextSummary =
+            baseDup.kind === "table" && nextTable
+              ? summarizeTableData(nextTable)
+              : baseDup.kind === "timeline_task" && nextTimeline
+                ? summarizeTimelineTasks(nextTimeline.items)
+                : isNoteLikeKind(baseDup.kind)
+                  ? deriveSummary(nextContent || baseDup.title)
+                  : baseDup.summary;
+
+          const mergedDup: CanvasNode = {
+            ...baseDup,
+            content: nextContent,
+            summary: nextSummary,
+            ...(nextAiMeta !== undefined ? { aiMeta: nextAiMeta } : {}),
+            ...(nextTable !== undefined ? { table: nextTable } : {}),
+            ...(nextTimeline !== undefined ? { timeline: nextTimeline } : {}),
+            updatedAt: nextMonotonicTimestamp(now(), baseDup.updatedAt),
+          } as CanvasNode;
+
+          replaceNode(mergedDup);
+          opUpdatedNodeIds.push(dupNode.id);
+          touchedNodeIdSet.add(dupNode.id);
+          affectedNodeIdSet.add(dupNode.id);
+          updatedNodesCount += 1;
+
+          diffEntries.push({
+            symbol: "↻",
+            description: `${mergedDup.title}（内容）`,
+            nodeId: dupNode.id,
+          });
+
+          return {
+            state: commitState(),
+            applied: true,
+            createdNodeIds: opCreatedNodeIds,
+            updatedNodeIds: opUpdatedNodeIds,
+            deletedNodeIds: opDeletedNodeIds,
+            createdEdgeIds: opCreatedEdgeIds,
+            deletedEdgeIds: opDeletedEdgeIds,
+          };
         }
 
         const ts = now();
@@ -710,16 +1009,17 @@ export function createBrainstormTurnExecutor(
         }
 
         recordPreExistingNodeBeforeMutation(existing);
+        const baseExisting = cloneNode(existing);
         const mode = op.mode ?? "replace";
-        const oldTitle = existing.title;
-        const nextTitle = op.title !== undefined ? op.title.trim() : existing.title;
-        let nextContent = existing.content;
+        const oldTitle = baseExisting.title;
+        const nextTitle = op.title !== undefined ? op.title.trim() : baseExisting.title;
+        let nextContent = baseExisting.content;
         if (op.content !== undefined) {
           if (mode === "append") {
             if (op.content.trim().length > 0) {
               nextContent =
-                existing.content.trim().length > 0
-                  ? `${existing.content}\n\n${op.content}`
+                baseExisting.content.trim().length > 0
+                  ? `${baseExisting.content}\n\n${op.content}`
                   : op.content;
             }
           } else {
@@ -727,40 +1027,40 @@ export function createBrainstormTurnExecutor(
           }
         }
 
-        let nextAiMeta = existing.aiMeta ? { ...existing.aiMeta } : undefined;
+        let nextAiMeta = baseExisting.aiMeta ? { ...baseExisting.aiMeta } : undefined;
         if (op.keyPoints !== undefined) {
-          const mergedPoints = mergeKeyPoints(existing.aiMeta?.keyPoints, op.keyPoints, mode);
+          const mergedPoints = mergeKeyPoints(baseExisting.aiMeta?.keyPoints, op.keyPoints, mode);
           nextAiMeta = {
-            providerId: existing.aiMeta?.providerId ?? defaultProviderId,
-            model: existing.aiMeta?.model ?? defaultModel,
-            status: existing.aiMeta?.status ?? "completed",
-            timestampLabel: existing.aiMeta?.timestampLabel ?? "",
-            ...(existing.aiMeta ?? {}),
+            providerId: baseExisting.aiMeta?.providerId ?? defaultProviderId,
+            model: baseExisting.aiMeta?.model ?? defaultModel,
+            status: baseExisting.aiMeta?.status ?? "completed",
+            timestampLabel: baseExisting.aiMeta?.timestampLabel ?? "",
+            ...(baseExisting.aiMeta ?? {}),
             keyPoints: mergedPoints,
             keyPointsSource: "stream",
           };
         }
 
         const nextTable: TableData | undefined =
-          existing.kind === "table" && validatedTableUpdate !== undefined
+          baseExisting.kind === "table" && validatedTableUpdate !== undefined
             ? structuredClone(validatedTableUpdate)
-            : existing.table;
+            : baseExisting.table;
 
         const nextSummary =
-          existing.kind === "table" && nextTable
+          baseExisting.kind === "table" && nextTable
             ? summarizeTableData(nextTable)
-            : isNoteLikeKind(existing.kind)
+            : isNoteLikeKind(baseExisting.kind)
               ? deriveSummary(nextContent || nextTitle)
-              : existing.summary;
+              : baseExisting.summary;
 
         const updated: CanvasNode = {
-          ...existing,
+          ...baseExisting,
           title: nextTitle,
           content: nextContent,
           summary: nextSummary,
           ...(nextAiMeta !== undefined ? { aiMeta: nextAiMeta } : {}),
           ...(nextTable !== undefined ? { table: nextTable } : {}),
-          updatedAt: nextMonotonicTimestamp(now(), existing.updatedAt),
+          updatedAt: nextMonotonicTimestamp(now(), baseExisting.updatedAt),
         } as CanvasNode;
 
         replaceNode(updated);
@@ -910,7 +1210,7 @@ export function createBrainstormTurnExecutor(
           ) {
             recordPreExistingNodeBeforeMutation(candidate);
             const detached: CanvasNode = {
-              ...candidate,
+              ...cloneNode(candidate),
               parentId: null,
               ...(candidate.sourceSelection !== undefined &&
               candidate.sourceSelection !== null &&
@@ -934,7 +1234,7 @@ export function createBrainstormTurnExecutor(
           recordPreExistingNodeBeforeDelete(existing);
           const deleteTs = nextMonotonicTimestamp(ts, existing.updatedAt);
           const deletedNode: CanvasNode = {
-            ...existing,
+            ...cloneNode(existing),
             deletedAt: deleteTs,
             updatedAt: deleteTs,
           };
@@ -1111,7 +1411,7 @@ export function createBrainstormTurnExecutor(
         }
 
         const updatedTarget: CanvasNode = {
-          ...targetNode,
+          ...cloneNode(targetNode),
           parentId: newParentId,
           ...(targetNode.sourceSelection !== undefined &&
           targetNode.sourceSelection !== null &&
@@ -1284,7 +1584,7 @@ export function createBrainstormTurnExecutor(
         if (effectiveKind === "branch" && tgtNode && tgtNode.parentId === null) {
           recordPreExistingNodeBeforeMutation(tgtNode);
           const updatedTgt: CanvasNode = {
-            ...tgtNode,
+            ...cloneNode(tgtNode),
             parentId: sourceId,
             updatedAt: nextMonotonicTimestamp(ts, tgtNode.updatedAt),
           };
@@ -1379,7 +1679,7 @@ export function createBrainstormTurnExecutor(
             if (childNode && childNode.parentId === edge.sourceNodeId) {
               recordPreExistingNodeBeforeMutation(childNode);
               const detached: CanvasNode = {
-                ...childNode,
+                ...cloneNode(childNode),
                 parentId: null,
                 ...(childNode.sourceSelection !== undefined &&
                 childNode.sourceSelection !== null &&
@@ -1432,7 +1732,7 @@ export function createBrainstormTurnExecutor(
 
         recordPreExistingNodeBeforeMutation(existing);
         const ts = nextMonotonicTimestamp(now(), existing.updatedAt);
-        const converted = convertNodeKind(existing, op.targetKind, {
+        const converted = convertNodeKind(cloneNode(existing), op.targetKind, {
           now: ts,
           defaultProviderId,
           defaultModel,
@@ -1476,7 +1776,7 @@ export function createBrainstormTurnExecutor(
 
         recordPreExistingNodeBeforeMutation(existing);
         const updated: CanvasNode = {
-          ...existing,
+          ...cloneNode(existing),
           isRoot: op.isRoot,
           updatedAt: nextMonotonicTimestamp(now(), existing.updatedAt),
         };

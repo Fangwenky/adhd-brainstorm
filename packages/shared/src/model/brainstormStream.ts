@@ -10,6 +10,12 @@ import {
 } from "../schema/domain.js";
 import { isValidTableJson } from "../sync/protocol.js";
 import type { ContextMessage } from "./adapter.js";
+import { escapePromptControlTags } from "./promptTags.js";
+import {
+  type CompressBrainstormHistoryOptions,
+  compressBrainstormHistory,
+  DEFAULT_WORKING_MEMORY_KEEP_RECENT_TURNS,
+} from "./workingMemory.js";
 
 export const BRAINSTORM_CHAT_MARKER = "<!--CHAT-->";
 export const BRAINSTORM_OPS_MARKER = "<!--GRAPH_OPS-->";
@@ -78,19 +84,23 @@ export const BRAINSTORM_SYSTEM_PROMPT = [
   "You are ADHD-Brainstorm's spatial thinking partner. Respond in the user's language.",
   "Always structure your response with exact protocol markers:",
   BRAINSTORM_CHAT_MARKER,
-  "Write 1-3 concise sentences (<= 80 characters total) explaining what you changed and why, with at most 1 short follow-up suggestion.",
+  "Write 1-3 concise sentences (<= 80 characters total) briefly stating your plan or takeaway, with at most 1 short follow-up suggestion.",
+  "NEVER promise or invent exact node/edge counts in <!--CHAT--> before ops are executed.",
   "Put all substantive knowledge, details, comparisons, tables, and plans into canvas nodes—never write long essays in chat.",
   "If the user only asks a question that requires no canvas edits, omit the ops section completely.",
-  "Multi-level mind-map branching rules:",
+  "Multi-level mind-map branching & dual-layer knowledge rules:",
   "- When the user presents a topic, concept, system design, or open-ended question, strongly prefer expanding it into a 2-3 level structured branch tree: NEVER dump everything into a single bloated card, and NEVER flatten all ideas into one long column of level-1 siblings.",
   "- Target shape: Core Root Theme (isRoot:true) -> 2-4 Level-1 Main Dimensions -> 2-3 focused Level-2 Child Nodes under key dimensions (mechanisms, trade-offs, examples, or concrete actions) chained via tempId (e.g. t1 root -> t2/t3 L1 -> t4/t5 L2 with parentId:'t2').",
-  "- Each node focuses on ONE crisp sub-concept: short title + 2-3 concise keyPoints (no walls of text).",
+  "- Dual-layer knowledge standard for EVERY created note node (empty-body shell nodes are FORBIDDEN):",
+  "  1. keyPoints (canvas card scanning layer): 2-3 high-density concise bullet points (<= 24 Chinese chars or <= 16 English words each) so the card face is scannable in 2 seconds.",
+  "  2. content (right detail panel knowledge layer): 80-180 chars of structured Markdown explaining core mechanisms, key trade-offs, or a concrete example. NEVER omit content or emit empty-body shell nodes.",
+  "- Strict operation distinction: expanding sub-topics or branches MUST use create_node with parentId; enriching or refining an existing card uses update_node. NEVER use update_node as a substitute for creating requested child branches.",
   "- Add 1-3 meaningful cross-branch connect_nodes (kind:'cross_link') with 2-4 char labels (e.g. 依赖, 对比, 制约, 触发) when clear logical relations span branches.",
   "- Restraint rule: when the user asks for a targeted local edit (rename, update, merge, delete, or re-link a specific node), execute ONLY that focused edit without over-branching.",
   BRAINSTORM_OPS_MARKER,
   "Emit one single-line valid JSON object per line (NDJSON). Do NOT wrap in markdown code fences.",
   "Use short node aliases (N1..Nk) from <canvas_state> for existing nodes, and tempId (e.g. t1, t2) to reference nodes created earlier in the same turn.",
-  "Supported ops (max 32 ops and max 16 create_node per turn):",
+  "Supported ops:",
   '- {"op":"create_node","tempId":"t1","kind":"note|table|timeline_task","title":"...","content":"...","keyPoints":["..."],"isRoot":false,"parentId":"N1|t1|null","edgeLabel":"...","table":{...},"timelineItems":[{"title":"...","status":"todo|doing|done","priority":"low|medium|high"}]}',
   '  TableData example: {"columns":[{"id":"col-1","label":"方案"},{"id":"col-2","label":"延迟"}],"rows":[{"id":"row-1","cells":{"col-1":"Redis","col-2":"1ms"}}]}',
   '- {"op":"update_node","nodeId":"N1","mode":"replace|append","title":"...","content":"...","keyPoints":["..."],"table":{...}}',
@@ -101,12 +111,12 @@ export const BRAINSTORM_SYSTEM_PROMPT = [
   '- {"op":"convert_node_kind","nodeId":"N1","targetKind":"note|table|timeline_task"}',
   '- {"op":"set_root","nodeId":"N1","isRoot":true}',
   '- {"op":"organize_layout","scope":"workspace|group","rootNodeId":"N1"}',
-  "Example 3-level branch tree:",
-  '{"op":"create_node","tempId":"t1","kind":"note","title":"Agent Harness 架构","keyPoints":["核心循环与边界","可控性与可观测"],"isRoot":true}',
-  '{"op":"create_node","tempId":"t2","kind":"note","title":"执行循环与工具","keyPoints":["规划-执行-观测闭环","工具权限隔离"],"parentId":"t1"}',
-  '{"op":"create_node","tempId":"t3","kind":"note","title":"状态与上下文治理","keyPoints":["分层记忆压缩","防止上下文漂移"],"parentId":"t1"}',
-  '{"op":"create_node","tempId":"t4","kind":"note","title":"失败恢复与重试","keyPoints":["幂等工具调用","熔断与降级策略"],"parentId":"t2"}',
-  '{"op":"create_node","tempId":"t5","kind":"note","title":"沙箱与安全护栏","keyPoints":["最小权限执行","高危操作确认"],"parentId":"t2"}',
+  "Example 3-level branch tree (every node carries BOTH keyPoints and structured Markdown content):",
+  '{"op":"create_node","tempId":"t1","kind":"note","title":"Agent Harness 架构","keyPoints":["核心循环与边界","可控性与可观测"],"content":"### 核心定位\\nHarness 将模型推理封装为可观测、可中断的规划-执行-校验闭环，通过显式状态边界平衡自主性与稳定性。","isRoot":true}',
+  '{"op":"create_node","tempId":"t2","kind":"note","title":"执行循环与工具","keyPoints":["规划-执行-观测闭环","工具权限隔离"],"content":"### 核心机制\\n每轮先验证结构化动作再落地状态，并将执行回执注入下一步观察，避免盲目连发导致错误累积。","parentId":"t1"}',
+  '{"op":"create_node","tempId":"t3","kind":"note","title":"状态与上下文治理","keyPoints":["分层记忆压缩","防止上下文漂移"],"content":"### 关键取舍\\n静态规则与工作记忆置前以命中前缀缓存，动态图谱骨架置后，控制上下文长度同时保留全局拓扑感知。","parentId":"t1"}',
+  '{"op":"create_node","tempId":"t4","kind":"note","title":"失败恢复与重试","keyPoints":["幂等工具调用","熔断与降级策略"],"content":"### 工程实践\\n对截断或解析失败触发有界纠偏重试，并结合同父防重合并保证重试幂等；连续零进展时立即收敛并提示用户。","parentId":"t2"}',
+  '{"op":"create_node","tempId":"t5","kind":"note","title":"沙箱与安全护栏","keyPoints":["最小权限执行","高危操作确认"],"content":"### 安全边界\\n将写操作限制在受控工作区与非锁定节点内，跳过用户正在编辑的卡片，确保任意轮次都可一键原子撤回。","parentId":"t2"}',
   '{"op":"connect_nodes","sourceId":"t4","targetId":"t3","kind":"cross_link","label":"制约"}',
   `Keep cross_link labels concise: 2-4 Chinese characters (max ${MAX_EDGE_LABEL_CHARS} chars, e.g. 依赖, 对比, 制约, 触发).`,
   BRAINSTORM_END_OPS_MARKER,
@@ -124,15 +134,10 @@ export interface BuildBrainstormPromptOptions {
   readonly canvasStatePrompt: string;
   readonly userMessage: string;
   readonly systemPrompt?: string;
-  /** Maximum number of recent historical turns to include (default 20). */
+  /** Maximum number of recent historical messages to include when uncompressed (default 20). */
   readonly maxHistoryTurns?: number;
-}
-
-function escapePromptXmlTags(text: string): string {
-  return text.replace(
-    /<(\/?)(canvas_state|user_message)(\s*)>/gi,
-    (_match, slash: string, tag: string, ws: string) => `&lt;${slash}${tag}${ws}&gt;`,
-  );
+  /** Optional L3 deterministic working memory compression overrides. */
+  readonly workingMemory?: CompressBrainstormHistoryOptions;
 }
 
 function finiteBoundedInt(value: number | undefined, fallback: number, min = 0): number {
@@ -147,7 +152,8 @@ function finiteBoundedInt(value: number | undefined, fallback: number, min = 0):
  * 1. `system`: 100% static `BRAINSTORM_SYSTEM_PROMPT`.
  * 2. `history[0..N-1]`: byte-stable historical user/assistant turns (`cleanChatText` + concise
  *    `[画布变更: ...]` tag on assistant turns when present), with any leading `assistant` turns
- *    dropped after slicing so providers like Anthropic never see an initial assistant turn.
+ *    dropped, consecutive same-role turns coalesced, and strict `system?, user, assistant, ..., user`
+ *    role alternation guaranteed (ZERO adjacent `user, user` or `assistant, assistant` turns).
  * 3. Final `user` message: `<canvas_state>...</canvas_state>\n\n<user_message>...</user_message>`.
  *    Dynamic canvas state ONLY lives in the trailing user turn so system + history prefix stays byte-stable.
  */
@@ -161,15 +167,41 @@ export function buildBrainstormPromptMessages(
     },
   ];
 
+  const hasExplicitMaxHistory =
+    options.maxHistoryTurns !== undefined && Number.isFinite(options.maxHistoryTurns);
   const maxHistory = finiteBoundedInt(options.maxHistoryTurns, 20, 0);
   const history = options.history ?? [];
-  const slicedHistory = maxHistory > 0 ? history.slice(-maxHistory) : [];
+
+  let workingMemoryBlock: string | null = null;
+  let effectiveHistory: readonly BrainstormHistoryTurn[] = [];
+
+  if (maxHistory > 0 && history.length > 0) {
+    const workingMemoryOptions: CompressBrainstormHistoryOptions | undefined =
+      hasExplicitMaxHistory && options.workingMemory?.keepRecentTurns === undefined
+        ? {
+            ...options.workingMemory,
+            keepRecentTurns: Math.min(
+              DEFAULT_WORKING_MEMORY_KEEP_RECENT_TURNS,
+              Math.floor(maxHistory / 2),
+            ),
+          }
+        : options.workingMemory;
+    const compressed = compressBrainstormHistory(history, workingMemoryOptions);
+    workingMemoryBlock = compressed.workingMemoryBlock;
+    if (workingMemoryBlock !== null) {
+      effectiveHistory = hasExplicitMaxHistory
+        ? compressed.recentHistory.slice(-maxHistory)
+        : compressed.recentHistory;
+    } else {
+      effectiveHistory = history.slice(-maxHistory);
+    }
+  }
 
   const historyMessages: ContextMessage[] = [];
-  for (const turn of slicedHistory) {
-    const cleanText = turn.content.trim();
+  for (const turn of effectiveHistory) {
+    const cleanText = escapePromptControlTags(turn.content.trim());
     if (turn.role === "assistant") {
-      const summary = turn.changeSummaryText?.trim() ?? "";
+      const summary = escapePromptControlTags(turn.changeSummaryText?.trim() ?? "");
       const combined =
         summary.length > 0
           ? cleanText.length > 0
@@ -188,18 +220,62 @@ export function buildBrainstormPromptMessages(
   while (startIdx < historyMessages.length && historyMessages[startIdx]?.role === "assistant") {
     startIdx += 1;
   }
+
+  // Coalesce consecutive same-role messages so history strictly alternates user, assistant, ...
+  const normalizedHistory: ContextMessage[] = [];
   for (let i = startIdx; i < historyMessages.length; i += 1) {
     const msg = historyMessages[i];
-    if (msg) {
-      messages.push(msg);
+    if (!msg) {
+      continue;
+    }
+    const prev = normalizedHistory[normalizedHistory.length - 1];
+    if (prev && prev.role === msg.role) {
+      prev.content = `${prev.content}\n\n${msg.content}`;
+    } else {
+      normalizedHistory.push({ role: msg.role, content: msg.content });
     }
   }
 
-  const safeCanvasState = escapePromptXmlTags(options.canvasStatePrompt.trim());
-  const safeUserMessage = escapePromptXmlTags(options.userMessage.trim());
+  const safeCanvasState = escapePromptControlTags(options.canvasStatePrompt.trim());
+  const safeUserMessage = escapePromptControlTags(options.userMessage.trim());
+  const finalUserBlock = `<canvas_state>\n${safeCanvasState}\n</canvas_state>\n\n<user_message>\n${safeUserMessage}\n</user_message>`;
+
+  if (normalizedHistory.length === 0) {
+    messages.push({
+      role: "user",
+      content:
+        workingMemoryBlock !== null ? `${workingMemoryBlock}\n\n${finalUserBlock}` : finalUserBlock,
+    });
+    return messages;
+  }
+
+  if (workingMemoryBlock !== null) {
+    const firstMsg = normalizedHistory[0];
+    if (firstMsg) {
+      firstMsg.content = `${workingMemoryBlock}\n\n${firstMsg.content}`;
+    }
+  }
+
+  // Never emit adjacent [user, user]: if normalizedHistory ends with a user turn, merge it into the final user turn.
+  const lastHist = normalizedHistory[normalizedHistory.length - 1];
+  if (lastHist && lastHist.role === "user") {
+    normalizedHistory.pop();
+    for (const msg of normalizedHistory) {
+      messages.push(msg);
+    }
+    messages.push({
+      role: "user",
+      content: `${lastHist.content}\n\n${finalUserBlock}`,
+    });
+    return messages;
+  }
+
+  for (const msg of normalizedHistory) {
+    messages.push(msg);
+  }
   messages.push({
     role: "user",
-    content: `<canvas_state>\n${safeCanvasState}\n</canvas_state>\n\n<user_message>\n${safeUserMessage}\n</user_message>`,
+    content: finalUserBlock,
   });
 
   return messages;
@@ -409,13 +485,139 @@ function normalizeTimelineItems(raw: unknown): CreateNodeTimelineItemInput[] | n
   return out;
 }
 
+function normalizeTolerantRawOp(raw: Record<string, unknown>): Record<string, unknown> {
+  const normalized: Record<string, unknown> = { ...raw };
+  const opName = normalized.op;
+
+  // Node-targeted ops: map id / targetId -> nodeId
+  if (
+    opName === "update_node" ||
+    opName === "delete_node" ||
+    opName === "reparent_node" ||
+    opName === "convert_node_kind" ||
+    opName === "set_root"
+  ) {
+    if (normalized.nodeId === undefined || normalized.nodeId === null) {
+      if (normalized.id !== undefined && normalized.id !== null) {
+        normalized.nodeId = normalized.id;
+      } else if (normalized.targetId !== undefined && normalized.targetId !== null) {
+        normalized.nodeId = normalized.targetId;
+      }
+    }
+  }
+
+  // Edge ops: map from / sourceNodeId -> sourceId, to / targetNodeId -> targetId, type -> kind
+  if (opName === "connect_nodes" || opName === "disconnect_nodes") {
+    if (normalized.sourceId === undefined || normalized.sourceId === null) {
+      if (normalized.from !== undefined && normalized.from !== null) {
+        normalized.sourceId = normalized.from;
+      } else if (normalized.sourceNodeId !== undefined && normalized.sourceNodeId !== null) {
+        normalized.sourceId = normalized.sourceNodeId;
+      }
+    }
+    if (normalized.targetId === undefined || normalized.targetId === null) {
+      if (normalized.to !== undefined && normalized.to !== null) {
+        normalized.targetId = normalized.to;
+      } else if (normalized.targetNodeId !== undefined && normalized.targetNodeId !== null) {
+        normalized.targetId = normalized.targetNodeId;
+      }
+    }
+    if (opName === "connect_nodes") {
+      if (
+        (normalized.kind === undefined || normalized.kind === null) &&
+        normalized.type !== undefined &&
+        normalized.type !== null
+      ) {
+        normalized.kind = normalized.type;
+      }
+      if (normalized.label === null) {
+        delete normalized.label;
+      }
+    }
+  }
+
+  // Field drift normalization for parentId / newParentId & kind
+  if (opName === "create_node") {
+    if (normalized.parentId === undefined && normalized.parent !== undefined) {
+      normalized.parentId = normalized.parent;
+    }
+    if (typeof normalized.parentId === "string" && normalized.parentId.trim().length === 0) {
+      normalized.parentId = null;
+    }
+    if (
+      (normalized.kind === undefined || normalized.kind === null) &&
+      normalized.type !== undefined &&
+      normalized.type !== null
+    ) {
+      normalized.kind = normalized.type;
+    }
+    if (normalized.edgeLabel === null) {
+      delete normalized.edgeLabel;
+    }
+    if (normalized.timelineItems === null) {
+      delete normalized.timelineItems;
+    }
+  } else if (opName === "reparent_node") {
+    if (normalized.newParentId === undefined) {
+      if (normalized.parentId !== undefined) {
+        normalized.newParentId = normalized.parentId;
+      } else if (normalized.parent !== undefined) {
+        normalized.newParentId = normalized.parent;
+      }
+    }
+    if (typeof normalized.newParentId === "string" && normalized.newParentId.trim().length === 0) {
+      normalized.newParentId = null;
+    }
+    if (normalized.edgeLabel === null) {
+      delete normalized.edgeLabel;
+    }
+  }
+
+  // Field drift normalization for keyPoints, content, table on create_node / update_node
+  if (opName === "create_node" || opName === "update_node") {
+    if (normalized.keyPoints === undefined || normalized.keyPoints === null) {
+      if (normalized.summaryPoints !== undefined && normalized.summaryPoints !== null) {
+        normalized.keyPoints = normalized.summaryPoints;
+      } else if (normalized.bullets !== undefined && normalized.bullets !== null) {
+        normalized.keyPoints = normalized.bullets;
+      } else if (normalized.points !== undefined && normalized.points !== null) {
+        normalized.keyPoints = normalized.points;
+      }
+    }
+    if (normalized.keyPoints === null) {
+      delete normalized.keyPoints;
+    }
+
+    // Map body / markdown / text -> content BEFORE stripping content: null
+    if (normalized.content === undefined || normalized.content === null) {
+      if (normalized.body !== undefined && normalized.body !== null) {
+        normalized.content = normalized.body;
+      } else if (normalized.markdown !== undefined && normalized.markdown !== null) {
+        normalized.content = normalized.markdown;
+      } else if (normalized.text !== undefined && normalized.text !== null) {
+        normalized.content = normalized.text;
+      }
+    }
+    if (normalized.content === null) {
+      delete normalized.content;
+    }
+
+    if (normalized.table === null) {
+      delete normalized.table;
+    }
+  }
+
+  return normalized;
+}
+
 export function validateAndNormalizeGraphOp(
-  raw: unknown,
+  rawInput: unknown,
   maxEdgeLabelChars: number = MAX_EDGE_LABEL_CHARS,
 ): { ok: true; op: GraphOp } | { ok: false; detail: string } {
-  if (!isPlainRecord(raw) || typeof raw.op !== "string") {
+  if (!isPlainRecord(rawInput) || typeof rawInput.op !== "string") {
     return { ok: false, detail: "Op must be a JSON object with string 'op' field" };
   }
+  const raw = normalizeTolerantRawOp(rawInput);
 
   switch (raw.op) {
     case "create_node": {
@@ -761,42 +963,10 @@ function stripTrailingNewlines(text: string): string {
   return end === text.length ? text : text.slice(0, end);
 }
 
-/**
- * Quote/escape-aware scanner for `<!--END_OPS-->` so a JSON string field containing
- * `"<!--END_OPS-->"` literally never prematurely terminates op parsing.
- */
-function findEndOpsMarkerOutsideStrings(buffer: string): number {
-  let inString = false;
-  let escaped = false;
-  for (let i = 0; i < buffer.length; i += 1) {
-    const ch = buffer[i];
-    if (ch === undefined) {
-      break;
-    }
-    if (inString) {
-      if (escaped) {
-        escaped = false;
-      } else if (ch === "\\") {
-        escaped = true;
-      } else if (ch === '"') {
-        inString = false;
-      } else if (ch === "\n") {
-        // Raw newlines cannot appear inside valid JSON strings; reset so an unclosed quote
-        // on one malformed line never swallows the real <!--END_OPS--> marker on a later line.
-        inString = false;
-        escaped = false;
-      }
-      continue;
-    }
-    if (ch === '"') {
-      inString = true;
-      continue;
-    }
-    if (ch === "<" && buffer.startsWith(BRAINSTORM_END_OPS_MARKER, i)) {
-      return i;
-    }
-  }
-  return -1;
+const MAX_DIAGNOSTIC_RAW_LINE_CHARS = 240;
+
+function truncateDiagnosticRawLine(rawLine: string): string {
+  return sliceUtf16Safe(rawLine, MAX_DIAGNOSTIC_RAW_LINE_CHARS);
 }
 
 /**
@@ -919,15 +1089,25 @@ function tryRepairTrailingBraces(
   return null;
 }
 
+function resolveOptionalOpCap(value: number | undefined): number {
+  if (value === undefined || !Number.isFinite(value)) {
+    return Number.POSITIVE_INFINITY;
+  }
+  return Math.max(0, Math.floor(value));
+}
+
 /**
  * Creates an incremental cross-model single-stream Brainstorm parser (`<!--CHAT-->` + NDJSON
  * `<!--GRAPH_OPS-->` + optional `<!--END_OPS-->`) with all 6 fault-tolerance & safety defenses.
+ *
+ * By default (`maxOpsPerTurn` / `maxCreatedPerTurn` omitted), imposes NO artificial low op/node
+ * cap (`Infinity`); callers may pass explicit positive finite limits when desired.
  */
 export function createBrainstormStreamParser(
   options: BrainstormStreamParserOptions = {},
 ): BrainstormStreamParser {
-  const maxOpsPerTurn = finiteBoundedInt(options.maxOpsPerTurn, MAX_OPS_PER_TURN, 0);
-  const maxCreatedPerTurn = finiteBoundedInt(options.maxCreatedPerTurn, MAX_CREATED_PER_TURN, 0);
+  const maxOpsPerTurn = resolveOptionalOpCap(options.maxOpsPerTurn);
+  const maxCreatedPerTurn = resolveOptionalOpCap(options.maxCreatedPerTurn);
   const maxEdgeLabelChars = finiteBoundedInt(options.maxEdgeLabelChars, MAX_EDGE_LABEL_CHARS, 1);
   const detectMaxChars = finiteBoundedInt(
     options.detectMaxChars,
@@ -947,6 +1127,9 @@ export function createBrainstormStreamParser(
   let chatPending = "";
   let chatText = "";
   let opsBuffer = "";
+  let opsScanCursor = 0;
+  let opsInString = false;
+  let opsEscaped = false;
   let deferredUnclosedTail: string | null = null;
   const ops: GraphOp[] = [];
   let createdCount = 0;
@@ -965,8 +1148,12 @@ export function createBrainstormStreamParser(
   };
 
   const recordSkipped = (diag: BrainstormParserDiagnostic): void => {
-    skippedOps.push(diag);
-    diagnostics.push(diag);
+    const bounded: BrainstormParserDiagnostic = {
+      ...diag,
+      rawLine: truncateDiagnosticRawLine(diag.rawLine),
+    };
+    skippedOps.push(bounded);
+    diagnostics.push(bounded);
   };
 
   const acceptParsedCandidate = (parsed: unknown, rawLine: string, wasRepaired: boolean): void => {
@@ -998,7 +1185,7 @@ export function createBrainstormStreamParser(
     if (wasRepaired) {
       diagnostics.push({
         reason: "repaired_trailing_brace",
-        rawLine,
+        rawLine: truncateDiagnosticRawLine(rawLine),
       });
     }
     if (validated.op.op === "create_node") {
@@ -1083,43 +1270,105 @@ export function createBrainstormStreamParser(
       return;
     }
 
-    // Check for inline or full-line <!--END_OPS--> marker outside JSON strings.
-    const endMarkerIdx = findEndOpsMarkerOutsideStrings(opsBuffer);
-    if (endMarkerIdx !== -1) {
-      const beforeEnd = opsBuffer.slice(0, endMarkerIdx);
-      opsBuffer = "";
-      const lines = beforeEnd.split("\n");
-      let lastNonEmptyIdx = -1;
-      for (let i = lines.length - 1; i >= 0; i -= 1) {
-        if (stripDirtyLineDecorations(lines[i] ?? "").length > 0) {
-          lastNonEmptyIdx = i;
+    // Single-pass incremental quote/escape-aware scan over opsBuffer in O(L) total time:
+    // handles both complete NDJSON lines and inline/standalone <!--END_OPS--> outside JSON strings
+    // without re-scanning accumulated long lines on every chunk.
+    let lineStart = 0;
+    let i = opsScanCursor;
+    const len = opsBuffer.length;
+
+    while (i < len) {
+      const ch = opsBuffer[i];
+      if (ch === undefined) {
+        break;
+      }
+
+      if (opsInString) {
+        if (opsEscaped) {
+          opsEscaped = false;
+          i += 1;
+          continue;
+        }
+        if (ch === "\\") {
+          opsEscaped = true;
+          i += 1;
+          continue;
+        }
+        if (ch === '"') {
+          opsInString = false;
+          i += 1;
+          continue;
+        }
+        if (ch === "\n") {
+          // Raw newlines cannot appear inside valid JSON strings; reset so an unclosed quote
+          // on one malformed line never swallows the real <!--END_OPS--> marker on a later line.
+          opsInString = false;
+          opsEscaped = false;
+          const line = opsBuffer.slice(lineStart, i);
+          lineStart = i + 1;
+          processOpsLine(line, false, true);
+          i += 1;
+          continue;
+        }
+        i += 1;
+        continue;
+      }
+
+      if (ch === '"') {
+        opsInString = true;
+        i += 1;
+        continue;
+      }
+
+      if (ch === "<") {
+        const remainingLen = len - i;
+        if (remainingLen >= BRAINSTORM_END_OPS_MARKER.length) {
+          if (opsBuffer.startsWith(BRAINSTORM_END_OPS_MARKER, i)) {
+            const beforeEnd = opsBuffer.slice(lineStart, i);
+            opsBuffer = "";
+            opsScanCursor = 0;
+            opsInString = false;
+            opsEscaped = false;
+            if (stripDirtyLineDecorations(beforeEnd).length > 0) {
+              processOpsLine(beforeEnd, true, false);
+            } else {
+              settleDeferredUnclosedTail(true);
+            }
+            phase = "done";
+            return;
+          }
+        } else if (!isFlush && BRAINSTORM_END_OPS_MARKER.startsWith(opsBuffer.slice(i))) {
+          // Hold at `<` so a chunk-split <!--END_OPS--> is detected once more bytes arrive.
           break;
         }
+        i += 1;
+        continue;
       }
-      if (lastNonEmptyIdx === -1) {
-        // <!--END_OPS--> arrived on its own line immediately after an earlier buffered op line.
-        settleDeferredUnclosedTail(true);
-      } else {
-        for (let i = 0; i < lines.length; i += 1) {
-          const line = lines[i] ?? "";
-          processOpsLine(line, i === lastNonEmptyIdx, false);
-        }
+
+      if (ch === "\n") {
+        const line = opsBuffer.slice(lineStart, i);
+        lineStart = i + 1;
+        processOpsLine(line, false, true);
+        i += 1;
+        continue;
       }
-      phase = "done";
-      return;
+
+      i += 1;
     }
 
-    let newlineIdx = opsBuffer.indexOf("\n");
-    while (newlineIdx !== -1) {
-      const line = opsBuffer.slice(0, newlineIdx);
-      opsBuffer = opsBuffer.slice(newlineIdx + 1);
-      processOpsLine(line, false, true);
-      newlineIdx = opsBuffer.indexOf("\n");
+    if (lineStart > 0) {
+      opsBuffer = opsBuffer.slice(lineStart);
+      opsScanCursor = Math.max(0, i - lineStart);
+    } else {
+      opsScanCursor = i;
     }
 
     if (isFlush) {
       const remaining = opsBuffer;
       opsBuffer = "";
+      opsScanCursor = 0;
+      opsInString = false;
+      opsEscaped = false;
       if (stripDirtyLineDecorations(remaining).length > 0) {
         processOpsLine(remaining, true, false);
       } else {

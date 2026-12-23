@@ -5,12 +5,15 @@ import {
   createNoteNode,
   createSourceSelection,
   createTableData,
+  createTableNode,
+  createTimelineTaskItem,
   createTimelineTaskNode,
 } from "../schema/domain.js";
 import { isValidTableJson } from "../sync/protocol.js";
 import { wouldCreateCycle } from "./context.js";
 import {
   executeGraphOps,
+  type GraphOp,
   type GraphOpsState,
   redoBrainstormTurn,
   remapBrainstormTurnUndoEntry,
@@ -1376,5 +1379,453 @@ describe("Pure-function Graph Ops executor & tombstone-safe atomic undo/redo", (
     expect(res.summary.skippedOps).toBe(1);
     expect(res.summary.skipped[0]?.reason).toBe("invalid_op");
     expect(res.summary.skipped[0]?.detail).toContain("rootNodeId");
+  });
+
+  it("[v0.7-M1 D3] resolves mangled aliases ([N2], N2|note, N2|d1|ch:0|LEAF|body:0c, #N2, (N2), （N2）, @N2), unique titles, and protects prototype keys", () => {
+    const root = createNoteNode({
+      id: "uuid-root",
+      workspaceId: "ws-1",
+      title: "Agent Harness",
+      isRoot: true,
+      createdAt: 1_000,
+      updatedAt: 1_000,
+    });
+    const mod1 = createNoteNode({
+      id: "uuid-mod-1",
+      workspaceId: "ws-1",
+      parentId: "uuid-root",
+      title: "任务契约",
+      createdAt: 1_100,
+      updatedAt: 1_100,
+    });
+    const dupTitleA = createNoteNode({
+      id: "uuid-ambig-1",
+      workspaceId: "ws-1",
+      parentId: "uuid-root",
+      title: "重复标题",
+      createdAt: 1_200,
+      updatedAt: 1_200,
+    });
+    const dupTitleB = createNoteNode({
+      id: "uuid-ambig-2",
+      workspaceId: "ws-1",
+      parentId: "uuid-mod-1",
+      title: "重复标题",
+      createdAt: 1_300,
+      updatedAt: 1_300,
+    });
+    const deletedUnique = createNoteNode({
+      id: "uuid-deleted",
+      workspaceId: "ws-1",
+      title: "已删除标题",
+      createdAt: 1_400,
+      updatedAt: 1_500,
+      deletedAt: 1_500,
+    });
+
+    const state: GraphOpsState = {
+      workspaceId: "ws-1",
+      nodes: [root, mod1, dupTitleA, dupTitleB, deletedUnique],
+      edges: [],
+    };
+    const aliasToRealId = { N1: "uuid-root", N2: "uuid-mod-1" };
+    const gens = makeDeterministicGenerators(240_000);
+
+    const mangledForms = [
+      "[N2]",
+      "N2|note",
+      "N2|d1|ch:0|LEAF|body:0c",
+      "[N2|root|d0|ch:3|body:120c]",
+      "#N2",
+      "(N2)",
+      "（N2）",
+      "@N2",
+      "任务契约", // unique active title fallback
+    ];
+
+    const ops: GraphOp[] = [
+      ...mangledForms.map((parentId, idx) => ({
+        op: "create_node" as const,
+        tempId: `m${idx}`,
+        parentId,
+        title: `子节点 ${idx + 1}`,
+        content: `内容 ${idx + 1}`,
+      })),
+      // Ambiguous title (>=2 active nodes) -> must be skipped (not_found)!
+      { op: "create_node", parentId: "重复标题", title: "不应挂载到歧义父节点" },
+      // Deleted unique title -> must be skipped (not_found)!
+      { op: "create_node", parentId: "已删除标题", title: "不应挂载到已删父节点" },
+      // Prototype keys (raw & bracketed) -> must be skipped (not_found)!
+      { op: "update_node", nodeId: "__proto__", title: "Bad" },
+      { op: "update_node", nodeId: "[__proto__]", title: "Bad" },
+      { op: "update_node", nodeId: "constructor", title: "Bad" },
+    ];
+
+    const res = executeGraphOps(state, ops, { ...gens, aliasToRealId });
+    expect(res.summary.createdNodes).toBe(mangledForms.length);
+    expect(res.summary.skippedOps).toBe(5);
+    expect(res.summary.skipped.every((s) => s.reason === "not_found")).toBe(true);
+
+    const createdChildren = res.state.nodes.filter((n) => n.title.startsWith("子节点 "));
+    expect(createdChildren).toHaveLength(mangledForms.length);
+    expect(createdChildren.every((n) => n.parentId === "uuid-mod-1")).toBe(true);
+  });
+
+  it("[v0.7-M1 D3] merges same-parent duplicate create_node into existing sibling with tempId child chaining, full undo->redo closure, and busyIds protection", () => {
+    const root = createNoteNode({
+      id: "uuid-root",
+      workspaceId: "ws-1",
+      title: "Agent Harness",
+      isRoot: true,
+      createdAt: 1_000,
+      updatedAt: 1_000,
+    });
+    const existingSibling = createNoteNode({
+      id: "uuid-sib",
+      workspaceId: "ws-1",
+      parentId: "uuid-root",
+      title: "Context  Assembly",
+      content: "原始上下文说明。",
+      aiMeta: {
+        providerId: "p1",
+        model: "m1",
+        status: "completed",
+        timestampLabel: "",
+        keyPoints: ["要点 A"],
+      },
+      createdAt: 1_100,
+      updatedAt: 1_100,
+    });
+    const busySibling = createNoteNode({
+      id: "uuid-busy-sib",
+      workspaceId: "ws-1",
+      parentId: "uuid-root",
+      title: "锁定模块",
+      content: "用户正在编辑。",
+      createdAt: 1_200,
+      updatedAt: 1_200,
+    });
+
+    const initial: GraphOpsState = {
+      workspaceId: "ws-1",
+      nodes: [root, existingSibling, busySibling],
+      edges: [
+        createCanvasEdge({
+          id: "e-root-sib",
+          workspaceId: "ws-1",
+          sourceNodeId: "uuid-root",
+          targetNodeId: "uuid-sib",
+          kind: "branch",
+          createdAt: 1_100,
+          updatedAt: 1_100,
+        }),
+      ],
+    };
+
+    const gens = makeDeterministicGenerators(250_000);
+    const ops: GraphOp[] = [
+      // Same parent & normalized title ("context assembly") -> merges into uuid-sib & binds tempId "t_ctx" -> "uuid-sib"
+      {
+        op: "create_node",
+        tempId: "t_ctx",
+        parentId: "N1",
+        title: "  context assembly ",
+        keyPoints: ["要点 A", "要点 B"],
+        content: "新增的上下文分层治理机制。",
+      },
+      // Subsequent child references tempId "t_ctx" -> MUST attach to uuid-sib!
+      {
+        op: "create_node",
+        tempId: "t_child",
+        parentId: "t_ctx",
+        title: "工作记忆压缩",
+        content: "超过 8 轮自动压缩早期轮次。",
+      },
+      // Cross link from merged tempId "t_ctx" to "t_child" -> resolves cleanly!
+      {
+        op: "connect_nodes",
+        sourceId: "t_child",
+        targetId: "N1",
+        kind: "cross_link",
+        label: "服务于",
+      },
+      // Duplicate sibling that is currently busy -> MUST skip with reason "busy" and NOT create twin!
+      {
+        op: "create_node",
+        tempId: "t_busy",
+        parentId: "N1",
+        title: "锁定模块",
+        content: "不应覆盖",
+      },
+      // Same title under a DIFFERENT parent (t_ctx / uuid-sib) -> MUST create a distinct node!
+      {
+        op: "create_node",
+        tempId: "t_diff_parent",
+        parentId: "t_ctx",
+        title: "Context Assembly",
+        content: "不同父节点下的同名子卡。",
+      },
+    ];
+
+    const res = executeGraphOps(initial, ops, {
+      ...gens,
+      aliasToRealId: { N1: "uuid-root", N2: "uuid-sib", N3: "uuid-busy-sib" },
+      busyIds: new Set(["uuid-busy-sib"]),
+    });
+
+    // 1 merged update + 2 real creates (t_child, t_diff_parent) + 1 busy skip
+    expect(res.summary.updatedNodes).toBe(1);
+    expect(res.summary.createdNodes).toBe(2);
+    expect(res.summary.skippedOps).toBe(1);
+    expect(res.summary.skipped[0]).toMatchObject({ reason: "busy", targetId: "uuid-busy-sib" });
+    expect(res.tempIdToRealId.t_ctx).toBe("uuid-sib");
+
+    // No duplicate twins under uuid-root!
+    const rootChildren = res.state.nodes.filter(
+      (n) => n.deletedAt === null && n.parentId === "uuid-root",
+    );
+    expect(rootChildren).toHaveLength(2);
+
+    const mergedSib = res.state.nodes.find((n) => n.id === "uuid-sib");
+    expect(mergedSib?.aiMeta?.keyPoints).toEqual(["要点 A", "要点 B"]);
+    expect(mergedSib?.content).toBe("原始上下文说明。\n\n新增的上下文分层治理机制。");
+
+    const chainedChild = res.state.nodes.find((n) => n.title === "工作记忆压缩");
+    expect(chainedChild?.parentId).toBe("uuid-sib");
+
+    // Busy sibling untouched
+    expect(res.state.nodes.find((n) => n.id === "uuid-busy-sib")?.content).toBe("用户正在编辑。");
+
+    // Full atomic undo -> redo closure!
+    const undone = undoBrainstormTurn(res.state, res.undoEntry, gens);
+    const sibAfterUndo = undone.state.nodes.find((n) => n.id === "uuid-sib");
+    expect(sibAfterUndo?.content).toBe("原始上下文说明。");
+    expect(sibAfterUndo?.aiMeta?.keyPoints).toEqual(["要点 A"]);
+    expect(undone.state.nodes.filter((n) => n.deletedAt === null)).toHaveLength(3);
+
+    const redone = redoBrainstormTurn(undone.state, undone.redoEntry, gens);
+    const sibAfterRedo = redone.state.nodes.find((n) => n.id === "uuid-sib");
+    expect(sibAfterRedo?.content).toBe("原始上下文说明。\n\n新增的上下文分层治理机制。");
+    expect(sibAfterRedo?.aiMeta?.keyPoints).toEqual(["要点 A", "要点 B"]);
+    expect(redone.state.nodes.filter((n) => n.deletedAt === null)).toHaveLength(5);
+  });
+
+  it("[v0.7-M1 R2 P1-2 & P2-3] requires matching visible kind for create_node dedup, supports timelineItems append and table GFM fallback, and guards non-note keyPoints", () => {
+    const root = createNoteNode({
+      id: "uuid-root",
+      workspaceId: "ws-1",
+      title: "Root",
+      isRoot: true,
+      createdAt: 1_000,
+      updatedAt: 1_000,
+    });
+    const noteSib = createNoteNode({
+      id: "uuid-note",
+      workspaceId: "ws-1",
+      parentId: "uuid-root",
+      title: "方案对比",
+      content: "文字分析。",
+      createdAt: 1_100,
+      updatedAt: 1_100,
+    });
+    const tableSib = createTableNode({
+      id: "uuid-table",
+      workspaceId: "ws-1",
+      parentId: "uuid-root",
+      title: "性能基准",
+      table: createTableData({
+        columns: [
+          { id: "col-1", label: "引擎" },
+          { id: "col-2", label: "QPS" },
+        ],
+        rows: [{ id: "row-1", cells: { "col-1": "A", "col-2": "100" } }],
+      }),
+      createdAt: 1_200,
+      updatedAt: 1_200,
+    });
+    const timelineSib = createTimelineTaskNode({
+      id: "uuid-tl",
+      workspaceId: "ws-1",
+      parentId: "uuid-root",
+      title: "发布排期",
+      timeline: {
+        lane: "发布排期",
+        items: [
+          createTimelineTaskItem({
+            id: "item-1",
+            title: "灰度验证",
+            status: "done",
+            priority: "high",
+          }),
+        ],
+      },
+      createdAt: 1_300,
+      updatedAt: 1_300,
+    });
+
+    const initial: GraphOpsState = {
+      workspaceId: "ws-1",
+      nodes: [root, noteSib, tableSib, timelineSib],
+      edges: [],
+    };
+    const gens = makeDeterministicGenerators(260_000);
+    const ops: GraphOp[] = [
+      // 1. Creating a table with the same title as an existing note MUST NOT merge cross-kind!
+      {
+        op: "create_node",
+        tempId: "t_tbl_new",
+        parentId: "N1",
+        kind: "table",
+        title: "方案对比",
+        table: createTableData({
+          columns: [
+            { id: "c1", label: "方案" },
+            { id: "c2", label: "延迟" },
+          ],
+          rows: [{ id: "r1", cells: { c1: "Redis", c2: "1ms" } }],
+        }),
+      },
+      // 2. Creating a table matching an existing table sibling with GFM content fallback (no op.table)
+      {
+        op: "create_node",
+        parentId: "N1",
+        kind: "table",
+        title: "性能基准",
+        content: "| 引擎 | QPS |\n| --- | --- |\n| B | 500 |\n| C | 900 |",
+        keyPoints: ["不应写入 table aiMeta"],
+      },
+      // 3. Creating a timeline_task matching an existing timeline_task sibling appends non-dup items & updates summary
+      {
+        op: "create_node",
+        parentId: "N1",
+        kind: "timeline_task",
+        title: "发布排期",
+        timelineItems: [
+          { title: "灰度验证", status: "todo" }, // duplicate title -> skipped
+          { title: "全量上线", status: "doing", priority: "high" },
+        ],
+        keyPoints: ["不应写入 timeline aiMeta"],
+      },
+    ];
+
+    const res = executeGraphOps(initial, ops, {
+      ...gens,
+      aliasToRealId: { N1: "uuid-root", N2: "uuid-note", N3: "uuid-table", N4: "uuid-tl" },
+    });
+
+    expect(res.summary.createdNodes).toBe(1);
+    expect(res.summary.updatedNodes).toBe(2);
+
+    // Note sibling untouched, brand new table node created with title "方案对比"
+    const sameTitleNodes = res.state.nodes.filter(
+      (n) => n.deletedAt === null && n.title === "方案对比",
+    );
+    expect(sameTitleNodes).toHaveLength(2);
+    expect(sameTitleNodes.map((n) => n.kind).sort()).toEqual(["note", "table"]);
+
+    // Table sibling updated via GFM fallback without writing aiMeta.keyPoints
+    const mergedTable = res.state.nodes.find((n) => n.id === "uuid-table");
+    expect(mergedTable?.kind).toBe("table");
+    if (mergedTable?.kind === "table") {
+      expect(mergedTable.table.rows).toHaveLength(2);
+      expect(mergedTable.table.rows[1]?.cells["col-2"]).toBe("900");
+      expect(mergedTable.aiMeta?.keyPoints).toBeUndefined();
+    }
+
+    // Timeline sibling appended non-duplicate item & recomputed summary without writing aiMeta.keyPoints
+    const mergedTl = res.state.nodes.find((n) => n.id === "uuid-tl");
+    expect(mergedTl?.kind).toBe("timeline_task");
+    if (mergedTl?.kind === "timeline_task") {
+      expect(mergedTl.timeline.items.map((i) => i.title)).toEqual(["灰度验证", "全量上线"]);
+      expect(mergedTl.summary).toContain("2 项任务");
+      expect(mergedTl.summary).toContain("1 进行中");
+      expect(mergedTl.aiMeta?.keyPoints).toBeUndefined();
+    }
+  });
+
+  it("[v0.7-M1 R2 P1-5 & P2-3 & P2-6] resolves L1 tree outline aliases, whitespace-collapsed unique titles, real UUIDs, and preserves copy-on-write identity for untouched nodes", () => {
+    const root = createNoteNode({
+      id: "uuid-root-1",
+      workspaceId: "ws-1",
+      title: "01 | 核心架构",
+      isRoot: true,
+      createdAt: 1_000,
+      updatedAt: 1_000,
+    });
+    const mod = createNoteNode({
+      id: "uuid-mod-2",
+      workspaceId: "ws-1",
+      parentId: "uuid-root-1",
+      title: "任务\n  契约",
+      createdAt: 1_100,
+      updatedAt: 1_100,
+    });
+    const untouched = createNoteNode({
+      id: "uuid-untouched",
+      workspaceId: "ws-1",
+      parentId: "uuid-root-1",
+      title: "未改动节点",
+      createdAt: 1_200,
+      updatedAt: 1_200,
+    });
+    const untouchedEdge = createCanvasEdge({
+      id: "edge-untouched",
+      workspaceId: "ws-1",
+      sourceNodeId: "uuid-root-1",
+      targetNodeId: "uuid-untouched",
+      kind: "branch",
+      createdAt: 1_200,
+      updatedAt: 1_200,
+    });
+
+    const state: GraphOpsState = {
+      workspaceId: "ws-1",
+      nodes: [root, mod, untouched],
+      edges: [untouchedEdge],
+    };
+    const aliasToRealId = { N1: "uuid-root-1", N2: "uuid-mod-2", N3: "uuid-untouched" };
+    const gens = makeDeterministicGenerators(270_000);
+
+    const outlineMangledForms = [
+      "[N2|d1|ch:0|LEAF|body:0c] 01 | 任务契约",
+      "[N2] 任务契约",
+      "N2: 任务契约",
+      "N2 任务契约",
+      "- [N2]",
+      "* [N2|note] 任务契约",
+      "【N2】",
+      "uuid-mod-2", // exact real UUID preserved
+      "任务 契约", // whitespace-collapsed unique title match against "任务\n  契约"
+    ];
+
+    const ops: GraphOp[] = [
+      ...outlineMangledForms.map((parentId, idx) => ({
+        op: "create_node" as const,
+        tempId: `c${idx}`,
+        parentId,
+        title: `子项 ${idx + 1}`,
+      })),
+      // Real title containing `|` resolves cleanly via unique title fallback!
+      {
+        op: "create_node",
+        parentId: "01 | 核心架构",
+        title: "挂在含竖线标题节点下",
+      },
+    ];
+
+    const res = executeGraphOps(state, ops, { ...gens, aliasToRealId });
+    expect(res.summary.createdNodes).toBe(outlineMangledForms.length + 1);
+    expect(res.summary.skippedOps).toBe(0);
+    for (let idx = 0; idx < outlineMangledForms.length; idx += 1) {
+      const child = res.state.nodes.find((n) => n.title === `子项 ${idx + 1}`);
+      expect(child?.parentId).toBe("uuid-mod-2");
+    }
+    expect(res.state.nodes.find((n) => n.title === "挂在含竖线标题节点下")?.parentId).toBe(
+      "uuid-root-1",
+    );
+
+    // Copy-on-write verification: untouched nodes & edges keep exact reference identity!
+    expect(res.state.nodes.find((n) => n.id === "uuid-untouched")).toBe(untouched);
+    expect(res.state.edges.find((e) => e.id === "edge-untouched")).toBe(untouchedEdge);
   });
 });

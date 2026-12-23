@@ -58,6 +58,7 @@ export {
   sanitizeAiTableData,
   validateAndNormalizeGraphOp,
 } from "./brainstormStream.js";
+export { escapePromptControlTags } from "./promptTags.js";
 export {
   createStructuredOutputParser,
   DEFAULT_FALLBACK_KEY_POINTS,
@@ -73,3 +74,14 @@ export {
   type StructuredOutputSnapshot,
   type StructuredParserPhase,
 } from "./structuredOutput.js";
+export {
+  type CompressBrainstormHistoryOptions,
+  type CompressedBrainstormHistory,
+  compressBrainstormHistory,
+  DEFAULT_WORKING_MEMORY_COMPRESS_THRESHOLD_CHARS,
+  DEFAULT_WORKING_MEMORY_COMPRESS_THRESHOLD_TURNS,
+  DEFAULT_WORKING_MEMORY_KEEP_RECENT_TURNS,
+  DEFAULT_WORKING_MEMORY_MAX_CHARS,
+  escapeWorkingMemoryXmlTags,
+  type WorkingMemoryHistoryTurn,
+} from "./workingMemory.js";
