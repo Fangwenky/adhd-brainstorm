@@ -9,7 +9,12 @@ import {
   worldToScreen,
   zoomAtPoint,
 } from "./camera.js";
-import { classifyPointerGesture, classifySafariGesture, classifyWheelGesture } from "./gestures.js";
+import {
+  classifyPointerGesture,
+  classifySafariGesture,
+  classifyWheelGesture,
+  shouldAllowNativeWheelScroll,
+} from "./gestures.js";
 import { clamp, sanitizeDt, sanitizeZoom } from "./math.js";
 
 describe("Camera transforms & Gesture classifier", () => {
@@ -221,5 +226,83 @@ describe("Camera transforms & Gesture classifier", () => {
     expect(atlasNodeHitRadius(10, 4)).toBeCloseTo(10 * Math.sqrt(4) + 6, 6);
     expect(atlasNodeHitRadius(10, 0.25)).toBe(14);
     expect(atlasNodeHitRadius(16, 0.64)).toBeCloseTo(16 * Math.sqrt(0.64) + 6, 6);
+  });
+
+  it("[v0.6.1 R2 P1-3] debounces horizontal-dominant non-pinch trackpad swipes as noop and allows horizontal native scroll inside wide card tables/code blocks", () => {
+    // Non-pinch horizontal swipe (|deltaX| > |deltaY| * 1.5) -> noop
+    expect(
+      classifyWheelGesture({
+        deltaX: 30,
+        deltaY: 10,
+        ctrlKey: false,
+        metaKey: false,
+      }),
+    ).toEqual({ kind: "noop" });
+    expect(
+      classifyWheelGesture({
+        deltaX: -48,
+        deltaY: -12,
+        ctrlKey: false,
+        metaKey: false,
+      }),
+    ).toEqual({ kind: "noop" });
+
+    // Vertical-dominant wheel with minor horizontal noise STILL zooms cleanly
+    const mostlyVertical = classifyWheelGesture({
+      deltaX: 12,
+      deltaY: -100,
+      ctrlKey: false,
+      metaKey: false,
+    });
+    expect(mostlyVertical.kind).toBe("pinch_zoom");
+
+    // Pinch (ctrlKey / metaKey) with horizontal delta STILL zooms
+    const pinchWithX = classifyWheelGesture({
+      deltaX: 40,
+      deltaY: -10,
+      ctrlKey: true,
+      metaKey: false,
+    });
+    expect(pinchWithX.kind).toBe("pinch_zoom");
+
+    // Horizontally scrollable .md__table-wrap inside a .card allows deltaX and shiftKey+deltaY
+    const card = document.createElement("article");
+    card.className = "card";
+    const mdTableWrap = document.createElement("div");
+    mdTableWrap.className = "md__table-wrap";
+    const td = document.createElement("td");
+    mdTableWrap.appendChild(td);
+    card.appendChild(mdTableWrap);
+    document.body.appendChild(card);
+
+    Object.defineProperty(mdTableWrap, "scrollHeight", { value: 100, configurable: true });
+    Object.defineProperty(mdTableWrap, "clientHeight", { value: 100, configurable: true });
+    Object.defineProperty(mdTableWrap, "scrollWidth", { value: 640, configurable: true });
+    Object.defineProperty(mdTableWrap, "clientWidth", { value: 260, configurable: true });
+
+    // Pure vertical scroll over horizontally-only scrollable table -> still zooms canvas
+    expect(shouldAllowNativeWheelScroll(td, { deltaX: 0, deltaY: -100, shiftKey: false })).toBe(
+      false,
+    );
+    // Horizontal wheel (deltaX) -> passes through to native horizontal scroll
+    expect(shouldAllowNativeWheelScroll(td, { deltaX: 40, deltaY: 0, shiftKey: false })).toBe(true);
+    // Shift + vertical wheel -> passes through to native horizontal scroll
+    expect(shouldAllowNativeWheelScroll(td, { deltaX: 0, deltaY: 80, shiftKey: true })).toBe(true);
+
+    // Custom overflow-x: auto container inside card also passes through
+    const customBox = document.createElement("div");
+    customBox.style.overflowX = "auto";
+    const customChild = document.createElement("span");
+    customBox.appendChild(customChild);
+    card.appendChild(customBox);
+    Object.defineProperty(customBox, "scrollHeight", { value: 80, configurable: true });
+    Object.defineProperty(customBox, "clientHeight", { value: 80, configurable: true });
+    Object.defineProperty(customBox, "scrollWidth", { value: 520, configurable: true });
+    Object.defineProperty(customBox, "clientWidth", { value: 220, configurable: true });
+    expect(
+      shouldAllowNativeWheelScroll(customChild, { deltaX: -24, deltaY: 0, shiftKey: false }),
+    ).toBe(true);
+
+    card.remove();
   });
 });

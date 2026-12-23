@@ -65,7 +65,8 @@ export function normalizeWheelDeltaY(
  * Classifies trackpad/mouse wheel input (v0.6.1 unified desktop zoom):
  * - ALL canvas wheel events (plain mouse wheel, trackpad scroll, or Ctrl/Meta pinch) smoothly zoom
  *   centered on the mouse cursor position; panning uses canvas drag (left/middle/Space+drag).
- * - Pure horizontal noise / zero vertical delta (`|normalizedDeltaY| < 0.01`) is ignored cleanly.
+ * - Pure horizontal noise / zero vertical delta (`|normalizedDeltaY| < 0.01`) and horizontal-dominant
+ *   non-pinch trackpad swipes (`|deltaX| > |normalizedDeltaY| * 1.5`) return `{ kind: "noop" }`.
  */
 export function classifyWheelGesture(
   input: WheelGestureInput,
@@ -77,6 +78,17 @@ export function classifyWheelGesture(
   }
 
   const isPinch = Boolean(input.ctrlKey || input.metaKey);
+  const rawDeltaX = Number.isFinite(input.deltaX) ? input.deltaX : 0;
+  const normalizedDeltaX =
+    input.deltaMode === 1
+      ? rawDeltaX * WHEEL_DELTA_LINE_PX
+      : input.deltaMode === 2
+        ? rawDeltaX * WHEEL_DELTA_PAGE_PX
+        : rawDeltaX;
+  if (!isPinch && Math.abs(normalizedDeltaX) > Math.abs(normalizedDeltaY) * 1.5) {
+    return { kind: "noop" };
+  }
+
   const sensitivity =
     zoomSensitivity ?? (isPinch ? DEFAULT_PINCH_ZOOM_SENSITIVITY : DEFAULT_WHEEL_ZOOM_SENSITIVITY);
   const maxAbsDelta = isPinch ? MAX_ABS_PINCH_DELTA_PX : MAX_ABS_WHEEL_DELTA_PX;
@@ -116,14 +128,23 @@ const EDITING_WHEEL_EXCLUSION_SELECTOR = [
 ].join(", ");
 
 const SCROLLABLE_CARD_INNER_SELECTOR =
-  ".table-card__scroll, .table-card__scroll-wrap, .md__code-pre, pre";
+  ".table-card__scroll, .table-card__scroll-wrap, .md__table-wrap, .md__code-pre, pre";
+
+export interface NativeWheelScrollEventLike {
+  readonly deltaX: number;
+  readonly deltaY: number;
+  readonly shiftKey?: boolean;
+}
 
 /**
  * Returns true when a wheel event originates inside a UI panel/modal/overlay, an editing card/input,
- * or a vertically scrollable inner card container so native scrolling runs untouched and NEVER
- * zooms the spatial canvas.
+ * or a vertically/horizontally scrollable inner card container so native scrolling runs untouched
+ * and NEVER zooms the spatial canvas.
  */
-export function shouldAllowNativeWheelScroll(target: EventTarget | null): boolean {
+export function shouldAllowNativeWheelScroll(
+  target: EventTarget | null,
+  wheelEvent?: NativeWheelScrollEventLike,
+): boolean {
   if (!(target instanceof Element)) {
     return false;
   }
@@ -134,11 +155,18 @@ export function shouldAllowNativeWheelScroll(target: EventTarget | null): boolea
     return true;
   }
 
+  const wantsHorizontalScroll =
+    wheelEvent !== undefined &&
+    (Math.abs(Number.isFinite(wheelEvent.deltaX) ? wheelEvent.deltaX : 0) > 0 ||
+      (Boolean(wheelEvent.shiftKey) &&
+        Math.abs(Number.isFinite(wheelEvent.deltaY) ? wheelEvent.deltaY : 0) > 0));
+
   const cardEl = target.closest(".card");
   if (cardEl) {
     let cur: Element | null = target;
     while (cur && cur !== cardEl) {
       const canScrollY = cur.scrollHeight > cur.clientHeight + 1;
+      const canScrollX = cur.scrollWidth > cur.clientWidth + 1;
       if (canScrollY) {
         if (cur.matches(SCROLLABLE_CARD_INNER_SELECTOR)) {
           return true;
@@ -146,6 +174,17 @@ export function shouldAllowNativeWheelScroll(target: EventTarget | null): boolea
         if (typeof getComputedStyle === "function") {
           const ovY = getComputedStyle(cur).overflowY;
           if (ovY === "auto" || ovY === "scroll") {
+            return true;
+          }
+        }
+      }
+      if (canScrollX && wantsHorizontalScroll) {
+        if (cur.matches(SCROLLABLE_CARD_INNER_SELECTOR)) {
+          return true;
+        }
+        if (typeof getComputedStyle === "function") {
+          const ovX = getComputedStyle(cur).overflowX;
+          if (ovX === "auto" || ovX === "scroll") {
             return true;
           }
         }
