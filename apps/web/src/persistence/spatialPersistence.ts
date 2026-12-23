@@ -618,6 +618,7 @@ export async function resetDemoDatasetInStorage(
       edges,
       provider_profiles: existingProfiles,
       user_settings: existingSettings,
+      chat_messages: [],
     },
     { headSeq: meta.cursor },
   );

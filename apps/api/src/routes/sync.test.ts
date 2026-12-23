@@ -2468,7 +2468,16 @@ describe("local-first incremental sync API (/api/sync/*)", () => {
         record: {
           workspace_id: "ws-chat-1",
           role: "assistant",
-          ops_json: JSON.stringify({ pad: "a".repeat(65 * 1024) }),
+          ops_json: JSON.stringify([{ pad: "a".repeat(65 * 1024) }]),
+        },
+      },
+      // ops_json must be a JSON array (not an object)
+      {
+        opId: "bad-ops-not-array",
+        record: {
+          workspace_id: "ws-chat-1",
+          role: "assistant",
+          ops_json: JSON.stringify({ op: "create_node" }),
         },
       },
       // referenced_node_ids_json > 16 KiB UTF-8
@@ -2505,6 +2514,15 @@ describe("local-first incremental sync API (/api/sync/*)", () => {
           workspace_id: "ws-chat-1",
           role: "assistant",
           applied_summary_json: "[broken",
+        },
+      },
+      // applied_summary_json must be a JSON object (not an array)
+      {
+        opId: "bad-summary-not-object",
+        record: {
+          workspace_id: "ws-chat-1",
+          role: "assistant",
+          applied_summary_json: JSON.stringify(["not-an-object"]),
         },
       },
       // plaintext secret key at top-level
@@ -2579,5 +2597,59 @@ describe("local-first incremental sync API (/api/sync/*)", () => {
     );
     expect(legacyPush.status).toBe(200);
     expect(((await legacyPush.json()) as SyncPushResponse).accepted).toHaveLength(1);
+
+    // 6. [v0.6 R2 P1-1] AI-generated chat_messages with OAuth/JWT/Token discussion table passes push!
+    const oauthTablePush = await app.request(
+      "https://worker.example/api/sync/push",
+      {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({
+          clientId: "client-v06-a",
+          ops: [
+            {
+              opId: "op-v06-oauth-table",
+              entity: "chat_messages",
+              id: "msg-oauth-table",
+              record: {
+                workspace_id: "ws-chat-1",
+                role: "assistant",
+                content: "已生成 OAuth/JWT 对比表",
+                ops_json: JSON.stringify([
+                  {
+                    op: "create_node",
+                    kind: "table",
+                    title: "OAuth & JWT Token",
+                    table: {
+                      columns: [
+                        { id: "token", label: "Token 类型" },
+                        { id: "secret", label: "密钥管理" },
+                      ],
+                      rows: [
+                        {
+                          id: "r1",
+                          cells: {
+                            token: "JWT Access Token",
+                            secret: "JWKS 公私钥轮换",
+                          },
+                        },
+                      ],
+                    },
+                  },
+                ]),
+                applied_summary_json: JSON.stringify({ createdNodes: 1 }),
+                model: "claude-sonnet-4-5",
+              },
+              updatedAt: 32_000,
+              clientRev: 1,
+              deletedAt: null,
+            },
+          ],
+        }),
+      },
+      env,
+    );
+    expect(oauthTablePush.status).toBe(200);
+    expect(((await oauthTablePush.json()) as SyncPushResponse).accepted).toHaveLength(1);
   });
 });

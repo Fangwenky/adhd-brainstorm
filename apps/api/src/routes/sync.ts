@@ -1570,7 +1570,7 @@ export function createSyncRoutes(now: () => number) {
       return c.json({ resetRequired: true, headSeq }, 410);
     }
 
-    // Single-row headSeq short-circuit: skip scanning all 6 entity tables when already caught up.
+    // Single-row headSeq short-circuit: skip scanning all 7 entity tables when already caught up.
     if (cursor === headSeq) {
       return c.json(
         {

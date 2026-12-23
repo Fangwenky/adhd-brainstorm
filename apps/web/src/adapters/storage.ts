@@ -459,13 +459,18 @@ export function sanitizeChatMessageRecord(raw: SyncChatMessageRecord): SyncChatM
       "Chat message rejected: failed schema, size-limit, or plaintext-secret verification.",
     );
   }
+  if (typeof raw.workspace_id !== "string" || raw.workspace_id.trim().length === 0) {
+    throw new StorageSecurityError(
+      "Chat message rejected: workspace_id must be a non-empty string.",
+    );
+  }
   const role = raw.role;
   if (!isChatMessageRole(role)) {
     throw new StorageSecurityError("Chat message rejected: role must be 'user' or 'assistant'.");
   }
   return {
     id: String(raw.id),
-    workspace_id: String(raw.workspace_id),
+    workspace_id: raw.workspace_id,
     role,
     content: typeof raw.content === "string" ? raw.content : "",
     ops_json: typeof raw.ops_json === "string" ? raw.ops_json : null,

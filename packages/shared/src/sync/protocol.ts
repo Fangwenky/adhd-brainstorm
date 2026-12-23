@@ -528,18 +528,22 @@ function exceedsUserSettingsJsonByteCap(serialized: string): boolean {
   return exceedsUtf8ByteCap(serialized, USER_SETTINGS_BOUNDS.maxJsonBytes);
 }
 
-function hasForbiddenObjectKeysDeep(value: unknown, depth = 0): boolean {
-  if (depth > 8 || value === null || value === undefined || typeof value !== "object") {
+function hasForbiddenObjectKeysDeep(value: unknown, depth = 0, maxDepth = 8): boolean {
+  if (value === null || value === undefined || typeof value !== "object") {
     return false;
   }
+  // Fail-closed: reject overly deeply nested unauditable payloads.
+  if (depth > maxDepth) {
+    return true;
+  }
   if (Array.isArray(value)) {
-    return value.some((item) => hasForbiddenObjectKeysDeep(item, depth + 1));
+    return value.some((item) => hasForbiddenObjectKeysDeep(item, depth + 1, maxDepth));
   }
   for (const [key, fieldValue] of Object.entries(value as Record<string, unknown>)) {
     if (FORBIDDEN_OBJECT_KEYS.has(key)) {
       return true;
     }
-    if (hasForbiddenObjectKeysDeep(fieldValue, depth + 1)) {
+    if (hasForbiddenObjectKeysDeep(fieldValue, depth + 1, maxDepth)) {
       return true;
     }
   }
@@ -610,6 +614,9 @@ export function isValidChatMessageSyncPayload(record: unknown, isTombstone = fal
     } catch {
       return false;
     }
+    if (!Array.isArray(parsedOps)) {
+      return false;
+    }
     if (hasForbiddenObjectKeysDeep(parsedOps)) {
       return false;
     }
@@ -665,6 +672,9 @@ export function isValidChatMessageSyncPayload(record: unknown, isTombstone = fal
     try {
       parsedSummary = JSON.parse(rawAppliedSummary);
     } catch {
+      return false;
+    }
+    if (!isPlainRecord(parsedSummary)) {
       return false;
     }
     if (hasForbiddenObjectKeysDeep(parsedSummary)) {
