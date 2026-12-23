@@ -78,6 +78,7 @@ export interface NoteCardProps {
   readonly panelOpen?: boolean;
   readonly flashing?: boolean;
   readonly pulsing?: boolean;
+  readonly growing?: boolean;
   readonly dragging: boolean;
   readonly emptyHintSeq?: number;
   readonly demoHintVisible?: boolean;
@@ -119,6 +120,7 @@ export const NoteCard = memo(function NoteCard({
   panelOpen = false,
   flashing = false,
   pulsing = false,
+  growing = false,
   dragging,
   emptyHintSeq = 0,
   demoHintVisible = false,
@@ -473,6 +475,7 @@ export const NoteCard = memo(function NoteCard({
         isError ? "is-error" : "",
         flashing ? "is-flashing" : "",
         pulsing ? "is-pulsing" : "",
+        growing ? "is-growing" : "",
         dragging ? "is-dragging" : "",
       ]
         .filter(Boolean)

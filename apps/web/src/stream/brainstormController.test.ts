@@ -1441,4 +1441,233 @@ describe("BrainstormController — concurrency, isolation, persistence & atomic 
     const followUpRes2 = await followUpBox2.current.done;
     expect(followUpRes2.status).toBe("completed");
   });
+
+  it("[PR29 R2 P1-11] undoTurn skips flipping applied_summary_json.undone when 0 changes applied (all entities externally modified)", async () => {
+    const storage = new MemoryStorage();
+    let tick = 80_000;
+    const nextNow = () => {
+      tick += 10;
+      return tick;
+    };
+
+    const workspaces = new Map<string, WorkspaceGraphData>([
+      ["ws-zero-undo", { nodes: [], edges: [] }],
+    ]);
+    const adapter = makeScriptedAdapter([
+      `${BRAINSTORM_CHAT_MARKER}\n已创建一个节点。\n${BRAINSTORM_OPS_MARKER}\n`,
+      `${JSON.stringify({ op: "create_node", tempId: "t1", title: "AI 唯一节点", isRoot: true })}\n`,
+      `${BRAINSTORM_END_OPS_MARKER}\n`,
+    ]);
+
+    const controller = new BrainstormController({
+      storage,
+      adapters: new Map([["openai_compat", adapter]]),
+      getWorkspaceGraph: (wsId) => workspaces.get(wsId),
+      applyWorkspaceGraph: (wsId, next) => {
+        workspaces.set(wsId, { nodes: [...next.nodes], edges: [...next.edges] });
+      },
+      now: nextNow,
+    });
+
+    const turnRes = await controller.startTurn({
+      workspaceId: "ws-zero-undo",
+      userMessage: "创建一个节点",
+      profile: makeProfile(),
+    }).done;
+    expect(turnRes.status).toBe("completed");
+    expect(controller.getUndoStack("ws-zero-undo")).toHaveLength(1);
+
+    // User externally modifies the sole created node
+    const cur = workspaces.get("ws-zero-undo");
+    if (!cur) throw new Error("Missing workspace");
+    tick += 500;
+    workspaces.set("ws-zero-undo", {
+      nodes: cur.nodes.map((n) => ({ ...n, title: "用户手动修改后的标题", updatedAt: tick })),
+      edges: cur.edges,
+    });
+
+    const outcome = await controller.undoTurn("ws-zero-undo");
+    expect(outcome?.noChangesApplied).toBe(true);
+    expect(outcome?.partial).toBe(true);
+    expect(outcome?.skippedModifiedNodeIds).toHaveLength(1);
+
+    // applied_summary_json.undone MUST NOT be flipped to true, redoStack stays empty,
+    // and R3 P1-4 removes the permanently un-undoable entry from undoStack so earlier turns are not deadlocked!
+    const chatRec = await storage.getEntity("chat_messages", turnRes.assistantMessage.id);
+    const parsedSummary = JSON.parse(chatRec?.applied_summary_json ?? "{}") as { undone?: boolean };
+    expect(parsedSummary.undone).not.toBe(true);
+    expect(controller.getUndoStack("ws-zero-undo")).toHaveLength(0);
+    expect(controller.getRedoStack("ws-zero-undo")).toHaveLength(0);
+  });
+
+  it("[PR29 R3 P1-4] undoTurn unblocks earlier untouched Turn 1 when top Turn 2 is 100% manually modified, and redoTurn mirrors noChangesApplied=true", async () => {
+    const storage = new MemoryStorage();
+    let tick = 90_000;
+    const nextNow = () => {
+      tick += 10;
+      return tick;
+    };
+
+    const existingNode = createNoteNode({
+      id: "n-existing",
+      workspaceId: "ws-r3-p14",
+      title: "初始已有节点",
+      content: "原始内容",
+      x: 100,
+      y: 100,
+      isRoot: true,
+      createdAt: 80_000,
+      updatedAt: 80_000,
+    });
+    const workspaces = new Map<string, WorkspaceGraphData>([
+      ["ws-r3-p14", { nodes: [existingNode], edges: [] }],
+    ]);
+
+    let callSeq = 0;
+    const multiTurnAdapter: ModelAdapter = {
+      kind: "openai_compat",
+      requiresDesktop: false,
+      async *stream() {
+        callSeq += 1;
+        if (callSeq === 1) {
+          // Turn 1: update existing node (so redo can later hit 100% externally modified!)
+          yield {
+            type: "delta",
+            text:
+              `${BRAINSTORM_CHAT_MARKER}\n第一轮更新了已有节点。\n${BRAINSTORM_OPS_MARKER}\n` +
+              `${JSON.stringify({ op: "update_node", nodeId: "N1", title: "第一轮更新标题" })}\n` +
+              `${BRAINSTORM_END_OPS_MARKER}\n`,
+          };
+        } else {
+          // Turn 2: create a brand-new standalone node
+          yield {
+            type: "delta",
+            text:
+              `${BRAINSTORM_CHAT_MARKER}\n第二轮新建了一个节点。\n${BRAINSTORM_OPS_MARKER}\n` +
+              `${JSON.stringify({ op: "create_node", tempId: "t2", title: "第二轮节点" })}\n` +
+              `${BRAINSTORM_END_OPS_MARKER}\n`,
+          };
+        }
+        yield { type: "done", finishReason: "stop" };
+      },
+    };
+
+    const controller = new BrainstormController({
+      storage,
+      adapters: new Map([["openai_compat", multiTurnAdapter]]),
+      getWorkspaceGraph: (wsId) => workspaces.get(wsId),
+      applyWorkspaceGraph: (wsId, next) => {
+        workspaces.set(wsId, { nodes: [...next.nodes], edges: [...next.edges] });
+      },
+      now: nextNow,
+    });
+
+    // Turn 1 updates n-existing; Turn 2 creates a new node
+    const turn1 = await controller.startTurn({
+      workspaceId: "ws-r3-p14",
+      userMessage: "更新初始节点",
+      profile: makeProfile(),
+    }).done;
+    expect(turn1.status).toBe("completed");
+
+    const turn2 = await controller.startTurn({
+      workspaceId: "ws-r3-p14",
+      userMessage: "新建第二轮节点",
+      profile: makeProfile(),
+    }).done;
+    expect(turn2.status).toBe("completed");
+    expect(controller.getUndoStack("ws-r3-p14")).toHaveLength(2);
+
+    // User externally modifies Turn 2's sole created node (100% externally modified)
+    const turn2NodeId = turn2.undoEntry?.createdNodeIds[0];
+    expect(turn2NodeId).toBeTruthy();
+    const curAfterT2 = workspaces.get("ws-r3-p14");
+    if (!curAfterT2) throw new Error("Missing workspace");
+    tick += 500;
+    workspaces.set("ws-r3-p14", {
+      nodes: curAfterT2.nodes.map((n) =>
+        n.id === turn2NodeId ? { ...n, title: "用户手动修改了第二轮节点", updatedAt: tick } : n,
+      ),
+      edges: curAfterT2.edges,
+    });
+
+    // 1st undoTurn hits Turn 2 -> 0 changes applied, Turn 2 keeps undone=false AND is removed from undoStack!
+    const undoTurn2 = await controller.undoTurn("ws-r3-p14");
+    expect(undoTurn2?.turnId).toBe(turn2.turnId);
+    expect(undoTurn2?.noChangesApplied).toBe(true);
+    const turn2Chat = await storage.getEntity("chat_messages", turn2.assistantMessage.id);
+    expect(
+      (JSON.parse(turn2Chat?.applied_summary_json ?? "{}") as { undone?: boolean }).undone,
+    ).not.toBe(true);
+    expect(controller.getUndoStack("ws-r3-p14")).toHaveLength(1);
+    expect(controller.getUndoStack("ws-r3-p14")[0]?.turnId).toBe(turn1.turnId);
+
+    // 2nd undoTurn is now UNBLOCKED and cleanly undoes Turn 1!
+    const undoTurn1 = await controller.undoTurn("ws-r3-p14");
+    expect(undoTurn1?.turnId).toBe(turn1.turnId);
+    expect(undoTurn1?.noChangesApplied).toBeUndefined();
+    const nodeAfterUndoT1 = workspaces.get("ws-r3-p14")?.nodes.find((n) => n.id === "n-existing");
+    expect(nodeAfterUndoT1?.title).toBe("初始已有节点");
+    expect(controller.getUndoStack("ws-r3-p14")).toHaveLength(0);
+    expect(controller.getRedoStack("ws-r3-p14")).toHaveLength(1);
+    const turn1ChatAfterUndo = await storage.getEntity("chat_messages", turn1.assistantMessage.id);
+    expect(
+      (JSON.parse(turn1ChatAfterUndo?.applied_summary_json ?? "{}") as { undone?: boolean }).undone,
+    ).toBe(true);
+
+    // Now user externally modifies n-existing before attempting redoTurn on Turn 1!
+    const curAfterUndoT1 = workspaces.get("ws-r3-p14");
+    if (!curAfterUndoT1) throw new Error("Missing workspace");
+    tick += 500;
+    workspaces.set("ws-r3-p14", {
+      nodes: curAfterUndoT1.nodes.map((n) =>
+        n.id === "n-existing" ? { ...n, title: "用户撤回后又手动改过", updatedAt: tick } : n,
+      ),
+      edges: curAfterUndoT1.edges,
+    });
+
+    // redoTurn MUST return noChangesApplied=true without flipping undone to false or moving entry to undoStack!
+    const redoTurn1 = await controller.redoTurn("ws-r3-p14");
+    expect(redoTurn1?.turnId).toBe(turn1.turnId);
+    expect(redoTurn1?.noChangesApplied).toBe(true);
+    expect(redoTurn1?.partial).toBe(true);
+    expect(redoTurn1?.skippedModifiedNodeIds).toContain("n-existing");
+    const turn1ChatAfterFailedRedo = await storage.getEntity(
+      "chat_messages",
+      turn1.assistantMessage.id,
+    );
+    expect(
+      (JSON.parse(turn1ChatAfterFailedRedo?.applied_summary_json ?? "{}") as { undone?: boolean })
+        .undone,
+    ).toBe(true);
+    expect(controller.getUndoStack("ws-r3-p14")).toHaveLength(0);
+    expect(controller.getRedoStack("ws-r3-p14")).toHaveLength(1);
+  });
+
+  it("[PR29 R3 P2-4] startTurn honors minCreatedAt floor so messages right after New Chat stay >= latestCutoff", async () => {
+    const storage = new MemoryStorage();
+    const fixedNow = () => 10_000;
+    const workspaces = new Map<string, WorkspaceGraphData>([
+      ["ws-min-ts", { nodes: [], edges: [] }],
+    ]);
+    const adapter = makeScriptedAdapter([`${BRAINSTORM_CHAT_MARKER}\n收到。`]);
+    const controller = new BrainstormController({
+      storage,
+      adapters: new Map([["openai_compat", adapter]]),
+      getWorkspaceGraph: (wsId) => workspaces.get(wsId),
+      applyWorkspaceGraph: (wsId, next) => {
+        workspaces.set(wsId, { nodes: [...next.nodes], edges: [...next.edges] });
+      },
+      now: fixedNow,
+    });
+
+    const res = await controller.startTurn({
+      workspaceId: "ws-min-ts",
+      userMessage: "紧接新对话的消息",
+      profile: makeProfile(),
+      minCreatedAt: 10_500,
+    }).done;
+    expect(res.userMessage.createdAt).toBe(10_500);
+    expect(res.assistantMessage.createdAt).toBeGreaterThanOrEqual(10_501);
+  });
 });

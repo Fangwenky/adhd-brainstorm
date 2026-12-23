@@ -4,6 +4,7 @@ export const BACK_NAV_GUARD_KEY = "__abGuard" as const;
 
 export interface BackNavLayerState {
   /** Tier 1: Top overlays */
+  readonly chatMentionOpen?: boolean;
   readonly mobileActionSheetOpen?: boolean;
   readonly settingsOpen: boolean;
   readonly searchOpen: boolean;
@@ -29,6 +30,7 @@ export interface BackNavLayerState {
 }
 
 export type BackNavAction =
+  | "close_chat_mention"
   | "close_mobile_action_sheet"
   | "close_settings"
   | "close_search"
@@ -49,6 +51,7 @@ export type BackNavAction =
   | "exit_workspace";
 
 export interface BackNavHandlers {
+  readonly onCloseChatMention?: () => void;
   readonly onCloseMobileActionSheet?: () => void;
   readonly onCloseSettings: () => void;
   readonly onCloseSearch: () => void;
@@ -88,6 +91,7 @@ export function isBackNavGuardState(state: unknown): boolean {
  */
 export function countActiveBackLayers(state: BackNavLayerState): number {
   let count = 0;
+  if (state.chatMentionOpen) count += 1;
   if (state.mobileActionSheetOpen) count += 1;
   if (state.settingsOpen) count += 1;
   if (state.searchOpen) count += 1;
@@ -111,7 +115,7 @@ export function countActiveBackLayers(state: BackNavLayerState): number {
 
 /**
  * Exact 6-tier LIFO priority resolver for Android hardware/gesture back button (Designer §6.3):
- * 1. Top overlays: MobileActionSheet (z65) / SettingsModal (z60) / SearchBar (z55) / SyncPopover (z55) / AuthGateModal dialog / DockMenu
+ * 1. Top overlays: MobileActionSheet (z65) / SettingsModal (z60) / SearchBar (z55) / SyncPopover (z55) / AuthGateModal dialog / ChatMention (z45) / DockMenu
  * 2. Transient modes: connectingFromNodeId / longPressActionTarget / activeSelection / selected touch edge
  * 3. Active editing: atlasEditSheet / detailEditing / canvasEditingNodeId / editingAtlasSummaryId / draftWorkspace
  * 4. Panels / sidebars: LeftGroupSidebar (z48) before UnifiedRightPanel (z40)
@@ -124,6 +128,7 @@ export function resolveTopBackLayer(state: BackNavLayerState): BackNavAction | n
   if (state.searchOpen) return "close_search";
   if (state.syncPopoverOpen) return "close_sync_popover";
   if (state.authGateDialogOpen) return "close_auth_gate";
+  if (state.chatMentionOpen) return "close_chat_mention";
   if (state.dockMenuOpen) return "close_dock_menu";
 
   if (state.connectingActive) return "cancel_connect";
@@ -153,6 +158,8 @@ export function simulateCloseTopLayer(
   action: BackNavAction,
 ): BackNavLayerState {
   switch (action) {
+    case "close_chat_mention":
+      return { ...state, chatMentionOpen: false };
     case "close_mobile_action_sheet":
       return { ...state, mobileActionSheetOpen: false };
     case "close_settings":
@@ -186,11 +193,17 @@ export function simulateCloseTopLayer(
     case "close_left_sidebar":
       return { ...state, leftSidebarOpen: false };
     case "close_right_panel":
-      return { ...state, rightPanelOpen: false, detailEditingActive: false };
+      return {
+        ...state,
+        rightPanelOpen: false,
+        detailEditingActive: false,
+        chatMentionOpen: false,
+      };
     case "exit_workspace":
       return {
         ...state,
         inWorkspace: false,
+        chatMentionOpen: false,
         dockMenuOpen: false,
         syncPopoverOpen: false,
         rightPanelOpen: false,
@@ -236,6 +249,9 @@ function pushGuardSentinel(): void {
 
 function dispatchBackAction(action: BackNavAction, handlers: BackNavHandlers): void {
   switch (action) {
+    case "close_chat_mention":
+      handlers.onCloseChatMention?.();
+      return;
     case "close_settings":
       handlers.onCloseSettings();
       return;

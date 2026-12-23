@@ -38,6 +38,7 @@ export interface TableCardProps {
   readonly readingOpen?: boolean;
   readonly flashing?: boolean;
   readonly pulsing?: boolean;
+  readonly growing?: boolean;
   readonly dragging: boolean;
   readonly streaming?: boolean;
   readonly aiError?: string | null;
@@ -108,6 +109,7 @@ export const TableCard = memo(function TableCard({
   readingOpen = false,
   flashing = false,
   pulsing = false,
+  growing = false,
   dragging,
   streaming = false,
   aiError = null,
@@ -587,6 +589,7 @@ export const TableCard = memo(function TableCard({
         readingOpen ? "is-reading" : "",
         flashing ? "is-flashing" : "",
         pulsing ? "is-pulsing" : "",
+        growing ? "is-growing" : "",
         dragging ? "is-dragging" : "",
         streaming ? "is-streaming" : "",
         menuOpen ? "has-menu-open" : "",

@@ -133,6 +133,30 @@
   --sheet-tabs-h: 40px;
   --topbar-h: 48px;
   --drawer-left-w: min(84vw, 320px);
+
+  /* v0.6-M3 Brainstorm chat, receipts, growth pulse, camera follow & mobile compact tokens */
+  --chat-msg-gap: 16px;
+  --chat-user-max: 84%;
+  --chat-ai-max: 92%;
+  --chat-bubble-radius: 14px 14px 4px 14px;
+  --chat-input-min-h: 48px;
+  --chat-input-max-lines: 8;
+  --mention-radius: 6px;
+  --receipt-radius: 10px;
+  --receipt-max-rows: 5;
+  --grow-in: 220ms;
+  --grow-pulse: 600ms;
+  --grow-stagger: 120ms;
+  --grow-round-max: 1200ms;
+  --edge-draw: 240ms;
+  --flash: 400ms;
+  --follow-idle-ms: 8000;
+  --follow-min-zoom: 0.6;
+  --safe-margin: 48px;
+  --tree-gap-x: 64px;
+  --tree-gap-y: 24px;
+  --group-gap: 96px;
+  --m-chat-compact-max: 45%;
 }
 
 [data-theme="paper"] {
@@ -199,6 +223,9 @@
   --input-err: inset 0 0 0 1.5px var(--ink-1);
   --pulse-ring-start: rgba(var(--ink-rgb), 0.55);
   --pulse-ring-end: rgba(var(--ink-rgb), 0);
+  --grow-halo-start: rgba(var(--ink-rgb), 0.1);
+  --grow-halo-end: rgba(var(--ink-rgb), 0);
+  --chat-receipt-bg: rgba(var(--ink-rgb), 0.025);
   --scrim-backdrop: rgba(var(--ink-rgb), 0.1);
   --scrim: rgba(var(--ink-rgb), 0.24);
   --scrollbar-thumb: var(--line-4);
