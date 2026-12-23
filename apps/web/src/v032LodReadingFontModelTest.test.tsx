@@ -242,10 +242,12 @@ describe("ADHD-Brainstorm v0.3.2 — Ghost-Free LOD, ReadingPanel, 4-Step Font S
       ).toBe("A");
     });
     fireEvent.keyDown(window, { key: " " });
+    fireEvent.keyUp(window, { key: " " });
     await waitFor(() => {
       expect(document.querySelector('[data-unified-panel="true"]')).toBeNull();
     });
     fireEvent.keyDown(window, { key: " " });
+    fireEvent.keyUp(window, { key: " " });
     await waitFor(() => {
       expect(
         document

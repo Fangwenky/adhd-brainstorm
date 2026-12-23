@@ -66,7 +66,7 @@ describe("demoBrainstormEngine — zero-key multi-turn pipeline integration", ()
       },
     });
 
-    // Turn 1: Empty canvas -> root + 3 branch nodes + labeled cross_link ("依赖")
+    // Turn 1: Empty canvas -> 3-level mind map (1 root + 3 L1 + 4 L2) + 2 labeled cross_links
     const turn1 = await controller.startTurn({
       workspaceId: "ws-demo",
       userMessage: "分布式缓存架构设计",
@@ -77,19 +77,26 @@ describe("demoBrainstormEngine — zero-key multi-turn pipeline integration", ()
     expect(turn1.model).toBe(DEMO_BRAINSTORM_MODEL_ID);
     expect(turn1.chatText.length).toBeGreaterThan(0);
     expect(turn1.chatText.length).toBeLessThanOrEqual(80);
-    expect(turn1.summary.createdNodes).toBe(4);
-    expect(turn1.summary.createdEdges).toBe(4); // 3 branch + 1 cross_link
+    expect(turn1.summary.createdNodes).toBe(8);
+    expect(turn1.summary.createdEdges).toBe(9); // 7 branch + 2 cross_links
     expect(syncPushSpy).toHaveBeenCalledTimes(1);
 
     const afterTurn1 = workspaces.get("ws-demo");
     expect(afterTurn1).toBeDefined();
     const activeNodes1 = afterTurn1?.nodes.filter((n) => n.deletedAt === null) ?? [];
     const activeEdges1 = afterTurn1?.edges.filter((e) => e.deletedAt === null) ?? [];
-    expect(activeNodes1).toHaveLength(4);
-    expect(activeNodes1.filter((n) => n.isRoot)).toHaveLength(1);
+    expect(activeNodes1).toHaveLength(8);
+    const rootNodes1 = activeNodes1.filter((n) => n.isRoot);
+    expect(rootNodes1).toHaveLength(1);
+    const rootId1 = rootNodes1[0]?.id;
+    const l1Nodes1 = activeNodes1.filter((n) => n.parentId === rootId1);
+    const l1IdSet = new Set(l1Nodes1.map((n) => n.id));
+    const l2Nodes1 = activeNodes1.filter((n) => n.parentId !== null && l1IdSet.has(n.parentId));
+    expect(l1Nodes1).toHaveLength(3);
+    expect(l2Nodes1).toHaveLength(4);
     const crossLinks1 = activeEdges1.filter((e) => e.kind === "cross_link");
-    expect(crossLinks1).toHaveLength(1);
-    expect(crossLinks1[0]?.label).toBe("依赖");
+    expect(crossLinks1).toHaveLength(2);
+    expect(crossLinks1.map((e) => e.label)).toEqual(["依赖", "制约"]);
     assertZeroOverlap(activeNodes1);
 
     // Turn 2: Contextual follow-up reading N1..N4 aliases -> updates node, adds refined note + comparison table + labeled cross_link ("对比")
@@ -121,7 +128,7 @@ describe("demoBrainstormEngine — zero-key multi-turn pipeline integration", ()
     // Full atomic Undo T2 -> Undo T1 -> Redo T1 -> Redo T2 closure
     const undo2 = await controller.undoTurn("ws-demo");
     expect(undo2).not.toBeNull();
-    expect(workspaces.get("ws-demo")?.nodes.filter((n) => n.deletedAt === null)).toHaveLength(4);
+    expect(workspaces.get("ws-demo")?.nodes.filter((n) => n.deletedAt === null)).toHaveLength(8);
 
     const undo1 = await controller.undoTurn("ws-demo");
     expect(undo1).not.toBeNull();
@@ -132,7 +139,7 @@ describe("demoBrainstormEngine — zero-key multi-turn pipeline integration", ()
     expect(redo1).not.toBeNull();
     const afterRedo1Nodes =
       workspaces.get("ws-demo")?.nodes.filter((n) => n.deletedAt === null) ?? [];
-    expect(afterRedo1Nodes).toHaveLength(4);
+    expect(afterRedo1Nodes).toHaveLength(8);
     assertZeroOverlap(afterRedo1Nodes);
 
     const redo2 = await controller.redoTurn("ws-demo");

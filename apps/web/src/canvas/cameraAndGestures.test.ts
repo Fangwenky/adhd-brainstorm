@@ -9,7 +9,12 @@ import {
   worldToScreen,
   zoomAtPoint,
 } from "./camera.js";
-import { classifyPointerGesture, classifySafariGesture, classifyWheelGesture } from "./gestures.js";
+import {
+  classifyPointerGesture,
+  classifySafariGesture,
+  classifyWheelGesture,
+  shouldAllowNativeWheelScroll,
+} from "./gestures.js";
 import { clamp, sanitizeDt, sanitizeZoom } from "./math.js";
 
 describe("Camera transforms & Gesture classifier", () => {
@@ -60,14 +65,80 @@ describe("Camera transforms & Gesture classifier", () => {
     expect(cam.vy).toBe(0);
   });
 
-  it("classifies two-finger scroll as pan and ctrlKey/metaKey wheel as pinch zoom", () => {
-    const pan = classifyWheelGesture({
-      deltaX: 18,
-      deltaY: -24,
+  it("classifies both plain mouse wheel and ctrlKey/metaKey pinch as smoothly damped cursor zoom, normalizing deltaMode and ignoring zero/horizontal noise", () => {
+    // Standard 100px mouse-wheel notch (no ctrl/meta) -> crisp ~8-12% zoom step
+    const wheelIn = classifyWheelGesture({
+      deltaX: 0,
+      deltaY: -100,
       ctrlKey: false,
       metaKey: false,
     });
-    expect(pan).toEqual({ kind: "pan", dx: -18, dy: 24 });
+    expect(wheelIn.kind).toBe("pinch_zoom");
+    if (wheelIn.kind === "pinch_zoom") {
+      expect(wheelIn.scaleFactor).toBeGreaterThanOrEqual(1.08);
+      expect(wheelIn.scaleFactor).toBeLessThanOrEqual(1.13);
+      expect(wheelIn.discrete).toBe(true);
+    }
+
+    const wheelOut = classifyWheelGesture({
+      deltaX: 0,
+      deltaY: 100,
+      ctrlKey: false,
+      metaKey: false,
+    });
+    expect(wheelOut.kind).toBe("pinch_zoom");
+    if (wheelOut.kind === "pinch_zoom") {
+      expect(wheelOut.scaleFactor).toBeGreaterThanOrEqual(0.88);
+      expect(wheelOut.scaleFactor).toBeLessThanOrEqual(0.92);
+    }
+
+    // Fast flick is cleanly clamped so it never snaps instantaneously to min/max
+    const fastFlick = classifyWheelGesture({
+      deltaX: 0,
+      deltaY: -2000,
+      ctrlKey: false,
+      metaKey: false,
+    });
+    expect(fastFlick.kind).toBe("pinch_zoom");
+    if (fastFlick.kind === "pinch_zoom") {
+      expect(fastFlick.scaleFactor).toBeLessThan(1.35);
+      expect(fastFlick.scaleFactor).toBeGreaterThan(1.2);
+    }
+
+    // DOM_DELTA_LINE (1 -> *16) & DOM_DELTA_PAGE (2 -> *400) normalization
+    const lineWheel = classifyWheelGesture({
+      deltaX: 0,
+      deltaY: -6,
+      deltaMode: 1,
+      ctrlKey: false,
+      metaKey: false,
+    });
+    expect(lineWheel.kind).toBe("pinch_zoom");
+    if (lineWheel.kind === "pinch_zoom") {
+      expect(lineWheel.scaleFactor).toBeCloseTo(Math.exp(96 * 0.001), 6);
+    }
+
+    const pageWheel = classifyWheelGesture({
+      deltaX: 0,
+      deltaY: 1,
+      deltaMode: 2,
+      ctrlKey: false,
+      metaKey: false,
+    });
+    expect(pageWheel.kind).toBe("pinch_zoom");
+    if (pageWheel.kind === "pinch_zoom") {
+      expect(pageWheel.scaleFactor).toBeLessThan(1);
+    }
+
+    // Pure horizontal trackpad micro-noise / zero deltaY -> noop
+    expect(
+      classifyWheelGesture({
+        deltaX: 42,
+        deltaY: 0,
+        ctrlKey: false,
+        metaKey: false,
+      }),
+    ).toEqual({ kind: "noop" });
 
     const pinchIn = classifyWheelGesture({
       deltaX: 0,
@@ -155,5 +226,83 @@ describe("Camera transforms & Gesture classifier", () => {
     expect(atlasNodeHitRadius(10, 4)).toBeCloseTo(10 * Math.sqrt(4) + 6, 6);
     expect(atlasNodeHitRadius(10, 0.25)).toBe(14);
     expect(atlasNodeHitRadius(16, 0.64)).toBeCloseTo(16 * Math.sqrt(0.64) + 6, 6);
+  });
+
+  it("[v0.6.1 R2 P1-3] debounces horizontal-dominant non-pinch trackpad swipes as noop and allows horizontal native scroll inside wide card tables/code blocks", () => {
+    // Non-pinch horizontal swipe (|deltaX| > |deltaY| * 1.5) -> noop
+    expect(
+      classifyWheelGesture({
+        deltaX: 30,
+        deltaY: 10,
+        ctrlKey: false,
+        metaKey: false,
+      }),
+    ).toEqual({ kind: "noop" });
+    expect(
+      classifyWheelGesture({
+        deltaX: -48,
+        deltaY: -12,
+        ctrlKey: false,
+        metaKey: false,
+      }),
+    ).toEqual({ kind: "noop" });
+
+    // Vertical-dominant wheel with minor horizontal noise STILL zooms cleanly
+    const mostlyVertical = classifyWheelGesture({
+      deltaX: 12,
+      deltaY: -100,
+      ctrlKey: false,
+      metaKey: false,
+    });
+    expect(mostlyVertical.kind).toBe("pinch_zoom");
+
+    // Pinch (ctrlKey / metaKey) with horizontal delta STILL zooms
+    const pinchWithX = classifyWheelGesture({
+      deltaX: 40,
+      deltaY: -10,
+      ctrlKey: true,
+      metaKey: false,
+    });
+    expect(pinchWithX.kind).toBe("pinch_zoom");
+
+    // Horizontally scrollable .md__table-wrap inside a .card allows deltaX and shiftKey+deltaY
+    const card = document.createElement("article");
+    card.className = "card";
+    const mdTableWrap = document.createElement("div");
+    mdTableWrap.className = "md__table-wrap";
+    const td = document.createElement("td");
+    mdTableWrap.appendChild(td);
+    card.appendChild(mdTableWrap);
+    document.body.appendChild(card);
+
+    Object.defineProperty(mdTableWrap, "scrollHeight", { value: 100, configurable: true });
+    Object.defineProperty(mdTableWrap, "clientHeight", { value: 100, configurable: true });
+    Object.defineProperty(mdTableWrap, "scrollWidth", { value: 640, configurable: true });
+    Object.defineProperty(mdTableWrap, "clientWidth", { value: 260, configurable: true });
+
+    // Pure vertical scroll over horizontally-only scrollable table -> still zooms canvas
+    expect(shouldAllowNativeWheelScroll(td, { deltaX: 0, deltaY: -100, shiftKey: false })).toBe(
+      false,
+    );
+    // Horizontal wheel (deltaX) -> passes through to native horizontal scroll
+    expect(shouldAllowNativeWheelScroll(td, { deltaX: 40, deltaY: 0, shiftKey: false })).toBe(true);
+    // Shift + vertical wheel -> passes through to native horizontal scroll
+    expect(shouldAllowNativeWheelScroll(td, { deltaX: 0, deltaY: 80, shiftKey: true })).toBe(true);
+
+    // Custom overflow-x: auto container inside card also passes through
+    const customBox = document.createElement("div");
+    customBox.style.overflowX = "auto";
+    const customChild = document.createElement("span");
+    customBox.appendChild(customChild);
+    card.appendChild(customBox);
+    Object.defineProperty(customBox, "scrollHeight", { value: 80, configurable: true });
+    Object.defineProperty(customBox, "clientHeight", { value: 80, configurable: true });
+    Object.defineProperty(customBox, "scrollWidth", { value: 520, configurable: true });
+    Object.defineProperty(customBox, "clientWidth", { value: 220, configurable: true });
+    expect(
+      shouldAllowNativeWheelScroll(customChild, { deltaX: -24, deltaY: 0, shiftKey: false }),
+    ).toBe(true);
+
+    card.remove();
   });
 });

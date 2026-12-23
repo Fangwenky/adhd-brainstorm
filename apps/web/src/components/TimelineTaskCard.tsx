@@ -713,14 +713,21 @@ export const TimelineTaskCard = memo(function TimelineTaskCard({
         ) : null}
       </div>
 
+      {/* Mid-LOD compact title-only frame (zero dim subtitle, zero skeleton bars) */}
       <div className="card__mid" aria-hidden="true">
-        <div className="card__mid-title">{node.title}</div>
-        <div className="card__mid-summary">{node.summary}</div>
-        <div className="card__skeleton">
-          <i className="card__skeleton-line" style={{ width: "90%" }} />
-          <i className="card__skeleton-line" style={{ width: "70%" }} />
-          <i className="card__skeleton-line" style={{ width: "84%" }} />
-          <i className="card__skeleton-line" style={{ width: "58%" }} />
+        <div className="card__mid-title">
+          {node.isRoot ? (
+            <span
+              className="card__root-badge"
+              data-root-badge="true"
+              role="img"
+              aria-label="根节点"
+            />
+          ) : null}
+          <span className="card__mid-kind" aria-hidden="true">
+            ■
+          </span>
+          <span>{node.title || "时间线"}</span>
         </div>
       </div>
     </article>

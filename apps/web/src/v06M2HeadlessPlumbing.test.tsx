@@ -4,6 +4,7 @@ import {
   createChatMessage,
   createNoteNode,
   createWorkspace,
+  estimateNodeSize,
 } from "@adhd-brainstorm/shared";
 import { act, cleanup, fireEvent, render, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -192,15 +193,15 @@ describe("ADHD-Brainstorm v0.6-M2: SpatialApp headless BrainstormController wiri
         userMessage: "实时同步引擎演进",
       }).done;
       expect(res.status).toBe("completed");
-      expect(res.summary.createdNodes).toBe(4);
+      expect(res.summary.createdNodes).toBe(8);
     });
 
-    // All 4 created cards should now be persisted in storage & rendered on canvas
+    // All 8 created cards (3-level tree) should now be persisted in storage & rendered on canvas
     await waitFor(async () => {
       const storedNodes = await storage.listEntities("nodes", { workspaceId: ws.id });
-      expect(storedNodes).toHaveLength(4);
+      expect(storedNodes).toHaveLength(8);
       const renderedCards = container.querySelectorAll("[data-node-id]");
-      expect(renderedCards.length).toBe(4);
+      expect(renderedCards.length).toBe(8);
     });
 
     // Global ⌘Z (outside any editable input) atomically undoes the Brainstorm turn!
@@ -902,7 +903,7 @@ describe("ADHD-Brainstorm v0.6-M2: SpatialApp headless BrainstormController wiri
     const camZ = Number(match?.[3] ?? 1);
 
     const midX = ((nodeA.x + nodeA.width + nodeB.x) / 2) * camZ + camX;
-    const midY = (nodeA.y + 210 / 2) * camZ + camY;
+    const midY = (nodeA.y + estimateNodeSize(nodeA).height / 2) * camZ + camY;
     const expectedDesktopBtn = computeEdgeDisconnectButtonPos(midX, midY, "依赖");
     const expectedTouchBtn = computeEdgeDisconnectButtonPos(midX, midY, "依赖", {
       buttonRadiusPx: 16,

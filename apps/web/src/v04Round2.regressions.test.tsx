@@ -813,7 +813,7 @@ describe("ADHD-Brainstorm PR #24 (v0.4-M2) Round 2 — Root-Cause Regressions", 
     expect(container.querySelector(".card__caret")).toBeTruthy();
     expect(container.querySelector('[data-ask-empty-hint="true"]')).toBeTruthy();
 
-    // midSummary falls back to node.summary when content & keyPoints are empty
+    // v0.6.1 Mid LOD renders title ONLY (zero dim subtitle excerpt, zero skeleton placeholder bars)
     const emptyContentNote = createNoteNode({
       id: "note-mid-fallback",
       workspaceId: "ws-hub-0",
@@ -834,7 +834,9 @@ describe("ADHD-Brainstorm PR #24 (v0.4-M2) Round 2 — Root-Cause Regressions", 
         onRegisterElement={vi.fn()}
       />,
     );
-    expect(container.querySelector(".card__mid-summary")?.textContent).toBe("摘要兜底文本");
+    expect(container.querySelector(".card__mid-title")?.textContent).toBe("仅摘要笔记");
+    expect(container.querySelector(".card__mid-summary")).toBeNull();
+    expect(container.querySelector(".card__skeleton")).toBeNull();
   });
 
   // =========================================================================

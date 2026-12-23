@@ -24,6 +24,7 @@ import {
   deriveSummary,
   deriveWorkspaceGroups,
   ensureValidTableData,
+  estimateNodeSize,
   extractFallbackKeyPoints,
   FONT_SCALE_FACTORS,
   type FontScaleId,
@@ -126,7 +127,11 @@ import {
   routeEdgesBatch,
   type SidePair,
 } from "../canvas/edgeRouting.js";
-import { classifySafariGesture, classifyWheelGesture } from "../canvas/gestures.js";
+import {
+  classifySafariGesture,
+  classifyWheelGesture,
+  shouldAllowNativeWheelScroll,
+} from "../canvas/gestures.js";
 import {
   findWordBoundsAtOffset,
   getDragThresholdPx,
@@ -1472,6 +1477,7 @@ export function SpatialApp({
 
   const cardElementsRef = useRef<Map<string, HTMLDivElement>>(new Map());
   const cardHeightsRef = useRef<Map<string, number>>(new Map());
+  const fullLodCardHeightsRef = useRef<Map<string, number>>(new Map());
   const cardAnchorsRef = useRef<Map<string, Map<string, number>>>(new Map());
   const resizeObserverRef = useRef<ResizeObserver | null>(null);
 
@@ -3448,6 +3454,12 @@ export function SpatialApp({
     history: PointerSample[];
   } | null>(null);
   const safariGestureRef = useRef<{ scale: number; rotation: number } | null>(null);
+  const spacePanHeldRef = useRef(false);
+  const spacePanDraggedRef = useRef(false);
+  const spacePanToggleEligibleRef = useRef(false);
+  const wsPanOverrideActiveRef = useRef(false);
+  const atlasPanOverrideActiveRef = useRef(false);
+  const panOverrideSuppressClickUntilMsRef = useRef(-1);
   const selectionTimerRef = useRef<number | null>(null);
 
   // Compute screen-space RectBox arrays without any DOM layout reads (strictly cached sizes + continuous Atlas LOD)
@@ -3506,6 +3518,7 @@ export function SpatialApp({
     const z = sanitizeZoom(cam.zoom, 1);
     const lod = computeLodMetrics(z);
     const u = lod.morphProgress;
+    const fontScaleFactor = FONT_SCALE_FACTORS[fontScaleRef.current] ?? FONT_SCALE_FACTORS.standard;
     const rects: RectBox[] = [];
     for (const node of bundle.nodes) {
       const pNode = wsPhysicsRef.current.getNode(node.id);
@@ -3524,7 +3537,11 @@ export function SpatialApp({
         (followLivePhysics ? pNode.py : isTouchDragging ? touchDrag.currentWorldY : node.y) +
         offsetY * u;
       const screen = worldToScreen(cam, worldX, worldY);
-      const h = (cardHeightsRef.current.get(node.id) ?? node.height ?? 210) * z;
+      // Strictly read cached heights (ZERO per-frame DOM offsetHeight/reflow in 60fps RAF!)
+      const h =
+        (cardHeightsRef.current.get(node.id) ??
+          node.height ??
+          estimateNodeSize(node, { fontScaleFactor }).height) * z;
       const w = node.width * z;
       const baseRadius = node.kind === "note" ? 4 : 12;
       rects.push({
@@ -4771,59 +4788,157 @@ export function SpatialApp({
     }
   }, []);
 
+  const resolveFullLodNodeHeight = useCallback((node: CanvasNode): number => {
+    const fontScaleFactor = FONT_SCALE_FACTORS[fontScaleRef.current] ?? FONT_SCALE_FACTORS.standard;
+    const estimatedH = estimateNodeSize(node, { fontScaleFactor }).height;
+    return Math.max(fullLodCardHeightsRef.current.get(node.id) ?? node.height ?? 0, estimatedH);
+  }, []);
+
+  /**
+   * Unified Full-LOD node size resolver shared by Brainstorm `getNodeSizes`, toolbar
+   * `handleOrganizeWorkspaceLayout`, and manual/AI creation placement so layout never
+   * underestimates card heights while zoomed out in `data-lod="mid"` or at large font scales.
+   */
+  const resolveFullLodNodeSizes = useCallback((wsId: string): Map<string, NodeSizeInput> => {
+    const sizes = new Map<string, NodeSizeInput>();
+    const bundle = workspaceContentRef.current[wsId];
+    if (!bundle) {
+      return sizes;
+    }
+    const fontScaleFactor = FONT_SCALE_FACTORS[fontScaleRef.current] ?? FONT_SCALE_FACTORS.standard;
+    const isActiveWs = wsId === activeWorkspaceIdRef.current;
+    const isFullLod = wsLodStateRef.current === "full";
+    for (const node of bundle.nodes) {
+      if (node.deletedAt !== null) {
+        continue;
+      }
+      if (isActiveWs && (isFullLod || canvasEditingNodeIdRef.current === node.id)) {
+        const el = cardElementsRef.current.get(node.id);
+        const domH = el && el.offsetHeight > 0 ? el.offsetHeight : undefined;
+        if (domH !== undefined) {
+          cardHeightsRef.current.set(node.id, domH);
+          fullLodCardHeightsRef.current.set(node.id, domH);
+        }
+      }
+      const estimated = estimateNodeSize(node, { fontScaleFactor });
+      const width = Number.isFinite(node.width) && node.width > 0 ? node.width : estimated.width;
+      const height = Math.max(
+        fullLodCardHeightsRef.current.get(node.id) ?? node.height ?? 0,
+        estimated.height,
+      );
+      if (Number.isFinite(height) && height > 0) {
+        sizes.set(node.id, { width, height });
+      }
+    }
+    return sizes;
+  }, []);
+
+  const resolveFullLodHeightMap = useCallback(
+    (wsId: string): Map<string, number> => {
+      const sizes = resolveFullLodNodeSizes(wsId);
+      const heights = new Map<string, number>();
+      for (const [id, size] of sizes.entries()) {
+        heights.set(id, size.height);
+      }
+      return heights;
+    },
+    [resolveFullLodNodeSizes],
+  );
+
+  const measureCardQuoteAnchors = useCallback((nodeId: string, el: HTMLElement) => {
+    if (el.dataset.nodeKind !== "ai_branch" && el.dataset.nodeKind !== "note") {
+      return;
+    }
+    const anchorButtons = el.querySelectorAll<HTMLElement>("[data-anchor-to]");
+    if (anchorButtons.length > 0) {
+      const anchorMap = new Map<string, number>();
+      for (const btn of anchorButtons) {
+        const targetId = btn.dataset.anchorTo;
+        if (targetId) {
+          let top = 0;
+          let p: HTMLElement | null = btn;
+          while (p && p !== el && el.contains(p)) {
+            top += p.offsetTop;
+            p = p.offsetParent as HTMLElement | null;
+          }
+          anchorMap.set(targetId, top + btn.offsetHeight / 2);
+        }
+      }
+      cardAnchorsRef.current.set(nodeId, anchorMap);
+    } else {
+      cardAnchorsRef.current.delete(nodeId);
+    }
+  }, []);
+
+  /**
+   * Synchronizes live rendered card heights immediately upon a discrete `data-lod` flip
+   * (`"full" ↔ "mid"`) so Bezier edges attach flush to shrunken title-only Mid-LOD cards on the
+   * very first frame while preserving full-LOD baseline heights in `fullLodCardHeightsRef` and
+   * re-measuring quote anchors when returning to Full LOD.
+   */
+  const syncLiveCardHeightsForLod = useCallback(
+    (lod: WorkspaceLodState) => {
+      for (const [nodeId, el] of cardElementsRef.current.entries()) {
+        const h = el.offsetHeight;
+        const isFullForNode = lod === "full" || canvasEditingNodeIdRef.current === nodeId;
+        if (h > 0) {
+          cardHeightsRef.current.set(nodeId, h);
+          wsPhysicsRef.current.updateNodeHeight(nodeId, h);
+          if (isFullForNode) {
+            fullLodCardHeightsRef.current.set(nodeId, h);
+          }
+        }
+        if (isFullForNode) {
+          measureCardQuoteAnchors(nodeId, el);
+        }
+      }
+    },
+    [measureCardQuoteAnchors],
+  );
+
   /**
    * Measures card height & anchor offsets outside the RAF write loop (zero layout thrashing)
    * and triggers 500ms-throttled downward-only avoidance when a streaming card grows taller.
    */
-  const measureCardLayout = useCallback((nodeId: string, el: HTMLElement) => {
-    const h = el.offsetHeight;
-    if (h > 0) {
-      const prevH = cardHeightsRef.current.get(nodeId) ?? 0;
-      cardHeightsRef.current.set(nodeId, h);
-      wsPhysicsRef.current.updateNodeHeight(nodeId, h);
-
-      if (prevH > 0 && h > prevH + 1) {
-        const wsId = activeWorkspaceIdRef.current;
-        const node = wsId
-          ? workspaceContentRef.current[wsId]?.nodes.find((n) => n.id === nodeId)
-          : undefined;
-        if (node && isNoteLikeKind(node.kind) && node.aiMeta?.status === "streaming") {
-          wsPhysicsRef.current.requestStreamingGrowthAvoidance(
-            {
-              candidateId: node.id,
-              x: node.x,
-              y: node.y,
-              width: node.width,
-              height: h,
-            },
-            performance.now(),
-          );
+  const measureCardLayout = useCallback(
+    (nodeId: string, el: HTMLElement) => {
+      const isFullForNode =
+        wsLodStateRef.current === "full" || canvasEditingNodeIdRef.current === nodeId;
+      const h = el.offsetHeight;
+      if (h > 0) {
+        const prevH = cardHeightsRef.current.get(nodeId) ?? 0;
+        cardHeightsRef.current.set(nodeId, h);
+        wsPhysicsRef.current.updateNodeHeight(nodeId, h);
+        if (isFullForNode) {
+          fullLodCardHeightsRef.current.set(nodeId, h);
         }
-      }
-    }
 
-    if (el.dataset.nodeKind === "ai_branch" || el.dataset.nodeKind === "note") {
-      const anchorButtons = el.querySelectorAll<HTMLElement>("[data-anchor-to]");
-      if (anchorButtons.length > 0) {
-        const anchorMap = new Map<string, number>();
-        for (const btn of anchorButtons) {
-          const targetId = btn.dataset.anchorTo;
-          if (targetId) {
-            let top = 0;
-            let p: HTMLElement | null = btn;
-            while (p && p !== el && el.contains(p)) {
-              top += p.offsetTop;
-              p = p.offsetParent as HTMLElement | null;
-            }
-            anchorMap.set(targetId, top + btn.offsetHeight / 2);
+        if (isFullForNode && prevH > 0 && h > prevH + 1) {
+          const wsId = activeWorkspaceIdRef.current;
+          const node = wsId
+            ? workspaceContentRef.current[wsId]?.nodes.find((n) => n.id === nodeId)
+            : undefined;
+          if (node && isNoteLikeKind(node.kind) && node.aiMeta?.status === "streaming") {
+            wsPhysicsRef.current.requestStreamingGrowthAvoidance(
+              {
+                candidateId: node.id,
+                x: node.x,
+                y: node.y,
+                width: node.width,
+                height: h,
+              },
+              performance.now(),
+            );
           }
         }
-        cardAnchorsRef.current.set(nodeId, anchorMap);
-      } else {
-        cardAnchorsRef.current.delete(nodeId);
       }
-    }
-  }, []);
+
+      if (isFullForNode) {
+        measureCardQuoteAnchors(nodeId, el);
+      }
+    },
+    [measureCardQuoteAnchors],
+  );
 
   const measureDocCardLayout = useCallback((wsId: string, el: HTMLElement) => {
     // Dot-mode removes card frame padding and editing mode expands height for the editor/hint;
@@ -4997,13 +5112,13 @@ export function SpatialApp({
     // Immediately re-evaluate workspace LOD threshold for the new font scale.
     const worldEl = worldRef.current;
     if (worldEl) {
-      const nextLod = resolveNextWorkspaceLod(
-        wsLodStateRef.current,
-        wsCamRef.current.zoom,
-        fontScale,
-      );
+      const camZoom = sanitizeZoom(wsCamRef.current.zoom, 1);
+      lastWorldZoomRef.current = camZoom;
+      worldEl.style.setProperty("--world-zoom", camZoom.toFixed(4));
+      const nextLod = resolveNextWorkspaceLod(wsLodStateRef.current, camZoom, fontScale);
       wsLodStateRef.current = nextLod;
       worldEl.dataset.lod = nextLod;
+      syncLiveCardHeightsForLod(nextLod);
     }
 
     const prevScale = prevFontScaleRef.current;
@@ -5031,9 +5146,14 @@ export function SpatialApp({
       for (const [nodeId, el] of cardElementsRef.current.entries()) {
         if (el.offsetHeight > 0) {
           cardHeightsRef.current.set(nodeId, el.offsetHeight);
+          if (wsLodStateRef.current === "full" || canvasEditingNodeIdRef.current === nodeId) {
+            fullLodCardHeightsRef.current.set(nodeId, el.offsetHeight);
+          }
         }
       }
-      const movedYById = computeDownwardOverlapAvoidance(bundle.nodes, cardHeightsRef.current, 24);
+      const layoutHeights =
+        wsLodStateRef.current === "full" ? cardHeightsRef.current : fullLodCardHeightsRef.current;
+      const movedYById = computeDownwardOverlapAvoidance(bundle.nodes, layoutHeights, 24);
       if (movedYById.size === 0) {
         return;
       }
@@ -5154,7 +5274,13 @@ export function SpatialApp({
 
     const rafId = window.requestAnimationFrame(runOverlapAvoidancePass);
     return () => window.cancelAnimationFrame(rafId);
-  }, [fontScale, isNodeActivelyStreaming, measureDocCardLayout, persistNodeToStorage]);
+  }, [
+    fontScale,
+    isNodeActivelyStreaming,
+    measureDocCardLayout,
+    persistNodeToStorage,
+    syncLiveCardHeightsForLod,
+  ]);
 
   // P0-4 & v0.4-M2: Single controlled effect owning busyIds lifecycle for canvas editing,
   // UnifiedRightPanel editing (Detail edit or Points tab), Atlas summary editing, and card dragging.
@@ -5381,29 +5507,13 @@ export function SpatialApp({
         }));
       },
       getNodeSizes: (wsId) => {
-        const bundle = workspaceContentRef.current[wsId];
-        if (!bundle) {
+        if (!workspaceContentRef.current[wsId]) {
           return undefined;
         }
-        const isActiveWs = wsId === activeWorkspaceIdRef.current;
-        const sizes = new Map<string, NodeSizeInput>();
-        for (const node of bundle.nodes) {
-          if (node.deletedAt !== null) {
-            continue;
-          }
-          const el = isActiveWs ? cardElementsRef.current.get(node.id) : undefined;
-          const domH = el && el.offsetHeight > 0 ? el.offsetHeight : undefined;
-          if (domH !== undefined) {
-            cardHeightsRef.current.set(node.id, domH);
-          }
-          const measuredH = domH ?? cardHeightsRef.current.get(node.id);
-          const height = measuredH ?? node.height;
-          if (height !== null && Number.isFinite(height) && height > 0) {
-            sizes.set(node.id, { width: node.width, height });
-          }
-        }
-        return sizes;
+        return resolveFullLodNodeSizes(wsId);
       },
+      getFontScaleFactor: () =>
+        FONT_SCALE_FACTORS[fontScaleRef.current] ?? FONT_SCALE_FACTORS.standard,
       getPinnedNodeIds: (wsId) => pinnedNodeIdsRef.current.get(wsId),
       getBusyNodeIds: () => getUserBusyEntityIds(),
       getViewportAnchor: (wsId) => {
@@ -5849,7 +5959,13 @@ export function SpatialApp({
       }
       onBrainstormControllerReady?.(null);
     };
-  }, [fetchImpl, getUserBusyEntityIds, onBrainstormControllerReady, storage]);
+  }, [
+    fetchImpl,
+    getUserBusyEntityIds,
+    onBrainstormControllerReady,
+    resolveFullLodNodeSizes,
+    storage,
+  ]);
 
   // Sync active workspace nodes into Workspace PhysicsEngine & visible node set
   useEffect(() => {
@@ -7181,6 +7297,10 @@ export function SpatialApp({
         if (worldEl) {
           const cam = wsCamRef.current;
           worldEl.style.transform = `translate(${cam.x}px, ${cam.y}px) scale(${cam.zoom})`;
+          if (Math.abs(camZoom - lastWorldZoomRef.current) > 1e-4) {
+            lastWorldZoomRef.current = camZoom;
+            worldEl.style.setProperty("--world-zoom", camZoom.toFixed(4));
+          }
           const nextLod = resolveNextWorkspaceLod(
             wsLodStateRef.current,
             camZoom,
@@ -7189,10 +7309,9 @@ export function SpatialApp({
           if (nextLod !== wsLodStateRef.current || worldEl.dataset.lod !== nextLod) {
             wsLodStateRef.current = nextLod;
             worldEl.dataset.lod = nextLod;
-          }
-          if (Math.abs(camZoom - lastWorldZoomRef.current) > 1e-4) {
-            lastWorldZoomRef.current = camZoom;
-            worldEl.style.setProperty("--world-zoom", camZoom.toFixed(4));
+            // Discrete hysteresis crossing ONLY (never steady-state per-frame!): snap live card heights
+            // immediately so edge routing attaches flush to compact title-only Mid-LOD cards on frame 1.
+            syncLiveCardHeightsForLod(nextLod);
           }
           worldEl.style.opacity = lod.domOpacity.toFixed(3);
           worldEl.style.visibility = lod.domOpacity < 0.01 ? "hidden" : "visible";
@@ -7203,6 +7322,8 @@ export function SpatialApp({
         const renderGeoms: WorkspaceNodeGeometry[] = [];
         if (bundle) {
           const z = sanitizeZoom(wsCamRef.current.zoom, 1);
+          const fontScaleFactor =
+            FONT_SCALE_FACTORS[fontScaleRef.current] ?? FONT_SCALE_FACTORS.standard;
           const wsCardsById = new Map<string, RectBox>();
           const activeTouchDrag =
             touchCardDragRef.current?.board === "workspace" && touchCardDragRef.current.moved
@@ -7224,8 +7345,15 @@ export function SpatialApp({
               el.style.top = `${pNode.py}px`;
             }
 
-            const cachedH = cardHeightsRef.current.get(node.id) ?? node.height ?? 210;
-            const anchorOffsetYByTargetId = cardAnchorsRef.current.get(node.id);
+            const cachedH =
+              cardHeightsRef.current.get(node.id) ??
+              node.height ??
+              estimateNodeSize(node, { fontScaleFactor }).height;
+            const useQuoteAnchors =
+              wsLodStateRef.current === "full" || canvasEditingNodeIdRef.current === node.id;
+            const anchorOffsetYByTargetId = useQuoteAnchors
+              ? cardAnchorsRef.current.get(node.id)
+              : undefined;
             const followLivePhysics =
               pNode !== undefined &&
               (pNode.avoiding || cardDragRef.current?.nodeId === node.id || isTouchDraggingNode);
@@ -7278,6 +7406,8 @@ export function SpatialApp({
               const targetNode = nodeById.get(e.targetNodeId);
               const sourceRect = wsCardsById.get(e.sourceNodeId);
               const anchorOffsetY =
+                (wsLodStateRef.current === "full" ||
+                  canvasEditingNodeIdRef.current === e.sourceNodeId) &&
                 e.kind === "branch" &&
                 targetNode !== undefined &&
                 isNoteLikeKind(targetNode.kind) &&
@@ -7575,6 +7705,7 @@ export function SpatialApp({
     persistNodeToStorage,
     resolveEdgeDisconnectBtnPos,
     syncFrozenCards,
+    syncLiveCardHeightsForLod,
     syncVisibleNodeIds,
   ]);
 
@@ -8193,6 +8324,63 @@ export function SpatialApp({
   }, [dockMenuOpen]);
 
   // ===== Home Atlas Plan B Pointer Handlers (1:1 Doc-Card Drag/Click, Blank Pan — ZERO Rotation!) =====
+  const handlePanOverrideClickCapture = useCallback((e: ReactMouseEvent<HTMLDivElement>) => {
+    if (
+      wsPanOverrideActiveRef.current ||
+      atlasPanOverrideActiveRef.current ||
+      (panOverrideSuppressClickUntilMsRef.current >= 0 &&
+        performance.now() <= panOverrideSuppressClickUntilMsRef.current)
+    ) {
+      e.preventDefault();
+      e.stopPropagation();
+    }
+  }, []);
+
+  const handleAtlasLayerPointerDownCapture = useCallback(
+    (e: ReactPointerEvent<HTMLDivElement>) => {
+      if (e.pointerType === "touch") {
+        return;
+      }
+      const isPanOverride = e.button === 1 || (spacePanHeldRef.current && e.button === 0);
+      if (!isPanOverride) {
+        return;
+      }
+      if (
+        portalRef.current.getMode() !== "atlas" ||
+        edgeLinkRef.current ||
+        settingsTabRef.current !== null ||
+        authGateVisibleRef.current
+      ) {
+        return;
+      }
+      const target = e.target as HTMLElement;
+      if (target.closest(".hud") || target.closest("[data-ui-overlay]")) {
+        return;
+      }
+      e.preventDefault();
+      e.stopPropagation();
+      if (spacePanHeldRef.current) {
+        spacePanDraggedRef.current = true;
+      }
+      atlasPanOverrideActiveRef.current = true;
+      discardingDraftWorkspaceRef.current = false;
+      cancelAtlasPendingClick();
+      cameraFlyRef.current = null;
+      pendingAtlasJumpRef.current = null;
+      e.currentTarget.setPointerCapture?.(e.pointerId);
+      atlasCamRef.current.vx = 0;
+      atlasCamRef.current.vy = 0;
+      atlasPanRef.current = {
+        startX: e.clientX,
+        startY: e.clientY,
+        camX: atlasCamRef.current.x,
+        camY: atlasCamRef.current.y,
+        history: [{ x: e.clientX, y: e.clientY, timeMs: performance.now() }],
+      };
+    },
+    [cancelAtlasPendingClick],
+  );
+
   const handleAtlasLayerPointerDown = useCallback(
     (e: ReactPointerEvent<HTMLDivElement>) => {
       if (e.pointerType === "touch") {
@@ -8202,12 +8390,15 @@ export function SpatialApp({
         return;
       }
       const target = e.target as HTMLElement;
-      if (
-        target.closest(".doc-card") ||
-        target.closest(".hud") ||
-        target.closest("[data-ui-overlay]")
-      ) {
+      const isPanOverride = e.button === 1 || (spacePanHeldRef.current && e.button === 0);
+      if (target.closest(".hud") || target.closest("[data-ui-overlay]")) {
         return;
+      }
+      if (!isPanOverride && target.closest(".doc-card")) {
+        return;
+      }
+      if (isPanOverride) {
+        e.preventDefault();
       }
       discardingDraftWorkspaceRef.current = false;
       const mode = portalRef.current.getMode();
@@ -8241,7 +8432,7 @@ export function SpatialApp({
     (ws: Workspace, e: ReactPointerEvent<HTMLDivElement>) => {
       if (e.pointerType === "touch") return;
       if (edgeLinkRef.current || authGateVisibleRef.current) return;
-      if (e.button !== 0) return;
+      if (e.button !== 0 || spacePanHeldRef.current) return;
       const targetEl = e.target as HTMLElement | null;
       if (
         targetEl?.closest(
@@ -8312,6 +8503,9 @@ export function SpatialApp({
       }
 
       if (atlasPanRef.current) {
+        if (spacePanHeldRef.current) {
+          spacePanDraggedRef.current = true;
+        }
         const pan = atlasPanRef.current;
         atlasCamRef.current.x = pan.camX + (e.clientX - pan.startX);
         atlasCamRef.current.y = pan.camY + (e.clientY - pan.startY);
@@ -8441,6 +8635,10 @@ export function SpatialApp({
       atlasCamRef.current.vx = vel.x;
       atlasCamRef.current.vy = vel.y;
       atlasPanRef.current = null;
+      if (atlasPanOverrideActiveRef.current) {
+        atlasPanOverrideActiveRef.current = false;
+        panOverrideSuppressClickUntilMsRef.current = now + 400;
+      }
     }
   }, [cancelAtlasPendingClick, enterWorkspace, persistWorkspaceToStorage]);
 
@@ -8585,6 +8783,10 @@ export function SpatialApp({
       void cloudRuntimeControlsRef.current?.flushDeferredHydration().catch(() => {});
     }
     atlasPanRef.current = null;
+    if (atlasPanOverrideActiveRef.current) {
+      atlasPanOverrideActiveRef.current = false;
+      panOverrideSuppressClickUntilMsRef.current = performance.now() + 400;
+    }
   }, [cancelAtlasPendingClick]);
 
   // Native non-passive wheel & Safari gesture listeners for Atlas (Zoom-to-Dive) and Workspace
@@ -8596,12 +8798,17 @@ export function SpatialApp({
     }
 
     const onAtlasWheel = (e: WheelEvent) => {
-      if (
-        settingsTabRef.current !== null ||
-        authGateVisibleRef.current ||
-        (e.target instanceof Element &&
-          e.target.closest("[data-ui-overlay], .popover-menu, .drawer, .lab-panel, .search-bar"))
-      ) {
+      if (settingsTabRef.current !== null || authGateVisibleRef.current) {
+        return;
+      }
+      if (shouldAllowNativeWheelScroll(e.target, e)) {
+        if (e.ctrlKey || e.metaKey) {
+          e.preventDefault();
+        }
+        return;
+      }
+      const action = classifyWheelGesture(e);
+      if (action.kind === "noop") {
         return;
       }
       e.preventDefault();
@@ -8611,7 +8818,6 @@ export function SpatialApp({
       if (portalRef.current.getMode() !== "atlas") return;
       const now = performance.now();
       lastWheelAtMsRef.current = now;
-      const action = classifyWheelGesture(e);
       if (action.kind === "pinch_zoom") {
         const result = diveCtrlRef.current.applyPinchZoom(
           atlasCamRef.current,
@@ -8624,9 +8830,6 @@ export function SpatialApp({
         if (result.committedCardId) {
           enterWorkspace(result.committedCardId, { zoomed: true });
         }
-      } else {
-        atlasCamRef.current.x += action.dx;
-        atlasCamRef.current.y += action.dy;
       }
     };
 
@@ -8676,21 +8879,15 @@ export function SpatialApp({
       if (settingsTabRef.current !== null || authGateVisibleRef.current) {
         return;
       }
-      if (e.target instanceof Element) {
-        if (e.target.closest(".unified-panel")) {
-          if (e.ctrlKey || e.metaKey) {
-            e.preventDefault();
-          }
-          return;
+      if (shouldAllowNativeWheelScroll(e.target, e)) {
+        if (e.ctrlKey || e.metaKey) {
+          e.preventDefault();
         }
-        if (!(e.ctrlKey || e.metaKey) && e.target.closest(".card__scroll")) {
-          return;
-        }
-        if (
-          e.target.closest("[data-ui-overlay], .popover-menu, .drawer, .lab-panel, .search-bar")
-        ) {
-          return;
-        }
+        return;
+      }
+      const action = classifyWheelGesture(e);
+      if (action.kind === "noop") {
+        return;
       }
       e.preventDefault();
       cameraFlyRef.current = null;
@@ -8704,7 +8901,6 @@ export function SpatialApp({
       }
       movingUntilMsRef.current = now + 150;
 
-      const action = classifyWheelGesture(e);
       if (action.kind === "pinch_zoom") {
         // P1-2: Enforce 300ms post-dive pinch lock so inertial trackpad momentum never blasts workspace zoom
         if (diveCtrlRef.current.isPinchSuppressed(now)) {
@@ -8737,9 +8933,6 @@ export function SpatialApp({
           MOTION_TOKENS.lod.wsMinZoom,
           MOTION_TOKENS.lod.wsMaxZoom,
         );
-      } else {
-        wsCamRef.current.x += action.dx;
-        wsCamRef.current.y += action.dy;
       }
     };
 
@@ -9531,11 +9724,11 @@ export function SpatialApp({
         ws.defaultCardKind ?? "note",
       );
 
-      // P2-3: Run blank-canvas spawn through collision-free placement so newly spawned cards never overlap neighbors
+      // P2-3: Run blank-canvas spawn through collision-free placement using Full-LOD heights
       const latestBundleForPlacement = workspaceContentRef.current[wsId] ?? bundle;
       const obstacles = collectCardRects(
         latestBundleForPlacement.nodes,
-        cardHeightsRef.current,
+        resolveFullLodHeightMap(wsId),
         (() => {
           const overrides = new Map<string, Point2D>();
           for (const pNode of wsPhysicsRef.current.getAllNodes()) {
@@ -9632,7 +9825,7 @@ export function SpatialApp({
 
       enterEditingNode(newNode.id);
     },
-    [enterEditingNode, exitEditingNode, setLeftSidebarVisibility],
+    [enterEditingNode, exitEditingNode, resolveFullLodHeightMap, setLeftSidebarVisibility],
   );
 
   const handleWorkspaceDoubleClick = useCallback(
@@ -9731,6 +9924,47 @@ export function SpatialApp({
     handleHoverGroup,
   ]);
 
+  const handleWorkspacePointerDownCapture = useCallback((e: ReactPointerEvent<HTMLDivElement>) => {
+    if (e.pointerType === "touch") {
+      return;
+    }
+    const isPanOverride = e.button === 1 || (spacePanHeldRef.current && e.button === 0);
+    if (!isPanOverride) {
+      return;
+    }
+    if (
+      portalRef.current.getMode() !== "workspace" ||
+      settingsTabRef.current !== null ||
+      authGateVisibleRef.current ||
+      edgeLinkRef.current !== null
+    ) {
+      return;
+    }
+    const target = e.target as HTMLElement;
+    if (target.closest(".selection-bar") || target.closest("[data-ui-overlay]")) {
+      return;
+    }
+    e.preventDefault();
+    e.stopPropagation();
+    if (spacePanHeldRef.current) {
+      spacePanDraggedRef.current = true;
+    }
+    wsPanOverrideActiveRef.current = true;
+    cameraFlyRef.current = null;
+    pendingSearchJumpRef.current = null;
+    lastUserCanvasInteractionAtRef.current = Date.now();
+    e.currentTarget.setPointerCapture?.(e.pointerId);
+    wsCamRef.current.vx = 0;
+    wsCamRef.current.vy = 0;
+    wsPanRef.current = {
+      startX: e.clientX,
+      startY: e.clientY,
+      camX: wsCamRef.current.x,
+      camY: wsCamRef.current.y,
+      history: [{ x: e.clientX, y: e.clientY, timeMs: performance.now() }],
+    };
+  }, []);
+
   const handleWorkspacePointerDown = useCallback(
     (e: ReactPointerEvent<HTMLDivElement>) => {
       if (e.pointerType === "touch") {
@@ -9744,11 +9978,32 @@ export function SpatialApp({
         return;
       }
       const target = e.target as HTMLElement;
-      if (
-        target.closest(".card") ||
-        target.closest(".selection-bar") ||
-        target.closest("[data-ui-overlay]")
-      ) {
+      const isPanOverride = e.button === 1 || (spacePanHeldRef.current && e.button === 0);
+      if (target.closest(".selection-bar") || target.closest("[data-ui-overlay]")) {
+        return;
+      }
+      if (isPanOverride) {
+        e.preventDefault();
+        if (spacePanHeldRef.current) {
+          spacePanDraggedRef.current = true;
+        }
+        wsPanOverrideActiveRef.current = true;
+        cameraFlyRef.current = null;
+        pendingSearchJumpRef.current = null;
+        lastUserCanvasInteractionAtRef.current = Date.now();
+        e.currentTarget.setPointerCapture?.(e.pointerId);
+        wsCamRef.current.vx = 0;
+        wsCamRef.current.vy = 0;
+        wsPanRef.current = {
+          startX: e.clientX,
+          startY: e.clientY,
+          camX: wsCamRef.current.x,
+          camY: wsCamRef.current.y,
+          history: [{ x: e.clientX, y: e.clientY, timeMs: performance.now() }],
+        };
+        return;
+      }
+      if (target.closest(".card")) {
         return;
       }
       if (leftSidebarOpenRef.current && !leftSidebarPinnedRef.current) {
@@ -9843,6 +10098,9 @@ export function SpatialApp({
       }
 
       if (wsPanRef.current) {
+        if (spacePanHeldRef.current) {
+          spacePanDraggedRef.current = true;
+        }
         lastUserCanvasInteractionAtRef.current = Date.now();
         const pan = wsPanRef.current;
         wsCamRef.current.x = pan.camX + (e.clientX - pan.startX);
@@ -9872,6 +10130,10 @@ export function SpatialApp({
         wsCamRef.current.vx = vel.x;
         wsCamRef.current.vy = vel.y;
         wsPanRef.current = null;
+        if (wsPanOverrideActiveRef.current) {
+          wsPanOverrideActiveRef.current = false;
+          panOverrideSuppressClickUntilMsRef.current = now + 400;
+        }
         syncVisibleNodeIds();
       }
     },
@@ -9884,6 +10146,10 @@ export function SpatialApp({
         finishCardDrag(false);
       }
       wsPanRef.current = null;
+      if (wsPanOverrideActiveRef.current) {
+        wsPanOverrideActiveRef.current = false;
+        panOverrideSuppressClickUntilMsRef.current = performance.now() + 400;
+      }
     },
     [finishCardDrag],
   );
@@ -9892,7 +10158,7 @@ export function SpatialApp({
     (nodeId: string, event: ReactPointerEvent<HTMLElement>) => {
       if (event.pointerType === "touch") return;
       if (edgeLinkRef.current) return;
-      if (event.button !== 0) return;
+      if (event.button !== 0 || spacePanHeldRef.current) return;
       const targetEl = event.target as Element | null;
       const isEditingThisCard = canvasEditingNodeIdRef.current === nodeId;
       const isDragHandle = Boolean(targetEl?.closest("[data-card-drag-handle='true']"));
@@ -9972,6 +10238,7 @@ export function SpatialApp({
         : bundle.nodes.length;
 
       const positionOverrides = collectActivePhysicsTargets();
+      const fullLodHeights = resolveFullLodHeightMap(wsId);
       const { width: viewportWidth, height: viewportHeight } = viewportSizeRef.current;
       const viewportCenter = screenToWorld(wsCamRef.current, viewportWidth / 2, viewportHeight / 2);
 
@@ -9980,7 +10247,7 @@ export function SpatialApp({
             parent,
             existingNodes: bundle.nodes,
             count: prompts.length,
-            measuredHeights: cardHeightsRef.current,
+            measuredHeights: fullLodHeights,
             positionOverrides,
             cardWidth: SPAWN_AI_BRANCH_WIDTH_PX,
             cardHeight: CONSERVATIVE_CARD_HEIGHTS.ai_branch,
@@ -9989,7 +10256,7 @@ export function SpatialApp({
             existingNodes: bundle.nodes,
             count: prompts.length,
             cardKind: "note",
-            measuredHeights: cardHeightsRef.current,
+            measuredHeights: fullLodHeights,
             positionOverrides,
             referenceNodeId: referenceNodeId ?? null,
             viewportCenter,
@@ -10267,6 +10534,7 @@ export function SpatialApp({
       collectActivePhysicsTargets,
       enqueuePersist,
       handleStreamCoordinatorEvent,
+      resolveFullLodHeightMap,
       storage,
     ],
   );
@@ -10348,7 +10616,7 @@ export function SpatialApp({
           } else {
             const position = placeIndependentCard({
               existingNodes: bundle.nodes,
-              measuredHeights: cardHeightsRef.current,
+              measuredHeights: resolveFullLodHeightMap(wsId),
               positionOverrides,
               cardKind: "timeline_task",
               cardWidth: DEFAULT_CARD_WIDTHS.timeline_task,
@@ -10396,7 +10664,13 @@ export function SpatialApp({
       window.getSelection()?.removeAllRanges();
       clearActiveSelection();
     },
-    [clearActiveSelection, collectActivePhysicsTargets, persistNodeToStorage, spawnAiBranches],
+    [
+      clearActiveSelection,
+      collectActivePhysicsTargets,
+      persistNodeToStorage,
+      resolveFullLodHeightMap,
+      spawnAiBranches,
+    ],
   );
 
   // Text selection detection inside AI card bodies
@@ -10954,27 +11228,37 @@ export function SpatialApp({
         }
       }
 
-      // Space toggles UnifiedRightPanel on selected card (non-editing, non-input, IME-safe, no modal)
+      // Space supports both hold-and-drag panning (Space + left-drag) and quick-tap right-panel toggle (on keyup without drag).
       if (
-        portalRef.current.getMode() === "workspace" &&
+        (e.key === " " || e.code === "Space") &&
         canvasEditingNodeIdRef.current === null &&
-        edgeLinkRef.current === null &&
-        openCardMenuIdsRef.current.size === 0 &&
-        activeSelectionRef.current === null &&
-        selectedNodeIdRef.current !== null &&
         !e.metaKey &&
         !e.ctrlKey &&
-        !e.altKey &&
-        (e.key === " " || e.code === "Space")
+        !e.altKey
       ) {
         const activeEl = document.activeElement instanceof Element ? document.activeElement : null;
         const targetEl = e.target instanceof Element ? e.target : null;
-        if (
-          !activeEl?.closest('button, a, [role="button"]') &&
-          !targetEl?.closest('button, a, [role="button"]')
-        ) {
+        const inEditableOrInteractive = Boolean(
+          targetEl?.closest(
+            'input, textarea, [contenteditable="true"], .cm-editor, button, a, [role="button"]',
+          ) ||
+            activeEl?.closest(
+              'input, textarea, [contenteditable="true"], .cm-editor, button, a, [role="button"]',
+            ),
+        );
+        if (!inEditableOrInteractive) {
           e.preventDefault();
-          handleToggleRightPanelForNode(selectedNodeIdRef.current);
+          if (e.repeat) {
+            return;
+          }
+          spacePanHeldRef.current = true;
+          spacePanDraggedRef.current = false;
+          spacePanToggleEligibleRef.current =
+            portalRef.current.getMode() === "workspace" &&
+            edgeLinkRef.current === null &&
+            openCardMenuIdsRef.current.size === 0 &&
+            activeSelectionRef.current === null &&
+            selectedNodeIdRef.current !== null;
           return;
         }
       }
@@ -11160,8 +11444,43 @@ export function SpatialApp({
       }
     };
 
+    const handleKeyUp = (e: KeyboardEvent) => {
+      if (e.key === " " || e.code === "Space") {
+        const wasHeld = spacePanHeldRef.current;
+        const didDrag = spacePanDraggedRef.current;
+        const toggleEligible = spacePanToggleEligibleRef.current;
+        spacePanHeldRef.current = false;
+        spacePanDraggedRef.current = false;
+        spacePanToggleEligibleRef.current = false;
+        if (
+          wasHeld &&
+          !didDrag &&
+          toggleEligible &&
+          portalRef.current.getMode() === "workspace" &&
+          canvasEditingNodeIdRef.current === null &&
+          edgeLinkRef.current === null &&
+          openCardMenuIdsRef.current.size === 0 &&
+          activeSelectionRef.current === null &&
+          selectedNodeIdRef.current !== null
+        ) {
+          handleToggleRightPanelForNode(selectedNodeIdRef.current);
+        }
+      }
+    };
+    const handleWindowBlur = () => {
+      spacePanHeldRef.current = false;
+      spacePanDraggedRef.current = false;
+      spacePanToggleEligibleRef.current = false;
+    };
+
     window.addEventListener("keydown", handleKeyDown);
-    return () => window.removeEventListener("keydown", handleKeyDown);
+    window.addEventListener("keyup", handleKeyUp);
+    window.addEventListener("blur", handleWindowBlur);
+    return () => {
+      window.removeEventListener("keydown", handleKeyDown);
+      window.removeEventListener("keyup", handleKeyUp);
+      window.removeEventListener("blur", handleWindowBlur);
+    };
   }, [
     cancelActiveEdgeLink,
     clearActiveSelection,
@@ -11201,7 +11520,7 @@ export function SpatialApp({
     const center = screenToWorld(wsCamRef.current, width / 2, height / 2);
     const position = placeIndependentCard({
       existingNodes: bundle.nodes,
-      measuredHeights: cardHeightsRef.current,
+      measuredHeights: resolveFullLodHeightMap(wsId),
       positionOverrides: collectActivePhysicsTargets(),
       cardKind: "note",
       cardWidth: DEFAULT_CARD_WIDTHS.note,
@@ -11248,6 +11567,7 @@ export function SpatialApp({
     collectActivePhysicsTargets,
     handleChangeDetailEditing,
     persistNodeToStorage,
+    resolveFullLodHeightMap,
     syncFrozenCards,
   ]);
 
@@ -11265,7 +11585,7 @@ export function SpatialApp({
     );
     const position = placeIndependentCard({
       existingNodes: bundle.nodes,
-      measuredHeights: cardHeightsRef.current,
+      measuredHeights: resolveFullLodHeightMap(wsId),
       positionOverrides: collectActivePhysicsTargets(),
       cardKind: "table",
       cardWidth: DEFAULT_CARD_WIDTHS.table,
@@ -11313,7 +11633,7 @@ export function SpatialApp({
     if (isMobileViewportRef.current) {
       openRightPanelForNodeRef.current?.(tableNode.id, { forceTab: "detail", mobileSnap: "full" });
     }
-  }, [collectActivePhysicsTargets, persistNodeToStorage, syncFrozenCards]);
+  }, [collectActivePhysicsTargets, persistNodeToStorage, resolveFullLodHeightMap, syncFrozenCards]);
 
   const handleCreateTimeline = useCallback(() => {
     const wsId = activeWorkspaceIdRef.current;
@@ -11329,7 +11649,7 @@ export function SpatialApp({
     );
     const position = placeIndependentCard({
       existingNodes: bundle.nodes,
-      measuredHeights: cardHeightsRef.current,
+      measuredHeights: resolveFullLodHeightMap(wsId),
       positionOverrides: collectActivePhysicsTargets(),
       cardKind: "timeline_task",
       cardWidth: DEFAULT_CARD_WIDTHS.timeline_task,
@@ -11371,7 +11691,7 @@ export function SpatialApp({
         mobileSnap: "full",
       });
     }
-  }, [collectActivePhysicsTargets, persistNodeToStorage, syncFrozenCards]);
+  }, [collectActivePhysicsTargets, persistNodeToStorage, resolveFullLodHeightMap, syncFrozenCards]);
 
   const handleCreateCardByKind = useCallback(
     (kind: CanvasNodeKind) => {
@@ -14526,7 +14846,7 @@ export function SpatialApp({
         rightPanelRef.current.open && width >= 1100 ? computeReadingPanelWidthPx(width) + 24 : 0;
       const availW = Math.max(240, width - leftOffset - rightOffset);
       const nodeW = Math.max(200, node.width);
-      const nodeH = Math.max(120, cardHeightsRef.current.get(node.id) ?? node.height ?? 210);
+      const nodeH = Math.max(120, resolveFullLodNodeHeight(node));
       const targetZoom = clamp(Math.min((availW - 80) / nodeW, (height - 160) / nodeH), 0.5, 1.0);
       const targetX = leftOffset + availW / 2 - (node.x + nodeW / 2) * targetZoom;
       const targetY = height / 2 - (node.y + nodeH / 2) * targetZoom;
@@ -14562,7 +14882,7 @@ export function SpatialApp({
         },
       };
     },
-    [syncVisibleNodeIds, triggerPulseNode],
+    [resolveFullLodNodeHeight, syncVisibleNodeIds, triggerPulseNode],
   );
   flyToWorkspaceNodeRef.current = flyToWorkspaceNode;
 
@@ -14581,7 +14901,7 @@ export function SpatialApp({
       let maxX = -Infinity;
       let maxY = -Infinity;
       for (const node of members) {
-        const h = cardHeightsRef.current.get(node.id) ?? node.height ?? 210;
+        const h = resolveFullLodNodeHeight(node);
         minX = Math.min(minX, node.x);
         minY = Math.min(minY, node.y);
         maxX = Math.max(maxX, node.x + node.width);
@@ -14618,7 +14938,7 @@ export function SpatialApp({
         onArrived: () => syncVisibleNodeIds(),
       };
     },
-    [syncVisibleNodeIds],
+    [resolveFullLodNodeHeight, syncVisibleNodeIds],
   );
 
   const handleFocusSidebarNode = useCallback(
@@ -16058,7 +16378,7 @@ export function SpatialApp({
         seen.add(rawId);
         const node = bundle.nodes.find((n) => n.id === rawId && n.deletedAt === null);
         if (!node) continue;
-        const h = cardHeightsRef.current.get(node.id) ?? node.height ?? 210;
+        const h = resolveFullLodNodeHeight(node);
         const topLeft = worldToScreen(cam, node.x, node.y);
         const bottomRight = worldToScreen(cam, node.x + node.width, node.y + h);
         const outside =
@@ -16072,7 +16392,7 @@ export function SpatialApp({
       }
       return offscreen;
     },
-    [computeSafeWorkspaceViewportRect],
+    [computeSafeWorkspaceViewportRect, resolveFullLodNodeHeight],
   );
 
   const flyCameraToFrameBrainstormNodes = useCallback(
@@ -16109,7 +16429,7 @@ export function SpatialApp({
         for (let i = sliceStart; i < orderedNodes.length; i += 1) {
           const n = orderedNodes[i];
           if (!n) continue;
-          const h = cardHeightsRef.current.get(n.id) ?? n.height ?? 210;
+          const h = resolveFullLodNodeHeight(n);
           minX = Math.min(minX, n.x);
           minY = Math.min(minY, n.y);
           maxX = Math.max(maxX, n.x + n.width);
@@ -16164,7 +16484,7 @@ export function SpatialApp({
         onArrived: () => syncVisibleNodeIds(),
       };
     },
-    [computeSafeWorkspaceViewportRect, syncVisibleNodeIds],
+    [computeSafeWorkspaceViewportRect, resolveFullLodNodeHeight, syncVisibleNodeIds],
   );
 
   const handleBrainstormFollowAfterTurn = useCallback(
@@ -16532,14 +16852,8 @@ export function SpatialApp({
     if (!wsId) return;
     const bundle = workspaceContentRef.current[wsId];
     if (!bundle || bundle.nodes.length === 0) return;
-    const nodeSizes = new Map<string, NodeSizeInput>();
-    for (const node of bundle.nodes) {
-      if (node.deletedAt !== null) continue;
-      const h = cardHeightsRef.current.get(node.id) ?? node.height;
-      if (h !== null && Number.isFinite(h) && h > 0) {
-        nodeSizes.set(node.id, { width: node.width, height: h });
-      }
-    }
+    const nodeSizes = resolveFullLodNodeSizes(wsId);
+    const fontScaleFactor = FONT_SCALE_FACTORS[fontScaleRef.current] ?? FONT_SCALE_FACTORS.standard;
     const delta = organizeWorkspaceLayout({
       nodes: bundle.nodes,
       edges: bundle.edges,
@@ -16547,6 +16861,7 @@ export function SpatialApp({
       pinnedNodeIds: pinnedNodeIdsRef.current.get(wsId),
       respectPinned: true,
       scope: "workspace",
+      fontScaleFactor,
     });
     if (delta.movedNodeIds.length === 0) return;
 
@@ -16605,7 +16920,7 @@ export function SpatialApp({
     for (const moved of movedNodes) {
       void persistNodeToStorage(moved);
     }
-  }, [persistNodeToStorage]);
+  }, [persistNodeToStorage, resolveFullLodNodeSizes]);
 
   const resolveTurnIdForChatMessage = useCallback(
     (wsId: string, chatMessageId: string): string | undefined => {
@@ -17059,6 +17374,9 @@ export function SpatialApp({
         <div
           ref={atlasLayerRef}
           className="stage-layer atlas-layer"
+          onPointerDownCapture={handleAtlasLayerPointerDownCapture}
+          onClickCapture={handlePanOverrideClickCapture}
+          onAuxClickCapture={handlePanOverrideClickCapture}
           onPointerDown={handleAtlasLayerPointerDown}
           onPointerMove={handleAtlasLayerPointerMove}
           onPointerUp={handleAtlasLayerPointerUp}
@@ -17327,6 +17645,9 @@ export function SpatialApp({
         <div
           ref={workspaceLayerRef}
           className="stage-layer workspace-layer"
+          onPointerDownCapture={handleWorkspacePointerDownCapture}
+          onClickCapture={handlePanOverrideClickCapture}
+          onAuxClickCapture={handlePanOverrideClickCapture}
           onPointerDown={handleWorkspacePointerDown}
           onPointerMove={handleWorkspacePointerMove}
           onPointerUp={handleWorkspacePointerUp}
@@ -18453,7 +18774,7 @@ export function SpatialApp({
         inert={authGateVisible}
         aria-hidden={authGateVisible || undefined}
       >
-        继续捏合 · 松开返回总图谱
+        继续缩小 · 返回总图谱
       </div>
 
       {/* Floating Selection Bar & Lab Controls (inert while AuthGateModal is open) */}

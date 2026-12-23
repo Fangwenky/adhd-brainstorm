@@ -1077,17 +1077,21 @@ export const TableCard = memo(function TableCard({
         ) : null}
       </div>
 
-      {/* Mid-LOD collapsed overlay: title + summary + 2×3 mini table skeleton grid (Designer §8.2) */}
+      {/* Mid-LOD compact title-only frame (zero dim subtitle, zero skeleton bars) */}
       <div className="card__mid" aria-hidden="true">
-        <div className="card__mid-title">{node.title || "表格"}</div>
-        <div className="card__mid-summary">{metaSummary}</div>
-        <div className="card__table-skeleton">
-          <i className="card__skeleton-line" />
-          <i className="card__skeleton-line" />
-          <i className="card__skeleton-line" />
-          <i className="card__skeleton-line" />
-          <i className="card__skeleton-line" />
-          <i className="card__skeleton-line" />
+        <div className="card__mid-title">
+          {node.isRoot ? (
+            <span
+              className="card__root-badge"
+              data-root-badge="true"
+              role="img"
+              aria-label="根节点"
+            />
+          ) : null}
+          <span className="card__mid-kind" aria-hidden="true">
+            ⊞
+          </span>
+          <span>{node.title || "表格"}</span>
         </div>
       </div>
     </article>

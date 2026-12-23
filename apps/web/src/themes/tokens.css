@@ -104,7 +104,7 @@
   --doc-radius: 10px;
   --doc-min-w: calc(180px * var(--font-scale));
   --doc-max-w: calc(248px * var(--font-scale));
-  --doc-h: 64px;
+  --doc-h: 52px;
   --dive-start: 1.8;
   --dive-commit: 2.4;
   --dive-return-cap: 1.4;

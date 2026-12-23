@@ -725,7 +725,7 @@ describe("autoLayout — stable-anchor incremental brainstorm layout engine", ()
         keyPointsSource: "stream" as const,
       };
       const turn1Note = makeNode("t2", {
-        width: 340,
+        width: 268,
         height: null,
         title: "目标与核心约束",
         content: "界定核心成功指标、资源预算与边界条件。",
@@ -763,15 +763,16 @@ describe("autoLayout — stable-anchor incremental brainstorm layout engine", ()
       const s1 = estimateNodeSize(turn1Note);
       const s2 = estimateNodeSize(turn2Note);
       const s5 = estimateNodeSize(turn5Note);
-      expect(s1.height).toBeGreaterThanOrEqual(200);
-      expect(s2.height).toBeGreaterThanOrEqual(244);
-      expect(s5.height).toBeGreaterThanOrEqual(340);
+      expect(s1.width).toBe(268);
+      expect(s1.height).toBeGreaterThanOrEqual(140);
+      expect(s2.height).toBeGreaterThanOrEqual(180);
+      expect(s5.height).toBeGreaterThanOrEqual(290);
       expect(s2.height).toBeGreaterThan(s1.height);
       expect(s5.height).toBeGreaterThan(s2.height);
 
       // Plain note without keyPoints grows when markdown lines are appended
       const shortPlain = makeNode("plain", {
-        width: 340,
+        width: 268,
         height: null,
         title: "备忘",
         content: "第一行要点",
@@ -811,7 +812,7 @@ describe("autoLayout — stable-anchor incremental brainstorm layout engine", ()
           })),
         },
       });
-      expect(estimateNodeSize(tallTable).height).toBeGreaterThan(360);
+      expect(estimateNodeSize(tallTable).height).toBeGreaterThan(340);
 
       const tallTimeline = createTimelineTaskNode({
         id: "tl",
@@ -833,23 +834,23 @@ describe("autoLayout — stable-anchor incremental brainstorm layout engine", ()
           ),
         },
       });
-      expect(estimateNodeSize(tallTimeline).height).toBeGreaterThan(360);
+      expect(estimateNodeSize(tallTimeline).height).toBeGreaterThan(300);
     });
 
     it("pushes single-level and multi-level cascading siblings downward with >= 24px gap even with stale pre-update DOM nodeSizes", () => {
-      const root = makeNode("root", { x: 0, y: 0, width: 340, height: null, isRoot: true });
+      const root = makeNode("root", { x: 0, y: 0, width: 268, height: null, isRoot: true });
       const above = makeNode("above", {
-        x: 420,
-        y: -224,
-        width: 340,
+        x: 336,
+        y: -174,
+        width: 268,
         height: null,
         parentId: "root",
       });
-      // Updated card grew from 190px -> ~286px+ via appended keyPoints, while stale nodeSizes still says 190px!
+      // Updated card grew from 150px -> ~240px+ via appended keyPoints, while stale nodeSizes still says 150px!
       const updated = makeNode("updated", {
-        x: 420,
+        x: 336,
         y: 0,
-        width: 340,
+        width: 268,
         height: null,
         parentId: "root",
         title: "目标与核心约束",
@@ -868,35 +869,35 @@ describe("autoLayout — stable-anchor incremental brainstorm layout engine", ()
         },
       });
       const sib1 = makeNode("sib1", {
-        x: 420,
-        y: 224,
-        width: 340,
+        x: 336,
+        y: 174,
+        width: 268,
         height: null,
         parentId: "root",
       });
       const sib2 = makeNode("sib2", {
-        x: 420,
-        y: 448,
-        width: 340,
+        x: 336,
+        y: 348,
+        width: 268,
         height: null,
         parentId: "root",
       });
       const otherCol = makeNode("otherCol", {
-        x: 840,
-        y: 224,
-        width: 340,
+        x: 672,
+        y: 174,
+        width: 268,
         height: null,
         parentId: "updated",
       });
 
       // Stale pre-update DOM heights from before update_node reflowed DOM
       const staleNodeSizes = new Map<string, NodeSizeInput>([
-        ["root", { width: 340, height: 190 }],
-        ["above", { width: 340, height: 190 }],
-        ["updated", { width: 340, height: 190 }],
-        ["sib1", { width: 340, height: 190 }],
-        ["sib2", { width: 340, height: 190 }],
-        ["otherCol", { width: 340, height: 190 }],
+        ["root", { width: 268, height: 150 }],
+        ["above", { width: 268, height: 150 }],
+        ["updated", { width: 268, height: 150 }],
+        ["sib1", { width: 268, height: 150 }],
+        ["sib2", { width: 268, height: 150 }],
+        ["otherCol", { width: 268, height: 150 }],
       ]);
 
       const nodes = [root, above, updated, sib1, sib2, otherCol];
@@ -915,12 +916,12 @@ describe("autoLayout — stable-anchor incremental brainstorm layout engine", ()
 
       // Both sib1 and sib2 cascaded downward cleanly
       expect(delta.movedNodeIds).toEqual(["sib1", "sib2"]);
-      expect(delta.previousPositions.get("sib1")).toEqual({ x: 420, y: 224 });
-      expect(delta.previousPositions.get("sib2")).toEqual({ x: 420, y: 448 });
+      expect(delta.previousPositions.get("sib1")).toEqual({ x: 336, y: 174 });
+      expect(delta.previousPositions.get("sib2")).toEqual({ x: 336, y: 348 });
 
       const updatedEstimatedH = estimateNodeSize(updated).height;
       const effectiveSizes = new Map(staleNodeSizes);
-      effectiveSizes.set("updated", { width: 340, height: updatedEstimatedH });
+      effectiveSizes.set("updated", { width: 268, height: updatedEstimatedH });
 
       const afterNodes = nodes.map((n) => {
         const p = delta.positions.get(n.id);
@@ -933,8 +934,8 @@ describe("autoLayout — stable-anchor incremental brainstorm layout engine", ()
         const prev = delta.previousPositions.get(n.id);
         return prev ? { ...n, x: prev.x, y: prev.y } : n;
       });
-      expect(restored.find((n) => n.id === "sib1")?.y).toBe(224);
-      expect(restored.find((n) => n.id === "sib2")?.y).toBe(448);
+      expect(restored.find((n) => n.id === "sib1")?.y).toBe(174);
+      expect(restored.find((n) => n.id === "sib2")?.y).toBe(348);
     });
 
     it("keeps pinned and busy nodes strictly stationary (0 displacement) and skips pushed nodes cleanly past pinned obstacles below", () => {
@@ -1010,6 +1011,201 @@ describe("autoLayout — stable-anchor incremental brainstorm layout engine", ()
         edges: [],
       });
       expect(deltaBad.movedNodeIds).toEqual([]);
+    });
+  });
+
+  describe("[v0.6.1 R2 P1-5 / P2-6] table calibration & fontScaleFactor-aware estimateNodeSize", () => {
+    it("[P1-5] estimates 4-8 row tables and multi-line column headers conservatively >= real DOM height", () => {
+      const table4Rows = createTableNode({
+        id: "tbl-4",
+        workspaceId: "ws-1",
+        title: "方案指标对比",
+        width: 480,
+        height: null,
+        table: {
+          columns: [
+            { id: "c1", label: "评估维度" },
+            { id: "c2", label: "方案 A" },
+            { id: "c3", label: "方案 B" },
+          ],
+          rows: Array.from({ length: 4 }, (_, i) => ({
+            id: `r-${i}`,
+            cells: { c1: `维度 ${i + 1}`, c2: "快速落地", c3: "长期扩展" },
+          })),
+        },
+      });
+      const table8Rows = createTableNode({
+        id: "tbl-8",
+        workspaceId: "ws-1",
+        title: "方案指标对比",
+        width: 480,
+        height: null,
+        table: {
+          columns: table4Rows.table.columns,
+          rows: Array.from({ length: 8 }, (_, i) => ({
+            id: `r-${i}`,
+            cells: { c1: `维度 ${i + 1}`, c2: "快速落地", c3: "长期扩展" },
+          })),
+        },
+      });
+      const tableMultiLineHeaders = createTableNode({
+        id: "tbl-multiline-hdr",
+        workspaceId: "ws-1",
+        title: "方案指标对比",
+        width: 480,
+        height: null,
+        table: {
+          columns: [
+            { id: "c1", label: "核心业务架构评估维度说明" },
+            { id: "c2", label: "方案 A（短期快速上线成本估算）" },
+            { id: "c3", label: "方案 B（长期多租户水平扩展收益）" },
+          ],
+          rows: table4Rows.table.rows,
+        },
+      });
+
+      const h4 = estimateNodeSize(table4Rows).height;
+      const h8 = estimateNodeSize(table8Rows).height;
+      const hMultiHdr = estimateNodeSize(tableMultiLineHeaders).height;
+
+      // 4-row table DOM budget: baseChrome(56) + title(32) + header(36) + 4*row(36) = 268px
+      expect(h4).toBeGreaterThanOrEqual(268);
+      // 8-row table DOM budget: 56 + 32 + 36 + 8*36 = 412px
+      expect(h8).toBeGreaterThanOrEqual(412);
+      expect(h8 - h4).toBeGreaterThanOrEqual(4 * 36);
+      // Multi-line wrapped column headers must expand headerRowH strictly beyond single-line header
+      expect(hMultiHdr).toBeGreaterThanOrEqual(h4 + 19);
+    });
+
+    it("[P2-6] scales note, table, and timeline heights conservatively when fontScaleFactor > 1", () => {
+      const compactNote = makeNode("compact-note", {
+        width: 268,
+        height: null,
+        title: "高密度精简笔记卡片",
+        content: [
+          "这是一段在 268px 宽度下会随大字号显著换行的中文正文内容。",
+          "需要确保 large 和 xlarge 字体倍率不会低估实际渲染高度。",
+          "同时验证自动整理布局在更大字号下仍保留安全间距。",
+        ].join("\n"),
+      });
+      const kpNote = makeNode("kp-note", {
+        width: 268,
+        height: null,
+        title: "核心架构权衡",
+        content: "",
+        aiMeta: {
+          providerId: "demo",
+          model: "demo",
+          status: "completed",
+          timestampLabel: "",
+          keyPoints: [
+            "优先保证离线优先读写与本地低延迟响应",
+            "通过局部增量重排避免全局视口抖动",
+            "在超大字号下为卡片留出充足垂直余量",
+          ],
+          keyPointsSource: "stream",
+        },
+      });
+      const tbl = createTableNode({
+        id: "tbl-scale",
+        workspaceId: "ws-1",
+        title: "字号缩放表格",
+        width: 480,
+        height: null,
+        table: {
+          columns: [
+            { id: "c1", label: "指标名称" },
+            { id: "c2", label: "目标基线" },
+          ],
+          rows: Array.from({ length: 5 }, (_, i) => ({
+            id: `r-${i}`,
+            cells: { c1: `指标 ${i + 1}`, c2: "达标且保留冗余余量" },
+          })),
+        },
+      });
+      const tl = createTimelineTaskNode({
+        id: "tl-scale",
+        workspaceId: "ws-1",
+        title: "字号缩放时间线",
+        width: 480,
+        height: null,
+        timeline: {
+          lane: "字号缩放时间线",
+          description: "记录关键里程碑和上线检查项",
+          items: Array.from({ length: 5 }, (_, i) =>
+            createTimelineTaskItem({
+              id: `it-${i}`,
+              title: `阶段任务与验收检查 ${i + 1}`,
+              status: "todo",
+              priority: "medium",
+              startRatio: i * 0.15,
+              endRatio: Math.min(1, i * 0.15 + 0.2),
+            }),
+          ),
+        },
+      });
+
+      const noteStd = estimateNodeSize(compactNote, { fontScaleFactor: 1 }).height;
+      const noteLarge = estimateNodeSize(compactNote, { fontScaleFactor: 1.125 }).height;
+      const noteXLarge = estimateNodeSize(compactNote, { fontScaleFactor: 1.25 }).height;
+      expect(noteLarge).toBeGreaterThan(noteStd);
+      expect(noteXLarge).toBeGreaterThan(noteLarge);
+
+      expect(estimateNodeSize(kpNote, { fontScaleFactor: 1.25 }).height).toBeGreaterThan(
+        estimateNodeSize(kpNote, { fontScaleFactor: 1 }).height,
+      );
+      expect(estimateNodeSize(tbl, { fontScaleFactor: 1.25 }).height).toBeGreaterThan(
+        estimateNodeSize(tbl, { fontScaleFactor: 1 }).height,
+      );
+      expect(estimateNodeSize(tl, { fontScaleFactor: 1.25 }).height).toBeGreaterThan(
+        estimateNodeSize(tl, { fontScaleFactor: 1 }).height,
+      );
+
+      // organizeWorkspaceLayout propagates fontScaleFactor when resolving node sizes
+      const sibA = makeNode("sib-a", {
+        x: 0,
+        y: 0,
+        width: 268,
+        height: null,
+        title: compactNote.title,
+        content: compactNote.content,
+        isRoot: true,
+        createdAt: 1,
+      });
+      const sibB = makeNode("sib-b", {
+        x: 0,
+        y: 10,
+        width: 268,
+        height: null,
+        title: compactNote.title,
+        content: compactNote.content,
+        parentId: "sib-a",
+        createdAt: 2,
+      });
+      const sibC = makeNode("sib-c", {
+        x: 0,
+        y: 20,
+        width: 268,
+        height: null,
+        title: compactNote.title,
+        content: compactNote.content,
+        parentId: "sib-a",
+        createdAt: 3,
+      });
+      const organized = organizeWorkspaceLayout({
+        nodes: [sibA, sibB, sibC],
+        edges: [makeBranch("e1", "sib-a", "sib-b"), makeBranch("e2", "sib-a", "sib-c")],
+        fontScaleFactor: 1.25,
+      });
+      const posB = organized.positions.get("sib-b");
+      const posC = organized.positions.get("sib-c");
+      expect(posB).toBeDefined();
+      expect(posC).toBeDefined();
+      if (posB && posC) {
+        expect(Math.abs(posC.y - posB.y)).toBeGreaterThanOrEqual(
+          noteXLarge + AUTO_LAYOUT_MIN_GAP_PX,
+        );
+      }
     });
   });
 });

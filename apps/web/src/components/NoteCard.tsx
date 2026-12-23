@@ -40,22 +40,6 @@ export function getAskAiShortcutLabel(): string {
   return "Ctrl+J";
 }
 
-function deriveFirstSentence(raw: string): string {
-  const cleaned = raw
-    .replace(/^#{1,6}\s+/gm, "")
-    .replace(/[*_`~>#-]/g, " ")
-    .replace(/\s+/g, " ")
-    .trim();
-  if (cleaned.length === 0) {
-    return "";
-  }
-  const match = cleaned.match(/^.+?[。！？.!?](?=\s|$)/);
-  if (match?.[0]) {
-    return match[0].trim();
-  }
-  return cleaned.length > 72 ? `${cleaned.slice(0, 72)}…` : cleaned;
-}
-
 function getCardDisplayTitle(node: NoteLikeNode, nodeHasAi: boolean): string {
   const cleanTitle = node.title.trim();
   if (cleanTitle.length > 0) {
@@ -453,8 +437,6 @@ export const NoteCard = memo(function NoteCard({
   const askButtonVariant = !editHasContent ? "is-empty" : nodeHasAi ? "is-outlined" : "is-solid";
   const askButtonLabel = nodeHasAi ? "重新回答" : "问 AI";
 
-  const midSummary = effectiveKeyPoints[0] || deriveFirstSentence(node.content) || node.summary;
-
   return (
     <article
       ref={setArticleRef}
@@ -624,8 +606,10 @@ export const NoteCard = memo(function NoteCard({
               </ul>
             ) : isStreaming ? (
               <div className="note__streaming-placeholder">
-                <span>正在思考并提炼要点</span>
-                <span className="card__caret" aria-hidden="true" />
+                <span className="note__streaming-text">
+                  {node.content.trim() || "正在思考并提炼要点"}
+                  <span className="card__caret" aria-hidden="true" />
+                </span>
               </div>
             ) : null}
 
@@ -762,13 +746,9 @@ export const NoteCard = memo(function NoteCard({
       </div>
 
       <div className="card__mid" aria-hidden="true">
-        <div className="card__mid-title">{displayTitle || "自由笔记"}</div>
-        <div className="card__mid-summary">{midSummary}</div>
-        <div className="card__skeleton">
-          <i className="card__skeleton-line" style={{ width: "88%" }} />
-          <i className="card__skeleton-line" style={{ width: "74%" }} />
-          <i className="card__skeleton-line" style={{ width: "82%" }} />
-          <i className="card__skeleton-line" style={{ width: "55%" }} />
+        <div className="card__mid-title">
+          {rootBadge}
+          <span>{displayTitle || "自由笔记"}</span>
         </div>
       </div>
     </article>

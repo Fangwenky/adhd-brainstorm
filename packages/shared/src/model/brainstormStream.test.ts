@@ -251,23 +251,26 @@ describe("Brainstorm cross-model single-stream protocol & parser", () => {
     ]);
   });
 
-  it("enforces hard circuit breakers: MAX_OPS_PER_TURN = 24 and MAX_CREATED_PER_TURN = 12", () => {
-    // 1. 15 create_node ops -> first 12 accepted, 3 skipped with max_created_exceeded
+  it("enforces hard circuit breakers: MAX_OPS_PER_TURN = 32 and MAX_CREATED_PER_TURN = 16", () => {
+    expect(MAX_OPS_PER_TURN).toBe(32);
+    expect(MAX_CREATED_PER_TURN).toBe(16);
+
+    // 1. 20 create_node ops -> first 16 accepted, 4 skipped with max_created_exceeded
     const manyCreates = [
       BRAINSTORM_OPS_MARKER,
-      ...Array.from({ length: 15 }, (_, i) =>
+      ...Array.from({ length: 20 }, (_, i) =>
         JSON.stringify({ op: "create_node", tempId: `t${i + 1}`, title: `Node ${i + 1}` }),
       ),
     ].join("\n");
     const createSnap = parseBrainstormStream(manyCreates);
     expect(createSnap.ops).toHaveLength(MAX_CREATED_PER_TURN);
-    expect(createSnap.skippedOps).toHaveLength(3);
+    expect(createSnap.skippedOps).toHaveLength(4);
     expect(createSnap.skippedOps.every((d) => d.reason === "max_created_exceeded")).toBe(true);
 
-    // 2. 30 update_node ops -> first 24 accepted, 6 skipped with max_ops_exceeded
+    // 2. 38 update_node ops -> first 32 accepted, 6 skipped with max_ops_exceeded
     const manyOps = [
       BRAINSTORM_OPS_MARKER,
-      ...Array.from({ length: 30 }, (_, i) =>
+      ...Array.from({ length: 38 }, (_, i) =>
         JSON.stringify({ op: "update_node", nodeId: `N${i + 1}`, title: `Renamed ${i + 1}` }),
       ),
     ].join("\n");
@@ -528,7 +531,7 @@ describe("Brainstorm cross-model single-stream protocol & parser", () => {
     // 5. NaN / Infinity numeric options never bypass limits
     const manyOps = [
       BRAINSTORM_OPS_MARKER,
-      ...Array.from({ length: 30 }, (_, i) =>
+      ...Array.from({ length: MAX_OPS_PER_TURN + 6 }, (_, i) =>
         JSON.stringify({ op: "update_node", nodeId: `N${i + 1}`, title: `T${i + 1}` }),
       ),
     ].join("\n");
