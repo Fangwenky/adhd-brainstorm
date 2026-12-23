@@ -12,10 +12,12 @@ export {
   AUTO_LAYOUT_MAX_VERTICAL_TRAVEL_PX,
   AUTO_LAYOUT_MIN_GAP_PX,
   computeRectAxisGap,
+  estimateNodeSize,
   type LayoutDeltaResult,
   type LayoutPoint,
   type LayoutRect,
   type LayoutReparentedSubtreeOptions,
+  type LayoutSize,
   layoutRectsCollide,
   layoutReparentedSubtree,
   type NodeSizeInput,
@@ -23,6 +25,8 @@ export {
   organizeWorkspaceLayout,
   type PlaceNewBrainstormNodeOptions,
   placeNewBrainstormNode,
+  type RelaxAfterNodeResizeOptions,
+  relaxAfterNodeResize,
   resolveLayoutNodeSize,
 } from "./graph/autoLayout.js";
 export {

@@ -1697,4 +1697,48 @@ describe("ADHD-Brainstorm v0.6-M3: Single Right-Panel 对话 | 卡片 Fusion, Br
     });
     expect(document.querySelector(`.card[data-node-id="${turn2NodeId}"]`)).toBeTruthy();
   }, 15_000);
+
+  it("[v0.6 Hotfix P2] 360px narrow screen chat context bar truncates long focus title with ellipsis CSS", () => {
+    installViewportMock(360, 740);
+    const css = readFileSync(resolve(process.cwd(), "src/styles.css"), "utf8");
+
+    const contextLeftRule = /\.brainstorm-chat__context-left\s*\{([^}]*)\}/.exec(css)?.[1] ?? "";
+    expect(contextLeftRule).toContain("min-width: 0");
+    expect(contextLeftRule).toContain("overflow: hidden");
+
+    const focusBtnRule = /\.brainstorm-chat__focus-btn\s*\{([^}]*)\}/.exec(css)?.[1] ?? "";
+    expect(focusBtnRule).toContain("min-width: 0");
+    expect(focusBtnRule).toContain("overflow: hidden");
+    expect(focusBtnRule).toContain("text-overflow: ellipsis");
+    expect(focusBtnRule).toContain("white-space: nowrap");
+
+    const focusLabelRule = /\.brainstorm-chat__focus-label\s*\{([^}]*)\}/.exec(css)?.[1] ?? "";
+    expect(focusLabelRule).toContain("min-width: 0");
+    expect(focusLabelRule).toContain("overflow: hidden");
+    expect(focusLabelRule).toContain("text-overflow: ellipsis");
+    expect(focusLabelRule).toContain("white-space: nowrap");
+
+    const longTitleNode = createNoteNode({
+      id: "node-long-title-360",
+      workspaceId: "ws-hub-0",
+      title: "这是一个在 360px 窄屏下应当显示省略号而非硬裁切的超长聚焦节点标题",
+      isRoot: true,
+      createdAt: 1_000,
+      updatedAt: 1_000,
+    });
+    const scrollMap = { current: new Map<string, number>() };
+    const { container } = render(
+      <ControlledChatHarness
+        nodes={[longTitleNode]}
+        savedScrollTopRef={scrollMap}
+        onSendMessage={vi.fn(() => true)}
+      />,
+    );
+
+    const focusBtn = container.querySelector<HTMLButtonElement>('[data-chat-focus-btn="true"]');
+    expect(focusBtn).not.toBeNull();
+    const focusLabel = focusBtn?.querySelector<HTMLSpanElement>(".brainstorm-chat__focus-label");
+    expect(focusLabel).not.toBeNull();
+    expect(focusLabel?.textContent).toContain(longTitleNode.title);
+  });
 });

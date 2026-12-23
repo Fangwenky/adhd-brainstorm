@@ -14,6 +14,7 @@ import {
   createBrainstormStreamParser,
   createBrainstormTurnExecutor,
   createChatMessage,
+  estimateNodeSize,
   type GraphOp,
   type GraphOpSkippedEntry,
   type GraphOpsState,
@@ -28,6 +29,7 @@ import {
   placeNewBrainstormNode,
   type RedoBrainstormTurnResult,
   redoBrainstormTurn,
+  relaxAfterNodeResize,
   remapBrainstormTurnUndoEntry,
   type StreamErrorCode,
   type StreamRequest,
@@ -1180,10 +1182,11 @@ export class BrainstormController {
         defaultProviderId: profile.id,
       });
 
-      // Track pre-move snapshots for nodes shifted purely by autoLayout (reparent descendants / organize_layout)
+      // Track pre-move snapshots for nodes shifted purely by autoLayout (update_node reflow / reparent descendants / organize_layout)
       const layoutPreMoveNodes = new Map<string, CanvasNode>();
       const layoutTouchedNodeIds = new Set<string>();
       const createdInThisTurn = new Set<string>();
+      const updatedInThisTurn = new Set<string>();
       // Preserve tombstones produced during this turn even if caller's getWorkspaceGraph only keeps active items
       const deletedNodesInTurn = new Map<string, CanvasNode>();
       const deletedEdgesInTurn = new Map<string, CanvasEdge>();
@@ -1251,6 +1254,7 @@ export class BrainstormController {
           active.protectedIds.add(nid);
         }
         for (const nid of step.updatedNodeIds) {
+          updatedInThisTurn.add(nid);
           active.protectedIds.add(nid);
         }
         for (const nid of step.deletedNodeIds) {
@@ -1274,7 +1278,32 @@ export class BrainstormController {
         let nextNodes = step.state.nodes.map(cloneNode);
         const nextEdges = step.state.edges.map((e) => ({ ...e }));
 
-        const nodeSizes = this.getNodeSizes?.(targetWorkspaceId);
+        const rawNodeSizes = this.getNodeSizes?.(targetWorkspaceId);
+        let nodeSizes: ReadonlyMap<string, NodeSizeInput> | undefined = rawNodeSizes;
+        if (updatedInThisTurn.size > 0 || createdInThisTurn.size > 0) {
+          const mergedSizes = new Map<string, NodeSizeInput>(rawNodeSizes ?? []);
+          for (const node of nextNodes) {
+            if (node.deletedAt !== null) {
+              continue;
+            }
+            if (updatedInThisTurn.has(node.id) || createdInThisTurn.has(node.id)) {
+              const existingSize = mergedSizes.get(node.id);
+              const baseHeight =
+                existingSize?.height ??
+                (node.height !== null && Number.isFinite(node.height) && node.height > 0
+                  ? node.height
+                  : 0);
+              const estimated = estimateNodeSize(node);
+              mergedSizes.set(node.id, {
+                width: existingSize
+                  ? Math.max(existingSize.width, estimated.width)
+                  : estimated.width,
+                height: Math.max(baseHeight, estimated.height),
+              });
+            }
+          }
+          nodeSizes = mergedSizes;
+        }
         const basePinned = this.getPinnedNodeIds?.(targetWorkspaceId);
         const effectivePinned = new Set<string>(basePinned ?? []);
         for (const busyId of liveBusyIds) {
@@ -1291,12 +1320,13 @@ export class BrainstormController {
           const createdIdx = nextNodes.findIndex((n) => n.id === createdId);
           const createdNode = createdIdx >= 0 ? nextNodes[createdIdx] : undefined;
           if (createdNode) {
+            const createdEstimate = estimateNodeSize(createdNode);
             const placed = placeNewBrainstormNode({
               parentId: createdNode.parentId,
               newNodeKind: createdNode.kind,
               newNodeSize: {
                 width: createdNode.width,
-                ...(createdNode.height !== null ? { height: createdNode.height } : {}),
+                height: createdNode.height !== null ? createdNode.height : createdEstimate.height,
               },
               nodes: preOpNodes,
               edges: preOpEdges,
@@ -1317,6 +1347,40 @@ export class BrainstormController {
                 createdNodeOrigins.set(createdNode.id, { x: parentNode.x, y: parentNode.y });
               }
             }
+          }
+        } else if (op.op === "update_node" && step.updatedNodeIds.length > 0) {
+          const delta = relaxAfterNodeResize({
+            updatedNodeIds: step.updatedNodeIds,
+            nodes: nextNodes,
+            edges: nextEdges,
+            nodeSizes,
+            pinnedNodeIds: basePinned,
+            busyNodeIds: liveBusyIds,
+          });
+          if (delta.movedNodeIds.length > 0) {
+            const moveTs = this.now();
+            nextNodes = nextNodes.map((node) => {
+              const targetPos = delta.positions.get(node.id);
+              if (!targetPos) {
+                return node;
+              }
+              if (!createdInThisTurn.has(node.id) && !layoutPreMoveNodes.has(node.id)) {
+                layoutPreMoveNodes.set(node.id, cloneNode(node));
+              }
+              layoutTouchedNodeIds.add(node.id);
+              active.protectedIds.add(node.id);
+              layoutMovedPositions.set(node.id, targetPos);
+              const prevPos = delta.previousPositions.get(node.id);
+              if (prevPos) {
+                layoutPreviousPositions.set(node.id, prevPos);
+              }
+              return {
+                ...node,
+                x: targetPos.x,
+                y: targetPos.y,
+                updatedAt: nextMonotonicTimestamp(moveTs, node.updatedAt),
+              };
+            });
           }
         } else if (op.op === "reparent_node" && step.updatedNodeIds.length > 0) {
           const targetId = step.updatedNodeIds[0];
