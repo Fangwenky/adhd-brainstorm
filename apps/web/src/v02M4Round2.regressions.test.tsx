@@ -18,6 +18,7 @@ import {
   canvasNodeToSyncInput,
   seedDemoDatasetIntoStorage,
 } from "./persistence/spatialPersistence.js";
+import { openCardInSidebar } from "./test/panelHelpers.js";
 
 function createOfflineFetch(): typeof fetch {
   return vi.fn(
@@ -128,7 +129,7 @@ describe("PR #14 Round 2 Regressions: 1 P0 + 11 P1 + Core P2", () => {
       return el as HTMLElement;
     });
 
-    fireEvent.click(cardEl);
+    openCardInSidebar(cardEl);
     const panel = await waitFor(
       () => document.querySelector<HTMLElement>('[data-unified-panel="true"]') as HTMLElement,
     );
@@ -205,7 +206,7 @@ describe("PR #14 Round 2 Regressions: 1 P0 + 11 P1 + Core P2", () => {
     // 5. Deleting a node
     triggerHoverDim();
     const cardD = document.querySelector<HTMLElement>('[data-node-id="D"]') as HTMLElement;
-    fireEvent.click(cardD);
+    openCardInSidebar(cardD);
     const panel = await waitFor(
       () => document.querySelector<HTMLElement>('[data-unified-panel="true"]') as HTMLElement,
     );
@@ -398,7 +399,7 @@ describe("PR #14 Round 2 Regressions: 1 P0 + 11 P1 + Core P2", () => {
 
     // Convert Note D -> Table (creates a `convert` undo pill!)
     const cardD = document.querySelector<HTMLElement>('[data-node-id="D"]') as HTMLElement;
-    fireEvent.click(cardD);
+    openCardInSidebar(cardD);
     const panel = await waitFor(
       () => document.querySelector<HTMLElement>('[data-unified-panel="true"]') as HTMLElement,
     );
@@ -466,7 +467,9 @@ describe("PR #14 Round 2 Regressions: 1 P0 + 11 P1 + Core P2", () => {
     });
 
     // 1. Table AI generation keeps subform open so 停止生成 & error stay visible!
-    fireEvent.click(document.querySelector<HTMLElement>('[data-node-id="tbl-p15"]') as HTMLElement);
+    openCardInSidebar(
+      document.querySelector<HTMLElement>('[data-node-id="tbl-p15"]') as HTMLElement,
+    );
     const panel = await waitFor(
       () => document.querySelector<HTMLElement>('[data-unified-panel="true"]') as HTMLElement,
     );
@@ -536,7 +539,7 @@ describe("PR #14 Round 2 Regressions: 1 P0 + 11 P1 + Core P2", () => {
 
     // Spawn a child AI follow-up card from parent A via UnifiedRightPanel bottom composer so a deferred `branch` edge (A -> child) is created!
     const cardA = document.querySelector<HTMLElement>('[data-node-id="A"]') as HTMLElement;
-    fireEvent.click(cardA);
+    openCardInSidebar(cardA);
     const followUpInput = screen.getByLabelText("追问输入框") as HTMLTextAreaElement;
     fireEvent.change(followUpInput, { target: { value: "流式子分支测试" } });
     fireEvent.click(document.querySelector('[data-followup-send-btn="true"]') as HTMLButtonElement);
@@ -639,7 +642,7 @@ describe("PR #14 Round 2 Regressions: 1 P0 + 11 P1 + Core P2", () => {
     const cardA = await waitFor(
       () => document.querySelector<HTMLElement>('[data-node-id="A"]') as HTMLElement,
     );
-    fireEvent.click(cardA);
+    openCardInSidebar(cardA);
     const bodyEl = await waitFor(
       () => document.querySelector<HTMLElement>("[data-card-body-id='A']") as HTMLElement,
     );
@@ -654,9 +657,8 @@ describe("PR #14 Round 2 Regressions: 1 P0 + 11 P1 + Core P2", () => {
     expect(textNode).toBeTruthy();
     const resolvedTextNode = textNode as Text;
 
-    // Open per-card `···` menu on TimelineTaskCard E
-    const cardE = document.querySelector<HTMLElement>('[data-node-id="E"]') as HTMLElement;
-    const moreBtn = within(cardE).getByRole("button", { name: "时间线更多操作" });
+    // Open per-card `···` menu on expanded NoteCard A
+    const moreBtn = within(cardA).getByRole("button", { name: "更多操作" });
     fireEvent.click(moreBtn);
     expect(moreBtn.getAttribute("aria-expanded")).toBe("true");
 
@@ -784,13 +786,13 @@ describe("PR #14 Round 2 Regressions: 1 P0 + 11 P1 + Core P2", () => {
     fireEvent.click(screen.getByRole("button", { name: "减弱" }));
     fireEvent.click(screen.getByRole("button", { name: "关闭设置" }));
 
-    // P2-1: Open left sidebar (288px), then click wide card -> UnifiedRightPanel opens and left edge MUST stay >= 288px!
+    // P2-1: Open left sidebar (288px), then open wide card in UnifiedRightPanel -> left edge MUST stay >= 288px!
     fireEvent.click(screen.getByRole("button", { name: "侧边栏" }));
     const worldEl = document.querySelector<HTMLElement>(
       ".workspace-layer .world-container",
     ) as HTMLElement;
     await waitFor(() => expect(worldEl.style.transform).toContain("translate("));
-    fireEvent.click(cardEl);
+    openCardInSidebar(cardEl);
     fireEvent.doubleClick(cardEl);
 
     const panel = await waitFor(

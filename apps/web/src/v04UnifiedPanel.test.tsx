@@ -21,6 +21,7 @@ import {
   canvasNodeToSyncInput,
   seedDemoDatasetIntoStorage,
 } from "./persistence/spatialPersistence.js";
+import { expandCardOnCanvas, openCardInSidebar } from "./test/panelHelpers.js";
 
 function createOfflineFetch(): typeof fetch {
   return vi.fn(
@@ -238,8 +239,8 @@ describe("ADHD-Brainstorm v0.4-M2 Acceptance Suite (Designer §8 & Planner PR 2)
       return el as HTMLElement;
     });
 
-    // Click card to open panel -> shows Context Source Badge with 1 connected card
-    fireEvent.click(mainCard);
+    // Open card in panel -> shows Context Source Badge with 1 connected card
+    openCardInSidebar(mainCard);
     const panel = await waitFor(
       () => document.querySelector<HTMLElement>('[data-unified-panel="true"]') as HTMLElement,
     );
@@ -292,8 +293,9 @@ describe("ADHD-Brainstorm v0.4-M2 Acceptance Suite (Designer §8 & Planner PR 2)
     await waitFor(() => {
       expect(mainCard.getAttribute("data-ai-status")).toBe("completed");
       expect(mainCard.getAttribute("data-has-ai-answer")).toBe("true");
-      expect(mainCard.textContent).toContain("批次处理减少切换");
     });
+    expandCardOnCanvas(mainCard);
+    expect(mainCard.textContent).toContain("批次处理减少切换");
 
     // Card now has AI answer -> inline edit button reads "重新回答"!
     fireEvent.doubleClick(mainCard);
@@ -322,8 +324,9 @@ describe("ADHD-Brainstorm v0.4-M2 Acceptance Suite (Designer §8 & Planner PR 2)
     });
     await waitFor(() => {
       expect(mainCard.getAttribute("data-ai-status")).toBe("completed");
-      expect(mainCard.textContent).toContain("第二版新要点");
     });
+    expandCardOnCanvas(mainCard);
+    expect(mainCard.textContent).toContain("第二版新要点");
 
     // Style tab "上一版" restores first AI answer cleanly!
     fireEvent.click(within(panel).getByRole("tab", { name: "样式" }));
@@ -380,15 +383,16 @@ describe("ADHD-Brainstorm v0.4-M2 Acceptance Suite (Designer §8 & Planner PR 2)
       blankNote.querySelector<HTMLButtonElement>(`[data-ask-ai-btn="${blankId}"]`) as HTMLElement,
     );
     await waitFor(() => {
-      expect(blankNote.querySelector("[data-note-meta]")?.textContent).toContain("Demo");
       expect(document.querySelector('[data-ask-demo-hint="true"]')?.textContent).toContain(
         "正在用演示模型",
       );
     });
+    openCardInSidebar(blankNote);
+    expect(document.querySelector('[data-unified-panel="true"]')?.textContent).toContain("Demo");
 
-    // Click card A -> panel bottom follow-up ⌘↵ spawns child `kind: "note"` card with branch edge & switches panel to child
+    // Open card A in panel -> panel bottom follow-up ⌘↵ spawns child `kind: "note"` card with branch edge & switches panel to child
     const cardA = document.querySelector<HTMLElement>('[data-node-id="A"]') as HTMLElement;
-    fireEvent.click(cardA);
+    openCardInSidebar(cardA);
     const panel = document.querySelector<HTMLElement>('[data-unified-panel="true"]') as HTMLElement;
     expect(panel.getAttribute("data-panel-node-id")).toBe("A");
 
@@ -443,8 +447,8 @@ describe("ADHD-Brainstorm v0.4-M2 Acceptance Suite (Designer §8 & Planner PR 2)
     fireEvent.pointerUp(wsLayer, { button: 0, clientX: 240, clientY: 220, pointerId: 1 });
     expect(document.querySelector('[data-unified-panel="true"]')).toBeNull();
 
-    // Single-click card A -> 0ms opens UnifiedRightPanel on 详情 tab
-    fireEvent.click(cardA);
+    // Open card A in UnifiedRightPanel on 详情 tab
+    openCardInSidebar(cardA);
     const panel = document.querySelector<HTMLElement>('[data-unified-panel="true"]') as HTMLElement;
     expect(panel).toBeTruthy();
     expect(panel.getAttribute("data-panel-node-id")).toBe("A");
@@ -483,7 +487,7 @@ describe("ADHD-Brainstorm v0.4-M2 Acceptance Suite (Designer §8 & Planner PR 2)
     const cardA = await waitFor(
       () => document.querySelector<HTMLElement>('[data-node-id="A"]') as HTMLElement,
     );
-    fireEvent.click(cardA);
+    openCardInSidebar(cardA);
     const panel = document.querySelector<HTMLElement>('[data-unified-panel="true"]') as HTMLElement;
     const answerBody = panel.querySelector<HTMLElement>('[data-card-body-id="A"]') as HTMLElement;
     const p = answerBody.querySelector("p") as HTMLElement;
@@ -612,7 +616,7 @@ describe("ADHD-Brainstorm v0.4-M2 Acceptance Suite (Designer §8 & Planner PR 2)
     });
 
     // Open panel on D -> switch to Points tab (marks D busy in busyIds!)
-    fireEvent.click(cardD);
+    openCardInSidebar(cardD);
     const panel = document.querySelector<HTMLElement>('[data-unified-panel="true"]') as HTMLElement;
     fireEvent.click(within(panel).getByRole("tab", { name: /要点/ }));
 
@@ -629,6 +633,9 @@ describe("ADHD-Brainstorm v0.4-M2 Acceptance Suite (Designer §8 & Planner PR 2)
 
     // Close panel (releases busyIds & calls flushDeferredHydration) -> remote update applies immediately!
     fireEvent.keyDown(window, { key: "Escape" });
+    if (document.querySelector('[data-unified-panel="true"]')) {
+      fireEvent.keyDown(window, { key: "Escape" });
+    }
     await waitFor(() => {
       expect(cardD.textContent).toContain("远端覆盖标题");
     });
@@ -644,8 +651,8 @@ describe("ADHD-Brainstorm v0.4-M2 Acceptance Suite (Designer §8 & Planner PR 2)
       () => document.querySelector<HTMLElement>('[data-node-id="D"]') as HTMLElement,
     );
 
-    // 9. Add manual keyPoints to handwritten note D -> canvas face switches to keyPoints, while hasAiAnswer stays FALSE and glyph stays ○!
-    fireEvent.click(cardD);
+    // 9. Add manual keyPoints to handwritten note D -> expanded card shows keyPoints, while hasAiAnswer stays FALSE and glyph stays ○!
+    openCardInSidebar(cardD);
     const panel = document.querySelector<HTMLElement>('[data-unified-panel="true"]') as HTMLElement;
     fireEvent.click(within(panel).getByRole("tab", { name: /要点/ }));
     fireEvent.click(
@@ -747,9 +754,28 @@ describe("ADHD-Brainstorm v0.4-M2 Acceptance Suite (Designer §8 & Planner PR 2)
       nowMs: 1000,
       camera: createCamera(0, 0, 0.2), // zoom 0.2 -> Far-LOD!
       lod: computeLodMetrics(0.2),
+      workspaceLod: "far",
       nodes: [
-        { node: plainNode, height: 180, offsetX: 0, offsetY: 0, textLength: 10, streaming: false },
-        { node: aiNode, height: 180, offsetX: 0, offsetY: 0, textLength: 10, streaming: false },
+        {
+          node: plainNode,
+          width: 180,
+          height: 36,
+          tier: "leaf",
+          offsetX: 0,
+          offsetY: 0,
+          textLength: 10,
+          streaming: false,
+        },
+        {
+          node: aiNode,
+          width: 220,
+          height: 40,
+          tier: "root",
+          offsetX: 0,
+          offsetY: 0,
+          textLength: 10,
+          streaming: false,
+        },
       ],
       edges: [],
       routedEdges: [],
@@ -762,8 +788,10 @@ describe("ADHD-Brainstorm v0.4-M2 Acceptance Suite (Designer §8 & Planner PR 2)
       rubberBand: null,
       reducedMotion: false,
     });
-    // Plain note draws hollow ring ONLY (0 dot arcs); AI note draws ring + 0.38 center dot (1 dot arc)!
-    expect(dotArcs).toHaveLength(1);
+    // v0.8-M2 Far-LOD: dot-and-line network (solid dot for root/branch + hollow ring for leaf via rounded rect)
+    expect(fillStylesUsed.length).toBeGreaterThanOrEqual(2);
+    expect(strokeStylesUsed.length).toBeGreaterThanOrEqual(1);
+    expect(dotArcs.length).toBe(0);
     // Starfield Dark pure B&W verification: zero colored pixels!
     for (const style of [...fillStylesUsed, ...strokeStylesUsed]) {
       expect(style).not.toMatch(/hsl|oklch/i);

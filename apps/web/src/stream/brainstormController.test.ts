@@ -1717,8 +1717,8 @@ describe("BrainstormController — concurrency, isolation, persistence & atomic 
       id: "n-sib-1",
       workspaceId: "ws-reflow",
       x: 420,
-      y: 224,
-      width: 340,
+      y: 48,
+      width: 220,
       height: null,
       parentId: "n-root",
       title: "核心方案与架构",
@@ -1729,8 +1729,8 @@ describe("BrainstormController — concurrency, isolation, persistence & atomic 
       id: "n-sib-2",
       workspaceId: "ws-reflow",
       x: 420,
-      y: 448,
-      width: 340,
+      y: 96,
+      width: 220,
       height: null,
       parentId: "n-root",
       title: "交付验收清单",
@@ -1741,8 +1741,8 @@ describe("BrainstormController — concurrency, isolation, persistence & atomic 
       id: "n-above",
       workspaceId: "ws-reflow",
       x: 420,
-      y: -224,
-      width: 340,
+      y: -48,
+      width: 220,
       height: null,
       parentId: "n-root",
       title: "风险与落地节奏",
@@ -1760,13 +1760,13 @@ describe("BrainstormController — concurrency, isolation, persistence & atomic 
       ],
     ]);
 
-    // Simulate stale pre-update DOM measured sizes (190px from before update_node renders)
+    // Simulate stale pre-update DOM measured sizes (36px single-line pure-title capsule before title wraps to 2 lines -> 56px)
     const staleDomSizes = new Map([
-      ["n-root", { width: 340, height: 190 }],
-      ["n-focus", { width: 268, height: 190 }],
-      ["n-sib-1", { width: 340, height: 190 }],
-      ["n-sib-2", { width: 340, height: 190 }],
-      ["n-above", { width: 340, height: 190 }],
+      ["n-root", { width: 220, height: 40 }],
+      ["n-focus", { width: 220, height: 36 }],
+      ["n-sib-1", { width: 220, height: 36 }],
+      ["n-sib-2", { width: 220, height: 36 }],
+      ["n-above", { width: 220, height: 36 }],
     ]);
 
     const updateOpPayload = [
@@ -1777,10 +1777,10 @@ describe("BrainstormController — concurrency, isolation, persistence & atomic 
         op: "update_node",
         nodeId: "n-focus",
         mode: "append",
-        content:
-          "补充方向：明确并发一致性边界、SLA 目标与灰度回滚要求，覆盖多区域故障切换、缓存失效策略、限流熔断阈值、容量水位预测以及全链路压测基线与值班告警响应规范，确保上线前所有关键风险都有可量化验收标准与一键回滚预案。",
+        title: "目标与核心约束：并发一致性边界、SLA 目标与灰度回滚要求全景梳理",
+        content: "补充方向：明确并发一致性边界、SLA 目标与灰度回滚要求。",
         keyPoints: [
-          "聚焦：细化缓存一致性并补充方案对比表，明确读写分离延迟边界、双写补偿机制、灰度发布节奏与自动回滚触发条件",
+          "聚焦：细化缓存一致性并补充方案对比表",
           "聚焦：补充灰度发布与自动回滚机制设计",
           "聚焦：明确压测基线与告警响应规范",
         ],
@@ -1820,8 +1820,8 @@ describe("BrainstormController — concurrency, isolation, persistence & atomic 
     const opEvt = appliedEvents[0];
     expect(opEvt?.layoutMovedPositions.has("n-sib-1")).toBe(true);
     expect(opEvt?.layoutMovedPositions.has("n-sib-2")).toBe(true);
-    expect(opEvt?.layoutPreviousPositions.get("n-sib-1")).toEqual({ x: 420, y: 224 });
-    expect(opEvt?.layoutPreviousPositions.get("n-sib-2")).toEqual({ x: 420, y: 448 });
+    expect(opEvt?.layoutPreviousPositions.get("n-sib-1")).toEqual({ x: 420, y: 48 });
+    expect(opEvt?.layoutPreviousPositions.get("n-sib-2")).toEqual({ x: 420, y: 96 });
     expect(opEvt?.layoutMovedPositions.has("n-focus")).toBe(false);
     expect(opEvt?.layoutMovedPositions.has("n-above")).toBe(false);
     expect(opEvt?.layoutMovedPositions.has("n-root")).toBe(false);
@@ -1835,10 +1835,10 @@ describe("BrainstormController — concurrency, isolation, persistence & atomic 
       throw new Error("Expected updated and sibling nodes");
     }
     expect(pushedFocus.y).toBe(0);
-    expect(unchangedAbove.y).toBe(-224);
-    expect(pushedSib1.y).toBeGreaterThan(224);
-    expect(pushedSib2.y).toBeGreaterThan(448);
-    expect(pushedSib2.y - (pushedSib1.y + 190)).toBeGreaterThanOrEqual(24);
+    expect(unchangedAbove.y).toBe(-48);
+    expect(pushedSib1.y).toBeGreaterThan(48);
+    expect(pushedSib2.y).toBeGreaterThan(96);
+    expect(pushedSib2.y - (pushedSib1.y + 36)).toBeGreaterThanOrEqual(12);
     expect(pushedFocus.aiMeta?.keyPoints).toHaveLength(5);
 
     const pushedSib1Y = pushedSib1.y;
@@ -1853,8 +1853,8 @@ describe("BrainstormController — concurrency, isolation, persistence & atomic 
     const undoneSib2 = undoneNodes.find((n) => n.id === "n-sib-2");
     expect(undoneFocus?.content).toBe("原始约束内容。");
     expect(undoneFocus?.aiMeta?.keyPoints).toEqual(["明确核心验收指标", "识别时间与人力边界"]);
-    expect(undoneSib1?.y).toBe(224);
-    expect(undoneSib2?.y).toBe(448);
+    expect(undoneSib1?.y).toBe(48);
+    expect(undoneSib2?.y).toBe(96);
 
     // Atomic redoTurn cleanly re-applies BOTH updated content/keyPoints AND downward-pushed sibling y!
     const redoOutcome = await controller.redoTurn("ws-reflow");
@@ -1894,9 +1894,9 @@ describe("BrainstormController — concurrency, isolation, persistence & atomic 
       id: "n-pinned",
       workspaceId: "ws-pin-busy",
       x: 420,
-      y: 224,
-      width: 340,
-      height: 180,
+      y: 68,
+      width: 220,
+      height: 36,
       title: "已固定卡片",
       createdAt: 1_001,
       updatedAt: 1_001,
@@ -1905,9 +1905,9 @@ describe("BrainstormController — concurrency, isolation, persistence & atomic 
       id: "n-busy",
       workspaceId: "ws-pin-busy",
       x: 420,
-      y: 428,
-      width: 340,
-      height: 180,
+      y: 116,
+      width: 220,
+      height: 36,
       title: "拖拽中卡片",
       createdAt: 1_002,
       updatedAt: 1_002,
@@ -1916,9 +1916,9 @@ describe("BrainstormController — concurrency, isolation, persistence & atomic 
       id: "n-free",
       workspaceId: "ws-pin-busy",
       x: 420,
-      y: 230,
-      width: 340,
-      height: 180,
+      y: 48,
+      width: 220,
+      height: 36,
       title: "自由卡片",
       createdAt: 1_003,
       updatedAt: 1_003,
@@ -1936,13 +1936,9 @@ describe("BrainstormController — concurrency, isolation, persistence & atomic 
         op: "update_node",
         nodeId: "n-focus",
         mode: "append",
-        content:
-          "补充高可用与容灾约束说明：明确多活切换 RTO/RPO 上限、并发写入冲突解决策略、灰度放量分批指标、自动熔断与降级回滚阈值以及压测演练验收清单，确保关键链路具备可验证的韧性保障。",
-        keyPoints: [
-          "新增要点 3：高可用 SLA 指标与容灾演练，覆盖多活切换窗口、并发写入冲突合并边界与异常自动熔断回滚阈值",
-          "新增要点 4：并发写入与冲突合并边界",
-          "新增要点 5：灰度放量与异常熔断阈值",
-        ],
+        title: "目标与核心约束：高可用容灾切换与并发冲突边界全景梳理说明",
+        content: "补充高可用与容灾约束说明。",
+        keyPoints: ["新增要点 3：高可用 SLA 指标与容灾演练", "新增要点 4：并发写入与冲突合并边界"],
       }),
       BRAINSTORM_END_OPS_MARKER,
     ].join("\n");
@@ -1971,10 +1967,10 @@ describe("BrainstormController — concurrency, isolation, persistence & atomic 
     expect(res.status).toBe("completed");
     const afterNodes = workspaces.get("ws-pin-busy")?.nodes ?? [];
     expect(afterNodes.find((n) => n.id === "n-focus")?.y).toBe(0);
-    expect(afterNodes.find((n) => n.id === "n-pinned")?.y).toBe(224);
-    expect(afterNodes.find((n) => n.id === "n-busy")?.y).toBe(428);
-    // Free sibling skipped cleanly below BOTH pinned and busy immovable obstacles (428 + 180 + 24 = 632)
-    expect(afterNodes.find((n) => n.id === "n-free")?.y).toBeGreaterThanOrEqual(632);
+    expect(afterNodes.find((n) => n.id === "n-pinned")?.y).toBe(68);
+    expect(afterNodes.find((n) => n.id === "n-busy")?.y).toBe(116);
+    // Free sibling skipped cleanly below BOTH pinned and busy immovable obstacles (116 + 36 + 12 = 164)
+    expect(afterNodes.find((n) => n.id === "n-free")?.y).toBeGreaterThanOrEqual(164);
   });
 
   it("[v0.7-M1 D2] merges parser.skippedOps into persisted applied_summary_json alongside executor-skipped ops and clamps oversized v0.7 fields safely", async () => {
@@ -2465,11 +2461,11 @@ describe("BrainstormController — concurrency, isolation, persistence & atomic 
     const shiftedBelow = afterTurnNodes.find((n) => n.id === "n-sib-below");
     expect(mergedTop?.aiMeta?.keyPoints).toHaveLength(5);
     expect(mergedTop?.content).toContain("L1/L2/L3 分层上下文工程");
-    // relaxAfterNodeResize pushed sibBelow downward to prevent overlap!
-    expect(shiftedBelow?.y).toBeGreaterThan(196);
+    // v0.8-M2 pure-title invariant: merging keyPoints/body NEVER bloats collapsed title height or shifts siblings!
+    expect(shiftedBelow?.y).toBe(196);
     const shiftedY = shiftedBelow?.y ?? 0;
 
-    // Atomic undo restores BOTH merged node content/keyPoints AND sibBelow original y=196!
+    // Atomic undo restores merged node content/keyPoints cleanly while keeping sibling stationary
     const undone = await controller.undoTurn("ws-dedup-e2e");
     expect(undone).not.toBeNull();
     const afterUndoNodes =
@@ -2480,7 +2476,7 @@ describe("BrainstormController — concurrency, isolation, persistence & atomic 
     expect(topAfterUndo?.aiMeta?.keyPoints).toEqual(["要点 1"]);
     expect(belowAfterUndo?.y).toBe(196);
 
-    // Atomic redo re-applies BOTH merged content/keyPoints AND shifted sibBelow y!
+    // Atomic redo re-applies merged content/keyPoints cleanly!
     const redone = await controller.redoTurn("ws-dedup-e2e");
     expect(redone).not.toBeNull();
     const afterRedoNodes =

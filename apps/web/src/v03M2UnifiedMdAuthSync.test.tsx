@@ -131,8 +131,8 @@ describe("ADHD-Brainstorm v0.3-M2 Behavioral & Integration Suite", () => {
     expect(cardD.querySelector(".note__title-input")).toBeNull();
     expect(cardD.querySelector("input")).toBeNull();
 
-    // Browse mode renders SafeMarkdown with first-line H1 heading
-    expect(cardD.querySelector(".md--first-line-title .md__h1--card-title")).toBeTruthy();
+    // Collapsed pure-title browse mode renders title pill with zero <input>
+    expect(cardD.querySelector('[data-node-title="true"]')).toBeTruthy();
 
     // Double-click enters single-zone UnifiedMarkdownEditor
     fireEvent.doubleClick(cardD);
@@ -143,12 +143,14 @@ describe("ADHD-Brainstorm v0.3-M2 Behavioral & Integration Suite", () => {
     });
     fireEvent.keyDown(editor, { key: "Escape" });
 
-    // Browse mode renders H1 card title + capped body heading + list with ZERO dangerouslySetInnerHTML
+    // Exiting edit keeps floating expanded card showing updated title & preview with ZERO dangerouslySetInnerHTML
     await waitFor(() => {
       expect(cardD.getAttribute("data-editing")).toBe("false");
-      expect(cardD.querySelector(".md__h1--card-title")?.textContent).toBe("统一首行标题");
-      expect(cardD.querySelector(".md__h2.md__h-body")?.textContent).toBe("次级小节");
-      expect(cardD.querySelector("li")?.textContent).toBe("列表条目");
+      expect(cardD.getAttribute("data-expanded")).toBe("true");
+      expect(cardD.querySelector('[data-node-title="true"]')?.textContent).toBe("统一首行标题");
+      expect(cardD.querySelector('[data-note-expanded-preview="true"]')?.textContent).toContain(
+        "次级小节",
+      );
     });
 
     // Export auto-prepends # when line 0 does not already start with #

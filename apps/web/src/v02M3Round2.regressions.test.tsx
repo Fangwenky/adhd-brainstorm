@@ -17,6 +17,7 @@ import {
 } from "./persistence/spatialPersistence.js";
 import { MockStreamEngine } from "./stream/mockStreamEngine.js";
 import { StreamCoordinator } from "./stream/streamCoordinator.js";
+import { expandCardOnCanvas, openCardInSidebar } from "./test/panelHelpers.js";
 
 function createSseResponse(lines: string[]): Response {
   const encoder = new TextEncoder();
@@ -201,6 +202,7 @@ describe("PR #13 Round 2 Regressions (P0-1..P0-4, P1-1..P1-13 & Core P2s)", () =
     // 3. Start streaming + editing on table card, then delete via menu -> clears editingNodeId & streamingTableNodeIds cleanly
     fireEvent.doubleClick(card);
     expect(card.getAttribute("data-editing")).toBe("true");
+    expandCardOnCanvas(card);
     fireEvent.click(card.querySelector(".table-card__header-actions button") as HTMLButtonElement);
     const aiInput = screen.getByLabelText("AI 表格生成提示");
     fireEvent.change(aiInput, { target: { value: "生成对比" } });
@@ -273,8 +275,8 @@ describe("PR #13 Round 2 Regressions (P0-1..P0-4, P1-1..P1-13 & Core P2s)", () =
       const zoom = Number(m?.[3] ?? 1);
       const wx = Number.parseFloat(el.style.left || "0");
       const wy = Number.parseFloat(el.style.top || "0");
-      const ww = Number.parseFloat(el.style.width || "360");
-      const wh = 210;
+      const ww = Number.parseFloat(el.style.width || "200");
+      const wh = 40;
       return {
         left: camX + wx * zoom,
         top: camY + wy * zoom,
@@ -399,6 +401,7 @@ describe("PR #13 Round 2 Regressions (P0-1..P0-4, P1-1..P1-13 & Core P2s)", () =
       expect(el).toBeTruthy();
       return el as HTMLElement;
     });
+    expandCardOnCanvas(delCard);
     fireEvent.click(
       delCard.querySelector(".table-card__header-actions button") as HTMLButtonElement,
     );
@@ -423,6 +426,7 @@ describe("PR #13 Round 2 Regressions (P0-1..P0-4, P1-1..P1-13 & Core P2s)", () =
     const stopCard = document.querySelector<HTMLElement>(
       '[data-node-id="tbl-stop-wait"]',
     ) as HTMLElement;
+    expandCardOnCanvas(stopCard);
     fireEvent.click(
       stopCard.querySelector(".table-card__header-actions button") as HTMLButtonElement,
     );
@@ -714,10 +718,8 @@ describe("PR #13 Round 2 Regressions (P0-1..P0-4, P1-1..P1-13 & Core P2s)", () =
     });
     const wsLayer = document.querySelector<HTMLElement>(".workspace-layer") as HTMLElement;
 
-    // 1. [P1-9] Pressing top drag handle synchronously selects card; Escape closes UnifiedRightPanel keeping card selected for keyboard nudging
-    const dragHandle = card.querySelector<HTMLElement>(
-      '[data-card-drag-handle="true"]',
-    ) as HTMLElement;
+    // 1. [P1-9] Pressing card/drag handle synchronously selects card; Escape collapses/closes panel keeping card selected for keyboard nudging
+    const dragHandle = card.querySelector<HTMLElement>('[data-card-drag-handle="true"]') ?? card;
     fireEvent.pointerDown(dragHandle, { pointerId: 1, button: 0, clientX: 250, clientY: 205 });
     expect(card.classList.contains("is-selected")).toBe(true);
     fireEvent.pointerUp(wsLayer, { pointerId: 1, button: 0, clientX: 250, clientY: 205 });
@@ -797,9 +799,13 @@ describe("PR #13 Round 2 Regressions (P0-1..P0-4, P1-1..P1-13 & Core P2s)", () =
       onRegisterElement: vi.fn(),
     };
 
-    // Browse mode: clean title + keyPoints with NO obsolete face buttons blocking whole-card drag
-    const { container, rerender } = render(<NoteCard {...baseProps} editing={false} />);
-    expect(container.querySelector(".note__face-title")?.textContent).toBe("浏览态应当可直接拖拽");
+    // Expanded browse mode: clean title + keyPoints with NO obsolete face buttons blocking whole-card drag
+    const { container, rerender } = render(
+      <NoteCard {...baseProps} editing={false} expanded={true} />,
+    );
+    expect(container.querySelector('[data-node-title="true"]')?.textContent).toBe(
+      "浏览态应当可直接拖拽",
+    );
     expect(container.querySelector('[data-note-keypoints="true"]')?.textContent).toContain(
       "要点 1",
     );
@@ -807,14 +813,14 @@ describe("PR #13 Round 2 Regressions (P0-1..P0-4, P1-1..P1-13 & Core P2s)", () =
     expect(container.textContent).not.toContain("展开完整回答");
 
     // Edit mode: mounts unified editor + bottom-right "重新回答" button
-    rerender(<NoteCard {...baseProps} editing />);
+    rerender(<NoteCard {...baseProps} editing expanded={true} />);
     expect(container.querySelector('[data-unified-md-editor="note"]')).toBeTruthy();
     expect(container.querySelector('[data-ask-ai-btn="ai-p1-8"]')?.textContent).toContain(
       "重新回答",
     );
 
     // Transition editing true -> false cleanly exits inline editor back to keyPoints face
-    rerender(<NoteCard {...baseProps} editing={false} />);
+    rerender(<NoteCard {...baseProps} editing={false} expanded={true} />);
     expect(container.querySelector('[data-unified-md-editor="note"]')).toBeNull();
     expect(container.querySelector('[data-note-keypoints="true"]')).toBeTruthy();
   });
@@ -981,6 +987,7 @@ describe("PR #13 Round 2 Regressions (P0-1..P0-4, P1-1..P1-13 & Core P2s)", () =
       return el as HTMLElement;
     });
 
+    expandCardOnCanvas(card);
     fireEvent.click(card.querySelector(".table-card__header-actions button") as HTMLButtonElement);
     const aiInput = screen.getByLabelText("AI 表格生成提示");
     fireEvent.change(aiInput, { target: { value: "对比多方案" } });
@@ -1058,7 +1065,7 @@ describe("PR #13 Round 2 Regressions (P0-1..P0-4, P1-1..P1-13 & Core P2s)", () =
 
     // 1. [P2-2] Open UnifiedRightPanel on ai-code-p22 -> double-clicking decorative .md__code-lang does NOT create a bogus selection
     window.getSelection()?.removeAllRanges();
-    fireEvent.click(cardAi);
+    openCardInSidebar(cardAi);
     const codeLang = document.querySelector<HTMLElement>(
       '[data-unified-panel="true"] .md__code-lang',
     );

@@ -20,6 +20,7 @@ import {
   canvasNodeToSyncInput,
   seedDemoDatasetIntoStorage,
 } from "./persistence/spatialPersistence.js";
+import { openCardInSidebar } from "./test/panelHelpers.js";
 
 function createOfflineFetch(): typeof fetch {
   return vi.fn(
@@ -567,8 +568,8 @@ describe("v0.2-M4 Deliverable 2: RightInspectorSidebar & 4-Kind Lossless Convers
     expect(document.querySelector('[data-unified-panel="true"]')).toBeNull();
     expect(screen.getByRole("button", { name: "设置" })).toBeTruthy();
 
-    // Single-click opens UnifiedRightPanel at 0ms and hides bottom-right gear button
-    fireEvent.click(cardD);
+    // Opening card D in UnifiedRightPanel hides bottom-right gear button
+    openCardInSidebar(cardD);
     const panel = await waitFor(
       () => document.querySelector<HTMLElement>('[data-unified-panel="true"]') as HTMLElement,
     );
@@ -593,10 +594,13 @@ describe("v0.2-M4 Deliverable 2: RightInspectorSidebar & 4-Kind Lossless Convers
       expect(rec?.is_root).toBe(1);
     });
 
-    // Step-by-step Escape: 1st exits canvas edit, 2nd closes UnifiedRightPanel & restores gear button (stays in workspace!)
+    // Step-by-step Escape: exits canvas edit, collapses floating card, closes UnifiedRightPanel & restores gear button (stays in workspace!)
     fireEvent.keyDown(window, { key: "Escape" });
     expect(cardD.getAttribute("data-editing")).toBe("false");
     fireEvent.keyDown(window, { key: "Escape" });
+    if (document.querySelector('[data-unified-panel="true"]')) {
+      fireEvent.keyDown(window, { key: "Escape" });
+    }
     await waitFor(() => {
       expect(document.querySelector('[data-unified-panel="true"]')).toBeNull();
     });
@@ -664,7 +668,7 @@ describe("v0.2-M4 Deliverable 2: RightInspectorSidebar & 4-Kind Lossless Convers
       const rightEl = document.querySelector<HTMLElement>(
         '[data-node-id="avoid-right"]',
       ) as HTMLElement;
-      fireEvent.click(rightEl);
+      openCardInSidebar(rightEl);
 
       await waitFor(() => {
         expect(document.querySelector('[data-unified-panel="true"]')).toBeTruthy();
@@ -695,7 +699,7 @@ describe("v0.2-M4 Deliverable 2: RightInspectorSidebar & 4-Kind Lossless Convers
     const outboxBefore = await storage.countOutbox();
 
     // Open UnifiedRightPanel first so double-clicking blank canvas binds panel to the new transient card
-    fireEvent.click(document.querySelector<HTMLElement>('[data-node-id="D"]') as HTMLElement);
+    openCardInSidebar(document.querySelector<HTMLElement>('[data-node-id="D"]') as HTMLElement);
     await waitFor(() => {
       expect(document.querySelector('[data-unified-panel="true"]')).toBeTruthy();
     });
@@ -747,7 +751,7 @@ describe("v0.2-M4 Deliverable 2: RightInspectorSidebar & 4-Kind Lossless Convers
     const cardE = document.querySelector<HTMLElement>('[data-node-id="E"]') as HTMLElement;
     const origLeft = cardE.style.left;
     const origTop = cardE.style.top;
-    fireEvent.click(cardE);
+    openCardInSidebar(cardE);
 
     const panelE = await waitFor(
       () => document.querySelector<HTMLElement>('[data-unified-panel="true"]') as HTMLElement,
@@ -779,8 +783,11 @@ describe("v0.2-M4 Deliverable 2: RightInspectorSidebar & 4-Kind Lossless Convers
     // Non-blocking lossy conversion caption shown!
     expect(within(panelE).getByText("已保留原内容，可撤销")).toBeTruthy();
 
-    // Close panel and press ⌘Z -> reverts E back to timeline_task with its tasks intact!
+    // Close panel (and collapse floating card) then press ⌘Z -> reverts E back to timeline_task with its tasks intact!
     fireEvent.keyDown(window, { key: "Escape" });
+    if (document.querySelector('[data-unified-panel="true"]')) {
+      fireEvent.keyDown(window, { key: "Escape" });
+    }
     fireEvent.keyDown(window, { key: "z", metaKey: true });
 
     await waitFor(async () => {
@@ -841,7 +848,7 @@ describe("v0.2-M4 Deliverable 2: RightInspectorSidebar & 4-Kind Lossless Convers
     });
 
     // Spawn a real streaming AI follow-up card from A via UnifiedRightPanel bottom composer
-    fireEvent.click(document.querySelector<HTMLElement>('[data-node-id="A"]') as HTMLElement);
+    openCardInSidebar(document.querySelector<HTMLElement>('[data-node-id="A"]') as HTMLElement);
     fireEvent.change(screen.getByLabelText("追问输入框"), {
       target: { value: "流式转换护栏测试" },
     });
@@ -929,7 +936,7 @@ describe("v0.2-M4 Deliverable 2: RightInspectorSidebar & 4-Kind Lossless Convers
       expect(el).toBeTruthy();
       return el as HTMLElement;
     });
-    fireEvent.click(tblEl);
+    openCardInSidebar(tblEl);
     const panel = await waitFor(
       () => document.querySelector<HTMLElement>('[data-unified-panel="true"]') as HTMLElement,
     );
@@ -1059,7 +1066,7 @@ describe("v0.2-M4 Deliverable 2: RightInspectorSidebar & 4-Kind Lossless Convers
     });
 
     // Open UnifiedRightPanel on tbl-focus-del, switch to Settings tab, and double-click cell (0, 0) so rowIdx=0, colIdx=0 is active
-    fireEvent.click(tblEl);
+    openCardInSidebar(tblEl);
     const panel = await waitFor(
       () => document.querySelector<HTMLElement>('[data-unified-panel="true"]') as HTMLElement,
     );
@@ -1211,7 +1218,7 @@ describe("v0.2-M4 Deliverable 3: Unified 5-Tab SettingsModal, Prompt Caching, Pe
     });
 
     // 1. Default ON -> Anthropic request includes cache_control
-    fireEvent.click(document.querySelector<HTMLElement>('[data-node-id="A"]') as HTMLElement);
+    openCardInSidebar(document.querySelector<HTMLElement>('[data-node-id="A"]') as HTMLElement);
     fireEvent.change(screen.getByLabelText("追问输入框"), { target: { value: "缓存开启测试" } });
     fireEvent.click(document.querySelector('[data-followup-send-btn="true"]') as HTMLButtonElement);
     await waitFor(() => {
@@ -1221,6 +1228,9 @@ describe("v0.2-M4 Deliverable 3: Unified 5-Tab SettingsModal, Prompt Caching, Pe
 
     // 2. Close panel -> open Settings -> Models tab -> toggle Prompt Caching OFF
     fireEvent.keyDown(window, { key: "Escape" });
+    if (document.querySelector('[data-unified-panel="true"]')) {
+      fireEvent.keyDown(window, { key: "Escape" });
+    }
     fireEvent.click(screen.getByRole("button", { name: "设置" }));
     const cacheSwitch = screen.getByRole("switch", { name: "Prompt Caching" });
     expect(cacheSwitch.getAttribute("aria-checked")).toBe("true");
@@ -1232,7 +1242,7 @@ describe("v0.2-M4 Deliverable 3: Unified 5-Tab SettingsModal, Prompt Caching, Pe
     fireEvent.click(screen.getByRole("button", { name: "关闭设置" }));
 
     // 3. Subsequent request MUST pass enablePromptCache: false -> zero cache_control in Anthropic payload!
-    fireEvent.click(document.querySelector<HTMLElement>('[data-node-id="A"]') as HTMLElement);
+    openCardInSidebar(document.querySelector<HTMLElement>('[data-node-id="A"]') as HTMLElement);
     fireEvent.change(screen.getByLabelText("追问输入框"), { target: { value: "缓存关闭测试" } });
     fireEvent.click(document.querySelector('[data-followup-send-btn="true"]') as HTMLButtonElement);
     await waitFor(() => {

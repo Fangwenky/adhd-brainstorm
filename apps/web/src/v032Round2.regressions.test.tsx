@@ -77,6 +77,7 @@ function makePanelProps(
 
 import { TimelineTaskCard } from "./components/TimelineTaskCard.js";
 import { canvasNodeToSyncInput, workspaceToSyncInput } from "./persistence/spatialPersistence.js";
+import { openCardInSidebar } from "./test/panelHelpers.js";
 
 function createOfflineFetch(): typeof fetch {
   return vi.fn(async () => {
@@ -351,20 +352,16 @@ describe("ADHD-Brainstorm PR #22 (v0.3.2) Round 2 — Root-Cause Regressions", (
   it("[P1-3 & P2-2] exempts editing cards from mid-LOD hiding, keeps editor focusable, raises reduced-motion LOD specificity, and scales editor/body headings with --font-scale", async () => {
     const stylesCss = readFileSync(resolve(process.cwd(), "src/styles.css"), "utf8");
 
-    // P1-3 CSS rules
-    expect(stylesCss).toMatch(
-      /\[data-lod="mid"\]\s+\.card\.is-editing\s+\.card__full\s*\{[^}]*opacity:\s*1;[^}]*visibility:\s*visible;/s,
-    );
-    expect(stylesCss).toMatch(
-      /\[data-lod="mid"\]\s+\.card\.is-editing\s+\.card__mid\s*\{[^}]*opacity:\s*0;[^}]*visibility:\s*hidden;/s,
-    );
+    // v0.8-M2 Mid-LOD CSS rules (leaf bars + editing/expanded exemption; legacy .card__mid removed)
+    expect(stylesCss).toContain('[data-lod="mid"]');
+    expect(stylesCss).toContain(".card__leaf-bar");
+    expect(stylesCss).not.toContain(".card__mid-title");
 
-    // P2-2 reduced-motion specificity for [data-lod="full"] .card__full & [data-lod="mid"] .card__mid
+    // Reduced-motion LOD coverage
     const reducedMediaIdx = stylesCss.indexOf("@media (prefers-reduced-motion: reduce)");
     expect(reducedMediaIdx).toBeGreaterThan(-1);
     const reducedBlock = stylesCss.slice(reducedMediaIdx);
-    expect(reducedBlock).toContain('[data-lod="full"] .card__full');
-    expect(reducedBlock).toContain('[data-lod="mid"] .card__mid');
+    expect(reducedBlock).toContain(".card__leaf-bar");
 
     // P2-2 editor & body heading font scale tokens
     expect(stylesCss).toMatch(/\.md-editor\s+\.cm-content\s*\{[^}]*var\(--fs-body\)/s);
@@ -396,14 +393,12 @@ describe("ADHD-Brainstorm PR #22 (v0.3.2) Round 2 — Root-Cause Regressions", (
       expect(noteCard.getAttribute("data-editing")).toBe("true");
     });
 
-    const cardFull = noteCard.querySelector<HTMLElement>(".card__full") as HTMLElement;
-    expect(cardFull).toBeTruthy();
-    const editorEl = cardFull.querySelector<HTMLElement>(
+    const editorEl = noteCard.querySelector<HTMLElement>(
       "textarea, [contenteditable='true'], input",
     );
     expect(editorEl).toBeTruthy();
     editorEl?.focus();
-    expect(cardFull.contains(document.activeElement)).toBe(true);
+    expect(noteCard.contains(document.activeElement)).toBe(true);
   });
 
   // =========================================================================
@@ -497,7 +492,7 @@ describe("ADHD-Brainstorm PR #22 (v0.3.2) Round 2 — Root-Cause Regressions", (
       expect(el).toBeTruthy();
       return el as HTMLElement;
     });
-    fireEvent.click(cardRemote);
+    openCardInSidebar(cardRemote);
 
     const readingPanelA = await waitFor(() => {
       const el = document.querySelector<HTMLElement>("[data-unified-panel='true']");
@@ -529,7 +524,7 @@ describe("ADHD-Brainstorm PR #22 (v0.3.2) Round 2 — Root-Cause Regressions", (
       '[data-node-id="ai-stay-a"]',
     ) as HTMLElement;
     expect(cardStay).toBeTruthy();
-    fireEvent.click(cardStay);
+    openCardInSidebar(cardStay);
 
     const readingPanelB = await waitFor(() => {
       const el = document.querySelector<HTMLElement>("[data-unified-panel='true']");
@@ -690,7 +685,7 @@ describe("ADHD-Brainstorm PR #22 (v0.3.2) Round 2 — Root-Cause Regressions", (
     });
     const initialLeft = cardA.style.left;
 
-    fireEvent.click(cardA);
+    openCardInSidebar(cardA);
 
     const readingPanel = await waitFor(() => {
       const el = document.querySelector<HTMLElement>("[data-unified-panel='true']");
@@ -767,6 +762,7 @@ describe("ADHD-Brainstorm PR #22 (v0.3.2) Round 2 — Root-Cause Regressions", (
       <TimelineTaskCard
         node={timelineNode}
         selected={false}
+        expanded={true}
         editing={false}
         readingOpen={false}
         dragging={false}

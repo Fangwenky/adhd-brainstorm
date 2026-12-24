@@ -307,4 +307,30 @@ describe("canvasRenderer — cross_link monochrome styling & edge relationship l
     expect(btnPos.x).toBe(300);
     expect(btnPos.y + buttonRadius).toBeLessThan(pill.y);
   });
+
+  it("[v0.8-M2] NEVER renders text labels on parent-child branch edges even when hovered", () => {
+    const theme = resolveTheme("paper");
+    const mock = createMockCanvasContext();
+    const renderer = new Canvas2DRenderer(mock.canvas, theme);
+    renderer.resize(1200, 800, 1);
+
+    const branchEdge = createCanvasEdge({
+      id: "e-branch",
+      workspaceId: "ws-1",
+      sourceNodeId: "n1",
+      targetNodeId: "n2",
+      kind: "branch",
+      label: "上下文",
+      createdAt: 1_002,
+      updatedAt: 1_002,
+    });
+    const base = buildFrame();
+    renderer.renderWorkspace({
+      ...base,
+      edges: [branchEdge],
+      routedEdges: [{ ...base.routedEdges[0]!, id: branchEdge.id }],
+      hoveredEdgeId: branchEdge.id,
+    });
+    expect(mock.fillTexts).toHaveLength(0);
+  });
 });

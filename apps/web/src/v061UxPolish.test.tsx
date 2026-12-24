@@ -23,6 +23,7 @@ import { NoteCard } from "./components/NoteCard.js";
 import { TableCard } from "./components/TableCard.js";
 import { TimelineTaskCard } from "./components/TimelineTaskCard.js";
 import { buildDemoBrainstormScript } from "./stream/demoBrainstormEngine.js";
+import { openCardInSidebar } from "./test/panelHelpers.js";
 
 function createOfflineFetch(): typeof fetch {
   return vi.fn(async () => {
@@ -234,10 +235,12 @@ describe("ADHD-Brainstorm v0.6.1 — Wheel-to-Zoom, Compact Cards, Title-Only Mi
     expect(DEFAULT_CARD_WIDTHS.note).toBe(268);
     expect(DEFAULT_CARD_WIDTHS.note).toBeGreaterThanOrEqual(CARD_WIDTH_BOUNDS.min);
     expect(DEFAULT_CARD_WIDTHS.table).toBe(480);
-    expect(AUTO_LAYOUT_COLUMN_GAP_PX).toBeGreaterThanOrEqual(64);
-    expect(AUTO_LAYOUT_COLUMN_GAP_PX).toBeLessThanOrEqual(72);
-    expect(AUTO_LAYOUT_MIN_GAP_PX).toBe(24);
-    expect(AUTO_LAYOUT_CONSERVATIVE_HEIGHTS.note).toBe(140);
+    // v0.8-M2 compact pure-title tree spacing & conservative heights
+    expect(AUTO_LAYOUT_COLUMN_GAP_PX).toBeGreaterThanOrEqual(56);
+    expect(AUTO_LAYOUT_COLUMN_GAP_PX).toBeLessThanOrEqual(64);
+    expect(AUTO_LAYOUT_MIN_GAP_PX).toBeGreaterThanOrEqual(10);
+    expect(AUTO_LAYOUT_MIN_GAP_PX).toBeLessThanOrEqual(14);
+    expect(AUTO_LAYOUT_CONSERVATIVE_HEIGHTS.note).toBe(38);
 
     const compactNote = createNoteNode({
       id: "compact-n1",
@@ -254,9 +257,10 @@ describe("ADHD-Brainstorm v0.6.1 — Wheel-to-Zoom, Compact Cards, Title-Only Mi
     });
     expect(compactNote.width).toBe(268);
     const est = estimateNodeSize(compactNote);
-    expect(est.width).toBe(268);
-    expect(est.height).toBeGreaterThanOrEqual(140);
-    expect(est.height).toBeLessThan(190);
+    expect(est.width).toBeGreaterThanOrEqual(140);
+    expect(est.width).toBeLessThanOrEqual(240);
+    expect(est.height).toBeGreaterThanOrEqual(34);
+    expect(est.height).toBeLessThanOrEqual(62);
 
     const wideTable = createTableNode({
       id: "wide-t1",
@@ -276,10 +280,10 @@ describe("ADHD-Brainstorm v0.6.1 — Wheel-to-Zoom, Compact Cards, Title-Only Mi
     expect(tokensCss).toContain("--doc-h: 52px;");
   });
 
-  it("[Deliverable 3] renders title-only Mid LOD (zero subtitle, zero skeleton bars) across Note/Table/Timeline, shrinks card frame via display swap, and syncs live Mid-LOD heights for edge routing while protecting full-LOD autoLayout heights", async () => {
+  it("[Deliverable 3] renders pure-title capsules across Note/Table/Timeline with 3-level LOD (leaf short bar in Mid LOD) and zero old .card__mid overlay", async () => {
     const noop = vi.fn();
 
-    // 1. NoteCard Mid LOD: title (+ root diamond) ONLY, zero .card__mid-summary & zero .card__skeleton
+    // 1. Root NoteCard collapsed pill: title + ◆ diamond + 4px dot, zero .card__mid
     const rootNote = createNoteNode({
       id: "mid-note",
       workspaceId: "ws-1",
@@ -292,6 +296,8 @@ describe("ADHD-Brainstorm v0.6.1 — Wheel-to-Zoom, Compact Cards, Title-Only Mi
       <NoteCard
         node={rootNote}
         selected={false}
+        expanded={false}
+        nodeTier="root"
         dragging={false}
         onSelect={noop}
         onHoverChange={noop}
@@ -301,16 +307,14 @@ describe("ADHD-Brainstorm v0.6.1 — Wheel-to-Zoom, Compact Cards, Title-Only Mi
         onRegisterElement={noop}
       />,
     );
-    const noteMid = noteRender.container.querySelector(".card__mid");
-    expect(noteMid).toBeTruthy();
-    expect(noteMid?.querySelector(".card__mid-title")?.textContent).toBe("核心思路");
-    expect(noteMid?.querySelector(".card__root-badge")).toBeTruthy();
-    expect(noteMid?.querySelector(".card__mid-summary")).toBeNull();
-    expect(noteMid?.querySelector(".card__skeleton")).toBeNull();
-    expect(noteMid?.querySelector(".card__skeleton-line")).toBeNull();
+    expect(noteRender.container.querySelector(".card__mid")).toBeNull();
+    expect(noteRender.container.querySelector('[data-node-title="true"]')?.textContent).toBe(
+      "核心思路",
+    );
+    expect(noteRender.container.querySelector('[data-root-badge="true"]')?.textContent).toBe("◆");
     noteRender.unmount();
 
-    // 2. TableCard Mid LOD: title (+ minimal ⊞ kind glyph) ONLY, zero summary & zero skeleton bars
+    // 2. TableCard collapsed pill: title + dimension badge + leaf bar for Mid LOD
     const tableNode = createTableNode({
       id: "mid-table",
       workspaceId: "ws-1",
@@ -320,7 +324,9 @@ describe("ADHD-Brainstorm v0.6.1 — Wheel-to-Zoom, Compact Cards, Title-Only Mi
       <TableCard
         node={tableNode}
         selected={false}
+        expanded={false}
         editing={false}
+        nodeTier="leaf"
         dragging={false}
         onSelect={noop}
         onHoverChange={noop}
@@ -330,15 +336,17 @@ describe("ADHD-Brainstorm v0.6.1 — Wheel-to-Zoom, Compact Cards, Title-Only Mi
         onRegisterElement={noop}
       />,
     );
-    const tableMid = tableRender.container.querySelector(".card__mid");
-    expect(tableMid?.querySelector(".card__mid-title")?.textContent).toContain("方案对比表");
-    expect(tableMid?.querySelector(".card__mid-kind")?.textContent).toBe("⊞");
-    expect(tableMid?.querySelector(".card__mid-summary")).toBeNull();
-    expect(tableMid?.querySelector(".card__table-skeleton")).toBeNull();
-    expect(tableMid?.querySelector(".card__skeleton-line")).toBeNull();
+    expect(tableRender.container.querySelector(".card__mid")).toBeNull();
+    expect(tableRender.container.querySelector('[data-node-title="true"]')?.textContent).toContain(
+      "方案对比表",
+    );
+    expect(
+      tableRender.container.querySelector('[data-node-kind-badge="true"]')?.textContent,
+    ).toContain("表");
+    expect(tableRender.container.querySelector('[data-leaf-lod-bar="true"]')).toBeTruthy();
     tableRender.unmount();
 
-    // 3. TimelineTaskCard Mid LOD: title (+ minimal ■ kind glyph) ONLY, zero summary & zero skeleton bars
+    // 3. TimelineTaskCard collapsed pill: title + item count badge + leaf bar for Mid LOD
     const timelineNode = createTimelineTaskNode({
       id: "mid-timeline",
       workspaceId: "ws-1",
@@ -348,6 +356,8 @@ describe("ADHD-Brainstorm v0.6.1 — Wheel-to-Zoom, Compact Cards, Title-Only Mi
       <TimelineTaskCard
         node={timelineNode}
         selected={false}
+        expanded={false}
+        nodeTier="leaf"
         dragging={false}
         onSelect={noop}
         onHoverChange={noop}
@@ -357,34 +367,26 @@ describe("ADHD-Brainstorm v0.6.1 — Wheel-to-Zoom, Compact Cards, Title-Only Mi
         onRegisterElement={noop}
       />,
     );
-    const timelineMid = timelineRender.container.querySelector(".card__mid");
-    expect(timelineMid?.querySelector(".card__mid-title")?.textContent).toContain("发布节奏");
-    expect(timelineMid?.querySelector(".card__mid-kind")?.textContent).toBe("■");
-    expect(timelineMid?.querySelector(".card__mid-summary")).toBeNull();
-    expect(timelineMid?.querySelector(".card__skeleton")).toBeNull();
-    expect(timelineMid?.querySelector(".card__skeleton-line")).toBeNull();
+    expect(timelineRender.container.querySelector(".card__mid")).toBeNull();
+    expect(
+      timelineRender.container.querySelector('[data-node-title="true"]')?.textContent,
+    ).toContain("发布节奏");
+    expect(
+      timelineRender.container.querySelector('[data-node-kind-badge="true"]')?.textContent,
+    ).toContain("项");
+    expect(timelineRender.container.querySelector('[data-leaf-lod-bar="true"]')).toBeTruthy();
     timelineRender.unmount();
 
-    // 4. CSS guarantees normal-flow title-only Mid LOD with zero ghosting, quick-delete title clearance & editing exemption
+    // 4. CSS guarantees v0.8-M2 3-level LOD with zero legacy .card__mid-summary/.card__skeleton-line
     const stylesCss = readFileSync(resolve(process.cwd(), "src/styles.css"), "utf8");
-    expect(stylesCss).toMatch(
-      /\.card__mid\s*\{[^}]*position:\s*relative;[^}]*padding:\s*10px\s+24px\s+10px\s+14px;/s,
+    expect(stylesCss).toContain(
+      '[data-lod="mid"] .card.is-collapsed.card--tier-leaf .card__leaf-bar',
     );
-    expect(stylesCss).toMatch(/\.note__face-title\s*\{[^}]*padding-right:\s*16px;/s);
-    expect(stylesCss).toMatch(
-      /\.note__streaming-placeholder\s*\{[^}]*-webkit-line-clamp:\s*6;[^}]*word-break:\s*break-word;[^}]*overflow-wrap:\s*anywhere;/s,
-    );
-    expect(stylesCss).toMatch(
-      /\[data-lod="full"\]\s+\.card__mid,\s*\[data-lod="mid"\]\s+\.card__full\s*\{[^}]*display:\s*none;/s,
-    );
-    expect(stylesCss).toMatch(
-      /\[data-lod="mid"\]\s+\.card\.is-editing\s+\.card__full\s*\{[^}]*display:\s*block;/s,
-    );
+    expect(stylesCss).toContain('.world-container[data-lod="far"]');
     expect(stylesCss).not.toContain(".card__mid-summary");
     expect(stylesCss).not.toContain(".card__skeleton-line");
 
-    // 5. Integration: zooming out via plain wheel switches world to data-lod="mid" and re-reads
-    //    shrunken Mid-LOD offsetHeight immediately so edge endpoints track compact card frames
+    // 5. Integration: zooming out into 0.45–0.70 switches world to data-lod="mid"
     const storage = new MemoryStorage({ clientId: "v061-mid-lod-sync" });
     render(
       <App initialWorkspaceId="ws-hub-0" storage={storage} fetchImpl={createOfflineFetch()} />,
@@ -395,30 +397,14 @@ describe("ADHD-Brainstorm v0.6.1 — Wheel-to-Zoom, Compact Cards, Title-Only Mi
       expect(el?.dataset.lod).toBe("full");
       return el as HTMLElement;
     });
-    const cardA = document.querySelector<HTMLElement>('[data-node-id="A"]') as HTMLElement;
-    expect(cardA).toBeTruthy();
-
-    // Simulate real browser height shrinking from 220px (full) -> 64px (title-only mid) on data-lod flip
-    let mockHeightReadCount = 0;
-    Object.defineProperty(cardA, "offsetHeight", {
-      configurable: true,
-      get: () => {
-        mockHeightReadCount += 1;
-        return worldEl.dataset.lod === "mid" ? 64 : 220;
-      },
-    });
-
     const wsLayer = document.querySelector<HTMLElement>(".workspace-layer") as HTMLElement;
-    const readsBeforeZoomOut = mockHeightReadCount;
-    for (let i = 0; i < 8; i += 1) {
+    for (let i = 0; i < 5; i += 1) {
       fireEvent.wheel(wsLayer, { deltaY: 100, ctrlKey: false, clientX: 500, clientY: 360 });
     }
 
     await waitFor(() => {
       expect(worldEl.dataset.lod).toBe("mid");
     });
-    // Discrete LOD crossing immediately triggered live height sync for edge routing!
-    expect(mockHeightReadCount).toBeGreaterThan(readsBeforeZoomOut);
   });
 
   it("[Deliverable 4] raises single-turn circuit breakers to 16 creates / 32 ops, encodes 3-level mind-map branching in BRAINSTORM_SYSTEM_PROMPT, and emits a 3-level Demo Turn 1 tree", () => {
@@ -474,33 +460,32 @@ describe("ADHD-Brainstorm v0.6.1 — Wheel-to-Zoom, Compact Cards, Title-Only Mi
     });
     const wsLayer = document.querySelector<HTMLElement>(".workspace-layer") as HTMLElement;
 
-    // Simulate realistic Full-LOD (280px) vs title-only Mid-LOD (56px) card DOM heights.
-    // Cycle mid -> full -> mid so `syncLiveCardHeightsForLod("full")` records real 280px Full-LOD
-    // baselines into `fullLodCardHeightsRef` before settling in Mid LOD (`cardHeightsRef = 56px`).
+    // Simulate collapsed pure-title card dimensions (180x36) at Full LOD
     const cards = Array.from(document.querySelectorAll<HTMLElement>(".workspace-layer .card"));
     expect(cards.length).toBeGreaterThanOrEqual(3);
     for (const card of cards) {
+      Object.defineProperty(card, "offsetWidth", { configurable: true, get: () => 180 });
       Object.defineProperty(card, "offsetHeight", {
         configurable: true,
-        get: () => (worldEl.dataset.lod === "mid" ? 56 : 280),
+        get: () => (worldEl.dataset.lod === "mid" ? 12 : 36),
       });
     }
 
-    for (let i = 0; i < 8; i += 1) {
+    for (let i = 0; i < 5; i += 1) {
       fireEvent.wheel(wsLayer, { deltaY: 100, ctrlKey: false, clientX: 500, clientY: 360 });
     }
     await waitFor(() => {
       expect(worldEl.dataset.lod).toBe("mid");
     });
-    for (let i = 0; i < 10; i += 1) {
+    for (let i = 0; i < 5; i += 1) {
       fireEvent.wheel(wsLayer, { deltaY: -100, ctrlKey: false, clientX: 500, clientY: 360 });
     }
     await waitFor(() => {
       expect(worldEl.dataset.lod).toBe("full");
     });
 
-    // Zoom out into data-lod="mid" so live cardHeightsRef holds tiny 56px Mid-LOD heights
-    for (let i = 0; i < 10; i += 1) {
+    // Zoom out into data-lod="mid" (0.45–0.70)
+    for (let i = 0; i < 5; i += 1) {
       fireEvent.wheel(wsLayer, { deltaY: 100, ctrlKey: false, clientX: 500, clientY: 360 });
     }
     await waitFor(() => {
@@ -519,36 +504,20 @@ describe("ADHD-Brainstorm v0.6.1 — Wheel-to-Zoom, Compact Cards, Title-Only Mi
     fireEvent.click(organizeBtn);
 
     // Zoom back in to data-lod="full"
-    for (let i = 0; i < 10; i += 1) {
+    for (let i = 0; i < 5; i += 1) {
       fireEvent.wheel(wsLayer, { deltaY: -100, ctrlKey: false, clientX: 500, clientY: 360 });
     }
     await waitFor(() => {
       expect(worldEl.dataset.lod).toBe("full");
     });
 
-    // Assert zero overlap across ALL active cards using Full-LOD heights (>= 280px or estimateNodeSize)
+    // Assert zero overlap across ALL active cards using the measured Full-LOD collapsed size (180x36)
     const afterNodes = await storage.listEntities("nodes");
     const activeNodes = afterNodes.filter(
       (n) => n.workspace_id === "ws-hub-0" && n.deleted_at === null,
     );
     expect(activeNodes.length).toBeGreaterThanOrEqual(3);
-    const rects = activeNodes.map((n) => {
-      const fullH = Math.max(
-        280,
-        estimateNodeSize(
-          createNoteNode({
-            id: n.id,
-            workspaceId: n.workspace_id,
-            x: n.x,
-            y: n.y,
-            width: n.width,
-            title: n.title,
-            content: n.content,
-          }),
-        ).height,
-      );
-      return { id: n.id, x: n.x, y: n.y, w: n.width, h: fullH };
-    });
+    const rects = activeNodes.map((n) => ({ id: n.id, x: n.x, y: n.y, w: 180, h: 36 }));
 
     for (let i = 0; i < rects.length; i += 1) {
       const a = rects[i];
@@ -595,19 +564,19 @@ describe("ADHD-Brainstorm v0.6.1 — Wheel-to-Zoom, Compact Cards, Title-Only Mi
 
     // Cycle mid -> full -> mid so `fullLodCardHeightsRef` captures real 320px Full-LOD heights
     // while `cardHeightsRef` is subsequently updated to 56px in Mid LOD.
-    for (let i = 0; i < 8; i += 1) {
+    for (let i = 0; i < 5; i += 1) {
       fireEvent.wheel(wsLayer, { deltaY: 100, ctrlKey: false, clientX: 500, clientY: 360 });
     }
     await waitFor(() => {
       expect(worldEl.dataset.lod).toBe("mid");
     });
-    for (let i = 0; i < 10; i += 1) {
+    for (let i = 0; i < 5; i += 1) {
       fireEvent.wheel(wsLayer, { deltaY: -100, ctrlKey: false, clientX: 500, clientY: 360 });
     }
     await waitFor(() => {
       expect(worldEl.dataset.lod).toBe("full");
     });
-    for (let i = 0; i < 10; i += 1) {
+    for (let i = 0; i < 5; i += 1) {
       fireEvent.wheel(wsLayer, { deltaY: 100, ctrlKey: false, clientX: 500, clientY: 360 });
     }
     await waitFor(() => {
@@ -636,17 +605,39 @@ describe("ADHD-Brainstorm v0.6.1 — Wheel-to-Zoom, Compact Cards, Title-Only Mi
     const createdRow = allNodes.find((n) => !initialIds.has(n.id));
     expect(createdRow).toBeDefined();
     if (!createdRow) return;
+    const createdEst = estimateNodeSize(
+      createNoteNode({
+        id: createdRow.id,
+        workspaceId: createdRow.workspace_id,
+        x: createdRow.x,
+        y: createdRow.y,
+        width: createdRow.width,
+        title: createdRow.title,
+        content: createdRow.content,
+      }),
+    );
     const createdRect = {
       x: createdRow.x,
       y: createdRow.y,
-      w: createdRow.width,
-      h: 200,
+      w: createdEst.width,
+      h: createdEst.height,
     };
 
     // Must NOT overlap ANY pre-existing card when those cards expand back to 320px Full-LOD height!
     for (const row of allNodes) {
       if (row.id === createdRow.id) continue;
-      const existingRect = { x: row.x, y: row.y, w: row.width, h: 320 };
+      const existingEst = estimateNodeSize(
+        createNoteNode({
+          id: row.id,
+          workspaceId: row.workspace_id,
+          x: row.x,
+          y: row.y,
+          width: row.width,
+          title: row.title,
+          content: row.content,
+        }),
+      );
+      const existingRect = { x: row.x, y: row.y, w: existingEst.width, h: 320 };
       const overlapX =
         createdRect.x < existingRect.x + existingRect.w &&
         createdRect.x + createdRect.w > existingRect.x;
@@ -746,10 +737,8 @@ describe("ADHD-Brainstorm v0.6.1 — Wheel-to-Zoom, Compact Cards, Title-Only Mi
     expect(cardA).toBeTruthy();
     expect(cardD).toBeTruthy();
 
-    // Select card A so quick-tap Space has a selected card (and right panel opens for A)
-    fireEvent.pointerDown(cardA, { button: 0, pointerType: "mouse", pointerId: 1 });
-    fireEvent.pointerUp(cardA, { button: 0, pointerType: "mouse", pointerId: 1 });
-    fireEvent.click(cardA);
+    // Select card A and open in sidebar so quick-tap Space has a selected card with right panel open for A
+    openCardInSidebar(cardA);
     await waitFor(() => {
       expect(
         document
@@ -878,6 +867,7 @@ describe("ADHD-Brainstorm v0.6.1 — Wheel-to-Zoom, Compact Cards, Title-Only Mi
       <NoteCard
         node={streamingNote}
         selected={false}
+        expanded={true}
         dragging={false}
         onSelect={noop}
         onHoverChange={noop}

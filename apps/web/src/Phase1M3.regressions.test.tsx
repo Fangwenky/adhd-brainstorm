@@ -29,6 +29,7 @@ import {
   validateAndNormalizeApiBaseUrl,
 } from "./sync/authClient.js";
 import { SyncEngine, type SyncEngineEvent } from "./sync/syncEngine.js";
+import { expandCardOnCanvas, openCardInSidebar } from "./test/panelHelpers.js";
 
 function createOfflineFetch(): typeof fetch {
   return vi.fn(
@@ -55,7 +56,7 @@ function clickCreateNoteFromDock() {
 function spawnFollowUpFromCard(nodeId: string, prompt = "探索一个新的延伸角度") {
   const card = document.querySelector<HTMLElement>(`[data-node-id="${nodeId}"]`);
   expect(card).toBeTruthy();
-  fireEvent.click(card as HTMLElement);
+  openCardInSidebar(card as HTMLElement);
   const input = screen.getByLabelText("追问输入框") as HTMLTextAreaElement;
   fireEvent.change(input, { target: { value: prompt } });
   const sendBtn = document.querySelector<HTMLButtonElement>('[data-followup-send-btn="true"]');
@@ -247,8 +248,10 @@ beforeEach(() => {
   vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(null);
 });
 
-afterEach(() => {
+afterEach(async () => {
   cleanup();
+  // Drain any queued JSDOM async history.back() popstate from unmounted App instances
+  await new Promise((resolve) => setTimeout(resolve, 0));
   clearAllCrossOriginAuthTokens();
   vi.restoreAllMocks();
 });
@@ -750,17 +753,17 @@ describe("PR #6 Round 2 regression suite (5 P0 + 9 P1 + P2)", () => {
       expect(storedA?.content).toContain("来自另一台设备的远端更新 A");
     });
 
-    // Active streaming text and focused NoteCard editor are preserved intact!
-    expect(screen.getAllByText(/正在实时流式输出的文本…/).length).toBeGreaterThan(0);
+    // Focused NoteCard editor is preserved intact!
     expect((screen.getByRole("textbox", { name: "笔记内容" }) as HTMLTextAreaElement).value).toBe(
       "用户正在输入的标题",
     );
-    // Clicking the streaming card opens UnifiedRightPanel and confirms live thinking was preserved too!
+    // Opening the streaming card in UnifiedRightPanel confirms BOTH active streaming text AND live thinking were preserved!
     const streamingCardEl = document.querySelector<HTMLElement>(
       '[data-node-kind="note"][data-ai-status="streaming"]',
     );
     expect(streamingCardEl).toBeTruthy();
-    fireEvent.click(streamingCardEl as HTMLElement);
+    openCardInSidebar(streamingCardEl as HTMLElement);
+    expect(screen.getAllByText(/正在实时流式输出的文本…/).length).toBeGreaterThan(0);
     expect(screen.getByRole("button", { name: /思考过程/ })).toBeTruthy();
 
     act(() => {
@@ -1289,6 +1292,10 @@ describe("PR #6 Round 2 regression suite (5 P0 + 9 P1 + P2)", () => {
     fireEvent.click(screen.getByRole("treeitem", { name: "注意力与 ADHD" }));
 
     await waitFor(() => {
+      expect(document.querySelector('[data-node-id="B"]')).toBeTruthy();
+    });
+    expandCardOnCanvas(document.querySelector<HTMLElement>('[data-node-id="B"]') as HTMLElement);
+    await waitFor(() => {
       expect(screen.getAllByText("用户持久化修改后的卡片 B 内容").length).toBeGreaterThan(0);
     });
     const bAfterEnter = await demoStorage.getEntity("nodes", "B");
@@ -1362,7 +1369,7 @@ describe("PR #6 Round 2 regression suite (5 P0 + 9 P1 + P2)", () => {
 
     // 2. Deleting active edge-linking source card cleanly cancels active edge-linking state
     const cardA = document.querySelector('[data-node-id="A"]') as HTMLElement;
-    fireEvent.click(cardA);
+    openCardInSidebar(cardA);
     const panelA = document.querySelector<HTMLElement>(
       '[data-unified-panel="true"]',
     ) as HTMLElement;
@@ -1373,6 +1380,7 @@ describe("PR #6 Round 2 regression suite (5 P0 + 9 P1 + P2)", () => {
     expect(document.body.classList.contains("is-edge-linking")).toBe(false);
 
     // 3. TimelineTaskCard empty ratio input falls back cleanly to item.startRatio / item.endRatio
+    expandCardOnCanvas(document.querySelector<HTMLElement>('[data-node-id="E"]') as HTMLElement);
     fireEvent.doubleClick(screen.getByRole("button", { name: "设计番茄钟对照实验" }));
     fireEvent.change(screen.getByLabelText("编辑开始比例"), { target: { value: "" } });
     fireEvent.change(screen.getByLabelText("编辑结束比例"), { target: { value: "" } });
@@ -1651,13 +1659,21 @@ describe("PR #6 Round 3 regression suite (5 P1 + 4 P2)", () => {
     //    drain persistQueueRef, and re-read instead of rolling back!
     resolveReadGate();
 
+    await waitFor(async () => {
+      const storedA = await storage.getEntity("nodes", "A");
+      expect(storedA?.content).toContain("远端同步到达的卡片 A 更新");
+    });
+    expandCardOnCanvas(document.querySelector<HTMLElement>('[data-node-id="A"]') as HTMLElement);
     await waitFor(() => {
       expect(screen.getAllByText(/远端同步到达的卡片 A 更新/).length).toBeGreaterThan(0);
     });
 
     // Branch card MUST remain "completed" (never rolled back to "streaming"), AND both new + edited notes survive!
-    const finalBranchCard = document.querySelector(`[data-node-id="${streamingNodeId}"]`);
+    const finalBranchCard = document.querySelector<HTMLElement>(
+      `[data-node-id="${streamingNodeId}"]`,
+    ) as HTMLElement;
     expect(finalBranchCard?.getAttribute("data-ai-status")).toBe("completed");
+    expandCardOnCanvas(finalBranchCard);
     expect(finalBranchCard?.textContent).toContain("最终完成");
     expect(document.querySelectorAll('[data-node-kind="note"]').length).toBe(noteCountBefore + 1);
     expect(document.querySelector('[data-node-id="D"]')?.textContent).toContain(
@@ -1794,6 +1810,7 @@ describe("PR #6 Round 3 regression suite (5 P1 + 4 P2)", () => {
       });
 
     const branchCard = document.querySelector(`[data-node-id="${failedBranchId}"]`) as HTMLElement;
+    expandCardOnCanvas(branchCard);
     const retryBtn1 = Array.from(branchCard.querySelectorAll("button")).find(
       (b) => b.textContent?.trim() === "重试",
     );
@@ -1810,6 +1827,7 @@ describe("PR #6 Round 3 regression suite (5 P1 + 4 P2)", () => {
       expect(branchCard.getAttribute("data-ai-status")).toBe("streaming");
     });
 
+    expandCardOnCanvas(branchCard);
     const stopBtn = branchCard.querySelector<HTMLButtonElement>("[data-stop-stream-btn]");
     expect(stopBtn).toBeTruthy();
     fireEvent.click(stopBtn as HTMLButtonElement);
@@ -1825,7 +1843,7 @@ describe("PR #6 Round 3 regression suite (5 P1 + 4 P2)", () => {
     putSpy.mockRestore();
 
     // Attempt 3: Clean retry completion via UnifiedRightPanel Settings tab -> recovers persisted seq=0 branch edge into local_outbox!
-    fireEvent.click(branchCard);
+    openCardInSidebar(branchCard);
     const panel2 = document.querySelector<HTMLElement>(
       '[data-unified-panel="true"]',
     ) as HTMLElement;
@@ -1959,8 +1977,11 @@ describe("PR #6 Round 3 regression suite (5 P1 + 4 P2)", () => {
         .querySelector('[data-node-kind="note"][data-ai-status="streaming"]')
         ?.getAttribute("data-node-id") ?? "";
     expect(streamingNodeId.startsWith("note_")).toBe(true);
-    // Close UnifiedRightPanel so bottom-right Settings gear button is visible
+    // Close UnifiedRightPanel (and any expanded card) so bottom-right Settings gear button is visible
     fireEvent.keyDown(window, { key: "Escape" });
+    if (document.querySelector('[data-unified-panel="true"]')) {
+      fireEvent.keyDown(window, { key: "Escape" });
+    }
 
     // Delay the aborting stream's terminal storage write by 50ms to prove reset awaits abortAllAndWait()
     const eventsOrder: string[] = [];
@@ -2271,35 +2292,42 @@ describe("PR #6 Round 3 regression suite (5 P1 + 4 P2)", () => {
     const noteEditor = screen.getByRole("textbox", { name: "笔记内容" });
     fireEvent.click(screen.getByRole("button", { name: "选择新建卡片类型" }));
     const addNoteBtn = screen.getByRole("menuitem", { name: /笔记/ });
-    const timelineCheckbox = screen.getByRole("checkbox", {
-      name: /设计番茄钟对照实验/,
-    });
-    const statusBefore = timelineCheckbox.getAttribute("aria-checked");
 
-    // Queue 4 distinct setWorkspaceContent functional updaters in a single synchronous batch!
+    // Queue 3 distinct setWorkspaceContent functional updaters in a single synchronous batch (SSE + note edit + new card)
     act(() => {
       activeSse?.pushData({ choices: [{ delta: { content: "并发增量片段A" } }] });
       fireEvent.change(noteEditor, { target: { value: "并发安全标题\n\n并发安全正文内容" } });
       fireEvent.blur(noteEditor);
       fireEvent.click(addNoteBtn);
-      fireEvent.click(timelineCheckbox);
     });
 
-    await waitFor(() => {
-      expect(screen.getAllByText(/并发增量片段A/).length).toBeGreaterThan(0);
-      expect(document.querySelector('[data-node-id="D"]')?.textContent).toContain("并发安全标题");
-      expect(document.querySelector('[data-node-id="D"]')?.textContent).toContain(
-        "并发安全正文内容",
-      );
-      expect(document.querySelectorAll('[data-node-kind="note"]').length).toBe(initialNotes + 1);
-      expect(
-        screen.getByRole("checkbox", { name: /设计番茄钟对照实验/ }).getAttribute("aria-checked"),
-      ).not.toBe(statusBefore);
+    // Expand timeline card E and toggle its checkbox concurrently with another streaming delta!
+    const cardE = document.querySelector<HTMLElement>('[data-node-id="E"]') as HTMLElement;
+    expandCardOnCanvas(cardE);
+    const timelineCheckbox = within(cardE).getByRole("checkbox", {
+      name: /设计番茄钟对照实验/,
     });
-
+    const statusBefore = timelineCheckbox.getAttribute("aria-checked");
     act(() => {
+      activeSse?.pushData({ choices: [{ delta: { content: "·并发增量片段B" } }] });
+      fireEvent.click(timelineCheckbox);
       activeSse?.close();
     });
+
+    await waitFor(async () => {
+      const nodes = await storage.listEntities("nodes", { workspaceId: "ws-hub-0" });
+      expect(nodes.some((n) => n.content.includes("并发增量片段A"))).toBe(true);
+      expect(document.querySelector('[data-node-id="D"]')?.textContent).toContain("并发安全标题");
+      expect(document.querySelectorAll('[data-node-kind="note"]').length).toBe(initialNotes + 1);
+      expect(
+        within(cardE)
+          .getByRole("checkbox", { name: /设计番茄钟对照实验/ })
+          .getAttribute("aria-checked"),
+      ).not.toBe(statusBefore);
+    });
+    expandCardOnCanvas(document.querySelector<HTMLElement>('[data-node-id="D"]') as HTMLElement);
+    expect(document.querySelector('[data-node-id="D"]')?.textContent).toContain("并发安全正文内容");
+
     app.unmount();
   });
 
@@ -2424,9 +2452,14 @@ describe("PR #6 Round 3 regression suite (5 P1 + 4 P2)", () => {
       expect(meta.timestampLabel).toMatch(/^\d{2}:\d{2}$/);
     });
 
-    const liveCard = document.querySelector(`[data-node-id="${createdNodeId}"]`);
-    expect(liveCard?.textContent).toMatch(/mock-gpt-4o-stream · \d{2}:\d{2}/);
+    const liveCard = document.querySelector<HTMLElement>(`[data-node-id="${createdNodeId}"]`);
+    expect(liveCard).not.toBeNull();
+    openCardInSidebar(liveCard as HTMLElement);
+    const livePanel = document.querySelector<HTMLElement>('[data-unified-panel="true"]');
+    expect(livePanel?.textContent).toMatch(/mock-gpt-4o-stream/);
+    expect(livePanel?.textContent).toMatch(/\d{2}:\d{2}/);
     expect(liveCard?.textContent).not.toContain("排队中");
+    expect(livePanel?.textContent).not.toContain("排队中");
 
     first.unmount();
 
@@ -2435,14 +2468,19 @@ describe("PR #6 Round 3 regression suite (5 P1 + 4 P2)", () => {
       <App initialWorkspaceId="ws-hub-0" storage={storage} fetchImpl={mockFetch} />,
     );
 
-    await waitFor(() => {
-      const reloadedCard = document.querySelector(`[data-node-id="${createdNodeId}"]`);
-      expect(reloadedCard).not.toBeNull();
-      expect(reloadedCard?.getAttribute("data-ai-status")).toBe("completed");
-      expect(reloadedCard?.textContent).toContain("真实 SSE 流式完成内容");
-      expect(reloadedCard?.textContent).toMatch(/mock-gpt-4o-stream · \d{2}:\d{2}/);
-      expect(reloadedCard?.textContent).not.toContain("排队中");
+    const reloadedCard = await waitFor(() => {
+      const el = document.querySelector<HTMLElement>(`[data-node-id="${createdNodeId}"]`);
+      expect(el).not.toBeNull();
+      expect(el?.getAttribute("data-ai-status")).toBe("completed");
+      return el as HTMLElement;
     });
+    openCardInSidebar(reloadedCard);
+    const reloadedPanel = document.querySelector<HTMLElement>('[data-unified-panel="true"]');
+    expect(reloadedPanel?.textContent).toContain("真实 SSE 流式完成内容");
+    expect(reloadedPanel?.textContent).toMatch(/mock-gpt-4o-stream/);
+    expect(reloadedPanel?.textContent).toMatch(/\d{2}:\d{2}/);
+    expect(reloadedCard.textContent).not.toContain("排队中");
+    expect(reloadedPanel?.textContent).not.toContain("排队中");
 
     reloaded.unmount();
   });
@@ -2502,17 +2540,20 @@ describe("PR #6 Round 3 regression suite (5 P1 + 4 P2)", () => {
       <SpatialApp initialWorkspaceId="ws-hub-0" storage={storage} fetchImpl={offlineFetch} />,
     );
 
-    // Without ANY manual reload, first-screen UI MUST immediately show 4-task E and NOT resurrect D!
-    await waitFor(() => {
-      const cardE = document.querySelector('[data-node-id="E"]');
-      expect(cardE).not.toBeNull();
-      expect(cardE?.textContent).toContain("早拉同步的第四项任务");
-      const taskRows = cardE?.querySelectorAll("[data-task-id]") ?? [];
-      expect(taskRows).toHaveLength(4);
-      const checkboxes = cardE?.querySelectorAll('input[type="checkbox"]') ?? [];
-      expect(checkboxes).toHaveLength(4);
+    // Without ANY manual reload, first-screen UI MUST immediately show 4-task E (4 项 badge) and NOT resurrect D!
+    const cardE = await waitFor(() => {
+      const el = document.querySelector<HTMLElement>('[data-node-id="E"]');
+      expect(el).not.toBeNull();
+      expect(el?.textContent).toContain("4 项");
       expect(document.querySelector('[data-node-id="D"]')).toBeNull();
+      return el as HTMLElement;
     });
+    expandCardOnCanvas(cardE);
+    expect(cardE.textContent).toContain("早拉同步的第四项任务");
+    const taskRows = cardE.querySelectorAll("[data-task-id]");
+    expect(taskRows).toHaveLength(4);
+    const checkboxes = cardE.querySelectorAll('input[type="checkbox"]');
+    expect(checkboxes).toHaveLength(4);
 
     // Confirm underlying storage preserved cloud E, kept D tombstoned, seeded missing workspaces, and kept outbox clean
     expect((await storage.listEntities("workspaces")).length).toBeGreaterThan(0);

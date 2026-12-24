@@ -5,6 +5,7 @@ import { App } from "./App.js";
 import { MemoryStorage } from "./adapters/memoryStorage.js";
 import { DEMO_SEED_TIMESTAMP } from "./data/demoDataset.js";
 import { migrateLegacyDemoSatellites } from "./persistence/spatialPersistence.js";
+import { expandCardOnCanvas, openCardInSidebar } from "./test/panelHelpers.js";
 
 function createOfflineFetch(): typeof fetch {
   return vi.fn(
@@ -49,8 +50,8 @@ function getWorkspaceCardScreenRect(el: HTMLElement) {
   const cam = parseWorldTransform(worldEl);
   const wx = Number.parseFloat(el.style.left || "0");
   const wy = Number.parseFloat(el.style.top || "0");
-  const ww = Number.parseFloat(el.style.width || "360");
-  const wh = 210;
+  const ww = Number.parseFloat(el.style.width || "200");
+  const wh = 40;
   return {
     left: cam.x + wx * cam.zoom,
     top: cam.y + wy * cam.zoom,
@@ -549,9 +550,10 @@ describe("v0.1.1 Minimalist Interaction Refactor (Spec §7 Acceptance Suite)", (
     expect(cardD.querySelector(".card__foot")).toBeNull();
     expect(cardD.querySelector('button[aria-label="笔记更多操作"]')).toBeNull();
 
-    // TimelineTaskCard header has '+ 任务' and '···' -> '删除'
+    // TimelineTaskCard collapses to pure-title + badge by default; when expanded, header has '+ 任务' and '···' -> '删除'
     const cardE = document.querySelector('[data-node-id="E"]') as HTMLElement;
     expect(cardE.querySelector(".card__foot")).toBeNull();
+    expandCardOnCanvas(cardE);
     fireEvent.click(
       cardE.querySelector('button[aria-label="时间线更多操作"]') as HTMLButtonElement,
     );
@@ -726,6 +728,7 @@ describe("PR #10 Round 2 Root-Cause Regression Suite (2 P0 + 10 P1 + P2s)", () =
     });
 
     const cardE = document.querySelector('[data-node-id="E"]') as HTMLElement;
+    expandCardOnCanvas(cardE);
 
     // 1. Open ··· menu on TimelineTaskCard -> root .card gets .has-menu-open and suppresses edge hotspots
     const btnE = cardE.querySelector('button[aria-label="时间线更多操作"]') as HTMLButtonElement;
@@ -735,9 +738,17 @@ describe("PR #10 Round 2 Root-Cause Regression Suite (2 P0 + 10 P1 + P2s)", () =
 
     // While card E menu is open, edge hotspots are suppressed
     const rE = getWorkspaceCardScreenRect(cardE);
-    fireEvent.pointerMove(document, { clientX: rE.right + 3, clientY: rE.top + 80, buttons: 0 });
+    fireEvent.pointerMove(document, {
+      clientX: rE.right + 3,
+      clientY: rE.top + rE.height / 2,
+      buttons: 0,
+    });
     await new Promise((r) => setTimeout(r, 75));
-    fireEvent.pointerMove(document, { clientX: rE.right + 3, clientY: rE.top + 80, buttons: 0 });
+    fireEvent.pointerMove(document, {
+      clientX: rE.right + 3,
+      clientY: rE.top + rE.height / 2,
+      buttons: 0,
+    });
     expect(cardE.classList.contains("is-edge-hot")).toBe(false);
 
     // Close card E menu -> .has-menu-open removed
@@ -777,11 +788,12 @@ describe("PR #10 Round 2 Root-Cause Regression Suite (2 P0 + 10 P1 + P2s)", () =
     const wsLayer = document.querySelector(".workspace-layer") as HTMLElement;
     const cardA = document.querySelector('[data-node-id="A"]') as HTMLElement;
     const rA = getWorkspaceCardScreenRect(cardA);
+    const edgeY = rA.top + rA.height / 2;
 
     // Activate hotspot -> pointerLeave on workspaceLayer clears .is-edge-hot and body.is-edge-hover
-    fireEvent.pointerMove(document, { clientX: rA.right + 3, clientY: rA.top + 80, buttons: 0 });
+    fireEvent.pointerMove(document, { clientX: rA.right + 3, clientY: edgeY, buttons: 0 });
     await new Promise((r) => setTimeout(r, 75));
-    fireEvent.pointerMove(document, { clientX: rA.right + 3, clientY: rA.top + 80, buttons: 0 });
+    fireEvent.pointerMove(document, { clientX: rA.right + 3, clientY: edgeY, buttons: 0 });
     expect(cardA.classList.contains("is-edge-hot")).toBe(true);
 
     fireEvent.pointerLeave(wsLayer);
@@ -789,18 +801,18 @@ describe("PR #10 Round 2 Root-Cause Regression Suite (2 P0 + 10 P1 + P2s)", () =
     expect(document.body.classList.contains("is-edge-hover")).toBe(false);
 
     // Start edge-connect -> window blur cancels linking & removes crosshair class
-    fireEvent.pointerMove(document, { clientX: rA.right + 3, clientY: rA.top + 80, buttons: 0 });
+    fireEvent.pointerMove(document, { clientX: rA.right + 3, clientY: edgeY, buttons: 0 });
     await new Promise((r) => setTimeout(r, 75));
-    fireEvent.pointerMove(document, { clientX: rA.right + 3, clientY: rA.top + 80, buttons: 0 });
+    fireEvent.pointerMove(document, { clientX: rA.right + 3, clientY: edgeY, buttons: 0 });
     fireEvent.pointerDown(document, {
       clientX: rA.right + 3,
-      clientY: rA.top + 80,
+      clientY: edgeY,
       button: 0,
       buttons: 1,
     });
     fireEvent.pointerUp(document, {
       clientX: rA.right + 3,
-      clientY: rA.top + 80,
+      clientY: edgeY,
       button: 0,
       buttons: 0,
     });
@@ -810,18 +822,18 @@ describe("PR #10 Round 2 Root-Cause Regression Suite (2 P0 + 10 P1 + P2s)", () =
     expect(document.body.classList.contains("is-edge-linking")).toBe(false);
 
     // Start edge-connect again -> clicking a .hud button cancels edge-connect first
-    fireEvent.pointerMove(document, { clientX: rA.right + 3, clientY: rA.top + 80, buttons: 0 });
+    fireEvent.pointerMove(document, { clientX: rA.right + 3, clientY: edgeY, buttons: 0 });
     await new Promise((r) => setTimeout(r, 75));
-    fireEvent.pointerMove(document, { clientX: rA.right + 3, clientY: rA.top + 80, buttons: 0 });
+    fireEvent.pointerMove(document, { clientX: rA.right + 3, clientY: edgeY, buttons: 0 });
     fireEvent.pointerDown(document, {
       clientX: rA.right + 3,
-      clientY: rA.top + 80,
+      clientY: edgeY,
       button: 0,
       buttons: 1,
     });
     fireEvent.pointerUp(document, {
       clientX: rA.right + 3,
-      clientY: rA.top + 80,
+      clientY: edgeY,
       button: 0,
       buttons: 0,
     });
@@ -921,6 +933,7 @@ describe("PR #10 Round 2 Root-Cause Regression Suite (2 P0 + 10 P1 + P2s)", () =
       expect(document.querySelector('[data-node-id="E"]')).toBeTruthy();
     });
 
+    expandCardOnCanvas(document.querySelector<HTMLElement>('[data-node-id="E"]') as HTMLElement);
     const taskLabel = screen.getByRole("button", { name: "读 Schultz 1997" });
 
     // Press Enter -> opens inline edit form & auto-focuses title input
@@ -1064,8 +1077,8 @@ describe("PR #10 Round 3 Surgical Regression Suite (P1-2, P1-3, P1-4)", () => {
 
     const cardA = document.querySelector('[data-node-id="A"]') as HTMLElement;
     expect(cardA).toBeTruthy();
-    // Before delete: single-clicking card A opens UnifiedRightPanel rendering the highlight anchor pointing to child card B
-    fireEvent.click(cardA);
+    // Before delete: opening card A in UnifiedRightPanel renders the highlight anchor pointing to child card B
+    openCardInSidebar(cardA);
     await waitFor(() => {
       const panel = document.querySelector<HTMLElement>('[data-unified-panel="true"]');
       expect(panel?.querySelector('[data-anchor-to="B"]')).toBeTruthy();
@@ -1114,7 +1127,7 @@ describe("PR #10 Round 3 Surgical Regression Suite (P1-2, P1-3, P1-4)", () => {
     // Verify React state updated too: restored parent card renders the source highlight underline for child B in UnifiedRightPanel!
     const restoredCardEl = document.querySelector(`[data-node-id="${newParentId}"]`) as HTMLElement;
     expect(restoredCardEl).toBeTruthy();
-    fireEvent.click(restoredCardEl);
+    openCardInSidebar(restoredCardEl);
     await waitFor(() => {
       const panel = document.querySelector<HTMLElement>('[data-unified-panel="true"]');
       expect(panel?.querySelector('[data-anchor-to="B"]')).toBeTruthy();
@@ -1124,7 +1137,7 @@ describe("PR #10 Round 3 Surgical Regression Suite (P1-2, P1-3, P1-4)", () => {
     // Clicking quote jump-back inside UnifiedRightPanel on surviving child card B flashes the newly restored parent card!
     const cardB = document.querySelector('[data-node-id="B"]') as HTMLElement;
     expect(cardB).toBeTruthy();
-    fireEvent.click(cardB);
+    openCardInSidebar(cardB);
     const quoteJumpBtn = await waitFor(() => {
       const panel = document.querySelector<HTMLElement>('[data-unified-panel="true"]');
       const btn = panel?.querySelector<HTMLButtonElement>(".card__source-quote");
@@ -1149,7 +1162,7 @@ describe("PR #10 Round 3 Surgical Regression Suite (P1-2, P1-3, P1-4)", () => {
     });
 
     // 1. Spawn a brand-new streaming AI follow-up card from C via UnifiedRightPanel -> immediately in "streaming" status
-    fireEvent.click(document.querySelector('[data-node-id="C"]') as HTMLElement);
+    openCardInSidebar(document.querySelector('[data-node-id="C"]') as HTMLElement);
     fireEvent.change(screen.getByLabelText("追问输入框"), {
       target: { value: "探索一个新的延伸角度" },
     });
