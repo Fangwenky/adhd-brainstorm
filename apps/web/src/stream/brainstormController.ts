@@ -2044,12 +2044,15 @@ export class BrainstormController {
           const createdIdx = nextNodes.findIndex((n) => n.id === createdId);
           const createdNode = createdIdx >= 0 ? nextNodes[createdIdx] : undefined;
           if (createdNode) {
-            const createdEstimate = estimateNodeSize(createdNode, estimateOpts);
+            const createdEstimate = estimateNodeSize(createdNode, {
+              ...estimateOpts,
+              expanded: false,
+            });
             const placed = placeNewBrainstormNode({
               parentId: createdNode.parentId,
               newNodeKind: createdNode.kind,
               newNodeSize: {
-                width: createdNode.width,
+                width: createdEstimate.width,
                 height: createdNode.height !== null ? createdNode.height : createdEstimate.height,
               },
               nodes: preOpNodes,

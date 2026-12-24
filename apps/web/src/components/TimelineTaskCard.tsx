@@ -1,5 +1,6 @@
 import {
   composeMarkdownDoc,
+  estimateNodeSize,
   parseMarkdownDoc,
   type TimelineTaskNode,
 } from "@adhd-brainstorm/shared";
@@ -15,7 +16,9 @@ import {
   useState,
 } from "react";
 import { isNonDraggableControlTarget } from "../canvas/interactionStateMachine.js";
+import type { NodeTreeTier } from "../canvas/nodeExpandStateMachine.js";
 import { CardQuickDeleteButton } from "./CardQuickDeleteButton.js";
+import type { CardClickMeta } from "./NoteCard.js";
 import {
   UnifiedMarkdownEditor,
   type UnifiedMarkdownEditorHandle,
@@ -30,15 +33,19 @@ export interface TimelineTaskEditPatch {
 export interface TimelineTaskCardProps {
   readonly node: TimelineTaskNode;
   readonly selected: boolean;
+  readonly expanded?: boolean;
   readonly editing?: boolean;
   readonly readingOpen?: boolean;
+  readonly nodeTier?: NodeTreeTier;
+  readonly parentTitle?: string | null;
+  readonly collapsedWidth?: number;
   readonly flashing?: boolean;
   readonly pulsing?: boolean;
   readonly growing?: boolean;
   readonly previewOutline?: boolean;
   readonly dragging: boolean;
   readonly onSelect: (nodeId: string) => void;
-  readonly onClickCard?: (nodeId: string) => void;
+  readonly onClickCard?: (nodeId: string, meta?: CardClickMeta) => void;
   readonly onEnterEdit?: (nodeId: string) => void;
   readonly onExitEdit?: (nodeId: string) => void;
   readonly onHoverChange: (nodeId: string, hovered: boolean) => void;
@@ -57,6 +64,7 @@ export interface TimelineTaskCardProps {
   readonly onUpdateTask?: (nodeId: string, taskId: string, patch: TimelineTaskEditPatch) => void;
   readonly onDeleteTask?: (nodeId: string, taskId: string) => void;
   readonly onOpenReading?: (nodeId: string) => void;
+  readonly onOpenInSidebar?: (nodeId: string) => void;
   readonly onDeleteNode?: (nodeId: string) => void;
   readonly quickDeleteHidden?: boolean;
   readonly menuCloseSeq?: number;
@@ -87,8 +95,12 @@ const STATUS_LABELS = {
 export const TimelineTaskCard = memo(function TimelineTaskCard({
   node,
   selected,
+  expanded = false,
   editing = false,
   readingOpen = false,
+  nodeTier,
+  parentTitle = null,
+  collapsedWidth,
   flashing = false,
   pulsing = false,
   growing = false,
@@ -108,6 +120,7 @@ export const TimelineTaskCard = memo(function TimelineTaskCard({
   onUpdateTask,
   onDeleteTask,
   onOpenReading,
+  onOpenInSidebar,
   onDeleteNode,
   quickDeleteHidden = false,
   menuCloseSeq = 0,
@@ -236,10 +249,19 @@ export const TimelineTaskCard = memo(function TimelineTaskCard({
     [node.id, onRegisterElement],
   );
 
+  const effectiveTier: NodeTreeTier = nodeTier ?? (node.isRoot ? "root" : "leaf");
+  const isRootTier = effectiveTier === "root" || node.isRoot;
+  const isExpandedView = expanded || editing;
+
+  const resolvedCollapsedWidth = useMemo(
+    () => collapsedWidth ?? estimateNodeSize(node, { expanded: false, isRoot: isRootTier }).width,
+    [collapsedWidth, isRootTier, node],
+  );
+
   const style: CSSProperties = {
     left: `${node.x}px`,
     top: `${node.y}px`,
-    width: `${node.width}px`,
+    width: `${isExpandedView ? Math.min(460, Math.max(360, node.width)) : resolvedCollapsedWidth}px`,
   };
 
   const beginEditTask = (item: {
@@ -300,18 +322,28 @@ export const TimelineTaskCard = memo(function TimelineTaskCard({
 
   const isItemsTruncated = !editing && node.timeline.items.length > 8;
   const displayedItems = isItemsTruncated ? node.timeline.items.slice(0, 8) : node.timeline.items;
+  const displayTitle = node.title || "未命名时间线";
+  const compactBadgeLabel = `${node.timeline.items.length} 项`;
+  const hasDetailContent =
+    node.timeline.items.length > 0 || (node.timeline.description?.trim().length ?? 0) > 0;
+  const leafBarPercent = Math.max(36, Math.min(92, Math.round(34 + displayTitle.length * 4.5)));
+  const openSidebarHandler = onOpenInSidebar ?? onOpenReading;
 
   return (
     <article
       ref={setArticleRef}
       data-node-id={node.id}
       data-node-kind="timeline_task"
+      data-node-tier={effectiveTier}
+      data-expanded={isExpandedView ? "true" : "false"}
       data-editing={editing ? "true" : "false"}
       data-reading-active={readingOpen ? "true" : "false"}
       data-preview-target={previewOutline ? "true" : undefined}
       className={[
         "card",
         "card--timeline",
+        `card--tier-${effectiveTier}`,
+        isExpandedView ? "is-expanded" : "is-collapsed",
         selected ? "is-selected" : "",
         editing ? "is-editing" : "",
         readingOpen ? "is-reading" : "",
@@ -339,12 +371,18 @@ export const TimelineTaskCard = memo(function TimelineTaskCard({
         if (targetEl?.closest("button, input, textarea, [data-no-drag], .popover-menu")) {
           return;
         }
-        onClickCard?.(node.id);
+        const onTitleArea =
+          !isExpandedView || Boolean(targetEl?.closest("[data-card-expand-title='true']"));
+        onClickCard?.(node.id, {
+          clientX: e.clientX,
+          clientY: e.clientY,
+          onTitleArea,
+        });
       }}
       onKeyDown={(e) => {
         if (!editing && e.target === e.currentTarget && e.key === " ") {
           e.preventDefault();
-          onClickCard?.(node.id);
+          onClickCard?.(node.id, { clientX: 0, clientY: 0, onTitleArea: true });
         }
       }}
       onDoubleClick={(e) => {
@@ -366,374 +404,424 @@ export const TimelineTaskCard = memo(function TimelineTaskCard({
           onDelete={() => onDeleteNode(node.id)}
         />
       ) : null}
-      <div className="card__full">
-        <div
-          className="timeline__header"
-          data-card-drag-handle="true"
-          onPointerDown={(e) => onDragStart(node.id, e)}
-          title="拖动时间线卡"
-        >
-          <div className="card__title-row timeline__title-row">
-            {node.isRoot ? (
+      {!isExpandedView ? (
+        <>
+          <div className="card__pill" data-card-expand-title="true">
+            {isRootTier ? (
               <span
-                className="card__root-badge"
+                className="card__root-diamond"
                 data-root-badge="true"
                 role="img"
                 aria-label="根节点"
+              >
+                ◆
+              </span>
+            ) : null}
+            <span className="card__pill-title" data-node-title="true">
+              {displayTitle}
+            </span>
+            <span className="card__kind-badge" data-node-kind-badge="true">
+              {compactBadgeLabel}
+            </span>
+            {hasDetailContent ? (
+              <span
+                className="card__detail-dot"
+                data-node-has-detail-dot="true"
+                aria-hidden="true"
               />
             ) : null}
-            {editing && canEditHeader ? (
-              <UnifiedMarkdownEditor
-                value={composedHeaderDoc}
-                ariaLabel="时间线标题"
-                placeholder="未命名时间线"
-                variant="header"
-                autoFocus={true}
-                initialClickCoords={pendingClickCoordsRef.current}
-                editorHandleRef={headerEditorHandleRef}
-                onChange={handleHeaderDocChange}
-                onSaveAndExit={handleHeaderSaveAndExit}
-                onFocusChange={(focused) => onFocusChange?.(node.id, focused)}
-              />
-            ) : (
-              <div className="card__header-browse">
-                <h4 className="timeline__title">{node.title || "未命名时间线"}</h4>
-                {(node.timeline.description ?? "").trim().length > 0 ? (
-                  <p className="card__header-desc timeline__desc">{node.timeline.description}</p>
-                ) : null}
-              </div>
-            )}
           </div>
+          {effectiveTier === "leaf" ? (
+            <div className="card__leaf-bar" data-leaf-lod-bar="true" aria-hidden="true">
+              <span className="card__leaf-bar-fill" style={{ width: `${leafBarPercent}%` }} />
+            </div>
+          ) : null}
+        </>
+      ) : (
+        <div className="card__full" data-node-expanded-card="true">
+          {parentTitle ? (
+            <div className="card__parent-crumb" data-node-parent-crumb="true">
+              {parentTitle} ›
+            </div>
+          ) : null}
           <div
-            ref={menuWrapRef}
-            className="timeline__header-actions"
-            onPointerDown={(e) => e.stopPropagation()}
+            className="timeline__header"
+            data-card-drag-handle="true"
+            data-card-expand-title="true"
+            onPointerDown={(e) => onDragStart(node.id, e)}
+            title="拖动时间线卡"
           >
-            {onAddTask ? (
-              <button
-                type="button"
-                className="card__action-btn"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  setMenuOpen(false);
-                  setAddingTask((prev) => !prev);
-                }}
-              >
-                + 任务
-              </button>
-            ) : null}
-            {onDeleteNode ? (
-              <button
-                type="button"
-                className="card__action-btn card__more-btn"
-                aria-label="时间线更多操作"
-                aria-haspopup="menu"
-                aria-expanded={menuOpen}
-                onClick={(e) => {
-                  e.stopPropagation();
-                  setMenuOpen((prev) => !prev);
-                }}
-              >
-                ···
-              </button>
-            ) : null}
-            {menuOpen && onDeleteNode ? (
-              <div className="popover-menu timeline__menu" role="menu" aria-label="时间线操作菜单">
+            <div className="card__title-row timeline__title-row">
+              {node.isRoot ? (
+                <span
+                  className="card__root-badge"
+                  data-root-badge="true"
+                  role="img"
+                  aria-label="根节点"
+                />
+              ) : null}
+              {editing && canEditHeader ? (
+                <UnifiedMarkdownEditor
+                  value={composedHeaderDoc}
+                  ariaLabel="时间线标题"
+                  placeholder="未命名时间线"
+                  variant="header"
+                  autoFocus={true}
+                  initialClickCoords={pendingClickCoordsRef.current}
+                  editorHandleRef={headerEditorHandleRef}
+                  onChange={handleHeaderDocChange}
+                  onSaveAndExit={handleHeaderSaveAndExit}
+                  onFocusChange={(focused) => onFocusChange?.(node.id, focused)}
+                />
+              ) : (
+                <div className="card__header-browse">
+                  <h4 className="timeline__title">{node.title || "未命名时间线"}</h4>
+                  {(node.timeline.description ?? "").trim().length > 0 ? (
+                    <p className="card__header-desc timeline__desc">{node.timeline.description}</p>
+                  ) : null}
+                </div>
+              )}
+            </div>
+            <div
+              ref={menuWrapRef}
+              className="timeline__header-actions"
+              onPointerDown={(e) => e.stopPropagation()}
+            >
+              {onAddTask ? (
                 <button
                   type="button"
-                  role="menuitem"
-                  className="popover-menu__item"
-                  aria-label="删除时间线卡"
+                  className="card__action-btn"
                   onClick={(e) => {
                     e.stopPropagation();
                     setMenuOpen(false);
-                    onDeleteNode(node.id);
+                    setAddingTask((prev) => !prev);
                   }}
                 >
-                  <span>删除</span>
+                  + 任务
                 </button>
-              </div>
-            ) : null}
-          </div>
-        </div>
-
-        <div className={`timeline__body ${isItemsTruncated ? "is-capped" : ""}`}>
-          <div className="timeline__axis">
-            <span />
-            <div className="timeline__ticks">
-              {node.timeline.axisLabels.map((label) => (
-                <span key={label}>{label}</span>
-              ))}
+              ) : null}
+              {onDeleteNode ? (
+                <button
+                  type="button"
+                  className="card__action-btn card__more-btn"
+                  aria-label="时间线更多操作"
+                  aria-haspopup="menu"
+                  aria-expanded={menuOpen}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setMenuOpen((prev) => !prev);
+                  }}
+                >
+                  ···
+                </button>
+              ) : null}
+              {menuOpen && onDeleteNode ? (
+                <div
+                  className="popover-menu timeline__menu"
+                  role="menu"
+                  aria-label="时间线操作菜单"
+                >
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className="popover-menu__item"
+                    aria-label="删除时间线卡"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      setMenuOpen(false);
+                      onDeleteNode(node.id);
+                    }}
+                  >
+                    <span>删除</span>
+                  </button>
+                </div>
+              ) : null}
             </div>
           </div>
 
-          {displayedItems.map((item) => {
-            const isEditing = editingTaskId === item.id;
-            return (
-              <div key={item.id} className="timeline__row-group" data-task-id={item.id}>
-                <div
-                  className={`timeline__task ${item.status === "done" ? "is-done" : ""}`}
-                  data-task-status={item.status}
-                >
-                  <div className="timeline__task-name">
-                    <input
-                      type="checkbox"
-                      checked={item.status === "done"}
-                      aria-checked={
-                        item.status === "done"
-                          ? "true"
-                          : item.status === "doing"
-                            ? "mixed"
-                            : "false"
-                      }
-                      aria-label={`${item.title}（${STATUS_LABELS[item.status]}）`}
-                      className={`timeline__checkbox is-${item.status}`}
-                      onPointerDown={(e) => e.stopPropagation()}
-                      onChange={() => onToggleTaskStatus(node.id, item.id)}
-                    />
-                    <button
-                      type="button"
-                      className="timeline__task-label"
-                      title="双击或按 Enter / F2 编辑任务"
-                      onPointerDown={(e) => e.stopPropagation()}
-                      onClick={(e) => {
-                        if (!editing && !isEditing) {
+          <div
+            className={`timeline__body card__expanded-body ${isItemsTruncated ? "is-capped" : ""}`}
+            data-card-expanded-body="true"
+          >
+            <div className="timeline__axis">
+              <span />
+              <div className="timeline__ticks">
+                {node.timeline.axisLabels.map((label) => (
+                  <span key={label}>{label}</span>
+                ))}
+              </div>
+            </div>
+
+            {displayedItems.map((item) => {
+              const isEditing = editingTaskId === item.id;
+              return (
+                <div key={item.id} className="timeline__row-group" data-task-id={item.id}>
+                  <div
+                    className={`timeline__task ${item.status === "done" ? "is-done" : ""}`}
+                    data-task-status={item.status}
+                  >
+                    <div className="timeline__task-name">
+                      <input
+                        type="checkbox"
+                        checked={item.status === "done"}
+                        aria-checked={
+                          item.status === "done"
+                            ? "true"
+                            : item.status === "doing"
+                              ? "mixed"
+                              : "false"
+                        }
+                        aria-label={`${item.title}（${STATUS_LABELS[item.status]}）`}
+                        className={`timeline__checkbox is-${item.status}`}
+                        onPointerDown={(e) => e.stopPropagation()}
+                        onChange={() => onToggleTaskStatus(node.id, item.id)}
+                      />
+                      <button
+                        type="button"
+                        className="timeline__task-label"
+                        title="双击或按 Enter / F2 编辑任务"
+                        onPointerDown={(e) => e.stopPropagation()}
+                        onClick={(e) => {
+                          if (!editing && !isEditing) {
+                            e.stopPropagation();
+                            onClickCard?.(node.id);
+                          }
+                        }}
+                        onDoubleClick={(e) => {
                           e.stopPropagation();
-                          onClickCard?.(node.id);
-                        }
-                      }}
-                      onDoubleClick={(e) => {
-                        e.stopPropagation();
-                        if (onUpdateTask) {
-                          beginEditTask(item);
-                        }
-                      }}
-                      onKeyDown={(e) => {
-                        if (isImeComposingEvent(e)) return;
-                        if ((e.key === "Enter" || e.key === "F2") && onUpdateTask) {
-                          e.preventDefault();
-                          e.stopPropagation();
-                          beginEditTask(item);
-                        }
-                      }}
-                    >
-                      {item.title}
-                    </button>
+                          if (onUpdateTask) {
+                            beginEditTask(item);
+                          }
+                        }}
+                        onKeyDown={(e) => {
+                          if (isImeComposingEvent(e)) return;
+                          if ((e.key === "Enter" || e.key === "F2") && onUpdateTask) {
+                            e.preventDefault();
+                            e.stopPropagation();
+                            beginEditTask(item);
+                          }
+                        }}
+                      >
+                        {item.title}
+                      </button>
+                    </div>
+                    <div className="timeline__track-wrap">
+                      <div className="timeline__track">
+                        <span
+                          className="timeline__bar"
+                          style={{
+                            left: `${item.startRatio * 100}%`,
+                            width: `${Math.max(4, (item.endRatio - item.startRatio) * 100)}%`,
+                          }}
+                        />
+                      </div>
+                      {onDeleteTask ? (
+                        <div
+                          className="timeline__row-actions"
+                          onPointerDown={(e) => e.stopPropagation()}
+                        >
+                          <button
+                            type="button"
+                            className="timeline__mini-btn"
+                            aria-label={`删除任务 ${item.title}`}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              onDeleteTask(node.id, item.id);
+                              if (isEditing) {
+                                setEditingTaskId(null);
+                              }
+                            }}
+                          >
+                            ×
+                          </button>
+                        </div>
+                      ) : null}
+                    </div>
                   </div>
-                  <div className="timeline__track-wrap">
-                    <div className="timeline__track">
-                      <span
-                        className="timeline__bar"
-                        style={{
-                          left: `${item.startRatio * 100}%`,
-                          width: `${Math.max(4, (item.endRatio - item.startRatio) * 100)}%`,
+
+                  {isEditing ? (
+                    <form
+                      className="timeline__inline-form"
+                      noValidate
+                      onPointerDown={(e) => e.stopPropagation()}
+                      onSubmit={(e) => handleSaveEdit(e, item)}
+                    >
+                      <input
+                        ref={editTitleInputRef}
+                        type="text"
+                        className="timeline__inline-input"
+                        aria-label="编辑任务标题"
+                        value={editTitle}
+                        onFocus={() => onFocusChange?.(node.id, true)}
+                        onBlur={() => onFocusChange?.(node.id, false)}
+                        onChange={(e) => setEditTitle(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (isImeComposingEvent(e)) return;
+                          if (e.key === "Escape") {
+                            e.stopPropagation();
+                            setEditingTaskId(null);
+                            onFocusChange?.(node.id, false);
+                            e.currentTarget.blur();
+                          }
                         }}
                       />
-                    </div>
-                    {onDeleteTask ? (
-                      <div
-                        className="timeline__row-actions"
-                        onPointerDown={(e) => e.stopPropagation()}
-                      >
-                        <button
-                          type="button"
-                          className="timeline__mini-btn"
-                          aria-label={`删除任务 ${item.title}`}
-                          onClick={(e) => {
+                      <input
+                        type="number"
+                        step="0.05"
+                        min="0"
+                        max="0.95"
+                        className="timeline__ratio-input"
+                        aria-label="编辑开始比例"
+                        value={editStartRatio}
+                        onFocus={() => onFocusChange?.(node.id, true)}
+                        onBlur={() => onFocusChange?.(node.id, false)}
+                        onChange={(e) => setEditStartRatio(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (isImeComposingEvent(e)) return;
+                          if (e.key === "Escape") {
                             e.stopPropagation();
-                            onDeleteTask(node.id, item.id);
-                            if (isEditing) {
-                              setEditingTaskId(null);
-                            }
-                          }}
-                        >
-                          ×
-                        </button>
-                      </div>
-                    ) : null}
-                  </div>
+                            setEditingTaskId(null);
+                            onFocusChange?.(node.id, false);
+                            e.currentTarget.blur();
+                          }
+                        }}
+                      />
+                      <input
+                        type="number"
+                        step="0.05"
+                        min="0.05"
+                        max="1"
+                        className="timeline__ratio-input"
+                        aria-label="编辑结束比例"
+                        value={editEndRatio}
+                        onFocus={() => onFocusChange?.(node.id, true)}
+                        onBlur={() => onFocusChange?.(node.id, false)}
+                        onChange={(e) => setEditEndRatio(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (isImeComposingEvent(e)) return;
+                          if (e.key === "Escape") {
+                            e.stopPropagation();
+                            setEditingTaskId(null);
+                            onFocusChange?.(node.id, false);
+                            e.currentTarget.blur();
+                          }
+                        }}
+                      />
+                      <button type="submit" className="card__action-btn">
+                        保存
+                      </button>
+                    </form>
+                  ) : null}
                 </div>
+              );
+            })}
 
-                {isEditing ? (
-                  <form
-                    className="timeline__inline-form"
-                    noValidate
-                    onPointerDown={(e) => e.stopPropagation()}
-                    onSubmit={(e) => handleSaveEdit(e, item)}
-                  >
-                    <input
-                      ref={editTitleInputRef}
-                      type="text"
-                      className="timeline__inline-input"
-                      aria-label="编辑任务标题"
-                      value={editTitle}
-                      onFocus={() => onFocusChange?.(node.id, true)}
-                      onBlur={() => onFocusChange?.(node.id, false)}
-                      onChange={(e) => setEditTitle(e.target.value)}
-                      onKeyDown={(e) => {
-                        if (isImeComposingEvent(e)) return;
-                        if (e.key === "Escape") {
-                          e.stopPropagation();
-                          setEditingTaskId(null);
-                          onFocusChange?.(node.id, false);
-                          e.currentTarget.blur();
-                        }
-                      }}
-                    />
-                    <input
-                      type="number"
-                      step="0.05"
-                      min="0"
-                      max="0.95"
-                      className="timeline__ratio-input"
-                      aria-label="编辑开始比例"
-                      value={editStartRatio}
-                      onFocus={() => onFocusChange?.(node.id, true)}
-                      onBlur={() => onFocusChange?.(node.id, false)}
-                      onChange={(e) => setEditStartRatio(e.target.value)}
-                      onKeyDown={(e) => {
-                        if (isImeComposingEvent(e)) return;
-                        if (e.key === "Escape") {
-                          e.stopPropagation();
-                          setEditingTaskId(null);
-                          onFocusChange?.(node.id, false);
-                          e.currentTarget.blur();
-                        }
-                      }}
-                    />
-                    <input
-                      type="number"
-                      step="0.05"
-                      min="0.05"
-                      max="1"
-                      className="timeline__ratio-input"
-                      aria-label="编辑结束比例"
-                      value={editEndRatio}
-                      onFocus={() => onFocusChange?.(node.id, true)}
-                      onBlur={() => onFocusChange?.(node.id, false)}
-                      onChange={(e) => setEditEndRatio(e.target.value)}
-                      onKeyDown={(e) => {
-                        if (isImeComposingEvent(e)) return;
-                        if (e.key === "Escape") {
-                          e.stopPropagation();
-                          setEditingTaskId(null);
-                          onFocusChange?.(node.id, false);
-                          e.currentTarget.blur();
-                        }
-                      }}
-                    />
-                    <button type="submit" className="card__action-btn">
-                      保存
-                    </button>
-                  </form>
-                ) : null}
-              </div>
-            );
-          })}
-
-          <i
-            className="timeline__now"
-            aria-hidden="true"
-            style={{
-              left: `calc(144px + (100% - 144px) * ${node.timeline.nowRatio})`,
-            }}
-          />
-          {isItemsTruncated ? <div className="card__body-fade" aria-hidden="true" /> : null}
-        </div>
-
-        {addingTask && onAddTask ? (
-          <form
-            className="timeline__inline-form"
-            noValidate
-            onPointerDown={(e) => e.stopPropagation()}
-            onSubmit={handleAddTaskSubmit}
-          >
-            <input
-              ref={addTaskInputRef}
-              type="text"
-              className="timeline__inline-input"
-              aria-label="新任务标题"
-              placeholder="输入任务标题…"
-              value={newTaskTitle}
-              onFocus={() => onFocusChange?.(node.id, true)}
-              onBlur={() => onFocusChange?.(node.id, false)}
-              onChange={(e) => setNewTaskTitle(e.target.value)}
-              onKeyDown={(e) => {
-                if (isImeComposingEvent(e)) return;
-                if (e.key === "Escape") {
-                  e.stopPropagation();
-                  setAddingTask(false);
-                  onFocusChange?.(node.id, false);
-                  e.currentTarget.blur();
-                }
+            <i
+              className="timeline__now"
+              aria-hidden="true"
+              style={{
+                left: `calc(144px + (100% - 144px) * ${node.timeline.nowRatio})`,
               }}
             />
-            <input
-              type="number"
-              step="0.05"
-              min="0"
-              max="0.95"
-              className="timeline__ratio-input"
-              aria-label="新任务开始比例"
-              value={newStartRatio}
-              onFocus={() => onFocusChange?.(node.id, true)}
-              onBlur={() => onFocusChange?.(node.id, false)}
-              onChange={(e) => setNewStartRatio(e.target.value)}
-              onKeyDown={(e) => {
-                if (isImeComposingEvent(e)) return;
-                if (e.key === "Escape") {
-                  e.stopPropagation();
-                  setAddingTask(false);
-                  onFocusChange?.(node.id, false);
-                  e.currentTarget.blur();
-                }
-              }}
-            />
-            <input
-              type="number"
-              step="0.05"
-              min="0.05"
-              max="1"
-              className="timeline__ratio-input"
-              aria-label="新任务结束比例"
-              value={newEndRatio}
-              onFocus={() => onFocusChange?.(node.id, true)}
-              onBlur={() => onFocusChange?.(node.id, false)}
-              onChange={(e) => setNewEndRatio(e.target.value)}
-              onKeyDown={(e) => {
-                if (isImeComposingEvent(e)) return;
-                if (e.key === "Escape") {
-                  e.stopPropagation();
-                  setAddingTask(false);
-                  onFocusChange?.(node.id, false);
-                  e.currentTarget.blur();
-                }
-              }}
-            />
-            <button type="submit" className="card__action-btn">
-              添加
-            </button>
-          </form>
-        ) : null}
-      </div>
+            {isItemsTruncated ? <div className="card__body-fade" aria-hidden="true" /> : null}
+          </div>
 
-      {/* Mid-LOD compact title-only frame (zero dim subtitle, zero skeleton bars) */}
-      <div className="card__mid" aria-hidden="true">
-        <div className="card__mid-title">
-          {node.isRoot ? (
-            <span
-              className="card__root-badge"
-              data-root-badge="true"
-              role="img"
-              aria-label="根节点"
-            />
+          {addingTask && onAddTask ? (
+            <form
+              className="timeline__inline-form"
+              noValidate
+              onPointerDown={(e) => e.stopPropagation()}
+              onSubmit={handleAddTaskSubmit}
+            >
+              <input
+                ref={addTaskInputRef}
+                type="text"
+                className="timeline__inline-input"
+                aria-label="新任务标题"
+                placeholder="输入任务标题…"
+                value={newTaskTitle}
+                onFocus={() => onFocusChange?.(node.id, true)}
+                onBlur={() => onFocusChange?.(node.id, false)}
+                onChange={(e) => setNewTaskTitle(e.target.value)}
+                onKeyDown={(e) => {
+                  if (isImeComposingEvent(e)) return;
+                  if (e.key === "Escape") {
+                    e.stopPropagation();
+                    setAddingTask(false);
+                    onFocusChange?.(node.id, false);
+                    e.currentTarget.blur();
+                  }
+                }}
+              />
+              <input
+                type="number"
+                step="0.05"
+                min="0"
+                max="0.95"
+                className="timeline__ratio-input"
+                aria-label="新任务开始比例"
+                value={newStartRatio}
+                onFocus={() => onFocusChange?.(node.id, true)}
+                onBlur={() => onFocusChange?.(node.id, false)}
+                onChange={(e) => setNewStartRatio(e.target.value)}
+                onKeyDown={(e) => {
+                  if (isImeComposingEvent(e)) return;
+                  if (e.key === "Escape") {
+                    e.stopPropagation();
+                    setAddingTask(false);
+                    onFocusChange?.(node.id, false);
+                    e.currentTarget.blur();
+                  }
+                }}
+              />
+              <input
+                type="number"
+                step="0.05"
+                min="0.05"
+                max="1"
+                className="timeline__ratio-input"
+                aria-label="新任务结束比例"
+                value={newEndRatio}
+                onFocus={() => onFocusChange?.(node.id, true)}
+                onBlur={() => onFocusChange?.(node.id, false)}
+                onChange={(e) => setNewEndRatio(e.target.value)}
+                onKeyDown={(e) => {
+                  if (isImeComposingEvent(e)) return;
+                  if (e.key === "Escape") {
+                    e.stopPropagation();
+                    setAddingTask(false);
+                    onFocusChange?.(node.id, false);
+                    e.currentTarget.blur();
+                  }
+                }}
+              />
+              <button type="submit" className="card__action-btn">
+                添加
+              </button>
+            </form>
           ) : null}
-          <span className="card__mid-kind" aria-hidden="true">
-            ■
-          </span>
-          <span>{node.title || "时间线"}</span>
+          {!editing && openSidebarHandler ? (
+            <div
+              className="card__expanded-actions"
+              data-no-drag="true"
+              onPointerDown={(e) => e.stopPropagation()}
+            >
+              <span />
+              <button
+                type="button"
+                className="card__expanded-action-btn"
+                data-open-in-sidebar-btn={node.id}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  openSidebarHandler(node.id);
+                }}
+              >
+                在侧栏打开
+              </button>
+            </div>
+          ) : null}
         </div>
-      </div>
+      )}
     </article>
   );
 });

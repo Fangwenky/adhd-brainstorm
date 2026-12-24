@@ -39,6 +39,11 @@ export interface RouteEdgeInput {
   readonly targetId: string;
   /** Optional screen-space Y coordinate of a `sourceSelection` anchor on the source card. */
   readonly sourceAnchorScreenY?: number;
+  /**
+   * When true (v0.8-M2 tree branch edges), pins left/right edge endpoints strictly to the vertical
+   * midline (`rect.y + rect.h / 2`) of each collapsed title capsule.
+   */
+  readonly anchorAtVerticalMidline?: boolean;
 }
 
 export interface RoutedEdge {
@@ -190,11 +195,15 @@ export function sideAnchor(
   targetY: number,
   marginPx = 8,
   overrideY?: number,
+  centerOnHorizontalSide = false,
 ): AnchorPoint {
   const m = rect.r + marginPx;
   if (side === "l" || side === "r") {
     const x = side === "l" ? rect.x : rect.x + rect.w;
     const nx = side === "l" ? -1 : 1;
+    if (centerOnHorizontalSide && overrideY === undefined) {
+      return { x, y: rect.y + rect.h / 2, nx, ny: 0 };
+    }
     const lo = rect.y + m;
     const hi = rect.y + rect.h - m;
     const desiredY = overrideY !== undefined ? overrideY : targetY;
@@ -473,7 +482,7 @@ function buildRoutingSignature(options: RouteBatchOptions): string {
   }
   sig += "#E|";
   for (const e of edges) {
-    sig += `${e.id}:${e.sourceId}->${e.targetId}:${e.sourceAnchorScreenY !== undefined ? quantizePx(e.sourceAnchorScreenY) : ""};`;
+    sig += `${e.id}:${e.sourceId}->${e.targetId}:${e.sourceAnchorScreenY !== undefined ? quantizePx(e.sourceAnchorScreenY) : ""}:${e.anchorAtVerticalMidline ? 1 : 0};`;
   }
   return sig;
 }
@@ -605,6 +614,7 @@ function routeEdgesBatchUncached(
     const buildCandidate = (s1: CardSide, s2: CardSide) => {
       const useSourceOverride =
         edge.sourceAnchorScreenY !== undefined && (s1 === "l" || s1 === "r");
+      const centerH = Boolean(edge.anchorAtVerticalMidline);
       const a = sideAnchor(
         raSide,
         s1,
@@ -612,8 +622,9 @@ function routeEdgesBatchUncached(
         cbSide[1],
         cornerMarginPx,
         useSourceOverride ? edge.sourceAnchorScreenY : undefined,
+        centerH,
       );
-      const b = sideAnchor(rbSide, s2, caSide[0], caSide[1], cornerMarginPx);
+      const b = sideAnchor(rbSide, s2, caSide[0], caSide[1], cornerMarginPx, undefined, centerH);
       const curve = buildPerpendicularBezier(a, b);
       const { cost, polyline } = evaluateCandidateCost(
         a,
@@ -667,6 +678,7 @@ function routeEdgesBatchUncached(
       const useSourceOverride =
         edge.sourceAnchorScreenY !== undefined &&
         (chosen.sides[0] === "l" || chosen.sides[0] === "r");
+      const centerH = Boolean(edge.anchorAtVerticalMidline);
       const aRender = sideAnchor(
         raRender,
         chosen.sides[0],
@@ -674,6 +686,7 @@ function routeEdgesBatchUncached(
         cbRender[1],
         cornerMarginPx,
         useSourceOverride ? edge.sourceAnchorScreenY : undefined,
+        centerH,
       );
       const bRender = sideAnchor(
         rbRender,
@@ -681,6 +694,8 @@ function routeEdgesBatchUncached(
         caRender[0],
         caRender[1],
         cornerMarginPx,
+        undefined,
+        centerH,
       );
       finalCurve = buildPerpendicularBezier(aRender, bRender);
     }

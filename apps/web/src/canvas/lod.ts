@@ -8,37 +8,60 @@ import { clamp, smoothstep } from "./math.js";
 
 export { FONT_SCALE_FACTORS, type FontScaleId };
 
-export type WorkspaceLodState = "full" | "mid";
+/**
+ * v0.8-M2 3-level semantic zoom LOD for pure-title nodes:
+ * - `"full"` (`z >= 0.70`): complete pure-title capsules (root inverted, branch bold, leaf regular)
+ * - `"mid"` (`0.45 <= z < 0.70`): root & branch keep title capsules; leaves simplify to 8px monochrome bars
+ * - `"far"` (`z < 0.45`): minimal dot-and-line network (solid dots for root/branch, hollow rings for leaves)
+ */
+export type WorkspaceLodState = "full" | "mid" | "far";
+
+export const WORKSPACE_LOD_FULL_THRESHOLD = 0.7;
+export const WORKSPACE_LOD_FAR_THRESHOLD = 0.45;
+export const WORKSPACE_LOD_HYSTERESIS = 0.05;
+export const WORKSPACE_EXPAND_MIN_ZOOM = 0.6;
 
 export interface WorkspaceLodThresholds {
+  readonly fullDown: number;
+  readonly fullUp: number;
+  readonly farDown: number;
+  readonly farUp: number;
+  /** Legacy aliases kept for backwards readability (`fullDown` / `fullUp`). */
   readonly zDown: number;
   readonly zUp: number;
   readonly bodyFontSizePx: number;
 }
 
 const BASE_BODY_FONT_SIZE_PX = 16;
-const LOD_MIN_READABLE_PX = 9.5;
-const LOD_HYSTERESIS_BAND = 0.06;
 
 /**
- * Computes font-scale-aware workspace LOD hysteresis thresholds (v0.3.2 Spec §1.1):
- * - `bodyFontSizePx = 16 * FONT_SCALE_FACTORS[fontScale]`
- * - `zDown = clamp(9.5 / bodyFontSizePx, 0.45, 0.70)`
- * - `zUp = zDown + 0.06`
+ * Computes v0.8-M2 3-level workspace LOD hysteresis thresholds (`0.05` symmetric band
+ * centered on `0.70` for Full ↔ Mid and `0.45` for Mid ↔ Far).
  */
 export function computeWorkspaceLodThresholds(
   fontScale: FontScaleId = "standard",
 ): WorkspaceLodThresholds {
   const factor = FONT_SCALE_FACTORS[fontScale] ?? FONT_SCALE_FACTORS.standard;
   const bodyFontSizePx = BASE_BODY_FONT_SIZE_PX * factor;
-  const zDown = clamp(LOD_MIN_READABLE_PX / bodyFontSizePx, 0.45, 0.7);
-  const zUp = zDown + LOD_HYSTERESIS_BAND;
-  return { zDown, zUp, bodyFontSizePx };
+  const halfHys = WORKSPACE_LOD_HYSTERESIS / 2; // 0.025
+  const fullDown = WORKSPACE_LOD_FULL_THRESHOLD - halfHys; // 0.675
+  const fullUp = WORKSPACE_LOD_FULL_THRESHOLD + halfHys; // 0.725
+  const farDown = WORKSPACE_LOD_FAR_THRESHOLD - halfHys; // 0.425
+  const farUp = WORKSPACE_LOD_FAR_THRESHOLD + halfHys; // 0.475
+  return {
+    fullDown,
+    fullUp,
+    farDown,
+    farUp,
+    zDown: fullDown,
+    zUp: fullUp,
+    bodyFontSizePx,
+  };
 }
 
 /**
- * Exclusive Schmitt-trigger hysteresis resolver for workspace card LOD (`"full"` vs `"mid"`).
- * Guarantees that only ONE text layer is active at any zoom level with zero ghosting overlap.
+ * Exclusive 3-level Schmitt-trigger hysteresis resolver for workspace pure-title LOD
+ * (`"full"` | `"mid"` | `"far"`), enforcing a `0.05` hysteresis band at both `0.70` and `0.45`.
  */
 export function resolveNextWorkspaceLod(
   prev: WorkspaceLodState,
@@ -46,18 +69,27 @@ export function resolveNextWorkspaceLod(
   fontScale: FontScaleId = "standard",
 ): WorkspaceLodState {
   const safeZoom = Number.isFinite(zoom) ? Math.max(0.01, zoom) : 1;
-  const { zDown, zUp } = computeWorkspaceLodThresholds(fontScale);
-  if (safeZoom < zDown) {
-    return "mid";
+  const { fullDown, fullUp, farDown, farUp } = computeWorkspaceLodThresholds(fontScale);
+
+  if (safeZoom < farDown) {
+    return "far";
   }
-  if (safeZoom > zUp) {
+  if (safeZoom > fullUp) {
     return "full";
   }
-  return prev;
+
+  if (prev === "full") {
+    return safeZoom < fullDown ? "mid" : "full";
+  }
+  if (prev === "far") {
+    return safeZoom > farUp ? "mid" : "far";
+  }
+  // prev === "mid"
+  return "mid";
 }
 
 /**
- * Computes mid-LOD inverse-scaled title size `clamp(15 * s / zoom, 15 * s, 44)`.
+ * Computes mid-LOD scaled title size (retained as utility export; v0.8-M2 removes inverse-scaled giant overlays).
  */
 export function computeMidTitleFontSizePx(
   zoom: number,
@@ -65,8 +97,8 @@ export function computeMidTitleFontSizePx(
 ): number {
   const safeZoom = Number.isFinite(zoom) ? Math.max(0.01, zoom) : 1;
   const factor = FONT_SCALE_FACTORS[fontScale] ?? FONT_SCALE_FACTORS.standard;
-  const minPx = 15 * factor;
-  return clamp(minPx / safeZoom, minPx, 44);
+  const minPx = 14 * factor;
+  return clamp(minPx / safeZoom, minPx, 32);
 }
 
 export type LodBand = "near" | "near_mid" | "mid" | "mid_far" | "far";
@@ -75,39 +107,34 @@ export interface LodMetrics {
   readonly zoom: number;
   readonly band: LodBand;
   readonly label: string;
-  /** Opacity of full near-view card content (1 in near, 0 in mid/far). */
+  /** Opacity of full pure-title layer (1 at >= 0.725, 0 at <= 0.675). */
   readonly nearOpacity: number;
-  /** Opacity of collapsed mid-view overlay (1 - nearOpacity). */
+  /** Opacity of mid leaf-bar layer (1 - nearOpacity). */
   readonly midOpacity: number;
-  /** Far transition progress m in [0, 1]: 0 at >=0.30, 1 at <=0.20. */
+  /** Far transition progress m in [0, 1]: 0 at >= 0.475, 1 at <= 0.425. */
   readonly farProgress: number;
-  /** Overall DOM card opacity: fades text out in the FIRST half of mid->far (m in [0, 0.5]). */
+  /** Overall DOM card opacity: fades out cleanly before dots appear. */
   readonly domOpacity: number;
-  /** Silhouette-to-node morph progress u in [0, 1]: collapses in the SECOND half (m in [0.5, 1]). */
+  /** Silhouette-to-dot morph progress u in [0, 1]. */
   readonly morphProgress: number;
-  /** Inverse-scaled title font size in world pixels for mid-view readability. */
+  /** Scaled title font size utility value. */
   readonly midTitleFontSizePx: number;
-  /** Whether far-view spring physics should be active (strictly false in near/mid). */
+  /** Whether far-view spring physics should be active (strictly in Far LOD). */
   readonly physicsActive: boolean;
   /** Whether DOM cards accept pointer events. */
   readonly domInteractive: boolean;
 }
 
 const LOD_LABELS: Readonly<Record<LodBand, string>> = {
-  near: "近景 · 阅读编辑",
+  near: "近景 · 标题图谱",
   near_mid: "近景 ↔ 中景",
-  mid: "中景 · 思绪脉络",
+  mid: "中景 · 主干脉络",
   mid_far: "中景 ↔ 远景",
-  far: "远景 · 灵动网络",
+  far: "远景 · 点线网络",
 };
 
 /**
- * Computes continuous 3-layer semantic zoom LOD weights (Designer spec §4.1).
- *
- * Guarantees:
- * - Zero discontinuous threshold jumps
- * - Two-step mid->far transition: DOM text fades out (m: 0 -> 0.5) BEFORE silhouettes collapse into dots (m: 0.5 -> 1)
- * - Spring physics active ONLY in far LOD (z <= 0.20)
+ * Computes continuous 3-layer semantic zoom LOD weights for v0.8-M2 pure-title nodes.
  */
 export function computeLodMetrics(
   zoom: number,
@@ -142,15 +169,15 @@ export function computeLodMetrics(
     farProgress,
     domOpacity,
     morphProgress,
-    midTitleFontSizePx: clamp(15 / safeZoom, 15, 44),
+    midTitleFontSizePx: clamp(14 / safeZoom, 14, 32),
     physicsActive: farProgress >= 0.999,
     domInteractive: domOpacity >= 0.5,
   };
 }
 
 /**
- * Hysteresis rule for mounting/unmounting DOM cards near the far LOD boundary
- * (unmount when z < 0.16 and idle >= 300ms; mount when z > 0.18 while domOpacity is still 0).
+ * Hysteresis rule for mounting/unmounting DOM cards deep inside Far LOD
+ * (unmount when z < 0.34 and idle >= 300ms; mount when z > 0.38 while still hidden).
  */
 export function computeDomMountHysteresis(
   currentlyMounted: boolean,
@@ -158,7 +185,7 @@ export function computeDomMountHysteresis(
   idleMs: number,
 ): boolean {
   if (currentlyMounted) {
-    return !(zoom < 0.16 && idleMs >= 300);
+    return !(zoom < 0.34 && idleMs >= 300);
   }
-  return zoom > 0.18;
+  return zoom > 0.38;
 }
