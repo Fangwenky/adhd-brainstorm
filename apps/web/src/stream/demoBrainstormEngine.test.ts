@@ -45,6 +45,10 @@ function assertZeroOverlap(nodes: readonly CanvasNode[]): void {
   }
 }
 
+function nodeIsHub(node: CanvasNode, hubIdSet: ReadonlySet<string>): boolean {
+  return node.isRoot || hubIdSet.has(node.id);
+}
+
 describe("demoBrainstormEngine — zero-key multi-turn pipeline integration", () => {
   it("runs 2 consecutive turns through the real BrainstormController + parser + graphOps + autoLayout + atomic undo/redo", async () => {
     const storage = new MemoryStorage();
@@ -71,7 +75,7 @@ describe("demoBrainstormEngine — zero-key multi-turn pipeline integration", ()
       },
     });
 
-    // Turn 1: Empty canvas -> 3-level mind map (1 root + 3 L1 + 4 L2) + 2 labeled cross_links
+    // Turn 1: Empty canvas -> v0.8 4-level pure-title tree (1 root + 3 L1 hubs + 4 L2 + 2 L3 leaves) + 2 labeled cross_links
     const turn1 = await controller.startTurn({
       workspaceId: "ws-demo",
       userMessage: "分布式缓存架构设计",
@@ -82,29 +86,52 @@ describe("demoBrainstormEngine — zero-key multi-turn pipeline integration", ()
     expect(turn1.model).toBe(DEMO_BRAINSTORM_MODEL_ID);
     expect(turn1.chatText.length).toBeGreaterThan(0);
     expect(turn1.chatText.length).toBeLessThanOrEqual(80);
-    expect(turn1.summary.createdNodes).toBe(8);
-    expect(turn1.summary.createdEdges).toBe(9); // 7 branch + 2 cross_links
+    expect(turn1.summary.createdNodes).toBe(10);
+    expect(turn1.summary.createdEdges).toBe(11); // 9 unlabeled branch + 2 labeled cross_links
     expect(syncPushSpy).toHaveBeenCalledTimes(1);
 
     const afterTurn1 = workspaces.get("ws-demo");
     expect(afterTurn1).toBeDefined();
     const activeNodes1 = afterTurn1?.nodes.filter((n) => n.deletedAt === null) ?? [];
     const activeEdges1 = afterTurn1?.edges.filter((e) => e.deletedAt === null) ?? [];
-    expect(activeNodes1).toHaveLength(8);
+    expect(activeNodes1).toHaveLength(10);
     const rootNodes1 = activeNodes1.filter((n) => n.isRoot);
     expect(rootNodes1).toHaveLength(1);
     const rootId1 = rootNodes1[0]?.id;
     const l1Nodes1 = activeNodes1.filter((n) => n.parentId === rootId1);
     const l1IdSet = new Set(l1Nodes1.map((n) => n.id));
     const l2Nodes1 = activeNodes1.filter((n) => n.parentId !== null && l1IdSet.has(n.parentId));
+    const l2IdSet = new Set(l2Nodes1.map((n) => n.id));
+    const l3Nodes1 = activeNodes1.filter((n) => n.parentId !== null && l2IdSet.has(n.parentId));
     expect(l1Nodes1).toHaveLength(3);
     expect(l2Nodes1).toHaveLength(4);
+    expect(l3Nodes1).toHaveLength(2);
+    // v0.8 invariant: ALL root/hub parent nodes are pure-title (zero keyPoints, zero body hoarding!)
+    const hubIdSet1 = new Set(
+      activeNodes1.map((n) => n.parentId).filter((pid): pid is string => pid !== null),
+    );
+    for (const node of activeNodes1) {
+      expect(node.aiMeta?.keyPoints ?? []).toEqual([]);
+      if (node.isRoot || hubIdSet1.has(node.id)) {
+        expect(node.content.trim()).toBe("");
+      }
+    }
+    // Key leaves carry concise valuable notes (lighting up M2 grey dot), while pure-title leaves stay empty
+    const leafNodes1 = activeNodes1.filter((n) => !nodeIsHub(n, hubIdSet1));
+    expect(leafNodes1.some((n) => n.content.trim().length > 0)).toBe(true);
+    expect(leafNodes1.some((n) => n.content.trim().length === 0)).toBe(true);
+    // v0.8 invariant: parent-child branch edges have ZERO label; cross_links carry short 2-4 char labels
+    const branchEdges1 = activeEdges1.filter((e) => e.kind === "branch");
+    expect(branchEdges1).toHaveLength(9);
+    for (const be of branchEdges1) {
+      expect(be.label).toBe("");
+    }
     const crossLinks1 = activeEdges1.filter((e) => e.kind === "cross_link");
     expect(crossLinks1).toHaveLength(2);
     expect(crossLinks1.map((e) => e.label)).toEqual(["依赖", "制约"]);
     assertZeroOverlap(activeNodes1);
 
-    // Turn 2: Contextual follow-up reading N1..N4 aliases -> updates node, adds refined note + comparison table + labeled cross_link ("对比")
+    // Turn 2: Contextual follow-up reading N1..N4 aliases -> branches atomic subnodes + comparison table + labeled cross_link ("对比") without hoarding into parent hub!
     const turn2 = await controller.startTurn({
       workspaceId: "ws-demo",
       userMessage: "细化缓存一致性并补充方案对比表",
@@ -114,8 +141,7 @@ describe("demoBrainstormEngine — zero-key multi-turn pipeline integration", ()
     expect(turn2.isDemo).toBe(true);
     expect(turn2.chatText.length).toBeGreaterThan(0);
     expect(turn2.chatText.length).toBeLessThanOrEqual(80);
-    expect(turn2.summary.updatedNodes).toBeGreaterThanOrEqual(1);
-    expect(turn2.summary.createdNodes).toBeGreaterThanOrEqual(1);
+    expect(turn2.summary.createdNodes).toBeGreaterThanOrEqual(2);
     expect(syncPushSpy).toHaveBeenCalledTimes(2);
 
     const afterTurn2 = workspaces.get("ws-demo");
@@ -124,6 +150,9 @@ describe("demoBrainstormEngine — zero-key multi-turn pipeline integration", ()
     expect(activeNodes2.length).toBeGreaterThan(activeNodes1.length);
     expect(activeNodes2.some((n) => n.kind === "table")).toBe(true);
     expect(activeEdges2.some((e) => e.kind === "cross_link" && e.label === "对比")).toBe(true);
+    for (const be of activeEdges2.filter((e) => e.kind === "branch")) {
+      expect(be.label).toBe("");
+    }
     assertZeroOverlap(activeNodes2);
 
     // Verify chat messages persisted cleanly in storage
@@ -133,7 +162,7 @@ describe("demoBrainstormEngine — zero-key multi-turn pipeline integration", ()
     // Full atomic Undo T2 -> Undo T1 -> Redo T1 -> Redo T2 closure
     const undo2 = await controller.undoTurn("ws-demo");
     expect(undo2).not.toBeNull();
-    expect(workspaces.get("ws-demo")?.nodes.filter((n) => n.deletedAt === null)).toHaveLength(8);
+    expect(workspaces.get("ws-demo")?.nodes.filter((n) => n.deletedAt === null)).toHaveLength(10);
 
     const undo1 = await controller.undoTurn("ws-demo");
     expect(undo1).not.toBeNull();
@@ -144,7 +173,7 @@ describe("demoBrainstormEngine — zero-key multi-turn pipeline integration", ()
     expect(redo1).not.toBeNull();
     const afterRedo1Nodes =
       workspaces.get("ws-demo")?.nodes.filter((n) => n.deletedAt === null) ?? [];
-    expect(afterRedo1Nodes).toHaveLength(8);
+    expect(afterRedo1Nodes).toHaveLength(10);
     assertZeroOverlap(afterRedo1Nodes);
 
     const redo2 = await controller.redoTurn("ws-demo");
@@ -330,9 +359,13 @@ describe("demoBrainstormEngine — zero-key multi-turn pipeline integration", ()
       });
     }
 
-    // Confirm focus node actually grew from 2 keyPoints (Turn 1) -> 6 keyPoints (Turn 5)
-    expect(snapshotsAfterTurn[0]?.focusKeyPointsLen).toBe(2);
-    expect(snapshotsAfterTurn[4]?.focusKeyPointsLen).toBe(6);
+    // v0.8 invariant: parent hub ("目标与核心约束") stays pure-title with 0 keyPoints across all 5 turns
+    // while child subnodes grow underneath cleanly!
+    expect(snapshotsAfterTurn[0]?.focusKeyPointsLen).toBe(0);
+    expect(snapshotsAfterTurn[4]?.focusKeyPointsLen).toBe(0);
+    expect(snapshotsAfterTurn[4]?.coordsById.size).toBeGreaterThan(
+      snapshotsAfterTurn[0]?.coordsById.size ?? 0,
+    );
 
     // Confirm sibling directly below ("核心方案与架构") shifted downward cleanly across turns
     const turn1Active = snapshotsAfterTurn[0];
@@ -367,7 +400,7 @@ describe("demoBrainstormEngine — zero-key multi-turn pipeline integration", ()
         expect(node.y).toBe(expectedPos?.y);
       }
       const focusAfterUndo = activeAfterUndo.find((n) => n.title === "目标与核心约束");
-      expect(focusAfterUndo?.aiMeta?.keyPoints?.length).toBe(expectedSnap.focusKeyPointsLen);
+      expect(focusAfterUndo?.aiMeta?.keyPoints?.length ?? 0).toBe(expectedSnap.focusKeyPointsLen);
     }
 
     // Redo Turn 2 -> Turn 5: restores zero-overlap layout cleanly on every step
@@ -498,13 +531,24 @@ describe("demoBrainstormEngine — zero-key multi-turn pipeline integration", ()
     const activeNodes = workspaces.get(wsId)?.nodes.filter((n) => n.deletedAt === null) ?? [];
     const activeEdges = workspaces.get(wsId)?.edges.filter((e) => e.deletedAt === null) ?? [];
     expect(activeNodes).toHaveLength(1 + 7 + 14);
-    // Every newly created child carries BOTH crisp keyPoints AND 80-180 char Markdown content!
+    // v0.8 invariant: newly created atomic leaves never hoard keyPoints; key leaves carry concise notes
+    // while sibling leaves stay pure-title; parent-child branch edges carry ZERO labels!
     const createdChildren = activeNodes.filter((n) => n.parentId?.startsWith("demo-mod-"));
     expect(createdChildren).toHaveLength(14);
     for (const child of createdChildren) {
-      expect(child.aiMeta?.keyPoints?.length).toBeGreaterThanOrEqual(2);
-      expect(child.content.trim().length).toBeGreaterThanOrEqual(80);
-      expect(child.content.trim().length).toBeLessThanOrEqual(180);
+      expect(child.aiMeta?.keyPoints ?? []).toEqual([]);
+    }
+    const leavesWithNotes = createdChildren.filter((c) => c.content.trim().length > 0);
+    const pureTitleLeaves = createdChildren.filter((c) => c.content.trim().length === 0);
+    expect(leavesWithNotes).toHaveLength(7);
+    expect(pureTitleLeaves).toHaveLength(7);
+    for (const noted of leavesWithNotes) {
+      expect(noted.content.trim().length).toBeGreaterThanOrEqual(24);
+      expect(noted.content.trim().length).toBeLessThanOrEqual(90);
+    }
+    const branchEdges = activeEdges.filter((e) => e.kind === "branch");
+    for (const be of branchEdges) {
+      expect(be.label).toBe("");
     }
     const crossLinks = activeEdges.filter((e) => e.kind === "cross_link");
     expect(crossLinks.length).toBeGreaterThanOrEqual(4);
@@ -592,5 +636,60 @@ describe("demoBrainstormEngine — zero-key multi-turn pipeline integration", ()
     }
     const doneChunk = chunks.find((c) => c.type === "done");
     expect(doneChunk).toEqual({ type: "done", finishReason: "aborted" });
+  });
+
+  it("[v0.8-M3 D4] supports single-node '展开子节点' expansion and '给叶子补精炼说明' enrichment in Demo mode without hub hoarding", () => {
+    const expandPlan = buildDemoBrainstormScript([
+      {
+        role: "user",
+        content: [
+          "<canvas_state>",
+          "# Tree Outline",
+          "- [N1|root|d0|HUB|ch:2] 分布式缓存",
+          "  - [N2|d1|HUB|ch:1] 缓存一致性",
+          "    - [N3|d2|LEAF] 写穿策略",
+          "  - [N4|d1|LEAF] 淘汰算法",
+          "",
+          "# Focus Nodes",
+          "[N4|note|@ref] 淘汰算法",
+          "</canvas_state>",
+          "",
+          "<user_message>@淘汰算法 请把这个节点拆解成 3–5 个清晰的子节点，不要把要点堆在父节点卡片里</user_message>",
+        ].join("\n"),
+      },
+    ]);
+    const expandCreates = expandPlan.ops.filter((o) => o.op === "create_node");
+    expect(expandCreates).toHaveLength(3);
+    for (const op of expandCreates) {
+      if (op.op === "create_node") {
+        expect(op.parentId).toBe("N4");
+        expect(op.edgeLabel).toBeUndefined();
+        expect(op.keyPoints ?? []).toEqual([]);
+      }
+    }
+    expect(expandPlan.ops.some((o) => o.op === "update_node")).toBe(false);
+
+    const enrichPlan = buildDemoBrainstormScript([
+      {
+        role: "user",
+        content: [
+          "<canvas_state>",
+          "# Tree Outline",
+          "- [N1|root|d0|HUB|ch:2] 分布式缓存",
+          "  - [N2|d1|HUB|ch:1] 缓存一致性",
+          "    - [N3|d2|LEAF] 写穿策略",
+          "  - [N4|d1|LEAF|note:42c] 淘汰算法",
+          "</canvas_state>",
+          "",
+          "<user_message>给叶子补精炼说明</user_message>",
+        ].join("\n"),
+      },
+    ]);
+    // Only targets empty [LEAF] N3, NEVER [HUB] N1/N2 or already-noted N4!
+    expect(enrichPlan.ops).toHaveLength(1);
+    expect(enrichPlan.ops[0]).toMatchObject({
+      op: "update_node",
+      nodeId: "N3",
+    });
   });
 });

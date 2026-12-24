@@ -412,8 +412,8 @@ describe("ADHD-Brainstorm v0.6.1 — Wheel-to-Zoom, Compact Cards, Title-Only Mi
     expect(MAX_OPS_PER_TURN).toBe(32);
 
     expect(BRAINSTORM_SYSTEM_PROMPT).toContain("Supported ops:");
-    expect(BRAINSTORM_SYSTEM_PROMPT).toContain("empty-body shell nodes");
-    expect(BRAINSTORM_SYSTEM_PROMPT).toContain("2-3 level structured branch tree");
+    expect(BRAINSTORM_SYSTEM_PROMPT).toContain("树状细分优先、叶子承载补充");
+    expect(BRAINSTORM_SYSTEM_PROMPT).toContain("3-4 level atomic branch tree");
     expect(BRAINSTORM_SYSTEM_PROMPT).toContain("Restraint rule");
     expect(BRAINSTORM_SYSTEM_PROMPT).toContain('"parentId":"t2"');
     expect(BRAINSTORM_SYSTEM_PROMPT).toContain('"kind":"cross_link"');
@@ -428,9 +428,9 @@ describe("ADHD-Brainstorm v0.6.1 — Wheel-to-Zoom, Compact Cards, Title-Only Mi
     expect(plan.chatText.length).toBeLessThanOrEqual(80);
     const creates = plan.ops.filter((op) => op.op === "create_node");
     const links = plan.ops.filter((op) => op.op === "connect_nodes");
-    expect(creates).toHaveLength(8);
+    expect(creates).toHaveLength(10);
     expect(links).toHaveLength(2);
-    // Verify 3-level hierarchy: t1 root -> t2/t3/t4 L1 -> t5/t6/t7/t8 L2
+    // Verify 4-level hierarchy: t1 root -> t2/t3/t4 L1 -> t5/t6/t7/t8 L2 -> t9/t10 L3
     const l1Ids = new Set(
       creates
         .filter((op) => op.op === "create_node" && op.parentId === "t1")
@@ -445,6 +445,15 @@ describe("ADHD-Brainstorm v0.6.1 — Wheel-to-Zoom, Compact Cards, Title-Only Mi
         l1Ids.has(op.parentId),
     );
     expect(l2Nodes).toHaveLength(4);
+    const l2Ids = new Set(l2Nodes.map((op) => (op.op === "create_node" ? op.tempId : undefined)));
+    const l3Nodes = creates.filter(
+      (op) =>
+        op.op === "create_node" &&
+        op.parentId !== undefined &&
+        op.parentId !== null &&
+        l2Ids.has(op.parentId),
+    );
+    expect(l3Nodes).toHaveLength(2);
   });
 
   it("[R2 P0-1] organizing workspace layout while in data-lod='mid' uses Full-LOD heights so returning to data-lod='full' has zero overlap", async () => {
