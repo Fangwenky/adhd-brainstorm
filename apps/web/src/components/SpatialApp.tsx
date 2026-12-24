@@ -16201,6 +16201,9 @@ export function SpatialApp({
         wsCamRef.current.vx = 0;
         wsCamRef.current.vy = 0;
         commitExpand();
+        if (worldRef.current) {
+          worldRef.current.style.transform = `translate(${wsCamRef.current.x}px, ${wsCamRef.current.y}px) scale(${wsCamRef.current.zoom})`;
+        }
       } else {
         cameraFlyRef.current = {
           board: "workspace",

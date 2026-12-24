@@ -775,10 +775,10 @@ describe("ADHD-Brainstorm v0.8-M2: Pure-Title Nodes, Floating Expand State Machi
       await waitFor(() => {
         expect(richCard.dataset.expanded).toBe("true");
         expect(worldEl.dataset.lod).toBe("full");
+        const match = worldEl.style.transform.match(/scale\(([-\d.]+)\)/);
+        const zoomAfter = Number(match?.[1] ?? 0);
+        expect(zoomAfter).toBeCloseTo(0.9, 1);
       });
-      const match = worldEl.style.transform.match(/scale\(([-\d.]+)\)/);
-      const zoomAfter = Number(match?.[1] ?? 0);
-      expect(zoomAfter).toBeCloseTo(0.9, 1);
     });
 
     it("preserves mobile < 768px pure-title look, >=44px hit-target rule, and opens bottom sheet (never canvas floating expand)", async () => {
