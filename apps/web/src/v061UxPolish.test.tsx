@@ -671,12 +671,12 @@ describe("ADHD-Brainstorm v0.6.1 — Wheel-to-Zoom, Compact Cards, Title-Only Mi
     const wsLayer = document.querySelector<HTMLElement>(".workspace-layer") as HTMLElement;
     const before = parseWorldTransform(worldEl);
 
-    // Horizontal-dominant non-pinch trackpad swipe -> noop with defaultPrevented === false & unchanged zoom
+    // Zero-delta noop wheel -> defaultPrevented === false & unchanged zoom
     const noopEvent = new WheelEvent("wheel", {
       bubbles: true,
       cancelable: true,
-      deltaX: 60,
-      deltaY: 10,
+      deltaX: 0,
+      deltaY: 0,
       ctrlKey: false,
       metaKey: false,
       clientX: 400,
@@ -686,6 +686,26 @@ describe("ADHD-Brainstorm v0.6.1 — Wheel-to-Zoom, Compact Cards, Title-Only Mi
     expect(noopEvent.defaultPrevented).toBe(false);
     await new Promise((r) => setTimeout(r, 30));
     expect(parseWorldTransform(worldEl).zoom).toBeCloseTo(before.zoom, 4);
+
+    // v0.8-M1: Horizontal-dominant non-pinch trackpad swipe pans canvas 2D with unchanged zoom
+    const panEvent = new WheelEvent("wheel", {
+      bubbles: true,
+      cancelable: true,
+      deltaX: 60,
+      deltaY: 10,
+      ctrlKey: false,
+      metaKey: false,
+      clientX: 400,
+      clientY: 300,
+    });
+    wsLayer.dispatchEvent(panEvent);
+    expect(panEvent.defaultPrevented).toBe(true);
+    await waitFor(() => {
+      const afterPan = parseWorldTransform(worldEl);
+      expect(afterPan.x).toBeCloseTo(before.x - 60, 1);
+      expect(afterPan.y).toBeCloseTo(before.y - 10, 1);
+      expect(afterPan.zoom).toBeCloseTo(before.zoom, 4);
+    });
 
     // P2-3: Trackpad pinch (ctrlKey: true) over a scrollable/editing card inside workspace-layer
     // STILL calls preventDefault() so browser page zoom never triggers, while canvas zoom stays unchanged
