@@ -169,17 +169,16 @@ describe("Budgeted short-alias canvas snapshot serializer", () => {
     // Tier 1 includes selected (n-root), its 1-hop neighbor (n-table), and @ref (n-tl)
     expect(snap.tier1NodeIds).toEqual(["n-root", "n-table", "n-tl"]);
     expect(snap.promptText).toContain("# Tree Outline");
-    expect(snap.promptText).toContain("- [N1|root|d0|ch:1|body:19c] 分布式锁设计");
-    expect(snap.promptText).toContain("  - [N2|table|d1|ch:0|LEAF|body:");
+    expect(snap.promptText).toContain("- [N1|root|d0|HUB|ch:1] 分布式锁设计");
+    expect(snap.promptText).not.toContain("body:0c");
+    expect(snap.promptText).toContain("  - [N2|table|d1|LEAF|note:");
     expect(snap.promptText).toContain("[N1|note|root] 分布式锁设计");
     expect(snap.promptText).toContain("要点: CP vs AP; 租约续期");
     expect(snap.promptText).toContain("| 方案 | 延迟 |");
     expect(snap.promptText).toContain("[N3|timeline_task|@ref] 落地计划");
     expect(snap.promptText).toContain("- [doing] 压测 Redis (high)");
-    // L1 outline has distantNote with structural signals & compact keyPoints summary
-    expect(snap.promptText).toContain(
-      "- [N4|d0|ch:0|LEAF|body:0c] 监控告警 :: 死锁检测; 锁持有超时",
-    );
+    // L1 outline has distantNote with clean [LEAF] signal & compact keyPoints summary (zero body:0c pressure!)
+    expect(snap.promptText).toContain("- [N4|d0|LEAF] 监控告警 :: 死锁检测; 锁持有超时");
     // Tier 3 has compact edges with labels
     expect(snap.promptText).toContain("N1->N2(branch:拆解)");
     expect(snap.promptText).toContain("N2--N4(cross:依赖)");
@@ -617,14 +616,15 @@ describe("Budgeted short-alias canvas snapshot serializer", () => {
       { focusTargetNodeIds: ["n-mod1"] },
     );
 
-    // Indented L1 tree outline with structural signals
+    // Indented L1 tree outline with v0.8 [HUB] vs [LEAF] layered signals (zero body:0c pressure!)
     expect(snap.promptText).toContain(
-      `- [N1|root|d0|ch:3|body:${root.content.trim().length}c] Agent Harness 拆解 :: 主路径; 横切面`,
+      "- [N1|root|d0|HUB|ch:3] Agent Harness 拆解 :: 主路径; 横切面",
     );
-    expect(snap.promptText).toContain("  - [N2|d1|ch:0|LEAF|body:0c] 01 | 任务契约 :: 输入; 输出");
-    expect(snap.promptText).toContain("  - [N3|d1|ch:1|body:10c] 02 | 上下文装配");
-    expect(snap.promptText).toContain("    - [N4|d2|ch:1|body:15c] L1 树状骨架");
-    expect(snap.promptText).toContain("      - [N5|d3|ch:0|LEAF|body:240c] 预算渐进压缩");
+    expect(snap.promptText).toContain("  - [N2|d1|LEAF] 01 | 任务契约 :: 输入; 输出");
+    expect(snap.promptText).toContain("  - [N3|d1|HUB|ch:1] 02 | 上下文装配");
+    expect(snap.promptText).toContain("    - [N4|d2|HUB|ch:1] L1 树状骨架");
+    expect(snap.promptText).toContain("      - [N5|d3|LEAF|note:240c] 预算渐进压缩");
+    expect(snap.promptText).not.toContain("body:0c");
 
     // focusTargetNodeIds expands n-mod1 + its 1-hop neighbor n-root into L2 Focus Nodes
     expect(snap.tier1NodeIds).toContain("n-mod1");
@@ -786,10 +786,10 @@ describe("Budgeted short-alias canvas snapshot serializer", () => {
     const snap = serializeWorkspaceGraphForAi([child, parent], [branchEdge]);
     // N1 = n-child (createdAt 100), N2 = n-parent (createdAt 200)
     expect(snap.aliasToRealId).toEqual({ N1: "n-child", N2: "n-parent" });
-    // Parent MUST be d0|ch:1 (NOT LEAF!) and child MUST be indented d1|ch:0|LEAF
-    expect(snap.promptText).toContain("- [N2|d0|ch:1|body:5c] Later Parent");
-    expect(snap.promptText).not.toContain("[N2|d0|ch:1|LEAF");
-    expect(snap.promptText).toContain("  - [N1|d1|ch:0|LEAF|body:5c] Earlier Child");
+    // Parent MUST be d0|HUB|ch:1 (NOT LEAF!) and child MUST be indented d1|LEAF|note:5c
+    expect(snap.promptText).toContain("- [N2|d0|HUB|ch:1] Later Parent");
+    expect(snap.promptText).not.toContain("[N2|d0|LEAF");
+    expect(snap.promptText).toContain("  - [N1|d1|LEAF|note:5c] Earlier Child");
     expect(snap.leafNodeIds).toEqual(["n-child"]);
     expect(snap.moduleCoverage).toHaveLength(1);
     expect(snap.moduleCoverage[0]).toMatchObject({
@@ -797,5 +797,96 @@ describe("Budgeted short-alias canvas snapshot serializer", () => {
       depth: 1,
       isLeaf: true,
     });
+  });
+
+  it("[v0.8-M3 D2] cleanly distinguishes [HUB] vs [LEAF] in L1 outline, drops body:0c pressure, and excludes [HUB] nodes from emptyBodyNodeIds", () => {
+    const root = createNoteNode({
+      id: "n-root",
+      workspaceId: "ws-v08",
+      title: "v0.8 思维导图架构",
+      content: "", // Pure-title root hub (ideal v0.8 state!)
+      isRoot: true,
+      createdAt: 1_000,
+      updatedAt: 1_000,
+    });
+    const hub = createNoteNode({
+      id: "n-hub",
+      workspaceId: "ws-v08",
+      parentId: root.id,
+      title: "执行引擎",
+      content: "", // Pure-title intermediate hub (ideal v0.8 state!)
+      createdAt: 1_100,
+      updatedAt: 1_100,
+    });
+    const leafEmpty = createNoteNode({
+      id: "n-leaf-empty",
+      workspaceId: "ws-v08",
+      parentId: hub.id,
+      title: "流式解析器",
+      content: "",
+      createdAt: 1_200,
+      updatedAt: 1_200,
+    });
+    const leafWithNote = createNoteNode({
+      id: "n-leaf-note",
+      workspaceId: "ws-v08",
+      parentId: hub.id,
+      title: "防死循环护栏",
+      content: "连续 2 步零净进展自动收敛，不引入硬性步数上限。",
+      createdAt: 1_300,
+      updatedAt: 1_300,
+    });
+    const edges = [
+      createCanvasEdge({
+        id: "e1",
+        workspaceId: "ws-v08",
+        sourceNodeId: root.id,
+        targetNodeId: hub.id,
+        kind: "branch",
+        createdAt: 1_100,
+        updatedAt: 1_100,
+      }),
+      createCanvasEdge({
+        id: "e2",
+        workspaceId: "ws-v08",
+        sourceNodeId: hub.id,
+        targetNodeId: leafEmpty.id,
+        kind: "branch",
+        createdAt: 1_200,
+        updatedAt: 1_200,
+      }),
+      createCanvasEdge({
+        id: "e3",
+        workspaceId: "ws-v08",
+        sourceNodeId: hub.id,
+        targetNodeId: leafWithNote.id,
+        kind: "branch",
+        createdAt: 1_300,
+        updatedAt: 1_300,
+      }),
+    ];
+
+    const snap = serializeWorkspaceGraphForAi([root, hub, leafEmpty, leafWithNote], edges);
+    expect(snap.promptText).toContain("- [N1|root|d0|HUB|ch:1] v0.8 思维导图架构");
+    expect(snap.promptText).toContain("  - [N2|d1|HUB|ch:2] 执行引擎");
+    expect(snap.promptText).toContain("    - [N3|d2|LEAF] 流式解析器");
+    expect(snap.promptText).toContain(
+      `    - [N4|d2|LEAF|note:${leafWithNote.content.trim().length}c] 防死循环护栏`,
+    );
+    expect(snap.promptText).not.toContain("body:0c");
+    expect(snap.promptText).not.toContain("body:");
+
+    // [HUB] nodes with empty content MUST NOT be pressured in emptyBodyNodeIds!
+    expect(snap.leafNodeIds).toEqual(["n-leaf-empty", "n-leaf-note"]);
+    expect(snap.emptyBodyNodeIds).toEqual(["n-leaf-empty"]);
+    expect(snap.emptyBodyNodeIds).not.toContain("n-root");
+    expect(snap.emptyBodyNodeIds).not.toContain("n-hub");
+
+    // Even under tight ultra_compact budget, [HUB] vs [LEAF] markers survive cleanly without body:0c
+    const ultraTight = serializeWorkspaceGraphForAi([root, hub, leafEmpty, leafWithNote], edges, {
+      maxChars: 135,
+    });
+    expect(ultraTight.promptText.length).toBeLessThanOrEqual(135);
+    expect(ultraTight.promptText).not.toContain("body:0c");
   });
 });

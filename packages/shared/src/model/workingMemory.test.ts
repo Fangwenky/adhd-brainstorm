@@ -167,4 +167,33 @@ describe("L3 deterministic working memory compression", () => {
     expect(res.userPreferences).toEqual([]);
     expect(res.completedMilestones).toEqual([]);
   });
+
+  it("[v0.8-M3 D2] captures tree-subdivision & pure-title user preferences in working memory without injecting legacy body-length mandates", () => {
+    const turns: WorkingMemoryHistoryTurn[] = [];
+    for (let i = 1; i <= 10; i += 1) {
+      turns.push({
+        role: "user",
+        content:
+          i === 1
+            ? "帮我用树状结构拆解分布式共识协议，细节直接延展成子节点，父节点保持纯标题不要堆字。"
+            : i === 2
+              ? "继续按分层拆解，叶子节点只按需写精炼说明。"
+              : `第 ${i} 轮：展开分支 ${i}`,
+      });
+      turns.push({
+        role: "assistant",
+        content: `已展开第 ${i} 批子节点。`,
+        changeSummaryText: `+${i}节点 +${i}连线`,
+      });
+    }
+
+    const res = compressBrainstormHistory(turns);
+    expect(res.workingMemoryBlock).not.toBeNull();
+    const block = res.workingMemoryBlock ?? "";
+    expect(block).toContain("细节直接延展成子节点");
+    expect(block).toContain("父节点保持纯标题不要堆字");
+    expect(block).toContain("继续按分层拆解");
+    expect(block).not.toContain("80-180");
+    expect(block).not.toContain("80–180");
+  });
 });

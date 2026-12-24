@@ -1435,6 +1435,8 @@ describe("Pure-function Graph Ops executor & tombstone-safe atomic undo/redo", (
     const mangledForms = [
       "[N2]",
       "N2|note",
+      "N2|d1|HUB|ch:3",
+      "[N2|d2|LEAF|note:64c]",
       "N2|d1|ch:0|LEAF|body:0c",
       "[N2|root|d0|ch:3|body:120c]",
       "#N2",
