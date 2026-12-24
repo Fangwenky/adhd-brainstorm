@@ -350,29 +350,48 @@ export function placeIndependentCard(params: Omit<PlaceIndependentCardsParams, "
   return pos ?? { x: 0, y: 0 };
 }
 
+export interface DownwardAvoidanceNodeSize {
+  readonly width: number;
+  readonly height: number;
+}
+
 /**
- * Single-pass non-destructive downward overlap avoidance (v0.3.2 Spec §3.3).
+ * Single-pass non-destructive downward overlap avoidance (v0.3.2 Spec §3.3 / v0.8-M2 compact tree).
  *
  * When font scale increases, cards retain their X coordinate and width while growing vertically.
  * Iterating top-to-bottom ensures each overlapping card is pushed downward at most ONCE to
- * maintain at least `minVerticalGap` (default 24px) clearance from overlapping cards above it,
- * while leaving all non-overlapping cards untouched.
+ * maintain at least `minVerticalGap` (default 24px; 12px for v0.8-M2 compact tree) clearance
+ * from overlapping cards above it, while leaving all non-overlapping cards untouched.
+ * When `nodeSizes` is supplied, uses collapsed width + height so compact trees are never
+ * disturbed by legacy wide card default widths.
  */
 export function computeDownwardOverlapAvoidance(
   nodes: readonly CanvasNode[],
   measuredHeights?: ReadonlyMap<string, number>,
   minVerticalGap = 24,
+  nodeSizes?: ReadonlyMap<string, DownwardAvoidanceNodeSize>,
 ): Map<string, number> {
   const gap = Math.max(0, finiteOr(minVerticalGap, 24));
   const active = nodes
     .filter((n) => n.deletedAt === null)
-    .map((n) => ({
-      id: n.id,
-      x: finiteOr(n.x, 0),
-      y: finiteOr(n.y, 0),
-      width: Math.max(1, finiteOr(n.width, DEFAULT_CARD_WIDTHS[n.kind])),
-      height: resolveNodeHeight(n, measuredHeights),
-    }))
+    .map((n) => {
+      const measuredSize = nodeSizes?.get(n.id);
+      const width =
+        measuredSize && Number.isFinite(measuredSize.width) && measuredSize.width > 0
+          ? measuredSize.width
+          : Math.max(1, finiteOr(n.width, DEFAULT_CARD_WIDTHS[n.kind]));
+      const height =
+        measuredSize && Number.isFinite(measuredSize.height) && measuredSize.height > 0
+          ? measuredSize.height
+          : resolveNodeHeight(n, measuredHeights);
+      return {
+        id: n.id,
+        x: finiteOr(n.x, 0),
+        y: finiteOr(n.y, 0),
+        width,
+        height,
+      };
+    })
     .sort((a, b) => a.y - b.y || a.x - b.x || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
 
   const placed: Array<{

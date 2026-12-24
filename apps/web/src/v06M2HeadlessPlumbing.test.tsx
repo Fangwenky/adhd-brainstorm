@@ -979,8 +979,9 @@ describe("ADHD-Brainstorm v0.6-M2: SpatialApp headless BrainstormController wiri
     const camY = Number(match?.[2] ?? 0);
     const camZ = Number(match?.[3] ?? 1);
 
-    const midX = ((nodeA.x + nodeA.width + nodeB.x) / 2) * camZ + camX;
-    const midY = (nodeA.y + estimateNodeSize(nodeA).height / 2) * camZ + camY;
+    const nodeASize = estimateNodeSize(nodeA);
+    const midX = ((nodeA.x + nodeASize.width + nodeB.x) / 2) * camZ + camX;
+    const midY = (nodeA.y + nodeASize.height / 2) * camZ + camY;
     const expectedDesktopBtn = computeEdgeDisconnectButtonPos(midX, midY, "依赖");
     const expectedTouchBtn = computeEdgeDisconnectButtonPos(midX, midY, "依赖", {
       buttonRadiusPx: 16,

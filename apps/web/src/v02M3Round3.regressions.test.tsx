@@ -17,6 +17,7 @@ import {
 } from "./persistence/spatialPersistence.js";
 import { MockStreamEngine } from "./stream/mockStreamEngine.js";
 import { StreamCoordinator, type StreamCoordinatorEvent } from "./stream/streamCoordinator.js";
+import { expandCardOnCanvas, openCardInSidebar } from "./test/panelHelpers.js";
 
 function waitForElement<T extends Element = HTMLElement>(selector: string): Promise<T> {
   return waitFor(() => {
@@ -27,6 +28,7 @@ function waitForElement<T extends Element = HTMLElement>(selector: string): Prom
 }
 
 function openTableAiBar(cardEl: HTMLElement): HTMLInputElement {
+  expandCardOnCanvas(cardEl);
   const moreBtn = cardEl.querySelector<HTMLButtonElement>(
     '[aria-label="表格更多操作"]',
   ) as HTMLButtonElement;
@@ -429,7 +431,8 @@ describe("PR #13 Round 3 Regressions (5 P1s + 5 P2s)", () => {
     );
     const cardEl = await waitForElement<HTMLElement>('[data-node-id="tbl-two-stage-esc"]');
 
-    // Double-click cell (0, 0) to enter edit mode & focus the cell input
+    // Expand collapsed TableCard, then double-click cell (0, 0) to enter edit mode & focus the cell input
+    expandCardOnCanvas(cardEl);
     const cell00 = cardEl.querySelector<HTMLInputElement>(
       '[data-table-cell="0:0"]',
     ) as HTMLInputElement;
@@ -598,7 +601,7 @@ describe("PR #13 Round 3 Regressions (5 P1s + 5 P2s)", () => {
 
     // 4. [P2-5c] Anchor button inside UnifiedRightPanel renders cleanly with trailing selectable prose!
     window.getSelection()?.removeAllRanges();
-    fireEvent.click(cardAi);
+    openCardInSidebar(cardAi);
     const anchorBtn = document.querySelector<HTMLElement>(
       '[data-unified-panel="true"] .card__anchor',
     );

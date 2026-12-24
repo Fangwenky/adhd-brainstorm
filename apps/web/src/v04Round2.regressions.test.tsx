@@ -26,6 +26,7 @@ import {
   seedDemoDatasetIntoStorage,
   workspaceToSyncInput,
 } from "./persistence/spatialPersistence.js";
+import { expandCardOnCanvas, openCardInSidebar } from "./test/panelHelpers.js";
 
 const THIS_DIR = dirname(fileURLToPath(import.meta.url));
 const STYLES_CSS = readFileSync(resolve(THIS_DIR, "styles.css"), "utf-8");
@@ -126,7 +127,7 @@ describe("ADHD-Brainstorm PR #24 (v0.4-M2) Round 2 — Root-Cause Regressions", 
     });
 
     // Open plain handwritten note D in UnifiedRightPanel and click prose to edit
-    fireEvent.click(cardD);
+    openCardInSidebar(cardD);
     const panel = await waitFor(() => {
       const el = document.querySelector<HTMLElement>('[data-unified-panel="true"]');
       expect(el?.getAttribute("data-panel-node-id")).toBe("D");
@@ -378,25 +379,22 @@ describe("ADHD-Brainstorm PR #24 (v0.4-M2) Round 2 — Root-Cause Regressions", 
       return el as HTMLElement;
     });
 
-    // Single-click readonly table cell input in browse mode -> opens UnifiedRightPanel!
+    // Expand collapsed TableCard, then open in UnifiedRightPanel
+    expandCardOnCanvas(tableCard);
     const cellInput = tableCard.querySelector<HTMLElement>(
       '[data-table-cell="0:0"]',
     ) as HTMLElement;
     expect(cellInput).toBeTruthy();
-    fireEvent.click(cellInput);
+    openCardInSidebar(tableCard);
 
     await waitFor(() => {
       const panel = document.querySelector<HTMLElement>('[data-unified-panel="true"]');
       expect(panel?.getAttribute("data-panel-node-id")).toBe("tbl-p1-3");
     });
 
-    // Single-click TimelineTaskCard task title button in browse mode -> switches UnifiedRightPanel to timeline E!
+    // While UnifiedRightPanel is open in Card mode, clicking TimelineTaskCard E syncs panel smoothly to E!
     const timelineCard = document.querySelector<HTMLElement>('[data-node-id="E"]') as HTMLElement;
-    const taskBtn = timelineCard.querySelector<HTMLButtonElement>(
-      ".timeline__task-label",
-    ) as HTMLButtonElement;
-    expect(taskBtn).toBeTruthy();
-    fireEvent.click(taskBtn);
+    fireEvent.click(timelineCard);
 
     await waitFor(() => {
       const panel = document.querySelector<HTMLElement>('[data-unified-panel="true"]');
@@ -473,7 +471,7 @@ describe("ADHD-Brainstorm PR #24 (v0.4-M2) Round 2 — Root-Cause Regressions", 
       expect(el).toBeTruthy();
       return el as HTMLElement;
     });
-    fireEvent.click(tblCard);
+    openCardInSidebar(tblCard);
     const panel = await waitFor(() => {
       const el = document.querySelector<HTMLElement>('[data-unified-panel="true"]');
       expect(el).toBeTruthy();
@@ -543,7 +541,7 @@ describe("ADHD-Brainstorm PR #24 (v0.4-M2) Round 2 — Root-Cause Regressions", 
     const outboxBefore = await storage.countOutbox();
 
     // Open panel first on card D so double-clicking blank canvas binds panel to the new blank transient card
-    fireEvent.click(document.querySelector<HTMLElement>('[data-node-id="D"]') as HTMLElement);
+    openCardInSidebar(document.querySelector<HTMLElement>('[data-node-id="D"]') as HTMLElement);
     await waitFor(() => {
       expect(document.querySelector('[data-unified-panel="true"]')).toBeTruthy();
     });
@@ -622,7 +620,7 @@ describe("ADHD-Brainstorm PR #24 (v0.4-M2) Round 2 — Root-Cause Regressions", 
     const cardD = await waitFor(
       () => document.querySelector<HTMLElement>('[data-node-id="D"]') as HTMLElement,
     );
-    fireEvent.click(cardD);
+    openCardInSidebar(cardD);
     const panel = await waitFor(
       () => document.querySelector<HTMLElement>('[data-unified-panel="true"]') as HTMLElement,
     );
@@ -799,6 +797,7 @@ describe("ADHD-Brainstorm PR #24 (v0.4-M2) Round 2 — Root-Cause Regressions", 
       <NoteCard
         node={streamingKpNote}
         selected={false}
+        expanded={true}
         dragging={false}
         emptyHintSeq={1}
         onSelect={vi.fn()}
@@ -813,7 +812,7 @@ describe("ADHD-Brainstorm PR #24 (v0.4-M2) Round 2 — Root-Cause Regressions", 
     expect(container.querySelector(".card__caret")).toBeTruthy();
     expect(container.querySelector('[data-ask-empty-hint="true"]')).toBeTruthy();
 
-    // v0.6.1 Mid LOD renders title ONLY (zero dim subtitle excerpt, zero skeleton placeholder bars)
+    // v0.8-M2 collapsed card renders pure title ONLY (legacy .card__mid-title/.card__mid-summary/.card__skeleton removed)
     const emptyContentNote = createNoteNode({
       id: "note-mid-fallback",
       workspaceId: "ws-hub-0",
@@ -834,7 +833,8 @@ describe("ADHD-Brainstorm PR #24 (v0.4-M2) Round 2 — Root-Cause Regressions", 
         onRegisterElement={vi.fn()}
       />,
     );
-    expect(container.querySelector(".card__mid-title")?.textContent).toBe("仅摘要笔记");
+    expect(container.querySelector('[data-node-title="true"]')?.textContent).toBe("仅摘要笔记");
+    expect(container.querySelector(".card__mid-title")).toBeNull();
     expect(container.querySelector(".card__mid-summary")).toBeNull();
     expect(container.querySelector(".card__skeleton")).toBeNull();
   });
@@ -965,7 +965,7 @@ describe("ADHD-Brainstorm PR #24 (v0.4-M2) Round 2 — Root-Cause Regressions", 
     const cardA = await waitFor(
       () => document.querySelector<HTMLElement>('[data-node-id="A"]') as HTMLElement,
     );
-    fireEvent.click(cardA);
+    openCardInSidebar(cardA);
     const panel = await waitFor(
       () => document.querySelector<HTMLElement>('[data-unified-panel="true"]') as HTMLElement,
     );

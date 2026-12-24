@@ -71,6 +71,7 @@ import {
   seedDemoDatasetIntoStorage,
 } from "./persistence/spatialPersistence.js";
 import { StreamCoordinator } from "./stream/streamCoordinator.js";
+import { expandCardOnCanvas, openCardInSidebar } from "./test/panelHelpers.js";
 
 function createSseResponse(lines: string[]): Response {
   const encoder = new TextEncoder();
@@ -261,21 +262,22 @@ describe("v0.2-M2 AI Branch Card Plan-A, Blank Draft Prompting, Resend/Fork & Ca
 
     render(<App initialWorkspaceId="ws-hub-0" storage={storage} fetchImpl={fetchMock} />);
 
-    // 1. Historical v0.1 card A has NO aiMeta.keyPoints -> renders derived fallback keyPoints with zero face buttons
+    // 1. Historical v0.1 card A has NO aiMeta.keyPoints -> renders derived fallback keyPoints when expanded, with zero face buttons when collapsed
     const cardA = await waitFor(() => {
       const el = document.querySelector<HTMLElement>('[data-node-id="A"]');
       expect(el).toBeTruthy();
       return el as HTMLElement;
     });
     // No cache hit on A -> must NOT show "已缓存"
-    expect(cardA.querySelector("[data-note-meta]")?.textContent ?? "").not.toContain("已缓存");
+    expect(cardA.textContent ?? "").not.toContain("已缓存");
+    expandCardOnCanvas(cardA);
     expect(cardA.querySelector('[data-note-keypoints="true"]')).toBeTruthy();
     expect(cardA.querySelectorAll('[data-note-keypoints="true"] li').length).toBeGreaterThanOrEqual(
       2,
     );
 
-    // Single-clicking A opens UnifiedRightPanel with SafeMarkdown body
-    fireEvent.click(cardA);
+    // Opening A in UnifiedRightPanel renders SafeMarkdown body
+    openCardInSidebar(cardA);
     await waitFor(() => {
       expect(document.querySelector('[data-unified-panel="true"]')).toBeTruthy();
       expect(document.querySelector('[data-card-body-id="A"]')).toBeTruthy();
@@ -304,16 +306,17 @@ describe("v0.2-M2 AI Branch Card Plan-A, Blank Draft Prompting, Resend/Fork & Ca
       expect(cachedCard.getAttribute("data-ai-status")).toBe("completed");
     });
 
-    // Restrained "已缓存" micro-badge appears in metadata line
-    expect(cachedCard.querySelector("[data-note-meta]")?.textContent).toContain("已缓存");
-    // Canvas card face shows streamed key points
+    // Expanded card shows streamed key points
+    expandCardOnCanvas(cachedCard);
     expect(cachedCard.textContent).toContain("Prompt Caching 复用共享祖先前缀");
 
     // 3. Manual keyPoints edit inside UnifiedRightPanel Points tab persists keyPointsSource === "manual"
-    fireEvent.click(cachedCard);
+    openCardInSidebar(cachedCard);
     const panel = await waitFor(
       () => document.querySelector<HTMLElement>('[data-unified-panel="true"]') as HTMLElement,
     );
+    // Restrained "已缓存" micro-badge appears in sidebar metadata
+    expect(panel.textContent).toContain("已缓存");
     fireEvent.click(within(panel).getByRole("tab", { name: /要点/ }));
     const pointInput0 = panel.querySelector<HTMLInputElement>(
       '[data-keypoint-input="0"]',
@@ -375,11 +378,12 @@ describe("v0.2-M2 AI Branch Card Plan-A, Blank Draft Prompting, Resend/Fork & Ca
       expect(el).toBeTruthy();
       return el as HTMLElement;
     });
-    const originalPromptC = cardC.querySelector(".note__face-title")?.textContent?.trim() ?? "";
+    const originalPromptC =
+      cardC.querySelector('[data-node-title="true"]')?.textContent?.trim() ?? "";
     expect(originalPromptC).toContain("学习策略");
 
-    // 1. Click card C -> open UnifiedRightPanel -> Settings tab -> click "换模型分叉" (spawns collision-free sibling under same parentId "A")
-    fireEvent.click(cardC);
+    // 1. Open card C in UnifiedRightPanel -> Settings tab -> click "换模型分叉" (spawns collision-free sibling under same parentId "A")
+    openCardInSidebar(cardC);
     const panel = await waitFor(
       () => document.querySelector<HTMLElement>('[data-unified-panel="true"]') as HTMLElement,
     );
@@ -387,7 +391,9 @@ describe("v0.2-M2 AI Branch Card Plan-A, Blank Draft Prompting, Resend/Fork & Ca
     fireEvent.click(within(panel).getByRole("button", { name: "换模型分叉" }));
 
     // Original card C is untouched, while a sibling note card under parentId === "A" is spawned!
-    expect(cardC.querySelector(".note__face-title")?.textContent?.trim()).toBe(originalPromptC);
+    expect(cardC.querySelector('[data-node-title="true"]')?.textContent?.trim()).toBe(
+      originalPromptC,
+    );
 
     await waitFor(async () => {
       const nodes = await storage.listEntities("nodes", { workspaceId: "ws-hub-0" });
@@ -402,8 +408,8 @@ describe("v0.2-M2 AI Branch Card Plan-A, Blank Draft Prompting, Resend/Fork & Ca
       );
     });
 
-    // 2. Click card C -> Detail tab -> edit "你的内容" -> trigger first in-place re-answer, then immediately edit & re-answer again while streaming!
-    fireEvent.click(cardC);
+    // 2. Open card C in UnifiedRightPanel -> Detail tab -> edit "你的内容" -> trigger first in-place re-answer, then immediately edit & re-answer again while streaming!
+    openCardInSidebar(cardC);
     const panelC = document.querySelector<HTMLElement>(
       '[data-unified-panel="true"]',
     ) as HTMLElement;
@@ -433,6 +439,7 @@ describe("v0.2-M2 AI Branch Card Plan-A, Blank Draft Prompting, Resend/Fork & Ca
     expect(cardC.getAttribute("data-ai-status")).toBe("streaming");
 
     // Stop the active stream first, then trigger second in-place re-answer cleanly
+    expandCardOnCanvas(cardC);
     fireEvent.click(
       cardC.querySelector<HTMLButtonElement>('[data-stop-stream-btn="C"]') as HTMLButtonElement,
     );
@@ -530,7 +537,7 @@ describe("v0.2-M2 AI Branch Card Plan-A, Blank Draft Prompting, Resend/Fork & Ca
       </>,
     );
 
-    expect(container.querySelector('[data-note-meta="true"]')?.textContent).toContain("· 已缓存");
+    expect(container.textContent).toContain("已缓存");
     const exactAnchor = container.querySelector<HTMLButtonElement>(
       '[data-anchor-to="child-exact"]',
     );
@@ -578,6 +585,7 @@ describe("v0.2-M2 AI Branch Card Plan-A, Blank Draft Prompting, Resend/Fork & Ca
           node={streamingNode}
           anchors={[]}
           selected={false}
+          expanded={true}
           flashing={false}
           dragging={false}
           onSelect={vi.fn()}
@@ -613,6 +621,7 @@ describe("v0.2-M2 AI Branch Card Plan-A, Blank Draft Prompting, Resend/Fork & Ca
           node={errorNode}
           anchors={[]}
           selected={false}
+          expanded={true}
           flashing={false}
           dragging={false}
           onSelect={vi.fn()}
@@ -743,7 +752,7 @@ describe("v0.2-M2 AI Branch Card Plan-A, Blank Draft Prompting, Resend/Fork & Ca
       });
 
       // Open UnifiedRightPanel for tbl-parent so full Markdown table & anchor button render cleanly
-      fireEvent.click(parentCard);
+      openCardInSidebar(parentCard);
       const anchorBtn = await waitFor(() => {
         const btn = document.querySelector<HTMLElement>(
           '[data-unified-panel="true"] [data-anchor-to="tbl-child"]',
@@ -802,7 +811,7 @@ describe("v0.2-M2 AI Branch Card Plan-A, Blank Draft Prompting, Resend/Fork & Ca
       void roState;
       void frameState;
 
-      fireEvent.click(parentCard);
+      openCardInSidebar(parentCard);
       const panel = await waitFor(
         () => document.querySelector<HTMLElement>('[data-unified-panel="true"]') as HTMLElement,
       );
@@ -972,7 +981,7 @@ describe("v0.2-M2 AI Branch Card Plan-A, Blank Draft Prompting, Resend/Fork & Ca
     });
 
     // 1. Trigger in-place re-answer Q1 via UnifiedRightPanel (stays streaming)
-    fireEvent.click(card);
+    openCardInSidebar(card);
     const panel = await waitFor(
       () => document.querySelector<HTMLElement>('[data-unified-panel="true"]') as HTMLElement,
     );
@@ -1001,6 +1010,7 @@ describe("v0.2-M2 AI Branch Card Plan-A, Blank Draft Prompting, Resend/Fork & Ca
     }
 
     // 2. Stop Q1 first (P1-1 blocks streaming re-entrancy), then trigger Q2 cleanly!
+    expandCardOnCanvas(card);
     fireEvent.click(
       card.querySelector<HTMLButtonElement>(
         '[data-stop-stream-btn="race-card"]',
@@ -1068,7 +1078,7 @@ describe("v0.2-M2 AI Branch Card Plan-A, Blank Draft Prompting, Resend/Fork & Ca
       expect(el).toBeTruthy();
       return el as HTMLElement;
     });
-    fireEvent.click(cardA);
+    openCardInSidebar(cardA);
     const demoPanel = await waitFor(
       () => document.querySelector<HTMLElement>('[data-unified-panel="true"]') as HTMLElement,
     );
@@ -1197,6 +1207,7 @@ describe("v0.2-M2 AI Branch Card Plan-A, Blank Draft Prompting, Resend/Fork & Ca
     const errCard = document.querySelector<HTMLElement>(
       '[data-node-id="err-retry-node"]',
     ) as HTMLElement;
+    expandCardOnCanvas(errCard);
     const retryBtn = Array.from(errCard.querySelectorAll("button")).find(
       (b) => b.textContent?.trim() === "重试",
     );
@@ -1379,7 +1390,7 @@ describe("v0.2-M2 AI Branch Card Plan-A, Blank Draft Prompting, Resend/Fork & Ca
 
     // First resend starts an active stream (hold off blocking abortAndWait until Q2)
     gates.bypassStop();
-    fireEvent.click(stopCard);
+    openCardInSidebar(stopCard);
     const stopPanel = await waitFor(
       () => document.querySelector<HTMLElement>('[data-unified-panel="true"]') as HTMLElement,
     );
@@ -1400,6 +1411,7 @@ describe("v0.2-M2 AI Branch Card Plan-A, Blank Draft Prompting, Resend/Fork & Ca
     });
 
     // Stop Q1 first (P1-1 blocks streaming re-entrancy), then arm pause gate for Q2 resend's abortAndWait window
+    expandCardOnCanvas(stopCard);
     fireEvent.click(
       stopCard.querySelector<HTMLButtonElement>("[data-stop-stream-btn]") as HTMLButtonElement,
     );
@@ -1426,6 +1438,7 @@ describe("v0.2-M2 AI Branch Card Plan-A, Blank Draft Prompting, Resend/Fork & Ca
     });
 
     // Click "■ 停止" DURING the abortAndWait window (while getNodeStatus may still be active/finalizing)
+    expandCardOnCanvas(stopCard);
     const stopBtn = stopCard.querySelector<HTMLButtonElement>("[data-stop-stream-btn]");
     expect(stopBtn).toBeTruthy();
     fireEvent.click(stopBtn as HTMLButtonElement);
@@ -1447,7 +1460,7 @@ describe("v0.2-M2 AI Branch Card Plan-A, Blank Draft Prompting, Resend/Fork & Ca
     ) as HTMLElement;
     expect(delCard).toBeTruthy();
 
-    fireEvent.click(delCard);
+    openCardInSidebar(delCard);
     const delPanel = await waitFor(
       () => document.querySelector<HTMLElement>('[data-unified-panel="true"]') as HTMLElement,
     );

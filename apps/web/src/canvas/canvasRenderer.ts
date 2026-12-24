@@ -17,8 +17,9 @@ import {
   evalBezier,
   type RoutedEdge,
 } from "./edgeRouting.js";
-import type { LodMetrics } from "./lod.js";
+import type { LodMetrics, WorkspaceLodState } from "./lod.js";
 import { clamp, lerp, smoothstep } from "./math.js";
+import type { NodeTreeTier } from "./nodeExpandStateMachine.js";
 
 /** Minimum camera zoom at which non-hovered edge relationship labels remain visible. */
 export const EDGE_LABEL_MIN_ZOOM = 0.75;
@@ -60,8 +61,19 @@ export interface ShouldRenderEdgeLabelParams {
   readonly labelRect: Readonly<EdgeLabelRect>;
   readonly cardRects: readonly EdgeLabelCardRect[];
   readonly isHoveredOrSelected: boolean;
+  /** When supplied, enforces v0.8 rule: parent-child `branch` edges NEVER render text labels. */
+  readonly edgeKind?: CanvasEdgeKind;
   readonly minZoom?: number;
   readonly overlapMarginPx?: number;
+}
+
+/**
+ * v0.8-M2 edge label eligibility rule:
+ * - Parent-child tree edges (`branch`) NEVER render text labels (eliminating trunk label clutter).
+ * - Only lateral cross-branch association edges (`cross_link`) may render monochrome labels.
+ */
+export function shouldAllowEdgeLabelForKind(edgeKind: CanvasEdgeKind): boolean {
+  return edgeKind === "cross_link";
 }
 
 /**
@@ -158,6 +170,9 @@ export function computeEdgeDisconnectButtonPos(
  * - Otherwise hidden when `zoom < 0.75` OR when the label pill expanded by `4px` overlaps any active card rect.
  */
 export function shouldRenderEdgeLabel(params: ShouldRenderEdgeLabelParams): boolean {
+  if (params.edgeKind !== undefined && !shouldAllowEdgeLabelForKind(params.edgeKind)) {
+    return false;
+  }
   if (params.label.trim().length === 0) {
     return false;
   }
@@ -208,7 +223,10 @@ export interface AtlasRenderFrame {
 
 export interface WorkspaceNodeGeometry {
   readonly node: CanvasNode;
+  /** Collapsed pure-title capsule width (falls back to `node.width`). */
+  readonly width?: number;
   readonly height: number;
+  readonly tier?: NodeTreeTier;
   readonly renderX?: number;
   readonly renderY?: number;
   readonly offsetX: number;
@@ -223,6 +241,7 @@ export interface WorkspaceRenderFrame {
   readonly nowMs: number;
   readonly camera: Readonly<CameraState>;
   readonly lod: Readonly<LodMetrics>;
+  readonly workspaceLod?: WorkspaceLodState;
   readonly nodes: readonly WorkspaceNodeGeometry[];
   readonly edges: readonly CanvasEdge[];
   readonly routedEdges: readonly RoutedEdge[];
@@ -549,8 +568,9 @@ export class Canvas2DRenderer implements CanvasRenderer {
     this.drawBackground(ctx, frame.camera);
 
     const z = frame.camera.zoom;
-    const m = frame.lod.farProgress;
-    const u = frame.lod.morphProgress;
+    const isFarLod =
+      frame.workspaceLod !== undefined ? frame.workspaceLod === "far" : frame.lod.band === "far";
+    const u = isFarLod ? 1 : 0;
 
     interface ScreenRect {
       x: number;
@@ -567,7 +587,7 @@ export class Canvas2DRenderer implements CanvasRenderer {
       const worldX = (geom.renderX ?? geom.node.x) + geom.offsetX * u;
       const worldY = (geom.renderY ?? geom.node.y) + geom.offsetY * u;
       const pos = worldToScreen(frame.camera, worldX, worldY);
-      const w = geom.node.width * z;
+      const w = (geom.width ?? geom.node.width) * z;
       const h = geom.height * z;
       rectById.set(geom.node.id, {
         x: pos.x,
@@ -583,10 +603,16 @@ export class Canvas2DRenderer implements CanvasRenderer {
     // 1. Fading disconnected edges
     this.drawFadingGhosts(ctx, frame.fadingEdges, frame.nowMs, 1, frame.reducedMotion);
 
+    const makeUndirectedPairKey = (aId: string, bId: string): string =>
+      aId < bId ? `${aId}\u0000${bId}` : `${bId}\u0000${aId}`;
     const edgeById = new Map<string, CanvasEdge>();
+    const branchPairKeys = new Set<string>();
     for (const edge of frame.edges) {
       if (edge.deletedAt === null) {
         edgeById.set(edge.id, edge);
+        if (edge.kind === "branch") {
+          branchPairKeys.add(makeUndirectedPairKey(edge.sourceNodeId, edge.targetNodeId));
+        }
       }
     }
     const cardScreenRects: EdgeLabelCardRect[] = Array.from(rectById.values());
@@ -654,7 +680,16 @@ export class Canvas2DRenderer implements CanvasRenderer {
         edgeKind,
       );
 
-      if (edgeLabel.length > 0) {
+      const isDirectParentChildPair =
+        a.geom.node.parentId === b.geom.node.id ||
+        b.geom.node.parentId === a.geom.node.id ||
+        branchPairKeys.has(makeUndirectedPairKey(routed.sourceId, routed.targetId));
+
+      if (
+        shouldAllowEdgeLabelForKind(edgeKind) &&
+        !isDirectParentChildPair &&
+        edgeLabel.length > 0
+      ) {
         pendingLabels.push({
           curve,
           label: edgeLabel,
@@ -692,8 +727,11 @@ export class Canvas2DRenderer implements CanvasRenderer {
     // 3. Live rubber-band connecting curve
     this.drawRubberBand(ctx, frame.rubberBand);
 
-    // 4. Two-step Mid->Far silhouette-to-geometric-node morph (Designer §4.4, preserved untouched)
-    if (m > 0) {
+    // 4. Far-LOD minimal monochrome dot-and-line network (v0.8-M2):
+    //    - Strictly gated on discrete Far LOD (`workspaceLod === "far"`), NEVER drawing card back-boxes in Mid LOD.
+    //    - Root & branch nodes: solid filled dots (`ink-1`)
+    //    - Leaf nodes: hollow rings (`surface-canvas` fill + `ink-1` stroke)
+    if (isFarLod) {
       const groupMembers = frame.highlightedGroupMemberIds ?? null;
       for (const rect of rectById.values()) {
         const { geom } = rect;
@@ -702,86 +740,60 @@ export class Canvas2DRenderer implements CanvasRenderer {
         if (dimmedByGroup) {
           ctx.globalAlpha = prevAlpha * 0.45;
         }
-        const baseRadius = clamp(4 + Math.sqrt(Math.max(16, geom.textLength)) / 2.2, 6, 15);
+
+        const tier: NodeTreeTier = geom.tier ?? (geom.node.isRoot ? "root" : "leaf");
+        const isRootTier = tier === "root" || geom.node.isRoot;
+        const isSolidDot = isRootTier || tier === "branch";
+
         const phaseOffset = staggeredPhaseDelaySec(geom.node.id, 2.4);
         const pulse =
           geom.streaming && !frame.reducedMotion
-            ? 1 + 0.06 * Math.sin(((frame.nowSec + phaseOffset) * Math.PI * 2) / 2.4)
+            ? 1 + 0.08 * Math.sin(((frame.nowSec + phaseOffset) * Math.PI * 2) / 2.4)
             : 1;
+        const baseRadius = isRootTier ? 5.5 : isSolidDot ? 4.5 : 4;
         const r = baseRadius * pulse;
 
         const w = lerp(rect.w, 2 * r, u);
         const h = lerp(rect.h, 2 * r, u);
-
-        const isNoteLike = isNoteLikeKind(geom.node.kind);
-        const nodeHasAi = isNoteLike && hasAiAnswer(geom.node);
-        const radius =
-          geom.node.kind === "timeline_task"
-            ? lerp(12 * z, 3, u)
-            : geom.node.kind === "table"
-              ? lerp(12 * z, Math.max(1.5, r * 0.2), u)
-              : isNoteLike
-                ? lerp(4 * z, r, u)
-                : lerp(12 * z, r, u);
+        const cornerRadius = lerp((isRootTier ? 10 : 8) * z, r, u);
 
         ctx.beginPath();
-        drawRoundedRectPath(ctx, rect.cx - w / 2, rect.cy - h / 2, w, h, radius);
-        ctx.fillStyle = this.theme.card;
-        ctx.fill();
+        drawRoundedRectPath(ctx, rect.cx - w / 2, rect.cy - h / 2, w, h, cornerRadius);
 
-        if (isNoteLike) {
-          // v0.4 unified Far-LOD glyph: ○ hollow ring for plain note, ◉ hollow ring + 0.38 center dot for AI-answered note
-          ctx.lineWidth = lerp(1, 1.5, u);
-          ctx.strokeStyle = this.theme.inkAlpha(lerp(0.16, 1, u));
-          ctx.stroke();
-          if (nodeHasAi && u > 0.08) {
-            const breatheWave =
-              geom.streaming && !frame.reducedMotion
-                ? Math.sin(((frame.nowSec + phaseOffset) * Math.PI * 2) / 2.4)
-                : 0;
-            const dotScale = geom.streaming && !frame.reducedMotion ? 1 + 0.22 * breatheWave : 1;
-            const dotAlpha =
-              geom.streaming && !frame.reducedMotion ? u * (0.68 + 0.32 * breatheWave) : u;
-            const dotR = Math.max(1.2, r * 0.38 * dotScale);
-            ctx.beginPath();
-            ctx.arc(rect.cx, rect.cy, dotR, 0, Math.PI * 2);
-            ctx.fillStyle = this.theme.inkAlpha(dotAlpha);
-            ctx.fill();
-          }
-        } else if (geom.node.kind === "table") {
-          // Far-LOD ⊞ symbol: ONLY stroked square + inner horizontal & vertical cross (Designer §8.2)
-          ctx.lineWidth = lerp(1, 1.5, u);
-          ctx.strokeStyle = this.theme.inkAlpha(lerp(0.16, 1, u));
-          ctx.stroke();
-          if (u > 0.15) {
-            const halfW = w / 2;
-            const halfH = h / 2;
-            ctx.beginPath();
-            ctx.moveTo(rect.cx - halfW, rect.cy);
-            ctx.lineTo(rect.cx + halfW, rect.cy);
-            ctx.moveTo(rect.cx, rect.cy - halfH);
-            ctx.lineTo(rect.cx, rect.cy + halfH);
-            ctx.lineWidth = 1.5;
-            ctx.strokeStyle = this.theme.inkAlpha(u);
+        if (isSolidDot) {
+          // Root & branch: solid ink-1 dot in Far LOD
+          ctx.fillStyle = u > 0.35 ? this.theme.inkAlpha(u) : this.theme.card;
+          ctx.fill();
+          if (u <= 0.35) {
+            ctx.lineWidth = 1;
+            ctx.strokeStyle = this.theme.inkAlpha(0.28);
             ctx.stroke();
           }
         } else {
-          ctx.lineWidth = 1;
-          ctx.strokeStyle = this.theme.inkAlpha(0.16 * (1 - u));
-          ctx.stroke();
-          ctx.fillStyle = this.theme.inkAlpha(u);
+          // Leaf: crisp hollow ring (canvas background fill + 1.5px ink-1 stroke)
+          ctx.fillStyle = u > 0.35 ? this.theme.canvas : this.theme.card;
           ctx.fill();
+          ctx.lineWidth = lerp(1, 1.5, u);
+          ctx.strokeStyle = this.theme.inkAlpha(lerp(0.24, 0.92, u));
+          ctx.stroke();
+
+          // Preserve subtle streaming indicator for AI nodes in Far LOD
+          if (
+            geom.streaming &&
+            isNoteLikeKind(geom.node.kind) &&
+            hasAiAnswer(geom.node) &&
+            u > 0.2
+          ) {
+            const breatheWave = !frame.reducedMotion
+              ? Math.sin(((frame.nowSec + phaseOffset) * Math.PI * 2) / 2.4)
+              : 0;
+            ctx.beginPath();
+            ctx.arc(rect.cx, rect.cy, Math.max(1.2, r * 0.38), 0, Math.PI * 2);
+            ctx.fillStyle = this.theme.inkAlpha(u * (0.68 + 0.32 * breatheWave));
+            ctx.fill();
+          }
         }
 
-        // Far-LOD root node outer 1px ink ring (table square uses sqrt(2) clearance for all 4 corners)
-        if (geom.node.isRoot && u > 0.2) {
-          const haloRadius = geom.node.kind === "table" ? Math.ceil(r * Math.SQRT2) + 4 : r + 4;
-          ctx.beginPath();
-          ctx.arc(rect.cx, rect.cy, haloRadius, 0, Math.PI * 2);
-          ctx.lineWidth = 1;
-          ctx.strokeStyle = this.theme.inkAlpha(u);
-          ctx.stroke();
-        }
         if (dimmedByGroup) {
           ctx.globalAlpha = prevAlpha;
         }

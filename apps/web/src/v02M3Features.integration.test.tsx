@@ -16,6 +16,7 @@ import {
   seedDemoDatasetIntoStorage,
 } from "./persistence/spatialPersistence.js";
 import { StreamCoordinator } from "./stream/streamCoordinator.js";
+import { expandCardOnCanvas, openCardInSidebar } from "./test/panelHelpers.js";
 
 function createSseResponse(lines: string[]): Response {
   const encoder = new TextEncoder();
@@ -216,7 +217,15 @@ describe("v0.2-M3 Integration Suite: Atlas Summary/LOD, SearchBar, 4-Way Interac
       expect(el).toBeTruthy();
       return el as HTMLElement;
     });
-    const noteBody = cardEl.querySelector<HTMLElement>('[data-note-browse="true"]');
+    // Wait for initial mount auth-probe & RAF visibility pass to settle before profiling drag frames
+    await screen.findByRole("button", { name: "设置" });
+    await new Promise<void>((resolve) => {
+      window.requestAnimationFrame(() => window.requestAnimationFrame(() => resolve()));
+    });
+    const noteBody =
+      cardEl.querySelector<HTMLElement>(
+        '[data-note-browse="true"], [data-node-title-row="true"]',
+      ) ?? cardEl;
     expect(noteBody).toBeTruthy();
     expect(cardEl.getAttribute("data-editing")).toBe("false");
 
@@ -336,9 +345,9 @@ describe("v0.2-M3 Integration Suite: Atlas Summary/LOD, SearchBar, 4-Way Interac
       expect(el).toBeTruthy();
       return el as HTMLElement;
     });
-    // v0.4: Single-clicking AI card opens full Markdown body in UnifiedRightPanel
+    // v0.8-M2: Opening AI card in UnifiedRightPanel shows full Markdown body
     expect(aiCard.getAttribute("data-editing")).toBe("false");
-    fireEvent.click(aiCard);
+    openCardInSidebar(aiCard);
 
     const paragraph = await waitFor(() => {
       const el = document.querySelector<HTMLElement>(
@@ -709,7 +718,8 @@ describe("v0.2-M3 Integration Suite: Atlas Summary/LOD, SearchBar, 4-Way Interac
       return el as HTMLElement;
     });
 
-    // Open AI generation bar and trigger Demo MockStreamEngine table stream
+    // Expand collapsed TableCard, then open AI generation bar and trigger Demo MockStreamEngine table stream
+    expandCardOnCanvas(cardEl);
     const aiBtn = cardEl.querySelector<HTMLButtonElement>(".table-card__header-actions button");
     expect(aiBtn?.textContent).toBe("AI 生成表格");
     fireEvent.click(aiBtn as HTMLButtonElement);

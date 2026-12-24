@@ -511,10 +511,15 @@ describe("ADHD-Brainstorm v0.6-M3: Single Right-Panel 对话 | 卡片 Fusion, Br
       ) as HTMLButtonElement,
     );
 
-    await waitFor(() => {
+    await waitFor(async () => {
       expect(panel.getAttribute("data-panel-mode")).toBe("chat");
       expect(panel.querySelector("[data-chat-receipt]")).toBeTruthy();
+      expect(panel.querySelector('[data-chat-streaming="true"]')).toBeNull();
       expect(panel.querySelectorAll("[data-chat-msg-id]").length).toBeGreaterThanOrEqual(2);
+      const persistedNodes = await storage.listEntities("nodes", { workspaceId: "ws-hub-0" });
+      expect(document.querySelectorAll(".workspace-layer .card[data-node-id]").length).toBe(
+        persistedNodes.length,
+      );
     });
     expect(panel.querySelector('.chat-mention-pill[data-mention-node-id="A"]')).toBeTruthy();
 

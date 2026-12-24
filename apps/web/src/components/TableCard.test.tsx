@@ -229,7 +229,7 @@ describe("TableCard (v0.2-M3)", () => {
     expect(onGenerate).toHaveBeenCalledWith("tbl-1", "对比 3 种番茄钟节奏");
   });
 
-  it("renders Far-LOD `⊞` symbol (stroked square + cross, no solid ink fill) and root outer ring in Canvas2DRenderer", () => {
+  it("renders Far-LOD solid dot for root/branch and hollow ring for leaf in Canvas2DRenderer", () => {
     const calls: string[] = [];
     const mockCtx = {
       setTransform: vi.fn(),
@@ -258,8 +258,9 @@ describe("TableCard (v0.2-M3)", () => {
     const renderer = new Canvas2DRenderer(canvas, resolveTheme("paper"));
     renderer.resize(1000, 700, 1);
 
-    const tableNode = createTableNode({ isRoot: true });
-    const farZoom = 0.15;
+    const rootTable = createTableNode({ id: "t-root", isRoot: true });
+    const leafTable = createTableNode({ id: "t-leaf", isRoot: false, x: 400 });
+    const farZoom = 0.3;
     const lod = computeLodMetrics(farZoom);
     expect(lod.farProgress).toBeGreaterThan(0);
     expect(lod.morphProgress).toBeGreaterThan(0.5);
@@ -269,10 +270,23 @@ describe("TableCard (v0.2-M3)", () => {
       nowMs: 1000,
       camera: { x: 0, y: 0, zoom: farZoom, vx: 0, vy: 0 },
       lod,
+      workspaceLod: "far",
       nodes: [
         {
-          node: tableNode,
-          height: 220,
+          node: rootTable,
+          width: 180,
+          height: 40,
+          tier: "root",
+          offsetX: 0,
+          offsetY: 0,
+          textLength: 48,
+          streaming: false,
+        },
+        {
+          node: leafTable,
+          width: 180,
+          height: 36,
+          tier: "leaf",
           offsetX: 0,
           offsetY: 0,
           textLength: 48,
@@ -290,19 +304,10 @@ describe("TableCard (v0.2-M3)", () => {
       reducedMotion: true,
     });
 
-    // ⊞ draws: 1 paper fill for square background (NOT 2 fills like ai_branch),
-    // 1 stroke for outer square + 2 moveTo/lineTo cross segments + 1 stroke for cross,
-    // + 1 arc & stroke for root outer ring.
-    expect(mockCtx.fill).toHaveBeenCalledTimes(1);
-    expect(mockCtx.moveTo).toHaveBeenCalledTimes(2);
-    expect(mockCtx.lineTo).toHaveBeenCalledTimes(2);
-    expect(mockCtx.arc).toHaveBeenCalledTimes(1);
-    expect(mockCtx.stroke).toHaveBeenCalledTimes(3);
-
-    // [PR13 R2 P2-7] Far-LOD table root halo radius MUST be Math.ceil(r * Math.SQRT2) + 4
-    const arcCall = (mockCtx.arc as ReturnType<typeof vi.fn>).mock.calls[0];
-    const baseRadius = Math.max(6, Math.min(15, 4 + Math.sqrt(Math.max(16, 48)) / 2.2));
-    expect(arcCall?.[2]).toBe(Math.ceil(baseRadius * Math.SQRT2) + 4);
+    // Root renders solid dot (fill only), leaf renders hollow ring (fill + stroke)
+    expect(mockCtx.roundRect).toHaveBeenCalledTimes(2);
+    expect(mockCtx.fill).toHaveBeenCalledTimes(2);
+    expect(mockCtx.stroke).toHaveBeenCalledTimes(1);
   });
 
   it("[PR13 R2 P0-1] rejects manual TableCard edits exceeding 256 KiB UTF-8 with inline notice without mutating state", () => {
@@ -394,6 +399,7 @@ describe("TableCard (v0.2-M3)", () => {
       <TableCard
         node={emptyRowNode}
         selected={false}
+        expanded={true}
         editing={false}
         dragging={false}
         onSelect={vi.fn()}

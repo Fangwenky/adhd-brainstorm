@@ -8,6 +8,7 @@ import {
   seedDemoDatasetIntoStorage,
   workspaceToSyncInput,
 } from "./persistence/spatialPersistence.js";
+import { openCardInSidebar } from "./test/panelHelpers.js";
 
 function createOfflineFetch(): typeof fetch {
   return vi.fn(
@@ -168,7 +169,7 @@ describe("PR #14 Round 3 Regressions: 3 Surgical P1 + Lightweight P2", () => {
 
     // Spawn a child AI follow-up card from parent A via UnifiedRightPanel bottom composer (creates structural branch edge A -> child)
     const cardA = document.querySelector<HTMLElement>('[data-node-id="A"]') as HTMLElement;
-    fireEvent.click(cardA);
+    openCardInSidebar(cardA);
     const followUpInput = screen.getByLabelText("追问输入框") as HTMLTextAreaElement;
     fireEvent.change(followUpInput, { target: { value: "立即转换分支保留连线测试" } });
     fireEvent.click(document.querySelector('[data-followup-send-btn="true"]') as HTMLButtonElement);
@@ -261,7 +262,7 @@ describe("PR #14 Round 3 Regressions: 3 Surgical P1 + Lightweight P2", () => {
     }) as typeof storage.putEntity);
 
     const cardA = document.querySelector<HTMLElement>('[data-node-id="A"]') as HTMLElement;
-    fireEvent.click(cardA);
+    openCardInSidebar(cardA);
     fireEvent.change(screen.getByLabelText("追问输入框"), { target: { value: "兜底写入测试" } });
     fireEvent.click(document.querySelector('[data-followup-send-btn="true"]') as HTMLButtonElement);
 
@@ -322,7 +323,7 @@ describe("PR #14 Round 3 Regressions: 3 Surgical P1 + Lightweight P2", () => {
 
     // Spawn a child AI follow-up card and wait for stream to start (node & branch edge exist at seq=0, not in outbox)
     const cardA = document.querySelector<HTMLElement>('[data-node-id="A"]') as HTMLElement;
-    fireEvent.click(cardA);
+    openCardInSidebar(cardA);
     fireEvent.change(screen.getByLabelText("追问输入框"), {
       target: { value: "撤销转换冲洗连线" },
     });
@@ -562,7 +563,7 @@ describe("PR #14 Round 3 Regressions: 3 Surgical P1 + Lightweight P2", () => {
 
     // Spawn a real-stream AI follow-up card and push one chunk so it is actively streaming
     const cardA = document.querySelector<HTMLElement>('[data-node-id="A"]') as HTMLElement;
-    fireEvent.click(cardA);
+    openCardInSidebar(cardA);
     fireEvent.change(screen.getByLabelText("追问输入框"), { target: { value: "流式拖拽测试" } });
     fireEvent.click(document.querySelector('[data-followup-send-btn="true"]') as HTMLButtonElement);
 
@@ -584,14 +585,14 @@ describe("PR #14 Round 3 Regressions: 3 Surgical P1 + Lightweight P2", () => {
     const beforeRec = await storage.getEntity("nodes", streamingNodeId);
     const initialX = beforeRec?.x ?? 0;
 
-    // Close UnifiedRightPanel so ArrowRight nudges the selected streaming card
-    if (document.querySelector('[data-unified-panel="true"]')) {
+    // Close UnifiedRightPanel (and collapse any expanded card) so ArrowRight nudges the selected streaming card
+    for (let i = 0; i < 2 && document.querySelector('[data-unified-panel="true"]'); i += 1) {
       fireEvent.keyDown(window, { key: "Escape" });
     }
     // 1. Select the streaming card and nudge it via ArrowRight
     fireEvent.pointerDown(streamingCard, { button: 0, clientX: 200, clientY: 200, pointerId: 1 });
     fireEvent.pointerUp(streamingCard, { button: 0, clientX: 200, clientY: 200, pointerId: 1 });
-    if (document.querySelector('[data-unified-panel="true"]')) {
+    for (let i = 0; i < 2 && document.querySelector('[data-unified-panel="true"]'); i += 1) {
       fireEvent.keyDown(window, { key: "Escape" });
     }
     fireEvent.keyDown(window, { key: "ArrowRight" });

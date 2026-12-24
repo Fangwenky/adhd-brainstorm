@@ -11,6 +11,7 @@ import {
 } from "./adapters/model/testConnection.js";
 import { ModelSettingsContent } from "./components/ModelDrawer.js";
 import { UnifiedRightPanel } from "./components/UnifiedRightPanel.js";
+import { openCardInSidebar } from "./test/panelHelpers.js";
 
 function createOfflineFetch(): typeof fetch {
   return vi.fn(async () => {
@@ -292,9 +293,9 @@ describe("ADHD-Brainstorm PR #22 (v0.3.2) Round 3 — Security P1 + 5 P2 Regress
     const transientNodeId = transientCard.getAttribute("data-node-id");
     expect(transientNodeId).toBeTruthy();
 
-    // Clicking existing card A exits editing, auto-deletes the transient blank card, and opens UnifiedRightPanel cleanly on A
+    // Opening existing card A exits editing, auto-deletes the transient blank card, and opens UnifiedRightPanel cleanly on A
     const cardA = document.querySelector<HTMLElement>('[data-node-id="A"]') as HTMLElement;
-    fireEvent.click(cardA);
+    openCardInSidebar(cardA);
     await waitFor(() => {
       expect(document.querySelector(`[data-node-id="${transientNodeId}"]`)).toBeNull();
       expect(
@@ -402,7 +403,7 @@ describe("ADHD-Brainstorm PR #22 (v0.3.2) Round 3 — Security P1 + 5 P2 Regress
       expect(el).toBeTruthy();
       return el as HTMLElement;
     });
-    fireEvent.click(cardA);
+    openCardInSidebar(cardA);
 
     const panel = await waitFor(() => {
       const el = document.querySelector<HTMLElement>('[data-unified-panel="true"]');

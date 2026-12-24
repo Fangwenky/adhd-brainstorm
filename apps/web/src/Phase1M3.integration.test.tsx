@@ -6,6 +6,7 @@ import { MemoryStorage } from "./adapters/memoryStorage.js";
 import { beginOpenRouterOAuth, OPENROUTER_KEY_EXCHANGE_URL } from "./adapters/model/index.js";
 import { StreamCoordinator } from "./stream/streamCoordinator.js";
 import { SyncEngine } from "./sync/syncEngine.js";
+import { expandCardOnCanvas, openCardInSidebar } from "./test/panelHelpers.js";
 
 function createOfflineFetch(): typeof fetch {
   return vi.fn(
@@ -87,6 +88,7 @@ describe("Phase 1 M3 UI end-to-end integration", () => {
     fireEvent.keyDown(noteEditor, { key: "Escape" });
 
     // Cycle a timeline checkbox (todo -> doing)
+    expandCardOnCanvas(document.querySelector<HTMLElement>('[data-node-id="E"]') as HTMLElement);
     const todoCheckbox = screen.getByRole("checkbox", { name: /设计番茄钟对照实验/ });
     fireEvent.click(todoCheckbox);
     expect(todoCheckbox.getAttribute("aria-checked")).toBe("mixed");
@@ -108,8 +110,11 @@ describe("Phase 1 M3 UI end-to-end integration", () => {
     await waitFor(() => {
       const reloadedCardD = document.querySelector('[data-node-id="D"]') as HTMLElement;
       expect(reloadedCardD?.textContent).toContain("持久化观察标题");
-      expect(reloadedCardD?.textContent).toContain("刷新后依然存在的笔记正文。");
     });
+    const reloadedCardD = document.querySelector('[data-node-id="D"]') as HTMLElement;
+    expandCardOnCanvas(reloadedCardD);
+    expect(reloadedCardD?.textContent).toContain("刷新后依然存在的笔记正文。");
+    expandCardOnCanvas(document.querySelector<HTMLElement>('[data-node-id="E"]') as HTMLElement);
     const reloadedCheckbox = screen.getByRole("checkbox", { name: /设计番茄钟对照实验/ });
     expect(reloadedCheckbox.getAttribute("aria-checked")).toBe("mixed");
 
@@ -241,12 +246,12 @@ describe("Phase 1 M3 UI end-to-end integration", () => {
 
     // Spawn 2 concurrent follow-up branches from card A via UnifiedRightPanel bottom composer
     const cardA = document.querySelector('[data-node-id="A"]') as HTMLElement;
-    fireEvent.click(cardA);
+    openCardInSidebar(cardA);
     const composer1 = screen.getByLabelText("追问输入框") as HTMLTextAreaElement;
     fireEvent.change(composer1, { target: { value: "真实分支一：会被手动停止" } });
     fireEvent.click(document.querySelector('[data-followup-send-btn="true"]') as HTMLButtonElement);
 
-    fireEvent.click(document.querySelector('[data-node-id="A"]') as HTMLElement);
+    openCardInSidebar(document.querySelector('[data-node-id="A"]') as HTMLElement);
     const composer2 = screen.getByLabelText("追问输入框") as HTMLTextAreaElement;
     fireEvent.change(composer2, { target: { value: "真实分支二：带思考过程并完成" } });
     fireEvent.click(document.querySelector('[data-followup-send-btn="true"]') as HTMLButtonElement);
@@ -277,11 +282,13 @@ describe("Phase 1 M3 UI end-to-end integration", () => {
     expect(branch1Card).toBeTruthy();
     expect(branch2Card).toBeTruthy();
 
+    expandCardOnCanvas(branch2Card as HTMLElement);
     await waitFor(() => {
       expect(branch2Card?.textContent).toContain("分支二完整答案");
     });
 
     // Click 「■ 停止」 on branch 1 ONLY
+    expandCardOnCanvas(branch1Card as HTMLElement);
     const stopBtn1 = branch1Card?.querySelector<HTMLButtonElement>("[data-stop-stream-btn]");
     expect(stopBtn1).toBeTruthy();
     fireEvent.click(stopBtn1 as HTMLButtonElement);
@@ -302,7 +309,7 @@ describe("Phase 1 M3 UI end-to-end integration", () => {
     });
 
     // Verify collapsible thinking toggle on branch 2 inside UnifiedRightPanel Detail tab
-    fireEvent.click(branch2Card as HTMLElement);
+    openCardInSidebar(branch2Card as HTMLElement);
     const panel = document.querySelector<HTMLElement>('[data-unified-panel="true"]') as HTMLElement;
     expect(panel).toBeTruthy();
     const toggleThinkingBtn = Array.from(panel.querySelectorAll("button")).find((b) =>
@@ -314,7 +321,7 @@ describe("Phase 1 M3 UI end-to-end integration", () => {
     expect(screen.getByText("先分析核心变量再归纳。")).toBeTruthy();
 
     // Switch model on aborted branch 1 to DeepSeek Reasoner via UnifiedRightPanel Settings tab and verify regeneration preserves original prompt!
-    fireEvent.click(branch1Card as HTMLElement);
+    openCardInSidebar(branch1Card as HTMLElement);
     const panel1 = document.querySelector<HTMLElement>(
       '[data-unified-panel="true"]',
     ) as HTMLElement;
@@ -677,6 +684,7 @@ describe("Phase 1 M3 UI end-to-end integration", () => {
     });
 
     // 1. Add a new task with out-of-range ratios (startRatio=0.99, endRatio=1.5)
+    expandCardOnCanvas(document.querySelector<HTMLElement>('[data-node-id="E"]') as HTMLElement);
     fireEvent.click(screen.getByRole("button", { name: "+ 任务" }));
     const titleInput = screen.getByRole("textbox", { name: "新任务标题" });
     fireEvent.change(titleInput, { target: { value: "边界比例测试任务" } });
@@ -759,8 +767,8 @@ describe("Phase 1 M3 UI end-to-end integration", () => {
       const zoom = Number(m?.[3] ?? 1);
       const wx = Number.parseFloat(el.style.left || "0");
       const wy = Number.parseFloat(el.style.top || "0");
-      const ww = Number.parseFloat(el.style.width || "360");
-      const wh = 210;
+      const ww = Number.parseFloat(el.style.width || "200");
+      const wh = 40;
       return {
         left: camX + wx * zoom,
         top: camY + wy * zoom,

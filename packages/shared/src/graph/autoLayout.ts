@@ -9,14 +9,17 @@ import {
 } from "../schema/domain.js";
 import { deriveWorkspaceGroups } from "./groups.js";
 
-/** Default horizontal column gap (px) between parent and child columns. */
-export const AUTO_LAYOUT_COLUMN_GAP_PX = 68;
+/** Default horizontal column gap (px) between parent and child columns (v0.8 pure-title tree). */
+export const AUTO_LAYOUT_COLUMN_GAP_PX = 60;
 
-/** Default minimum clearance (px) enforced between cards on both axes. */
-export const AUTO_LAYOUT_MIN_GAP_PX = 24;
+/** Default minimum clearance (px) enforced between sibling cards on both axes. */
+export const AUTO_LAYOUT_MIN_GAP_PX = 12;
+
+/** Default vertical gap (px) separating adjacent sibling subtrees in a tree column. */
+export const AUTO_LAYOUT_SUBTREE_GAP_PX = 18;
 
 /** Default vertical gap (px) separating distinct workspace groups. */
-export const AUTO_LAYOUT_GROUP_GAP_PX = 84;
+export const AUTO_LAYOUT_GROUP_GAP_PX = 24;
 
 /** Maximum iterations for bounded local 2-hop collision relaxation. */
 export const AUTO_LAYOUT_DEFAULT_RELAX_ITERATIONS = 8;
@@ -24,11 +27,19 @@ export const AUTO_LAYOUT_DEFAULT_RELAX_ITERATIONS = 8;
 /** Maximum downward/upward travel (px) within a column before shifting to the next column. */
 export const AUTO_LAYOUT_MAX_VERTICAL_TRAVEL_PX = 1400;
 
-/** Conservative fallback heights (px) by card kind when DOM dimensions are unavailable. */
+/** Conservative collapsed pure-title capsule heights (px) by card kind when DOM dimensions are unavailable. */
 export const AUTO_LAYOUT_CONSERVATIVE_HEIGHTS: Readonly<Record<CanvasNodeKind, number>> = {
+  ai_branch: 38,
+  note: 38,
+  table: 38,
+  timeline_task: 38,
+};
+
+/** Default collapsed pure-title capsule widths (px) by card kind when no title/DOM width is given. */
+export const AUTO_LAYOUT_COLLAPSED_DEFAULT_WIDTHS: Readonly<Record<CanvasNodeKind, number>> = {
   ai_branch: 180,
-  note: 140,
-  table: 196,
+  note: 180,
+  table: 210,
   timeline_task: 200,
 };
 
@@ -46,6 +57,14 @@ export type LayoutSize = NodeSizeInput;
 
 export interface EstimateNodeSizeOptions {
   readonly fontScaleFactor?: number;
+  /**
+   * When false (default in v0.8-M2), returns the collapsed pure-title capsule dimensions used by
+   * all layout computations and edge routing anchors. When true, returns the expanded floating
+   * detail card dimensions.
+   */
+  readonly expanded?: boolean;
+  /** Optional explicit tree-root override (defaults to `node.isRoot`). */
+  readonly isRoot?: boolean;
 }
 
 export interface RelaxAfterNodeResizeOptions {
@@ -142,11 +161,13 @@ function compareNodesDeterministic(a: CanvasNode, b: CanvasNode): number {
   return 0;
 }
 
-const MAX_CANVAS_NOTE_KEY_POINTS = 3;
+const MAX_CANVAS_NOTE_KEY_POINTS = 5;
 const MAX_CANVAS_NOTE_BROWSE_LINES = 8;
 const MAX_CANVAS_TABLE_ROWS = 8;
 const MAX_CANVAS_TIMELINE_ITEMS = 8;
 const NOTE_BODY_HINT_CHAR_THRESHOLD = 120;
+const EXPANDED_NOTE_CARD_WIDTH_PX = 300;
+const EXPANDED_STRUCTURED_CARD_MAX_WIDTH_PX = 460;
 
 function isBrainstormGeneratedNoteLike(node: CanvasNode): boolean {
   if (!hasAiAnswer(node)) {
@@ -156,6 +177,41 @@ function isBrainstormGeneratedNoteLike(node: CanvasNode): boolean {
     return false;
   }
   return node.aiMeta?.status !== "streaming" && node.aiMeta?.status !== "queued";
+}
+
+function getNodeCollapsedTitle(node: CanvasNode): string {
+  const cleanTitle = node.title.trim();
+  if (cleanTitle.length > 0) {
+    return cleanTitle;
+  }
+  if (isNoteLikeKind(node.kind)) {
+    const promptFirstLine = (node.prompt ?? "")
+      .replace(/\r\n?/g, "\n")
+      .split("\n")
+      .map((line) => line.replace(/^#{1,6}\s+/, "").trim())
+      .find((line) => line.length > 0);
+    if (promptFirstLine) {
+      return promptFirstLine;
+    }
+    return "自由笔记";
+  }
+  if (node.kind === "table") {
+    return "未命名表格";
+  }
+  return "未命名时间线";
+}
+
+function nodeHasCollapsedDetailIndicator(node: CanvasNode): boolean {
+  if (isNoteLikeKind(node.kind)) {
+    const hasKeyPoints = (node.aiMeta?.keyPoints ?? []).some((p) => p.trim().length > 0);
+    return hasKeyPoints || node.content.trim().length > 0;
+  }
+  if (node.kind === "table") {
+    return (node.table?.rows.length ?? 0) > 0 || (node.table?.caption?.trim().length ?? 0) > 0;
+  }
+  return (
+    (node.timeline?.items.length ?? 0) > 0 || (node.timeline?.description?.trim().length ?? 0) > 0
+  );
 }
 
 function estimateTextVisualWidthPx(text: string, fontSizePx: number): number {
@@ -199,17 +255,69 @@ function estimateWrappedLines(text: string, innerWidthPx: number, fontSizePx: nu
 }
 
 /**
- * Estimates a realistic conservative upper bound on a card's rendered `(width, height)` in px
- * based on its `kind`, `width`, `title`, `content`, `aiMeta.keyPoints`, `table`, or `timeline`
- * payloads (accounting for CJK character wrapping inside the card width and active `fontScaleFactor`).
+ * Estimates a node's rendered `(width, height)` in px.
+ *
+ * - Default (`expanded: false`): pure-title collapsed capsule size (single-line ~36–40px,
+ *   two-line ~56–62px, adaptive title width 140–230px, root up to 300px, table/timeline
+ *   including compact badge width). Used by ALL layout calculations and edge routing anchors.
+ * - Expanded (`expanded: true`): floating detail card size (~300px wide for notes, up to
+ *   460px for tables/timelines).
  */
 export function estimateNodeSize(
   node: CanvasNode,
   options?: EstimateNodeSizeOptions,
 ): NodeSizeInput {
-  const width = positiveFiniteOr(node.width, DEFAULT_CARD_WIDTHS[node.kind]);
-  const floorHeight = AUTO_LAYOUT_CONSERVATIVE_HEIGHTS[node.kind];
   const scale = positiveFiniteOr(options?.fontScaleFactor, 1);
+
+  if (options?.expanded !== true) {
+    const isRoot = options?.isRoot ?? node.isRoot;
+    const title = getNodeCollapsedTitle(node);
+    const hasDetail = nodeHasCollapsedDetailIndicator(node);
+    const fontSize = (isRoot ? 16 : 14) * scale;
+    const padX = (isRoot ? 28 : 22) * scale;
+    const rootPrefixW = isRoot ? 16 * scale : 0;
+    const detailDotW = hasDetail ? 12 * scale : 0;
+
+    let badgeW = 0;
+    if (node.kind === "table") {
+      const rowCount = node.table?.rows.length ?? 0;
+      const colCount = node.table?.columns.length ?? 0;
+      const badgeLabel = `${rowCount}×${colCount} 表`;
+      badgeW = estimateTextVisualWidthPx(badgeLabel, 11 * scale) + 20 * scale;
+    } else if (node.kind === "timeline_task") {
+      const itemCount = node.timeline?.items.length ?? 0;
+      const badgeLabel = `${itemCount} 项`;
+      badgeW = estimateTextVisualWidthPx(badgeLabel, 11 * scale) + 20 * scale;
+    }
+
+    const chromeW = padX + rootPrefixW + detailDotW + badgeW;
+    const titleVisualW = estimateTextVisualWidthPx(title, fontSize);
+    const minW = Math.round(140 * scale);
+    const maxW = isRoot
+      ? Math.round(300 * scale)
+      : node.kind === "table" || node.kind === "timeline_task"
+        ? Math.round(268 * scale)
+        : Math.round(230 * scale);
+    const width = Math.round(Math.max(minW, Math.min(maxW, Math.ceil(titleVisualW + chromeW + 4))));
+
+    const innerTitleW = Math.max(48, width - chromeW);
+    const wrappedLines = Math.min(
+      2,
+      Math.max(1, estimateWrappedLines(title, innerTitleW, fontSize)),
+    );
+    const singleLineH = Math.ceil((isRoot ? 40 : 36) * scale);
+    const twoLineH = Math.ceil((isRoot ? 62 : 56) * scale);
+    const height = wrappedLines >= 2 ? twoLineH : singleLineH;
+    return { width, height };
+  }
+
+  const width = isNoteLikeKind(node.kind)
+    ? EXPANDED_NOTE_CARD_WIDTH_PX
+    : Math.min(
+        EXPANDED_STRUCTURED_CARD_MAX_WIDTH_PX,
+        positiveFiniteOr(node.width, DEFAULT_CARD_WIDTHS[node.kind]),
+      );
+  const floorHeight = Math.ceil(120 * scale);
 
   if (isNoteLikeKind(node.kind)) {
     const nodeHasAi = hasAiAnswer(node);
@@ -224,60 +332,63 @@ export function estimateNodeSize(
       explicitKeyPoints.length > 0
         ? explicitKeyPoints
         : nodeHasAi && !isStreamingOrQueued && node.content.trim().length > 0
-          ? extractFallbackKeyPoints(node.content, 4).slice(0, MAX_CANVAS_NOTE_KEY_POINTS)
+          ? extractFallbackKeyPoints(node.content, MAX_CANVAS_NOTE_KEY_POINTS).slice(
+              0,
+              MAX_CANVAS_NOTE_KEY_POINTS,
+            )
           : [];
 
     if (keyPoints.length > 0) {
-      // Compact v0.7 card: .card--note .card__full (24px v-pad) + drag-bar/border cushion.
-      // Brainstorm cards hide the top model·time meta row and conditionally show a 11px body hint
-      // ("正文 · N 字") when body > 120 chars.
-      const baseChromeH = isBrainstormCard ? 42 : 34;
-      const metaH = nodeHasAi && !isBrainstormCard ? Math.ceil(20 * scale) : 0;
-      const titleInnerW = Math.max(80, width - 50 - (node.isRoot ? 14 : 0));
+      const baseChromeH = isBrainstormCard ? 74 : 74;
+      const titleInnerW = Math.max(80, width - 36 - (node.isRoot ? 14 : 0));
       const titleLines = Math.max(
         1,
-        estimateWrappedLines(node.title || "自由笔记", titleInnerW, 17 * scale),
+        estimateWrappedLines(node.title || "自由笔记", titleInnerW, 15 * scale),
       );
-      const titleH = titleLines * (24 * scale);
-      const dividerH = 15;
-      const kpInnerW = Math.max(80, width - 50);
+      const titleH = titleLines * (22 * scale);
+      const dividerH = 14;
+      const kpInnerW = Math.max(80, width - 44);
       let keyPointsH = 0;
       for (const kp of keyPoints) {
-        const lines = Math.max(1, estimateWrappedLines(kp, kpInnerW, 15 * scale));
-        keyPointsH += lines * (23 * scale);
+        const lines = Math.max(1, estimateWrappedLines(kp, kpInnerW, 13 * scale));
+        keyPointsH += lines * (20 * scale);
       }
       keyPointsH += Math.max(0, keyPoints.length - 1) * (4 * scale);
+      const bodyPreviewLines = Math.min(
+        3,
+        estimateWrappedLines(node.content, kpInnerW, 13 * scale),
+      );
+      const bodyPreviewH = bodyPreviewLines > 0 ? bodyPreviewLines * (20 * scale) + 8 : 0;
       const hasBodyHint =
         !isStreamingOrQueued && node.content.trim().length > NOTE_BODY_HINT_CHAR_THRESHOLD;
-      const bodyHintH = hasBodyHint ? Math.ceil(22 * scale) : 0;
-      const estimated = Math.ceil(baseChromeH + metaH + titleH + dividerH + keyPointsH + bodyHintH);
+      const bodyHintH = hasBodyHint ? Math.ceil(16 * scale) : 0;
+      const estimated = Math.ceil(
+        baseChromeH + titleH + dividerH + keyPointsH + bodyPreviewH + bodyHintH,
+      );
       return { width, height: Math.max(floorHeight, estimated) };
     }
 
-    // Plain note browse face (title + capped markdown body)
-    const baseChromeH = 30;
-    const metaH = nodeHasAi && !isBrainstormCard ? Math.ceil(20 * scale) : 0;
-    const innerW = Math.max(80, width - 50);
-    const titleLines = Math.max(1, estimateWrappedLines(node.title || "标题", innerW, 17 * scale));
-    const titleH = titleLines * (24 * scale) + 8;
+    const baseChromeH = 68;
+    const innerW = Math.max(80, width - 36);
+    const titleLines = Math.max(1, estimateWrappedLines(node.title || "标题", innerW, 15 * scale));
+    const titleH = titleLines * (22 * scale) + 6;
     const bodyLines = Math.min(
       MAX_CANVAS_NOTE_BROWSE_LINES,
-      estimateWrappedLines(node.content, innerW, 16 * scale),
+      estimateWrappedLines(node.content, innerW, 13 * scale),
     );
-    const bodyH = bodyLines * (27 * scale);
-    const estimated = Math.ceil(baseChromeH + metaH + titleH + bodyH);
+    const bodyH = bodyLines * (21 * scale);
+    const estimated = Math.ceil(baseChromeH + titleH + bodyH);
     return { width, height: Math.max(floorHeight, estimated) };
   }
 
   if (node.kind === "table") {
     const table = node.table;
-    // Account for .card__full v-pad + .table-card__meta row + drag/border chrome
     const baseChromeH = 56;
     const titleLines = Math.max(
       1,
-      estimateWrappedLines(node.title || "未命名表格", Math.max(100, width - 56), 17 * scale),
+      estimateWrappedLines(node.title || "未命名表格", Math.max(100, width - 56), 15 * scale),
     );
-    const titleH = titleLines * (24 * scale) + 8;
+    const titleH = titleLines * (22 * scale) + 8;
     const captionH = table?.caption?.trim() ? Math.ceil(20 * scale) : 0;
     const cols = table?.columns ?? [];
     const colCount = Math.max(1, cols.length);
@@ -306,20 +417,20 @@ export function estimateNodeSize(
     }
     const footerH = rows.length > MAX_CANVAS_TABLE_ROWS ? Math.ceil(26 * scale) : 0;
     const estimated = Math.ceil(baseChromeH + titleH + captionH + headerRowH + rowsH + footerH);
-    return { width, height: Math.max(floorHeight, estimated) };
+    return { width, height: Math.max(Math.ceil(160 * scale), estimated) };
   }
 
-  // timeline_task
+  // timeline_task (expanded)
   const timeline = node.timeline;
-  const baseChromeH = 34;
-  const innerW = Math.max(80, width - 50);
+  const baseChromeH = 38;
+  const innerW = Math.max(80, width - 44);
   const titleLines = Math.max(
     1,
-    estimateWrappedLines(node.title || "未命名时间线", Math.max(80, width - 56), 17 * scale),
+    estimateWrappedLines(node.title || "未命名时间线", Math.max(80, width - 56), 15 * scale),
   );
-  const titleH = titleLines * (24 * scale) + 8;
+  const titleH = titleLines * (22 * scale) + 8;
   const descH = timeline?.description?.trim()
-    ? estimateWrappedLines(timeline.description, innerW, 14 * scale) * (20 * scale) + 6
+    ? estimateWrappedLines(timeline.description, innerW, 13 * scale) * (19 * scale) + 6
     : 0;
   const axisH = Math.ceil(26 * scale);
   const items = timeline?.items ?? [];
@@ -327,45 +438,67 @@ export function estimateNodeSize(
   const labelInnerW = Math.max(80, Math.min(innerW, width * 0.42));
   let itemsH = 0;
   for (const item of visibleItems) {
-    const lines = Math.max(1, estimateWrappedLines(item.title, labelInnerW, 14 * scale));
-    itemsH += lines * (21 * scale) + 12;
+    const lines = Math.max(1, estimateWrappedLines(item.title, labelInnerW, 13 * scale));
+    itemsH += lines * (20 * scale) + 12;
   }
   const footerH = items.length > MAX_CANVAS_TIMELINE_ITEMS ? Math.ceil(26 * scale) : 0;
   const estimated = Math.ceil(baseChromeH + titleH + descH + axisH + itemsH + footerH);
-  return { width, height: Math.max(floorHeight, estimated) };
+  return { width, height: Math.max(Math.ceil(160 * scale), estimated) };
 }
 
 /**
- * Resolves effective width and height (px) for a node, preferring measured/cached `nodeSizes`,
- * then persisted node dimensions, then conservative content-aware `estimateNodeSize(node)`.
- * When `options.conservativeUpperBound` is true, takes `Math.max(measuredHeight, estimatedHeight)`
- * so stale pre-update DOM measurements never underestimate a freshly expanded card.
+ * Resolves effective collapsed layout width and height (px) for a node, preferring measured/cached
+ * `nodeSizes` (which are always collapsed title-capsule sizes), then explicit persisted fixture
+ * dimensions, then collapsed pure-title `estimateNodeSize(node, { expanded: false })`.
  */
 export function resolveLayoutNodeSize(
   node: CanvasNode,
   nodeSizes?: ReadonlyMap<string, NodeSizeInput>,
-  options?: { readonly conservativeUpperBound?: boolean; readonly fontScaleFactor?: number },
+  options?: {
+    readonly conservativeUpperBound?: boolean;
+    readonly fontScaleFactor?: number;
+    readonly isRoot?: boolean;
+  },
 ): NodeSizeInput {
   const override = nodeSizes?.get(node.id);
-  const defaultWidth = DEFAULT_CARD_WIDTHS[node.kind];
-  const width = positiveFiniteOr(override?.width, positiveFiniteOr(node.width, defaultWidth));
-  const measuredOrPersistedHeight = positiveFiniteOr(
-    override?.height,
-    positiveFiniteOr(node.height, 0),
-  );
-  const estimateOpts =
-    options?.fontScaleFactor !== undefined
-      ? { fontScaleFactor: options.fontScaleFactor }
-      : undefined;
-  if (measuredOrPersistedHeight > 0) {
-    if (options?.conservativeUpperBound) {
-      const estimated = estimateNodeSize(node, estimateOpts);
-      return { width, height: Math.max(measuredOrPersistedHeight, estimated.height) };
-    }
-    return { width, height: measuredOrPersistedHeight };
-  }
+  const estimateOpts: EstimateNodeSizeOptions = {
+    expanded: false,
+    ...(options?.fontScaleFactor !== undefined ? { fontScaleFactor: options.fontScaleFactor } : {}),
+    ...(options?.isRoot !== undefined ? { isRoot: options.isRoot } : {}),
+  };
   const estimated = estimateNodeSize(node, estimateOpts);
-  return { width, height: estimated.height };
+  const promotedImplicitRoot = options?.isRoot === true && !node.isRoot;
+
+  if (override) {
+    const rawWidth = positiveFiniteOr(override.width, estimated.width);
+    const width = promotedImplicitRoot ? Math.max(rawWidth, estimated.width) : rawWidth;
+    const measuredH = positiveFiniteOr(override.height, 0);
+    if (measuredH > 0) {
+      return {
+        width,
+        height:
+          options?.conservativeUpperBound || promotedImplicitRoot
+            ? Math.max(measuredH, estimated.height)
+            : measuredH,
+      };
+    }
+    return { width, height: estimated.height };
+  }
+
+  const persistedHeight = positiveFiniteOr(node.height, 0);
+  if (persistedHeight > 0) {
+    const rawWidth = positiveFiniteOr(node.width, estimated.width);
+    const width = promotedImplicitRoot ? Math.max(rawWidth, estimated.width) : rawWidth;
+    return {
+      width,
+      height:
+        options?.conservativeUpperBound || promotedImplicitRoot
+          ? Math.max(persistedHeight, estimated.height)
+          : persistedHeight,
+    };
+  }
+
+  return estimated;
 }
 
 /**
@@ -599,7 +732,7 @@ function getActiveBranchChildIds(
 export function placeNewBrainstormNode(options: PlaceNewBrainstormNodeOptions): LayoutPoint {
   const kind: CanvasNodeKind = options.newNodeKind ?? "note";
   const newSize: NodeSizeInput = {
-    width: positiveFiniteOr(options.newNodeSize?.width, DEFAULT_CARD_WIDTHS[kind]),
+    width: positiveFiniteOr(options.newNodeSize?.width, AUTO_LAYOUT_COLLAPSED_DEFAULT_WIDTHS[kind]),
     height: positiveFiniteOr(options.newNodeSize?.height, AUTO_LAYOUT_CONSERVATIVE_HEIGHTS[kind]),
   };
   const columnGap = Math.max(0, finiteOr(options.columnGap, AUTO_LAYOUT_COLUMN_GAP_PX));
@@ -621,9 +754,36 @@ export function placeNewBrainstormNode(options: PlaceNewBrainstormNodeOptions): 
   if (options.parentId !== null) {
     const parent = options.nodes.find((n) => n.id === options.parentId && n.deletedAt === null);
     if (parent) {
+      const parentIsRoot =
+        parent.isRoot ||
+        (parent.parentId === null &&
+          !options.edges.some(
+            (e) =>
+              e.deletedAt === null &&
+              e.kind === "branch" &&
+              e.targetNodeId === parent.id &&
+              e.sourceNodeId !== parent.id,
+          ));
       const parentSize = resolveLayoutNodeSize(parent, options.nodeSizes, {
-        fontScaleFactor: options.fontScaleFactor,
+        ...(options.fontScaleFactor !== undefined
+          ? { fontScaleFactor: options.fontScaleFactor }
+          : {}),
+        ...(parentIsRoot ? { isRoot: true } : {}),
       });
+      // Keep parent obstacle rect aligned with promoted root width (up to 300px) to prevent overlap.
+      if (parentIsRoot) {
+        const obsIdx = obstacles.findIndex((obs) => obs.id === parent.id);
+        if (obsIdx >= 0) {
+          const existingObs = obstacles[obsIdx];
+          if (existingObs) {
+            obstacles[obsIdx] = {
+              ...existingObs,
+              width: Math.max(existingObs.width, parentSize.width),
+              height: Math.max(existingObs.height, parentSize.height),
+            };
+          }
+        }
+      }
       const parentX = finiteOr(parent.x, 0);
       const parentY = finiteOr(parent.y, 0);
       const parentCenterY = parentY + parentSize.height / 2;
@@ -1392,9 +1552,14 @@ export function organizeWorkspaceLayout(
 
     const buildTree = (id: string, depth: number): TreeLayoutNode => {
       const node = activeById.get(id) as CanvasNode;
-      const size = resolveLayoutNodeSize(node, options.nodeSizes, sizeOpts);
-      colMaxWidth.set(depth, Math.max(colMaxWidth.get(depth) ?? 0, size.width));
       const childIds = childrenMap.get(id) ?? [];
+      const isRootNode = node.isRoot || (depth === 0 && childIds.length > 0);
+      const size = resolveLayoutNodeSize(
+        node,
+        options.nodeSizes,
+        isRootNode ? { ...sizeOpts, isRoot: true } : sizeOpts,
+      );
+      colMaxWidth.set(depth, Math.max(colMaxWidth.get(depth) ?? 0, size.width));
       const children = childIds.map((cid) => buildTree(cid, depth + 1));
       const tNode: TreeLayoutNode = {
         id,
@@ -1422,7 +1587,11 @@ export function organizeWorkspaceLayout(
       runningX += (colMaxWidth.get(d) ?? 0) + columnGap;
     }
 
-    // Bottom-up subtree height calculation.
+    // Bottom-up subtree height calculation with slightly wider subtree gap between branched siblings.
+    const subtreeGap = Math.max(siblingGap, Math.min(groupGap, AUTO_LAYOUT_SUBTREE_GAP_PX));
+    const gapBetweenChildren = (prevChild: TreeLayoutNode, nextChild: TreeLayoutNode): number =>
+      prevChild.children.length > 0 || nextChild.children.length > 0 ? subtreeGap : siblingGap;
+
     const computeHeights = (tNode: TreeLayoutNode): number => {
       if (tNode.children.length === 0) {
         tNode.subtreeHeight = tNode.height;
@@ -1434,7 +1603,8 @@ export function organizeWorkspaceLayout(
         if (!child) continue;
         childrenTotal += computeHeights(child);
         if (i > 0) {
-          childrenTotal += siblingGap;
+          const prevChild = tNode.children[i - 1];
+          childrenTotal += prevChild ? gapBetweenChildren(prevChild, child) : siblingGap;
         }
       }
       tNode.subtreeHeight = Math.max(tNode.height, childrenTotal);
@@ -1456,13 +1626,18 @@ export function organizeWorkspaceLayout(
         if (!child) continue;
         childrenTotal += child.subtreeHeight;
         if (i > 0) {
-          childrenTotal += siblingGap;
+          const prevChild = tNode.children[i - 1];
+          childrenTotal += prevChild ? gapBetweenChildren(prevChild, child) : siblingGap;
         }
       }
       let cursorY = spanTop + (tNode.subtreeHeight - childrenTotal) / 2;
-      for (const child of tNode.children) {
+      for (let i = 0; i < tNode.children.length; i += 1) {
+        const child = tNode.children[i];
+        if (!child) continue;
         assignIdealPositions(child, cursorY);
-        cursorY += child.subtreeHeight + siblingGap;
+        const nextChild = tNode.children[i + 1];
+        cursorY +=
+          child.subtreeHeight + (nextChild ? gapBetweenChildren(child, nextChild) : siblingGap);
       }
     };
     const groupSpanTop =

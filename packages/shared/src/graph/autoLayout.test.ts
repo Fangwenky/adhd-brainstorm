@@ -715,38 +715,26 @@ describe("autoLayout — stable-anchor incremental brainstorm layout engine", ()
     });
   });
 
-  describe("[v0.6 Hotfix] estimateNodeSize & relaxAfterNodeResize", () => {
-    it("conservatively upper-bounds note keyPoints, plain markdown body, table rows, and timeline items", () => {
+  describe("[v0.8-M2] pure-title collapsed estimateNodeSize, high-density layout & relaxAfterNodeResize", () => {
+    it("estimates compact collapsed pure-title capsule dimensions regardless of body/keyPoints/table rows, while expanded: true upper-bounds detail cards", () => {
       const baseAiMeta = {
         providerId: "demo-brainstorm",
-        model: "demo-brainstorm-v06",
+        model: "demo-brainstorm-v08",
         status: "completed" as const,
         timestampLabel: "",
         keyPointsSource: "stream" as const,
       };
-      const turn1Note = makeNode("t2", {
+      const shortTitleNote = makeNode("t1", {
         width: 268,
         height: null,
-        title: "目标与核心约束",
-        content: "界定核心成功指标、资源预算与边界条件。",
-        aiMeta: {
-          ...baseAiMeta,
-          keyPoints: ["明确核心验收指标", "识别时间与人力边界"],
-        },
+        title: "工作快照",
+        content: "",
       });
-      const turn2Note = makeNode("t2", {
-        ...turn1Note,
-        aiMeta: {
-          ...baseAiMeta,
-          keyPoints: [
-            "明确核心验收指标",
-            "识别时间与人力边界",
-            "聚焦：细化缓存一致性并补充方案对比表",
-          ],
-        },
-      });
-      const turn5Note = makeNode("t2", {
-        ...turn1Note,
+      const richBodyNote = makeNode("t2", {
+        width: 268,
+        height: null,
+        title: "工作快照",
+        content: "详细正文内容与补充说明。".repeat(20),
         aiMeta: {
           ...baseAiMeta,
           keyPoints: [
@@ -755,48 +743,57 @@ describe("autoLayout — stable-anchor incremental brainstorm layout engine", ()
             "聚焦：细化缓存一致性并补充方案对比表",
             "聚焦：补充灰度回滚与降级策略",
             "聚焦：压测吞吐与延迟基线",
-            "聚焦：明确研发里程碑与验收标准",
           ],
         },
       });
-
-      const s1 = estimateNodeSize(turn1Note);
-      const s2 = estimateNodeSize(turn2Note);
-      const s5 = estimateNodeSize(turn5Note);
-      expect(s1.width).toBe(268);
-      expect(s1.height).toBeGreaterThanOrEqual(140);
-      expect(s2.height).toBeGreaterThanOrEqual(180);
-      expect(s2.height).toBeGreaterThan(s1.height);
-      // Card face caps visible keyPoints to 3 (matching NoteCard MAX_CANVAS_KEY_POINTS = 3)
-      expect(s5.height).toBe(s2.height);
-
-      // Plain note without keyPoints grows when markdown lines are appended
-      const shortPlain = makeNode("plain", {
+      const longTitleNote = makeNode("t3", {
         width: 268,
         height: null,
-        title: "备忘",
-        content: "第一行要点",
+        title: "不可信内容隔离与跨工具调用的权限边界安全约束设计方案",
+        content: "详细正文",
       });
-      const longPlain = makeNode("plain", {
-        ...shortPlain,
-        content: [
-          "- 第一条核心约束说明与边界",
-          "- 第二条性能延迟要求与上限",
-          "- 第三条兼容性与迁移策略",
-          "- 第四条安全审计与权限校验",
-          "- 第五条灰度发布与回滚机制",
-          "- 第六条监控告警与值班响应",
-        ].join("\n"),
+      const rootNote = makeNode("root-1", {
+        width: 268,
+        height: null,
+        isRoot: true,
+        title: "Agent Harness 核心架构设计拆解与演进全景",
+        content: "详细正文",
       });
-      expect(estimateNodeSize(longPlain).height).toBeGreaterThan(
-        estimateNodeSize(shortPlain).height,
-      );
 
-      // Table and timeline cards grow with rows / items
+      const sShort = estimateNodeSize(shortTitleNote);
+      const sRich = estimateNodeSize(richBodyNote);
+      const sLong = estimateNodeSize(longTitleNote);
+      const sRoot = estimateNodeSize(rootNote);
+
+      // Collapsed single-line pure-title nodes: 34-44px tall, 140-230px wide
+      expect(sShort.height).toBeGreaterThanOrEqual(34);
+      expect(sShort.height).toBeLessThanOrEqual(44);
+      expect(sShort.width).toBeGreaterThanOrEqual(140);
+      expect(sShort.width).toBeLessThanOrEqual(230);
+
+      // Adding rich keyPoints/body MUST NOT bloat collapsed height (stays pure-title capsule!)
+      expect(sRich.height).toBe(sShort.height);
+
+      // Long title wraps to 2 lines (54-62px tall) and caps at 230px
+      expect(sLong.width).toBeLessThanOrEqual(230);
+      expect(sLong.height).toBeGreaterThanOrEqual(54);
+      expect(sLong.height).toBeLessThanOrEqual(62);
+
+      // Root node allows up to 300px width and 38-62px height
+      expect(sRoot.width).toBeLessThanOrEqual(300);
+      expect(sRoot.height).toBeGreaterThanOrEqual(38);
+      expect(sRoot.height).toBeLessThanOrEqual(62);
+
+      // Expanded detail card estimation grows with content / keyPoints
+      const expandedRich = estimateNodeSize(richBodyNote, { expanded: true });
+      expect(expandedRich.width).toBe(300);
+      expect(expandedRich.height).toBeGreaterThan(sRich.height + 100);
+
+      // Table and timeline cards collapse to compact title + badge capsules by default
       const tallTable = createTableNode({
         id: "tbl",
         workspaceId: "ws-1",
-        title: "多行方案对比表",
+        title: "方案对比表",
         width: 480,
         height: null,
         table: {
@@ -812,7 +809,11 @@ describe("autoLayout — stable-anchor incremental brainstorm layout engine", ()
           })),
         },
       });
-      expect(estimateNodeSize(tallTable).height).toBeGreaterThan(340);
+      const collapsedTable = estimateNodeSize(tallTable);
+      expect(collapsedTable.height).toBeGreaterThanOrEqual(34);
+      expect(collapsedTable.height).toBeLessThanOrEqual(62);
+      expect(collapsedTable.width).toBeLessThanOrEqual(268);
+      expect(estimateNodeSize(tallTable, { expanded: true }).height).toBeGreaterThan(300);
 
       const tallTimeline = createTimelineTaskNode({
         id: "tl",
@@ -834,70 +835,188 @@ describe("autoLayout — stable-anchor incremental brainstorm layout engine", ()
           ),
         },
       });
-      expect(estimateNodeSize(tallTimeline).height).toBeGreaterThan(300);
+      const collapsedTimeline = estimateNodeSize(tallTimeline);
+      expect(collapsedTimeline.height).toBeGreaterThanOrEqual(34);
+      expect(collapsedTimeline.height).toBeLessThanOrEqual(62);
+      expect(collapsedTimeline.width).toBeLessThanOrEqual(268);
+      expect(estimateNodeSize(tallTimeline, { expanded: true }).height).toBeGreaterThan(260);
     });
 
-    it("pushes single-level and multi-level cascading siblings downward with >= 24px gap even with stale pre-update DOM nodeSizes", () => {
-      const root = makeNode("root", { x: 0, y: 0, width: 268, height: null, isRoot: true });
-      const above = makeNode("above", {
-        x: 336,
-        y: -174,
-        width: 268,
-        height: null,
-        parentId: "root",
-      });
-      // Updated card grew from 150px -> ~240px+ via appended keyPoints, while stale nodeSizes still says 150px!
-      const updated = makeNode("updated", {
-        x: 336,
+    it("lays out a 4-layer 24-node pure-title tree with zero overlap, aligned columns, and 2.5-3x vertical density on 7 branches", () => {
+      // 7-branch compactness check (v0.7 was ~1288px; v0.8 must be <= 450px -> >= 2.8x denser)
+      const root7 = makeNode("r7", {
+        x: 0,
         y: 0,
-        width: 268,
+        height: null,
+        isRoot: true,
+        title: "Agent Harness",
+        createdAt: 1,
+      });
+      const branches7 = Array.from({ length: 7 }, (_, i) =>
+        makeNode(`b7-${i + 1}`, {
+          x: 0,
+          y: 0,
+          height: null,
+          parentId: "r7",
+          title: `0${i + 1} 核心模块`,
+          content: "大量正文内容不应撑开折叠态高度".repeat(12),
+          createdAt: 10 + i,
+        }),
+      );
+      const edges7 = branches7.map((b, i) => makeBranch(`e7-${i}`, "r7", b.id));
+      const org7 = organizeWorkspaceLayout({ nodes: [root7, ...branches7], edges: edges7 });
+      const placed7 = [root7, ...branches7].map((n) => {
+        const p = org7.positions.get(n.id);
+        return p ? { ...n, x: p.x, y: p.y } : n;
+      });
+      assertAllPairsMinGap(placed7, AUTO_LAYOUT_MIN_GAP_PX);
+      const ys7 = placed7.filter((n) => n.id !== "r7").map((n) => n.y);
+      const maxBottom7 = Math.max(
+        ...placed7.filter((n) => n.id !== "r7").map((n) => n.y + estimateNodeSize(n).height),
+      );
+      const span7 = maxBottom7 - Math.min(...ys7);
+      expect(span7).toBeLessThanOrEqual(450);
+
+      // 4-layer 24-node tree: 1 root + 6 L1 + 12 L2 + 5 L3 = 24 nodes
+      const nodes24: CanvasNode[] = [
+        makeNode("l0", {
+          x: 50,
+          y: 50,
+          height: null,
+          isRoot: true,
+          title: "Agent Harness 设计拆解",
+          createdAt: 1,
+        }),
+      ];
+      const edges24: CanvasEdge[] = [];
+      let ts = 10;
+      for (let i = 1; i <= 6; i += 1) {
+        const l1Id = `l1-${i}`;
+        nodes24.push(
+          makeNode(l1Id, {
+            x: 0,
+            y: 0,
+            height: null,
+            parentId: "l0",
+            title: `0${i} 模块阶段`,
+            createdAt: ts++,
+          }),
+        );
+        edges24.push(makeBranch(`e-0-${i}`, "l0", l1Id));
+        for (let j = 1; j <= 2; j += 1) {
+          const l2Id = `l2-${i}-${j}`;
+          nodes24.push(
+            makeNode(l2Id, {
+              x: 0,
+              y: 0,
+              height: null,
+              parentId: l1Id,
+              title: `子议题 ${i}.${j}`,
+              content: "叶子补充说明",
+              createdAt: ts++,
+            }),
+          );
+          edges24.push(makeBranch(`e-1-${i}-${j}`, l1Id, l2Id));
+        }
+      }
+      for (let k = 1; k <= 5; k += 1) {
+        const parentL2 = `l2-${Math.min(6, k)}-1`;
+        const l3Id = `l3-${k}`;
+        nodes24.push(
+          makeNode(l3Id, {
+            x: 0,
+            y: 0,
+            height: null,
+            parentId: parentL2,
+            title: `原子细节 ${k}`,
+            content: "详细机制与实例",
+            createdAt: ts++,
+          }),
+        );
+        edges24.push(makeBranch(`e-2-${k}`, parentL2, l3Id));
+      }
+      expect(nodes24).toHaveLength(24);
+
+      const org24 = organizeWorkspaceLayout({ nodes: nodes24, edges: edges24 });
+      const placed24 = nodes24.map((n) => {
+        const p = org24.positions.get(n.id);
+        return p ? { ...n, x: p.x, y: p.y } : n;
+      });
+      assertAllPairsMinGap(placed24, AUTO_LAYOUT_MIN_GAP_PX);
+
+      // Same-depth columns are strictly left-aligned
+      const l1Xs = new Set(placed24.filter((n) => n.id.startsWith("l1-")).map((n) => n.x));
+      const l2Xs = new Set(placed24.filter((n) => n.id.startsWith("l2-")).map((n) => n.x));
+      const l3Xs = new Set(placed24.filter((n) => n.id.startsWith("l3-")).map((n) => n.x));
+      expect(l1Xs.size).toBe(1);
+      expect(l2Xs.size).toBe(1);
+      expect(l3Xs.size).toBe(1);
+      const l1X = [...l1Xs][0];
+      const l2X = [...l2Xs][0];
+      const l3X = [...l3Xs][0];
+      const rootPlaced = placed24[0];
+      expect(l1X).toBeDefined();
+      expect(l2X).toBeDefined();
+      expect(l3X).toBeDefined();
+      expect(rootPlaced).toBeDefined();
+      if (l1X !== undefined && l2X !== undefined && l3X !== undefined && rootPlaced) {
+        expect(l1X).toBeGreaterThan(rootPlaced.x);
+        expect(l2X).toBeGreaterThan(l1X);
+        expect(l3X).toBeGreaterThan(l2X);
+      }
+
+      // Total tree height fits cleanly in one desktop viewport (~850px)
+      const minY24 = Math.min(...placed24.map((n) => n.y));
+      const maxY24 = Math.max(...placed24.map((n) => n.y + estimateNodeSize(n).height));
+      expect(maxY24 - minY24).toBeLessThan(900);
+    });
+
+    it("pushes single-level and multi-level cascading siblings downward when a title grows from 1 line to 2 lines", () => {
+      const root = makeNode("root", { x: 0, y: 0, height: null, isRoot: true, title: "根节点" });
+      const above = makeNode("above", {
+        x: 240,
+        y: -50,
         height: null,
         parentId: "root",
-        title: "目标与核心约束",
-        aiMeta: {
-          providerId: "demo",
-          model: "demo-brainstorm-v06",
-          status: "completed",
-          timestampLabel: "",
-          keyPoints: [
-            "明确核心验收指标",
-            "识别时间与人力边界",
-            "聚焦：细化缓存一致性并补充方案对比表",
-            "聚焦：补充灰度发布与回滚策略方案",
-          ],
-          keyPointsSource: "stream",
-        },
+        title: "上方节点",
+      });
+      // Updated card title grew from 1 line (36px) -> 2 lines (56px), while stale nodeSizes still says 36px
+      const updated = makeNode("updated", {
+        x: 240,
+        y: 0,
+        height: null,
+        parentId: "root",
+        title: "这是一条会被折行成两行展示的长标题节点测试文本内容",
       });
       const sib1 = makeNode("sib1", {
-        x: 336,
-        y: 174,
-        width: 268,
+        x: 240,
+        y: 36 + AUTO_LAYOUT_MIN_GAP_PX,
         height: null,
         parentId: "root",
+        title: "兄弟节点 1",
       });
       const sib2 = makeNode("sib2", {
-        x: 336,
-        y: 348,
-        width: 268,
+        x: 240,
+        y: (36 + AUTO_LAYOUT_MIN_GAP_PX) * 2,
         height: null,
         parentId: "root",
+        title: "兄弟节点 2",
       });
       const otherCol = makeNode("otherCol", {
-        x: 672,
-        y: 174,
-        width: 268,
+        x: 600,
+        y: 48,
         height: null,
         parentId: "updated",
+        title: "右列子节点",
       });
 
-      // Stale pre-update DOM heights from before update_node reflowed DOM
       const staleNodeSizes = new Map<string, NodeSizeInput>([
-        ["root", { width: 268, height: 150 }],
-        ["above", { width: 268, height: 150 }],
-        ["updated", { width: 268, height: 150 }],
-        ["sib1", { width: 268, height: 150 }],
-        ["sib2", { width: 268, height: 150 }],
-        ["otherCol", { width: 268, height: 150 }],
+        ["root", { width: 140, height: 40 }],
+        ["above", { width: 140, height: 36 }],
+        ["updated", { width: 230, height: 36 }],
+        ["sib1", { width: 140, height: 36 }],
+        ["sib2", { width: 140, height: 36 }],
+        ["otherCol", { width: 140, height: 36 }],
       ]);
 
       const nodes = [root, above, updated, sib1, sib2, otherCol];
@@ -916,12 +1035,18 @@ describe("autoLayout — stable-anchor incremental brainstorm layout engine", ()
 
       // Both sib1 and sib2 cascaded downward cleanly
       expect(delta.movedNodeIds).toEqual(["sib1", "sib2"]);
-      expect(delta.previousPositions.get("sib1")).toEqual({ x: 336, y: 174 });
-      expect(delta.previousPositions.get("sib2")).toEqual({ x: 336, y: 348 });
+      expect(delta.previousPositions.get("sib1")).toEqual({
+        x: 240,
+        y: 36 + AUTO_LAYOUT_MIN_GAP_PX,
+      });
+      expect(delta.previousPositions.get("sib2")).toEqual({
+        x: 240,
+        y: (36 + AUTO_LAYOUT_MIN_GAP_PX) * 2,
+      });
 
       const updatedEstimatedH = estimateNodeSize(updated).height;
       const effectiveSizes = new Map(staleNodeSizes);
-      effectiveSizes.set("updated", { width: 268, height: updatedEstimatedH });
+      effectiveSizes.set("updated", { width: 230, height: updatedEstimatedH });
 
       const afterNodes = nodes.map((n) => {
         const p = delta.positions.get(n.id);
@@ -934,19 +1059,20 @@ describe("autoLayout — stable-anchor incremental brainstorm layout engine", ()
         const prev = delta.previousPositions.get(n.id);
         return prev ? { ...n, x: prev.x, y: prev.y } : n;
       });
-      expect(restored.find((n) => n.id === "sib1")?.y).toBe(174);
-      expect(restored.find((n) => n.id === "sib2")?.y).toBe(348);
+      expect(restored.find((n) => n.id === "sib1")?.y).toBe(36 + AUTO_LAYOUT_MIN_GAP_PX);
+      expect(restored.find((n) => n.id === "sib2")?.y).toBe((36 + AUTO_LAYOUT_MIN_GAP_PX) * 2);
     });
 
     it("keeps pinned and busy nodes strictly stationary (0 displacement) and skips pushed nodes cleanly past pinned obstacles below", () => {
+      const gap = AUTO_LAYOUT_MIN_GAP_PX;
       const updated = makeNode("u", { x: 420, y: 0, width: 340, height: 340 });
       const movable = makeNode("m", { x: 420, y: 224, width: 340, height: 180 });
-      // Pinned obstacle sits where `m` would otherwise land (340 + 24 = 364, spanning [364, 544])
+      // Pinned obstacle sits where `m` would otherwise land
       const pinned = makeNode("p", { x: 420, y: 450, width: 340, height: 180 });
       // Busy node also right below pinned obstacle
-      const busy = makeNode("b", { x: 420, y: 654, width: 340, height: 180 });
+      const busy = makeNode("b", { x: 420, y: 450 + 180 + gap, width: 340, height: 180 });
       // Movable tail right below busy node
-      const tail = makeNode("t", { x: 420, y: 858, width: 340, height: 180 });
+      const tail = makeNode("t", { x: 420, y: 450 + (180 + gap) * 2, width: 340, height: 180 });
 
       const nodes = [updated, movable, pinned, busy, tail];
       const delta = relaxAfterNodeResize({
@@ -961,10 +1087,10 @@ describe("autoLayout — stable-anchor incremental brainstorm layout engine", ()
       expect(delta.positions.has("p")).toBe(false);
       expect(delta.positions.has("b")).toBe(false);
 
-      // `m` skipped past BOTH `p` (450+180+24=654) AND `b` (654+180+24=858), landing at 858,
-      // and cascaded `t` down to 858+180+24 = 1062!
-      expect(delta.positions.get("m")).toEqual({ x: 420, y: 858 });
-      expect(delta.positions.get("t")).toEqual({ x: 420, y: 1062 });
+      const expectedM = 450 + (180 + gap) * 2;
+      const expectedT = expectedM + 180 + gap;
+      expect(delta.positions.get("m")).toEqual({ x: 420, y: expectedM });
+      expect(delta.positions.get("t")).toEqual({ x: 420, y: expectedT });
 
       const afterNodes = nodes.map((n) => {
         const p = delta.positions.get(n.id);
@@ -997,7 +1123,7 @@ describe("autoLayout — stable-anchor incremental brainstorm layout engine", ()
 
       expect(delta.movedNodeIds).toEqual(["s"]);
       const nextS = delta.positions.get("s");
-      expect(nextS).toEqual({ x: 420, y: 344 });
+      expect(nextS).toEqual({ x: 420, y: 320 + AUTO_LAYOUT_MIN_GAP_PX });
       expect(Number.isFinite(nextS?.x)).toBe(true);
       expect(Number.isFinite(nextS?.y)).toBe(true);
       expect(delta.positions.has("bad-nan")).toBe(false);
@@ -1014,8 +1140,8 @@ describe("autoLayout — stable-anchor incremental brainstorm layout engine", ()
     });
   });
 
-  describe("[v0.6.1 R2 P1-5 / P2-6] table calibration & fontScaleFactor-aware estimateNodeSize", () => {
-    it("[P1-5] estimates 4-8 row tables and multi-line column headers conservatively >= real DOM height", () => {
+  describe("[v0.8-M2] expanded table calibration & fontScaleFactor-aware collapsed estimateNodeSize", () => {
+    it("estimates expanded 4-8 row tables and multi-line headers conservatively while keeping collapsed table compact", () => {
       const table4Rows = createTableNode({
         id: "tbl-4",
         workspaceId: "ws-1",
@@ -1064,29 +1190,26 @@ describe("autoLayout — stable-anchor incremental brainstorm layout engine", ()
         },
       });
 
-      const h4 = estimateNodeSize(table4Rows).height;
-      const h8 = estimateNodeSize(table8Rows).height;
-      const hMultiHdr = estimateNodeSize(tableMultiLineHeaders).height;
+      // Collapsed table pills stay compact regardless of row count
+      expect(estimateNodeSize(table4Rows).height).toBeLessThanOrEqual(44);
+      expect(estimateNodeSize(table8Rows).height).toBeLessThanOrEqual(44);
 
-      // 4-row table DOM budget: baseChrome(56) + title(32) + header(36) + 4*row(36) = 268px
-      expect(h4).toBeGreaterThanOrEqual(268);
-      // 8-row table DOM budget: 56 + 32 + 36 + 8*36 = 412px
-      expect(h8).toBeGreaterThanOrEqual(412);
+      // Expanded table estimation still scales conservatively with rows & wrapped headers
+      const h4 = estimateNodeSize(table4Rows, { expanded: true }).height;
+      const h8 = estimateNodeSize(table8Rows, { expanded: true }).height;
+      const hMultiHdr = estimateNodeSize(tableMultiLineHeaders, { expanded: true }).height;
+      expect(h4).toBeGreaterThanOrEqual(260);
+      expect(h8).toBeGreaterThanOrEqual(400);
       expect(h8 - h4).toBeGreaterThanOrEqual(4 * 36);
-      // Multi-line wrapped column headers must expand headerRowH strictly beyond single-line header
       expect(hMultiHdr).toBeGreaterThanOrEqual(h4 + 19);
     });
 
-    it("[P2-6] scales note, table, and timeline heights conservatively when fontScaleFactor > 1", () => {
+    it("scales collapsed note, table, and timeline dimensions proportionally when fontScaleFactor > 1 and keeps layout stable", () => {
       const compactNote = makeNode("compact-note", {
         width: 268,
         height: null,
         title: "高密度精简笔记卡片",
-        content: [
-          "这是一段在 268px 宽度下会随大字号显著换行的中文正文内容。",
-          "需要确保 large 和 xlarge 字体倍率不会低估实际渲染高度。",
-          "同时验证自动整理布局在更大字号下仍保留安全间距。",
-        ].join("\n"),
+        content: "详细正文内容",
       });
       const kpNote = makeNode("kp-note", {
         width: 268,
@@ -1098,11 +1221,7 @@ describe("autoLayout — stable-anchor incremental brainstorm layout engine", ()
           model: "demo",
           status: "completed",
           timestampLabel: "",
-          keyPoints: [
-            "优先保证离线优先读写与本地低延迟响应",
-            "通过局部增量重排避免全局视口抖动",
-            "在超大字号下为卡片留出充足垂直余量",
-          ],
+          keyPoints: ["要点 1", "要点 2", "要点 3"],
           keyPointsSource: "stream",
         },
       });
@@ -1119,7 +1238,7 @@ describe("autoLayout — stable-anchor incremental brainstorm layout engine", ()
           ],
           rows: Array.from({ length: 5 }, (_, i) => ({
             id: `r-${i}`,
-            cells: { c1: `指标 ${i + 1}`, c2: "达标且保留冗余余量" },
+            cells: { c1: `指标 ${i + 1}`, c2: "达标" },
           })),
         },
       });
@@ -1131,11 +1250,11 @@ describe("autoLayout — stable-anchor incremental brainstorm layout engine", ()
         height: null,
         timeline: {
           lane: "字号缩放时间线",
-          description: "记录关键里程碑和上线检查项",
+          description: "记录关键里程碑",
           items: Array.from({ length: 5 }, (_, i) =>
             createTimelineTaskItem({
               id: `it-${i}`,
-              title: `阶段任务与验收检查 ${i + 1}`,
+              title: `阶段任务 ${i + 1}`,
               status: "todo",
               priority: "medium",
               startRatio: i * 0.15,
@@ -1161,7 +1280,7 @@ describe("autoLayout — stable-anchor incremental brainstorm layout engine", ()
         estimateNodeSize(tl, { fontScaleFactor: 1 }).height,
       );
 
-      // organizeWorkspaceLayout propagates fontScaleFactor when resolving node sizes
+      // organizeWorkspaceLayout propagates fontScaleFactor when resolving collapsed node sizes
       const sibA = makeNode("sib-a", {
         x: 0,
         y: 0,
@@ -1206,93 +1325,88 @@ describe("autoLayout — stable-anchor incremental brainstorm layout engine", ()
           noteXLarge + AUTO_LAYOUT_MIN_GAP_PX,
         );
       }
+
+      // Expanded: false layout stability — mutating body content/keyPoints produces identical layout coords
+      const sibCRich = {
+        ...sibC,
+        content: "新增的 500 字详细正文不会改变折叠态纯标题树的布局坐标。".repeat(20),
+      };
+      const organizedRich = organizeWorkspaceLayout({
+        nodes: [sibA, sibB, sibCRich],
+        edges: [makeBranch("e1", "sib-a", "sib-b"), makeBranch("e2", "sib-a", "sib-c")],
+        fontScaleFactor: 1.25,
+      });
+      expect(organizedRich.positions.get("sib-b")).toEqual(posB);
+      expect(organizedRich.positions.get("sib-c")).toEqual(posC);
     });
-  });
 
-  describe("[v0.7-M3] Brainstorm card hidden meta row & conditional >120 char body hint height calibration", () => {
-    it("accounts for conditional '正文 · N 字' height when body exceeds 120 chars and keeps siblings collision-free after update_node", () => {
-      const shortBodyNote = makeNode("bs-cal", {
-        width: 268,
+    it("[v0.8-M2 R2 P1-9] aligns implicit depth-0 root promotion layout width (300px) with rendered width in placeNewBrainstormNode & organizeWorkspaceLayout", () => {
+      // Implicit root: isRoot === false, parentId === null, long title -> renders as root tier (300px max width)
+      const implicitRoot = makeNode("implicit-root", {
+        x: 0,
+        y: 0,
         height: null,
-        title: "01 任务契约",
-        content: "简短说明",
-        aiMeta: {
-          providerId: "p1",
-          model: "MiniMax-M3.1-Flash",
-          status: "completed",
-          timestampLabel: "20:13",
-          keyPoints: [
-            "输入：目标、环境、约束与边界条件",
-            "失败策略：澄清、拒绝、降级与回滚",
-            "验收标准：明确可度量的完成定义",
-          ],
-          keyPointsSource: "stream",
-        },
+        isRoot: false,
+        parentId: null,
+        title: "一个足够长的隐式根节点标题用于验证三百像素宽度与子节点无横向重叠",
+        createdAt: 1,
       });
-      const longBodyNote = makeNode("bs-cal", {
-        ...shortBodyNote,
-        content: "任务契约是 Agent 与使用者之间明确目标边界、权限约束与失败降级策略的协议。".repeat(
-          6,
-        ),
+      const rootRenderedSize = estimateNodeSize(implicitRoot, { expanded: false, isRoot: true });
+      const leafSize = estimateNodeSize(implicitRoot, { expanded: false, isRoot: false });
+      expect(rootRenderedSize.width).toBe(300);
+      expect(leafSize.width).toBe(230);
+
+      // Even if stale nodeSizes cached the pre-promotion 230px leaf width, resolveLayoutNodeSize({ isRoot: true }) upgrades to 300px
+      const staleLeafSizes = new Map<string, NodeSizeInput>([
+        ["implicit-root", { width: 230, height: 36 }],
+      ]);
+      const resolvedRoot = resolveLayoutNodeSize(implicitRoot, staleLeafSizes, { isRoot: true });
+      expect(resolvedRoot.width).toBe(300);
+
+      // 1. placeNewBrainstormNode with implicit depth-0 root parent -> child placed at x >= 0 + 300 + 60 = 360
+      const placedChild = placeNewBrainstormNode({
+        parentId: implicitRoot.id,
+        newNodeKind: "note",
+        nodes: [implicitRoot],
+        edges: [],
+        nodeSizes: staleLeafSizes,
       });
-      const manualPromptNote = makeNode("manual-cal", {
-        ...shortBodyNote,
-        prompt: "什么是任务契约？",
-      });
+      expect(placedChild.x).toBeGreaterThanOrEqual(
+        implicitRoot.x + rootRenderedSize.width + AUTO_LAYOUT_COLUMN_GAP_PX,
+      );
 
-      const hShort = estimateNodeSize(shortBodyNote).height;
-      const hLong = estimateNodeSize(longBodyNote).height;
-      const hManual = estimateNodeSize(manualPromptNote).height;
-
-      // Body > 120 chars adds ~22px for static '正文 · N 字' footer without over-padding short cards
-      expect(hLong).toBeGreaterThan(hShort);
-      expect(hLong - hShort).toBeGreaterThanOrEqual(20);
-      expect(hLong - hShort).toBeLessThanOrEqual(28);
-      // Manual Ask AI card (keeps top model·time meta row) estimates taller than Brainstorm card (hides face meta)
-      expect(hManual).toBeGreaterThan(hShort);
-
-      // Queued Brainstorm card retains top status/meta row and does not reserve completed body hint height
-      const queuedNote = makeNode("bs-queued", {
-        ...shortBodyNote,
-        aiMeta: {
-          providerId: "p1",
-          model: "MiniMax-M3.1-Flash",
-          status: "queued",
-          timestampLabel: "20:13",
-          keyPoints: [
-            "输入：目标、环境、约束与边界条件",
-            "失败策略：澄清、拒绝、降级与回滚",
-            "验收标准：明确可度量的完成定义",
-          ],
-          keyPointsSource: "stream",
-        },
-      });
-      expect(estimateNodeSize(queuedNote).height).toBeGreaterThan(hShort);
-
-      // Reflow after update_node adds long body pushes sibling down cleanly with >= 24px clearance
-      const sib = makeNode("bs-sib", {
-        x: 336,
-        y: hShort + AUTO_LAYOUT_MIN_GAP_PX,
-        width: 268,
+      // 2. organizeWorkspaceLayout with implicit depth-0 root + 2 children -> column 1 starts at x >= 360
+      const child1 = makeNode("c1", {
+        x: 200,
+        y: 0,
         height: null,
-        parentId: "root",
-        title: "02 上下文装配",
-        content: "短内容",
+        parentId: implicitRoot.id,
+        title: "子分支 1",
+        createdAt: 2,
       });
-      const root = makeNode("root", { x: 0, y: 0, width: 268, height: null, isRoot: true });
-      const updatedAtPos = { ...longBodyNote, x: 336, y: 0, parentId: "root" };
-      const delta = relaxAfterNodeResize({
-        updatedNodeIds: [updatedAtPos.id],
-        nodes: [root, updatedAtPos, sib],
-        edges: [makeBranch("e-r-1", "root", updatedAtPos.id), makeBranch("e-r-2", "root", sib.id)],
-        nodeSizes: new Map([
-          [updatedAtPos.id, { width: 268, height: hShort }],
-          [sib.id, { width: 268, height: 140 }],
-        ]),
+      const child2 = makeNode("c2", {
+        x: 200,
+        y: 60,
+        height: null,
+        parentId: implicitRoot.id,
+        title: "子分支 2",
+        createdAt: 3,
       });
-      expect(delta.movedNodeIds).toContain("bs-sib");
-      const nextSibY = delta.positions.get("bs-sib")?.y ?? 0;
-      expect(nextSibY).toBeGreaterThanOrEqual(hLong + AUTO_LAYOUT_MIN_GAP_PX);
+      const organized = organizeWorkspaceLayout({
+        nodes: [implicitRoot, child1, child2],
+        edges: [makeBranch("e1", implicitRoot.id, "c1"), makeBranch("e2", implicitRoot.id, "c2")],
+        nodeSizes: staleLeafSizes,
+      });
+      const pos1 = organized.positions.get("c1");
+      const pos2 = organized.positions.get("c2");
+      expect(pos1).toBeDefined();
+      expect(pos2).toBeDefined();
+      if (pos1 && pos2) {
+        expect(pos1.x).toBeGreaterThanOrEqual(
+          implicitRoot.x + rootRenderedSize.width + AUTO_LAYOUT_COLUMN_GAP_PX,
+        );
+        expect(pos2.x).toBe(pos1.x);
+      }
     });
   });
 });

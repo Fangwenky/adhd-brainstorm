@@ -271,6 +271,7 @@ describe("v0.2 Acceptance Hotfix: Sidebar Grid Overflow + Blank AI Card Default 
       <TableCard
         node={chineseTableNode}
         selected={false}
+        expanded={true}
         editing={false}
         dragging={false}
         onSelect={vi.fn()}
@@ -283,7 +284,7 @@ describe("v0.2 Acceptance Hotfix: Sidebar Grid Overflow + Blank AI Card Default 
     );
 
     const renderedArticle = document.querySelector<HTMLElement>('[data-node-id="tbl-3col-cn"]');
-    expect(renderedArticle?.style.width).toBe("480px");
+    expect(Number.parseFloat(renderedArticle?.style.width ?? "0")).toBeGreaterThanOrEqual(460);
     const cellDisplays = Array.from(
       document.querySelectorAll<HTMLElement>(".table-card__cell-display"),
     ).map((el) => el.textContent?.replace(/\u200b/g, ""));
@@ -339,21 +340,25 @@ describe("v0.2 Acceptance Hotfix: Sidebar Grid Overflow + Blank AI Card Default 
       return el as HTMLElement;
     });
     const spawnedWidth = Number.parseFloat(spawnedTable.style.width);
-    expect(spawnedWidth).toBeGreaterThanOrEqual(480);
+    expect(spawnedWidth).toBeGreaterThanOrEqual(460);
     expect(spawnedWidth).toBeLessThanOrEqual(CARD_WIDTH_BOUNDS.max);
 
     // Exit blank table editing (2-stage Escape)
     fireEvent.keyDown(document.activeElement ?? window, { key: "Escape" });
     fireEvent.keyDown(window, { key: "Escape" });
 
-    // Click the narrow 340px note -> open UnifiedRightPanel -> Settings tab -> convert to table -> width relaxes to 480px!
+    // Click the note -> click "在侧栏打开" -> Settings tab -> convert to table -> expanded table relaxes to >= 460px!
     const noteEl = await waitFor(() => {
       const el = document.querySelector<HTMLElement>('[data-node-id="note-convert-to-table"]');
       expect(el).toBeTruthy();
       return el as HTMLElement;
     });
-    expect(noteEl.style.width).toBe("340px");
     fireEvent.click(noteEl);
+    fireEvent.click(
+      noteEl.querySelector<HTMLButtonElement>(
+        '[data-open-in-sidebar-btn="note-convert-to-table"]',
+      ) as HTMLButtonElement,
+    );
 
     const panel = await waitFor(() => {
       const el = document.querySelector<HTMLElement>('[data-unified-panel="true"]');
@@ -370,7 +375,7 @@ describe("v0.2 Acceptance Hotfix: Sidebar Grid Overflow + Blank AI Card Default 
       );
       expect(convertedEl).toBeTruthy();
       const convertedWidth = Number.parseFloat(convertedEl?.style.width ?? "0");
-      expect(convertedWidth).toBeGreaterThanOrEqual(480);
+      expect(convertedWidth).toBeGreaterThanOrEqual(460);
       expect(convertedWidth).toBeLessThanOrEqual(CARD_WIDTH_BOUNDS.max);
     });
   });

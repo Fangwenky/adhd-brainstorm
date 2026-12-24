@@ -344,7 +344,8 @@ describe("demoBrainstormEngine — zero-key multi-turn pipeline integration", ()
     }
     const sibTurn1Y = turn1Active.coordsById.get(sibBelow.id)?.y;
     expect(sibTurn1Y).toBeDefined();
-    expect(sibBelow.y).toBeGreaterThan(sibTurn1Y ?? Number.POSITIVE_INFINITY);
+    // v0.8-M2 pure-title invariant: appending keyPoints/body across turns keeps collapsed height stable (0px drift!)
+    expect(sibBelow.y).toBe(sibTurn1Y);
 
     // Undo Turn 5 -> Turn 4 -> Turn 3 -> Turn 2: verifies exact restoration to Turn 1 coordinates & keyPoints
     for (let undoStep = 4; undoStep >= 1; undoStep -= 1) {

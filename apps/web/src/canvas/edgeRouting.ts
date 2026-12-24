@@ -39,6 +39,11 @@ export interface RouteEdgeInput {
   readonly targetId: string;
   /** Optional screen-space Y coordinate of a `sourceSelection` anchor on the source card. */
   readonly sourceAnchorScreenY?: number;
+  /**
+   * When true (v0.8-M2 tree branch edges), pins left/right edge endpoints strictly to the vertical
+   * midline (`rect.y + rect.h / 2`) of each collapsed title capsule.
+   */
+  readonly anchorAtVerticalMidline?: boolean;
 }
 
 export interface RoutedEdge {
@@ -190,11 +195,15 @@ export function sideAnchor(
   targetY: number,
   marginPx = 8,
   overrideY?: number,
+  centerOnHorizontalSide = false,
 ): AnchorPoint {
   const m = rect.r + marginPx;
   if (side === "l" || side === "r") {
     const x = side === "l" ? rect.x : rect.x + rect.w;
     const nx = side === "l" ? -1 : 1;
+    if (centerOnHorizontalSide && overrideY === undefined) {
+      return { x, y: rect.y + rect.h / 2, nx, ny: 0 };
+    }
     const lo = rect.y + m;
     const hi = rect.y + rect.h - m;
     const desiredY = overrideY !== undefined ? overrideY : targetY;
@@ -473,7 +482,7 @@ function buildRoutingSignature(options: RouteBatchOptions): string {
   }
   sig += "#E|";
   for (const e of edges) {
-    sig += `${e.id}:${e.sourceId}->${e.targetId}:${e.sourceAnchorScreenY !== undefined ? quantizePx(e.sourceAnchorScreenY) : ""};`;
+    sig += `${e.id}:${e.sourceId}->${e.targetId}:${e.sourceAnchorScreenY !== undefined ? quantizePx(e.sourceAnchorScreenY) : ""}:${e.anchorAtVerticalMidline ? 1 : 0};`;
   }
   return sig;
 }
@@ -599,12 +608,26 @@ function routeEdgesBatchUncached(
     const hasExtraObstacles = extraObstacles !== undefined && extraObstacles.length > 0;
     const baseOthers = allSideCards.filter((c) => c.id !== raSide.id && c.id !== rbSide.id);
     const others = hasExtraObstacles ? [...baseOthers, ...extraObstacles] : baseOthers;
-    const candidateSidesA: readonly CardSide[] = hasExtraObstacles ? ALL_CARD_SIDES : sa;
-    const candidateSidesB: readonly CardSide[] = hasExtraObstacles ? ALL_CARD_SIDES : sb;
+    // v0.8-M2 P1-7: Lock compact multi-branch tree edges to horizontal S-curve midline ports
+    // (right -> left when child is in a right column, left -> right when in a left column),
+    // even when |dy| > |dx| on tall multi-branch trees.
+    let candidateSidesA: readonly CardSide[];
+    let candidateSidesB: readonly CardSide[];
+    if (edge.anchorAtVerticalMidline && rbSide.x >= raSide.x + raSide.w - 4) {
+      candidateSidesA = ["r"];
+      candidateSidesB = ["l"];
+    } else if (edge.anchorAtVerticalMidline && raSide.x >= rbSide.x + rbSide.w - 4) {
+      candidateSidesA = ["l"];
+      candidateSidesB = ["r"];
+    } else {
+      candidateSidesA = hasExtraObstacles ? ALL_CARD_SIDES : sa;
+      candidateSidesB = hasExtraObstacles ? ALL_CARD_SIDES : sb;
+    }
 
     const buildCandidate = (s1: CardSide, s2: CardSide) => {
       const useSourceOverride =
         edge.sourceAnchorScreenY !== undefined && (s1 === "l" || s1 === "r");
+      const centerH = Boolean(edge.anchorAtVerticalMidline);
       const a = sideAnchor(
         raSide,
         s1,
@@ -612,8 +635,9 @@ function routeEdgesBatchUncached(
         cbSide[1],
         cornerMarginPx,
         useSourceOverride ? edge.sourceAnchorScreenY : undefined,
+        centerH,
       );
-      const b = sideAnchor(rbSide, s2, caSide[0], caSide[1], cornerMarginPx);
+      const b = sideAnchor(rbSide, s2, caSide[0], caSide[1], cornerMarginPx, undefined, centerH);
       const curve = buildPerpendicularBezier(a, b);
       const { cost, polyline } = evaluateCandidateCost(
         a,
@@ -651,7 +675,12 @@ function routeEdgesBatchUncached(
       preserveSidesHysteresis ||
       (draggingCardId !== null &&
         (draggingCardId === edge.sourceId || draggingCardId === edge.targetId));
-    if (prev && applyHysteresis) {
+    if (
+      prev &&
+      applyHysteresis &&
+      candidateSidesA.includes(prev[0]) &&
+      candidateSidesB.includes(prev[1])
+    ) {
       const prevCandidate = buildCandidate(prev[0], prev[1]);
       if (prevCandidate.cost <= best.cost * 1.2) {
         chosen = prevCandidate;
@@ -667,6 +696,7 @@ function routeEdgesBatchUncached(
       const useSourceOverride =
         edge.sourceAnchorScreenY !== undefined &&
         (chosen.sides[0] === "l" || chosen.sides[0] === "r");
+      const centerH = Boolean(edge.anchorAtVerticalMidline);
       const aRender = sideAnchor(
         raRender,
         chosen.sides[0],
@@ -674,6 +704,7 @@ function routeEdgesBatchUncached(
         cbRender[1],
         cornerMarginPx,
         useSourceOverride ? edge.sourceAnchorScreenY : undefined,
+        centerH,
       );
       const bRender = sideAnchor(
         rbRender,
@@ -681,6 +712,8 @@ function routeEdgesBatchUncached(
         caRender[0],
         caRender[1],
         cornerMarginPx,
+        undefined,
+        centerH,
       );
       finalCurve = buildPerpendicularBezier(aRender, bRender);
     }

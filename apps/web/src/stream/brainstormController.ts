@@ -1997,24 +1997,53 @@ export class BrainstormController {
         let nextNodes = step.state.nodes.map(cloneNode);
         const nextEdges = step.state.edges.map((e) => ({ ...e }));
 
+        const activeParentIds = new Set<string>();
+        const activeChildIds = new Set<string>();
+        for (const node of nextNodes) {
+          if (node.deletedAt !== null) {
+            continue;
+          }
+          if (node.parentId !== null && node.parentId !== node.id) {
+            activeParentIds.add(node.parentId);
+            activeChildIds.add(node.id);
+          }
+        }
+        for (const edge of nextEdges) {
+          if (
+            edge.deletedAt === null &&
+            edge.kind === "branch" &&
+            edge.sourceNodeId !== edge.targetNodeId
+          ) {
+            activeParentIds.add(edge.sourceNodeId);
+            activeChildIds.add(edge.targetNodeId);
+          }
+        }
+        const isImplicitOrExplicitRoot = (node: CanvasNode): boolean =>
+          node.isRoot ||
+          (node.parentId === null && activeParentIds.has(node.id) && !activeChildIds.has(node.id));
+
         const fontScaleFactor = this.getFontScaleFactor?.();
         const estimateOpts = fontScaleFactor !== undefined ? { fontScaleFactor } : undefined;
         const rawNodeSizes = this.getNodeSizes?.(targetWorkspaceId);
         let nodeSizes: ReadonlyMap<string, NodeSizeInput> | undefined = rawNodeSizes;
-        if (updatedInThisTurn.size > 0 || createdInThisTurn.size > 0) {
+        if (updatedInThisTurn.size > 0 || createdInThisTurn.size > 0 || activeParentIds.size > 0) {
           const mergedSizes = new Map<string, NodeSizeInput>(rawNodeSizes ?? []);
           for (const node of nextNodes) {
             if (node.deletedAt !== null) {
               continue;
             }
-            if (updatedInThisTurn.has(node.id) || createdInThisTurn.has(node.id)) {
+            const promotedRoot = isImplicitOrExplicitRoot(node);
+            if (updatedInThisTurn.has(node.id) || createdInThisTurn.has(node.id) || promotedRoot) {
               const existingSize = mergedSizes.get(node.id);
               const baseHeight =
                 existingSize?.height ??
                 (node.height !== null && Number.isFinite(node.height) && node.height > 0
                   ? node.height
                   : 0);
-              const estimated = estimateNodeSize(node, estimateOpts);
+              const estimated = estimateNodeSize(node, {
+                ...estimateOpts,
+                ...(promotedRoot ? { isRoot: true } : {}),
+              });
               mergedSizes.set(node.id, {
                 width: existingSize
                   ? Math.max(existingSize.width, estimated.width)
@@ -2044,12 +2073,15 @@ export class BrainstormController {
           const createdIdx = nextNodes.findIndex((n) => n.id === createdId);
           const createdNode = createdIdx >= 0 ? nextNodes[createdIdx] : undefined;
           if (createdNode) {
-            const createdEstimate = estimateNodeSize(createdNode, estimateOpts);
+            const createdEstimate = estimateNodeSize(createdNode, {
+              ...estimateOpts,
+              expanded: false,
+            });
             const placed = placeNewBrainstormNode({
               parentId: createdNode.parentId,
               newNodeKind: createdNode.kind,
               newNodeSize: {
-                width: createdNode.width,
+                width: createdEstimate.width,
                 height: createdNode.height !== null ? createdNode.height : createdEstimate.height,
               },
               nodes: preOpNodes,

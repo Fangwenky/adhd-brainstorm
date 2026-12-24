@@ -890,9 +890,13 @@ describe("v0.5-M2 Mobile < 768px Full Responsive UI & Desktop Regression Suite",
     expect(document.querySelector(".hud--crumb")).not.toBeNull();
     expect(document.querySelector('[data-mobile-topbar="true"]')).toBeNull();
 
-    // Clicking a card opens desktop UnifiedRightPanel (NOT .is-mobile-sheet)
+    // Clicking a card float-expands on canvas; clicking "在侧栏打开" opens desktop UnifiedRightPanel (NOT .is-mobile-sheet)
     const cardA = document.querySelector<HTMLElement>('.card[data-node-id="A"]') as HTMLElement;
     fireEvent.click(cardA);
+    expect(cardA.getAttribute("data-expanded")).toBe("true");
+    fireEvent.click(
+      cardA.querySelector<HTMLButtonElement>('[data-open-in-sidebar-btn="A"]') as HTMLButtonElement,
+    );
     const panel = document.querySelector<HTMLElement>('[data-unified-panel="true"]') as HTMLElement;
     expect(panel).not.toBeNull();
     expect(panel.classList.contains("is-mobile-sheet")).toBe(false);

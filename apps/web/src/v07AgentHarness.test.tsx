@@ -26,6 +26,7 @@ import { UnifiedRightPanel, type UnifiedRightPanelProps } from "./components/Uni
 import { createDemoDataset } from "./data/demoDataset.js";
 import { seedDemoDatasetIntoStorage } from "./persistence/spatialPersistence.js";
 import type { BrainstormController } from "./stream/brainstormController.js";
+import { openCardInSidebar } from "./test/panelHelpers.js";
 
 function createOfflineFetch(): typeof fetch {
   return vi.fn(async () => {
@@ -1032,8 +1033,8 @@ describe("ADHD-Brainstorm v0.7-M3 Agent Harness UI & Knowledge Cards", () => {
   it("[5] enforces card knowledge hierarchy (hides Brainstorm face meta, caps face keyPoints to 3, shows static '正文 · N 字' only when > 120 chars with keyPoints, preserves manual Ask AI meta, and jumps from Detail '第 N 轮生成' back to highlighted chat turn)", () => {
     const noop = vi.fn();
 
-    // 1. Brainstorm-generated card with 5 keyPoints & 150-char body:
-    //    no [data-note-meta], max 3 keyPoints on face, static '正文 · 150 字' shown
+    // 1. v0.8-M2: Collapsed pure-title NoteCard shows title + 4px detail dot (zero face meta/body hint);
+    //    expanded floating NoteCard shows up to 5 keyPoints + body preview inside .card__expanded-body
     const longBody = "任务契约定义输入边界与验收标准。".repeat(10); // 160 chars
     const brainstormLongCard = createNoteNode({
       id: "bs-long",
@@ -1045,14 +1046,15 @@ describe("ADHD-Brainstorm v0.7-M3 Agent Harness UI & Knowledge Cards", () => {
         model: "MiniMax-M3.1-Flash",
         status: "completed",
         timestampLabel: "20:13",
-        keyPoints: ["要点 1", "要点 2", "要点 3", "要点 4", "要点 5"],
+        keyPoints: ["要点 1", "要点 2", "要点 3", "要点 4", "要点 5", "要点 6"],
         keyPointsSource: "stream",
       },
     });
-    const rLong = render(
+    const rCollapsed = render(
       <NoteCard
         node={brainstormLongCard}
         selected={false}
+        expanded={false}
         dragging={false}
         onSelect={noop}
         onHoverChange={noop}
@@ -1062,24 +1064,16 @@ describe("ADHD-Brainstorm v0.7-M3 Agent Harness UI & Knowledge Cards", () => {
         onRegisterElement={noop}
       />,
     );
-    expect(rLong.container.querySelector("[data-note-meta]")).toBeNull();
-    expect(rLong.container.querySelectorAll('[data-note-keypoints="true"] li')).toHaveLength(3);
-    const bodyHint = rLong.container.querySelector('[data-note-body-hint="true"]');
-    expect(bodyHint).not.toBeNull();
-    expect(bodyHint?.tagName).toBe("DIV");
-    expect(bodyHint?.textContent).toBe(`正文 · ${longBody.length} 字`);
+    expect(rCollapsed.container.querySelector("[data-note-meta]")).toBeNull();
+    expect(rCollapsed.container.querySelector('[data-node-has-detail-dot="true"]')).not.toBeNull();
+    expect(rCollapsed.container.querySelector('[data-note-body-hint="true"]')).toBeNull();
+    rCollapsed.unmount();
 
-    // 2. Brainstorm card with <= 120 chars body: NO '正文 · N 字'
-    const shortBody = "短正文".repeat(20); // 60 chars
-    const brainstormShortCard = createNoteNode({
-      ...brainstormLongCard,
-      id: "bs-short",
-      content: shortBody,
-    });
-    const rShort = render(
+    const rExpanded = render(
       <NoteCard
-        node={brainstormShortCard}
+        node={brainstormLongCard}
         selected={false}
+        expanded={true}
         dragging={false}
         onSelect={noop}
         onHoverChange={noop}
@@ -1089,19 +1083,22 @@ describe("ADHD-Brainstorm v0.7-M3 Agent Harness UI & Knowledge Cards", () => {
         onRegisterElement={noop}
       />,
     );
-    expect(rShort.container.querySelector('[data-note-body-hint="true"]')).toBeNull();
+    expect(rExpanded.container.querySelectorAll('[data-note-keypoints="true"] li')).toHaveLength(5);
+    expect(rExpanded.container.querySelector('[data-note-expanded-preview="true"]')).not.toBeNull();
+    rExpanded.unmount();
 
-    // 3. Plain handwritten card with NO keyPoints and long body: preserves browse preview, NO '正文 · N 字'
-    const plainCard = createNoteNode({
-      id: "plain-long",
+    // 2. Empty handwritten card: NO detail dot
+    const emptyPlainCard = createNoteNode({
+      id: "plain-empty",
       workspaceId: "ws-v07",
-      title: "手写长笔记",
-      content: longBody,
+      title: "手写空白标题",
+      content: "",
     });
     const rPlain = render(
       <NoteCard
-        node={plainCard}
+        node={emptyPlainCard}
         selected={false}
+        expanded={false}
         dragging={false}
         onSelect={noop}
         onHoverChange={noop}
@@ -1111,41 +1108,8 @@ describe("ADHD-Brainstorm v0.7-M3 Agent Harness UI & Knowledge Cards", () => {
         onRegisterElement={noop}
       />,
     );
-    expect(rPlain.container.querySelector('[data-note-browse="true"]')).not.toBeNull();
-    expect(rPlain.container.querySelector('[data-note-body-hint="true"]')).toBeNull();
-
-    // 4. Manual "Ask AI" card (has prompt): still displays [data-note-meta]
-    const manualAiCard = createNoteNode({
-      id: "manual-ai",
-      workspaceId: "ws-v07",
-      title: "手动问 AI 卡片",
-      prompt: "帮我总结这段内容",
-      content: longBody,
-      aiMeta: {
-        providerId: "p1",
-        model: "claude-sonnet",
-        status: "completed",
-        timestampLabel: "14:02",
-        keyPoints: ["要点 A", "要点 B"],
-        keyPointsSource: "stream",
-      },
-    });
-    const rManual = render(
-      <NoteCard
-        node={manualAiCard}
-        selected={false}
-        dragging={false}
-        onSelect={noop}
-        onHoverChange={noop}
-        onFocusChange={noop}
-        onDragStart={noop}
-        onUpdateNote={noop}
-        onRegisterElement={noop}
-      />,
-    );
-    expect(rManual.container.querySelector("[data-note-meta]")?.textContent).toContain(
-      "claude-sonnet · 14:02",
-    );
+    expect(rPlain.container.querySelector('[data-node-has-detail-dot="true"]')).toBeNull();
+    rPlain.unmount();
 
     // 5. Right panel Detail tab displays "MiniMax-M3.1-Flash · 20:13 · 第 3 轮生成" & clicking jumps back to chat
     const onJumpToChatMessage = vi.fn();
@@ -1372,8 +1336,7 @@ describe("ADHD-Brainstorm v0.7-M3 Agent Harness UI & Knowledge Cards", () => {
   it("[R2 P1-1] preserves manual Ask AI face meta even when provenance exists, keeps Brainstorm inline-edited title meta hidden, and skips undone / update_node-only turns in provenance", async () => {
     const noop = vi.fn();
 
-    // 1. Brainstorm card that was later manually "Ask AI" / "Re-answer" (prompt + timestampLabel both non-empty)
-    //    MUST keep displaying [data-note-meta] even if isBrainstormGenerated={true}
+    // 1. v0.8-M2 pure-title card hides face meta row cleanly even when re-answered; provenance lives in Detail tab
     const reansweredCard = createNoteNode({
       id: "bs-reanswered",
       workspaceId: "ws-v07",
@@ -1394,6 +1357,7 @@ describe("ADHD-Brainstorm v0.7-M3 Agent Harness UI & Knowledge Cards", () => {
         node={reansweredCard}
         isBrainstormGenerated={true}
         selected={false}
+        expanded={false}
         dragging={false}
         onSelect={noop}
         onHoverChange={noop}
@@ -1403,9 +1367,10 @@ describe("ADHD-Brainstorm v0.7-M3 Agent Harness UI & Knowledge Cards", () => {
         onRegisterElement={noop}
       />,
     );
-    expect(rReanswered.container.querySelector("[data-note-meta]")?.textContent).toContain(
-      "claude-sonnet · 18:45",
+    expect(rReanswered.container.querySelector('[data-node-title="true"]')?.textContent).toBe(
+      "重新问过 AI 的卡",
     );
+    expect(rReanswered.container.querySelector('[data-node-has-detail-dot="true"]')).not.toBeNull();
 
     // 2. Brainstorm card whose title was inline-edited (prompt set, timestampLabel still empty) keeps face meta hidden
     const inlineRenamedBrainstormCard = createNoteNode({
@@ -1504,17 +1469,17 @@ describe("ADHD-Brainstorm v0.7-M3 Agent Harness UI & Knowledge Cards", () => {
       expect(el).toBeTruthy();
       return el as HTMLElement;
     });
-    // Manual Ask AI card A keeps its face meta row ("claude-sonnet · 14:02") despite being in Turn 2's affectedNodeIds
-    expect(cardA.querySelector("[data-note-meta]")?.textContent).toContain("claude-sonnet · 14:02");
-
-    // Clicking card A opens Detail tab WITHOUT "第 N 轮生成" provenance link
-    fireEvent.click(cardA);
+    // Opening card A in sidebar Detail tab shows model meta WITHOUT "第 N 轮生成" provenance link
+    openCardInSidebar(cardA);
     await waitFor(() => {
       expect(document.querySelector('[data-panel-meta-row="true"]')).toBeTruthy();
     });
+    expect(document.querySelector('[data-panel-meta-row="true"]')?.textContent).toContain(
+      "claude-sonnet",
+    );
     expect(document.querySelector("[data-jump-to-chat-turn]")).toBeNull();
 
-    // Clicking card B (from undone Turn 1) ALSO has NO "第 N 轮生成" provenance link
+    // Clicking card B (from undone Turn 1) syncs Detail tab and ALSO has NO "第 N 轮生成" provenance link
     const cardB = document.querySelector<HTMLElement>('[data-node-id="B"]') as HTMLElement;
     fireEvent.click(cardB);
     await waitFor(() => {
@@ -1647,7 +1612,7 @@ describe("ADHD-Brainstorm v0.7-M3 Agent Harness UI & Knowledge Cards", () => {
       expect(el).toBeTruthy();
       return el as HTMLElement;
     });
-    fireEvent.click(cardB);
+    openCardInSidebar(cardB);
 
     const provBtn = await waitFor(() => {
       const btn = document.querySelector<HTMLButtonElement>('[data-jump-to-chat-turn="1"]');
@@ -2336,7 +2301,7 @@ describe("ADHD-Brainstorm v0.7-M3 Agent Harness UI & Knowledge Cards", () => {
       expect(el).toBeTruthy();
       return el as HTMLElement;
     });
-    fireEvent.click(cardB);
+    openCardInSidebar(cardB);
 
     const cardModeBtn = await waitFor(() => {
       const btn = document.querySelector<HTMLButtonElement>('[data-panel-mode-btn="card"]');

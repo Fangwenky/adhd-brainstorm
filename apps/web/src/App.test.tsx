@@ -10,6 +10,7 @@ import { createCamera } from "./canvas/camera.js";
 import { LOCAL_TRIAL_STORAGE_KEY } from "./components/AuthGateModal.js";
 import { findReadingCardId } from "./components/SpatialApp.js";
 import { UnifiedRightPanel } from "./components/UnifiedRightPanel.js";
+import { expandCardOnCanvas, openCardInSidebar } from "./test/panelHelpers.js";
 
 function mockBrowserSelection(targetNode: Node, text: string) {
   const range = {
@@ -110,7 +111,7 @@ describe("Phase 0 Spatial Prototype UI behaviors", () => {
 
     const cardA = document.querySelector<HTMLElement>('[data-node-id="A"]');
     expect(cardA).toBeTruthy();
-    fireEvent.click(cardA as HTMLElement);
+    openCardInSidebar(cardA as HTMLElement);
 
     const cardBody = document.querySelector('[data-card-body-id="A"]');
     expect(cardBody).toBeTruthy();
@@ -146,11 +147,11 @@ describe("Phase 0 Spatial Prototype UI behaviors", () => {
       (el) => !cardIdsBefore.has(el.dataset.nodeId ?? ""),
     ) as HTMLElement;
     expect(spawnedChildCard).toBeTruthy();
-    fireEvent.click(spawnedChildCard);
+    openCardInSidebar(spawnedChildCard);
     expect(screen.getByText(/↳ “启动阈值”/)).toBeTruthy();
 
     // Re-select card A in panel to test "另开问题" and "转待办"
-    fireEvent.click(document.querySelector<HTMLElement>('[data-node-id="A"]') as HTMLElement);
+    openCardInSidebar(document.querySelector<HTMLElement>('[data-node-id="A"]') as HTMLElement);
     const bodyForNew = document
       .querySelector('[data-card-body-id="A"]')
       ?.querySelector("p") as Node;
@@ -165,7 +166,7 @@ describe("Phase 0 Spatial Prototype UI behaviors", () => {
     expect(document.querySelectorAll("[data-node-id]").length).toBe(cardsAfterBranch.length + 1);
 
     // Re-select card A in panel for "转待办"
-    fireEvent.click(document.querySelector<HTMLElement>('[data-node-id="A"]') as HTMLElement);
+    openCardInSidebar(document.querySelector<HTMLElement>('[data-node-id="A"]') as HTMLElement);
     const bodyForTodo = document
       .querySelector('[data-card-body-id="A"]')
       ?.querySelector("p") as Node;
@@ -177,6 +178,7 @@ describe("Phase 0 Spatial Prototype UI behaviors", () => {
       vi.advanceTimersByTime(140);
     });
     fireEvent.click(screen.getByRole("button", { name: /转待办/ }));
+    expandCardOnCanvas(document.querySelector<HTMLElement>('[data-node-id="E"]') as HTMLElement);
     expect(screen.getByText("基线多巴胺信号")).toBeTruthy();
   });
 
@@ -193,7 +195,7 @@ describe("Phase 0 Spatial Prototype UI behaviors", () => {
 
     const cardA = document.querySelector('[data-node-id="A"]') as HTMLElement;
     expect(cardA).toBeTruthy();
-    fireEvent.click(cardA);
+    openCardInSidebar(cardA);
 
     // Spawn first follow-up from UnifiedRightPanel bottom composer
     const composer1 = screen.getByLabelText("追问输入框") as HTMLTextAreaElement;
@@ -201,34 +203,41 @@ describe("Phase 0 Spatial Prototype UI behaviors", () => {
     fireEvent.click(document.querySelector('[data-followup-send-btn="true"]') as HTMLButtonElement);
 
     // Re-select card A and spawn second concurrent follow-up
-    fireEvent.click(document.querySelector('[data-node-id="A"]') as HTMLElement);
+    openCardInSidebar(document.querySelector('[data-node-id="A"]') as HTMLElement);
     const composer2 = screen.getByLabelText("追问输入框") as HTMLTextAreaElement;
     fireEvent.change(composer2, { target: { value: "并行问题乙：环境如何降噪？" } });
     fireEvent.click(document.querySelector('[data-followup-send-btn="true"]') as HTMLButtonElement);
 
     // Both new branches should immediately be mounted in streaming state
-    const streamingCards = document.querySelectorAll(".card.is-streaming");
+    const streamingCards = Array.from(document.querySelectorAll<HTMLElement>(".card.is-streaming"));
     expect(streamingCards.length).toBeGreaterThanOrEqual(2);
+    const streamingIds = streamingCards.map((el) => el.dataset.nodeId ?? "");
 
     // Advance mock stream ticks and verify both concurrent branches accumulate generated text
     act(() => {
       vi.advanceTimersByTime(800);
     });
 
-    const allCards = Array.from(document.querySelectorAll<HTMLElement>("[data-node-id]")).map(
-      (el) => el.textContent ?? "",
-    );
-    expect(allCards.some((text) => text.includes("并行问题甲") && text.includes("并行思路"))).toBe(
-      true,
-    );
-    expect(allCards.some((text) => text.includes("并行问题乙") && text.includes("并行思路"))).toBe(
-      true,
-    );
+    const expandedTexts: string[] = [];
+    for (const id of streamingIds) {
+      const el = document.querySelector<HTMLElement>(`[data-node-id="${id}"]`);
+      if (el) {
+        expandCardOnCanvas(el);
+        expandedTexts.push(el.textContent ?? "");
+      }
+    }
+    expect(
+      expandedTexts.some((text) => text.includes("并行问题甲") && text.includes("并行思路")),
+    ).toBe(true);
+    expect(
+      expandedTexts.some((text) => text.includes("并行问题乙") && text.includes("并行思路")),
+    ).toBe(true);
   });
 
   it("toggles timeline task checkboxes and creates new free notes interactively", () => {
     render(<App initialWorkspaceId="ws-hub-0" />);
 
+    expandCardOnCanvas(document.querySelector<HTMLElement>('[data-node-id="E"]') as HTMLElement);
     const todoCheckbox = screen.getByRole("checkbox", { name: /设计番茄钟对照实验/ });
     expect(todoCheckbox.getAttribute("aria-checked")).toBe("false");
 
@@ -325,7 +334,7 @@ describe("Phase 0 Spatial Prototype UI behaviors", () => {
     render(<App initialWorkspaceId="ws-hub-0" />);
     const cardA = document.querySelector<HTMLElement>('[data-node-id="A"]');
     expect(cardA).toBeTruthy();
-    fireEvent.click(cardA as HTMLElement);
+    openCardInSidebar(cardA as HTMLElement);
     const cardBody = document.querySelector('[data-card-body-id="A"]');
     const paragraph = cardBody?.querySelector("p") as Node;
     const wsLayer = document.querySelector(".workspace-layer") as HTMLDivElement;
@@ -360,16 +369,19 @@ describe("Phase 0 Spatial Prototype UI behaviors", () => {
     render(<App initialWorkspaceId="ws-hub-0" />);
     expect(document.querySelector('[data-view-mode="workspace"]')).toBeTruthy();
 
-    // 1. Click card A to open UnifiedRightPanel, focus follow-up textarea and press Escape -> blurs input without leaving workspace
+    // 1. Open card A in UnifiedRightPanel, focus follow-up textarea and press Escape -> blurs input without leaving workspace
     const cardA = document.querySelector('[data-node-id="A"]') as HTMLElement;
-    fireEvent.click(cardA);
+    openCardInSidebar(cardA);
     const composerTextarea = screen.getByLabelText("追问输入框") as HTMLTextAreaElement;
     composerTextarea.focus();
     fireEvent.keyDown(composerTextarea, { key: "Escape" });
     expect(document.querySelector('[data-view-mode="workspace"]')).toBeTruthy();
 
-    // Close panel via Escape -> still in workspace
+    // Escape collapses expanded floating card and closes panel -> still in workspace
     fireEvent.keyDown(window, { key: "Escape" });
+    if (document.querySelector('[data-unified-panel="true"]')) {
+      fireEvent.keyDown(window, { key: "Escape" });
+    }
     expect(document.querySelector('[data-unified-panel="true"]')).toBeNull();
     expect(document.querySelector('[data-view-mode="workspace"]')).toBeTruthy();
 
@@ -568,9 +580,9 @@ describe("Phase 0 Spatial Prototype UI behaviors", () => {
       .spyOn(HTMLElement.prototype, "offsetHeight", "get")
       .mockImplementation(function (this: HTMLElement) {
         const kind = this.dataset?.nodeKind;
-        if (kind === "ai_branch") return 290;
-        if (kind === "note") return 200;
-        if (kind === "timeline_task") return 240;
+        if (kind === "ai_branch") return 42;
+        if (kind === "note") return 40;
+        if (kind === "timeline_task") return 40;
         return 24;
       });
 
@@ -603,7 +615,7 @@ describe("Phase 0 Spatial Prototype UI behaviors", () => {
 
       const cardA = document.querySelector<HTMLElement>('[data-node-id="A"]');
       expect(cardA).toBeTruthy();
-      fireEvent.click(cardA as HTMLElement);
+      openCardInSidebar(cardA as HTMLElement);
       const cardBody = document.querySelector('[data-card-body-id="A"]');
       const paragraph = cardBody?.querySelector("p") as Node;
       expect(paragraph).toBeTruthy();
@@ -622,7 +634,7 @@ describe("Phase 0 Spatial Prototype UI behaviors", () => {
       });
 
       // Re-open card A in panel for "另开问题"
-      fireEvent.click(document.querySelector<HTMLElement>('[data-node-id="A"]') as HTMLElement);
+      openCardInSidebar(document.querySelector<HTMLElement>('[data-node-id="A"]') as HTMLElement);
       const paragraph2 = document
         .querySelector('[data-card-body-id="A"]')
         ?.querySelector("p") as Node;

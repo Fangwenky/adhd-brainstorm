@@ -29,6 +29,7 @@ import { resolveMarkdownSelectionRange } from "./markdown/safeMarkdown.js";
 import { LOCAL_PREFERENCES_STORAGE_KEY } from "./persistence/localPreferences.js";
 import type { CloudAuthStatus } from "./sync/authClient.js";
 import type { SyncEngineSnapshot } from "./sync/syncEngine.js";
+import { openCardInSidebar } from "./test/panelHelpers.js";
 
 function createOfflineFetch(): typeof fetch {
   return vi.fn(async () => {
@@ -508,9 +509,9 @@ describe("ADHD-Brainstorm PR #18 Round 2 Regressions (4 P0 + 12 P1 + 7 P2)", () 
       expect(reloadedD?.textContent).toContain("退出画布后应立即刷新");
     });
 
-    // Scenario B: Select & edit NoteCard D -> delete currently edited node D via UnifiedRightPanel Settings tab (handleDeleteNode)
+    // Scenario B: Open NoteCard D in UnifiedRightPanel & edit -> delete currently edited node D via UnifiedRightPanel Settings tab (handleDeleteNode)
     const cardD2 = document.querySelector<HTMLElement>('[data-node-id="D"]') as HTMLElement;
-    fireEvent.click(cardD2);
+    openCardInSidebar(cardD2);
     fireEvent.doubleClick(cardD2);
     expect(cardD2.getAttribute("data-editing")).toBe("true");
 
@@ -878,6 +879,7 @@ describe("ADHD-Brainstorm PR #18 Round 2 Regressions (4 P0 + 12 P1 + 7 P2)", () 
       <TableCard
         node={baseTable}
         selected={true}
+        expanded={true}
         editing={false}
         dragging={false}
         onSelect={vi.fn()}
@@ -902,9 +904,12 @@ describe("ADHD-Brainstorm PR #18 Round 2 Regressions (4 P0 + 12 P1 + 7 P2)", () 
       content: "前缀 多巴胺 正文尾部",
     });
 
+    const titlePrefix = `# ${noteWithSameKeyword.title}\n\n`;
     const { container } = render(
-      <NoteCard
-        node={noteWithSameKeyword}
+      <SafeMarkdown
+        content={`${titlePrefix}${noteWithSameKeyword.content}`}
+        firstLineAsTitle={true}
+        contentOffset={titlePrefix.length}
         anchors={[
           {
             targetNodeId: "branch-1",
@@ -914,15 +919,6 @@ describe("ADHD-Brainstorm PR #18 Round 2 Regressions (4 P0 + 12 P1 + 7 P2)", () 
             anchorIndex: 1,
           },
         ]}
-        selected={false}
-        editing={false}
-        dragging={false}
-        onSelect={vi.fn()}
-        onHoverChange={vi.fn()}
-        onFocusChange={vi.fn()}
-        onDragStart={vi.fn()}
-        onUpdateNote={vi.fn()}
-        onRegisterElement={vi.fn()}
       />,
     );
 
@@ -1034,11 +1030,14 @@ describe("ADHD-Brainstorm PR #18 Round 2 Regressions (4 P0 + 12 P1 + 7 P2)", () 
     expect(syncHud.classList.contains("is-reading-open")).toBe(false);
 
     const cardD = document.querySelector<HTMLElement>('[data-node-id="D"]') as HTMLElement;
-    fireEvent.click(cardD);
+    openCardInSidebar(cardD);
     expect(syncHud.classList.contains("is-reading-open")).toBe(true);
 
-    // Close UnifiedRightPanel via Escape -> .hud--sync returns to normal right edge
+    // Close UnifiedRightPanel (and collapse floating card) via Escape -> .hud--sync returns to normal right edge
     fireEvent.keyDown(window, { key: "Escape" });
+    if (document.querySelector('[data-unified-panel="true"]')) {
+      fireEvent.keyDown(window, { key: "Escape" });
+    }
     expect(syncHud.classList.contains("is-reading-open")).toBe(false);
 
     // Open AuthGateModal in dialog mode while in workspace -> Escape closes ONLY dialog and does NOT exit workspace!

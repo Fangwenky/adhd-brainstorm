@@ -77,6 +77,7 @@ function makePanelProps(
 
 import { computeInitialWorkspaceCamera } from "./components/SpatialApp.js";
 import { canvasNodeToSyncInput } from "./persistence/spatialPersistence.js";
+import { expandCardOnCanvas, openCardInSidebar } from "./test/panelHelpers.js";
 
 function createOfflineFetch(): typeof fetch {
   return vi.fn(async () => {
@@ -160,8 +161,8 @@ describe("ADHD-Brainstorm v0.3.2 — Ghost-Free LOD, ReadingPanel, 4-Step Font S
     expect(worldEl.dataset.lod).toBe("full");
     expect(worldEl.style.getPropertyValue("--near")).toBe("");
 
-    // Zoom out below standard zDown (~0.594) via pinch wheel -> switches cleanly to mid
-    for (let i = 0; i < 12; i += 1) {
+    // Zoom out into mid LOD (0.45..0.70) via pinch wheel -> switches cleanly to mid
+    for (let i = 0; i < 3; i += 1) {
       fireEvent.wheel(wsLayer, {
         deltaY: 16,
         ctrlKey: true,
@@ -198,8 +199,8 @@ describe("ADHD-Brainstorm v0.3.2 — Ghost-Free LOD, ReadingPanel, 4-Step Font S
     const cardB = document.querySelector<HTMLElement>('[data-node-id="B"]') as HTMLElement;
     expect(cardA && cardB).toBeTruthy();
 
-    // 1. Single-click card A -> 0ms opens UnifiedRightPanel on Detail tab; canvas face has zero obsolete buttons
-    fireEvent.click(cardA);
+    // 1. Open card A in UnifiedRightPanel on Detail tab; canvas face has zero obsolete buttons
+    openCardInSidebar(cardA);
 
     const panel = await waitFor(
       () => document.querySelector<HTMLElement>('[data-unified-panel="true"]') as HTMLElement,
@@ -217,7 +218,7 @@ describe("ADHD-Brainstorm v0.3.2 — Ghost-Free LOD, ReadingPanel, 4-Step Font S
       expect(panel.getAttribute("data-panel-node-id")).toBe("B");
     });
 
-    // 3. 2-step Escape: if active text selection is inside UnifiedRightPanel, 1st Esc clears selection ONLY, 2nd Esc closes panel (NEVER exits workspace!)
+    // 3. Step-by-step Escape: if active text selection is inside UnifiedRightPanel, 1st Esc clears selection ONLY, subsequent Esc collapses card / closes panel (NEVER exits workspace!)
     const readingBody = panel.querySelector<HTMLElement>(".unified-panel__body") as HTMLElement;
     const sel = mockBrowserSelection(readingBody, "时序差分");
     fireEvent.keyDown(window, { key: "Escape" });
@@ -226,6 +227,9 @@ describe("ADHD-Brainstorm v0.3.2 — Ghost-Free LOD, ReadingPanel, 4-Step Font S
     expect(document.querySelector('[data-view-mode="workspace"]')).toBeTruthy();
 
     fireEvent.keyDown(window, { key: "Escape" });
+    if (document.querySelector('[data-unified-panel="true"]')) {
+      fireEvent.keyDown(window, { key: "Escape" });
+    }
     await waitFor(() => {
       expect(document.querySelector('[data-unified-panel="true"]')).toBeNull();
     });
@@ -234,6 +238,8 @@ describe("ADHD-Brainstorm v0.3.2 — Ghost-Free LOD, ReadingPanel, 4-Step Font S
     // 4. Space shortcut toggles UnifiedRightPanel for currently selected card
     fireEvent.pointerDown(cardA);
     fireEvent.pointerUp(cardA);
+    fireEvent.keyDown(window, { key: " " });
+    fireEvent.keyUp(window, { key: " " });
     await waitFor(() => {
       expect(
         document
@@ -289,7 +295,7 @@ describe("ADHD-Brainstorm v0.3.2 — Ghost-Free LOD, ReadingPanel, 4-Step Font S
       ".workspace-layer .world-container",
     ) as HTMLElement;
 
-    fireEvent.click(cardA);
+    openCardInSidebar(cardA);
 
     const panel = await waitFor(
       () => document.querySelector<HTMLElement>('[data-unified-panel="true"]') as HTMLElement,
@@ -423,29 +429,29 @@ describe("ADHD-Brainstorm v0.3.2 — Ghost-Free LOD, ReadingPanel, 4-Step Font S
     ) as HTMLElement;
     const tlEl = document.querySelector<HTMLElement>('[data-node-id="cap-tl"]') as HTMLElement;
 
-    // 1. Long Note shows bottom fade with NO "继续阅读" button, and clicking card opens UnifiedRightPanel
+    // 1. Long Note shows NO "继续阅读" button, and opening in UnifiedRightPanel shows full content
     expect(noteEl.textContent).not.toContain("继续阅读");
-    fireEvent.click(noteEl);
+    openCardInSidebar(noteEl);
     await waitFor(() => {
       const panel = document.querySelector<HTMLElement>('[data-unified-panel="true"]');
       expect(panel?.getAttribute("data-panel-node-id")).toBe("cap-note");
       expect(panel?.textContent).toContain("第 18 段详细记录内容");
     });
 
-    // 2. Table (>8 rows) renders only 8 rows on canvas -> clicking opens UnifiedRightPanel with all 10 rows
+    // 2. Table (>8 rows) expands on canvas with 8 rows capped -> UnifiedRightPanel shows all 10 rows
+    expandCardOnCanvas(tableEl);
     expect(tableEl.querySelectorAll("tbody tr")).toHaveLength(8);
     expect(tableEl.textContent).not.toContain("继续阅读");
-    fireEvent.click(tableEl);
     await waitFor(() => {
       const panel = document.querySelector<HTMLElement>('[data-unified-panel="true"]');
       expect(panel?.getAttribute("data-panel-node-id")).toBe("cap-table");
       expect(panel?.querySelectorAll("tbody tr")).toHaveLength(10);
     });
 
-    // 3. Timeline (>8 items) renders only 8 items on canvas -> clicking opens UnifiedRightPanel with all 10 items
+    // 3. Timeline (>8 items) expands on canvas with 8 items capped -> UnifiedRightPanel shows all 10 items
+    expandCardOnCanvas(tlEl);
     expect(tlEl.querySelectorAll(".timeline__row-group")).toHaveLength(8);
     expect(tlEl.textContent).not.toContain("继续阅读");
-    fireEvent.click(tlEl);
     await waitFor(() => {
       const panel = document.querySelector<HTMLElement>('[data-unified-panel="true"]');
       expect(panel?.getAttribute("data-panel-node-id")).toBe("cap-tl");

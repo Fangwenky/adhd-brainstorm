@@ -19,6 +19,7 @@ import {
   seedDemoDatasetIntoStorage,
   workspaceToSyncInput,
 } from "./persistence/spatialPersistence.js";
+import { openCardInSidebar } from "./test/panelHelpers.js";
 
 function createOfflineFetch(): typeof fetch {
   return vi.fn(
@@ -229,7 +230,7 @@ describe("ADHD-Brainstorm PR #24 (v0.4-M2) Round 3 — Surgical P1 & P2 Regressi
     });
 
     // Open D in UnifiedRightPanel, enter detailEditing="user", focus textarea, then click "问 AI"
-    fireEvent.click(cardD);
+    openCardInSidebar(cardD);
     const panel = await waitFor(
       () => document.querySelector<HTMLElement>('[data-unified-panel="true"]') as HTMLElement,
     );
@@ -464,7 +465,7 @@ describe("ADHD-Brainstorm PR #24 (v0.4-M2) Round 3 — Surgical P1 & P2 Regressi
     });
 
     // 1. Open parent-reanswer -> edit prompt -> click "重新回答"
-    fireEvent.click(cardParentReanswer);
+    openCardInSidebar(cardParentReanswer);
     const panel = await waitFor(() => {
       const el = document.querySelector<HTMLElement>('[data-unified-panel="true"]');
       expect(el?.getAttribute("data-panel-node-id")).toBe("parent-reanswer");
@@ -627,7 +628,7 @@ describe("ADHD-Brainstorm PR #24 (v0.4-M2) Round 3 — Surgical P1 & P2 Regressi
     const cardD = await waitFor(
       () => document.querySelector<HTMLElement>('[data-node-id="D"]') as HTMLElement,
     );
-    fireEvent.click(cardD);
+    openCardInSidebar(cardD);
     const panel = await waitFor(
       () => document.querySelector<HTMLElement>('[data-unified-panel="true"]') as HTMLElement,
     );
@@ -747,7 +748,7 @@ describe("ADHD-Brainstorm PR #24 (v0.4-M2) Round 3 — Surgical P1 & P2 Regressi
         el.getAttribute("data-node-id"),
       ),
     );
-    fireEvent.click(cardD);
+    openCardInSidebar(cardD);
     const panel = await waitFor(() => {
       const el = document.querySelector<HTMLElement>('[data-unified-panel="true"]');
       expect(el).toBeTruthy();

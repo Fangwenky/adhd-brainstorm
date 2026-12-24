@@ -51,9 +51,30 @@
   --card-fade-h: 48px;
   --lod-fade-out: 90ms;
   --lod-fade-in: 140ms;
-  --lod-hys: 0.06;
+  --lod-hys: 0.05;
+  --lod-title: 0.7;
+  --lod-skeleton: 0.45;
+  --expand-min-zoom: 0.6;
   --lod-min-px: 9.5;
   --default-ws-zoom-min: 0.92;
+
+  /* v0.8-M2 pure-title node geometry, floating expand & tree layout tokens */
+  --node-root-h: 40px;
+  --node-branch-h: 32px;
+  --node-leaf-h: 30px;
+  --node-max-w: 230px;
+  --node-root-max-w: 300px;
+  --node-radius: 8px;
+  --node-root-radius: 10px;
+  --node-dot: 4px;
+  --tree-col-gap: 60px;
+  --tree-sib-gap: 12px;
+  --tree-group-gap: 24px;
+  --expand-w: 300px;
+  --expand-structured-w: 460px;
+  --expand-in: 180ms;
+  --expand-out: 140ms;
+  --dblclick-ms: 300;
 
   /* v0.4 / v0.8-M1 unified panel, resize handle & glyph tokens */
   --panel-w: clamp(340px, 26vw, 400px);
@@ -234,4 +255,10 @@
   --scrim: rgba(var(--ink-rgb), 0.24);
   --scrollbar-thumb: var(--line-4);
   --scrollbar-thumb-hover: var(--line-5);
+
+  /* v0.8-M2 semantic inverted root node tokens (zero hardcoded colors outside themes/) */
+  --node-root-bg: var(--ink-1);
+  --node-root-fg: var(--on-ink);
+  --node-root-dot: rgba(var(--on-ink-rgb), 0.58);
+  --node-root-badge-bg: rgba(var(--on-ink-rgb), 0.16);
 }
