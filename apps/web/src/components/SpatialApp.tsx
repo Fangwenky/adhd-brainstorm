@@ -18705,14 +18705,15 @@ export function SpatialApp({
       const cardTitle = sourceNode ? getNodeDisplayTitle(sourceNode) : "该节点";
       openRightPanelForChat();
 
+      const expandPrompt = `@${cardTitle} 请把这个节点拆解成 3–5 个清晰的子节点，直接用子节点延展细节，不要把要点或长段落堆在这个父节点卡片里`;
+
       // Respect Brainstorm streaming concurrency guard: prefill draft if busy, otherwise dispatch cleanly
       if (brainstormControllerRef.current?.isStreaming(wsId)) {
-        const prefill = `@${cardTitle} 把这个节点继续展开成子节点`;
         setChatDraftByWorkspace((prev) => {
           const existing = (prev[wsId] ?? "").trim();
           return {
             ...prev,
-            [wsId]: existing.length > 0 ? `${existing}\n${prefill}` : prefill,
+            [wsId]: existing.length > 0 ? `${existing}\n${expandPrompt}` : expandPrompt,
           };
         });
         setChatReferencedIdsByWorkspace((prev) => {
@@ -18721,7 +18722,7 @@ export function SpatialApp({
         });
         return;
       }
-      handleSendBrainstormMessage(`@${cardTitle} 把这个节点继续展开成子节点`, [nodeId]);
+      handleSendBrainstormMessage(expandPrompt, [nodeId]);
     },
     [handleSendBrainstormMessage, openRightPanelForChat],
   );

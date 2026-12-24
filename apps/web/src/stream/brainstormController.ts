@@ -2,6 +2,7 @@ import {
   type AdapterKind,
   type AdapterRuntimeContext,
   type ApplySingleOpResult,
+  analyzeBulletHoardingInStep,
   type BrainstormAppliedSummary,
   type BrainstormHistoryTurn,
   type BrainstormIntentKind,
@@ -49,6 +50,7 @@ import {
   redoBrainstormTurn,
   relaxAfterNodeResize,
   remapBrainstormTurnUndoEntry,
+  type StepAppliedMutationRecord,
   type StepObservationCreatedNode,
   type StepObservationTarget,
   type StreamErrorCode,
@@ -1917,6 +1919,8 @@ export class BrainstormController {
       let activeStepDeletedEdges = 0;
       let activeStepCreatedNodeIds: string[] = [];
       let activeStepSkippedEntries: GraphOpSkippedEntry[] = [];
+      let activeStepMutations: StepAppliedMutationRecord[] = [];
+      let createdCrossLinksInTurn = 0;
 
       const applyParsedOp = (op: GraphOp): void => {
         if (active.discarded) {
@@ -1967,6 +1971,38 @@ export class BrainstormController {
         activeStepCreatedEdges += step.createdEdgeIds.length;
         activeStepDeletedNodes += step.deletedNodeIds.length;
         activeStepDeletedEdges += step.deletedEdgeIds.length;
+        if (op.op === "create_node") {
+          for (const nid of step.createdNodeIds) {
+            const createdNode = step.state.nodes.find((n) => n.id === nid);
+            activeStepMutations.push({
+              op: "create_node",
+              nodeId: nid,
+              parentId: createdNode?.parentId ?? null,
+              ...(op.keyPoints !== undefined ? { keyPoints: op.keyPoints } : {}),
+              ...(op.content !== undefined ? { content: op.content } : {}),
+            });
+          }
+          // Deduplicated create_node merges into an existing node (counts as update_node mutation)
+          if (step.createdNodeIds.length === 0) {
+            for (const nid of step.updatedNodeIds) {
+              activeStepMutations.push({
+                op: "update_node",
+                nodeId: nid,
+                ...(op.keyPoints !== undefined ? { keyPoints: op.keyPoints } : {}),
+                ...(op.content !== undefined ? { content: op.content } : {}),
+              });
+            }
+          }
+        } else if (op.op === "update_node") {
+          for (const nid of step.updatedNodeIds) {
+            activeStepMutations.push({
+              op: "update_node",
+              nodeId: nid,
+              ...(op.keyPoints !== undefined ? { keyPoints: op.keyPoints } : {}),
+              ...(op.content !== undefined ? { content: op.content } : {}),
+            });
+          }
+        }
         for (const nid of step.createdNodeIds) {
           activeStepCreatedNodeIds.push(nid);
           createdInThisTurn.add(nid);
@@ -1985,6 +2021,10 @@ export class BrainstormController {
         }
         for (const eid of step.createdEdgeIds) {
           active.protectedIds.add(eid);
+          const createdEdge = step.state.edges.find((e) => e.id === eid);
+          if (createdEdge?.kind === "cross_link") {
+            createdCrossLinksInTurn += 1;
+          }
         }
         for (const eid of step.deletedEdgeIds) {
           active.protectedIds.add(eid);
@@ -2337,6 +2377,7 @@ export class BrainstormController {
       let errorMessage: string | undefined;
       let anyTruncated = false;
       let anyIntentDriftDetected = false;
+      let lastStepBulletHoardingUnresolved = false;
       let latestNonEmptyRawChatText = "";
       const completedStepSummaries: BrainstormStepSummary[] = [];
 
@@ -2421,6 +2462,7 @@ export class BrainstormController {
             activeStepDeletedEdges = 0;
             activeStepCreatedNodeIds = [];
             activeStepSkippedEntries = [];
+            activeStepMutations = [];
 
             if (controller.signal.aborted || active.discarded) {
               terminalStatus = "aborted";
@@ -2431,6 +2473,20 @@ export class BrainstormController {
 
             syncCurrentStateFromLiveGraph();
             refreshLiveBusyIds();
+
+            const preStepChildCountByParent = computeDirectChildCountByNodeId(
+              currentState.nodes,
+              currentState.edges,
+            );
+            const preStepHubNodeIds = new Set<string>();
+            for (const node of currentState.nodes) {
+              if (
+                node.deletedAt === null &&
+                (node.isRoot || (preStepChildCountByParent.get(node.id) ?? 0) > 0)
+              ) {
+                preStepHubNodeIds.add(node.id);
+              }
+            }
 
             const activeNodeByIdBeforeStep = new Map(
               currentState.nodes.filter((n) => n.deletedAt === null).map((n) => [n.id, n]),
@@ -2764,6 +2820,25 @@ export class BrainstormController {
               anyTruncated = true;
             }
 
+            // Sync with live graph before evaluating post-step drift & remaining targets
+            syncCurrentStateFromLiveGraph();
+            const postStepAliasSnap = serializeWorkspaceGraphForAi(
+              currentState.nodes,
+              currentState.edges,
+              {
+                referencedNodeIds,
+                selectedNodeId: input.selectedNodeId ?? null,
+              },
+            );
+            const bulletHoardingNodes = analyzeBulletHoardingInStep({
+              mutations: activeStepMutations,
+              postStepNodes: currentState.nodes,
+              postStepEdges: currentState.edges,
+              preStepHubNodeIds,
+              expansionTargetNodeIds: currentBatchTargetIds,
+              realIdToAlias: postStepAliasSnap.realIdToAlias,
+            });
+
             const stepOutcome: HarnessStepOutcome = {
               createdNodes: activeStepCreatedNodes,
               updatedNodes: activeStepUpdatedNodes,
@@ -2772,12 +2847,17 @@ export class BrainstormController {
               deletedEdges: activeStepDeletedEdges,
               skippedOps: activeStepSkippedEntries.length,
               finishReason: resolvedStepFinishReason,
+              ...(bulletHoardingNodes.length > 0 ? { bulletHoardingNodes } : {}),
             };
 
-            const driftResult = detectIntentDrift(intent, stepOutcome);
+            const driftResult = detectIntentDrift(intent, stepOutcome, {
+              userPrompt: trimmedUserMessage,
+            });
             if (driftResult.drifted) {
               anyIntentDriftDetected = true;
             }
+            lastStepBulletHoardingUnresolved =
+              driftResult.drifted && driftResult.kind === "bullet_hoarding";
 
             // Record busy-skipped targets & per-target attempt counts to avoid stuck-target loops
             for (const skipped of activeStepSkippedEntries) {
@@ -2822,7 +2902,8 @@ export class BrainstormController {
               summary: stepSummary,
             });
 
-            // Sync with live graph before observing post-step remaining targets
+            // Re-sync live graph AFTER step_completed listeners so concurrent user edits/deletions
+            // triggered on step completion are visible to remaining-target & convergence checks.
             syncCurrentStateFromLiveGraph();
             let newlyEnrichedNodeCount = 0;
             for (const node of currentState.nodes) {
@@ -2991,7 +3072,11 @@ export class BrainstormController {
               const targetsStr = nextBatchObsTargets
                 .map((t) => `${t.alias}(${t.title})`)
                 .join(", ");
-              directive = `纠偏指令：上一步仅执行了 update_node 而未创建新子节点！本步必须使用 create_node 并指定 parentId 为 [${targetsStr}] 各创建 2-3 个包含 keyPoints 和 80-180 字 content 的子节点，禁止仅用 update_node 敷衍。`;
+              if (driftResult.kind === "bullet_hoarding") {
+                directive = `温和纠偏（BULLET_HOARDING_DRIFT）：检测到 [${targetsStr}] 卡片内囤积了多条要点或分点列表；请本步使用 create_node 并指定 parentId 将这些可拆解细节外化为独立子节点，保持父节点纯标题简洁（keyPoints 留空），父子 branch 边不填 label。`;
+              } else {
+                directive = `纠偏指令：上一步仅执行了 update_node 而未创建新子节点！本步必须使用 create_node 并指定 parentId 为 [${targetsStr}] 各创建 2-4 个简洁清晰的子节点（父节点保持纯标题不堆 keyPoints/长正文，branch 边不填 label，仅关键叶子按需写精炼说明），禁止仅用 update_node 敷衍。`;
+              }
             } else if (decision.action === "continue_step" && decision.reason === "truncated") {
               const targetsStr = nextBatchObsTargets
                 .map((t) => `${t.alias}(${t.title})`)
@@ -3170,10 +3255,22 @@ export class BrainstormController {
         ...(completedStepSummaries.length > 0 ? { stepSummaries: completedStepSummaries } : {}),
       };
 
+      const postTurnLeafSet = new Set(postTurnSnapshot.leafNodeIds);
+      let enrichedLeafNodesCount = 0;
+      for (const nid of updatedInThisTurn) {
+        const node = postActiveById.get(nid);
+        if (node && postTurnLeafSet.has(nid) && node.content.trim().length > 0) {
+          enrichedLeafNodesCount += 1;
+        }
+      }
+
       const factSummary = buildHonestTurnFactSummary(summaryBaseForHonesty, {
         intent,
         status: terminalStatus,
         stopReason: finalStopReason,
+        ...(createdCrossLinksInTurn > 0 ? { createdCrossLinks: createdCrossLinksInTurn } : {}),
+        ...(enrichedLeafNodesCount > 0 ? { enrichedLeafNodes: enrichedLeafNodesCount } : {}),
+        ...(lastStepBulletHoardingUnresolved ? { bulletHoardingUnresolved: true } : {}),
         ...(errorMessage !== undefined ? { errorMessage } : {}),
       });
 

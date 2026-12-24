@@ -2684,7 +2684,7 @@ describe("BrainstormController — concurrency, isolation, persistence & atomic 
     expect(res7.summary.createdNodes).toBe(21);
     expect(res7.summary.createdEdges).toBe(24); // 21 branch + 3 cross_link
     expect(res7.summary.remainingTargets).toBeUndefined();
-    expect(res7.summary.factSummary).toBe("完成：新增 21 个节点、24 条连线。");
+    expect(res7.summary.factSummary).toBe("完成：新增 21 个节点、24 条连线（含 3 条跨分支关联）。");
     expect(syncPushSpy).toHaveBeenCalledTimes(1);
 
     // Every single one of the 7 modules now has 3 children!
@@ -3977,5 +3977,403 @@ describe("BrainstormController — concurrency, isolation, persistence & atomic 
     expect(parsedClamped.stepSummaries?.[0]?.targetNodeIds).toBeUndefined();
     expect(parsedClamped.suggestedNextActions).toHaveLength(1);
     expect(parsedClamped.suggestedNextActions?.[0]?.targetNodeIds).toBeUndefined();
+  });
+
+  it("[v0.8-M3 D3] detects BULLET_HOARDING_DRIFT on HUB update_node & batch create_node, self-heals into child nodes, spares enrich_content, and terminates stubborn loops cleanly via stall guard (maxSteps=Infinity)", async () => {
+    const storage = new MemoryStorage();
+    let tick = 1_100_000;
+    let seq = 0;
+
+    // Helper: seed a 3-level workspace where mod-1 is already a [HUB] with 1 child
+    const seedHubWorkspace = (wsId: string): WorkspaceGraphData => {
+      const root = createNoteNode({
+        id: `${wsId}-root`,
+        workspaceId: wsId,
+        title: "Agent Harness 架构",
+        content: "",
+        isRoot: true,
+        x: 0,
+        y: 0,
+        createdAt: 1_000,
+        updatedAt: 1_000,
+      });
+      const hub1 = createNoteNode({
+        id: `${wsId}-hub-1`,
+        workspaceId: wsId,
+        parentId: root.id,
+        title: "01 | 执行循环",
+        content: "",
+        x: 280,
+        y: 0,
+        createdAt: 1_100,
+        updatedAt: 1_100,
+      });
+      const hub1Child = createNoteNode({
+        id: `${wsId}-hub-1-c1`,
+        workspaceId: wsId,
+        parentId: hub1.id,
+        title: "规划与执行",
+        content: "",
+        x: 560,
+        y: 0,
+        createdAt: 1_200,
+        updatedAt: 1_200,
+      });
+      const mod2 = createNoteNode({
+        id: `${wsId}-mod-2`,
+        workspaceId: wsId,
+        parentId: root.id,
+        title: "02 | 上下文治理",
+        content: "",
+        x: 280,
+        y: 120,
+        createdAt: 1_300,
+        updatedAt: 1_300,
+      });
+      return {
+        nodes: [root, hub1, hub1Child, mod2],
+        edges: [
+          createCanvasEdge({
+            id: `${wsId}-e1`,
+            workspaceId: wsId,
+            sourceNodeId: root.id,
+            targetNodeId: hub1.id,
+            kind: "branch",
+            createdAt: 1_100,
+            updatedAt: 1_100,
+          }),
+          createCanvasEdge({
+            id: `${wsId}-e2`,
+            workspaceId: wsId,
+            sourceNodeId: hub1.id,
+            targetNodeId: hub1Child.id,
+            kind: "branch",
+            createdAt: 1_200,
+            updatedAt: 1_200,
+          }),
+          createCanvasEdge({
+            id: `${wsId}-e3`,
+            workspaceId: wsId,
+            sourceNodeId: root.id,
+            targetNodeId: mod2.id,
+            kind: "branch",
+            createdAt: 1_300,
+            updatedAt: 1_300,
+          }),
+        ],
+      };
+    };
+
+    // Case A: update_node stuffs >= 3 keyPoints + list items into [HUB] N2 -> BULLET_HOARDING_DRIFT -> Step 2 self-heals into child nodes + atomic undo/redo!
+    const wsHub = "ws-v08-hub-hoard";
+    const workspacesA = new Map<string, WorkspaceGraphData>([[wsHub, seedHubWorkspace(wsHub)]]);
+    const observedPromptsA: string[] = [];
+    let callsA = 0;
+    const adapterA: ModelAdapter = {
+      kind: "openai_compat",
+      requiresDesktop: false,
+      async *stream(req: StreamRequest) {
+        callsA += 1;
+        const lastUser = [...req.messages].reverse().find((m) => m.role === "user")?.content ?? "";
+        observedPromptsA.push(lastUser);
+        yield { type: "start", model: req.model, startedAt: tick };
+        if (callsA === 1) {
+          yield {
+            type: "delta",
+            text: [
+              BRAINSTORM_OPS_MARKER,
+              JSON.stringify({
+                op: "update_node",
+                nodeId: "N2",
+                keyPoints: ["失败重试机制", "幂等工具防重", "零进展防死循环护栏"],
+                content: "- 失败重试机制\n- 幂等工具防重\n- 零进展防死循环护栏",
+              }),
+              BRAINSTORM_END_OPS_MARKER,
+              BRAINSTORM_CHAT_MARKER,
+              "已补充执行循环细节。",
+            ].join("\n"),
+          };
+        } else {
+          // Repair step externalizes hoarded bullets into clean child nodes under N2!
+          yield {
+            type: "delta",
+            text: [
+              BRAINSTORM_OPS_MARKER,
+              JSON.stringify({
+                op: "create_node",
+                tempId: "t1",
+                parentId: "N2",
+                title: "失败重试机制",
+              }),
+              JSON.stringify({
+                op: "create_node",
+                tempId: "t2",
+                parentId: "N2",
+                title: "幂等工具防重",
+              }),
+              JSON.stringify({
+                op: "create_node",
+                tempId: "t3",
+                parentId: "N2",
+                title: "零进展防死循环护栏",
+                content: "连续 2 步零净进展即自动收敛，不引入硬性步数上限。",
+              }),
+              BRAINSTORM_END_OPS_MARKER,
+              BRAINSTORM_STEP_STATUS_DONE_MARKER,
+              BRAINSTORM_CHAT_MARKER,
+              "已将要点外化拆解为独立子节点。",
+            ].join("\n"),
+          };
+        }
+        yield { type: "done", finishReason: "stop" };
+      },
+    };
+    const controllerA = new BrainstormController({
+      storage,
+      adapters: new Map([["openai_compat", adapterA]]),
+      getWorkspaceGraph: (id) => workspacesA.get(id),
+      applyWorkspaceGraph: (id, next) => {
+        workspacesA.set(id, { nodes: [...next.nodes], edges: [...next.edges] });
+      },
+      now: () => {
+        tick += 10;
+        return tick;
+      },
+      generateId: (prefix) => {
+        seq += 1;
+        return `${prefix}_v08a_${seq}`;
+      },
+    });
+
+    const resA = await controllerA.startTurn({
+      workspaceId: wsHub,
+      userMessage: "@01 | 执行循环 请把这个节点拆解成 3–5 个清晰的子节点，不要堆在父节点卡片里",
+      referencedNodeIds: [`${wsHub}-hub-1`],
+      profile: makeProfile(),
+    }).done;
+
+    expect(resA.status).toBe("completed");
+    expect(callsA).toBe(2);
+    expect(observedPromptsA[1]).toContain("BULLET_HOARDING_DRIFT");
+    expect(observedPromptsA[1]).toContain("N2(01 | 执行循环)");
+    expect(resA.summary.intentDriftDetected).toBe(true);
+    expect(resA.summary.createdNodes).toBe(3);
+    expect(workspacesA.get(wsHub)?.nodes.filter((n) => n.deletedAt === null)).toHaveLength(7);
+
+    // Single-turn atomic undo & redo cleanly reverses and restores BOTH steps!
+    const undoneA = await controllerA.undoTurn(wsHub);
+    expect(undoneA).not.toBeNull();
+    expect(workspacesA.get(wsHub)?.nodes.filter((n) => n.deletedAt === null)).toHaveLength(4);
+    const redoneA = await controllerA.redoTurn(wsHub);
+    expect(redoneA).not.toBeNull();
+    expect(workspacesA.get(wsHub)?.nodes.filter((n) => n.deletedAt === null)).toHaveLength(7);
+
+    // Case B: batch create_node emitting thick cards with >= 3 keyPoints & 0 children -> BULLET_HOARDING_DRIFT -> Step 2 splits into child nodes
+    const wsBatch = "ws-v08-batch-hoard";
+    const workspacesB = new Map<string, WorkspaceGraphData>([
+      [wsBatch, seedModulesWorkspace(wsBatch, 2)],
+    ]);
+    const observedPromptsB: string[] = [];
+    let callsB = 0;
+    const adapterB: ModelAdapter = {
+      kind: "openai_compat",
+      requiresDesktop: false,
+      async *stream(req: StreamRequest) {
+        callsB += 1;
+        const lastUser = [...req.messages].reverse().find((m) => m.role === "user")?.content ?? "";
+        observedPromptsB.push(lastUser);
+        yield { type: "start", model: req.model, startedAt: tick };
+        if (callsB === 1) {
+          yield {
+            type: "delta",
+            text: [
+              BRAINSTORM_OPS_MARKER,
+              JSON.stringify({
+                op: "create_node",
+                tempId: "t1",
+                parentId: "N2",
+                title: "厚卡一",
+                keyPoints: ["细节一", "细节二", "细节三"],
+              }),
+              JSON.stringify({
+                op: "create_node",
+                tempId: "t2",
+                parentId: "N3",
+                title: "厚卡二",
+                content: "1. 子步骤一\n2. 子步骤二\n3. 子步骤三",
+              }),
+              BRAINSTORM_END_OPS_MARKER,
+            ].join("\n"),
+          };
+        } else {
+          // Step 2 expands the offending thick cards (N4, N5) into clean child nodes!
+          yield {
+            type: "delta",
+            text: [
+              BRAINSTORM_OPS_MARKER,
+              JSON.stringify({ op: "create_node", tempId: "c1", parentId: "N4", title: "细节一" }),
+              JSON.stringify({ op: "create_node", tempId: "c2", parentId: "N4", title: "细节二" }),
+              JSON.stringify({
+                op: "create_node",
+                tempId: "c3",
+                parentId: "N5",
+                title: "子步骤一",
+              }),
+              JSON.stringify({
+                op: "create_node",
+                tempId: "c4",
+                parentId: "N5",
+                title: "子步骤二",
+              }),
+              BRAINSTORM_END_OPS_MARKER,
+              BRAINSTORM_STEP_STATUS_DONE_MARKER,
+            ].join("\n"),
+          };
+        }
+        yield { type: "done", finishReason: "stop" };
+      },
+    };
+    const controllerB = new BrainstormController({
+      storage,
+      adapters: new Map([["openai_compat", adapterB]]),
+      getWorkspaceGraph: (id) => workspacesB.get(id),
+      applyWorkspaceGraph: (id, next) => {
+        workspacesB.set(id, { nodes: [...next.nodes], edges: [...next.edges] });
+      },
+      now: () => {
+        tick += 10;
+        return tick;
+      },
+      generateId: (prefix) => {
+        seq += 1;
+        return `${prefix}_v08b_${seq}`;
+      },
+    });
+    const resB = await controllerB.startTurn({
+      workspaceId: wsBatch,
+      userMessage: "将每个模块都展开成知识图谱",
+      profile: makeProfile(),
+    }).done;
+    expect(resB.status).toBe("completed");
+    expect(callsB).toBe(2);
+    expect(observedPromptsB[1]).toContain("BULLET_HOARDING_DRIFT");
+    expect(observedPromptsB[1]).toContain("N4(厚卡一)");
+    expect(observedPromptsB[1]).toContain("N5(厚卡二)");
+    expect(resB.summary.createdNodes).toBe(6);
+
+    // Case C: explicit enrich_content NEVER triggers BULLET_HOARDING_DRIFT even when writing >= 3 keyPoints + Markdown list!
+    const wsEnrich = "ws-v08-enrich-safe";
+    const workspacesC = new Map<string, WorkspaceGraphData>([
+      [wsEnrich, seedModulesWorkspace(wsEnrich, 2)],
+    ]);
+    let callsC = 0;
+    const adapterC: ModelAdapter = {
+      kind: "openai_compat",
+      requiresDesktop: false,
+      async *stream(req: StreamRequest) {
+        callsC += 1;
+        yield { type: "start", model: req.model, startedAt: tick };
+        yield {
+          type: "delta",
+          text: [
+            BRAINSTORM_OPS_MARKER,
+            JSON.stringify({
+              op: "update_node",
+              nodeId: "N2",
+              keyPoints: ["机制一", "机制二", "机制三"],
+              content: "- 机制一说明\n- 机制二说明\n- 机制三说明",
+            }),
+            JSON.stringify({
+              op: "update_node",
+              nodeId: "N3",
+              keyPoints: ["边界一", "边界二", "边界三"],
+              content: "1. 边界一\n2. 边界二\n3. 边界三",
+            }),
+            BRAINSTORM_END_OPS_MARKER,
+            BRAINSTORM_STEP_STATUS_DONE_MARKER,
+          ].join("\n"),
+        };
+        yield { type: "done", finishReason: "stop" };
+      },
+    };
+    const controllerC = new BrainstormController({
+      storage,
+      adapters: new Map([["openai_compat", adapterC]]),
+      getWorkspaceGraph: (id) => workspacesC.get(id),
+      applyWorkspaceGraph: (id, next) => {
+        workspacesC.set(id, { nodes: [...next.nodes], edges: [...next.edges] });
+      },
+      now: () => {
+        tick += 10;
+        return tick;
+      },
+      generateId: (prefix) => {
+        seq += 1;
+        return `${prefix}_v08c_${seq}`;
+      },
+    });
+    const resC = await controllerC.startTurn({
+      workspaceId: wsEnrich,
+      userMessage: "给所有空节点补全正文",
+      profile: makeProfile(),
+    }).done;
+    expect(resC.status).toBe("completed");
+    expect(callsC).toBe(1);
+    expect(resC.summary.intentDriftDetected).toBeUndefined();
+    expect(resC.summary.factSummary).toBe("完成：为 2 个叶子节点补充精炼说明。");
+
+    // Case D: stubborn model repeating BULLET_HOARDING_DRIFT is stopped cleanly by stall guard (zero infinite loop, maxSteps=Infinity!)
+    const wsStubborn = "ws-v08-stubborn-hoard";
+    const workspacesD = new Map<string, WorkspaceGraphData>([
+      [wsStubborn, seedHubWorkspace(wsStubborn)],
+    ]);
+    let callsD = 0;
+    const adapterD: ModelAdapter = {
+      kind: "openai_compat",
+      requiresDesktop: false,
+      async *stream(req: StreamRequest) {
+        callsD += 1;
+        yield { type: "start", model: req.model, startedAt: tick };
+        yield {
+          type: "delta",
+          text: [
+            BRAINSTORM_OPS_MARKER,
+            JSON.stringify({
+              op: "update_node",
+              nodeId: "N2",
+              keyPoints: [`顽固要点 ${callsD}A`, `顽固要点 ${callsD}B`, `顽固要点 ${callsD}C`],
+              content: `- 顽固 ${callsD}A\n- 顽固 ${callsD}B\n- 顽固 ${callsD}C`,
+            }),
+            BRAINSTORM_END_OPS_MARKER,
+            BRAINSTORM_STEP_STATUS_CONTINUE_MARKER,
+          ].join("\n"),
+        };
+        yield { type: "done", finishReason: "stop" };
+      },
+    };
+    const controllerD = new BrainstormController({
+      storage,
+      adapters: new Map([["openai_compat", adapterD]]),
+      getWorkspaceGraph: (id) => workspacesD.get(id),
+      applyWorkspaceGraph: (id, next) => {
+        workspacesD.set(id, { nodes: [...next.nodes], edges: [...next.edges] });
+      },
+      now: () => {
+        tick += 10;
+        return tick;
+      },
+      generateId: (prefix) => {
+        seq += 1;
+        return `${prefix}_v08d_${seq}`;
+      },
+    });
+    const resD = await controllerD.startTurn({
+      workspaceId: wsStubborn,
+      userMessage: "将每个模块都展开成知识图谱",
+      profile: makeProfile(),
+    }).done;
+    expect(resD.status).toBe("completed");
+    expect(callsD).toBe(2); // Stall guard terminates cleanly on 2nd consecutive drift step!
+    expect(resD.summary.intentDriftDetected).toBe(true);
   });
 });
