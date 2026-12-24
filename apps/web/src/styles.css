@@ -704,15 +704,21 @@ body.is-edge-linking .card > .card-quick-delete,
 /* ===== v0.8-M2 Pure-Title Collapsed Capsules, Floating Expanded Card & 3-Level LOD ===== */
 
 .world-container {
+  opacity: 1;
+  visibility: visible;
+  pointer-events: auto;
   transition:
-    opacity var(--lod-fade-out, 90ms) ease-in,
-    visibility 0s linear var(--lod-fade-out, 90ms);
+    opacity var(--lod-fade-in, 140ms) ease-out,
+    visibility 0s linear 0s;
 }
 
 .world-container[data-lod="far"] {
   opacity: 0;
   visibility: hidden;
   pointer-events: none;
+  transition:
+    opacity var(--lod-fade-out, 90ms) ease-in,
+    visibility 0s linear var(--lod-fade-out, 90ms);
 }
 
 .card.is-collapsed {
@@ -763,7 +769,73 @@ body.is-edge-linking .card > .card-quick-delete,
 
 .card.is-collapsed.card--tier-root.is-selected {
   border-color: var(--node-root-bg);
-  box-shadow: 0 0 0 2px var(--line-6);
+  box-shadow:
+    0 0 0 2px var(--surface-canvas),
+    0 0 0 4px var(--ink-1);
+}
+
+/* Preserve collapsed-card state rings (dragging, flashing, group highlight, reading, touch lift, connect source) */
+.card.is-collapsed.is-reading {
+  box-shadow: inset 0 0 0 1.5px var(--line-6);
+}
+
+.card.is-collapsed.card--tier-root.is-reading {
+  box-shadow:
+    0 0 0 2px var(--surface-canvas),
+    0 0 0 3.5px var(--line-6);
+}
+
+.card.is-collapsed.is-flashing,
+.card.is-collapsed.is-group-highlighted {
+  box-shadow: var(--sel-ring);
+}
+
+.card.is-collapsed.card--tier-root.is-flashing,
+.card.is-collapsed.card--tier-root.is-group-highlighted {
+  box-shadow:
+    0 0 0 2px var(--surface-canvas),
+    0 0 0 4px var(--ink-1);
+}
+
+.card.is-collapsed.is-dragging {
+  box-shadow:
+    var(--shadow-lift),
+    inset 0 0 0 1px var(--line-4);
+  cursor: grabbing;
+  z-index: 5;
+}
+
+.card.is-collapsed.card--tier-root.is-dragging {
+  box-shadow:
+    var(--shadow-lift),
+    0 0 0 2px var(--surface-canvas),
+    0 0 0 3.5px var(--ink-1);
+  cursor: grabbing;
+  z-index: 5;
+}
+
+.card.is-collapsed.is-touch-lifted,
+.card.is-collapsed[data-touch-lifted="true"],
+.card.is-collapsed.card--tier-root.is-touch-lifted,
+.card.is-collapsed.card--tier-root[data-touch-lifted="true"] {
+  transform: scale(1.03);
+  box-shadow: var(--shadow-lift);
+  z-index: 35;
+}
+
+.card.is-collapsed.is-connect-source,
+.card.is-collapsed[data-connect-source="true"] {
+  box-shadow:
+    0 0 0 2.5px var(--ink-1),
+    var(--shadow-lift);
+}
+
+.card.is-collapsed.card--tier-root.is-connect-source,
+.card.is-collapsed.card--tier-root[data-connect-source="true"] {
+  box-shadow:
+    0 0 0 2px var(--surface-canvas),
+    0 0 0 4.5px var(--ink-1),
+    var(--shadow-lift);
 }
 
 .card__pill {
@@ -880,6 +952,15 @@ body.is-edge-linking .card > .card-quick-delete,
   background: var(--line-4);
 }
 
+.reduced-motion .card__pill,
+[data-motion="reduced"] .card__pill,
+[data-reduced-motion="true"] .card__pill,
+.reduced-motion .card__leaf-bar,
+[data-motion="reduced"] .card__leaf-bar,
+[data-reduced-motion="true"] .card__leaf-bar {
+  transition: none;
+}
+
 [data-lod="mid"] .card.is-collapsed.card--tier-leaf {
   background: transparent;
   border-color: transparent;
@@ -896,7 +977,7 @@ body.is-edge-linking .card > .card-quick-delete,
   opacity: 1;
 }
 
-[data-lod="mid"] .card.is-collapsed.card--tier-leaf .card__quick-delete {
+[data-lod="mid"] .card.is-collapsed.card--tier-leaf .card-quick-delete {
   display: none;
 }
 
@@ -916,14 +997,14 @@ body.is-edge-linking .card > .card-quick-delete,
 
 .card--note.is-expanded,
 .card--note.is-editing {
-  width: var(--expand-w, 300px) !important;
+  width: var(--expand-w, 300px);
 }
 
 .card--table.is-expanded,
 .card--table.is-editing,
 .card--timeline.is-expanded,
 .card--timeline.is-editing {
-  width: min(var(--expand-structured-w, 460px), 86vw) !important;
+  max-width: min(var(--expand-structured-w, 460px), 86vw);
 }
 
 .card.is-editing {
@@ -980,7 +1061,13 @@ body.is-edge-linking .card > .card-quick-delete,
   gap: 8px;
 }
 
+.card.is-expanded .card__expanded-body {
+  user-select: text;
+  cursor: auto;
+}
+
 .card__expanded-keypoints {
+  flex: none;
   list-style: none;
   margin: 0;
   padding: 0;
@@ -1008,6 +1095,7 @@ body.is-edge-linking .card > .card-quick-delete,
 }
 
 .card__expanded-preview {
+  flex: none;
   margin: 0;
   font: 400 13px / 1.55 var(--font-reading);
   color: var(--ink-2);
@@ -1305,6 +1393,12 @@ body.is-edge-linking .card > .card-quick-delete,
   font-family: var(--font-reading);
   font-size: var(--fs-body);
   line-height: 1.72;
+}
+
+.card__expanded-preview .md {
+  font-size: inherit;
+  line-height: inherit;
+  color: inherit;
 }
 
 .md__h1,
@@ -1798,6 +1892,11 @@ body.is-edge-linking .card > .card-quick-delete,
 
 .timeline__body {
   position: relative;
+}
+
+.timeline__body.card__expanded-body {
+  padding: 8px 0 4px;
+  gap: 2px;
 }
 
 .timeline__axis {
@@ -6544,20 +6643,22 @@ body.is-panel-resizing {
   animation: none;
 }
 
+.card.is-collapsed.card--tier-root .note__stream-dot,
+.card.is-collapsed.card--tier-root .card__dot {
+  background: var(--node-root-fg);
+}
+
 /* ===== v0.3.2 / v0.8-M2 Reduced Motion Overrides ===== */
 
 .reduced-motion .world-container,
 [data-motion="reduced"] .world-container,
 [data-reduced-motion="true"] .world-container,
+.reduced-motion .world-container[data-lod="far"],
+[data-motion="reduced"] .world-container[data-lod="far"],
+[data-reduced-motion="true"] .world-container[data-lod="far"],
 .reduced-motion .card.is-expanded,
 [data-motion="reduced"] .card.is-expanded,
-[data-reduced-motion="true"] .card.is-expanded,
-.reduced-motion .card__pill,
-[data-motion="reduced"] .card__pill,
-[data-reduced-motion="true"] .card__pill,
-.reduced-motion .card__leaf-bar,
-[data-motion="reduced"] .card__leaf-bar,
-[data-reduced-motion="true"] .card__leaf-bar {
+[data-reduced-motion="true"] .card.is-expanded {
   transition: none;
 }
 

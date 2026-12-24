@@ -454,22 +454,32 @@ export function estimateNodeSize(
 export function resolveLayoutNodeSize(
   node: CanvasNode,
   nodeSizes?: ReadonlyMap<string, NodeSizeInput>,
-  options?: { readonly conservativeUpperBound?: boolean; readonly fontScaleFactor?: number },
+  options?: {
+    readonly conservativeUpperBound?: boolean;
+    readonly fontScaleFactor?: number;
+    readonly isRoot?: boolean;
+  },
 ): NodeSizeInput {
   const override = nodeSizes?.get(node.id);
   const estimateOpts: EstimateNodeSizeOptions = {
     expanded: false,
     ...(options?.fontScaleFactor !== undefined ? { fontScaleFactor: options.fontScaleFactor } : {}),
+    ...(options?.isRoot !== undefined ? { isRoot: options.isRoot } : {}),
   };
   const estimated = estimateNodeSize(node, estimateOpts);
+  const promotedImplicitRoot = options?.isRoot === true && !node.isRoot;
 
   if (override) {
-    const width = positiveFiniteOr(override.width, estimated.width);
+    const rawWidth = positiveFiniteOr(override.width, estimated.width);
+    const width = promotedImplicitRoot ? Math.max(rawWidth, estimated.width) : rawWidth;
     const measuredH = positiveFiniteOr(override.height, 0);
     if (measuredH > 0) {
       return {
         width,
-        height: options?.conservativeUpperBound ? Math.max(measuredH, estimated.height) : measuredH,
+        height:
+          options?.conservativeUpperBound || promotedImplicitRoot
+            ? Math.max(measuredH, estimated.height)
+            : measuredH,
       };
     }
     return { width, height: estimated.height };
@@ -477,12 +487,14 @@ export function resolveLayoutNodeSize(
 
   const persistedHeight = positiveFiniteOr(node.height, 0);
   if (persistedHeight > 0) {
-    const width = positiveFiniteOr(node.width, estimated.width);
+    const rawWidth = positiveFiniteOr(node.width, estimated.width);
+    const width = promotedImplicitRoot ? Math.max(rawWidth, estimated.width) : rawWidth;
     return {
       width,
-      height: options?.conservativeUpperBound
-        ? Math.max(persistedHeight, estimated.height)
-        : persistedHeight,
+      height:
+        options?.conservativeUpperBound || promotedImplicitRoot
+          ? Math.max(persistedHeight, estimated.height)
+          : persistedHeight,
     };
   }
 
@@ -742,9 +754,36 @@ export function placeNewBrainstormNode(options: PlaceNewBrainstormNodeOptions): 
   if (options.parentId !== null) {
     const parent = options.nodes.find((n) => n.id === options.parentId && n.deletedAt === null);
     if (parent) {
+      const parentIsRoot =
+        parent.isRoot ||
+        (parent.parentId === null &&
+          !options.edges.some(
+            (e) =>
+              e.deletedAt === null &&
+              e.kind === "branch" &&
+              e.targetNodeId === parent.id &&
+              e.sourceNodeId !== parent.id,
+          ));
       const parentSize = resolveLayoutNodeSize(parent, options.nodeSizes, {
-        fontScaleFactor: options.fontScaleFactor,
+        ...(options.fontScaleFactor !== undefined
+          ? { fontScaleFactor: options.fontScaleFactor }
+          : {}),
+        ...(parentIsRoot ? { isRoot: true } : {}),
       });
+      // Keep parent obstacle rect aligned with promoted root width (up to 300px) to prevent overlap.
+      if (parentIsRoot) {
+        const obsIdx = obstacles.findIndex((obs) => obs.id === parent.id);
+        if (obsIdx >= 0) {
+          const existingObs = obstacles[obsIdx];
+          if (existingObs) {
+            obstacles[obsIdx] = {
+              ...existingObs,
+              width: Math.max(existingObs.width, parentSize.width),
+              height: Math.max(existingObs.height, parentSize.height),
+            };
+          }
+        }
+      }
       const parentX = finiteOr(parent.x, 0);
       const parentY = finiteOr(parent.y, 0);
       const parentCenterY = parentY + parentSize.height / 2;
@@ -1513,9 +1552,14 @@ export function organizeWorkspaceLayout(
 
     const buildTree = (id: string, depth: number): TreeLayoutNode => {
       const node = activeById.get(id) as CanvasNode;
-      const size = resolveLayoutNodeSize(node, options.nodeSizes, sizeOpts);
-      colMaxWidth.set(depth, Math.max(colMaxWidth.get(depth) ?? 0, size.width));
       const childIds = childrenMap.get(id) ?? [];
+      const isRootNode = node.isRoot || (depth === 0 && childIds.length > 0);
+      const size = resolveLayoutNodeSize(
+        node,
+        options.nodeSizes,
+        isRootNode ? { ...sizeOpts, isRoot: true } : sizeOpts,
+      );
+      colMaxWidth.set(depth, Math.max(colMaxWidth.get(depth) ?? 0, size.width));
       const children = childIds.map((cid) => buildTree(cid, depth + 1));
       const tNode: TreeLayoutNode = {
         id,

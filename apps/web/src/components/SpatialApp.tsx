@@ -1,6 +1,7 @@
 import {
   AI_META_BOUNDS,
   type AiNodeMeta,
+  AUTO_LAYOUT_MIN_GAP_PX,
   type BrainstormAppliedSummary,
   type BrainstormHistoryTurn,
   type BrainstormRemainingTarget,
@@ -1934,6 +1935,7 @@ export function SpatialApp({
     tx: number;
     ty: number;
     tz: number;
+    expandNodeId?: string;
     onArrived?: () => void;
   } | null>(null);
   const pendingSearchJumpRef = useRef<{ workspaceId: string; nodeId: string } | null>(null);
@@ -2371,13 +2373,36 @@ export function SpatialApp({
         return mid;
       }
       const wsId = activeWorkspaceIdRef.current;
-      const edgeMeta = wsId
-        ? workspaceContentRef.current[wsId]?.edges.find((e) => e.id === edgeId)
-        : undefined;
+      const bundle = wsId ? workspaceContentRef.current[wsId] : undefined;
+      const edgeMeta = bundle?.edges.find((e) => e.id === edgeId);
+      const hasVisibleCrossLabel = (() => {
+        if (!bundle || edgeMeta?.kind !== "cross_link" || edgeMeta.label.trim().length === 0) {
+          return false;
+        }
+        const srcNode = bundle.nodes.find((n) => n.id === edgeMeta.sourceNodeId);
+        const dstNode = bundle.nodes.find((n) => n.id === edgeMeta.targetNodeId);
+        if (
+          srcNode &&
+          dstNode &&
+          (srcNode.parentId === dstNode.id || dstNode.parentId === srcNode.id)
+        ) {
+          return false;
+        }
+        const hasParallelBranch = bundle.edges.some(
+          (e) =>
+            e.deletedAt === null &&
+            e.kind === "branch" &&
+            ((e.sourceNodeId === edgeMeta.sourceNodeId &&
+              e.targetNodeId === edgeMeta.targetNodeId) ||
+              (e.sourceNodeId === edgeMeta.targetNodeId &&
+                e.targetNodeId === edgeMeta.sourceNodeId)),
+        );
+        return !hasParallelBranch;
+      })();
       const pos = computeEdgeDisconnectButtonPos(
         mid[0],
         mid[1],
-        edgeMeta?.kind === "cross_link" ? edgeMeta.label : undefined,
+        hasVisibleCrossLabel ? edgeMeta?.label : undefined,
         touchMode ? { buttonRadiusPx: 16 } : undefined,
       );
       return [pos.x, pos.y];
@@ -2606,6 +2631,15 @@ export function SpatialApp({
         if (selectedNodeIdRef.current === transientId) {
           selectedNodeIdRef.current = null;
           setSelectedNodeId(null);
+        }
+        if (expandedNodeIdRef.current === transientId) {
+          if (expandCollapseTimerRef.current !== null) {
+            window.clearTimeout(expandCollapseTimerRef.current);
+            expandCollapseTimerRef.current = null;
+          }
+          expandStateMachineRef.current.collapse();
+          expandedNodeIdRef.current = null;
+          setExpandedNodeId(null);
         }
         if (rightPanelRef.current.nodeId === transientId) {
           if (rightPanelRef.current.open && rightPanelRef.current.mode === "chat") {
@@ -3008,6 +3042,18 @@ export function SpatialApp({
         ) {
           selectedNodeIdRef.current = null;
           setSelectedNodeId(null);
+        }
+        if (
+          expandedNodeIdRef.current !== null &&
+          !activeNodes.some((n) => n.id === expandedNodeIdRef.current && n.deletedAt === null)
+        ) {
+          if (expandCollapseTimerRef.current !== null) {
+            window.clearTimeout(expandCollapseTimerRef.current);
+            expandCollapseTimerRef.current = null;
+          }
+          expandStateMachineRef.current.collapse();
+          expandedNodeIdRef.current = null;
+          setExpandedNodeId(null);
         }
         if (
           rightPanelRef.current.open &&
@@ -3509,6 +3555,7 @@ export function SpatialApp({
   const handleBeforeClearLocalData = useCallback(async () => {
     // P1-5 & P0-3: Immediately block editor/brainstorm write-backs and abort+discard all active Brainstorm turns BEFORE clearing storage!
     clearingLocalDataRef.current = true;
+    cameraFlyRef.current = null;
     await brainstormControllerRef.current?.abortAllAndClear();
     pinnedNodeIdsRef.current.clear();
     pendingBrainstormGrowthOriginsRef.current.clear();
@@ -3945,8 +3992,7 @@ export function SpatialApp({
     }
     const cam = wsCamRef.current;
     const z = sanitizeZoom(cam.zoom, 1);
-    const lod = computeLodMetrics(z);
-    const u = lod.morphProgress;
+    const u = wsLodStateRef.current === "far" ? 1 : 0;
     const fontScaleFactor = FONT_SCALE_FACTORS[fontScaleRef.current] ?? FONT_SCALE_FACTORS.standard;
     const rects: RectBox[] = [];
     for (const node of bundle.nodes) {
@@ -5189,6 +5235,26 @@ export function SpatialApp({
     }
   }, [collapseExpandedNode, isMobileViewport]);
 
+  // P2-4: Guard against dangling expandedNodeId after any remote sync, undo, or AI deletion.
+  useEffect(() => {
+    if (expandedNodeId === null) {
+      return;
+    }
+    const stillActiveInState = currentBundle.nodes.some(
+      (n) => n.id === expandedNodeId && n.deletedAt === null,
+    );
+    const wsId = activeWorkspaceIdRef.current;
+    const stillActiveInRef =
+      wsId !== null &&
+      (workspaceContentRef.current[wsId]?.nodes.some(
+        (n) => n.id === expandedNodeId && n.deletedAt === null,
+      ) ??
+        false);
+    if (!stillActiveInState && !stillActiveInRef) {
+      collapseExpandedNode();
+    }
+  }, [collapseExpandedNode, currentBundle.nodes, expandedNodeId]);
+
   const syncFrozenCards = useCallback((nowMs?: number) => {
     const frozen = new Set<string>();
     for (const id of hoveredCardIdsRef.current) frozen.add(id);
@@ -5578,6 +5644,14 @@ export function SpatialApp({
     document.documentElement.style.setProperty("--font-scale", String(scaleFactor));
     document.documentElement.dataset.fontScale = fontScale;
 
+    const prevScale = prevFontScaleRef.current;
+    prevFontScaleRef.current = fontScale;
+    const fontScaleChanged = prevScale !== fontScale;
+    if (fontScaleChanged) {
+      collapsedCardSizesRef.current.clear();
+      fullLodCardHeightsRef.current.clear();
+    }
+
     // Immediately re-evaluate workspace LOD threshold for the new font scale.
     const worldEl = worldRef.current;
     if (worldEl) {
@@ -5587,12 +5661,12 @@ export function SpatialApp({
       const nextLod = resolveNextWorkspaceLod(wsLodStateRef.current, camZoom, fontScale);
       wsLodStateRef.current = nextLod;
       worldEl.dataset.lod = nextLod;
-      syncLiveCardHeightsForLod(nextLod);
+      if (!fontScaleChanged) {
+        syncLiveCardHeightsForLod(nextLod);
+      }
     }
 
-    const prevScale = prevFontScaleRef.current;
-    prevFontScaleRef.current = fontScale;
-    if (prevScale === fontScale) {
+    if (!fontScaleChanged) {
       return;
     }
 
@@ -5630,8 +5704,17 @@ export function SpatialApp({
           }
         }
       }
-      const layoutHeights = resolveFullLodHeightMap(wsId);
-      const movedYById = computeDownwardOverlapAvoidance(bundle.nodes, layoutHeights, 24);
+      const layoutSizes = resolveFullLodNodeSizes(wsId);
+      const layoutHeights = new Map<string, number>();
+      for (const [id, size] of layoutSizes.entries()) {
+        layoutHeights.set(id, size.height);
+      }
+      const movedYById = computeDownwardOverlapAvoidance(
+        bundle.nodes,
+        layoutHeights,
+        AUTO_LAYOUT_MIN_GAP_PX,
+        layoutSizes,
+      );
       if (movedYById.size === 0) {
         return;
       }
@@ -5757,8 +5840,8 @@ export function SpatialApp({
     isNodeActivelyStreaming,
     measureDocCardLayout,
     persistNodeToStorage,
+    resolveFullLodNodeSizes,
     syncLiveCardHeightsForLod,
-    resolveFullLodHeightMap,
   ]);
 
   // P0-4 & v0.4-M2: Single controlled effect owning busyIds lifecycle for canvas editing,
@@ -6788,6 +6871,7 @@ export function SpatialApp({
   const enterWorkspace = useCallback(
     (wsId: string, options?: { readonly zoomed?: boolean }) => {
       const now = performance.now();
+      cameraFlyRef.current = null;
       cancelAtlasPendingClick();
       cancelAllTouches();
       finishCardDragRef.current?.(false);
@@ -7878,12 +7962,22 @@ export function SpatialApp({
         }
 
         const lod = computeLodMetrics(camZoom);
-        wsPhysicsRef.current.setMode(lod.physicsActive ? "workspace_far" : "workspace_near_mid");
+        const nextLod = resolveNextWorkspaceLod(
+          wsLodStateRef.current,
+          camZoom,
+          fontScaleRef.current,
+        );
+        const lodChanged = nextLod !== wsLodStateRef.current;
+        if (lodChanged) {
+          wsLodStateRef.current = nextLod;
+        }
+        const isFarLod = nextLod === "far";
+        wsPhysicsRef.current.setMode(isFarLod ? "workspace_far" : "workspace_near_mid");
 
         const wsId = activeWorkspaceIdRef.current;
         const bundle = wsId ? workspaceContentRef.current[wsId] : undefined;
 
-        if (!lod.physicsActive && bundle) {
+        if (!isFarLod && bundle) {
           const nextReadingId = findReadingCardId(
             bundle.nodes,
             cardHeightsRef.current,
@@ -7979,20 +8073,19 @@ export function SpatialApp({
             lastWorldZoomRef.current = camZoom;
             worldEl.style.setProperty("--world-zoom", camZoom.toFixed(4));
           }
-          const nextLod = resolveNextWorkspaceLod(
-            wsLodStateRef.current,
-            camZoom,
-            fontScaleRef.current,
-          );
-          if (nextLod !== wsLodStateRef.current || worldEl.dataset.lod !== nextLod) {
-            wsLodStateRef.current = nextLod;
+          if (lodChanged || worldEl.dataset.lod !== nextLod) {
             worldEl.dataset.lod = nextLod;
             syncLiveCardHeightsForLod(nextLod);
           }
-          const isFarLod = nextLod === "far";
-          worldEl.style.opacity = isFarLod ? "0" : lod.domOpacity.toFixed(3);
-          worldEl.style.visibility = isFarLod || lod.domOpacity < 0.01 ? "hidden" : "visible";
-          worldEl.style.pointerEvents = !isFarLod && lod.domInteractive ? "auto" : "none";
+          if (worldEl.style.opacity !== "") {
+            worldEl.style.opacity = "";
+          }
+          if (worldEl.style.visibility !== "") {
+            worldEl.style.visibility = "";
+          }
+          if (worldEl.style.pointerEvents !== "") {
+            worldEl.style.pointerEvents = "";
+          }
           worldEl.classList.toggle("is-moving", nowMs < movingUntilMsRef.current);
         }
 
@@ -8067,10 +8160,11 @@ export function SpatialApp({
                 (node.aiMeta?.status === "streaming" || node.aiMeta?.status === "queued"),
             });
 
+            const farMorph = isFarLod ? 1 : 0;
             const screenPos = worldToScreen(
               wsCamRef.current,
-              renderX + offsetX * lod.morphProgress,
-              renderY + offsetY * lod.morphProgress,
+              renderX + offsetX * farMorph,
+              renderY + offsetY * farMorph,
             );
             wsCardsById.set(node.id, {
               id: node.id,
@@ -10162,7 +10256,12 @@ export function SpatialApp({
   const openRightPanelForNodeRef = useRef<
     | ((
         nodeId: string,
-        options?: { readonly forceTab?: RightPanelTab; readonly mobileSnap?: MobileSheetSnap },
+        options?: {
+          readonly forceTab?: RightPanelTab;
+          readonly mobileSnap?: MobileSheetSnap;
+          readonly preserveExpandTap?: boolean;
+          readonly skipCameraFly?: boolean;
+        },
       ) => void)
     | null
   >(null);
@@ -10170,7 +10269,12 @@ export function SpatialApp({
   const openRightPanelForNode = useCallback(
     (
       nodeId: string,
-      options?: { readonly forceTab?: RightPanelTab; readonly mobileSnap?: MobileSheetSnap },
+      options?: {
+        readonly forceTab?: RightPanelTab;
+        readonly mobileSnap?: MobileSheetSnap;
+        readonly preserveExpandTap?: boolean;
+        readonly skipCameraFly?: boolean;
+      },
     ) => {
       const wsId = activeWorkspaceIdRef.current;
       const targetNode = wsId
@@ -10237,10 +10341,12 @@ export function SpatialApp({
       setLossyConversionNodeId(null);
       setChatJumpRequest(null);
       clearChatAutoFocus();
-      expandStateMachineRef.current.clearLastTap();
+      if (!options?.preserveExpandTap) {
+        expandStateMachineRef.current.clearLastTap();
+      }
       selectedNodeIdRef.current = nodeId;
       setSelectedNodeId(nodeId);
-      if (!isMobileViewportRef.current || nextSnap === "half") {
+      if (!options?.skipCameraFly && (!isMobileViewportRef.current || nextSnap === "half")) {
         flyCameraToCardLeftOfPanel(nodeId, { forceCenter: false, pulse: false });
       }
     },
@@ -10970,6 +11076,9 @@ export function SpatialApp({
       const isEditingThisCard = canvasEditingNodeIdRef.current === nodeId;
       const isDragHandle = Boolean(targetEl?.closest("[data-card-drag-handle='true']"));
       if (isEditingThisCard && !isDragHandle) {
+        return;
+      }
+      if (!isDragHandle && targetEl?.closest("[data-card-expanded-body='true']")) {
         return;
       }
       cameraFlyRef.current = null;
@@ -11751,6 +11860,8 @@ export function SpatialApp({
       }
 
       if (e.key === "Escape") {
+        const hadPendingExpandFly = cameraFlyRef.current?.expandNodeId !== undefined;
+        cameraFlyRef.current = null;
         // Unified SettingsModal ALWAYS closes first and NEVER exits workspace to Atlas
         if (settingsTabRef.current !== null) {
           e.preventDefault();
@@ -11855,8 +11966,8 @@ export function SpatialApp({
           return;
         }
 
-        // Step 2.5 (v0.8-M2): Second Escape collapses floating expanded card without closing chat sidebar
-        if (expandedNodeIdRef.current !== null) {
+        // Step 2.5 (v0.8-M2): Second Escape collapses floating expanded card (or cancels pending far-zoom fly-to-expand) without closing chat sidebar
+        if (expandedNodeIdRef.current !== null || hadPendingExpandFly) {
           e.preventDefault();
           collapseExpandedNode();
           return;
@@ -14454,6 +14565,7 @@ export function SpatialApp({
       if (!bundle) return;
       const targetNode = bundle.nodes.find((n) => n.id === nodeId);
       if (!targetNode) return;
+      cameraFlyRef.current = null;
 
       const savedThinking = thinkingByNodeIdRef.current[nodeId];
       const nextGen = (streamGenerationByNodeIdRef.current.get(nodeId) ?? 0) + 1;
@@ -15005,6 +15117,7 @@ export function SpatialApp({
   );
 
   const handleResetDemoDataset = useCallback(async () => {
+    cameraFlyRef.current = null;
     clearUndoStack();
     cancelAtlasPendingClick();
     finishCardDragRef.current?.(false);
@@ -16151,13 +16264,13 @@ export function SpatialApp({
 
   const flyZoomAndExpandNode = useCallback(
     (nodeId: string, targetZoom: number) => {
-      const wsId = activeWorkspaceIdRef.current;
-      const targetNode = wsId
-        ? workspaceContentRef.current[wsId]?.nodes.find(
+      const targetWsId = activeWorkspaceIdRef.current;
+      const targetNode = targetWsId
+        ? workspaceContentRef.current[targetWsId]?.nodes.find(
             (n) => n.id === nodeId && n.deletedAt === null,
           )
         : undefined;
-      if (!targetNode) {
+      if (!targetWsId || !targetNode) {
         return;
       }
       const { width, height } = viewportSizeRef.current;
@@ -16184,6 +16297,19 @@ export function SpatialApp({
       const ty = centerScreenY - cardCy * targetZoom;
 
       const commitExpand = () => {
+        if (
+          activeWorkspaceIdRef.current !== targetWsId ||
+          portalRef.current.getMode() !== "workspace" ||
+          isMobileViewportRef.current
+        ) {
+          return;
+        }
+        const liveNode = workspaceContentRef.current[targetWsId]?.nodes.find(
+          (n) => n.id === nodeId && n.deletedAt === null,
+        );
+        if (!liveNode) {
+          return;
+        }
         wsLodStateRef.current = "full";
         if (worldRef.current) {
           worldRef.current.dataset.lod = "full";
@@ -16210,6 +16336,7 @@ export function SpatialApp({
           tx,
           ty,
           tz: targetZoom,
+          expandNodeId: nodeId,
           onArrived: commitExpand,
         };
       }
@@ -16241,11 +16368,11 @@ export function SpatialApp({
         selectedNodeIdRef.current = id;
         setSelectedNodeId(id);
         // v0.8-M2 Sidebar Collaboration Rule:
-        // - Card tab already open -> sync card detail smoothly
+        // - Card tab already open -> sync card detail smoothly (preserving double-tap window & avoiding redundant fly)
         // - Chat tab open -> NEVER switch away from chat (selected bar updates via selectedNodeId)
         // - Panel closed -> ONLY float-expand in place on canvas
         if (rightPanelRef.current.open && rightPanelRef.current.mode === "card") {
-          openRightPanelForNode(id);
+          openRightPanelForNode(id, { preserveExpandTap: true, skipCameraFly: true });
         }
         ensureExpandedCardInSafeArea(id);
         return;
@@ -16256,10 +16383,13 @@ export function SpatialApp({
         if (canvasEditingNodeIdRef.current !== null && canvasEditingNodeIdRef.current !== id) {
           exitEditingNode();
         }
+        if (expandedNodeIdRef.current !== null) {
+          setExpandedNodeSync(null);
+        }
         selectedNodeIdRef.current = id;
         setSelectedNodeId(id);
         if (rightPanelRef.current.open && rightPanelRef.current.mode === "card") {
-          openRightPanelForNode(id);
+          openRightPanelForNode(id, { preserveExpandTap: true, skipCameraFly: true });
         }
         flyZoomAndExpandNode(id, decision.targetZoom);
         return;
@@ -16280,6 +16410,15 @@ export function SpatialApp({
 
       if (decision.kind === "enter_edit") {
         clearPendingExpandCollapseTimer();
+        const wsId = activeWorkspaceIdRef.current;
+        const targetNode = wsId
+          ? workspaceContentRef.current[wsId]?.nodes.find(
+              (n) => n.id === id && n.deletedAt === null,
+            )
+          : undefined;
+        if (!targetNode || isNodeActivelyStreaming(targetNode)) {
+          return;
+        }
         setExpandedNodeSync(id);
         enterEditingNode(id);
       }
@@ -16290,6 +16429,7 @@ export function SpatialApp({
       enterEditingNode,
       exitEditingNode,
       flyZoomAndExpandNode,
+      isNodeActivelyStreaming,
       openRightPanelForNode,
       setExpandedNodeSync,
     ],
@@ -16310,7 +16450,7 @@ export function SpatialApp({
         openRightPanelForNode(id);
         return;
       }
-      handleDesktopCardTap(id, meta ?? { clientX: 0, clientY: 0, onTitleArea: true });
+      handleDesktopCardTap(id, meta ?? { clientX: 0, clientY: 0, onTitleArea: false });
     },
     [handleDesktopCardTap, openRightPanelForNode],
   );

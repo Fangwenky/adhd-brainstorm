@@ -1,4 +1,5 @@
 import {
+  AUTO_LAYOUT_MIN_GAP_PX,
   type CanvasNode,
   createAiBranchNode,
   createNoteNode,
@@ -12,6 +13,7 @@ import {
   type CardRect,
   CONSERVATIVE_CARD_HEIGHTS,
   collectCardRects,
+  computeDownwardOverlapAvoidance,
   computeRectIntersectionArea,
   placeIndependentCard,
   placeIndependentCards,
@@ -430,5 +432,62 @@ describe("collision-free spawn placement", () => {
       })),
       collectCardRects([nodeA]),
     );
+  });
+
+  it("[v0.8-M2 R2 P1-8] uses collapsed nodeSizes and AUTO_LAYOUT_MIN_GAP_PX in computeDownwardOverlapAvoidance so adjacent compact columns are not disturbed", () => {
+    // Persisted node.width is 300px, but collapsed pure-title width is 180px.
+    // Column 0 is at x=0, Column 1 is at x=240 (60px gap from 180px collapsed root, but would collide if 300px were used!).
+    const root = createNoteNode({
+      id: "root",
+      workspaceId: "ws-1",
+      x: 0,
+      y: 100,
+      width: 300,
+      height: null,
+      title: "根节点",
+    });
+    const childTop = createNoteNode({
+      id: "child-top",
+      workspaceId: "ws-1",
+      x: 240,
+      y: 100,
+      width: 300,
+      height: null,
+      title: "子分支 A",
+    });
+    // childBottom overlaps childTop vertically after fontScale grew childTop to 52px
+    const childBottom = createNoteNode({
+      id: "child-bottom",
+      workspaceId: "ws-1",
+      x: 240,
+      y: 148,
+      width: 300,
+      height: null,
+      title: "子分支 B",
+    });
+
+    const nodeSizes = new Map([
+      ["root", { width: 180, height: 48 }],
+      ["child-top", { width: 180, height: 52 }],
+      ["child-bottom", { width: 180, height: 44 }],
+    ]);
+    const heights = new Map([
+      ["root", 48],
+      ["child-top", 52],
+      ["child-bottom", 44],
+    ]);
+
+    const moved = computeDownwardOverlapAvoidance(
+      [root, childTop, childBottom],
+      heights,
+      AUTO_LAYOUT_MIN_GAP_PX,
+      nodeSizes,
+    );
+
+    // Adjacent column childTop MUST NOT be pushed down by root!
+    expect(moved.has("root")).toBe(false);
+    expect(moved.has("child-top")).toBe(false);
+    // Same-column overlapping childBottom IS pushed cleanly to 100 + 52 + 12 = 164
+    expect(moved.get("child-bottom")).toBe(100 + 52 + AUTO_LAYOUT_MIN_GAP_PX);
   });
 });

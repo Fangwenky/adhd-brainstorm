@@ -281,6 +281,13 @@ async function seedM2Storage(): Promise<MemoryStorage> {
   return storage;
 }
 
+function must<T>(value: T | null | undefined, label: string): T {
+  if (value === null || value === undefined) {
+    throw new Error(`Expected ${label} to be present`);
+  }
+  return value;
+}
+
 describe("ADHD-Brainstorm v0.8-M2: Pure-Title Nodes, Floating Expand State Machine, Compact Layout & 3-Level LOD", () => {
   beforeEach(() => {
     localStorage.clear();
@@ -304,12 +311,30 @@ describe("ADHD-Brainstorm v0.8-M2: Pure-Title Nodes, Floating Expand State Machi
       expect(meta.get("n-leaf-empty")?.tier).toBe("leaf");
 
       const noop = vi.fn();
-      const rootNode = bundle.nodes.find((n) => n.id === "n-root")!;
-      const branchNode = bundle.nodes.find((n) => n.id === "n-branch")!;
-      const leafRichNode = bundle.nodes.find((n) => n.id === "n-leaf-rich")!;
-      const leafEmptyNode = bundle.nodes.find((n) => n.id === "n-leaf-empty")!;
-      const tblNode = bundle.nodes.find((n) => n.id === "n-table")!;
-      const tlNode = bundle.nodes.find((n) => n.id === "n-timeline")!;
+      const rootNode = must(
+        bundle.nodes.find((n) => n.id === "n-root"),
+        "n-root",
+      );
+      const branchNode = must(
+        bundle.nodes.find((n) => n.id === "n-branch"),
+        "n-branch",
+      );
+      const leafRichNode = must(
+        bundle.nodes.find((n) => n.id === "n-leaf-rich"),
+        "n-leaf-rich",
+      );
+      const leafEmptyNode = must(
+        bundle.nodes.find((n) => n.id === "n-leaf-empty"),
+        "n-leaf-empty",
+      );
+      const tblNode = must(
+        bundle.nodes.find((n) => n.id === "n-table"),
+        "n-table",
+      );
+      const tlNode = must(
+        bundle.nodes.find((n) => n.id === "n-timeline"),
+        "n-timeline",
+      );
 
       const { container } = render(
         <div>
@@ -397,35 +422,35 @@ describe("ADHD-Brainstorm v0.8-M2: Pure-Title Nodes, Floating Expand State Machi
       );
 
       // Root node: inverted tier class + ◆ diamond prefix + detail dot
-      const rootEl = container.querySelector('[data-node-id="n-root"]')!;
+      const rootEl = must(container.querySelector('[data-node-id="n-root"]'), "rootEl");
       expect(rootEl.classList.contains("card--tier-root")).toBe(true);
       expect(rootEl.classList.contains("is-collapsed")).toBe(true);
       expect(rootEl.querySelector('[data-root-badge="true"]')?.textContent).toBe("◆");
       expect(rootEl.querySelector('[data-node-has-detail-dot="true"]')).toBeTruthy();
 
       // Branch node with empty content: branch class, NO detail dot
-      const branchEl = container.querySelector('[data-node-id="n-branch"]')!;
+      const branchEl = must(container.querySelector('[data-node-id="n-branch"]'), "branchEl");
       expect(branchEl.classList.contains("card--tier-branch")).toBe(true);
       expect(branchEl.querySelector('[data-node-has-detail-dot="true"]')).toBeNull();
 
       // Rich leaf: pure title ONLY on collapsed face (no keyPoints list or body hint), HAS 4px detail dot
-      const richEl = container.querySelector('[data-node-id="n-leaf-rich"]')!;
+      const richEl = must(container.querySelector('[data-node-id="n-leaf-rich"]'), "richEl");
       expect(richEl.classList.contains("card--tier-leaf")).toBe(true);
       expect(richEl.querySelector('[data-node-has-detail-dot="true"]')).toBeTruthy();
       expect(richEl.querySelector('[data-note-keypoints="true"]')).toBeNull();
       expect(richEl.querySelector('[data-note-body-hint="true"]')).toBeNull();
 
       // Empty leaf: NO detail dot
-      const emptyEl = container.querySelector('[data-node-id="n-leaf-empty"]')!;
+      const emptyEl = must(container.querySelector('[data-node-id="n-leaf-empty"]'), "emptyEl");
       expect(emptyEl.querySelector('[data-node-has-detail-dot="true"]')).toBeNull();
 
       // Table & Timeline collapsed pills: compact badges + detail dots + NO inline table/checkboxes yet
-      const tableEl = container.querySelector('[data-node-id="n-table"]')!;
+      const tableEl = must(container.querySelector('[data-node-id="n-table"]'), "tableEl");
       expect(tableEl.querySelector('[data-node-kind-badge="true"]')?.textContent).toBe("3×4 表");
       expect(tableEl.querySelector('[data-node-has-detail-dot="true"]')).toBeTruthy();
       expect(tableEl.querySelector("table")).toBeNull();
 
-      const timelineEl = container.querySelector('[data-node-id="n-timeline"]')!;
+      const timelineEl = must(container.querySelector('[data-node-id="n-timeline"]'), "timelineEl");
       expect(timelineEl.querySelector('[data-node-kind-badge="true"]')?.textContent).toBe("5 项");
       expect(timelineEl.querySelector('[data-node-has-detail-dot="true"]')).toBeTruthy();
       expect(timelineEl.querySelector('input[type="checkbox"]')).toBeNull();
@@ -589,7 +614,7 @@ describe("ADHD-Brainstorm v0.8-M2: Pure-Title Nodes, Floating Expand State Machi
       vi.useFakeTimers();
 
       const getCard = (id: string) =>
-        container.querySelector<HTMLElement>(`[data-node-id="${id}"]`)!;
+        must(container.querySelector<HTMLElement>(`[data-node-id="${id}"]`), `card ${id}`);
 
       // Snapshot initial coordinates of every sibling card
       const beforeCoords = new Map<string, { left: string; top: string }>();
@@ -615,9 +640,10 @@ describe("ADHD-Brainstorm v0.8-M2: Pure-Title Nodes, Floating Expand State Machi
       expect(
         getCard("n-leaf-rich").querySelector('[data-node-parent-crumb="true"]')?.textContent,
       ).toContain("02 上下文装配");
-      const expandedBody =
-        getCard("n-leaf-rich").querySelector<HTMLElement>(".card__expanded-body");
-      expect(expandedBody).toBeTruthy();
+      const expandedBody = must(
+        getCard("n-leaf-rich").querySelector<HTMLElement>(".card__expanded-body"),
+        "expandedBody",
+      );
       expect(shouldAllowNativeWheelScroll(expandedBody)).toBe(true);
 
       // Verify 0px displacement for EVERY OTHER node
@@ -628,7 +654,7 @@ describe("ADHD-Brainstorm v0.8-M2: Pure-Title Nodes, Floating Expand State Machi
 
       // Clicking inside .card__expanded-body MUST NOT collapse the card
       vi.advanceTimersByTime(500);
-      fireEvent.click(expandedBody!, { clientX: 660, clientY: 200 });
+      fireEvent.click(expandedBody, { clientX: 660, clientY: 200 });
       vi.advanceTimersByTime(300);
       expect(getCard("n-leaf-rich").dataset.expanded).toBe("true");
 
@@ -640,9 +666,10 @@ describe("ADHD-Brainstorm v0.8-M2: Pure-Title Nodes, Floating Expand State Machi
 
       // Clicking title of expanded card after >300ms arms 180ms collapse timer -> collapses cleanly
       vi.advanceTimersByTime(500);
-      const tableTitle = getCard("n-table").querySelector<HTMLElement>(
-        '[data-card-expand-title="true"]',
-      )!;
+      const tableTitle = must(
+        getCard("n-table").querySelector<HTMLElement>('[data-card-expand-title="true"]'),
+        "tableTitle",
+      );
       fireEvent.click(tableTitle, { clientX: 380, clientY: 290 });
       expect(getCard("n-table").dataset.expanded).toBe("true"); // still waiting 180ms
       act(() => {
@@ -670,9 +697,12 @@ describe("ADHD-Brainstorm v0.8-M2: Pure-Title Nodes, Floating Expand State Machi
       // 1) Click card -> click "在侧栏打开" -> opens Card tab
       vi.advanceTimersByTime(400);
       fireEvent.click(getCard("n-leaf-rich"), { clientX: 640, clientY: 130 });
-      const openSidebarBtn = getCard("n-leaf-rich").querySelector<HTMLButtonElement>(
-        '[data-open-in-sidebar-btn="n-leaf-rich"]',
-      )!;
+      const openSidebarBtn = must(
+        getCard("n-leaf-rich").querySelector<HTMLButtonElement>(
+          '[data-open-in-sidebar-btn="n-leaf-rich"]',
+        ),
+        "openSidebarBtn",
+      );
       fireEvent.click(openSidebarBtn);
       const panel = container.querySelector<HTMLElement>("[data-unified-panel]");
       expect(panel).toBeTruthy();
@@ -722,7 +752,7 @@ describe("ADHD-Brainstorm v0.8-M2: Pure-Title Nodes, Floating Expand State Machi
       vi.advanceTimersByTime(400);
       fireEvent.click(getCard("n-leaf-rich"), { clientX: 640, clientY: 130 });
       expect(getCard("n-leaf-rich").dataset.expanded).toBe("true");
-      const wsLayer = container.querySelector<HTMLElement>(".workspace-layer")!;
+      const wsLayer = must(container.querySelector<HTMLElement>(".workspace-layer"), "wsLayer");
       fireEvent.pointerDown(wsLayer, { pointerId: 2, button: 0, clientX: 20, clientY: 20 });
       fireEvent.pointerUp(wsLayer, { pointerId: 2, button: 0, clientX: 20, clientY: 20 });
       expect(getCard("n-leaf-rich").dataset.expanded).toBe("false");
@@ -754,8 +784,11 @@ describe("ADHD-Brainstorm v0.8-M2: Pure-Title Nodes, Floating Expand State Machi
         expect(el).toBeTruthy();
         return el as HTMLElement;
       });
-      const wsLayer = container.querySelector<HTMLElement>(".workspace-layer")!;
-      const worldEl = container.querySelector<HTMLElement>(".workspace-layer .world-container")!;
+      const wsLayer = must(container.querySelector<HTMLElement>(".workspace-layer"), "wsLayer");
+      const worldEl = must(
+        container.querySelector<HTMLElement>(".workspace-layer .world-container"),
+        "worldEl",
+      );
 
       // Expand card at normal zoom
       fireEvent.click(richCard, { clientX: 640, clientY: 130 });
@@ -799,7 +832,10 @@ describe("ADHD-Brainstorm v0.8-M2: Pure-Title Nodes, Floating Expand State Machi
       const rootEl = container.querySelector<HTMLElement>(".spatial-root");
       expect(rootEl?.dataset.mobile).toBe("true");
 
-      const richCard = container.querySelector<HTMLElement>('[data-node-id="n-leaf-rich"]')!;
+      const richCard = must(
+        container.querySelector<HTMLElement>('[data-node-id="n-leaf-rich"]'),
+        "richCard",
+      );
       expect(richCard.classList.contains("is-collapsed")).toBe(true);
       expect(richCard.querySelector('[data-node-has-detail-dot="true"]')).toBeTruthy();
 
@@ -927,6 +963,16 @@ describe("ADHD-Brainstorm v0.8-M2: Pure-Title Nodes, Floating Expand State Machi
         createdAt: 2,
         updatedAt: 2,
       });
+      const n3 = createNoteNode({
+        id: "n3",
+        workspaceId: "w",
+        title: "Other Branch",
+        parentId: "n1",
+        x: 300,
+        y: 160,
+        createdAt: 2,
+        updatedAt: 2,
+      });
       const branchEdge = createCanvasEdge({
         id: "e-branch",
         workspaceId: "w",
@@ -937,18 +983,29 @@ describe("ADHD-Brainstorm v0.8-M2: Pure-Title Nodes, Floating Expand State Machi
         createdAt: 3,
         updatedAt: 3,
       });
-      const crossEdge = createCanvasEdge({
-        id: "e-cross",
+      const parentChildCrossEdge = createCanvasEdge({
+        id: "e-cross-pc",
         workspaceId: "w",
         sourceNodeId: "n1",
         targetNodeId: "n2",
         kind: "cross_link",
-        label: "依赖",
+        label: "父子隐藏",
         createdAt: 4,
         updatedAt: 4,
       });
+      const crossBranchEdge = createCanvasEdge({
+        id: "e-cross",
+        workspaceId: "w",
+        sourceNodeId: "n2",
+        targetNodeId: "n3",
+        kind: "cross_link",
+        label: "依赖",
+        createdAt: 5,
+        updatedAt: 5,
+      });
       const curve1: CubicBezier = [160, 20, 210, 20, 250, 20, 300, 20];
-      const curve2: CubicBezier = [160, 40, 210, 90, 250, 90, 300, 40];
+      const curvePc: CubicBezier = [160, 32, 210, 62, 250, 62, 300, 32];
+      const curve2: CubicBezier = [370, 36, 370, 80, 370, 120, 370, 160];
       const routed: RoutedEdge[] = [
         {
           id: "e-branch",
@@ -962,14 +1019,25 @@ describe("ADHD-Brainstorm v0.8-M2: Pure-Title Nodes, Floating Expand State Machi
           hasSourceAnchorDot: false,
         },
         {
-          id: "e-cross",
+          id: "e-cross-pc",
           sourceId: "n1",
           targetId: "n2",
           sides: ["r", "l"],
+          curve: curvePc,
+          mid: [230, 55],
+          start: [160, 32],
+          end: [300, 32],
+          hasSourceAnchorDot: false,
+        },
+        {
+          id: "e-cross",
+          sourceId: "n2",
+          targetId: "n3",
+          sides: ["b", "t"],
           curve: curve2,
-          mid: [230, 77],
-          start: [160, 40],
-          end: [300, 40],
+          mid: [370, 98],
+          start: [370, 36],
+          end: [370, 160],
           hasSourceAnchorDot: false,
         },
       ];
@@ -1001,10 +1069,20 @@ describe("ADHD-Brainstorm v0.8-M2: Pure-Title Nodes, Floating Expand State Machi
             textLength: 5,
             streaming: false,
           },
+          {
+            node: n3,
+            width: 140,
+            height: 36,
+            tier: "leaf",
+            offsetX: 0,
+            offsetY: 0,
+            textLength: 12,
+            streaming: false,
+          },
         ],
-        edges: [branchEdge, crossEdge],
+        edges: [branchEdge, parentChildCrossEdge, crossBranchEdge],
         routedEdges: routed,
-        hoveredEdgeId: "e-branch",
+        hoveredEdgeId: "e-cross-pc",
         selectedEdgeId: null,
         highlightedEdgeTargetId: null,
         bornAtMsByEdgeId: new Map(),
@@ -1014,7 +1092,8 @@ describe("ADHD-Brainstorm v0.8-M2: Pure-Title Nodes, Floating Expand State Machi
       };
       renderer.renderWorkspace(frameFull);
 
-      // Branch edge label ("上下文") MUST NEVER be drawn, even when hovered; cross_link ("依赖") IS drawn
+      // Branch edge ("上下文") AND direct parent-child cross_link ("父子隐藏") MUST hide labels even when hovered;
+      // true lateral cross-branch cross_link ("依赖") IS drawn!
       expect(fillTexts).toEqual(["依赖"]);
 
       // Far LOD (< 0.45): root renders solid ink dot, leaf renders hollow ring (canvas fill + ink stroke)
@@ -1057,6 +1136,435 @@ describe("ADHD-Brainstorm v0.8-M2: Pure-Title Nodes, Floating Expand State Machi
       expect(stylesCss).toContain(".card__expanded-body");
       expect(tokensCss).toContain("--node-root-bg: var(--ink-1);");
       expect(tokensCss).toContain("--node-root-fg: var(--on-ink);");
+    });
+  });
+
+  describe("5. Round 2 P1/P2 root-cause regressions", () => {
+    it("[P1-1] excludes [data-card-expanded-body='true'] from card drag on NoteCard, TableCard & TimelineTaskCard while preserving header drag and text selection CSS", () => {
+      const bundle = buildM2Fixture();
+      const noteNode = must(
+        bundle.nodes.find((n) => n.id === "n-leaf-rich"),
+        "noteNode",
+      );
+      const tableNode = must(
+        bundle.nodes.find((n) => n.id === "n-table"),
+        "tableNode",
+      );
+      const tlNode = must(
+        bundle.nodes.find((n) => n.id === "n-timeline"),
+        "tlNode",
+      );
+      const onDragStart = vi.fn();
+      const noop = vi.fn();
+
+      const { container } = render(
+        <div>
+          <NoteCard
+            node={noteNode as never}
+            selected={false}
+            expanded={true}
+            nodeTier="leaf"
+            dragging={false}
+            onSelect={noop}
+            onHoverChange={noop}
+            onFocusChange={noop}
+            onDragStart={onDragStart}
+            onUpdateNote={noop}
+            onRegisterElement={noop}
+          />
+          <TableCard
+            node={tableNode as never}
+            selected={false}
+            expanded={true}
+            editing={false}
+            nodeTier="leaf"
+            dragging={false}
+            onSelect={noop}
+            onHoverChange={noop}
+            onFocusChange={noop}
+            onDragStart={onDragStart}
+            onUpdateTable={noop}
+            onRegisterElement={noop}
+          />
+          <TimelineTaskCard
+            node={tlNode as never}
+            selected={false}
+            expanded={true}
+            editing={false}
+            nodeTier="leaf"
+            dragging={false}
+            onSelect={noop}
+            onHoverChange={noop}
+            onFocusChange={noop}
+            onDragStart={onDragStart}
+            onToggleTaskStatus={noop}
+            onRegisterElement={noop}
+          />
+        </div>,
+      );
+
+      // Pointerdown inside expanded bodies MUST NOT trigger onDragStart
+      const noteBody = must(
+        container.querySelector('[data-node-id="n-leaf-rich"] [data-card-expanded-body="true"]'),
+        "noteBody",
+      );
+      const tableBody = must(
+        container.querySelector('[data-node-id="n-table"] [data-card-expanded-body="true"]'),
+        "tableBody",
+      );
+      const tlBody = must(
+        container.querySelector('[data-node-id="n-timeline"] [data-card-expanded-body="true"]'),
+        "tlBody",
+      );
+      fireEvent.pointerDown(noteBody, { button: 0, clientX: 100, clientY: 100 });
+      fireEvent.pointerDown(tableBody, { button: 0, clientX: 100, clientY: 100 });
+      fireEvent.pointerDown(tlBody, { button: 0, clientX: 100, clientY: 100 });
+      expect(onDragStart).not.toHaveBeenCalled();
+
+      // Pointerdown on expanded header drag handle DOES trigger onDragStart
+      const noteHandle = must(
+        container.querySelector('[data-node-id="n-leaf-rich"] [data-card-drag-handle="true"]'),
+        "noteHandle",
+      );
+      fireEvent.pointerDown(noteHandle, { button: 0, clientX: 100, clientY: 40 });
+      expect(onDragStart).toHaveBeenCalledTimes(1);
+
+      // Verify styles.css restores user-select: text and cursor: auto on expanded body + fixes P1-10/P1-11/P2-1/P2-2
+      const stylesCss = readFileSync(resolve(process.cwd(), "src/styles.css"), "utf8");
+      expect(stylesCss).toContain(".card.is-expanded .card__expanded-body");
+      expect(stylesCss).toContain("user-select: text;");
+      expect(stylesCss).toContain(".card.is-collapsed.card--tier-root .note__stream-dot");
+      expect(stylesCss).toContain("0 0 0 2px var(--surface-canvas)");
+      expect(stylesCss).toContain(".card__expanded-preview .md");
+      expect(stylesCss).toContain(
+        '[data-lod="mid"] .card.is-collapsed.card--tier-leaf .card-quick-delete',
+      );
+      expect(stylesCss).not.toContain(".card__quick-delete");
+      expect(stylesCss).toContain(".timeline__body.card__expanded-body");
+    });
+
+    it("[P1-2] clicking or double-clicking a task label inside expanded TimelineTaskCard never collapses the card or hijacks card title edit", async () => {
+      const storage = await seedM2Storage();
+      const { container } = render(
+        <SpatialApp
+          initialWorkspaceId="ws-m2"
+          storage={storage}
+          fetchImpl={createOfflineFetch()}
+        />,
+      );
+
+      await waitFor(() => {
+        expect(container.querySelector('[data-node-id="n-timeline"]')).toBeTruthy();
+      });
+
+      vi.useFakeTimers();
+      const getTimeline = () =>
+        must(container.querySelector<HTMLElement>('[data-node-id="n-timeline"]'), "n-timeline");
+
+      // Expand timeline card
+      fireEvent.click(getTimeline(), { clientX: 380, clientY: 420 });
+      expect(getTimeline().dataset.expanded).toBe("true");
+
+      // Wait > 300ms so a title click would arm collapse, then click task label
+      vi.advanceTimersByTime(500);
+      const taskLabel = must(
+        getTimeline().querySelector<HTMLButtonElement>(".timeline__task-label"),
+        "taskLabel",
+      );
+      fireEvent.click(taskLabel, { clientX: 400, clientY: 470 });
+      act(() => {
+        vi.advanceTimersByTime(300);
+      });
+      // Card MUST stay expanded (no collapse) and NOT enter card-level header editing
+      expect(getTimeline().dataset.expanded).toBe("true");
+      expect(getTimeline().dataset.editing).toBe("false");
+
+      // Double-clicking task label opens inline task edit form, NOT card title edit
+      fireEvent.doubleClick(taskLabel);
+      expect(getTimeline().dataset.editing).toBe("false");
+      expect(getTimeline().querySelector('input[aria-label="编辑任务标题"]')).toBeTruthy();
+    });
+
+    it("[P1-3] preserves 300ms double-click-to-edit when right sidebar is open on Card tab", async () => {
+      const storage = await seedM2Storage();
+      const { container } = render(
+        <SpatialApp
+          initialWorkspaceId="ws-m2"
+          storage={storage}
+          fetchImpl={createOfflineFetch()}
+        />,
+      );
+
+      await waitFor(() => {
+        expect(container.querySelector('[data-node-id="n-leaf-rich"]')).toBeTruthy();
+      });
+
+      vi.useFakeTimers();
+      const getCard = (id: string) =>
+        must(container.querySelector<HTMLElement>(`[data-node-id="${id}"]`), `card ${id}`);
+
+      // Open right sidebar on Card tab via n-leaf-rich
+      fireEvent.click(getCard("n-leaf-rich"), { clientX: 640, clientY: 130 });
+      const openBtn = must(
+        getCard("n-leaf-rich").querySelector<HTMLButtonElement>(
+          '[data-open-in-sidebar-btn="n-leaf-rich"]',
+        ),
+        "openBtn",
+      );
+      fireEvent.click(openBtn);
+      expect(container.querySelector<HTMLElement>("[data-unified-panel]")?.dataset.panelMode).toBe(
+        "card",
+      );
+
+      // Now double-click n-leaf-empty within 300ms while Card tab is open
+      vi.advanceTimersByTime(500);
+      fireEvent.click(getCard("n-leaf-empty"), { clientX: 640, clientY: 230 });
+      expect(getCard("n-leaf-empty").dataset.expanded).toBe("true");
+      expect(
+        container.querySelector<HTMLElement>("[data-unified-panel]")?.dataset.panelNodeId,
+      ).toBe("n-leaf-empty");
+
+      vi.advanceTimersByTime(100);
+      fireEvent.click(getCard("n-leaf-empty"), { clientX: 640, clientY: 230 });
+      expect(getCard("n-leaf-empty").dataset.editing).toBe("true");
+    });
+
+    it("[P1-4] preserves exact TableCard cell/header focus target when entering edit via double-click state machine", async () => {
+      const storage = await seedM2Storage();
+      const { container } = render(
+        <SpatialApp
+          initialWorkspaceId="ws-m2"
+          storage={storage}
+          fetchImpl={createOfflineFetch()}
+        />,
+      );
+
+      await waitFor(() => {
+        expect(container.querySelector('[data-node-id="n-table"]')).toBeTruthy();
+      });
+
+      vi.useFakeTimers();
+      const getTable = () =>
+        must(container.querySelector<HTMLElement>('[data-node-id="n-table"]'), "n-table");
+
+      // Expand table card
+      fireEvent.click(getTable(), { clientX: 380, clientY: 290 });
+      expect(getTable().dataset.expanded).toBe("true");
+
+      // Wait > 300ms then double-click cell (1, 2) via two clicks within 100ms
+      vi.advanceTimersByTime(500);
+      const targetCell = must(
+        getTable().querySelector<HTMLTextAreaElement>('[data-table-cell="1:2"]'),
+        "cell 1:2",
+      );
+      fireEvent.click(targetCell, { clientX: 460, clientY: 360 });
+      vi.advanceTimersByTime(80);
+      fireEvent.click(targetCell, { clientX: 460, clientY: 360 });
+
+      expect(getTable().dataset.editing).toBe("true");
+      expect(document.activeElement).toBe(
+        getTable().querySelector<HTMLTextAreaElement>('[data-table-cell="1:2"]'),
+      );
+
+      // Exit edit, stay expanded, then double-click header column 1
+      fireEvent.keyDown(window, { key: "Escape" });
+      expect(getTable().dataset.editing).toBe("false");
+      expect(getTable().dataset.expanded).toBe("true");
+
+      vi.advanceTimersByTime(500);
+      const headerCol1 = must(
+        getTable().querySelector<HTMLInputElement>('[data-table-header="1"]'),
+        "header 1",
+      );
+      fireEvent.click(headerCol1, { clientX: 420, clientY: 330 });
+      vi.advanceTimersByTime(80);
+      fireEvent.click(headerCol1, { clientX: 420, clientY: 330 });
+
+      expect(getTable().dataset.editing).toBe("true");
+      expect(document.activeElement).toBe(
+        getTable().querySelector<HTMLInputElement>('[data-table-header="1"]'),
+      );
+    });
+
+    it("[P1-5 & P1-6] cancels in-flight far-zoom flyZoomAndExpandNode on Escape or deletion and keeps worldEl free of inline opacity/visibility overrides", async () => {
+      const storage = await seedM2Storage();
+      const { container } = render(
+        <SpatialApp
+          initialWorkspaceId="ws-m2"
+          storage={storage}
+          fetchImpl={createOfflineFetch()}
+        />,
+      );
+
+      const richCard = await waitFor(() => {
+        const el = container.querySelector<HTMLElement>('[data-node-id="n-leaf-rich"]');
+        expect(el).toBeTruthy();
+        return must(el, "richCard");
+      });
+      const wsLayer = must(container.querySelector<HTMLElement>(".workspace-layer"), "wsLayer");
+      const worldEl = must(
+        container.querySelector<HTMLElement>(".workspace-layer .world-container"),
+        "worldEl",
+      );
+
+      // Zoom out below 0.60 into Mid LOD
+      for (let i = 0; i < 6; i += 1) {
+        fireEvent.wheel(wsLayer, { deltaY: 100, ctrlKey: false, clientX: 640, clientY: 360 });
+      }
+      await waitFor(() => {
+        expect(worldEl.dataset.lod).toBe("mid");
+      });
+
+      // Verify P1-6: worldEl has NO inline opacity/visibility override in Mid LOD
+      expect(worldEl.style.opacity).toBe("");
+      expect(worldEl.style.visibility).toBe("");
+
+      // Start animated flyZoomAndExpandNode (non-reduced motion) then immediately press Escape
+      fireEvent.click(richCard, { clientX: 640, clientY: 130 });
+      fireEvent.keyDown(window, { key: "Escape" });
+
+      // Wait several frames -> card MUST NOT late-expand and workspace remains active
+      await new Promise((r) => setTimeout(r, 80));
+      expect(richCard.dataset.expanded).toBe("false");
+      expect(container.querySelector('[data-node-id="n-leaf-rich"]')).toBeTruthy();
+
+      // Start flyZoomAndExpandNode again, then delete the node mid-flight -> never resurrects/expands
+      fireEvent.click(richCard, { clientX: 640, clientY: 130 });
+      const deleteBtn = richCard.querySelector<HTMLButtonElement>(".card-quick-delete");
+      if (deleteBtn) {
+        fireEvent.click(deleteBtn);
+      }
+      await new Promise((r) => setTimeout(r, 80));
+      expect(container.querySelector('[data-expanded="true"]')).toBeNull();
+    });
+
+    it("[P2-3 & P2-5] closes TableCard/TimelineTaskCard menus on collapse and blocks double-click edit while actively streaming", async () => {
+      const bundle = buildM2Fixture();
+      const tableNode = must(
+        bundle.nodes.find((n) => n.id === "n-table"),
+        "tableNode",
+      );
+      const noop = vi.fn();
+
+      const { container, rerender } = render(
+        <TableCard
+          node={tableNode as never}
+          selected={false}
+          expanded={true}
+          editing={false}
+          nodeTier="leaf"
+          dragging={false}
+          onSelect={noop}
+          onHoverChange={noop}
+          onFocusChange={noop}
+          onDragStart={noop}
+          onUpdateTable={noop}
+          onDeleteNode={noop}
+          onRegisterElement={noop}
+        />,
+      );
+
+      const moreBtn = must(
+        container.querySelector<HTMLButtonElement>('button[aria-label="表格更多操作"]'),
+        "moreBtn",
+      );
+      fireEvent.click(moreBtn);
+      expect(container.querySelector('[role="menu"]')).toBeTruthy();
+
+      // Collapse card -> menu closes automatically and stays closed on re-expand
+      rerender(
+        <TableCard
+          node={tableNode as never}
+          selected={false}
+          expanded={false}
+          editing={false}
+          nodeTier="leaf"
+          dragging={false}
+          onSelect={noop}
+          onHoverChange={noop}
+          onFocusChange={noop}
+          onDragStart={noop}
+          onUpdateTable={noop}
+          onDeleteNode={noop}
+          onRegisterElement={noop}
+        />,
+      );
+      rerender(
+        <TableCard
+          node={tableNode as never}
+          selected={false}
+          expanded={true}
+          editing={false}
+          nodeTier="leaf"
+          dragging={false}
+          onSelect={noop}
+          onHoverChange={noop}
+          onFocusChange={noop}
+          onDragStart={noop}
+          onUpdateTable={noop}
+          onDeleteNode={noop}
+          onRegisterElement={noop}
+        />,
+      );
+      expect(container.querySelector('[role="menu"]')).toBeNull();
+      cleanup();
+
+      // P2-5: Actively streaming node MUST NOT enter inline edit via 300ms double-click
+      const storage = new MemoryStorage();
+      const streamingNode = createNoteNode({
+        id: "n-streaming",
+        workspaceId: "ws-stream",
+        title: "正在生成中",
+        content: "流式内容...",
+        x: 100,
+        y: 100,
+        height: null,
+        aiMeta: {
+          providerId: "demo",
+          model: "demo",
+          status: "streaming",
+          timestampLabel: "10:00",
+        },
+        createdAt: 1,
+        updatedAt: 1,
+      });
+      await storage.putEntity(
+        "workspaces",
+        workspaceToSyncInput(
+          createWorkspace({
+            id: "ws-stream",
+            title: "Streaming Test",
+            cardCount: 1,
+            createdAt: 1,
+            updatedAt: 1,
+          }),
+        ),
+        { skipOutbox: true },
+      );
+      await storage.putEntity("nodes", canvasNodeToSyncInput(streamingNode), { skipOutbox: true });
+
+      const mounted = render(
+        <SpatialApp
+          initialWorkspaceId="ws-stream"
+          storage={storage}
+          fetchImpl={createOfflineFetch()}
+        />,
+      );
+      await waitFor(() => {
+        expect(mounted.container.querySelector('[data-node-id="n-streaming"]')).toBeTruthy();
+      });
+
+      vi.useFakeTimers();
+      const streamCard = must(
+        mounted.container.querySelector<HTMLElement>('[data-node-id="n-streaming"]'),
+        "streamCard",
+      );
+      fireEvent.click(streamCard, { clientX: 120, clientY: 120 });
+      expect(streamCard.dataset.expanded).toBe("true");
+      vi.advanceTimersByTime(100);
+      fireEvent.click(streamCard, { clientX: 120, clientY: 120 });
+      // Streaming guard keeps editing === "false"
+      expect(streamCard.dataset.editing).toBe("false");
     });
   });
 });

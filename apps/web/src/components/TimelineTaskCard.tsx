@@ -146,6 +146,9 @@ export const TimelineTaskCard = memo(function TimelineTaskCard({
   const addTaskInputRef = useRef<HTMLInputElement | null>(null);
 
   const canEditHeader = Boolean(onUpdateHeader || onUpdateTitle);
+  const effectiveTier: NodeTreeTier = nodeTier ?? (node.isRoot ? "root" : "leaf");
+  const isRootTier = effectiveTier === "root" || node.isRoot;
+  const isExpandedView = expanded || editing;
 
   useEffect(() => {
     if (editing && canEditHeader) {
@@ -196,10 +199,10 @@ export const TimelineTaskCard = memo(function TimelineTaskCard({
   );
 
   useEffect(() => {
-    if (menuCloseSeq > 0) {
+    if (menuCloseSeq > 0 || !isExpandedView) {
       setMenuOpen(false);
     }
-  }, [menuCloseSeq]);
+  }, [isExpandedView, menuCloseSeq]);
 
   useEffect(() => {
     onMenuOpenChange?.(node.id, menuOpen);
@@ -248,10 +251,6 @@ export const TimelineTaskCard = memo(function TimelineTaskCard({
     },
     [node.id, onRegisterElement],
   );
-
-  const effectiveTier: NodeTreeTier = nodeTier ?? (node.isRoot ? "root" : "leaf");
-  const isRootTier = effectiveTier === "root" || node.isRoot;
-  const isExpandedView = expanded || editing;
 
   const resolvedCollapsedWidth = useMemo(
     () => collapsedWidth ?? estimateNodeSize(node, { expanded: false, isRoot: isRootTier }).width,
@@ -361,8 +360,17 @@ export const TimelineTaskCard = memo(function TimelineTaskCard({
       onMouseLeave={() => onHoverChange(node.id, false)}
       onPointerDown={(e) => {
         onSelect(node.id);
-        if (!editing && !isNonDraggableControlTarget(e.target as Element | null, false)) {
-          onDragStart(node.id, e);
+        const targetEl = e.target as Element | null;
+        if (!editing) {
+          if (!targetEl?.closest("button, input, textarea, [data-no-drag], .popover-menu")) {
+            pendingClickCoordsRef.current = { x: e.clientX, y: e.clientY };
+          }
+          if (
+            !isNonDraggableControlTarget(targetEl, false) &&
+            !targetEl?.closest("[data-card-expanded-body='true']")
+          ) {
+            onDragStart(node.id, e);
+          }
         }
       }}
       onClick={(e) => {
@@ -371,6 +379,7 @@ export const TimelineTaskCard = memo(function TimelineTaskCard({
         if (targetEl?.closest("button, input, textarea, [data-no-drag], .popover-menu")) {
           return;
         }
+        pendingClickCoordsRef.current = { x: e.clientX, y: e.clientY };
         const onTitleArea =
           !isExpandedView || Boolean(targetEl?.closest("[data-card-expand-title='true']"));
         onClickCard?.(node.id, {
@@ -584,7 +593,7 @@ export const TimelineTaskCard = memo(function TimelineTaskCard({
                         onClick={(e) => {
                           if (!editing && !isEditing) {
                             e.stopPropagation();
-                            onClickCard?.(node.id);
+                            onSelect(node.id);
                           }
                         }}
                         onDoubleClick={(e) => {

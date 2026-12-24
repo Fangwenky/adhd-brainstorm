@@ -338,12 +338,12 @@ describe("ADHD-Brainstorm PR #22 (v0.3.2) Round 2 — Root-Cause Regressions", (
       stepFrames(160, 16);
     });
 
-    // note-top bottom = 100 + 300 = 400 -> note-bottom must be pushed to >= 424 (24px clearance)!
+    // note-top bottom = 100 + 300 = 400 -> note-bottom must be pushed to >= 412 (v0.8-M2 AUTO_LAYOUT_MIN_GAP_PX = 12px clearance)!
     await waitFor(async () => {
       const persistedBottom = await storage.getEntity("nodes", "note-bottom");
-      expect(persistedBottom?.y).toBeGreaterThanOrEqual(424);
+      expect(persistedBottom?.y).toBeGreaterThanOrEqual(412);
     });
-    expect(Number.parseFloat(bottomEl.style.top)).toBeGreaterThanOrEqual(424);
+    expect(Number.parseFloat(bottomEl.style.top)).toBeGreaterThanOrEqual(412);
   });
 
   // =========================================================================

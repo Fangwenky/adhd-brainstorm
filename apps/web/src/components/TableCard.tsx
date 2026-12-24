@@ -168,12 +168,55 @@ export const TableCard = memo(function TableCard({
   const atMaxColumns = columns.length >= TABLE_BOUNDS.maxColumns;
   const atMaxRows = rows.length >= TABLE_BOUNDS.maxRows;
   const canEditFields = editing && !streaming;
+  const effectiveTier: NodeTreeTier = nodeTier ?? (node.isRoot ? "root" : "leaf");
+  const isRootTier = effectiveTier === "root" || node.isRoot;
+  const isExpandedView = expanded || editing;
+
+  const recordPendingFocusTarget = useCallback(
+    (targetEl: Element | null, clientX: number, clientY: number) => {
+      pendingFocusCellRef.current = null;
+      pendingFocusHeaderIdxRef.current = null;
+      pendingFocusTitleRef.current = false;
+      pendingHeaderClickCoordsRef.current = null;
+      if (!targetEl) {
+        return;
+      }
+      const cellEl =
+        targetEl.closest<HTMLElement>("[data-table-cell]") ??
+        targetEl.closest("td.table-card__td")?.querySelector<HTMLElement>("[data-table-cell]");
+      if (cellEl) {
+        const raw = cellEl.dataset.tableCell;
+        const [rStr, cStr] = raw ? raw.split(":") : [];
+        const rowIdx = Number(rStr);
+        const colIdx = Number(cStr);
+        if (Number.isInteger(rowIdx) && Number.isInteger(colIdx)) {
+          pendingFocusCellRef.current = { rowIdx, colIdx };
+          return;
+        }
+      }
+      const headerEl =
+        targetEl.closest<HTMLElement>("[data-table-header]") ??
+        targetEl.closest("th.table-card__th")?.querySelector<HTMLElement>("[data-table-header]");
+      if (headerEl) {
+        const colIdx = Number(headerEl.dataset.tableHeader);
+        if (Number.isInteger(colIdx)) {
+          pendingFocusHeaderIdxRef.current = colIdx;
+          return;
+        }
+      }
+      if (targetEl.closest(".table-card__title-row")) {
+        pendingFocusTitleRef.current = true;
+        pendingHeaderClickCoordsRef.current = { x: clientX, y: clientY };
+      }
+    },
+    [],
+  );
 
   useEffect(() => {
-    if (menuCloseSeq > 0) {
+    if (menuCloseSeq > 0 || !isExpandedView) {
       setMenuOpen(false);
     }
-  }, [menuCloseSeq]);
+  }, [isExpandedView, menuCloseSeq]);
 
   useEffect(() => {
     onMenuOpenChange?.(node.id, menuOpen);
@@ -235,6 +278,8 @@ export const TableCard = memo(function TableCard({
     if (!editing) {
       pendingHeaderClickCoordsRef.current = null;
       pendingFocusTitleRef.current = false;
+      pendingFocusHeaderIdxRef.current = null;
+      pendingFocusCellRef.current = null;
       return;
     }
     if (!onRegisterEditorFlush) {
@@ -580,10 +625,6 @@ export const TableCard = memo(function TableCard({
     onGenerateTableWithAi(node.id, trimmed);
   }, [aiPrompt, node.id, onGenerateTableWithAi]);
 
-  const effectiveTier: NodeTreeTier = nodeTier ?? (node.isRoot ? "root" : "leaf");
-  const isRootTier = effectiveTier === "root" || node.isRoot;
-  const isExpandedView = expanded || editing;
-
   const resolvedCollapsedWidth = useMemo(
     () => collapsedWidth ?? estimateNodeSize(node, { expanded: false, isRoot: isRootTier }).width,
     [collapsedWidth, isRootTier, node],
@@ -637,8 +678,17 @@ export const TableCard = memo(function TableCard({
       onMouseLeave={() => onHoverChange(node.id, false)}
       onPointerDown={(e) => {
         onSelect(node.id);
-        if (!editing && !isNonDraggableControlTarget(e.target as Element | null, false)) {
-          onDragStart(node.id, e);
+        const targetEl = e.target as Element | null;
+        if (!editing) {
+          if (!targetEl?.closest("button, [data-no-drag], .popover-menu")) {
+            recordPendingFocusTarget(targetEl, e.clientX, e.clientY);
+          }
+          if (
+            !isNonDraggableControlTarget(targetEl, false) &&
+            !targetEl?.closest("[data-card-expanded-body='true']")
+          ) {
+            onDragStart(node.id, e);
+          }
         }
       }}
       onClick={(e) => {
@@ -655,6 +705,7 @@ export const TableCard = memo(function TableCard({
         ) {
           return;
         }
+        recordPendingFocusTarget(targetEl, e.clientX, e.clientY);
         const onTitleArea =
           !isExpandedView || Boolean(targetEl?.closest("[data-card-expand-title='true']"));
         onClickCard?.(node.id, {

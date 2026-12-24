@@ -568,9 +568,9 @@ export class Canvas2DRenderer implements CanvasRenderer {
     this.drawBackground(ctx, frame.camera);
 
     const z = frame.camera.zoom;
-    const isFarDiscrete = frame.workspaceLod === "far";
-    const m = isFarDiscrete ? Math.max(frame.lod.farProgress, 1) : frame.lod.farProgress;
-    const u = isFarDiscrete ? Math.max(frame.lod.morphProgress, 1) : frame.lod.morphProgress;
+    const isFarLod =
+      frame.workspaceLod !== undefined ? frame.workspaceLod === "far" : frame.lod.band === "far";
+    const u = isFarLod ? 1 : 0;
 
     interface ScreenRect {
       x: number;
@@ -603,10 +603,16 @@ export class Canvas2DRenderer implements CanvasRenderer {
     // 1. Fading disconnected edges
     this.drawFadingGhosts(ctx, frame.fadingEdges, frame.nowMs, 1, frame.reducedMotion);
 
+    const makeUndirectedPairKey = (aId: string, bId: string): string =>
+      aId < bId ? `${aId}\u0000${bId}` : `${bId}\u0000${aId}`;
     const edgeById = new Map<string, CanvasEdge>();
+    const branchPairKeys = new Set<string>();
     for (const edge of frame.edges) {
       if (edge.deletedAt === null) {
         edgeById.set(edge.id, edge);
+        if (edge.kind === "branch") {
+          branchPairKeys.add(makeUndirectedPairKey(edge.sourceNodeId, edge.targetNodeId));
+        }
       }
     }
     const cardScreenRects: EdgeLabelCardRect[] = Array.from(rectById.values());
@@ -674,7 +680,16 @@ export class Canvas2DRenderer implements CanvasRenderer {
         edgeKind,
       );
 
-      if (shouldAllowEdgeLabelForKind(edgeKind) && edgeLabel.length > 0) {
+      const isDirectParentChildPair =
+        a.geom.node.parentId === b.geom.node.id ||
+        b.geom.node.parentId === a.geom.node.id ||
+        branchPairKeys.has(makeUndirectedPairKey(routed.sourceId, routed.targetId));
+
+      if (
+        shouldAllowEdgeLabelForKind(edgeKind) &&
+        !isDirectParentChildPair &&
+        edgeLabel.length > 0
+      ) {
         pendingLabels.push({
           curve,
           label: edgeLabel,
@@ -713,9 +728,10 @@ export class Canvas2DRenderer implements CanvasRenderer {
     this.drawRubberBand(ctx, frame.rubberBand);
 
     // 4. Far-LOD minimal monochrome dot-and-line network (v0.8-M2):
+    //    - Strictly gated on discrete Far LOD (`workspaceLod === "far"`), NEVER drawing card back-boxes in Mid LOD.
     //    - Root & branch nodes: solid filled dots (`ink-1`)
     //    - Leaf nodes: hollow rings (`surface-canvas` fill + `ink-1` stroke)
-    if (m > 0) {
+    if (isFarLod) {
       const groupMembers = frame.highlightedGroupMemberIds ?? null;
       for (const rect of rectById.values()) {
         const { geom } = rect;

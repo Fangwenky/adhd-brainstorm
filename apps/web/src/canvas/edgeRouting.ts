@@ -608,8 +608,21 @@ function routeEdgesBatchUncached(
     const hasExtraObstacles = extraObstacles !== undefined && extraObstacles.length > 0;
     const baseOthers = allSideCards.filter((c) => c.id !== raSide.id && c.id !== rbSide.id);
     const others = hasExtraObstacles ? [...baseOthers, ...extraObstacles] : baseOthers;
-    const candidateSidesA: readonly CardSide[] = hasExtraObstacles ? ALL_CARD_SIDES : sa;
-    const candidateSidesB: readonly CardSide[] = hasExtraObstacles ? ALL_CARD_SIDES : sb;
+    // v0.8-M2 P1-7: Lock compact multi-branch tree edges to horizontal S-curve midline ports
+    // (right -> left when child is in a right column, left -> right when in a left column),
+    // even when |dy| > |dx| on tall multi-branch trees.
+    let candidateSidesA: readonly CardSide[];
+    let candidateSidesB: readonly CardSide[];
+    if (edge.anchorAtVerticalMidline && rbSide.x >= raSide.x + raSide.w - 4) {
+      candidateSidesA = ["r"];
+      candidateSidesB = ["l"];
+    } else if (edge.anchorAtVerticalMidline && raSide.x >= rbSide.x + rbSide.w - 4) {
+      candidateSidesA = ["l"];
+      candidateSidesB = ["r"];
+    } else {
+      candidateSidesA = hasExtraObstacles ? ALL_CARD_SIDES : sa;
+      candidateSidesB = hasExtraObstacles ? ALL_CARD_SIDES : sb;
+    }
 
     const buildCandidate = (s1: CardSide, s2: CardSide) => {
       const useSourceOverride =
@@ -662,7 +675,12 @@ function routeEdgesBatchUncached(
       preserveSidesHysteresis ||
       (draggingCardId !== null &&
         (draggingCardId === edge.sourceId || draggingCardId === edge.targetId));
-    if (prev && applyHysteresis) {
+    if (
+      prev &&
+      applyHysteresis &&
+      candidateSidesA.includes(prev[0]) &&
+      candidateSidesB.includes(prev[1])
+    ) {
       const prevCandidate = buildCandidate(prev[0], prev[1]);
       if (prevCandidate.cost <= best.cost * 1.2) {
         chosen = prevCandidate;

@@ -951,9 +951,19 @@ describe("autoLayout — stable-anchor incremental brainstorm layout engine", ()
       expect(l1Xs.size).toBe(1);
       expect(l2Xs.size).toBe(1);
       expect(l3Xs.size).toBe(1);
-      expect([...l1Xs][0]!).toBeGreaterThan(placed24[0]!.x);
-      expect([...l2Xs][0]!).toBeGreaterThan([...l1Xs][0]!);
-      expect([...l3Xs][0]!).toBeGreaterThan([...l2Xs][0]!);
+      const l1X = [...l1Xs][0];
+      const l2X = [...l2Xs][0];
+      const l3X = [...l3Xs][0];
+      const rootPlaced = placed24[0];
+      expect(l1X).toBeDefined();
+      expect(l2X).toBeDefined();
+      expect(l3X).toBeDefined();
+      expect(rootPlaced).toBeDefined();
+      if (l1X !== undefined && l2X !== undefined && l3X !== undefined && rootPlaced) {
+        expect(l1X).toBeGreaterThan(rootPlaced.x);
+        expect(l2X).toBeGreaterThan(l1X);
+        expect(l3X).toBeGreaterThan(l2X);
+      }
 
       // Total tree height fits cleanly in one desktop viewport (~850px)
       const minY24 = Math.min(...placed24.map((n) => n.y));
@@ -1328,6 +1338,75 @@ describe("autoLayout — stable-anchor incremental brainstorm layout engine", ()
       });
       expect(organizedRich.positions.get("sib-b")).toEqual(posB);
       expect(organizedRich.positions.get("sib-c")).toEqual(posC);
+    });
+
+    it("[v0.8-M2 R2 P1-9] aligns implicit depth-0 root promotion layout width (300px) with rendered width in placeNewBrainstormNode & organizeWorkspaceLayout", () => {
+      // Implicit root: isRoot === false, parentId === null, long title -> renders as root tier (300px max width)
+      const implicitRoot = makeNode("implicit-root", {
+        x: 0,
+        y: 0,
+        height: null,
+        isRoot: false,
+        parentId: null,
+        title: "一个足够长的隐式根节点标题用于验证三百像素宽度与子节点无横向重叠",
+        createdAt: 1,
+      });
+      const rootRenderedSize = estimateNodeSize(implicitRoot, { expanded: false, isRoot: true });
+      const leafSize = estimateNodeSize(implicitRoot, { expanded: false, isRoot: false });
+      expect(rootRenderedSize.width).toBe(300);
+      expect(leafSize.width).toBe(230);
+
+      // Even if stale nodeSizes cached the pre-promotion 230px leaf width, resolveLayoutNodeSize({ isRoot: true }) upgrades to 300px
+      const staleLeafSizes = new Map<string, NodeSizeInput>([
+        ["implicit-root", { width: 230, height: 36 }],
+      ]);
+      const resolvedRoot = resolveLayoutNodeSize(implicitRoot, staleLeafSizes, { isRoot: true });
+      expect(resolvedRoot.width).toBe(300);
+
+      // 1. placeNewBrainstormNode with implicit depth-0 root parent -> child placed at x >= 0 + 300 + 60 = 360
+      const placedChild = placeNewBrainstormNode({
+        parentId: implicitRoot.id,
+        newNodeKind: "note",
+        nodes: [implicitRoot],
+        edges: [],
+        nodeSizes: staleLeafSizes,
+      });
+      expect(placedChild.x).toBeGreaterThanOrEqual(
+        implicitRoot.x + rootRenderedSize.width + AUTO_LAYOUT_COLUMN_GAP_PX,
+      );
+
+      // 2. organizeWorkspaceLayout with implicit depth-0 root + 2 children -> column 1 starts at x >= 360
+      const child1 = makeNode("c1", {
+        x: 200,
+        y: 0,
+        height: null,
+        parentId: implicitRoot.id,
+        title: "子分支 1",
+        createdAt: 2,
+      });
+      const child2 = makeNode("c2", {
+        x: 200,
+        y: 60,
+        height: null,
+        parentId: implicitRoot.id,
+        title: "子分支 2",
+        createdAt: 3,
+      });
+      const organized = organizeWorkspaceLayout({
+        nodes: [implicitRoot, child1, child2],
+        edges: [makeBranch("e1", implicitRoot.id, "c1"), makeBranch("e2", implicitRoot.id, "c2")],
+        nodeSizes: staleLeafSizes,
+      });
+      const pos1 = organized.positions.get("c1");
+      const pos2 = organized.positions.get("c2");
+      expect(pos1).toBeDefined();
+      expect(pos2).toBeDefined();
+      if (pos1 && pos2) {
+        expect(pos1.x).toBeGreaterThanOrEqual(
+          implicitRoot.x + rootRenderedSize.width + AUTO_LAYOUT_COLUMN_GAP_PX,
+        );
+        expect(pos2.x).toBe(pos1.x);
+      }
     });
   });
 });

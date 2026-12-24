@@ -235,4 +235,44 @@ describe("edgeRouting: auto-side selection, third-card/edge avoidance, and drag 
     ] as const;
     expect(countPolylineCrossings(waveA, horizB)).toBe(2);
   });
+
+  it("[v0.8-M2 R2 P1-7] locks horizontal S-curve midline ports (r->l and l->r) for anchorAtVerticalMidline even when |dy| > |dx|", () => {
+    // Tall multi-branch tree: child is in right column (dx=240) but far vertically (|dy|=420 > |dx|)
+    const rightColCards = new Map<string, RectBox>([
+      ["root", { id: "root", x: 0, y: 200, w: 180, h: 40, r: 10 }],
+      ["child-top", { id: "child-top", x: 240, y: -220, w: 180, h: 36, r: 8 }],
+      ["child-bot", { id: "child-bot", x: 240, y: 620, w: 180, h: 36, r: 8 }],
+    ]);
+
+    const routedRight = routeEdgesBatch({
+      cardsById: rightColCards,
+      edges: [
+        { id: "e-top", sourceId: "root", targetId: "child-top", anchorAtVerticalMidline: true },
+        { id: "e-bot", sourceId: "root", targetId: "child-bot", anchorAtVerticalMidline: true },
+      ],
+    });
+    expect(routedRight[0]?.sides).toEqual(["r", "l"]);
+    expect(routedRight[0]?.start).toEqual([180, 220]);
+    expect(routedRight[0]?.end).toEqual([240, -202]);
+    expect(routedRight[1]?.sides).toEqual(["r", "l"]);
+    expect(routedRight[1]?.start).toEqual([180, 220]);
+    expect(routedRight[1]?.end).toEqual([240, 638]);
+
+    // Reverse: child is in a left column with |dy| > |dx| -> locked to ["l", "r"] midline
+    const leftColCards = new Map<string, RectBox>([
+      ["root", { id: "root", x: 300, y: 200, w: 180, h: 40, r: 10 }],
+      ["child-left", { id: "child-left", x: 0, y: 620, w: 180, h: 36, r: 8 }],
+    ]);
+    const [routedLeft] = routeEdgesBatch({
+      cardsById: leftColCards,
+      edges: [
+        { id: "e-left", sourceId: "root", targetId: "child-left", anchorAtVerticalMidline: true },
+      ],
+      previousSides: new Map<string, SidePair>([["e-left", ["b", "t"]]]),
+      preserveSidesHysteresis: true,
+    });
+    expect(routedLeft?.sides).toEqual(["l", "r"]);
+    expect(routedLeft?.start).toEqual([300, 220]);
+    expect(routedLeft?.end).toEqual([180, 638]);
+  });
 });

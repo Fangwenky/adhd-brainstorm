@@ -325,12 +325,123 @@ describe("canvasRenderer — cross_link monochrome styling & edge relationship l
       updatedAt: 1_002,
     });
     const base = buildFrame();
+    const firstRouted = base.routedEdges[0];
+    expect(firstRouted).toBeDefined();
+    if (!firstRouted) return;
     renderer.renderWorkspace({
       ...base,
       edges: [branchEdge],
-      routedEdges: [{ ...base.routedEdges[0]!, id: branchEdge.id }],
+      routedEdges: [{ ...firstRouted, id: branchEdge.id }],
       hoveredEdgeId: branchEdge.id,
     });
     expect(mock.fillTexts).toHaveLength(0);
+  });
+
+  it("[v0.8-M2 R2 P1-6] NEVER draws card-sized far-LOD back-boxes in Mid LOD within (0.425, 0.475)", () => {
+    const theme = resolveTheme("paper");
+    const mock = createMockCanvasContext();
+    const renderer = new Canvas2DRenderer(mock.canvas, theme);
+    renderer.resize(1200, 800, 1);
+
+    // Zoom 0.46 is inside the (0.45, 0.475) band where continuous lod.farProgress > 0 & morphProgress === 0,
+    // while discrete hysteresis workspaceLod is still "mid".
+    renderer.renderWorkspace(
+      buildFrame({
+        camera: { x: 0, y: 0, zoom: 0.46, vx: 0, vy: 0 },
+        lod: computeLodMetrics(0.46),
+        workspaceLod: "mid",
+        edges: [],
+        routedEdges: [],
+      }),
+    );
+
+    // Zero node silhouettes / opaque card boxes may be drawn on canvas in Mid LOD
+    expect(mock.roundRects).toHaveLength(0);
+    expect(mock.ctx.fill).not.toHaveBeenCalled();
+  });
+
+  it("[v0.8-M2 R2 P2-6] hides cross_link labels between direct parent-child pairs (parentId or parallel branch edge) even when hovered", () => {
+    const theme = resolveTheme("paper");
+    const base = buildFrame();
+    const firstRouted = base.routedEdges[0];
+    expect(firstRouted).toBeDefined();
+    if (!firstRouted) return;
+
+    // Case 1: Direct parentId link between n1 -> n2 with cross_link
+    const n1 = createNoteNode({
+      id: "n1",
+      workspaceId: "ws-1",
+      title: "Parent",
+      x: 0,
+      y: 0,
+      width: 200,
+      height: 40,
+      createdAt: 1,
+      updatedAt: 1,
+    });
+    const n2Child = createNoteNode({
+      id: "n2",
+      workspaceId: "ws-1",
+      parentId: "n1",
+      title: "Child",
+      x: 320,
+      y: 0,
+      width: 200,
+      height: 36,
+      createdAt: 2,
+      updatedAt: 2,
+    });
+    const mockParentChild = createMockCanvasContext();
+    const renderer1 = new Canvas2DRenderer(mockParentChild.canvas, theme);
+    renderer1.resize(1200, 800, 1);
+    renderer1.renderWorkspace({
+      ...base,
+      workspaceLod: "full",
+      nodes: [
+        {
+          node: n1,
+          width: 200,
+          height: 40,
+          offsetX: 0,
+          offsetY: 0,
+          textLength: 6,
+          streaming: false,
+        },
+        {
+          node: n2Child,
+          width: 200,
+          height: 36,
+          offsetX: 0,
+          offsetY: 0,
+          textLength: 5,
+          streaming: false,
+        },
+      ],
+      hoveredEdgeId: "e-cross",
+    });
+    expect(mockParentChild.fillTexts).toHaveLength(0);
+
+    // Case 2: Parallel active branch edge between n1 & n2 (even without parentId field)
+    const parallelBranch = createCanvasEdge({
+      id: "e-branch-parallel",
+      workspaceId: "ws-1",
+      sourceNodeId: "n1",
+      targetNodeId: "n2",
+      kind: "branch",
+      label: "",
+      createdAt: 3,
+      updatedAt: 3,
+    });
+    const mockParallel = createMockCanvasContext();
+    const renderer2 = new Canvas2DRenderer(mockParallel.canvas, theme);
+    renderer2.resize(1200, 800, 1);
+    renderer2.renderWorkspace({
+      ...base,
+      workspaceLod: "full",
+      edges: [...base.edges, parallelBranch],
+      routedEdges: [firstRouted, { ...firstRouted, id: parallelBranch.id }],
+      hoveredEdgeId: "e-cross",
+    });
+    expect(mockParallel.fillTexts).toHaveLength(0);
   });
 });

@@ -513,8 +513,17 @@ export const NoteCard = memo(function NoteCard({
       onMouseLeave={() => onHoverChange(node.id, false)}
       onPointerDown={(e) => {
         onSelect(node.id);
-        if (!editing && !isNonDraggableControlTarget(e.target as Element | null, false)) {
-          onDragStart(node.id, e);
+        const targetEl = e.target as Element | null;
+        if (!editing) {
+          if (!targetEl?.closest("button, a, [data-no-drag], .card__anchor, .popover-menu")) {
+            pendingClickCoordsRef.current = { x: e.clientX, y: e.clientY };
+          }
+          if (
+            !isNonDraggableControlTarget(targetEl, false) &&
+            !targetEl?.closest("[data-card-expanded-body='true']")
+          ) {
+            onDragStart(node.id, e);
+          }
         }
       }}
       onClick={(e) => {
@@ -523,6 +532,7 @@ export const NoteCard = memo(function NoteCard({
         if (targetEl?.closest("button, a, [data-no-drag], .card__anchor, .popover-menu")) {
           return;
         }
+        pendingClickCoordsRef.current = { x: e.clientX, y: e.clientY };
         const onTitleArea =
           !isExpandedView || Boolean(targetEl?.closest("[data-card-expand-title='true']"));
         onClickCard?.(node.id, {
