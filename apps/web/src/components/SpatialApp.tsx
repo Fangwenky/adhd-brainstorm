@@ -130,11 +130,7 @@ import {
   routeEdgesBatch,
   type SidePair,
 } from "../canvas/edgeRouting.js";
-import {
-  classifySafariGesture,
-  classifyWheelGesture,
-  shouldAllowNativeWheelScroll,
-} from "../canvas/gestures.js";
+import { classifySafariGesture, shouldAllowNativeWheelScroll } from "../canvas/gestures.js";
 import {
   findWordBoundsAtOffset,
   getDragThresholdPx,
@@ -171,6 +167,32 @@ import {
   TOUCH_GESTURE_METRICS,
   TouchGestureController,
 } from "../canvas/touchGestures.js";
+import {
+  beginSafariGestureSession,
+  CANVAS_WHEEL_DETECTED_STORAGE_KEY,
+  CANVAS_WHEEL_HINT_SHOWN_STORAGE_KEY,
+  CANVAS_WHEEL_MODE_STORAGE_KEY,
+  type CanvasWheelMode,
+  classifyWheelInput,
+  clearDetectedWheelDevice,
+  clearWheelHintShown,
+  createWheelSessionState,
+  type DetectedWheelSource,
+  endSafariGestureSession,
+  extractWheelDeltaY,
+  isCanvasWheelMode,
+  isDetectedWheelSource,
+  loadCanvasWheelMode,
+  loadDetectedWheelDevice,
+  loadWheelHintShown,
+  resetWheelSessionState,
+  saveCanvasWheelMode,
+  saveDetectedWheelDevice,
+  saveWheelHintShown,
+  touchSafariGestureSession,
+  WHEEL_HINT_TOAST_DURATION_MS,
+  type WheelSessionState,
+} from "../canvas/wheelInputClassifier.js";
 import {
   buildMockAiAnswer,
   buildMockTableMarkdown,
@@ -263,12 +285,21 @@ import {
 import {
   type ActiveTableCell,
   type ChatHistoryThreadOption,
+  clearRightPanelWidthPx,
+  computeEffectiveRightPanelWidthPx,
   type DetailEditTarget,
+  loadRightPanelWidthPx,
   type NodeChatProvenance,
   type PreviousAiVersionSnapshot,
+  RIGHT_PANEL_EDGE_GAP_PX,
+  RIGHT_PANEL_RESIZE_MAX_PX,
+  RIGHT_PANEL_RESIZE_MIN_PX,
+  RIGHT_PANEL_RESIZE_MIN_VIEWPORT_PX,
+  RIGHT_PANEL_WIDTH_STORAGE_KEY,
   type RightPanelMode,
   type RightPanelState,
   type RightPanelTab,
+  saveRightPanelWidthPx,
   type TimelineRangePreset,
   UnifiedRightPanel,
   type UnifiedRightPanelHandle,
@@ -602,11 +633,19 @@ function setsEqual(a: ReadonlySet<string>, b: ReadonlySet<string>): boolean {
 
 const DEFAULT_WS_ZOOM_MIN = 0.92;
 
-function computeReadingPanelWidthPx(viewportWidth: number): number {
-  if (viewportWidth < 1100) {
-    return Math.max(0, viewportWidth - 24);
+function computeReadingPanelWidthPx(viewportWidth: number, customWidthPx?: number | null): number {
+  return computeEffectiveRightPanelWidthPx(viewportWidth, customWidthPx);
+}
+
+function detectPureTouchDevice(): boolean {
+  if (typeof window === "undefined" || typeof window.matchMedia !== "function") {
+    return false;
   }
-  return clamp(viewportWidth * 0.36, 420, 560);
+  try {
+    return window.matchMedia("(hover: none) and (pointer: coarse)").matches;
+  } catch {
+    return false;
+  }
 }
 
 export function computeInitialWorkspaceCamera(
@@ -1392,8 +1431,266 @@ export function SpatialApp({
   isMobileViewportRef.current = isMobileViewport;
   const [isTabletViewport, setIsTabletViewport] = useState<boolean>(() => {
     const w = typeof window !== "undefined" ? window.innerWidth : 1280;
-    return w >= 768 && w < 1100;
+    return w >= 768 && w < RIGHT_PANEL_RESIZE_MIN_VIEWPORT_PX;
   });
+  const spatialRootRef = useRef<HTMLDivElement | null>(null);
+  const [customRightPanelWidthPx, setCustomRightPanelWidthPx] = useState<number | null>(() =>
+    loadRightPanelWidthPx(),
+  );
+  const customRightPanelWidthPxRef = useRef<number | null>(customRightPanelWidthPx);
+  customRightPanelWidthPxRef.current = customRightPanelWidthPx;
+
+  const [canvasWheelMode, setCanvasWheelMode] = useState<CanvasWheelMode>(() =>
+    loadCanvasWheelMode(),
+  );
+  const canvasWheelModeRef = useRef<CanvasWheelMode>(canvasWheelMode);
+  canvasWheelModeRef.current = canvasWheelMode;
+  const [detectedWheelDevice, setDetectedWheelDevice] = useState<DetectedWheelSource | null>(() =>
+    loadDetectedWheelDevice(),
+  );
+  const detectedWheelDeviceRef = useRef<DetectedWheelSource | null>(detectedWheelDevice);
+  const wheelHintShownRef = useRef<boolean>(loadWheelHintShown());
+  const wheelHintToastDeviceRef = useRef<DetectedWheelSource | null>(null);
+  const wheelHintToastElRef = useRef<HTMLDivElement | null>(null);
+  const wheelHintToastTextRef = useRef<HTMLSpanElement | null>(null);
+  const wheelHintToastBtnRef = useRef<HTMLButtonElement | null>(null);
+  const wheelHintTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const wheelSessionRef = useRef<WheelSessionState>(createWheelSessionState());
+
+  const dismissWheelHintToast = useCallback(() => {
+    if (wheelHintTimerRef.current !== null) {
+      clearTimeout(wheelHintTimerRef.current);
+      wheelHintTimerRef.current = null;
+    }
+    wheelHintToastDeviceRef.current = null;
+    const toastEl = wheelHintToastElRef.current;
+    if (toastEl) {
+      toastEl.hidden = true;
+      toastEl.removeAttribute("role");
+      toastEl.removeAttribute("data-wheel-detect-toast");
+    }
+    wheelHintToastBtnRef.current?.removeAttribute("data-wheel-toast-switch");
+  }, []);
+
+  const showWheelHintToastImperative = useCallback(
+    (device: DetectedWheelSource) => {
+      const toastEl = wheelHintToastElRef.current;
+      const textEl = wheelHintToastTextRef.current;
+      const btnEl = wheelHintToastBtnRef.current;
+      if (!toastEl || !textEl || !btnEl) {
+        return;
+      }
+      wheelHintToastDeviceRef.current = device;
+      const targetMode: DetectedWheelSource = device === "trackpad" ? "mouse" : "trackpad";
+      textEl.textContent =
+        device === "trackpad"
+          ? "已识别为触控板：双指平移，捏合缩放"
+          : "已识别为鼠标：滚轮缩放，按住空白拖动平移";
+      btnEl.textContent = device === "trackpad" ? "改为鼠标" : "改为触控板";
+      btnEl.setAttribute("data-wheel-toast-switch", targetMode);
+      toastEl.setAttribute("role", "status");
+      toastEl.setAttribute("data-wheel-detect-toast", device);
+      toastEl.hidden = false;
+      if (wheelHintTimerRef.current !== null) {
+        clearTimeout(wheelHintTimerRef.current);
+      }
+      wheelHintTimerRef.current = setTimeout(() => {
+        wheelHintTimerRef.current = null;
+        dismissWheelHintToast();
+      }, WHEEL_HINT_TOAST_DURATION_MS);
+    },
+    [dismissWheelHintToast],
+  );
+
+  const recordWheelDetection = useCallback(
+    (device: DetectedWheelSource) => {
+      if (canvasWheelModeRef.current !== "auto") {
+        return;
+      }
+      if (detectedWheelDeviceRef.current !== device) {
+        detectedWheelDeviceRef.current = device;
+        saveDetectedWheelDevice(device);
+        if (settingsTabRef.current !== null) {
+          setDetectedWheelDevice(device);
+        }
+      }
+      if (
+        !isMobileViewportRef.current &&
+        !detectPureTouchDevice() &&
+        wheelHintToastDeviceRef.current !== null &&
+        wheelHintToastDeviceRef.current !== device
+      ) {
+        showWheelHintToastImperative(device);
+        return;
+      }
+      if (!wheelHintShownRef.current && !isMobileViewportRef.current && !detectPureTouchDevice()) {
+        wheelHintShownRef.current = true;
+        saveWheelHintShown();
+        showWheelHintToastImperative(device);
+      }
+    },
+    [showWheelHintToastImperative],
+  );
+
+  const handleChangeCanvasWheelMode = useCallback(
+    (nextMode: CanvasWheelMode) => {
+      canvasWheelModeRef.current = nextMode;
+      setCanvasWheelMode(nextMode);
+      saveCanvasWheelMode(nextMode);
+      resetWheelSessionState(wheelSessionRef.current);
+      dismissWheelHintToast();
+    },
+    [dismissWheelHintToast],
+  );
+
+  const handleSwitchModeFromWheelToast = useCallback(() => {
+    const activeDevice = wheelHintToastDeviceRef.current;
+    if (!activeDevice) return;
+    handleChangeCanvasWheelMode(activeDevice === "trackpad" ? "mouse" : "trackpad");
+  }, [handleChangeCanvasWheelMode]);
+
+  const handleRedetectWheelDevice = useCallback(() => {
+    resetWheelSessionState(wheelSessionRef.current);
+    detectedWheelDeviceRef.current = null;
+    setDetectedWheelDevice(null);
+    clearDetectedWheelDevice();
+    wheelHintShownRef.current = false;
+    clearWheelHintShown();
+    dismissWheelHintToast();
+  }, [dismissWheelHintToast]);
+
+  const syncRightPanelCssWidthVar = useCallback(
+    (viewportWidth: number, customWidth: number | null) => {
+      const rootEl = spatialRootRef.current;
+      if (!rootEl) return;
+      if (
+        customWidth !== null &&
+        !isMobileViewportRef.current &&
+        viewportWidth >= RIGHT_PANEL_RESIZE_MIN_VIEWPORT_PX
+      ) {
+        const clamped = computeReadingPanelWidthPx(viewportWidth, customWidth);
+        rootEl.style.setProperty("--right-panel-w", `${clamped}px`);
+      } else {
+        rootEl.style.removeProperty("--right-panel-w");
+      }
+    },
+    [],
+  );
+
+  const handleCommitRightPanelWidth = useCallback(
+    (widthPx: number) => {
+      const viewportWidth = viewportSizeRef.current.width || window.innerWidth || 1440;
+      const clamped = computeReadingPanelWidthPx(viewportWidth, widthPx);
+      customRightPanelWidthPxRef.current = clamped;
+      setCustomRightPanelWidthPx(clamped);
+      saveRightPanelWidthPx(clamped);
+      syncRightPanelCssWidthVar(viewportWidth, clamped);
+    },
+    [syncRightPanelCssWidthVar],
+  );
+
+  const handleResetRightPanelWidth = useCallback(() => {
+    customRightPanelWidthPxRef.current = null;
+    setCustomRightPanelWidthPx(null);
+    clearRightPanelWidthPx();
+    const viewportWidth = viewportSizeRef.current.width || window.innerWidth || 1440;
+    syncRightPanelCssWidthVar(viewportWidth, null);
+  }, [syncRightPanelCssWidthVar]);
+
+  useEffect(() => {
+    const viewportWidth =
+      viewportSizeRef.current.width || (typeof window !== "undefined" ? window.innerWidth : 1440);
+    if (isMobileViewport || isTabletViewport) {
+      spatialRootRef.current?.style.removeProperty("--right-panel-w");
+      return;
+    }
+    syncRightPanelCssWidthVar(viewportWidth, customRightPanelWidthPx);
+  }, [customRightPanelWidthPx, isMobileViewport, isTabletViewport, syncRightPanelCssWidthVar]);
+
+  useEffect(() => {
+    if (isMobileViewport) {
+      dismissWheelHintToast();
+    }
+  }, [dismissWheelHintToast, isMobileViewport]);
+
+  useEffect(() => {
+    if (typeof window === "undefined") {
+      return;
+    }
+    const handleStorageSync = (e: StorageEvent) => {
+      if (e.storageArea && e.storageArea !== window.localStorage) {
+        return;
+      }
+      if (e.key === null || e.key === CANVAS_WHEEL_MODE_STORAGE_KEY) {
+        const nextMode: CanvasWheelMode =
+          e.key === null
+            ? loadCanvasWheelMode()
+            : isCanvasWheelMode(e.newValue)
+              ? e.newValue
+              : "auto";
+        if (canvasWheelModeRef.current !== nextMode) {
+          canvasWheelModeRef.current = nextMode;
+          setCanvasWheelMode(nextMode);
+          resetWheelSessionState(wheelSessionRef.current);
+          dismissWheelHintToast();
+        }
+      }
+      if (e.key === null || e.key === CANVAS_WHEEL_DETECTED_STORAGE_KEY) {
+        const nextDetected: DetectedWheelSource | null =
+          e.key === null
+            ? loadDetectedWheelDevice()
+            : isDetectedWheelSource(e.newValue)
+              ? e.newValue
+              : null;
+        if (detectedWheelDeviceRef.current !== nextDetected) {
+          detectedWheelDeviceRef.current = nextDetected;
+          setDetectedWheelDevice(nextDetected);
+        }
+      }
+      if (e.key === null || e.key === CANVAS_WHEEL_HINT_SHOWN_STORAGE_KEY) {
+        const nextHintShown = e.key === null ? loadWheelHintShown() : e.newValue === "1";
+        wheelHintShownRef.current = nextHintShown;
+        if (nextHintShown) {
+          dismissWheelHintToast();
+        }
+      }
+      if (e.key === null || e.key === RIGHT_PANEL_WIDTH_STORAGE_KEY) {
+        let nextWidth: number | null;
+        if (e.key === null) {
+          nextWidth = loadRightPanelWidthPx();
+        } else if (!e.newValue) {
+          nextWidth = null;
+        } else {
+          const parsed = Number(e.newValue);
+          nextWidth =
+            Number.isFinite(parsed) && parsed >= RIGHT_PANEL_RESIZE_MIN_PX
+              ? Math.round(
+                  Math.min(RIGHT_PANEL_RESIZE_MAX_PX, Math.max(RIGHT_PANEL_RESIZE_MIN_PX, parsed)),
+                )
+              : null;
+        }
+        if (customRightPanelWidthPxRef.current !== nextWidth) {
+          customRightPanelWidthPxRef.current = nextWidth;
+          setCustomRightPanelWidthPx(nextWidth);
+          const viewportWidth = viewportSizeRef.current.width || window.innerWidth || 1440;
+          syncRightPanelCssWidthVar(viewportWidth, nextWidth);
+        }
+      }
+    };
+    window.addEventListener("storage", handleStorageSync);
+    return () => {
+      window.removeEventListener("storage", handleStorageSync);
+    };
+  }, [dismissWheelHintToast, syncRightPanelCssWidthVar]);
+
+  useEffect(() => {
+    return () => {
+      if (wheelHintTimerRef.current !== null) {
+        clearTimeout(wheelHintTimerRef.current);
+        wheelHintTimerRef.current = null;
+      }
+    };
+  }, []);
   const [mobileSheetSnap, setMobileSheetSnap] = useState<MobileSheetSnap>("half");
   const mobileSheetSnapRef = useRef<MobileSheetSnap>("half");
   mobileSheetSnapRef.current = mobileSheetSnap;
@@ -5547,6 +5844,7 @@ export function SpatialApp({
       }
       setDockMenuOpen(false);
       handleHoverGroup(null);
+      setDetectedWheelDevice(detectedWheelDeviceRef.current);
       settingsTabRef.current = tab;
       setSettingsTab(tab);
     },
@@ -6891,7 +7189,8 @@ export function SpatialApp({
       const height = window.innerHeight || 800;
       const dpr = Math.min(2, window.devicePixelRatio || 1);
       viewportSizeRef.current = { width, height };
-      setIsTabletViewport(width >= 768 && width < 1100);
+      setIsTabletViewport(width >= 768 && width < RIGHT_PANEL_RESIZE_MIN_VIEWPORT_PX);
+      syncRightPanelCssWidthVar(width, customRightPanelWidthPxRef.current);
       for (const canvas of [atlasCanvas, wsCanvas]) {
         canvas.width = Math.round(width * dpr);
         canvas.height = Math.round(height * dpr);
@@ -7987,6 +8286,7 @@ export function SpatialApp({
     resolveEdgeDisconnectBtnPos,
     syncFrozenCards,
     syncLiveCardHeightsForLod,
+    syncRightPanelCssWidthVar,
     syncVisibleNodeIds,
   ]);
 
@@ -9088,8 +9388,29 @@ export function SpatialApp({
         }
         return;
       }
-      const action = classifyWheelGesture(e);
+      const now = performance.now();
+      const action = classifyWheelInput(
+        wheelSessionRef.current,
+        {
+          deltaX: e.deltaX,
+          deltaY: e.deltaY,
+          deltaMode: e.deltaMode,
+          ctrlKey: e.ctrlKey,
+          metaKey: e.metaKey,
+          shiftKey: e.shiftKey,
+          wheelDeltaY: extractWheelDeltaY(e),
+          timestampMs: e.timeStamp > 0 ? e.timeStamp : now,
+        },
+        canvasWheelModeRef.current,
+        detectedWheelDeviceRef.current,
+      );
+      if (action.detectedDevice !== null) {
+        recordWheelDetection(action.detectedDevice);
+      }
       if (action.kind === "noop") {
+        if (e.ctrlKey || e.metaKey) {
+          e.preventDefault();
+        }
         return;
       }
       e.preventDefault();
@@ -9097,9 +9418,15 @@ export function SpatialApp({
       cameraFlyRef.current = null;
       pendingAtlasJumpRef.current = null;
       if (portalRef.current.getMode() !== "atlas") return;
-      const now = performance.now();
       lastWheelAtMsRef.current = now;
-      if (action.kind === "pinch_zoom") {
+      if (action.kind === "pan") {
+        atlasCamRef.current.x += action.dx;
+        atlasCamRef.current.y += action.dy;
+        atlasCamRef.current.vx = 0;
+        atlasCamRef.current.vy = 0;
+        return;
+      }
+      if (action.kind === "zoom") {
         const result = diveCtrlRef.current.applyPinchZoom(
           atlasCamRef.current,
           e.clientX,
@@ -9116,8 +9443,15 @@ export function SpatialApp({
 
     const onAtlasGestureStart = (e: Event) => {
       if (settingsTabRef.current !== null || authGateVisibleRef.current) return;
+      if (shouldAllowNativeWheelScroll(e.target)) {
+        e.preventDefault();
+        return;
+      }
       const ge = e as SafariGestureEvent;
       ge.preventDefault();
+      const gestureTs = ge.timeStamp > 0 ? ge.timeStamp : performance.now();
+      beginSafariGestureSession(wheelSessionRef.current, gestureTs);
+      recordWheelDetection("trackpad");
       cancelAtlasPendingClick();
       cameraFlyRef.current = null;
       pendingAtlasJumpRef.current = null;
@@ -9126,12 +9460,17 @@ export function SpatialApp({
 
     const onAtlasGestureChange = (e: Event) => {
       if (settingsTabRef.current !== null || authGateVisibleRef.current) return;
+      if (shouldAllowNativeWheelScroll(e.target)) {
+        e.preventDefault();
+        return;
+      }
       const ge = e as SafariGestureEvent;
       ge.preventDefault();
       if (portalRef.current.getMode() !== "atlas") return;
       const prev = safariGestureRef.current;
       if (!prev) return;
       const now = performance.now();
+      touchSafariGestureSession(wheelSessionRef.current, ge.timeStamp > 0 ? ge.timeStamp : now);
       lastWheelAtMsRef.current = now;
       const delta = classifySafariGesture(prev.scale, ge.scale, prev.rotation, ge.rotation);
       const { width, height } = viewportSizeRef.current;
@@ -9146,6 +9485,7 @@ export function SpatialApp({
       );
       if (result.committedCardId) {
         safariGestureRef.current = null;
+        endSafariGestureSession(wheelSessionRef.current);
         enterWorkspace(result.committedCardId, { zoomed: true });
         return;
       }
@@ -9154,6 +9494,7 @@ export function SpatialApp({
 
     const onAtlasGestureEnd = () => {
       safariGestureRef.current = null;
+      endSafariGestureSession(wheelSessionRef.current);
     };
 
     const onWsWheel = (e: WheelEvent) => {
@@ -9166,8 +9507,29 @@ export function SpatialApp({
         }
         return;
       }
-      const action = classifyWheelGesture(e);
+      const now = performance.now();
+      const action = classifyWheelInput(
+        wheelSessionRef.current,
+        {
+          deltaX: e.deltaX,
+          deltaY: e.deltaY,
+          deltaMode: e.deltaMode,
+          ctrlKey: e.ctrlKey,
+          metaKey: e.metaKey,
+          shiftKey: e.shiftKey,
+          wheelDeltaY: extractWheelDeltaY(e),
+          timestampMs: e.timeStamp > 0 ? e.timeStamp : now,
+        },
+        canvasWheelModeRef.current,
+        detectedWheelDeviceRef.current,
+      );
+      if (action.detectedDevice !== null) {
+        recordWheelDetection(action.detectedDevice);
+      }
       if (action.kind === "noop") {
+        if (e.ctrlKey || e.metaKey) {
+          e.preventDefault();
+        }
         return;
       }
       e.preventDefault();
@@ -9175,14 +9537,21 @@ export function SpatialApp({
       pendingSearchJumpRef.current = null;
       if (portalRef.current.getMode() !== "workspace") return;
       lastUserCanvasInteractionAtRef.current = Date.now();
-      const now = performance.now();
       lastWheelAtMsRef.current = now;
       if (activeSelectionRef.current !== null) {
         clearActiveSelection(now);
       }
       movingUntilMsRef.current = now + 150;
 
-      if (action.kind === "pinch_zoom") {
+      if (action.kind === "pan") {
+        wsCamRef.current.x += action.dx;
+        wsCamRef.current.y += action.dy;
+        wsCamRef.current.vx = 0;
+        wsCamRef.current.vy = 0;
+        return;
+      }
+
+      if (action.kind === "zoom") {
         // P1-2: Enforce 300ms post-dive pinch lock so inertial trackpad momentum never blasts workspace zoom
         if (diveCtrlRef.current.isPinchSuppressed(now)) {
           return;
@@ -9219,12 +9588,15 @@ export function SpatialApp({
 
     const onWsGestureStart = (e: Event) => {
       if (settingsTabRef.current !== null || authGateVisibleRef.current) return;
-      if (e.target instanceof Element && e.target.closest(".unified-panel, [data-ui-overlay]")) {
+      if (shouldAllowNativeWheelScroll(e.target)) {
         e.preventDefault();
         return;
       }
       const ge = e as SafariGestureEvent;
       ge.preventDefault();
+      const gestureTs = ge.timeStamp > 0 ? ge.timeStamp : performance.now();
+      beginSafariGestureSession(wheelSessionRef.current, gestureTs);
+      recordWheelDetection("trackpad");
       lastUserCanvasInteractionAtRef.current = Date.now();
       cameraFlyRef.current = null;
       pendingSearchJumpRef.current = null;
@@ -9233,7 +9605,7 @@ export function SpatialApp({
 
     const onWsGestureChange = (e: Event) => {
       if (settingsTabRef.current !== null || authGateVisibleRef.current) return;
-      if (e.target instanceof Element && e.target.closest(".unified-panel, [data-ui-overlay]")) {
+      if (shouldAllowNativeWheelScroll(e.target)) {
         e.preventDefault();
         return;
       }
@@ -9242,6 +9614,7 @@ export function SpatialApp({
       const prev = safariGestureRef.current;
       if (!prev) return;
       const now = performance.now();
+      touchSafariGestureSession(wheelSessionRef.current, ge.timeStamp > 0 ? ge.timeStamp : now);
       lastWheelAtMsRef.current = now;
       // P1-2: Continuously suppress workspace pinch zooming while transitioning in AND for 300ms after landing
       if (
@@ -9267,6 +9640,7 @@ export function SpatialApp({
         }
         if (committed) {
           safariGestureRef.current = null;
+          endSafariGestureSession(wheelSessionRef.current);
           exitWorkspace();
           return;
         }
@@ -9286,20 +9660,31 @@ export function SpatialApp({
 
     const onWsGestureEnd = () => {
       safariGestureRef.current = null;
+      endSafariGestureSession(wheelSessionRef.current);
       overPullCtrlRef.current.endGesture();
     };
 
+    const onGestureSessionReset = () => {
+      safariGestureRef.current = null;
+      resetWheelSessionState(wheelSessionRef.current);
+    };
+
     atlasLayer.addEventListener("wheel", onAtlasWheel, { passive: false });
-    atlasLayer.addEventListener("gesturestart", onAtlasGestureStart);
-    atlasLayer.addEventListener("gesturechange", onAtlasGestureChange);
+    atlasLayer.addEventListener("gesturestart", onAtlasGestureStart, { passive: false });
+    atlasLayer.addEventListener("gesturechange", onAtlasGestureChange, { passive: false });
     atlasLayer.addEventListener("gestureend", onAtlasGestureEnd);
 
     wsLayer.addEventListener("wheel", onWsWheel, { passive: false });
-    wsLayer.addEventListener("gesturestart", onWsGestureStart);
-    wsLayer.addEventListener("gesturechange", onWsGestureChange);
+    wsLayer.addEventListener("gesturestart", onWsGestureStart, { passive: false });
+    wsLayer.addEventListener("gesturechange", onWsGestureChange, { passive: false });
     wsLayer.addEventListener("gestureend", onWsGestureEnd);
 
+    window.addEventListener("blur", onGestureSessionReset);
+    document.addEventListener("visibilitychange", onGestureSessionReset);
+
     return () => {
+      safariGestureRef.current = null;
+      resetWheelSessionState(wheelSessionRef.current);
       atlasLayer.removeEventListener("wheel", onAtlasWheel);
       atlasLayer.removeEventListener("gesturestart", onAtlasGestureStart);
       atlasLayer.removeEventListener("gesturechange", onAtlasGestureChange);
@@ -9309,6 +9694,9 @@ export function SpatialApp({
       wsLayer.removeEventListener("gesturestart", onWsGestureStart);
       wsLayer.removeEventListener("gesturechange", onWsGestureChange);
       wsLayer.removeEventListener("gestureend", onWsGestureEnd);
+
+      window.removeEventListener("blur", onGestureSessionReset);
+      document.removeEventListener("visibilitychange", onGestureSessionReset);
     };
   }, [
     cancelAtlasPendingClick,
@@ -9316,6 +9704,7 @@ export function SpatialApp({
     enterWorkspace,
     exitWorkspace,
     getAtlasCardRects,
+    recordWheelDetection,
   ]);
 
   // ===== Workspace Pan & Whole-Card RAF translate3d Drag Handlers (ZERO per-frame setState / layout reads) =====
@@ -9588,9 +9977,9 @@ export function SpatialApp({
       }
       const { width, height } = viewportSizeRef.current;
       const cam = wsCamRef.current;
-      const panelW = computeReadingPanelWidthPx(width);
+      const panelW = computeReadingPanelWidthPx(width, customRightPanelWidthPxRef.current);
       const leftEdge = leftSidebarOpenRef.current ? LEFT_SIDEBAR_RESERVED_PX : 16;
-      const rightEdge = Math.max(leftEdge + 120, width - panelW - 24);
+      const rightEdge = Math.max(leftEdge + 120, width - panelW - RIGHT_PANEL_EDGE_GAP_PX * 2);
       const nodeH = cardHeightsRef.current.get(nodeId) ?? targetNode.height ?? 240;
 
       if (isMobileViewportRef.current || width < 768) {
@@ -15148,7 +15537,10 @@ export function SpatialApp({
       const { width, height } = viewportSizeRef.current;
       const leftOffset = leftSidebarOpenRef.current ? LEFT_SIDEBAR_RESERVED_PX : 0;
       const rightOffset =
-        rightPanelRef.current.open && width >= 1100 ? computeReadingPanelWidthPx(width) + 24 : 0;
+        rightPanelRef.current.open && !isMobileViewportRef.current && width >= 768
+          ? computeReadingPanelWidthPx(width, customRightPanelWidthPxRef.current) +
+            RIGHT_PANEL_EDGE_GAP_PX * 2
+          : 0;
       const availW = Math.max(240, width - leftOffset - rightOffset);
       const nodeW = Math.max(200, node.width);
       const nodeH = Math.max(120, resolveFullLodNodeHeight(node));
@@ -15215,7 +15607,10 @@ export function SpatialApp({
       const { width, height } = viewportSizeRef.current;
       const leftOffset = leftSidebarOpenRef.current ? LEFT_SIDEBAR_RESERVED_PX : 0;
       const rightOffset =
-        rightPanelRef.current.open && width >= 1100 ? computeReadingPanelWidthPx(width) + 24 : 0;
+        rightPanelRef.current.open && !isMobileViewportRef.current && width >= 768
+          ? computeReadingPanelWidthPx(width, customRightPanelWidthPxRef.current) +
+            RIGHT_PANEL_EDGE_GAP_PX * 2
+          : 0;
       const availW = Math.max(240, width - leftOffset - rightOffset);
       const boxW = Math.max(160, maxX - minX);
       const boxH = Math.max(120, maxY - minY);
@@ -15487,11 +15882,17 @@ export function SpatialApp({
       if (!node) return;
       const { width, height } = viewportSizeRef.current;
       const z = sanitizeZoom(wsCamRef.current.zoom, 1);
-      const panelW = rightPanelRef.current.open ? computeReadingPanelWidthPx(width) : 0;
+      const panelW =
+        rightPanelRef.current.open && !isMobileViewportRef.current && width >= 768
+          ? computeReadingPanelWidthPx(width, customRightPanelWidthPxRef.current) +
+            RIGHT_PANEL_EDGE_GAP_PX
+          : 0;
       const leftEdge = leftSidebarOpenRef.current ? LEFT_SIDEBAR_RESERVED_PX : 0;
       const rightEdge = Math.max(leftEdge + 120, width - panelW);
       const centerScreenX =
-        rightPanelRef.current.open && width >= 1100 ? (leftEdge + rightEdge) / 2 : width / 2;
+        rightPanelRef.current.open && !isMobileViewportRef.current && width >= 768
+          ? (leftEdge + rightEdge) / 2
+          : width / 2;
       wsCamRef.current.x = centerScreenX - (node.x + node.width / 2) * z;
       wsCamRef.current.y = height / 2 - (node.y + 110) * z;
       setFlashingNodeId(targetNodeId);
@@ -16664,7 +17065,11 @@ export function SpatialApp({
     }
 
     const leftOffset = leftSidebarOpenRef.current ? LEFT_SIDEBAR_RESERVED_PX : 0;
-    const rightOffset = panelOpen && width >= 1100 ? computeReadingPanelWidthPx(width) + 12 : 0;
+    const rightOffset =
+      panelOpen && !isMobileViewportRef.current && width >= 768
+        ? computeReadingPanelWidthPx(width, customRightPanelWidthPxRef.current) +
+          RIGHT_PANEL_EDGE_GAP_PX
+        : 0;
     const left = leftOffset + margin;
     const right = Math.max(left + 120, width - rightOffset - margin);
     const top = 52 + margin;
@@ -17996,11 +18401,14 @@ export function SpatialApp({
             : "已修改画布"
     : "";
 
+  const pureTouchDevice = detectPureTouchDevice();
+
   // P0-1: NEVER unmount `.stage` or `<canvas>` when `showBlockingAuthGate` is true so
   // ResizeObserver, RAF loop, Canvas2D context, wheel, and dblclick listeners initialize once
   // and remain intact after login or "暂不同步，仅本地试用".
   return (
     <div
+      ref={spatialRootRef}
       className="spatial-root"
       data-service={APP_METADATA.service}
       data-version={APP_METADATA.version}
@@ -18935,6 +19343,11 @@ export function SpatialApp({
         sessionResetSeq={panelSessionResetSeq}
         panelHandleRef={unifiedPanelHandleRef}
         isMobileViewport={isMobileViewport}
+        desktopResizable={!isMobileViewport && !isTabletViewport}
+        customPanelWidthPx={customRightPanelWidthPx}
+        panelWidthTargetRef={spatialRootRef}
+        onCommitPanelWidth={handleCommitRightPanelWidth}
+        onResetPanelWidth={handleResetRightPanelWidth}
         mobileSheetSnap={mobileSheetSnap}
         onMobileSheetSnapChange={(nextSnap) => {
           mobileSheetSnapRef.current = nextSnap;
@@ -19142,19 +19555,10 @@ export function SpatialApp({
       (rightPanel.mode === "chat" && !isMobileViewport) ||
       isMobileViewport ? (
         <div
-          className={`hud hud--sys ${!isMobileViewport && rightPanelVisible && rightPanel.mode === "chat" ? "is-panel-shifted" : ""} ${isMobileViewport && rightPanelVisible ? "is-sheet-hidden" : ""} ${isTabletViewport && rightPanelVisible ? "is-tablet-panel-hidden" : ""}`.trim()}
+          className={`hud hud--sys ${!isMobileViewport && rightPanelVisible && rightPanel.mode === "chat" ? "is-panel-shifted" : ""} ${isMobileViewport && rightPanelVisible ? "is-sheet-hidden" : ""}`.trim()}
           data-hud-sys
-          inert={
-            authGateVisible ||
-            (isMobileViewport && rightPanelVisible) ||
-            (isTabletViewport && rightPanelVisible)
-          }
-          aria-hidden={
-            authGateVisible ||
-            (isMobileViewport && rightPanelVisible) ||
-            (isTabletViewport && rightPanelVisible) ||
-            undefined
-          }
+          inert={authGateVisible || (isMobileViewport && rightPanelVisible)}
+          aria-hidden={authGateVisible || (isMobileViewport && rightPanelVisible) || undefined}
         >
           {uiMode === "workspace" && !(rightPanelVisible && rightPanel.mode === "chat") ? (
             <button
@@ -19423,6 +19827,11 @@ export function SpatialApp({
           updateLocalPrefs({ defaultNewWorkspaceCardKind: kind })
         }
         onUpdateWorkspace={handleUpdateWorkspaceMetadata}
+        canvasWheelMode={canvasWheelMode}
+        detectedWheelDevice={detectedWheelDevice}
+        onChangeCanvasWheelMode={handleChangeCanvasWheelMode}
+        onRedetectWheelDevice={handleRedetectWheelDevice}
+        isPureTouchDevice={pureTouchDevice}
         theme={theme}
         onChangeTheme={handleChangeTheme}
         fontScale={fontScale}
@@ -19439,6 +19848,24 @@ export function SpatialApp({
         onCreateBlankWorkspace={handleCreateBlankWorkspace}
         onResetDemoDataset={handleResetDemoDataset}
       />
+
+      {/* First-Detection Desktop Wheel Input 6s Monochrome Capsule Toast (imperative ref-driven: zero React re-renders on wheel!) */}
+      <div
+        ref={wheelHintToastElRef}
+        className={`wheel-detect-toast ${rightPanelVisible ? "is-panel-open" : ""}`.trim()}
+        aria-live="polite"
+        data-ui-overlay="true"
+        hidden
+        onPointerDown={(e) => e.stopPropagation()}
+      >
+        <span ref={wheelHintToastTextRef} className="wheel-detect-toast__text" />
+        <button
+          ref={wheelHintToastBtnRef}
+          type="button"
+          className="wheel-detect-toast__btn"
+          onClick={handleSwitchModeFromWheelToast}
+        />
+      </div>
 
       {/* Pinch-out Over-pull Return Hint (hidden unless over-pulling) */}
       <div

@@ -825,6 +825,7 @@ export const BrainstormChatPanel = memo(function BrainstormChatPanel({
   >({});
   const [highlightedMessageId, setHighlightedMessageId] = useState<string | null>(null);
   const [modelMenuOpen, setModelMenuOpen] = useState(false);
+  const [composerFocused, setComposerFocused] = useState(false);
   const [contextPopoverOpen, setContextPopoverOpen] = useState(false);
   const [contextPopoverAnchorRect, setContextPopoverAnchorRect] = useState<{
     readonly left: number;
@@ -1396,13 +1397,19 @@ export const BrainstormChatPanel = memo(function BrainstormChatPanel({
     workspaceId,
   ]);
 
+  useEffect(() => {
+    if (inert) {
+      setComposerFocused(false);
+    }
+  }, [inert]);
+
   // Auto-resize textarea cleanly (clamped tightly in mobile compact keyboard mode)
   useLayoutEffect(() => {
     const el = textareaRef.current;
     if (!el || draftText.length < 0) return;
     el.style.height = "auto";
-    const maxPx = compactMobileMode ? 68 : isMobile ? 120 : 196;
-    const nextH = Math.min(maxPx, Math.max(isMobile ? 44 : 48, el.scrollHeight));
+    const maxPx = compactMobileMode ? 68 : isMobile ? 120 : 140;
+    const nextH = Math.min(maxPx, Math.max(isMobile ? 44 : 30, el.scrollHeight));
     el.style.height = `${nextH}px`;
   }, [compactMobileMode, draftText, isMobile]);
 
@@ -1965,6 +1972,18 @@ export const BrainstormChatPanel = memo(function BrainstormChatPanel({
           : (steps.find((s) => s.status === "running" || s.status === "retrying")?.step ??
             Math.max(1, steps.length));
 
+      const totalCreatedNodes = steps.reduce((acc, s) => acc + (s.createdNodes ?? 0), 0);
+      const totalCreatedEdges = steps.reduce((acc, s) => acc + (s.createdEdges ?? 0), 0);
+      const totalUpdatedNodes = steps.reduce((acc, s) => acc + (s.updatedNodes ?? 0), 0);
+      const collapsedStepStatsParts: string[] = [];
+      if (totalCreatedNodes > 0) collapsedStepStatsParts.push(`+${totalCreatedNodes} 节点`);
+      if (totalCreatedEdges > 0) collapsedStepStatsParts.push(`+${totalCreatedEdges} 连线`);
+      if (totalUpdatedNodes > 0) collapsedStepStatsParts.push(`↻${totalUpdatedNodes}`);
+      const collapsedStepStats = collapsedStepStatsParts.join(" · ");
+      const hasStepPartialOrSkipped = steps.some(
+        (s) => s.status === "partial" || s.status === "skipped",
+      );
+
       return (
         <div
           className={`chat-steps ${isLive ? "is-streaming" : "is-completed"} ${isExpanded ? "is-expanded" : "is-collapsed"}`.trim()}
@@ -1987,10 +2006,14 @@ export const BrainstormChatPanel = memo(function BrainstormChatPanel({
                 </>
               ) : (
                 <>
+                  <StepStatusGlyph status={hasStepPartialOrSkipped ? "partial" : "done"} />
                   <span className="chat-steps__title">执行步骤</span>
                   <span className="chat-steps__counter" data-step-counter="true">
                     {completedCount} / {Math.max(1, totalSteps)} 完成
                   </span>
+                  {!isExpanded && collapsedStepStats ? (
+                    <span className="chat-steps__summary-stats">{collapsedStepStats}</span>
+                  ) : null}
                 </>
               )}
             </div>
@@ -2131,9 +2154,12 @@ export const BrainstormChatPanel = memo(function BrainstormChatPanel({
       }
       const warningText = warningParts.join(" · ");
 
+      const isCompactCollapsedReceipt = isMultiStep && !isExpanded;
+      const showInlineCollapsedActions = isCompactCollapsedReceipt && !isMobile;
+
       return (
         <div
-          className={`chat-receipt ${isUndone ? "is-undone" : ""} ${isMultiStep && !isExpanded ? "is-collapsed" : ""}`.trim()}
+          className={`chat-receipt ${isUndone ? "is-undone" : ""} ${isCompactCollapsedReceipt ? "is-collapsed" : ""}`.trim()}
           data-chat-receipt={messageId}
           data-receipt-undone={isUndone ? "true" : "false"}
           data-receipt-expanded={isExpanded ? "true" : "false"}
@@ -2141,24 +2167,76 @@ export const BrainstormChatPanel = memo(function BrainstormChatPanel({
         >
           <div className="chat-receipt__head">
             <div className="chat-receipt__head-left">
+              <StepStatusGlyph status={partialCompleted || isUndone ? "partial" : "done"} />
               <span className="chat-receipt__title">
                 图谱 · 第 {turnNumber} 轮{headerSuffix}
               </span>
               {statsText ? <span className="chat-receipt__stats">{statsText}</span> : null}
             </div>
-            {isMultiStep && mergedRows.length > 0 ? (
-              <button
-                type="button"
-                className="chat-receipt__toggle-btn"
-                data-receipt-toggle={messageId}
-                aria-expanded={isExpanded}
-                onClick={() =>
-                  setExpandedReceipts((prev) => ({ ...prev, [messageId]: !isExpanded }))
-                }
-              >
-                {isExpanded ? "收起" : "展开"}
-              </button>
-            ) : null}
+            <div className="chat-receipt__head-actions">
+              {showInlineCollapsedActions ? (
+                <>
+                  <button
+                    type="button"
+                    className="chat-receipt__action"
+                    data-receipt-locate={messageId}
+                    disabled={resolvedAffectedIds.length === 0}
+                    onClick={() => onLocateNodes(resolvedAffectedIds)}
+                  >
+                    定位
+                  </button>
+                  {isUndone ? (
+                    <button
+                      type="button"
+                      className="chat-receipt__action"
+                      data-receipt-redo={messageId}
+                      disabled={!canRedo}
+                      title={
+                        !canRedo
+                          ? isStreaming
+                            ? "生成中暂不可重做"
+                            : (getRedoDisabledTitle?.(messageId) ??
+                              "仅支持重做本次会话内已撤回的操作")
+                          : undefined
+                      }
+                      onClick={() => onRedoMessage(messageId)}
+                    >
+                      重做
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      className="chat-receipt__action"
+                      data-receipt-undo={messageId}
+                      disabled={!canUndo}
+                      title={
+                        !canUndo
+                          ? isStreaming
+                            ? "生成中暂不可撤回"
+                            : (getUndoDisabledTitle?.(messageId) ?? "仅支持撤回本次会话内的操作")
+                          : undefined
+                      }
+                      onClick={() => onUndoMessage(messageId)}
+                    >
+                      撤回本轮
+                    </button>
+                  )}
+                </>
+              ) : null}
+              {isMultiStep && mergedRows.length > 0 ? (
+                <button
+                  type="button"
+                  className="chat-receipt__toggle-btn"
+                  data-receipt-toggle={messageId}
+                  aria-expanded={isExpanded}
+                  onClick={() =>
+                    setExpandedReceipts((prev) => ({ ...prev, [messageId]: !isExpanded }))
+                  }
+                >
+                  {isExpanded ? "收起" : "展开"}
+                </button>
+              ) : null}
+            </div>
           </div>
 
           {warningText.length > 0 ? (
@@ -2298,52 +2376,54 @@ export const BrainstormChatPanel = memo(function BrainstormChatPanel({
             </div>
           ) : null}
 
-          <div className="chat-receipt__foot">
-            <button
-              type="button"
-              className="chat-receipt__action"
-              data-receipt-locate={messageId}
-              disabled={resolvedAffectedIds.length === 0}
-              onClick={() => onLocateNodes(resolvedAffectedIds)}
-            >
-              定位
-            </button>
-            {isUndone ? (
+          {!showInlineCollapsedActions ? (
+            <div className="chat-receipt__foot">
               <button
                 type="button"
                 className="chat-receipt__action"
-                data-receipt-redo={messageId}
-                disabled={!canRedo}
-                title={
-                  !canRedo
-                    ? isStreaming
-                      ? "生成中暂不可重做"
-                      : (getRedoDisabledTitle?.(messageId) ?? "仅支持重做本次会话内已撤回的操作")
-                    : undefined
-                }
-                onClick={() => onRedoMessage(messageId)}
+                data-receipt-locate={messageId}
+                disabled={resolvedAffectedIds.length === 0}
+                onClick={() => onLocateNodes(resolvedAffectedIds)}
               >
-                重做
+                定位
               </button>
-            ) : (
-              <button
-                type="button"
-                className="chat-receipt__action"
-                data-receipt-undo={messageId}
-                disabled={!canUndo}
-                title={
-                  !canUndo
-                    ? isStreaming
-                      ? "生成中暂不可撤回"
-                      : (getUndoDisabledTitle?.(messageId) ?? "仅支持撤回本次会话内的操作")
-                    : undefined
-                }
-                onClick={() => onUndoMessage(messageId)}
-              >
-                撤回本轮
-              </button>
-            )}
-          </div>
+              {isUndone ? (
+                <button
+                  type="button"
+                  className="chat-receipt__action"
+                  data-receipt-redo={messageId}
+                  disabled={!canRedo}
+                  title={
+                    !canRedo
+                      ? isStreaming
+                        ? "生成中暂不可重做"
+                        : (getRedoDisabledTitle?.(messageId) ?? "仅支持重做本次会话内已撤回的操作")
+                      : undefined
+                  }
+                  onClick={() => onRedoMessage(messageId)}
+                >
+                  重做
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  className="chat-receipt__action"
+                  data-receipt-undo={messageId}
+                  disabled={!canUndo}
+                  title={
+                    !canUndo
+                      ? isStreaming
+                        ? "生成中暂不可撤回"
+                        : (getUndoDisabledTitle?.(messageId) ?? "仅支持撤回本次会话内的操作")
+                      : undefined
+                  }
+                  onClick={() => onUndoMessage(messageId)}
+                >
+                  撤回本轮
+                </button>
+              )}
+            </div>
+          ) : null}
         </div>
       );
     },
@@ -2354,6 +2434,7 @@ export const BrainstormChatPanel = memo(function BrainstormChatPanel({
       expandedReceipts,
       getRedoDisabledTitle,
       getUndoDisabledTitle,
+      isMobile,
       isStreaming,
       nodeById,
       nodeIdRemap,
@@ -2939,8 +3020,14 @@ export const BrainstormChatPanel = memo(function BrainstormChatPanel({
             enterKeyHint={isMobile ? "send" : undefined}
             placeholder={isMobile ? "继续说…" : "输入想法、拆解目标，或输入 @ 引用画布节点…"}
             value={draftText}
-            onFocus={() => onEditableFocusChange?.(true)}
-            onBlur={() => onEditableFocusChange?.(false)}
+            onFocus={() => {
+              setComposerFocused(true);
+              onEditableFocusChange?.(true);
+            }}
+            onBlur={() => {
+              setComposerFocused(false);
+              onEditableFocusChange?.(false);
+            }}
             onCompositionStart={() => {
               composingRef.current = true;
             }}
@@ -3020,9 +3107,13 @@ export const BrainstormChatPanel = memo(function BrainstormChatPanel({
           )}
         </div>
 
-        {/* Desktop-only Keyboard Hint Row (Designer §2.3 & §6) */}
+        {/* Desktop-only Keyboard Hint Row: reveals when composer is focused and empty */}
         {!isMobile ? (
-          <div className="brainstorm-chat__hints" aria-hidden="true">
+          <div
+            className={`brainstorm-chat__hints ${composerFocused && draftText.length === 0 ? "is-visible" : ""}`.trim()}
+            data-chat-hints-visible={composerFocused && draftText.length === 0 ? "true" : "false"}
+            aria-hidden="true"
+          >
             <span>↵ 发送 · ⇧↵ 换行 · @ 引用节点</span>
             <span>⌘Z 撤回上一轮</span>
           </div>

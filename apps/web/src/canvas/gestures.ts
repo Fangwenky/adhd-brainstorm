@@ -125,6 +125,7 @@ const EDITING_WHEEL_EXCLUSION_SELECTOR = [
   "textarea",
   "input",
   ".card__scroll",
+  ".card__expanded-body",
 ].join(", ");
 
 const SCROLLABLE_CARD_INNER_SELECTOR =

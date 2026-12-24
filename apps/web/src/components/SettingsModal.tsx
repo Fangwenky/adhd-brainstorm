@@ -10,6 +10,7 @@ import {
 import { type CSSProperties, memo, useEffect, useRef, useState } from "react";
 import type { ModelConnectionTestResult } from "../adapters/model/index.js";
 import { ATLAS_LOD_METRICS, clampWorkspaceSummary } from "../canvas/atlasLod.js";
+import type { CanvasWheelMode, DetectedWheelSource } from "../canvas/wheelInputClassifier.js";
 import type { LegacyVaultMigrationResult } from "../hooks/useCloudAndModelRuntime.js";
 import { useIsMobileViewport } from "../hooks/useIsMobileViewport.js";
 import type { MotionPreference } from "../persistence/localPreferences.js";
@@ -96,6 +97,11 @@ export interface SettingsModalProps {
   readonly defaultNewWorkspaceCardKind: CanvasNodeKind;
   readonly onChangeDefaultNewWorkspaceCardKind: (kind: CanvasNodeKind) => void;
   readonly onUpdateWorkspace: (workspaceId: string, patch: WorkspaceMetadataPatch) => void;
+  readonly canvasWheelMode?: CanvasWheelMode;
+  readonly detectedWheelDevice?: DetectedWheelSource | null;
+  readonly onChangeCanvasWheelMode?: (mode: CanvasWheelMode) => void;
+  readonly onRedetectWheelDevice?: () => void;
+  readonly isPureTouchDevice?: boolean;
 
   // Tab 4: Appearance
   readonly theme: ThemeId;
@@ -131,6 +137,21 @@ const FONT_SCALE_OPTIONS: readonly { readonly id: FontScaleId; readonly label: s
   { id: "large", label: "偏大" },
   { id: "xlarge", label: "超大" },
 ];
+
+const CANVAS_WHEEL_MODE_OPTIONS: readonly {
+  readonly id: CanvasWheelMode;
+  readonly label: string;
+}[] = [
+  { id: "auto", label: "自动" },
+  { id: "trackpad", label: "触控板" },
+  { id: "mouse", label: "鼠标" },
+];
+
+const CANVAS_WHEEL_MODE_HINTS: Readonly<Record<CanvasWheelMode, string>> = {
+  auto: "自动：触控板双指平移、捏合缩放；鼠标滚轮缩放、按住空白拖动平移",
+  trackpad: "双指平移，捏合缩放",
+  mouse: "滚轮缩放，按住空白拖动平移",
+};
 
 function isImeComposingEvent(e: {
   readonly isComposing?: boolean;
@@ -283,6 +304,11 @@ export const SettingsModal = memo(function SettingsModal({
   defaultNewWorkspaceCardKind,
   onChangeDefaultNewWorkspaceCardKind,
   onUpdateWorkspace,
+  canvasWheelMode = "auto",
+  detectedWheelDevice = null,
+  onChangeCanvasWheelMode,
+  onRedetectWheelDevice,
+  isPureTouchDevice = false,
   theme,
   onChangeTheme,
   fontScale = "standard",
@@ -547,10 +573,73 @@ export const SettingsModal = memo(function SettingsModal({
                   </fieldset>
                 </section>
 
+                {!isMobile && !isPureTouchDevice ? (
+                  <section
+                    className="drawer__section settings-wheel-section"
+                    data-canvas-wheel-settings="true"
+                  >
+                    <div className="settings-field">
+                      <div className="settings-field__info">
+                        <span className="settings-field__label">画布手势</span>
+                        <span className="settings-field__hint" data-wheel-mode-hint="true">
+                          {CANVAS_WHEEL_MODE_HINTS[canvasWheelMode]}
+                        </span>
+                      </div>
+                      <fieldset
+                        className="seg-control unstyled-fieldset"
+                        aria-label="画布手势"
+                        data-wheel-mode-control="true"
+                      >
+                        {CANVAS_WHEEL_MODE_OPTIONS.map((opt) => {
+                          const isSelected = canvasWheelMode === opt.id;
+                          return (
+                            <button
+                              key={opt.id}
+                              type="button"
+                              aria-pressed={isSelected}
+                              data-wheel-mode-option={opt.id}
+                              className={`seg-control__btn ${isSelected ? "is-active" : ""}`}
+                              onClick={() => onChangeCanvasWheelMode?.(opt.id)}
+                            >
+                              {opt.label}
+                            </button>
+                          );
+                        })}
+                      </fieldset>
+                    </div>
+
+                    {canvasWheelMode === "auto" ? (
+                      <div
+                        className="settings-field settings-field--wheel-detected"
+                        data-wheel-detected-row="true"
+                      >
+                        <div className="settings-field__info">
+                          <span className="settings-field__label">当前识别</span>
+                          <span className="settings-field__hint" data-wheel-detected-label="true">
+                            {detectedWheelDevice === "trackpad"
+                              ? "触控板"
+                              : detectedWheelDevice === "mouse"
+                                ? "鼠标"
+                                : "尚未识别"}
+                          </span>
+                        </div>
+                        <button
+                          type="button"
+                          className="settings-wheel-redetect-btn"
+                          data-wheel-redetect-btn="true"
+                          onClick={() => onRedetectWheelDevice?.()}
+                        >
+                          重新识别
+                        </button>
+                      </div>
+                    ) : null}
+                  </section>
+                ) : null}
+
                 <section className="drawer__section">
                   <div className="settings-section-title">画布交互</div>
                   <p className="drawer__desc" data-canvas-interaction-hint="true">
-                    滚轮缩放 · 拖动画布平移 · 双击空白处新建卡片
+                    触控板双指平移/捏合缩放 · 鼠标滚轮缩放/拖动画布平移 · 双击空白处新建卡片
                   </p>
                 </section>
 
