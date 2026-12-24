@@ -5,7 +5,16 @@ import {
   createChatMessage,
   createNoteNode,
 } from "@adhd-brainstorm/shared";
-import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import {
+  act,
+  cleanup,
+  createEvent,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { App } from "./App.js";
 import { MemoryStorage } from "./adapters/memoryStorage.js";
@@ -209,7 +218,7 @@ describe("ADHD-Brainstorm v0.8-M1 — Compact Resizable Right Sidebar, Gesture S
       toJSON: () => ({}),
     });
 
-    // Pointerdown on handle -> drag left by 100px (374 -> 474px)
+    // Pointerdown on handle -> defers resizing state until drag exceeds 2px threshold
     fireEvent.pointerDown(handle as HTMLElement, {
       button: 0,
       pointerId: 7,
@@ -217,11 +226,13 @@ describe("ADHD-Brainstorm v0.8-M1 — Compact Resizable Right Sidebar, Gesture S
       clientX: 1058,
       clientY: 400,
     });
+    expect(panel.classList.contains("is-resizing")).toBe(false);
+    expect(document.body.classList.contains("is-panel-resizing")).toBe(false);
+
+    // During pointermove (> 2px left: 374 -> 474px): enters resizing, NOT persisted to localStorage yet, RAF updates CSS var
+    fireEvent.pointerMove(window, { pointerId: 7, clientX: 958, clientY: 400 });
     expect(panel.classList.contains("is-resizing")).toBe(true);
     expect(document.body.classList.contains("is-panel-resizing")).toBe(true);
-
-    // During pointermove: NOT persisted to localStorage yet (zero per-frame React setState commit), RAF updates CSS var
-    fireEvent.pointerMove(window, { pointerId: 7, clientX: 958, clientY: 400 });
     expect(localStorage.getItem(RIGHT_PANEL_WIDTH_STORAGE_KEY)).toBeNull();
     flushOneRafFrame(16);
     expect(rootEl.style.getPropertyValue("--right-panel-w")).toBe("474px");
@@ -706,12 +717,22 @@ describe("ADHD-Brainstorm v0.8-M1 — Compact Resizable Right Sidebar, Gesture S
       clientX: 1058,
       clientY: 400,
     });
+    // Deferred until pointermove exceeds 2px threshold so native click/dblclick stay intact
+    expect(setCaptureMock).not.toHaveBeenCalled();
+    expect(panel.classList.contains("is-resizing")).toBe(false);
+    expect(document.body.classList.contains("is-panel-resizing")).toBe(false);
+
+    // Sub-threshold 2px jitter must NOT capture pointer or enter resizing state
+    fireEvent.pointerMove(window, { pointerId: 11, clientX: 1056, clientY: 400 });
+    expect(setCaptureMock).not.toHaveBeenCalled();
+    expect(panel.classList.contains("is-resizing")).toBe(false);
+    expect(document.body.classList.contains("is-panel-resizing")).toBe(false);
+
+    // Move by 26px left (> 2px threshold: 374 -> 400) -> captures pointer & adds resizing classes, then trigger window blur
+    fireEvent.pointerMove(window, { pointerId: 11, clientX: 1032, clientY: 400 });
     expect(setCaptureMock).toHaveBeenCalledWith(11);
     expect(panel.classList.contains("is-resizing")).toBe(true);
     expect(document.body.classList.contains("is-panel-resizing")).toBe(true);
-
-    // Move by 26px left (374 -> 400) then trigger window blur
-    fireEvent.pointerMove(window, { pointerId: 11, clientX: 1032, clientY: 400 });
     act(() => {
       window.dispatchEvent(new Event("blur"));
     });
@@ -936,5 +957,204 @@ describe("ADHD-Brainstorm v0.8-M1 — Compact Resizable Right Sidebar, Gesture S
     expect(
       document.querySelector('[data-wheel-mode-option="trackpad"]')?.getAttribute("aria-pressed"),
     ).toBe("true");
+  });
+
+  it("hotfix regression: never calls preventDefault on resize handle pointerdown, resets width on full pointerdown->pointerup->pointerdown->pointerup->dblclick chain without creating canvas cards or leaving chat tab, and preserves >2px drag capture/persist/blur cleanup", async () => {
+    installViewportMock(1440, 900);
+    localStorage.setItem(RIGHT_PANEL_WIDTH_STORAGE_KEY, "480");
+
+    const storage = new MemoryStorage({ clientId: "v08-hotfix-resize-dblclick" });
+    render(
+      <App initialWorkspaceId="ws-hub-0" storage={storage} fetchImpl={createOfflineFetch()} />,
+    );
+
+    const openChatBtn = document.querySelector<HTMLElement>('[data-unified-panel="true"]')
+      ? null
+      : await screen.findByRole("button", { name: "对话" });
+    if (openChatBtn) {
+      fireEvent.click(openChatBtn);
+    }
+
+    const panel = await waitFor(() => {
+      const el = document.querySelector<HTMLElement>('[data-unified-panel="true"]');
+      expect(el).toBeTruthy();
+      return el as HTMLElement;
+    });
+    const rootEl = document.querySelector<HTMLElement>(".spatial-root") as HTMLElement;
+    const wsLayer = document.querySelector<HTMLElement>(".workspace-layer") as HTMLElement;
+    const handle = panel.querySelector<HTMLElement>(
+      '[data-right-panel-resize="true"]',
+    ) as HTMLElement;
+
+    expect(panel.getAttribute("data-panel-mode")).toBe("chat");
+    expect(rootEl.style.getPropertyValue("--right-panel-w")).toBe("480px");
+    expect(localStorage.getItem(RIGHT_PANEL_WIDTH_STORAGE_KEY)).toBe("480");
+
+    let capturedId: number | null = null;
+    const setCaptureMock = vi.fn((pid: number) => {
+      capturedId = pid;
+    });
+    const hasCaptureMock = vi.fn((pid: number) => capturedId === pid);
+    const releaseCaptureMock = vi.fn((pid: number) => {
+      if (capturedId === pid) capturedId = null;
+    });
+    handle.setPointerCapture = setCaptureMock;
+    handle.hasPointerCapture = hasCaptureMock;
+    handle.releasePointerCapture = releaseCaptureMock;
+
+    vi.spyOn(panel, "getBoundingClientRect").mockReturnValue({
+      x: 952,
+      y: 8,
+      width: 480,
+      height: 884,
+      top: 8,
+      right: 1432,
+      bottom: 892,
+      left: 952,
+      toJSON: () => ({}),
+    });
+
+    const cardCountBefore = document.querySelectorAll(".workspace-layer .card").length;
+
+    // 1 & 2. Full real double-click chain: pointerdown -> pointerup -> pointerdown -> pointerup -> dblclick (no movement)
+    const pointerDown1 = createEvent.pointerDown(handle, {
+      bubbles: true,
+      cancelable: true,
+      button: 0,
+      pointerId: 31,
+      pointerType: "mouse",
+      clientX: 952,
+      clientY: 400,
+    });
+    fireEvent(handle, pointerDown1);
+    expect(pointerDown1.defaultPrevented).toBe(false);
+    expect(setCaptureMock).not.toHaveBeenCalled();
+    expect(panel.classList.contains("is-resizing")).toBe(false);
+    expect(document.body.classList.contains("is-panel-resizing")).toBe(false);
+
+    fireEvent.pointerUp(window, { pointerId: 31, clientX: 952, clientY: 400 });
+    fireEvent.click(handle, { clientX: 952, clientY: 400 });
+
+    const pointerDown2 = createEvent.pointerDown(handle, {
+      bubbles: true,
+      cancelable: true,
+      button: 0,
+      pointerId: 32,
+      pointerType: "mouse",
+      clientX: 952,
+      clientY: 400,
+    });
+    fireEvent(handle, pointerDown2);
+    expect(pointerDown2.defaultPrevented).toBe(false);
+    expect(setCaptureMock).not.toHaveBeenCalled();
+
+    fireEvent.pointerUp(window, { pointerId: 32, clientX: 952, clientY: 400 });
+    fireEvent.click(handle, { clientX: 952, clientY: 400 });
+
+    // Double-click resets width to default, clears localStorage, keeps chat mode, and spawns zero canvas cards
+    fireEvent.doubleClick(handle, { clientX: 952, clientY: 400 });
+
+    await waitFor(() => {
+      expect(localStorage.getItem(RIGHT_PANEL_WIDTH_STORAGE_KEY)).toBeNull();
+      expect(rootEl.style.getPropertyValue("--right-panel-w")).toBe("");
+    });
+    expect(handle.getAttribute("aria-valuenow")).toBe("374");
+    expect(document.querySelectorAll(".workspace-layer .card").length).toBe(cardCountBefore);
+    expect(panel.getAttribute("data-panel-mode")).toBe("chat");
+
+    // Canvas blank-dblclick guard also explicitly ignores [data-right-panel-resize] targets even if dispatched inside workspace layer
+    const proxyHandle = document.createElement("div");
+    proxyHandle.setAttribute("data-right-panel-resize", "true");
+    wsLayer.appendChild(proxyHandle);
+    fireEvent.doubleClick(proxyHandle, { bubbles: true, clientX: 952, clientY: 400 });
+    proxyHandle.remove();
+    expect(document.querySelectorAll(".workspace-layer .card").length).toBe(cardCountBefore);
+    expect(panel.getAttribute("data-panel-mode")).toBe("chat");
+
+    // 3. Zero-displacement or <=2px micro-jitter drag does NOT persist width; >2px real drag captures, updates --right-panel-w, persists, and cleans up on pointerup & window.blur
+    vi.spyOn(panel, "getBoundingClientRect").mockReturnValue({
+      x: 1058,
+      y: 8,
+      width: 374,
+      height: 884,
+      top: 8,
+      right: 1432,
+      bottom: 892,
+      left: 1058,
+      toJSON: () => ({}),
+    });
+
+    fireEvent.pointerDown(handle, {
+      button: 0,
+      pointerId: 41,
+      pointerType: "mouse",
+      clientX: 1058,
+      clientY: 400,
+    });
+    fireEvent.pointerMove(window, { pointerId: 41, clientX: 1056, clientY: 400 });
+    fireEvent.pointerUp(window, { pointerId: 41, clientX: 1056, clientY: 400 });
+    expect(setCaptureMock).not.toHaveBeenCalled();
+    expect(localStorage.getItem(RIGHT_PANEL_WIDTH_STORAGE_KEY)).toBeNull();
+    expect(rootEl.style.getPropertyValue("--right-panel-w")).toBe("");
+
+    // Real drag exceeding 2px threshold -> setPointerCapture, RAF update, releasePointerCapture & persist on pointerup
+    const rafCallbacks: FrameRequestCallback[] = [];
+    vi.spyOn(window, "requestAnimationFrame").mockImplementation((cb) => {
+      rafCallbacks.push(cb);
+      return rafCallbacks.length;
+    });
+    vi.spyOn(window, "cancelAnimationFrame").mockImplementation(() => {});
+
+    fireEvent.pointerDown(handle, {
+      button: 0,
+      pointerId: 42,
+      pointerType: "mouse",
+      clientX: 1058,
+      clientY: 400,
+    });
+    fireEvent.pointerMove(window, { pointerId: 42, clientX: 998, clientY: 400 });
+    expect(setCaptureMock).toHaveBeenCalledWith(42);
+    expect(panel.classList.contains("is-resizing")).toBe(true);
+    expect(document.body.classList.contains("is-panel-resizing")).toBe(true);
+    for (const cb of rafCallbacks.splice(0, rafCallbacks.length)) {
+      cb(16);
+    }
+    expect(rootEl.style.getPropertyValue("--right-panel-w")).toBe("434px");
+
+    fireEvent.pointerUp(window, { pointerId: 42, clientX: 998, clientY: 400 });
+    expect(releaseCaptureMock).toHaveBeenCalledWith(42);
+    expect(panel.classList.contains("is-resizing")).toBe(false);
+    expect(document.body.classList.contains("is-panel-resizing")).toBe(false);
+    expect(localStorage.getItem(RIGHT_PANEL_WIDTH_STORAGE_KEY)).toBe("434");
+
+    // Drag interrupted by window.blur -> releases pointer capture, removes classes, and cleans up listeners
+    vi.spyOn(panel, "getBoundingClientRect").mockReturnValue({
+      x: 998,
+      y: 8,
+      width: 434,
+      height: 884,
+      top: 8,
+      right: 1432,
+      bottom: 892,
+      left: 998,
+      toJSON: () => ({}),
+    });
+    fireEvent.pointerDown(handle, {
+      button: 0,
+      pointerId: 43,
+      pointerType: "mouse",
+      clientX: 998,
+      clientY: 400,
+    });
+    fireEvent.pointerMove(window, { pointerId: 43, clientX: 968, clientY: 400 });
+    expect(setCaptureMock).toHaveBeenCalledWith(43);
+    act(() => {
+      window.dispatchEvent(new Event("blur"));
+    });
+    expect(releaseCaptureMock).toHaveBeenCalledWith(43);
+    expect(panel.classList.contains("is-resizing")).toBe(false);
+    expect(document.body.classList.contains("is-panel-resizing")).toBe(false);
+    expect(rootEl.style.getPropertyValue("--right-panel-w")).toBe("464px");
+    expect(localStorage.getItem(RIGHT_PANEL_WIDTH_STORAGE_KEY)).toBe("464");
   });
 });

@@ -8549,7 +8549,9 @@ export function SpatialApp({
         searchOpenRef.current ||
         openCardMenuIdsRef.current.size > 0 ||
         overQuickDelete ||
-        Boolean(pointerTargetEl?.closest("[data-ui-overlay]")) ||
+        Boolean(
+          pointerTargetEl?.closest("[data-ui-overlay], [data-right-panel-resize], .unified-panel"),
+        ) ||
         atlasDragRef.current !== null ||
         atlasPanRef.current !== null ||
         cardDragRef.current !== null ||
@@ -8700,7 +8702,7 @@ export function SpatialApp({
 
       if (
         targetEl?.closest(
-          ".popover-menu, .drawer, .lab-panel, .selection-bar, .edge-undo-pill, .search-bar, [data-ui-overlay]",
+          ".popover-menu, .drawer, .lab-panel, .selection-bar, .edge-undo-pill, .search-bar, [data-ui-overlay], [data-right-panel-resize], .unified-panel",
         )
       ) {
         if (targetEl.closest("[data-left-sidebar], [data-settings-modal], [data-settings-scrim]")) {
@@ -9017,7 +9019,9 @@ export function SpatialApp({
       const targetEl = e.target instanceof Element ? e.target : null;
       if (
         targetEl?.closest(".stage") &&
-        !targetEl.closest(".hud, .drawer, .popover-menu, [data-ui-overlay]")
+        !targetEl.closest(
+          ".hud, .drawer, .popover-menu, [data-ui-overlay], [data-right-panel-resize], .unified-panel",
+        )
       ) {
         e.preventDefault();
         e.stopPropagation();
@@ -9118,7 +9122,11 @@ export function SpatialApp({
         return;
       }
       const target = e.target as HTMLElement;
-      if (target.closest(".hud") || target.closest("[data-ui-overlay]")) {
+      if (
+        target.closest(".hud") ||
+        target.closest("[data-ui-overlay]") ||
+        target.closest("[data-right-panel-resize], .unified-panel")
+      ) {
         return;
       }
       e.preventDefault();
@@ -9155,7 +9163,11 @@ export function SpatialApp({
       }
       const target = e.target as HTMLElement;
       const isPanOverride = e.button === 1 || (spacePanHeldRef.current && e.button === 0);
-      if (target.closest(".hud") || target.closest("[data-ui-overlay]")) {
+      if (
+        target.closest(".hud") ||
+        target.closest("[data-ui-overlay]") ||
+        target.closest("[data-right-panel-resize], .unified-panel")
+      ) {
         return;
       }
       if (!isPanOverride && target.closest(".doc-card")) {
@@ -9523,7 +9535,7 @@ export function SpatialApp({
       const target = e.target as HTMLElement | null;
       if (
         target?.closest(
-          ".doc-card, .hud, .search-bar, .popover-menu, .drawer, .edge-disconnect-btn, .edge-undo-pill, [data-ui-overlay]",
+          ".doc-card, .hud, .search-bar, .popover-menu, .drawer, .edge-disconnect-btn, .edge-undo-pill, [data-ui-overlay], [data-right-panel-resize], .unified-panel",
         )
       ) {
         return;
@@ -10741,7 +10753,7 @@ export function SpatialApp({
       const target = e.target as HTMLElement | null;
       if (
         target?.closest(
-          ".card, .hud, .search-bar, .selection-bar, .popover-menu, .drawer, .edge-disconnect-btn, .edge-undo-pill, [data-ui-overlay]",
+          ".card, .hud, .search-bar, .selection-bar, .popover-menu, .drawer, .edge-disconnect-btn, .edge-undo-pill, [data-ui-overlay], [data-right-panel-resize], .unified-panel",
         )
       ) {
         return;
@@ -10843,7 +10855,11 @@ export function SpatialApp({
       return;
     }
     const target = e.target as HTMLElement;
-    if (target.closest(".selection-bar") || target.closest("[data-ui-overlay]")) {
+    if (
+      target.closest(".selection-bar") ||
+      target.closest("[data-ui-overlay]") ||
+      target.closest("[data-right-panel-resize], .unified-panel")
+    ) {
       return;
     }
     e.preventDefault();
@@ -10881,7 +10897,11 @@ export function SpatialApp({
       }
       const target = e.target as HTMLElement;
       const isPanOverride = e.button === 1 || (spacePanHeldRef.current && e.button === 0);
-      if (target.closest(".selection-bar") || target.closest("[data-ui-overlay]")) {
+      if (
+        target.closest(".selection-bar") ||
+        target.closest("[data-ui-overlay]") ||
+        target.closest("[data-right-panel-resize], .unified-panel")
+      ) {
         return;
       }
       if (isPanOverride) {
@@ -16670,7 +16690,7 @@ export function SpatialApp({
       // Let interactive overlays, HUD buttons, drawers, modals, disconnect ×, and touch bars handle their own taps
       if (
         targetEl?.closest(
-          ".hud, .popover-menu, .drawer, .lab-panel, .selection-bar, .edge-undo-pill, .search-bar, .edge-disconnect-btn, [data-ui-overlay], [data-touch-connect-banner], [data-touch-action-bar]",
+          ".hud, .popover-menu, .drawer, .lab-panel, .selection-bar, .edge-undo-pill, .search-bar, .edge-disconnect-btn, [data-ui-overlay], [data-right-panel-resize], .unified-panel, [data-touch-connect-banner], [data-touch-action-bar]",
         )
       ) {
         return;
