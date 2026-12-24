@@ -1334,4 +1334,230 @@ describe("agentHarness — pure multi-step planning, observation, drift self-hea
     // targetNodeIds for fill_content only include leaf children, NEVER [HUB] modules or root!
     expect(v08ChipsExpanded[1]?.targetNodeIds?.every((id) => id.startsWith("n-ch-"))).toBe(true);
   });
+
+  it("[v0.8-M3 R2] covers P1-1/P1-2/P1-5/P1-6/P2-3: empty-canvas hoarding, single-node update_only_no_create, 1-target explicit intent, mixed enrich factSummary, and self-healed chips", () => {
+    const wsId = "ws-v08-r2";
+    const snap = makeSevenModuleSnapshot({ emptyBodies: true, withChildren: false });
+
+    // P1-1a: Empty-canvas natural language prompt (no "思维导图/子节点/展开") creating thick cards triggers BULLET_HOARDING_DRIFT
+    const createdThickSignal = [
+      {
+        nodeId: "n-t1",
+        alias: "N2",
+        title: "缓存架构",
+        op: "create_node" as const,
+        isHub: false,
+        keyPointsCount: 4,
+        markdownListItemCount: 0,
+        contentChars: 0,
+        childNodesCreatedInStep: 0,
+      },
+      {
+        nodeId: "n-t2",
+        alias: "N3",
+        title: "淘汰策略",
+        op: "create_node" as const,
+        isHub: false,
+        keyPointsCount: 3,
+        markdownListItemCount: 3,
+        contentChars: 42,
+        childNodesCreatedInStep: 0,
+      },
+    ];
+    expect(
+      detectIntentDrift(
+        "fast_path",
+        {
+          createdNodes: 3,
+          updatedNodes: 0,
+          createdEdges: 2,
+          deletedNodes: 0,
+          skippedOps: 0,
+          finishReason: "stop",
+          bulletHoardingNodes: createdThickSignal,
+        },
+        { userPrompt: "帮我梳理一下分布式缓存的核心设计" },
+      ),
+    ).toMatchObject({ drifted: true, kind: "bullet_hoarding" });
+
+    // P1-1b: Explicit single-node subnode prompt with 0 createdNodes & >= 1 updatedNodes triggers update_only_no_create
+    expect(
+      detectIntentDrift(
+        "fast_path",
+        {
+          createdNodes: 0,
+          updatedNodes: 1,
+          createdEdges: 0,
+          deletedNodes: 0,
+          skippedOps: 0,
+          finishReason: "stop",
+        },
+        { userPrompt: "@淘汰算法 请把这个节点拆解成 3–5 个清晰的子节点" },
+      ),
+    ).toMatchObject({ drifted: true, kind: "update_only_no_create" });
+
+    // P1-1c: Explicit enrich-only prompt still never false-triggers BULLET_HOARDING_DRIFT
+    expect(
+      detectIntentDrift(
+        "fast_path",
+        {
+          createdNodes: 1,
+          updatedNodes: 0,
+          createdEdges: 0,
+          deletedNodes: 0,
+          skippedOps: 0,
+          finishReason: "stop",
+          bulletHoardingNodes: createdThickSignal,
+        },
+        { userPrompt: "帮我润色一下详细笔记" },
+      ).drifted,
+    ).toBe(false);
+
+    // P1-2: Single explicit target (explicitTargetNodeIds.length === 1) does NOT downgrade to fast_path
+    expect(
+      classifyBrainstormIntent(
+        "请将以下未细化分支直接拆解成 2-4 个清晰子节点：01 | 任务契约",
+        snap,
+        {
+          explicitTargetNodeIds: ["n-mod-1"],
+        },
+      ),
+    ).toBe("expand_children");
+    expect(
+      classifyBrainstormIntent("请为该叶子节点补充精炼说明", snap, {
+        explicitTargetNodeIds: ["n-mod-1"],
+      }),
+    ).toBe("enrich_content");
+
+    // P1-5: Mixed enrich_content updates and title-only updates report exact counts without swallowing non-leaf updates
+    expect(
+      buildHonestTurnFactSummary(
+        {
+          createdNodes: 0,
+          updatedNodes: 3,
+          deletedNodes: 0,
+          createdEdges: 0,
+          deletedEdges: 0,
+          skippedOps: 0,
+          stepsCompleted: 1,
+        },
+        { status: "completed", intent: "enrich_content", enrichedLeafNodes: 2 },
+      ),
+    ).toBe("完成：为 2 个叶子节点补充精炼说明，另更新 1 个节点。");
+    expect(
+      buildHonestTurnFactSummary(
+        {
+          createdNodes: 0,
+          updatedNodes: 1,
+          deletedNodes: 0,
+          createdEdges: 0,
+          deletedEdges: 0,
+          skippedOps: 0,
+          stepsCompleted: 1,
+        },
+        { status: "completed", intent: "enrich_content", enrichedLeafNodes: 0 },
+      ),
+    ).toBe("完成：更新 1 个节点。");
+
+    // P1-6: Self-healed BULLET_HOARDING_DRIFT (Step 1 drifted, Step 2 converged cleanly) does NOT suggest "重试未完成项"
+    const healedStepSummaries = [
+      buildStepSummaryRecord({
+        step: 1,
+        goal: "展开 01 任务契约",
+        outcome: {
+          createdNodes: 0,
+          updatedNodes: 1,
+          createdEdges: 0,
+          deletedNodes: 0,
+          skippedOps: 0,
+          finishReason: "stop",
+        },
+        intentDrift: {
+          drifted: true,
+          kind: "bullet_hoarding",
+          warning: "DRIFT_WARNING [BULLET_HOARDING_DRIFT]",
+        },
+      }),
+      buildStepSummaryRecord({
+        step: 2,
+        goal: "展开 01 任务契约",
+        outcome: {
+          createdNodes: 3,
+          updatedNodes: 0,
+          createdEdges: 3,
+          deletedNodes: 0,
+          skippedOps: 0,
+          finishReason: "stop",
+        },
+      }),
+    ];
+    const healedActions = deriveSuggestedNextActions(
+      {
+        createdNodes: 3,
+        skippedOps: 0,
+        truncated: false,
+        intentDriftDetected: true,
+        remainingTargets: [],
+        stepSummaries: healedStepSummaries,
+      },
+      snap,
+      {
+        intent: "expand_children",
+        status: "completed",
+        stopReason: "completed",
+        bulletHoardingUnresolved: false,
+      },
+    );
+    expect(healedActions.some((a) => a.kind === "retry_failed")).toBe(false);
+    expect(healedActions.some((a) => a.label === "重试未完成项")).toBe(false);
+
+    // Unresolved hoarding at turn end STILL suggests "重试未完成项"
+    const unresolvedActions = deriveSuggestedNextActions(
+      {
+        createdNodes: 2,
+        skippedOps: 0,
+        truncated: false,
+        intentDriftDetected: true,
+        remainingTargets: [],
+        stepSummaries: healedStepSummaries,
+      },
+      snap,
+      {
+        intent: "expand_children",
+        status: "completed",
+        stopReason: "intent_drift",
+        bulletHoardingUnresolved: true,
+      },
+    );
+    expect(unresolvedActions[0]).toMatchObject({
+      kind: "retry_failed",
+      label: "重试未完成项",
+      primary: true,
+    });
+
+    // P2-3: buildStepObservation never emits empty `[]` when offendingNodes & nextBatchTargets are empty
+    const obsEmptyTargets = buildStepObservation({
+      step: 1,
+      finishReason: "stop",
+      outcome: {
+        createdNodes: 0,
+        updatedNodes: 1,
+        createdEdges: 0,
+        deletedNodes: 0,
+        skippedOps: 0,
+        finishReason: "stop",
+      },
+      intentDrift: {
+        drifted: true,
+        kind: "bullet_hoarding",
+        warning: "DRIFT_WARNING [BULLET_HOARDING_DRIFT]",
+      },
+      intent: "expand_children",
+    });
+    expect(obsEmptyTargets).not.toContain("[]");
+    expect(obsEmptyTargets).toContain("部分节点内囤积了多条要点或分点列表");
+
+    // Verify wsId clean usage
+    expect(wsId).toBe("ws-v08-r2");
+  });
 });

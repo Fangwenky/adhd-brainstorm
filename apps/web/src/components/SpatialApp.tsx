@@ -18051,6 +18051,7 @@ export function SpatialApp({
 
       const labelText = action.label.trim();
       if (!labelText) return false;
+      const promptText = action.prompt.trim() || labelText;
 
       // Auto-return to latest thread if viewing historical thread
       const cutoffs = chatThreadCutoffsByWorkspaceRef.current[wsId] ?? [];
@@ -18159,7 +18160,8 @@ export function SpatialApp({
           const handle = ctrl.continueRemainingTargets({
             workspaceId: wsId,
             remainingTargets: candidateRemaining,
-            userMessage: labelText,
+            userMessage: promptText,
+            userDisplayContent: labelText,
             referencedNodeIds: [],
             selectedNodeId: effectiveSelectedId,
             profile: profile ?? null,
@@ -18193,7 +18195,8 @@ export function SpatialApp({
         try {
           const handle = ctrl.retryTurn({
             workspaceId: wsId,
-            userMessage: labelText,
+            userMessage: promptText,
+            userDisplayContent: labelText,
             referencedNodeIds: [],
             ...(validTargetIds.length > 0 ? { targetNodeIds: validTargetIds } : {}),
             selectedNodeId: effectiveSelectedId,
@@ -18229,7 +18232,8 @@ export function SpatialApp({
       try {
         const handle = ctrl.startTurn({
           workspaceId: wsId,
-          userMessage: labelText,
+          userMessage: promptText,
+          userDisplayContent: labelText,
           referencedNodeIds: [],
           ...(validTargetIds.length > 0 ? { targetNodeIds: validTargetIds } : {}),
           selectedNodeId: effectiveSelectedId,
@@ -18702,7 +18706,12 @@ export function SpatialApp({
       const sourceNode = workspaceContentRef.current[wsId]?.nodes.find(
         (n) => n.id === nodeId && n.deletedAt === null,
       );
-      const cardTitle = sourceNode ? getNodeDisplayTitle(sourceNode) : "该节点";
+      const rawCardTitle = sourceNode ? getNodeDisplayTitle(sourceNode) : "该节点";
+      const cardTitle =
+        rawCardTitle
+          .replace(/[\r\n]+/g, " ")
+          .replace(/\s+/g, " ")
+          .trim() || "该节点";
       openRightPanelForChat();
 
       const expandPrompt = `@${cardTitle} 请把这个节点拆解成 3–5 个清晰的子节点，直接用子节点延展细节，不要把要点或长段落堆在这个父节点卡片里`;

@@ -889,4 +889,37 @@ describe("Budgeted short-alias canvas snapshot serializer", () => {
     expect(ultraTight.promptText.length).toBeLessThanOrEqual(135);
     expect(ultraTight.promptText).not.toContain("body:0c");
   });
+
+  it("[v0.8-M3 R2 P2-4] formats a single-node root canvas (0 children) as [N1|root|d0|LEAF] without HUB or body:0c", () => {
+    const soloRootEmpty = createNoteNode({
+      id: "n-solo-root",
+      workspaceId: "ws-solo",
+      title: "单节点根主题",
+      content: "",
+      isRoot: true,
+      createdAt: 1_000,
+      updatedAt: 1_000,
+    });
+    const emptySnap = serializeWorkspaceGraphForAi([soloRootEmpty], []);
+    expect(emptySnap.promptText).toContain("- [N1|root|d0|LEAF] 单节点根主题");
+    expect(emptySnap.promptText).not.toContain("|HUB|");
+    expect(emptySnap.promptText).not.toContain("body:0c");
+    expect(emptySnap.leafNodeIds).toEqual(["n-solo-root"]);
+    expect(emptySnap.moduleCoverage).toEqual([]);
+    expect(emptySnap.emptyBodyNodeIds).toEqual(["n-solo-root"]);
+
+    const soloRootWithNote = createNoteNode({
+      id: "n-solo-noted",
+      workspaceId: "ws-solo",
+      title: "带说明单根",
+      content: "精炼背景说明",
+      isRoot: true,
+      createdAt: 1_000,
+      updatedAt: 1_000,
+    });
+    const notedSnap = serializeWorkspaceGraphForAi([soloRootWithNote], []);
+    expect(notedSnap.promptText).toContain("- [N1|root|d0|LEAF|note:6c] 带说明单根");
+    expect(notedSnap.leafNodeIds).toEqual(["n-solo-noted"]);
+    expect(notedSnap.emptyBodyNodeIds).toEqual([]);
+  });
 });

@@ -325,20 +325,59 @@ export function buildDemoBrainstormScript(messages: readonly ContextMessage[]): 
     ) && !/展开|拆解|子节点|expand|subnode/i.test(lower);
   const wantsSingleNodeExpand =
     referenced !== undefined &&
+    stepObservation.length === 0 &&
     /展开|拆解|拆成|子节点|细化|expand|break down|subnode/i.test(lower) &&
-    !/每个模块|全部模块|所有模块|expand all/i.test(lower);
-  const wantsMultiStepExpand =
-    stepObservation.length > 0 ||
-    /每个模块|全部模块|所有模块|全面展开|不断展开|逐层拆解|知识图谱|各扩|分别展开|继续展开|expand all|each module|knowledge graph/.test(
+    !/每个模块|全部模块|所有模块|未细化分支|展开\s*\d{1,2}\s*(?:[-–—~～到至、,，]\s*\d{1,2})|expand all/i.test(
       lower,
     );
+  const wantsMultiStepExpand =
+    !wantsSingleNodeExpand &&
+    (stepObservation.length > 0 ||
+      /每个模块|全部模块|所有模块|全面展开|不断展开|逐层拆解|知识图谱|各扩|分别展开|继续展开|未细化分支|展开\s*\d{1,2}(?:\s*[-–—~～到至、,，]\s*\d{1,2})+|拆解成\s*2\s*[-–—~～]\s*4\s*个清晰子节点|拆成|expand all|each module|knowledge graph/i.test(
+        lower,
+      ));
 
-  // Leaf enrichment mode: concisely enriches empty [LEAF] note nodes without touching [HUB] parents
+  // Leaf enrichment mode: concisely enriches empty [LEAF] note nodes without EVER touching [HUB] / root parents
   if (wantsEnrichLeaves) {
     const emptyLeaves = existingNodes.filter(
-      (n) => n.kind === "note" && n.isLeaf && !n.hasNote && !n.isHub,
+      (n) => n.kind === "note" && n.isLeaf && !n.hasNote && !n.isHub && !n.isRoot,
     );
-    const targets = emptyLeaves.length > 0 ? emptyLeaves.slice(0, 4) : focusNode ? [focusNode] : [];
+    const directiveAliases =
+      stepObservation.length > 0
+        ? extractAliasesFromBracketSection(stepObservation, /^\s*next_directive:/i)
+        : [];
+    const directedEmptyLeaves =
+      directiveAliases.length > 0
+        ? emptyLeaves.filter((n) => directiveAliases.includes(n.alias))
+        : [];
+    const referencedLeaf =
+      referenced &&
+      referenced.kind === "note" &&
+      referenced.isLeaf &&
+      !referenced.isHub &&
+      !referenced.isRoot
+        ? referenced
+        : undefined;
+    const targets =
+      directedEmptyLeaves.length > 0
+        ? directedEmptyLeaves.slice(0, 4)
+        : emptyLeaves.length > 0
+          ? emptyLeaves.slice(0, 4)
+          : referencedLeaf
+            ? [referencedLeaf]
+            : [];
+    if (targets.length === 0) {
+      const hasAnyNoteLeaf = existingNodes.some(
+        (n) => n.kind === "note" && n.isLeaf && !n.isHub && !n.isRoot,
+      );
+      return {
+        chatText: hasAnyNoteLeaf
+          ? "当前所有叶子节点均已有精炼说明，父节点保持纯标题简洁；可继续点选节点拆分子节点。"
+          : "当前画布暂无可补充说明的叶子节点，可先拆出子节点后再按需补充说明。",
+        ops: [],
+        stepStatus: "done",
+      };
+    }
     const ops: GraphOp[] = targets.map((target) => ({
       op: "update_node",
       nodeId: target.alias,

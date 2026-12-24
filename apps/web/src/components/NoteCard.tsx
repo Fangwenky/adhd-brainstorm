@@ -776,17 +776,19 @@ export const NoteCard = memo(function NoteCard({
             onPointerDown={(e) => e.stopPropagation()}
           >
             <div className="card__expanded-actions-group">
-              <button
-                type="button"
-                className="card__expanded-action-btn"
-                data-expand-children-btn={node.id}
-                onClick={(e) => {
-                  e.stopPropagation();
-                  onExpandChildren?.(node.id);
-                }}
-              >
-                展开子节点
-              </button>
+              {onExpandChildren ? (
+                <button
+                  type="button"
+                  className="card__expanded-action-btn"
+                  data-expand-children-btn={node.id}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onExpandChildren(node.id);
+                  }}
+                >
+                  展开子节点
+                </button>
+              ) : null}
               <button
                 type="button"
                 className="card__expanded-action-btn"

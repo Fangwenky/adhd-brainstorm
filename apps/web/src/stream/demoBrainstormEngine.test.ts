@@ -692,4 +692,176 @@ describe("demoBrainstormEngine — zero-key multi-turn pipeline integration", ()
       nodeId: "N3",
     });
   });
+
+  it("[v0.8-M3 R2 P1-3 & P1-4] never pollutes [HUB]/root on repeated '给叶子补精炼说明' and routes v0.8 batch expand chips/numbered commands cleanly", async () => {
+    // 1. P1-3: All leaves already have notes -> returns ops: [] with honest Chinese reply (zero HUB/root pollution!)
+    const allNotedPlan = buildDemoBrainstormScript([
+      {
+        role: "user",
+        content: [
+          "<canvas_state>",
+          "# Tree Outline",
+          "- [N1|root|d0|HUB|ch:2] 分布式缓存",
+          "  - [N2|d1|HUB|ch:1] 缓存一致性",
+          "    - [N3|d2|LEAF|note:36c] 写穿策略",
+          "  - [N4|d1|LEAF|note:42c] 淘汰算法",
+          "</canvas_state>",
+          "",
+          "<user_message>给叶子补精炼说明</user_message>",
+        ].join("\n"),
+      },
+    ]);
+    expect(allNotedPlan.ops).toEqual([]);
+    expect(allNotedPlan.chatText).toContain("叶子节点");
+
+    // 2. P1-3: End-to-end two consecutive "给叶子补精炼说明" turns in Demo mode never mutate [HUB] or root!
+    const storage = new MemoryStorage();
+    const wsId = "ws-demo-repeat-enrich";
+    const root = createNoteNode({
+      id: "r-root",
+      workspaceId: wsId,
+      title: "系统架构",
+      content: "",
+      isRoot: true,
+      createdAt: 1_000,
+      updatedAt: 1_000,
+    });
+    const hub = createNoteNode({
+      id: "r-hub",
+      workspaceId: wsId,
+      parentId: root.id,
+      title: "执行层",
+      content: "",
+      createdAt: 1_100,
+      updatedAt: 1_100,
+    });
+    const leaf1 = createNoteNode({
+      id: "r-leaf-1",
+      workspaceId: wsId,
+      parentId: hub.id,
+      title: "重试策略",
+      content: "",
+      createdAt: 1_200,
+      updatedAt: 1_200,
+    });
+    const leaf2 = createNoteNode({
+      id: "r-leaf-2",
+      workspaceId: wsId,
+      parentId: hub.id,
+      title: "幂等校验",
+      content: "基于请求 ID 去重避免重复写入。",
+      createdAt: 1_300,
+      updatedAt: 1_300,
+    });
+    const seedEdges: CanvasEdge[] = [
+      createCanvasEdge({
+        id: "re1",
+        workspaceId: wsId,
+        sourceNodeId: root.id,
+        targetNodeId: hub.id,
+        kind: "branch",
+        createdAt: 1_100,
+        updatedAt: 1_100,
+      }),
+      createCanvasEdge({
+        id: "re2",
+        workspaceId: wsId,
+        sourceNodeId: hub.id,
+        targetNodeId: leaf1.id,
+        kind: "branch",
+        createdAt: 1_200,
+        updatedAt: 1_200,
+      }),
+      createCanvasEdge({
+        id: "re3",
+        workspaceId: wsId,
+        sourceNodeId: hub.id,
+        targetNodeId: leaf2.id,
+        kind: "branch",
+        createdAt: 1_300,
+        updatedAt: 1_300,
+      }),
+    ];
+    const workspaces = new Map<string, WorkspaceGraphData>([
+      [wsId, { nodes: [root, hub, leaf1, leaf2], edges: seedEdges }],
+    ]);
+    let tick = 600_000;
+    let seq = 0;
+    const ctrl = new BrainstormController({
+      storage,
+      demoAdapter: createDemoBrainstormAdapter({ chunkSize: 32, chunkDelayMs: 0 }),
+      getWorkspaceGraph: (id) => workspaces.get(id),
+      applyWorkspaceGraph: (id, next) => {
+        workspaces.set(id, { nodes: [...next.nodes], edges: [...next.edges] });
+      },
+      now: () => {
+        tick += 10;
+        return tick;
+      },
+      generateId: (prefix) => {
+        seq += 1;
+        return `${prefix}_re_${seq}`;
+      },
+    });
+
+    const firstTurn = await ctrl.startTurn({
+      workspaceId: wsId,
+      userMessage: "给叶子补精炼说明",
+    }).done;
+    expect(firstTurn.status).toBe("completed");
+    expect(firstTurn.summary.updatedNodes).toBe(1);
+    const afterFirst = workspaces.get(wsId)?.nodes ?? [];
+    expect(afterFirst.find((n) => n.id === "r-leaf-1")?.content.trim().length).toBeGreaterThan(10);
+    expect(afterFirst.find((n) => n.id === "r-root")?.content).toBe("");
+    expect(afterFirst.find((n) => n.id === "r-hub")?.content).toBe("");
+
+    // Second consecutive call: ALL leaves now have notes -> 0 ops, ZERO pollution on root or hub!
+    const secondTurn = await ctrl.startTurn({
+      workspaceId: wsId,
+      userMessage: "给叶子补精炼说明",
+    }).done;
+    expect(secondTurn.status).toBe("completed");
+    expect(secondTurn.appliedOps).toEqual([]);
+    expect(secondTurn.summary.updatedNodes).toBe(0);
+    const afterSecond = workspaces.get(wsId)?.nodes ?? [];
+    expect(afterSecond.find((n) => n.id === "r-root")?.content).toBe("");
+    expect(afterSecond.find((n) => n.id === "r-root")?.aiMeta?.keyPoints ?? []).toEqual([]);
+    expect(afterSecond.find((n) => n.id === "r-hub")?.content).toBe("");
+    expect(afterSecond.find((n) => n.id === "r-hub")?.aiMeta?.keyPoints ?? []).toEqual([]);
+
+    // 3. P1-4: Batch expand chip prompts & numbered commands ("展开 01–03", "展开 01-03", "展开 01、02", "未细化分支", "拆解成 2-4 个清晰子节点", "拆成")
+    const numberedCanvas = [
+      "<canvas_state>",
+      "# Tree Outline",
+      "- [N1|root|d0|HUB|ch:3] Agent 架构",
+      "  - [N2|d1|LEAF] 01 | 任务契约",
+      "  - [N3|d1|LEAF] 02 | 上下文装配",
+      "  - [N4|d1|LEAF] 03 | 决策与规划",
+      "</canvas_state>",
+    ].join("\n");
+    for (const cmd of [
+      "展开 01–03",
+      "展开 01-03",
+      "展开 01、02",
+      "展开未细化分支",
+      "请将以下未细化分支直接拆解成 2-4 个清晰子节点，父节点保持纯标题不堆要点：01 | 任务契约、02 | 上下文装配、03 | 决策与规划",
+      "把这几个模块拆成清晰子节点",
+    ]) {
+      const plan = buildDemoBrainstormScript([
+        {
+          role: "user",
+          content: `${numberedCanvas}\n\n<user_message>${cmd}</user_message>`,
+        },
+      ]);
+      const created = plan.ops.filter((o) => o.op === "create_node");
+      expect(created.length).toBeGreaterThanOrEqual(4);
+      expect(plan.ops.some((o) => o.op === "update_node")).toBe(false);
+      for (const op of created) {
+        if (op.op === "create_node") {
+          expect(["N2", "N3", "N4"]).toContain(op.parentId);
+          expect(op.keyPoints ?? []).toEqual([]);
+        }
+      }
+    }
+  });
 });

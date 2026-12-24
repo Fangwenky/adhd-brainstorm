@@ -211,6 +211,8 @@ export interface DeriveSuggestedNextActionsOptions {
   readonly crossLinkCount?: number;
   readonly intent?: BrainstormIntentKind;
   readonly status?: "completed" | "aborted" | "error";
+  readonly stopReason?: HarnessStopReason;
+  readonly bulletHoardingUnresolved?: boolean;
   readonly isPureQa?: boolean;
 }
 
@@ -610,7 +612,7 @@ export function classifyBrainstormIntent(
   const hasBroadExpand = BROAD_EXPAND_PATTERN.test(prompt);
   const hasLocalOrQa = LOCAL_OR_QA_PATTERN.test(prompt);
 
-  if (explicitTargets.length >= 2) {
+  if (explicitTargets.length >= 1) {
     return hasEnrichContent && !hasBroadExpand ? "enrich_content" : "expand_children";
   }
 
@@ -979,10 +981,19 @@ export function detectIntentDrift(
     return { drifted: false, warning: null };
   }
 
+  const cleanPrompt = options.userPrompt ? sanitizeInline(options.userPrompt) : "";
+  const isExplicitEnrichOnly = isExplicitEnrichOnlyPrompt(cleanPrompt);
+  const isSubnodeExpand = isSubnodeExpansionPrompt(cleanPrompt);
+  const hasBroadExpandPrompt = cleanPrompt.length > 0 && BROAD_EXPAND_PATTERN.test(cleanPrompt);
+  const hasCreatedHoardingNode =
+    stepOutcome.bulletHoardingNodes?.some((n) => n.op === "create_node") ?? false;
+
   const shouldCheckBulletHoarding =
+    !isExplicitEnrichOnly &&
     (intent === "expand_children" ||
-      (intent === "fast_path" && isSubnodeExpansionPrompt(options.userPrompt))) &&
-    !isExplicitEnrichOnlyPrompt(options.userPrompt);
+      isSubnodeExpand ||
+      hasBroadExpandPrompt ||
+      hasCreatedHoardingNode);
 
   if (
     shouldCheckBulletHoarding &&
@@ -1005,7 +1016,7 @@ export function detectIntentDrift(
   }
 
   if (
-    intent === "expand_children" &&
+    (intent === "expand_children" || isSubnodeExpand) &&
     stepOutcome.createdNodes === 0 &&
     stepOutcome.updatedNodes >= 1
   ) {
@@ -1109,7 +1120,9 @@ export function buildStepObservation(input: BuildStepObservationInput): string {
             )
             .join(", ");
     lines.push(
-      `next_directive: 温和纠偏：节点 [${targetDesc}] 内囤积了多条要点或分点列表，请下一步使用 create_node 并指定 parentId 将其外化拆成独立子节点，保持父节点纯标题简洁（keyPoints 留空，branch 边不填 label）。`,
+      targetDesc.length > 0
+        ? `next_directive: 温和纠偏：节点 [${targetDesc}] 内囤积了多条要点或分点列表，请下一步使用 create_node 并指定 parentId 将其外化拆成独立子节点，保持父节点纯标题简洁（keyPoints 留空，branch 边不填 label）。`
+        : "next_directive: 温和纠偏：部分节点内囤积了多条要点或分点列表，请下一步使用 create_node 并指定 parentId 将其外化拆成独立子节点，保持父节点纯标题简洁（keyPoints 留空，branch 边不填 label）。",
     );
   } else if (input.nextBatchTargets && input.nextBatchTargets.length > 0) {
     const batchDesc = input.nextBatchTargets
@@ -1370,12 +1383,16 @@ function formatAppliedMutationsClause(
   }
 
   if (summary.updatedNodes > 0) {
-    if (
-      options?.intent === "enrich_content" &&
-      (options.enrichedLeafNodes ?? 0) > 0 &&
-      summary.createdNodes === 0
-    ) {
-      clauses.push(`为 ${options.enrichedLeafNodes} 个叶子节点补充精炼说明`);
+    const enrichedLeaves = options?.enrichedLeafNodes ?? 0;
+    if (options?.intent === "enrich_content" && enrichedLeaves > 0 && summary.createdNodes === 0) {
+      if (enrichedLeaves === summary.updatedNodes) {
+        clauses.push(`为 ${enrichedLeaves} 个叶子节点补充精炼说明`);
+      } else if (summary.updatedNodes > enrichedLeaves) {
+        const otherUpdated = summary.updatedNodes - enrichedLeaves;
+        clauses.push(`为 ${enrichedLeaves} 个叶子节点补充精炼说明，另更新 ${otherUpdated} 个节点`);
+      } else {
+        clauses.push(`更新 ${summary.updatedNodes} 个节点`);
+      }
     } else {
       clauses.push(`更新 ${summary.updatedNodes} 个节点`);
     }
@@ -1628,6 +1645,15 @@ export function deriveSuggestedNextActions(
     });
   }
 
+  const isCleanlySelfHealed =
+    options.status === "completed" &&
+    options.stopReason === "completed" &&
+    remainingTargets.length === 0 &&
+    summary.skippedOps === 0 &&
+    summary.truncated !== true &&
+    summary.createdNodes > 0 &&
+    options.bulletHoardingUnresolved !== true;
+
   const failedSteps = (summary.stepSummaries ?? []).filter(
     (s) =>
       s.status === "partial" ||
@@ -1636,12 +1662,17 @@ export function deriveSuggestedNextActions(
       s.finishReason === "length",
   );
   const hasFailedOrDrifted =
-    options.status === "error" ||
-    summary.truncated === true ||
-    summary.intentDriftDetected === true ||
-    summary.skippedOps > 0 ||
-    failedSteps.length > 0 ||
-    (options.intent === "expand_children" && summary.createdNodes === 0);
+    !isCleanlySelfHealed &&
+    (options.status === "error" ||
+      options.bulletHoardingUnresolved === true ||
+      options.stopReason === "intent_drift" ||
+      options.stopReason === "stalled" ||
+      options.stopReason === "all_skipped" ||
+      summary.truncated === true ||
+      summary.intentDriftDetected === true ||
+      summary.skippedOps > 0 ||
+      failedSteps.length > 0 ||
+      (options.intent === "expand_children" && summary.createdNodes === 0));
 
   if (hasFailedOrDrifted && actions.length < 2) {
     const failedTargetIds = dedupeIds([
