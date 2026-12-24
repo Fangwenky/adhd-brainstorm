@@ -73,6 +73,7 @@ export const RIGHT_PANEL_NARROW_DESKTOP_WIDTH_PX = 340;
 export const RIGHT_PANEL_RESIZE_MIN_VIEWPORT_PX = 1100;
 export const RIGHT_PANEL_EDGE_GAP_PX = 8;
 export const RIGHT_PANEL_KEYBOARD_STEP_PX = 16;
+export const RIGHT_PANEL_RESIZE_DRAG_THRESHOLD_PX = 2;
 
 export function computeDefaultRightPanelWidthPx(viewportWidth: number): number {
   const safeVw = Number.isFinite(viewportWidth) && viewportWidth > 0 ? viewportWidth : 1440;
@@ -673,7 +674,8 @@ export const UnifiedRightPanel = memo(function UnifiedRightPanel({
       const panelEl = panelRef.current;
       if (!panelEl || typeof window === "undefined") return;
 
-      e.preventDefault();
+      // Do NOT call e.preventDefault() on pointerdown: per W3C Pointer Events spec,
+      // preventing default on primary pointerdown suppresses compatible mousedown/dblclick.
       e.stopPropagation();
       stopDesktopResizeSession();
 
@@ -689,20 +691,13 @@ export const UnifiedRightPanel = memo(function UnifiedRightPanel({
 
       const handleEl = e.currentTarget;
       const startX = e.clientX;
+      const startY = e.clientY;
       const pointerId = e.pointerId;
       let latestWidth = clampRightPanelWidthPx(startWidth, window.innerWidth);
+      let dragging = false;
       let moved = false;
       let finished = false;
       let rafId: number | null = null;
-
-      try {
-        handleEl.setPointerCapture?.(pointerId);
-      } catch {
-        // Ignore unsupported or synthetic pointerId capture errors.
-      }
-
-      panelEl.classList.add("is-resizing");
-      document.body.classList.add("is-panel-resizing");
 
       const applyCssWidth = (widthPx: number) => {
         targetEl.style.setProperty("--right-panel-w", `${widthPx}px`);
@@ -719,19 +714,21 @@ export const UnifiedRightPanel = memo(function UnifiedRightPanel({
         window.removeEventListener("pointerup", handleUp);
         window.removeEventListener("pointercancel", handleCancel);
         window.removeEventListener("blur", handleBlur);
-        try {
-          if (handleEl.hasPointerCapture?.(pointerId)) {
-            handleEl.releasePointerCapture?.(pointerId);
+        if (dragging) {
+          try {
+            if (handleEl.hasPointerCapture?.(pointerId)) {
+              handleEl.releasePointerCapture?.(pointerId);
+            }
+          } catch {
+            // Ignore release errors when handle is detached or capture was already released.
           }
-        } catch {
-          // Ignore release errors when handle is detached or capture was already released.
+          panelEl.classList.remove("is-resizing");
+          document.body.classList.remove("is-panel-resizing");
         }
-        panelEl.classList.remove("is-resizing");
-        document.body.classList.remove("is-panel-resizing");
         if (desktopResizeCleanupRef.current === cleanup) {
           desktopResizeCleanupRef.current = null;
         }
-        if (commit && moved) {
+        if (commit && dragging && moved) {
           applyCssWidth(latestWidth);
           setLocalCommittedWidthPx(latestWidth);
           if (onCommitPanelWidthRef.current) {
@@ -745,6 +742,20 @@ export const UnifiedRightPanel = memo(function UnifiedRightPanel({
       const handleMove = (ev: globalThis.PointerEvent) => {
         if (ev.pointerId !== pointerId) return;
         const dx = startX - ev.clientX;
+        const dy = ev.clientY - startY;
+        if (!dragging) {
+          if (Math.hypot(dx, dy) <= RIGHT_PANEL_RESIZE_DRAG_THRESHOLD_PX) {
+            return;
+          }
+          dragging = true;
+          try {
+            handleEl.setPointerCapture?.(pointerId);
+          } catch {
+            // Ignore unsupported or synthetic pointerId capture errors.
+          }
+          panelEl.classList.add("is-resizing");
+          document.body.classList.add("is-panel-resizing");
+        }
         if (Math.abs(dx) >= 1) {
           moved = true;
         }
@@ -784,11 +795,15 @@ export const UnifiedRightPanel = memo(function UnifiedRightPanel({
     [effectiveDesktopResizable, inert, panelWidthTargetRef, stopDesktopResizeSession],
   );
 
+  const handleResizeClick = useCallback((e: ReactMouseEvent<HTMLDivElement>) => {
+    e.stopPropagation();
+  }, []);
+
   const handleResizeDoubleClick = useCallback(
     (e: ReactMouseEvent<HTMLDivElement>) => {
+      e.stopPropagation();
       if (!effectiveDesktopResizable || inert) return;
       e.preventDefault();
-      e.stopPropagation();
       stopDesktopResizeSession();
       const targetEl = panelWidthTargetRef?.current ?? panelRef.current;
       targetEl?.style.removeProperty("--right-panel-w");
@@ -2167,6 +2182,7 @@ export const UnifiedRightPanel = memo(function UnifiedRightPanel({
             aria-valuemax={maxResizeWidthPx}
             aria-valuenow={currentPanelWidthPx}
             onPointerDown={handleResizePointerDown}
+            onClick={handleResizeClick}
             onDoubleClick={handleResizeDoubleClick}
             onKeyDown={handleResizeKeyDown}
           >
@@ -2599,6 +2615,7 @@ export const UnifiedRightPanel = memo(function UnifiedRightPanel({
           aria-valuemax={maxResizeWidthPx}
           aria-valuenow={currentPanelWidthPx}
           onPointerDown={handleResizePointerDown}
+          onClick={handleResizeClick}
           onDoubleClick={handleResizeDoubleClick}
           onKeyDown={handleResizeKeyDown}
         >
