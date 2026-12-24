@@ -639,7 +639,7 @@ export const SettingsModal = memo(function SettingsModal({
                 <section className="drawer__section">
                   <div className="settings-section-title">画布交互</div>
                   <p className="drawer__desc" data-canvas-interaction-hint="true">
-                    滚轮缩放 · 拖动画布平移 · 双击空白处新建卡片
+                    触控板双指平移/捏合缩放 · 鼠标滚轮缩放/拖动画布平移 · 双击空白处新建卡片
                   </p>
                 </section>
 

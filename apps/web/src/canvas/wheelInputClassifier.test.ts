@@ -16,9 +16,11 @@ import {
   loadDetectedWheelDevice,
   loadWheelHintShown,
   resetWheelSessionState,
+  SAFARI_GESTURE_STALE_MS,
   saveCanvasWheelMode,
   saveDetectedWheelDevice,
   saveWheelHintShown,
+  touchSafariGestureSession,
   WHEEL_SESSION_IDLE_MS,
   type WheelClassifierEvent,
 } from "./wheelInputClassifier.js";
@@ -134,7 +136,8 @@ describe("wheelInputClassifier (v0.8-M1 macOS Trackpad vs Mouse Engine)", () => 
     }
 
     // Safari gesturestart..gestureend window suppresses concurrent ctrlKey/metaKey wheel pinch
-    beginSafariGestureSession(session);
+    beginSafariGestureSession(session, 580);
+    expect(session.safariGestureLastMs).toBe(580);
     expect(
       classifyWheelInput(
         session,
@@ -147,12 +150,45 @@ describe("wheelInputClassifier (v0.8-M1 macOS Trackpad vs Mouse Engine)", () => 
     expect(safariDelta.scaleFactor).toBeCloseTo(1.3, 6);
 
     endSafariGestureSession(session);
+    expect(session.safariGestureLastMs).toBe(0);
     const afterSafari = classifyWheelInput(
       session,
       makeEvent({ deltaY: -12, ctrlKey: true, timestampMs: 650 }),
       "auto",
     );
     expect(afterSafari.kind).toBe("zoom");
+
+    // Round 2 [P1-2]: Safari gesturechange refreshes timestamp; missing gestureend auto-expires after 1000ms
+    const staleSession = createWheelSessionState();
+    beginSafariGestureSession(staleSession, 1000);
+    expect(
+      classifyWheelInput(
+        staleSession,
+        makeEvent({ deltaY: -12, ctrlKey: true, timestampMs: 1500 }),
+        "auto",
+      ),
+    ).toEqual({ kind: "noop", detectedDevice: null });
+
+    touchSafariGestureSession(staleSession, 1800);
+    expect(staleSession.safariGestureLastMs).toBe(1800);
+    expect(
+      classifyWheelInput(
+        staleSession,
+        makeEvent({ deltaY: -12, ctrlKey: true, timestampMs: 1800 + SAFARI_GESTURE_STALE_MS }),
+        "auto",
+      ),
+    ).toEqual({ kind: "noop", detectedDevice: null });
+    expect(staleSession.safariGestureActive).toBe(true);
+
+    // > 1000ms without gesturechange/gestureend -> auto-expires and does NOT permanently lock wheel zoom
+    const recoveredPinch = classifyWheelInput(
+      staleSession,
+      makeEvent({ deltaY: -12, ctrlKey: true, timestampMs: 1800 + SAFARI_GESTURE_STALE_MS + 1 }),
+      "auto",
+    );
+    expect(staleSession.safariGestureActive).toBe(false);
+    expect(staleSession.safariGestureLastMs).toBe(0);
+    expect(recoveredPinch.kind).toBe("zoom");
   });
 
   it("classifies discrete mouse wheel signals (LINE, PAGE, wheelDeltaY ±120, 100/120/53px steps, macOS external step) as zoom and Shift+wheel as horizontal pan", () => {
@@ -209,10 +245,10 @@ describe("wheelInputClassifier (v0.8-M1 macOS Trackpad vs Mouse Engine)", () => 
       }
     }
 
-    // macOS external discrete mouse integer step (>= 32px, deltaX === 0)
+    // macOS external discrete mouse integer step on Chrome/Safari (wheelDeltaY = ±120, not 3× ratio)
     const macMouse = classifyWheelInput(
       createWheelSessionState(),
-      makeEvent({ deltaY: -36, timestampMs: 100 }),
+      makeEvent({ deltaY: -36, wheelDeltaY: 120, timestampMs: 100 }),
       "auto",
     );
     expect(macMouse.kind).toBe("zoom");
@@ -390,9 +426,11 @@ describe("wheelInputClassifier (v0.8-M1 macOS Trackpad vs Mouse Engine)", () => 
     // Session reset clears state cleanly
     session.lockedSource = "trackpad";
     session.safariGestureActive = true;
+    session.safariGestureLastMs = 1234;
     resetWheelSessionState(session);
     expect(session.lockedSource).toBeNull();
     expect(session.safariGestureActive).toBe(false);
+    expect(session.safariGestureLastMs).toBe(0);
     expect(session.lastTimestampMs).toBe(-Infinity);
 
     // Local-only persistence helpers round-trip cleanly
@@ -432,6 +470,129 @@ describe("wheelInputClassifier (v0.8-M1 macOS Trackpad vs Mouse Engine)", () => 
     expect(() => saveCanvasWheelMode("trackpad")).not.toThrow();
     expect(() => saveDetectedWheelDevice("mouse")).not.toThrow();
     expect(() => saveWheelHintShown()).not.toThrow();
+  });
+
+  it("[Round 2 P1-3] prevents Firefox macOS trackpad false mouse detection, excludes Chrome/Safari 3x wheelDeltaY collisions, and unifies Shift+wheel horizontal pan", () => {
+    // 1. Firefox macOS fast vertical trackpad swipes (wheelDeltaY === undefined, integer 36..44)
+    for (const dy of [36, -40, 44, 60]) {
+      const ev = makeEvent({ deltaX: 0, deltaY: dy, wheelDeltaY: undefined, timestampMs: 100 });
+      expect(detectWheelSignal(ev)).toBeNull();
+      const action = classifyWheelInput(createWheelSessionState(), ev, "auto", null);
+      expect(action).toEqual({
+        kind: "pan",
+        dx: -0,
+        dy: -dy,
+        source: "trackpad",
+        detectedDevice: null,
+      });
+    }
+
+    // 2. Chrome/Safari macOS trackpad 3x ratio collisions (40/-120, 80/-240, 120/-360) must NOT misclassify as mouse
+    for (const [dy, wdy] of [
+      [40, -120],
+      [-40, 120],
+      [80, -240],
+      [-80, 240],
+      [120, -360],
+    ] as const) {
+      const ev = makeEvent({ deltaX: 0, deltaY: dy, wheelDeltaY: wdy, timestampMs: 100 });
+      expect(detectWheelSignal(ev)).toBeNull();
+      const action = classifyWheelInput(createWheelSessionState(), ev, "auto", null);
+      expect(action).toEqual({
+        kind: "pan",
+        dx: -0,
+        dy: -dy,
+        source: "trackpad",
+        detectedDevice: null,
+      });
+    }
+
+    // Genuine Chrome/Safari discrete mouse steps with non-3x wheelDeltaY still detect as mouse
+    expect(detectWheelSignal(makeEvent({ deltaY: 100, wheelDeltaY: -120, timestampMs: 100 }))).toBe(
+      "mouse",
+    );
+    expect(detectWheelSignal(makeEvent({ deltaY: 53, wheelDeltaY: -120, timestampMs: 100 }))).toBe(
+      "mouse",
+    );
+
+    // 3. Shift + wheel in explicit mouse mode ALWAYS pans horizontally along dominant axis (never falls through to zoom)
+    expect(
+      classifyWheelInput(
+        createWheelSessionState(),
+        makeEvent({ deltaX: 12, deltaY: 100, shiftKey: true, timestampMs: 100 }),
+        "mouse",
+      ),
+    ).toEqual({
+      kind: "pan",
+      dx: -100,
+      dy: 0,
+      source: "mouse",
+      detectedDevice: null,
+    });
+    expect(
+      classifyWheelInput(
+        createWheelSessionState(),
+        makeEvent({ deltaX: -100, deltaY: 18, shiftKey: true, timestampMs: 100 }),
+        "mouse",
+      ),
+    ).toEqual({
+      kind: "pan",
+      dx: 100,
+      dy: 0,
+      source: "mouse",
+      detectedDevice: null,
+    });
+
+    // 4. Shift + vertical wheel in auto mode outputs horizontal pan (-normY, 0), never vertical pan or zoom
+    expect(
+      classifyWheelInput(
+        createWheelSessionState(),
+        makeEvent({ deltaX: 0, deltaY: 36, shiftKey: true, timestampMs: 100 }),
+        "auto",
+        null,
+      ),
+    ).toEqual({
+      kind: "pan",
+      dx: -36,
+      dy: 0,
+      source: "trackpad",
+      detectedDevice: null,
+    });
+    expect(
+      classifyWheelInput(
+        createWheelSessionState(),
+        makeEvent({ deltaX: 0, deltaY: 16, shiftKey: true, timestampMs: 100 }),
+        "auto",
+        null,
+      ),
+    ).toEqual({
+      kind: "pan",
+      dx: -16,
+      dy: 0,
+      source: "trackpad",
+      detectedDevice: "trackpad",
+    });
+
+    // Trackpad-locked session + Shift vertical wheel -> still horizontal pan (-normY, 0)
+    const lockedSession = createWheelSessionState();
+    classifyWheelInput(
+      lockedSession,
+      makeEvent({ deltaX: 10, deltaY: 0, timestampMs: 100 }),
+      "auto",
+    );
+    expect(
+      classifyWheelInput(
+        lockedSession,
+        makeEvent({ deltaX: 0, deltaY: 24, shiftKey: true, timestampMs: 140 }),
+        "auto",
+      ),
+    ).toEqual({
+      kind: "pan",
+      dx: -24,
+      dy: 0,
+      source: "trackpad",
+      detectedDevice: null,
+    });
   });
 
   it("preserves native wheel scrolling in .card__expanded-body, right panel, modals, editors, and scrollable card containers", () => {

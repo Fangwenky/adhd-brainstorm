@@ -49,10 +49,13 @@ export interface WheelSessionState {
   lastTimestampMs: number;
   lockedSource: DetectedWheelSource | null;
   safariGestureActive: boolean;
+  safariGestureLastMs: number;
 }
 
 /** Idle gap beyond which a continuous wheel gesture session resets its device lock. */
 export const WHEEL_SESSION_IDLE_MS = 220;
+/** Timeout beyond which a Safari gesture session expires automatically if gestureend is missed. */
+export const SAFARI_GESTURE_STALE_MS = 1000;
 
 /** Local-only (per-device) storage keys — never synced to D1 or cloud user_settings. */
 export const CANVAS_WHEEL_MODE_STORAGE_KEY = "adhd-brainstorm:canvas-wheel-mode";
@@ -65,6 +68,7 @@ export function createWheelSessionState(): WheelSessionState {
     lastTimestampMs: -Infinity,
     lockedSource: null,
     safariGestureActive: false,
+    safariGestureLastMs: 0,
   };
 }
 
@@ -72,14 +76,32 @@ export function resetWheelSessionState(session: WheelSessionState): void {
   session.lastTimestampMs = -Infinity;
   session.lockedSource = null;
   session.safariGestureActive = false;
+  session.safariGestureLastMs = 0;
 }
 
-export function beginSafariGestureSession(session: WheelSessionState): void {
+function resolveSafariGestureTimestamp(session: WheelSessionState, timestampMs?: number): number {
+  if (timestampMs !== undefined && Number.isFinite(timestampMs)) {
+    return timestampMs;
+  }
+  if (Number.isFinite(session.lastTimestampMs) && session.lastTimestampMs > 0) {
+    return session.lastTimestampMs;
+  }
+  return typeof performance !== "undefined" ? performance.now() : Date.now();
+}
+
+export function beginSafariGestureSession(session: WheelSessionState, timestampMs?: number): void {
   session.safariGestureActive = true;
+  session.safariGestureLastMs = resolveSafariGestureTimestamp(session, timestampMs);
+}
+
+export function touchSafariGestureSession(session: WheelSessionState, timestampMs?: number): void {
+  session.safariGestureActive = true;
+  session.safariGestureLastMs = resolveSafariGestureTimestamp(session, timestampMs);
 }
 
 export function endSafariGestureSession(session: WheelSessionState): void {
   session.safariGestureActive = false;
+  session.safariGestureLastMs = 0;
 }
 
 export function isCanvasWheelMode(value: unknown): value is CanvasWheelMode {
@@ -208,26 +230,18 @@ function buildMouseAction(
   shiftKey: boolean,
   detectedDevice: DetectedWheelSource | null,
 ): ClassifiedWheelAction {
-  // Shift + vertical wheel (or macOS OS-swapped Shift + deltaX) => horizontal pan
+  // Shift + wheel ALWAYS pans horizontally along the dominant axis (never falls through to zoom)
   if (shiftKey) {
-    if (Math.abs(normX) < 0.01 && Math.abs(normY) >= 0.01) {
-      return {
-        kind: "pan",
-        dx: -normY,
-        dy: 0,
-        source: "mouse",
-        detectedDevice,
-      };
+    if (Math.abs(normX) < 0.01 && Math.abs(normY) < 0.01) {
+      return { kind: "noop", detectedDevice: null };
     }
-    if (Math.abs(normX) >= 0.01 && Math.abs(normY) < 0.01) {
-      return {
-        kind: "pan",
-        dx: -normX,
-        dy: 0,
-        source: "mouse",
-        detectedDevice,
-      };
-    }
+    return {
+      kind: "pan",
+      dx: Math.abs(normX) >= Math.abs(normY) ? -normX : -normY,
+      dy: 0,
+      source: "mouse",
+      detectedDevice,
+    };
   }
 
   if (Math.abs(normY) < 0.01) {
@@ -249,9 +263,19 @@ function buildTrackpadAction(
   normX: number,
   normY: number,
   detectedDevice: DetectedWheelSource | null,
+  shiftHorizontal = false,
 ): ClassifiedWheelAction {
   if (Math.abs(normX) < 0.01 && Math.abs(normY) < 0.01) {
     return { kind: "noop", detectedDevice: null };
+  }
+  if (shiftHorizontal && Math.abs(normX) < 0.01 && Math.abs(normY) >= 0.01) {
+    return {
+      kind: "pan",
+      dx: -normY,
+      dy: 0,
+      source: "trackpad",
+      detectedDevice,
+    };
   }
   return {
     kind: "pan",
@@ -300,27 +324,26 @@ export function detectWheelSignal(event: WheelClassifierEvent): DetectedWheelSou
       event.wheelDeltaY !== undefined && Number.isFinite(event.wheelDeltaY)
         ? Math.abs(event.wheelDeltaY)
         : undefined;
+    // macOS Chrome/Safari trackpad produces wheelDeltaY ≈ -3 * deltaY (e.g. deltaY=40, wheelDeltaY=-120 or 80/-240)
+    const isThreeXTrackpadRatio = wheelDeltaY !== undefined && wheelDeltaY === Math.round(absY * 3);
 
-    // 1. Chromium / Safari ±120 notch multiple with >= 40px deltaY
-    if (wheelDeltaY !== undefined && wheelDeltaY >= 120 && wheelDeltaY % 120 === 0 && absY >= 40) {
-      return "mouse";
-    }
-
-    // 2. Classic discrete mouse pixel steps (100 / 120 / 53 multiples, >= 48px)
+    // 1. Chromium / Safari ±120 notch multiple (excluding 3× macOS trackpad ratio collisions)
     if (
-      absY >= 48 &&
-      (absY % 100 === 0 || absY % 120 === 0 || absY % 53 === 0) &&
-      (wheelDeltaY === undefined || wheelDeltaY % 120 === 0)
+      wheelDeltaY !== undefined &&
+      !isThreeXTrackpadRatio &&
+      wheelDeltaY >= 120 &&
+      wheelDeltaY % 120 === 0 &&
+      absY >= 32
     ) {
       return "mouse";
     }
 
-    // 3. macOS external discrete mouse step (>= 32px integer, no shift, and wheelDeltaY not contradicting 120-notch)
-    if (!event.shiftKey && absY >= 32) {
-      if (wheelDeltaY !== undefined && (wheelDeltaY < 120 || wheelDeltaY % 120 !== 0)) {
-        // Non-120 wheelDeltaY (e.g. fast trackpad flick on Chromium) -> ambiguous boundary frame
-        return null;
-      }
+    // 2. Classic discrete mouse pixel steps (100 / 120 / 53 multiples, >= 48px; safe even when wheelDeltaY is undefined on Firefox)
+    if (
+      absY >= 48 &&
+      (absY % 100 === 0 || absY % 120 === 0 || absY % 53 === 0) &&
+      (wheelDeltaY === undefined || (!isThreeXTrackpadRatio && wheelDeltaY % 120 === 0))
+    ) {
       return "mouse";
     }
   }
@@ -344,9 +367,17 @@ export function classifyWheelInput(
   const normX = normalizeDeltaPx(deltaX, deltaMode);
   const normY = normalizeDeltaPx(deltaY, deltaMode);
 
-  // Suppress concurrent wheel pinch events during an active Safari gesturestart..gestureend window
-  if (session.safariGestureActive && (event.ctrlKey || event.metaKey)) {
-    return { kind: "noop", detectedDevice: null };
+  const ts = Number.isFinite(event.timestampMs) ? event.timestampMs : 0;
+
+  // Suppress concurrent wheel pinch events during an active Safari gesturestart..gestureend window,
+  // auto-expiring after SAFARI_GESTURE_STALE_MS (1000ms) in case gestureend was missed.
+  if (session.safariGestureActive) {
+    if (ts - session.safariGestureLastMs > SAFARI_GESTURE_STALE_MS) {
+      session.safariGestureActive = false;
+      session.safariGestureLastMs = 0;
+    } else if (event.ctrlKey || event.metaKey) {
+      return { kind: "noop", detectedDevice: null };
+    }
   }
 
   if (Math.abs(normX) < 0.01 && Math.abs(normY) < 0.01) {
@@ -382,16 +413,17 @@ export function classifyWheelInput(
   }
 
   // Priority 4: Auto mode with 220ms Gesture Session Lock
-  const ts = Number.isFinite(event.timestampMs) ? event.timestampMs : 0;
   const dt = Number.isFinite(session.lastTimestampMs) ? ts - session.lastTimestampMs : Infinity;
   if (dt > WHEEL_SESSION_IDLE_MS || dt < 0) {
     session.lockedSource = null;
   }
   session.lastTimestampMs = ts;
 
+  const shiftVerticalToHorizontal = event.shiftKey;
+
   // Unidirectional inertia invariant: once locked as "trackpad", NEVER flip to "mouse" within 220ms
   if (session.lockedSource === "trackpad") {
-    return buildTrackpadAction(normX, normY, null);
+    return buildTrackpadAction(normX, normY, null, shiftVerticalToHorizontal);
   }
 
   // If locked as "mouse", only unambiguous horizontal trackpad proof overrides immediately
@@ -407,7 +439,7 @@ export function classifyWheelInput(
   const detected = detectWheelSignal(event);
   if (detected === "trackpad") {
     session.lockedSource = "trackpad";
-    return buildTrackpadAction(normX, normY, "trackpad");
+    return buildTrackpadAction(normX, normY, "trackpad", shiftVerticalToHorizontal);
   }
   if (detected === "mouse") {
     session.lockedSource = "mouse";
@@ -420,5 +452,5 @@ export function classifyWheelInput(
   if (fallbackSource === "mouse") {
     return buildMouseAction(normX, normY, deltaMode, event.shiftKey, null);
   }
-  return buildTrackpadAction(normX, normY, null);
+  return buildTrackpadAction(normX, normY, null, shiftVerticalToHorizontal);
 }

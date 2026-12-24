@@ -169,6 +169,9 @@ import {
 } from "../canvas/touchGestures.js";
 import {
   beginSafariGestureSession,
+  CANVAS_WHEEL_DETECTED_STORAGE_KEY,
+  CANVAS_WHEEL_HINT_SHOWN_STORAGE_KEY,
+  CANVAS_WHEEL_MODE_STORAGE_KEY,
   type CanvasWheelMode,
   classifyWheelInput,
   clearDetectedWheelDevice,
@@ -177,6 +180,8 @@ import {
   type DetectedWheelSource,
   endSafariGestureSession,
   extractWheelDeltaY,
+  isCanvasWheelMode,
+  isDetectedWheelSource,
   loadCanvasWheelMode,
   loadDetectedWheelDevice,
   loadWheelHintShown,
@@ -184,6 +189,7 @@ import {
   saveCanvasWheelMode,
   saveDetectedWheelDevice,
   saveWheelHintShown,
+  touchSafariGestureSession,
   WHEEL_HINT_TOAST_DURATION_MS,
   type WheelSessionState,
 } from "../canvas/wheelInputClassifier.js";
@@ -286,7 +292,10 @@ import {
   type NodeChatProvenance,
   type PreviousAiVersionSnapshot,
   RIGHT_PANEL_EDGE_GAP_PX,
+  RIGHT_PANEL_RESIZE_MAX_PX,
+  RIGHT_PANEL_RESIZE_MIN_PX,
   RIGHT_PANEL_RESIZE_MIN_VIEWPORT_PX,
+  RIGHT_PANEL_WIDTH_STORAGE_KEY,
   type RightPanelMode,
   type RightPanelState,
   type RightPanelTab,
@@ -1505,6 +1514,15 @@ export function SpatialApp({
           setDetectedWheelDevice(device);
         }
       }
+      if (
+        !isMobileViewportRef.current &&
+        !detectPureTouchDevice() &&
+        wheelHintToastDeviceRef.current !== null &&
+        wheelHintToastDeviceRef.current !== device
+      ) {
+        showWheelHintToastImperative(device);
+        return;
+      }
       if (!wheelHintShownRef.current && !isMobileViewportRef.current && !detectPureTouchDevice()) {
         wheelHintShownRef.current = true;
         saveWheelHintShown();
@@ -1588,6 +1606,82 @@ export function SpatialApp({
     }
     syncRightPanelCssWidthVar(viewportWidth, customRightPanelWidthPx);
   }, [customRightPanelWidthPx, isMobileViewport, isTabletViewport, syncRightPanelCssWidthVar]);
+
+  useEffect(() => {
+    if (isMobileViewport) {
+      dismissWheelHintToast();
+    }
+  }, [dismissWheelHintToast, isMobileViewport]);
+
+  useEffect(() => {
+    if (typeof window === "undefined") {
+      return;
+    }
+    const handleStorageSync = (e: StorageEvent) => {
+      if (e.storageArea && e.storageArea !== window.localStorage) {
+        return;
+      }
+      if (e.key === null || e.key === CANVAS_WHEEL_MODE_STORAGE_KEY) {
+        const nextMode: CanvasWheelMode =
+          e.key === null
+            ? loadCanvasWheelMode()
+            : isCanvasWheelMode(e.newValue)
+              ? e.newValue
+              : "auto";
+        if (canvasWheelModeRef.current !== nextMode) {
+          canvasWheelModeRef.current = nextMode;
+          setCanvasWheelMode(nextMode);
+          resetWheelSessionState(wheelSessionRef.current);
+          dismissWheelHintToast();
+        }
+      }
+      if (e.key === null || e.key === CANVAS_WHEEL_DETECTED_STORAGE_KEY) {
+        const nextDetected: DetectedWheelSource | null =
+          e.key === null
+            ? loadDetectedWheelDevice()
+            : isDetectedWheelSource(e.newValue)
+              ? e.newValue
+              : null;
+        if (detectedWheelDeviceRef.current !== nextDetected) {
+          detectedWheelDeviceRef.current = nextDetected;
+          setDetectedWheelDevice(nextDetected);
+        }
+      }
+      if (e.key === null || e.key === CANVAS_WHEEL_HINT_SHOWN_STORAGE_KEY) {
+        const nextHintShown = e.key === null ? loadWheelHintShown() : e.newValue === "1";
+        wheelHintShownRef.current = nextHintShown;
+        if (nextHintShown) {
+          dismissWheelHintToast();
+        }
+      }
+      if (e.key === null || e.key === RIGHT_PANEL_WIDTH_STORAGE_KEY) {
+        let nextWidth: number | null;
+        if (e.key === null) {
+          nextWidth = loadRightPanelWidthPx();
+        } else if (!e.newValue) {
+          nextWidth = null;
+        } else {
+          const parsed = Number(e.newValue);
+          nextWidth =
+            Number.isFinite(parsed) && parsed >= RIGHT_PANEL_RESIZE_MIN_PX
+              ? Math.round(
+                  Math.min(RIGHT_PANEL_RESIZE_MAX_PX, Math.max(RIGHT_PANEL_RESIZE_MIN_PX, parsed)),
+                )
+              : null;
+        }
+        if (customRightPanelWidthPxRef.current !== nextWidth) {
+          customRightPanelWidthPxRef.current = nextWidth;
+          setCustomRightPanelWidthPx(nextWidth);
+          const viewportWidth = viewportSizeRef.current.width || window.innerWidth || 1440;
+          syncRightPanelCssWidthVar(viewportWidth, nextWidth);
+        }
+      }
+    };
+    window.addEventListener("storage", handleStorageSync);
+    return () => {
+      window.removeEventListener("storage", handleStorageSync);
+    };
+  }, [dismissWheelHintToast, syncRightPanelCssWidthVar]);
 
   useEffect(() => {
     return () => {
@@ -9314,6 +9408,9 @@ export function SpatialApp({
         recordWheelDetection(action.detectedDevice);
       }
       if (action.kind === "noop") {
+        if (e.ctrlKey || e.metaKey) {
+          e.preventDefault();
+        }
         return;
       }
       e.preventDefault();
@@ -9346,13 +9443,14 @@ export function SpatialApp({
 
     const onAtlasGestureStart = (e: Event) => {
       if (settingsTabRef.current !== null || authGateVisibleRef.current) return;
-      if (e.target instanceof Element && e.target.closest(".unified-panel, [data-ui-overlay]")) {
+      if (shouldAllowNativeWheelScroll(e.target)) {
         e.preventDefault();
         return;
       }
       const ge = e as SafariGestureEvent;
       ge.preventDefault();
-      beginSafariGestureSession(wheelSessionRef.current);
+      const gestureTs = ge.timeStamp > 0 ? ge.timeStamp : performance.now();
+      beginSafariGestureSession(wheelSessionRef.current, gestureTs);
       recordWheelDetection("trackpad");
       cancelAtlasPendingClick();
       cameraFlyRef.current = null;
@@ -9362,7 +9460,7 @@ export function SpatialApp({
 
     const onAtlasGestureChange = (e: Event) => {
       if (settingsTabRef.current !== null || authGateVisibleRef.current) return;
-      if (e.target instanceof Element && e.target.closest(".unified-panel, [data-ui-overlay]")) {
+      if (shouldAllowNativeWheelScroll(e.target)) {
         e.preventDefault();
         return;
       }
@@ -9372,6 +9470,7 @@ export function SpatialApp({
       const prev = safariGestureRef.current;
       if (!prev) return;
       const now = performance.now();
+      touchSafariGestureSession(wheelSessionRef.current, ge.timeStamp > 0 ? ge.timeStamp : now);
       lastWheelAtMsRef.current = now;
       const delta = classifySafariGesture(prev.scale, ge.scale, prev.rotation, ge.rotation);
       const { width, height } = viewportSizeRef.current;
@@ -9428,6 +9527,9 @@ export function SpatialApp({
         recordWheelDetection(action.detectedDevice);
       }
       if (action.kind === "noop") {
+        if (e.ctrlKey || e.metaKey) {
+          e.preventDefault();
+        }
         return;
       }
       e.preventDefault();
@@ -9486,13 +9588,14 @@ export function SpatialApp({
 
     const onWsGestureStart = (e: Event) => {
       if (settingsTabRef.current !== null || authGateVisibleRef.current) return;
-      if (e.target instanceof Element && e.target.closest(".unified-panel, [data-ui-overlay]")) {
+      if (shouldAllowNativeWheelScroll(e.target)) {
         e.preventDefault();
         return;
       }
       const ge = e as SafariGestureEvent;
       ge.preventDefault();
-      beginSafariGestureSession(wheelSessionRef.current);
+      const gestureTs = ge.timeStamp > 0 ? ge.timeStamp : performance.now();
+      beginSafariGestureSession(wheelSessionRef.current, gestureTs);
       recordWheelDetection("trackpad");
       lastUserCanvasInteractionAtRef.current = Date.now();
       cameraFlyRef.current = null;
@@ -9502,7 +9605,7 @@ export function SpatialApp({
 
     const onWsGestureChange = (e: Event) => {
       if (settingsTabRef.current !== null || authGateVisibleRef.current) return;
-      if (e.target instanceof Element && e.target.closest(".unified-panel, [data-ui-overlay]")) {
+      if (shouldAllowNativeWheelScroll(e.target)) {
         e.preventDefault();
         return;
       }
@@ -9511,6 +9614,7 @@ export function SpatialApp({
       const prev = safariGestureRef.current;
       if (!prev) return;
       const now = performance.now();
+      touchSafariGestureSession(wheelSessionRef.current, ge.timeStamp > 0 ? ge.timeStamp : now);
       lastWheelAtMsRef.current = now;
       // P1-2: Continuously suppress workspace pinch zooming while transitioning in AND for 300ms after landing
       if (
@@ -9560,6 +9664,11 @@ export function SpatialApp({
       overPullCtrlRef.current.endGesture();
     };
 
+    const onGestureSessionReset = () => {
+      safariGestureRef.current = null;
+      resetWheelSessionState(wheelSessionRef.current);
+    };
+
     atlasLayer.addEventListener("wheel", onAtlasWheel, { passive: false });
     atlasLayer.addEventListener("gesturestart", onAtlasGestureStart, { passive: false });
     atlasLayer.addEventListener("gesturechange", onAtlasGestureChange, { passive: false });
@@ -9570,8 +9679,12 @@ export function SpatialApp({
     wsLayer.addEventListener("gesturechange", onWsGestureChange, { passive: false });
     wsLayer.addEventListener("gestureend", onWsGestureEnd);
 
+    window.addEventListener("blur", onGestureSessionReset);
+    document.addEventListener("visibilitychange", onGestureSessionReset);
+
     return () => {
-      endSafariGestureSession(wheelSessionRef.current);
+      safariGestureRef.current = null;
+      resetWheelSessionState(wheelSessionRef.current);
       atlasLayer.removeEventListener("wheel", onAtlasWheel);
       atlasLayer.removeEventListener("gesturestart", onAtlasGestureStart);
       atlasLayer.removeEventListener("gesturechange", onAtlasGestureChange);
@@ -9581,6 +9694,9 @@ export function SpatialApp({
       wsLayer.removeEventListener("gesturestart", onWsGestureStart);
       wsLayer.removeEventListener("gesturechange", onWsGestureChange);
       wsLayer.removeEventListener("gestureend", onWsGestureEnd);
+
+      window.removeEventListener("blur", onGestureSessionReset);
+      document.removeEventListener("visibilitychange", onGestureSessionReset);
     };
   }, [
     cancelAtlasPendingClick,
@@ -19228,6 +19344,7 @@ export function SpatialApp({
         panelHandleRef={unifiedPanelHandleRef}
         isMobileViewport={isMobileViewport}
         desktopResizable={!isMobileViewport && !isTabletViewport}
+        customPanelWidthPx={customRightPanelWidthPx}
         panelWidthTargetRef={spatialRootRef}
         onCommitPanelWidth={handleCommitRightPanelWidth}
         onResetPanelWidth={handleResetRightPanelWidth}
@@ -19438,19 +19555,10 @@ export function SpatialApp({
       (rightPanel.mode === "chat" && !isMobileViewport) ||
       isMobileViewport ? (
         <div
-          className={`hud hud--sys ${!isMobileViewport && rightPanelVisible && rightPanel.mode === "chat" ? "is-panel-shifted" : ""} ${isMobileViewport && rightPanelVisible ? "is-sheet-hidden" : ""} ${isTabletViewport && rightPanelVisible ? "is-tablet-panel-hidden" : ""}`.trim()}
+          className={`hud hud--sys ${!isMobileViewport && rightPanelVisible && rightPanel.mode === "chat" ? "is-panel-shifted" : ""} ${isMobileViewport && rightPanelVisible ? "is-sheet-hidden" : ""}`.trim()}
           data-hud-sys
-          inert={
-            authGateVisible ||
-            (isMobileViewport && rightPanelVisible) ||
-            (isTabletViewport && rightPanelVisible)
-          }
-          aria-hidden={
-            authGateVisible ||
-            (isMobileViewport && rightPanelVisible) ||
-            (isTabletViewport && rightPanelVisible) ||
-            undefined
-          }
+          inert={authGateVisible || (isMobileViewport && rightPanelVisible)}
+          aria-hidden={authGateVisible || (isMobileViewport && rightPanelVisible) || undefined}
         >
           {uiMode === "workspace" && !(rightPanelVisible && rightPanel.mode === "chat") ? (
             <button

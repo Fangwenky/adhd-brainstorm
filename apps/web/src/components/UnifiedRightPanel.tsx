@@ -21,6 +21,7 @@ import {
   type FormEvent,
   type MutableRefObject,
   memo,
+  type KeyboardEvent as ReactKeyboardEvent,
   type MouseEvent as ReactMouseEvent,
   type PointerEvent as ReactPointerEvent,
   useCallback,
@@ -71,6 +72,7 @@ export const RIGHT_PANEL_RESIZE_MAX_PX = 560;
 export const RIGHT_PANEL_NARROW_DESKTOP_WIDTH_PX = 340;
 export const RIGHT_PANEL_RESIZE_MIN_VIEWPORT_PX = 1100;
 export const RIGHT_PANEL_EDGE_GAP_PX = 8;
+export const RIGHT_PANEL_KEYBOARD_STEP_PX = 16;
 
 export function computeDefaultRightPanelWidthPx(viewportWidth: number): number {
   const safeVw = Number.isFinite(viewportWidth) && viewportWidth > 0 ? viewportWidth : 1440;
@@ -241,6 +243,7 @@ export interface UnifiedRightPanelProps {
   readonly isMobileViewport?: boolean;
   /** v0.8-M1 desktop left-edge drag resize (`>= 1100px` desktop only; disabled on narrow desktop & mobile). */
   readonly desktopResizable?: boolean;
+  readonly customPanelWidthPx?: number | null;
   readonly panelWidthTargetRef?: MutableRefObject<HTMLElement | null>;
   readonly onCommitPanelWidth?: (widthPx: number) => void;
   readonly onResetPanelWidth?: () => void;
@@ -497,6 +500,7 @@ export const UnifiedRightPanel = memo(function UnifiedRightPanel({
   panelHandleRef,
   isMobileViewport: isMobileViewportProp,
   desktopResizable: desktopResizableProp,
+  customPanelWidthPx,
   panelWidthTargetRef,
   onCommitPanelWidth,
   onResetPanelWidth,
@@ -548,23 +552,34 @@ export const UnifiedRightPanel = memo(function UnifiedRightPanel({
 }: UnifiedRightPanelProps) {
   const detectedMobileViewport = useIsMobileViewport();
   const isMobile = isMobileViewportProp ?? detectedMobileViewport;
-  const [standaloneCanResize, setStandaloneCanResize] = useState<boolean>(() =>
-    typeof window === "undefined" ? true : window.innerWidth >= RIGHT_PANEL_RESIZE_MIN_VIEWPORT_PX,
+  const [viewportWidthPx, setViewportWidthPx] = useState<number>(() =>
+    typeof window === "undefined" ? 1440 : window.innerWidth || 1440,
+  );
+  const [localCommittedWidthPx, setLocalCommittedWidthPx] = useState<number | null>(() =>
+    loadRightPanelWidthPx(),
   );
 
   useEffect(() => {
-    if (desktopResizableProp !== undefined || typeof window === "undefined") {
+    if (typeof window === "undefined") {
       return;
     }
     const handleViewportResize = () => {
-      setStandaloneCanResize(window.innerWidth >= RIGHT_PANEL_RESIZE_MIN_VIEWPORT_PX);
+      setViewportWidthPx(window.innerWidth || 1440);
     };
     handleViewportResize();
     window.addEventListener("resize", handleViewportResize);
     return () => window.removeEventListener("resize", handleViewportResize);
-  }, [desktopResizableProp]);
+  }, []);
 
+  const standaloneCanResize = viewportWidthPx >= RIGHT_PANEL_RESIZE_MIN_VIEWPORT_PX;
   const effectiveDesktopResizable = !isMobile && (desktopResizableProp ?? standaloneCanResize);
+  const resolvedCustomPanelWidthPx =
+    customPanelWidthPx !== undefined ? customPanelWidthPx : localCommittedWidthPx;
+  const maxResizeWidthPx = computeRightPanelMaxResizeWidthPx(viewportWidthPx);
+  const currentPanelWidthPx = computeEffectiveRightPanelWidthPx(
+    viewportWidthPx,
+    resolvedCustomPanelWidthPx,
+  );
 
   const [menuOpen, setMenuOpen] = useState(false);
   const [thinkingExpanded, setThinkingExpanded] = useState(false);
@@ -672,11 +687,19 @@ export const UnifiedRightPanel = memo(function UnifiedRightPanel({
             ? inlineVarWidth
             : computeEffectiveRightPanelWidthPx(window.innerWidth, loadRightPanelWidthPx());
 
+      const handleEl = e.currentTarget;
       const startX = e.clientX;
       const pointerId = e.pointerId;
       let latestWidth = clampRightPanelWidthPx(startWidth, window.innerWidth);
       let moved = false;
+      let finished = false;
       let rafId: number | null = null;
+
+      try {
+        handleEl.setPointerCapture?.(pointerId);
+      } catch {
+        // Ignore unsupported or synthetic pointerId capture errors.
+      }
 
       panelEl.classList.add("is-resizing");
       document.body.classList.add("is-panel-resizing");
@@ -686,6 +709,8 @@ export const UnifiedRightPanel = memo(function UnifiedRightPanel({
       };
 
       const finish = (commit: boolean) => {
+        if (finished) return;
+        finished = true;
         if (rafId !== null) {
           cancelAnimationFrame(rafId);
           rafId = null;
@@ -693,6 +718,14 @@ export const UnifiedRightPanel = memo(function UnifiedRightPanel({
         window.removeEventListener("pointermove", handleMove);
         window.removeEventListener("pointerup", handleUp);
         window.removeEventListener("pointercancel", handleCancel);
+        window.removeEventListener("blur", handleBlur);
+        try {
+          if (handleEl.hasPointerCapture?.(pointerId)) {
+            handleEl.releasePointerCapture?.(pointerId);
+          }
+        } catch {
+          // Ignore release errors when handle is detached or capture was already released.
+        }
         panelEl.classList.remove("is-resizing");
         document.body.classList.remove("is-panel-resizing");
         if (desktopResizeCleanupRef.current === cleanup) {
@@ -700,6 +733,7 @@ export const UnifiedRightPanel = memo(function UnifiedRightPanel({
         }
         if (commit && moved) {
           applyCssWidth(latestWidth);
+          setLocalCommittedWidthPx(latestWidth);
           if (onCommitPanelWidthRef.current) {
             onCommitPanelWidthRef.current(latestWidth);
           } else {
@@ -733,6 +767,10 @@ export const UnifiedRightPanel = memo(function UnifiedRightPanel({
         finish(true);
       };
 
+      const handleBlur = () => {
+        finish(true);
+      };
+
       const cleanup = () => {
         finish(false);
       };
@@ -741,6 +779,7 @@ export const UnifiedRightPanel = memo(function UnifiedRightPanel({
       window.addEventListener("pointermove", handleMove);
       window.addEventListener("pointerup", handleUp);
       window.addEventListener("pointercancel", handleCancel);
+      window.addEventListener("blur", handleBlur);
     },
     [effectiveDesktopResizable, inert, panelWidthTargetRef, stopDesktopResizeSession],
   );
@@ -753,6 +792,7 @@ export const UnifiedRightPanel = memo(function UnifiedRightPanel({
       stopDesktopResizeSession();
       const targetEl = panelWidthTargetRef?.current ?? panelRef.current;
       targetEl?.style.removeProperty("--right-panel-w");
+      setLocalCommittedWidthPx(null);
       if (onResetPanelWidthRef.current) {
         onResetPanelWidthRef.current();
       } else {
@@ -760,6 +800,63 @@ export const UnifiedRightPanel = memo(function UnifiedRightPanel({
       }
     },
     [effectiveDesktopResizable, inert, panelWidthTargetRef, stopDesktopResizeSession],
+  );
+
+  const handleResizeKeyDown = useCallback(
+    (e: ReactKeyboardEvent<HTMLDivElement>) => {
+      if (!effectiveDesktopResizable || inert || typeof window === "undefined") return;
+      if (isImeComposingEvent(e)) return;
+      const panelEl = panelRef.current;
+      if (!panelEl) return;
+      const targetEl = panelWidthTargetRef?.current ?? panelEl;
+
+      if (e.key === "ArrowLeft" || e.key === "ArrowRight") {
+        e.preventDefault();
+        e.stopPropagation();
+        stopDesktopResizeSession();
+        const inlineVarWidth = Number.parseFloat(
+          targetEl.style.getPropertyValue("--right-panel-w"),
+        );
+        const rectWidth = panelEl.getBoundingClientRect().width;
+        const baseWidth =
+          Number.isFinite(inlineVarWidth) && inlineVarWidth > 0
+            ? inlineVarWidth
+            : rectWidth > 0
+              ? rectWidth
+              : currentPanelWidthPx;
+        const delta =
+          e.key === "ArrowLeft" ? RIGHT_PANEL_KEYBOARD_STEP_PX : -RIGHT_PANEL_KEYBOARD_STEP_PX;
+        const nextWidth = clampRightPanelWidthPx(baseWidth + delta, window.innerWidth);
+        targetEl.style.setProperty("--right-panel-w", `${nextWidth}px`);
+        setLocalCommittedWidthPx(nextWidth);
+        if (onCommitPanelWidthRef.current) {
+          onCommitPanelWidthRef.current(nextWidth);
+        } else {
+          saveRightPanelWidthPx(nextWidth);
+        }
+        return;
+      }
+
+      if (e.key === "Enter") {
+        e.preventDefault();
+        e.stopPropagation();
+        stopDesktopResizeSession();
+        targetEl.style.removeProperty("--right-panel-w");
+        setLocalCommittedWidthPx(null);
+        if (onResetPanelWidthRef.current) {
+          onResetPanelWidthRef.current();
+        } else {
+          clearRightPanelWidthPx();
+        }
+      }
+    },
+    [
+      currentPanelWidthPx,
+      effectiveDesktopResizable,
+      inert,
+      panelWidthTargetRef,
+      stopDesktopResizeSession,
+    ],
   );
   const bodyRef = useRef<HTMLDivElement | null>(null);
   const menuWrapRef = useRef<HTMLDivElement | null>(null);
@@ -2063,10 +2160,15 @@ export const UnifiedRightPanel = memo(function UnifiedRightPanel({
             className="unified-panel__resize-handle"
             data-right-panel-resize="true"
             role="separator"
+            tabIndex={0}
             aria-orientation="vertical"
-            aria-label="调整右侧栏宽度（双击恢复默认）"
+            aria-label="调整右侧栏宽度（双击或按回车恢复默认）"
+            aria-valuemin={RIGHT_PANEL_RESIZE_MIN_PX}
+            aria-valuemax={maxResizeWidthPx}
+            aria-valuenow={currentPanelWidthPx}
             onPointerDown={handleResizePointerDown}
             onDoubleClick={handleResizeDoubleClick}
+            onKeyDown={handleResizeKeyDown}
           >
             <span className="unified-panel__resize-pill" aria-hidden="true" />
           </div>
@@ -2490,10 +2592,15 @@ export const UnifiedRightPanel = memo(function UnifiedRightPanel({
           className="unified-panel__resize-handle"
           data-right-panel-resize="true"
           role="separator"
+          tabIndex={0}
           aria-orientation="vertical"
-          aria-label="调整右侧栏宽度（双击恢复默认）"
+          aria-label="调整右侧栏宽度（双击或按回车恢复默认）"
+          aria-valuemin={RIGHT_PANEL_RESIZE_MIN_PX}
+          aria-valuemax={maxResizeWidthPx}
+          aria-valuenow={currentPanelWidthPx}
           onPointerDown={handleResizePointerDown}
           onDoubleClick={handleResizeDoubleClick}
+          onKeyDown={handleResizeKeyDown}
         >
           <span className="unified-panel__resize-pill" aria-hidden="true" />
         </div>

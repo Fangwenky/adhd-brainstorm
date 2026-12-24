@@ -2155,6 +2155,7 @@ export const BrainstormChatPanel = memo(function BrainstormChatPanel({
       const warningText = warningParts.join(" · ");
 
       const isCompactCollapsedReceipt = isMultiStep && !isExpanded;
+      const showInlineCollapsedActions = isCompactCollapsedReceipt && !isMobile;
 
       return (
         <div
@@ -2173,7 +2174,7 @@ export const BrainstormChatPanel = memo(function BrainstormChatPanel({
               {statsText ? <span className="chat-receipt__stats">{statsText}</span> : null}
             </div>
             <div className="chat-receipt__head-actions">
-              {isCompactCollapsedReceipt ? (
+              {showInlineCollapsedActions ? (
                 <>
                   <button
                     type="button"
@@ -2375,7 +2376,7 @@ export const BrainstormChatPanel = memo(function BrainstormChatPanel({
             </div>
           ) : null}
 
-          {!isCompactCollapsedReceipt ? (
+          {!showInlineCollapsedActions ? (
             <div className="chat-receipt__foot">
               <button
                 type="button"
@@ -2433,6 +2434,7 @@ export const BrainstormChatPanel = memo(function BrainstormChatPanel({
       expandedReceipts,
       getRedoDisabledTitle,
       getUndoDisabledTitle,
+      isMobile,
       isStreaming,
       nodeById,
       nodeIdRemap,
@@ -3105,11 +3107,11 @@ export const BrainstormChatPanel = memo(function BrainstormChatPanel({
           )}
         </div>
 
-        {/* Desktop-only Keyboard Hint Row: hidden by default, reveals smoothly on composer focus */}
+        {/* Desktop-only Keyboard Hint Row: reveals when composer is focused and empty */}
         {!isMobile ? (
           <div
-            className={`brainstorm-chat__hints ${composerFocused ? "is-visible" : ""}`.trim()}
-            data-chat-hints-visible={composerFocused ? "true" : "false"}
+            className={`brainstorm-chat__hints ${composerFocused && draftText.length === 0 ? "is-visible" : ""}`.trim()}
+            data-chat-hints-visible={composerFocused && draftText.length === 0 ? "true" : "false"}
             aria-hidden="true"
           >
             <span>↵ 发送 · ⇧↵ 换行 · @ 引用节点</span>

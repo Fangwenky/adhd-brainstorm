@@ -50,6 +50,7 @@ function installViewportMock(
   height: number,
   options: { readonly pureTouch?: boolean } = {},
 ) {
+  let mobileListeners: Array<(ev: MediaQueryListEvent) => void> = [];
   Object.defineProperty(window, "innerWidth", {
     value: width,
     configurable: true,
@@ -64,8 +65,9 @@ function installViewportMock(
     configurable: true,
     writable: true,
     value: vi.fn((query: string) => {
+      const isMobileQuery = query.includes("max-width: 767px");
       let matches = false;
-      if (query.includes("max-width: 767px")) {
+      if (isMobileQuery) {
         matches = width <= 767;
       } else if (query.includes("hover: none") && query.includes("pointer: coarse")) {
         matches = Boolean(options.pureTouch);
@@ -74,14 +76,25 @@ function installViewportMock(
         matches,
         media: query,
         onchange: null,
-        addEventListener: vi.fn(),
-        removeEventListener: vi.fn(),
+        addEventListener: vi.fn((_type: string, cb: (ev: MediaQueryListEvent) => void) => {
+          if (isMobileQuery) mobileListeners.push(cb);
+        }),
+        removeEventListener: vi.fn((_type: string, cb: (ev: MediaQueryListEvent) => void) => {
+          if (isMobileQuery) mobileListeners = mobileListeners.filter((fn) => fn !== cb);
+        }),
         addListener: vi.fn(),
         removeListener: vi.fn(),
         dispatchEvent: vi.fn(),
       };
     }),
   });
+  return {
+    setMobileMatches(nextMatches: boolean) {
+      for (const cb of [...mobileListeners]) {
+        cb({ matches: nextMatches } as MediaQueryListEvent);
+      }
+    },
+  };
 }
 
 function makeChatPanelProps(
@@ -358,17 +371,14 @@ describe("ADHD-Brainstorm v0.8-M1 — Compact Resizable Right Sidebar, Gesture S
     });
 
     const onLocateNodes = vi.fn();
-    const { container } = render(
-      <BrainstormChatPanel
-        {...makeChatPanelProps({
-          nodes: [n1, n2],
-          messages: [olderAi, newerAi],
-          onLocateNodes,
-        })}
-      />,
-    );
+    const baseProps = makeChatPanelProps({
+      nodes: [n1, n2],
+      messages: [olderAi, newerAi],
+      onLocateNodes,
+    });
+    const { container, rerender } = render(<BrainstormChatPanel {...baseProps} />);
 
-    // 1. Desktop shortcut hint row hidden by default, revealed on focus, hidden on blur
+    // 1. Desktop shortcut hint row: visible ONLY when composer is focused AND draftText is empty (P2-1)
     const hints = container.querySelector<HTMLElement>(".brainstorm-chat__hints");
     expect(hints).toBeTruthy();
     expect(hints?.getAttribute("data-chat-hints-visible")).toBe("false");
@@ -376,6 +386,16 @@ describe("ADHD-Brainstorm v0.8-M1 — Compact Resizable Right Sidebar, Gesture S
 
     const textarea = within(container).getByLabelText("Brainstorm 对话输入框");
     fireEvent.focus(textarea);
+    expect(hints?.getAttribute("data-chat-hints-visible")).toBe("true");
+    expect(hints?.classList.contains("is-visible")).toBe(true);
+
+    // Typing non-empty draft hides shortcut hints to free composer space
+    rerender(<BrainstormChatPanel {...baseProps} draftText="整理思路" />);
+    expect(hints?.getAttribute("data-chat-hints-visible")).toBe("false");
+    expect(hints?.classList.contains("is-visible")).toBe(false);
+
+    // Clearing draft while still focused reveals hints again
+    rerender(<BrainstormChatPanel {...baseProps} draftText="" />);
     expect(hints?.getAttribute("data-chat-hints-visible")).toBe("true");
     expect(hints?.classList.contains("is-visible")).toBe(true);
 
@@ -406,6 +426,35 @@ describe("ADHD-Brainstorm v0.8-M1 — Compact Resizable Right Sidebar, Gesture S
     expect(receipt?.getAttribute("data-receipt-expanded")).toBe("true");
     expect(receipt?.querySelector(".chat-receipt__list")).toBeTruthy();
     expect(receipt?.querySelector(".chat-receipt__foot")).toBeTruthy();
+
+    // 3b. [Round 2 P1-6] Mobile collapsed multi-step receipt keeps head clean (title + stats + 展开) and puts 定位/撤回本轮 in footer + CSS ellipsis/wrap guards
+    cleanup();
+    const mobileReceiptRender = render(
+      <BrainstormChatPanel
+        {...makeChatPanelProps({
+          nodes: [n1, n2],
+          messages: [olderAi, newerAi],
+          isMobile: true,
+          onLocateNodes,
+        })}
+      />,
+    );
+    const mobileReceipt = mobileReceiptRender.container.querySelector<HTMLElement>(
+      '[data-chat-receipt="m-ai-1"]',
+    );
+    expect(mobileReceipt?.classList.contains("is-collapsed")).toBe(true);
+    expect(mobileReceipt?.querySelector(".chat-receipt__head [data-receipt-locate]")).toBeNull();
+    expect(mobileReceipt?.querySelector(".chat-receipt__head [data-receipt-toggle]")).toBeTruthy();
+    expect(mobileReceipt?.querySelector(".chat-receipt__foot [data-receipt-locate]")).toBeTruthy();
+    expect(mobileReceipt?.querySelector(".chat-receipt__foot [data-receipt-undo]")).toBeTruthy();
+
+    const stylesCss = readFileSync(resolve(__dirname, "styles.css"), "utf-8");
+    expect(stylesCss).toMatch(
+      /\.chat-receipt__title\s*\{[^}]*min-width:\s*0;[^}]*overflow:\s*hidden;[^}]*text-overflow:\s*ellipsis;/s,
+    );
+    expect(stylesCss).toMatch(
+      /\.unified-panel\.is-mobile-sheet \.chat-receipt__head\s*\{[^}]*flex-wrap:\s*wrap;/s,
+    );
 
     cleanup();
 
@@ -599,5 +648,293 @@ describe("ADHD-Brainstorm v0.8-M1 — Compact Resizable Right Sidebar, Gesture S
     fireEvent.click(screen.getByRole("button", { name: "设置" }));
     fireEvent.click(screen.getByRole("tab", { name: "画布" }));
     expect(document.querySelector('[data-canvas-wheel-settings="true"]')).toBeNull();
+  });
+
+  it("[Round 2 P1-4/P1-5/P2-6] captures/releases pointer & cleans up on window.blur during sidebar resize, supports keyboard ArrowLeft/ArrowRight/Enter resize, and keeps .hud--sys reachable at 768-1099px", async () => {
+    installViewportMock(1440, 900);
+    const storage = new MemoryStorage({ clientId: "v08-m1-r2-resize" });
+    const first = render(
+      <App initialWorkspaceId="ws-hub-0" storage={storage} fetchImpl={createOfflineFetch()} />,
+    );
+
+    fireEvent.click(await screen.findByRole("button", { name: "对话" }));
+    const panel = await waitFor(() => {
+      const el = document.querySelector<HTMLElement>('[data-unified-panel="true"]');
+      expect(el).toBeTruthy();
+      return el as HTMLElement;
+    });
+    const rootEl = document.querySelector<HTMLElement>(".spatial-root") as HTMLElement;
+    const handle = panel.querySelector<HTMLElement>(
+      '[data-right-panel-resize="true"]',
+    ) as HTMLElement;
+
+    // P2-6: Separator keyboard accessibility attributes
+    expect(handle.getAttribute("tabindex")).toBe("0");
+    expect(handle.getAttribute("aria-valuemin")).toBe("320");
+    expect(handle.getAttribute("aria-valuemax")).toBe("560");
+    expect(handle.getAttribute("aria-valuenow")).toBe("374");
+
+    // P1-4: setPointerCapture on pointerdown & releasePointerCapture on pointerup + window.blur cleanup
+    let capturedId: number | null = null;
+    const setCaptureMock = vi.fn((pid: number) => {
+      capturedId = pid;
+    });
+    const hasCaptureMock = vi.fn((pid: number) => capturedId === pid);
+    const releaseCaptureMock = vi.fn((pid: number) => {
+      if (capturedId === pid) capturedId = null;
+    });
+    handle.setPointerCapture = setCaptureMock;
+    handle.hasPointerCapture = hasCaptureMock;
+    handle.releasePointerCapture = releaseCaptureMock;
+
+    vi.spyOn(panel, "getBoundingClientRect").mockReturnValue({
+      x: 1058,
+      y: 8,
+      width: 374,
+      height: 884,
+      top: 8,
+      right: 1432,
+      bottom: 892,
+      left: 1058,
+      toJSON: () => ({}),
+    });
+
+    fireEvent.pointerDown(handle, {
+      button: 0,
+      pointerId: 11,
+      pointerType: "mouse",
+      clientX: 1058,
+      clientY: 400,
+    });
+    expect(setCaptureMock).toHaveBeenCalledWith(11);
+    expect(panel.classList.contains("is-resizing")).toBe(true);
+    expect(document.body.classList.contains("is-panel-resizing")).toBe(true);
+
+    // Move by 26px left (374 -> 400) then trigger window blur
+    fireEvent.pointerMove(window, { pointerId: 11, clientX: 1032, clientY: 400 });
+    act(() => {
+      window.dispatchEvent(new Event("blur"));
+    });
+    expect(releaseCaptureMock).toHaveBeenCalledWith(11);
+    expect(panel.classList.contains("is-resizing")).toBe(false);
+    expect(document.body.classList.contains("is-panel-resizing")).toBe(false);
+    expect(rootEl.style.getPropertyValue("--right-panel-w")).toBe("400px");
+    expect(localStorage.getItem(RIGHT_PANEL_WIDTH_STORAGE_KEY)).toBe("400");
+
+    // Subsequent pointermove after blur must NOT alter width
+    fireEvent.pointerMove(window, { pointerId: 11, clientX: 900, clientY: 400 });
+    expect(rootEl.style.getPropertyValue("--right-panel-w")).toBe("400px");
+
+    // P2-6: Keyboard ArrowLeft (+16px), ArrowRight (-16px), Enter (reset)
+    fireEvent.keyDown(handle, { key: "ArrowLeft" });
+    expect(rootEl.style.getPropertyValue("--right-panel-w")).toBe("416px");
+    expect(localStorage.getItem(RIGHT_PANEL_WIDTH_STORAGE_KEY)).toBe("416");
+    expect(handle.getAttribute("aria-valuenow")).toBe("416");
+
+    fireEvent.keyDown(handle, { key: "ArrowRight" });
+    expect(rootEl.style.getPropertyValue("--right-panel-w")).toBe("400px");
+    expect(localStorage.getItem(RIGHT_PANEL_WIDTH_STORAGE_KEY)).toBe("400");
+    expect(handle.getAttribute("aria-valuenow")).toBe("400");
+
+    fireEvent.keyDown(handle, { key: "Enter" });
+    expect(rootEl.style.getPropertyValue("--right-panel-w")).toBe("");
+    expect(localStorage.getItem(RIGHT_PANEL_WIDTH_STORAGE_KEY)).toBeNull();
+    expect(handle.getAttribute("aria-valuenow")).toBe("374");
+
+    // P1-5: Narrow desktop/tablet (768-1099px): .hud--sys shifts with is-panel-shifted, is NOT hidden/inert, and Settings opens
+    first.unmount();
+    installViewportMock(900, 800);
+    render(
+      <App initialWorkspaceId="ws-hub-0" storage={storage} fetchImpl={createOfflineFetch()} />,
+    );
+    const chatBtn = document.querySelector<HTMLElement>('[data-unified-panel="true"]')
+      ? null
+      : await screen.findByRole("button", { name: "对话" });
+    if (chatBtn) fireEvent.click(chatBtn);
+
+    await waitFor(() => {
+      expect(document.querySelector('[data-unified-panel="true"]')).toBeTruthy();
+    });
+    const hudSys = document.querySelector<HTMLElement>("[data-hud-sys]");
+    expect(hudSys).toBeTruthy();
+    expect(hudSys?.classList.contains("is-panel-shifted")).toBe(true);
+    expect(hudSys?.classList.contains("is-tablet-panel-hidden")).toBe(false);
+    expect(hudSys?.hasAttribute("inert")).toBe(false);
+
+    fireEvent.click(screen.getByRole("button", { name: "设置" }));
+    expect(document.querySelector('[data-settings-modal="true"]')).toBeTruthy();
+  });
+
+  it("[Round 2 P1-1/P1-2/P2-2/P2-3/P2-4/P2-5] prevents Safari noop ctrl-wheel page zoom, resets Safari session on blur/visibilitychange, uses shouldAllowNativeWheelScroll for Safari gestures, live-updates toast on device switch, syncs storage across tabs, and updates Canvas hint copy", async () => {
+    const viewportMock = installViewportMock(1440, 900);
+    const storage = new MemoryStorage({ clientId: "v08-m1-r2-wheel" });
+    render(
+      <App initialWorkspaceId="ws-hub-0" storage={storage} fetchImpl={createOfflineFetch()} />,
+    );
+
+    const worldEl = await waitFor(() => {
+      const el = document.querySelector<HTMLElement>(".workspace-layer .world-container");
+      expect(el?.style.transform).toContain("scale(");
+      return el as HTMLElement;
+    });
+    const wsLayer = document.querySelector<HTMLElement>(".workspace-layer") as HTMLElement;
+    const rootEl = document.querySelector<HTMLElement>(".spatial-root") as HTMLElement;
+
+    // P2-5: Updated Settings -> Canvas interaction hint copy
+    fireEvent.click(screen.getByRole("button", { name: "设置" }));
+    fireEvent.click(screen.getByRole("tab", { name: "画布" }));
+    expect(
+      document.querySelector('[data-canvas-interaction-hint="true"]')?.textContent?.trim(),
+    ).toBe("触控板双指平移/捏合缩放 · 鼠标滚轮缩放/拖动画布平移 · 双击空白处新建卡片");
+    fireEvent.click(screen.getByRole("button", { name: "关闭设置" }));
+
+    // P1-1 & P1-2: Safari gesturestart activates suppression -> concurrent ctrlKey wheel hits noop AND STILL calls preventDefault()
+    const beforeSafariZoom = parseWorldTransform(worldEl).zoom;
+    const gestureStartEv = new Event("gesturestart", { bubbles: true, cancelable: true });
+    Object.defineProperty(gestureStartEv, "scale", { value: 1 });
+    Object.defineProperty(gestureStartEv, "rotation", { value: 0 });
+    act(() => {
+      wsLayer.dispatchEvent(gestureStartEv);
+    });
+    expect(gestureStartEv.defaultPrevented).toBe(true);
+
+    // P2-3: gesturestart detected trackpad and showed 6s toast
+    expect(document.querySelector('[data-wheel-detect-toast="trackpad"]')).toBeTruthy();
+
+    const concurrentCtrlWheel = new WheelEvent("wheel", {
+      bubbles: true,
+      cancelable: true,
+      deltaY: -20,
+      ctrlKey: true,
+      clientX: 480,
+      clientY: 320,
+    });
+    act(() => {
+      wsLayer.dispatchEvent(concurrentCtrlWheel);
+    });
+    expect(concurrentCtrlWheel.defaultPrevented).toBe(true);
+    expect(parseWorldTransform(worldEl).zoom).toBeCloseTo(beforeSafariZoom, 4);
+
+    // P1-2: window.blur resets Safari gesture session even if gestureend never fired -> ctrlKey wheel zooms again
+    act(() => {
+      window.dispatchEvent(new Event("blur"));
+    });
+    const afterBlurWheel = new WheelEvent("wheel", {
+      bubbles: true,
+      cancelable: true,
+      deltaY: -20,
+      ctrlKey: true,
+      clientX: 480,
+      clientY: 320,
+    });
+    act(() => {
+      wsLayer.dispatchEvent(afterBlurWheel);
+    });
+    expect(afterBlurWheel.defaultPrevented).toBe(true);
+    await waitFor(() => {
+      expect(parseWorldTransform(worldEl).zoom).toBeGreaterThan(beforeSafariZoom * 1.05);
+    });
+
+    // P1-2: document visibilitychange also resets Safari gesture session cleanly
+    const zoomBeforeVis = parseWorldTransform(worldEl).zoom;
+    const gestureStart2 = new Event("gesturestart", { bubbles: true, cancelable: true });
+    Object.defineProperty(gestureStart2, "scale", { value: 1 });
+    act(() => {
+      wsLayer.dispatchEvent(gestureStart2);
+      document.dispatchEvent(new Event("visibilitychange"));
+      wsLayer.dispatchEvent(
+        new WheelEvent("wheel", {
+          bubbles: true,
+          cancelable: true,
+          deltaY: -20,
+          ctrlKey: true,
+          clientX: 480,
+          clientY: 320,
+        }),
+      );
+    });
+    await waitFor(() => {
+      expect(parseWorldTransform(worldEl).zoom).toBeGreaterThan(zoomBeforeVis * 1.05);
+    });
+
+    // P2-3: While 6s toast is still visible, switching input to discrete mouse live-updates toast copy & switch button
+    act(() => {
+      wsLayer.dispatchEvent(
+        new WheelEvent("wheel", {
+          bubbles: true,
+          cancelable: true,
+          deltaMode: 1,
+          deltaY: -3,
+          clientX: 480,
+          clientY: 320,
+        }),
+      );
+    });
+    const liveUpdatedToast = document.querySelector<HTMLElement>(
+      '[data-wheel-detect-toast="mouse"]',
+    );
+    expect(liveUpdatedToast).toBeTruthy();
+    expect(liveUpdatedToast?.textContent).toContain("已识别为鼠标：滚轮缩放，按住空白拖动平移");
+    expect(liveUpdatedToast?.querySelector('[data-wheel-toast-switch="trackpad"]')).toBeTruthy();
+
+    // P2-3: Switching into mobile viewport immediately dismisses active wheel detection toast
+    act(() => {
+      viewportMock.setMobileMatches(true);
+    });
+    await waitFor(() => {
+      expect(document.querySelector("[data-wheel-detect-toast]")).toBeNull();
+    });
+    act(() => {
+      viewportMock.setMobileMatches(false);
+    });
+
+    // P2-4: Safari gesturestart/gesturechange on native scroll exclusion target (.card__expanded-body) calls preventDefault() without zooming canvas
+    const expandedBody = document.createElement("div");
+    expandedBody.className = "card__expanded-body";
+    wsLayer.appendChild(expandedBody);
+    const zoomBeforeExcluded = parseWorldTransform(worldEl).zoom;
+    const excludedGestureStart = new Event("gesturestart", { bubbles: true, cancelable: true });
+    Object.defineProperty(excludedGestureStart, "scale", { value: 1 });
+    const excludedGestureChange = new Event("gesturechange", { bubbles: true, cancelable: true });
+    Object.defineProperty(excludedGestureChange, "scale", { value: 1.5 });
+    act(() => {
+      expandedBody.dispatchEvent(excludedGestureStart);
+      expandedBody.dispatchEvent(excludedGestureChange);
+    });
+    expect(excludedGestureStart.defaultPrevented).toBe(true);
+    expect(excludedGestureChange.defaultPrevented).toBe(true);
+    expect(parseWorldTransform(worldEl).zoom).toBeCloseTo(zoomBeforeExcluded, 4);
+    expandedBody.remove();
+
+    // P2-2: Cross-tab storage event syncs RIGHT_PANEL_WIDTH_STORAGE_KEY and CANVAS_WHEEL_* keys
+    act(() => {
+      window.dispatchEvent(
+        new StorageEvent("storage", {
+          key: RIGHT_PANEL_WIDTH_STORAGE_KEY,
+          newValue: "492",
+        }),
+      );
+      window.dispatchEvent(
+        new StorageEvent("storage", {
+          key: CANVAS_WHEEL_MODE_STORAGE_KEY,
+          newValue: "trackpad",
+        }),
+      );
+      window.dispatchEvent(
+        new StorageEvent("storage", {
+          key: CANVAS_WHEEL_DETECTED_STORAGE_KEY,
+          newValue: "trackpad",
+        }),
+      );
+    });
+    expect(rootEl.style.getPropertyValue("--right-panel-w")).toBe("492px");
+    // Mode change via storage also dismisses any active detection toast
+    expect(document.querySelector("[data-wheel-detect-toast]")).toBeNull();
+
+    fireEvent.click(screen.getByRole("button", { name: "设置" }));
+    fireEvent.click(screen.getByRole("tab", { name: "画布" }));
+    expect(
+      document.querySelector('[data-wheel-mode-option="trackpad"]')?.getAttribute("aria-pressed"),
+    ).toBe("true");
   });
 });
