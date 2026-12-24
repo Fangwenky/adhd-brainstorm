@@ -32,6 +32,8 @@ interface ParsedAliasNode {
   readonly isRoot: boolean;
   readonly isReferenced: boolean;
   readonly isLeaf: boolean;
+  readonly isHub: boolean;
+  readonly hasNote: boolean;
   readonly depth: number | null;
   readonly title: string;
 }
@@ -126,6 +128,8 @@ function parseCanvasAliases(canvasState: string): ParsedAliasNode[] {
       const isRoot = metaParts.includes("root");
       const isReferenced = metaParts.includes("@ref");
       const isLeaf = metaParts.includes("LEAF");
+      const isHub = metaParts.includes("HUB");
+      const hasNote = metaParts.some((p) => /^note:[1-9]\d*c$/.test(p));
       const depthPart = metaParts.find((p) => /^d\d+$/.test(p));
       const depth = depthPart ? Number.parseInt(depthPart.slice(1), 10) : null;
       const rawTitle = (rest.split("::")[0] ?? rest).trim();
@@ -133,7 +137,7 @@ function parseCanvasAliases(canvasState: string): ParsedAliasNode[] {
       const existingIdx = indexByAlias.get(alias);
       if (existingIdx === undefined) {
         indexByAlias.set(alias, results.length);
-        results.push({ alias, kind, isRoot, isReferenced, isLeaf, depth, title });
+        results.push({ alias, kind, isRoot, isReferenced, isLeaf, isHub, hasNote, depth, title });
       } else {
         const prev = results[existingIdx];
         if (prev) {
@@ -143,6 +147,8 @@ function parseCanvasAliases(canvasState: string): ParsedAliasNode[] {
             isRoot: prev.isRoot || isRoot,
             isReferenced: prev.isReferenced || isReferenced,
             isLeaf: prev.isLeaf || isLeaf,
+            isHub: prev.isHub || isHub,
+            hasNote: prev.hasNote || hasNote,
             depth: prev.depth !== null ? prev.depth : depth,
             title: pickCleanerTitle(prev.title, title, alias),
           };
@@ -181,17 +187,19 @@ export function buildDemoBrainstormScript(messages: readonly ContextMessage[]): 
   const existingNodes = parseCanvasAliases(canvasState);
   const topic = deriveTopicLabel(userMessage);
 
-  // Turn 1: Empty canvas -> build 3-level branching mind map (1 root -> 3 L1 -> 4 L2 + 2 cross_links)
+  // Turn 1: Empty canvas -> build clean v0.8 4-level pure-title tree
+  // (1 inverted root -> 3 pure-title L1 hubs -> 4 L2 nodes -> 2 L3 atomic leaves + 2 labeled cross_links)
+  // Zero hub bullet-hoarding, zero labels on parent-child branch edges, concise supplements ONLY on key leaves.
   if (existingNodes.length === 0) {
-    const chatText = `已围绕「${topic}」展开 3 层思维分支（8 节点、2 处跨分支关联）。想先深入哪一支？`;
+    const chatText = `已围绕「${topic}」搭好四层导图主干，可点选关键叶子看补充说明或继续拆解。`;
     const ops: GraphOp[] = [
       {
         op: "create_node",
         tempId: "t1",
         kind: "note",
         title: topic,
-        content: `围绕「${topic}」的核心拆解框架，聚焦目标边界、核心方案与落地风险。`,
-        keyPoints: ["明确核心目标与约束", "对比可行技术路径", "识别关键依赖与风险"],
+        content: "",
+        keyPoints: [],
         isRoot: true,
       },
       {
@@ -200,8 +208,8 @@ export function buildDemoBrainstormScript(messages: readonly ContextMessage[]): 
         parentId: "t1",
         kind: "note",
         title: "目标与核心约束",
-        content: `界定「${topic}」的核心成功指标、资源预算与边界条件，避免范围蔓延。`,
-        keyPoints: ["明确核心验收指标", "识别时间与人力边界"],
+        content: "",
+        keyPoints: [],
       },
       {
         op: "create_node",
@@ -209,8 +217,8 @@ export function buildDemoBrainstormScript(messages: readonly ContextMessage[]): 
         parentId: "t1",
         kind: "note",
         title: "核心方案与架构",
-        content: `拆解「${topic}」的主路径实现方案，平衡复杂度、稳定性与迭代速度。`,
-        keyPoints: ["优先轻量可演进结构", "保留关键扩展口"],
+        content: "",
+        keyPoints: [],
       },
       {
         op: "create_node",
@@ -218,8 +226,8 @@ export function buildDemoBrainstormScript(messages: readonly ContextMessage[]): 
         parentId: "t1",
         kind: "note",
         title: "风险与落地节奏",
-        content: `列出「${topic}」执行中的主要风险点、验证检查点与分阶段交付节奏。`,
-        keyPoints: ["先验证高风险假设", "按里程碑小步交付"],
+        content: "",
+        keyPoints: [],
       },
       {
         op: "create_node",
@@ -227,8 +235,8 @@ export function buildDemoBrainstormScript(messages: readonly ContextMessage[]): 
         parentId: "t2",
         kind: "note",
         title: "关键验收指标",
-        content: `将「${topic}」的抽象目标收敛为可量化指标与边界阈值。`,
-        keyPoints: ["定义核心性能与质量基线", "明确非目标与裁剪原则"],
+        content: "将抽象目标收敛为可量化的延迟、正确率与稳定性阈值，明确非目标边界以防范围蔓延。",
+        keyPoints: [],
       },
       {
         op: "create_node",
@@ -236,8 +244,8 @@ export function buildDemoBrainstormScript(messages: readonly ContextMessage[]): 
         parentId: "t3",
         kind: "note",
         title: "模块拆分与边界",
-        content: `按职责拆分核心模块，降低耦合度并支持独立演进与测试。`,
-        keyPoints: ["清晰划分输入输出契约", "隔离高频变更逻辑"],
+        content: "",
+        keyPoints: [],
       },
       {
         op: "create_node",
@@ -245,8 +253,8 @@ export function buildDemoBrainstormScript(messages: readonly ContextMessage[]): 
         parentId: "t3",
         kind: "note",
         title: "状态与扩展机制",
-        content: `设计稳定的状态流转与插件扩展点，支撑后续需求演进。`,
-        keyPoints: ["保持单一数据源与可回溯", "预留渐进式扩展接口"],
+        content: "保持单一数据源与可回溯变更记录，通过清晰接口预留后续渐进扩展能力。",
+        keyPoints: [],
       },
       {
         op: "create_node",
@@ -254,8 +262,26 @@ export function buildDemoBrainstormScript(messages: readonly ContextMessage[]): 
         parentId: "t4",
         kind: "note",
         title: "里程碑与回滚预案",
-        content: `制定分阶段验证里程碑与低成本回滚方案，控制上线风险。`,
-        keyPoints: ["小步灰度与关键指标监测", "预置一键回退与降级开关"],
+        content: "按小步灰度推进验证，提前准备一键降级与原子回退机制以控制上线风险。",
+        keyPoints: [],
+      },
+      {
+        op: "create_node",
+        tempId: "t9",
+        parentId: "t6",
+        kind: "note",
+        title: "输入输出契约",
+        content: "",
+        keyPoints: [],
+      },
+      {
+        op: "create_node",
+        tempId: "t10",
+        parentId: "t6",
+        kind: "note",
+        title: "高频变更隔离",
+        content: "将易变业务规则与稳定底座解耦，确保局部改动不引发全局回归。",
+        keyPoints: [],
       },
       {
         op: "connect_nodes",
@@ -293,14 +319,80 @@ export function buildDemoBrainstormScript(messages: readonly ContextMessage[]): 
   const wantsOrganize = /整理|重排|布局|对齐|organize|tidy|layout/.test(lower);
   const wantsReparent = /移动|归类|移到|挂到|reparent|move/.test(lower);
   const wantsTable = /表格|对比|比较|清单|table|compare/.test(lower);
-  const wantsMultiStepExpand =
-    stepObservation.length > 0 ||
-    /每个模块|全部模块|所有模块|全面展开|不断展开|逐层拆解|知识图谱|各扩|分别展开|继续展开|expand all|each module|knowledge graph/.test(
+  const wantsEnrichLeaves =
+    /补精炼说明|补充精炼说明|补全正文|补正文|补充正文|润色|写详细笔记|fill.*content|enrich/i.test(
+      lower,
+    ) && !/展开|拆解|子节点|expand|subnode/i.test(lower);
+  const wantsSingleNodeExpand =
+    referenced !== undefined &&
+    stepObservation.length === 0 &&
+    /展开|拆解|拆成|子节点|细化|expand|break down|subnode/i.test(lower) &&
+    !/每个模块|全部模块|所有模块|未细化分支|展开\s*\d{1,2}\s*(?:[-–—~～到至、,，]\s*\d{1,2})|expand all/i.test(
       lower,
     );
+  const wantsMultiStepExpand =
+    !wantsSingleNodeExpand &&
+    (stepObservation.length > 0 ||
+      /每个模块|全部模块|所有模块|全面展开|不断展开|逐层拆解|知识图谱|各扩|分别展开|继续展开|未细化分支|展开\s*\d{1,2}(?:\s*[-–—~～到至、,，]\s*\d{1,2})+|拆解成\s*2\s*[-–—~～]\s*4\s*个清晰子节点|拆成|expand all|each module|knowledge graph/i.test(
+        lower,
+      ));
 
-  // Multi-step batch expansion mode: expands focused/directed 2-3 modules with rich dual-layer
-  // nodes (crisp keyPoints + 80-180 char structured Markdown content) and labeled cross_links.
+  // Leaf enrichment mode: concisely enriches empty [LEAF] note nodes without EVER touching [HUB] / root parents
+  if (wantsEnrichLeaves) {
+    const emptyLeaves = existingNodes.filter(
+      (n) => n.kind === "note" && n.isLeaf && !n.hasNote && !n.isHub && !n.isRoot,
+    );
+    const directiveAliases =
+      stepObservation.length > 0
+        ? extractAliasesFromBracketSection(stepObservation, /^\s*next_directive:/i)
+        : [];
+    const directedEmptyLeaves =
+      directiveAliases.length > 0
+        ? emptyLeaves.filter((n) => directiveAliases.includes(n.alias))
+        : [];
+    const referencedLeaf =
+      referenced &&
+      referenced.kind === "note" &&
+      referenced.isLeaf &&
+      !referenced.isHub &&
+      !referenced.isRoot
+        ? referenced
+        : undefined;
+    const targets =
+      directedEmptyLeaves.length > 0
+        ? directedEmptyLeaves.slice(0, 4)
+        : emptyLeaves.length > 0
+          ? emptyLeaves.slice(0, 4)
+          : referencedLeaf
+            ? [referencedLeaf]
+            : [];
+    if (targets.length === 0) {
+      const hasAnyNoteLeaf = existingNodes.some(
+        (n) => n.kind === "note" && n.isLeaf && !n.isHub && !n.isRoot,
+      );
+      return {
+        chatText: hasAnyNoteLeaf
+          ? "当前所有叶子节点均已有精炼说明，父节点保持纯标题简洁；可继续点选节点拆分子节点。"
+          : "当前画布暂无可补充说明的叶子节点，可先拆出子节点后再按需补充说明。",
+        ops: [],
+        stepStatus: "done",
+      };
+    }
+    const ops: GraphOp[] = targets.map((target) => ({
+      op: "update_node",
+      nodeId: target.alias,
+      mode: "replace",
+      content: `围绕「${target.title}」的精炼机制说明：明确输入边界、判定条件与典型反例，便于快速复用。`,
+    }));
+    return {
+      chatText: "已为关键叶子补充精炼说明，父节点保持纯标题简洁。",
+      ops,
+      stepStatus: "done",
+    };
+  }
+
+  // Multi-step batch expansion mode: expands directed 2-3 modules into clean atomic subnodes
+  // (pure-title hubs, concise optional note only on key leaves, unlabeled branch edges, labeled cross_links).
   if (wantsMultiStepExpand && existingNodes.length >= 2) {
     const nodeByAlias = new Map(existingNodes.map((n) => [n.alias, n]));
     const directiveAliases = extractAliasesFromBracketSection(
@@ -330,7 +422,7 @@ export function buildDemoBrainstormScript(messages: readonly ContextMessage[]): 
     if (batchAliases.length > 0) {
       const ops: GraphOp[] = [];
       const firstChildTempIdByParent: string[] = [];
-      const crossLinkLabels = ["依赖", "对比", "反馈", "制约"];
+      const crossLinkLabels = ["依赖", "对比", "约束", "触发"];
       let tempSeq = 0;
 
       for (const parentAlias of batchAliases) {
@@ -349,12 +441,8 @@ export function buildDemoBrainstormScript(messages: readonly ContextMessage[]): 
           parentId: parentAlias,
           kind: "note",
           title: `${shortLabel} · 核心机制`,
-          keyPoints: [
-            `界定${shortLabel}的输入边界与约束`,
-            `保证关键状态可观测与可回溯`,
-            `降低上下游模块间的隐式耦合`,
-          ],
-          content: `### 核心机制\n围绕「${cleanLabel}」建立显式输入输出契约与状态边界，确保每一步执行都有可验证的结构化结果；通过隔离高频变更逻辑并保留幂等重试能力，降低长链路执行时的漂移与失败风险。`,
+          keyPoints: [],
+          content: `围绕「${cleanLabel}」建立显式输入输出契约与状态边界，确保每步变更可验证、可回溯。`,
         });
 
         tempSeq += 1;
@@ -364,9 +452,9 @@ export function buildDemoBrainstormScript(messages: readonly ContextMessage[]): 
           tempId: t2,
           parentId: parentAlias,
           kind: "note",
-          title: `${shortLabel} · 工程权衡`,
-          keyPoints: [`平衡响应延迟与结构化质量`, `异常场景触发有界降级与兜底`],
-          content: `### 关键取舍\n在「${cleanLabel}」落地过程中需权衡单步输出密度与稳定性：优先保持结构清晰、要点精炼与上下文紧凑，遇到截断或冲突时及时收敛并向用户透明反馈，避免盲目重试放大成本。`,
+          title: `${shortLabel} · 边界与权衡`,
+          keyPoints: [],
+          content: "",
         });
       }
 
@@ -399,29 +487,81 @@ export function buildDemoBrainstormScript(messages: readonly ContextMessage[]): 
       const hasMoreRemaining = remainingObsAliases.some((a) => !batchAliases.includes(a));
       return {
         chatText: hasMoreRemaining
-          ? "本批模块已补充核心机制与工程权衡，继续推进后续分支。"
-          : "已补全各模块核心机制与跨分支逻辑关系，可按需继续深挖细节。",
+          ? "本批分支已拆出原子子节点，继续推进后续模块。"
+          : "已完成各模块的子节点拆解与跨分支关联，可继续按需细化。",
         ops,
         stepStatus: hasMoreRemaining ? "continue" : "done",
       };
     }
   }
 
-  if (wantsOrganize) {
+  // Single-node "展开子节点" action: split @referenced node into 3 clean atomic subnodes (zero hub hoarding!)
+  if (wantsSingleNodeExpand) {
+    const cleanFocusTitle = focusNode?.title ?? focusAlias;
+    const shortFocus =
+      cleanFocusTitle.length <= 10
+        ? cleanFocusTitle
+        : clampUtf16Safe(cleanFocusTitle, 10).trimEnd();
     const ops: GraphOp[] = [
       {
-        op: "update_node",
-        nodeId: focusAlias,
-        mode: "append",
-        keyPoints: ["已完成结构化梳理与层级对齐"],
+        op: "create_node",
+        tempId: "t_sub_1",
+        parentId: focusAlias,
+        kind: "note",
+        title: `${shortFocus} · 核心路径`,
+        keyPoints: [],
+        content: `梳理「${cleanFocusTitle}」的主执行路径与前置约束，保证核心链路可独立验证。`,
       },
+      {
+        op: "create_node",
+        tempId: "t_sub_2",
+        parentId: focusAlias,
+        kind: "note",
+        title: `${shortFocus} · 异常边界`,
+        keyPoints: [],
+        content: "",
+      },
+      {
+        op: "create_node",
+        tempId: "t_sub_3",
+        parentId: focusAlias,
+        kind: "note",
+        title: `${shortFocus} · 验证指标`,
+        keyPoints: [],
+        content: "",
+      },
+    ];
+    if (secondaryAlias !== focusAlias) {
+      ops.push({
+        op: "connect_nodes",
+        sourceId: "t_sub_1",
+        targetId: secondaryAlias,
+        kind: "cross_link",
+        label: "依赖",
+      });
+    }
+    return {
+      chatText: `已将「${cleanFocusTitle}」直接外化拆解为子节点，父节点保持纯标题简洁。`,
+      ops,
+    };
+  }
+
+  if (wantsOrganize) {
+    const ops: GraphOp[] = [
       {
         op: "organize_layout",
         scope: "workspace",
       },
     ];
-    if (secondaryAlias !== focusAlias) {
-      ops.splice(1, 0, {
+    if (existingNodes.length === 1) {
+      ops.unshift({
+        op: "update_node",
+        nodeId: focusAlias,
+        mode: "append",
+        content: "已完成结构化梳理。",
+      });
+    } else if (secondaryAlias !== focusAlias) {
+      ops.unshift({
         op: "connect_nodes",
         sourceId: focusAlias,
         targetId: secondaryAlias,
@@ -430,7 +570,7 @@ export function buildDemoBrainstormScript(messages: readonly ContextMessage[]): 
       });
     }
     return {
-      chatText: "已为你重新整理画布树形层级并补充节点要点，可随时一键撤回。",
+      chatText: "已为你重新整理画布树形层级并保持节点简洁，可随时一键撤回。",
       ops,
     };
   }
@@ -450,12 +590,6 @@ export function buildDemoBrainstormScript(messages: readonly ContextMessage[]): 
           nodeId: leafCandidate.alias,
           newParentId: targetParent.alias,
         },
-        {
-          op: "update_node",
-          nodeId: targetParent.alias,
-          mode: "append",
-          keyPoints: [`整合子分支：${leafCandidate.title}`],
-        },
       ];
       return {
         chatText: `已将「${leafCandidate.title}」归入「${targetParent.title}」下方并自动避让。`,
@@ -467,10 +601,13 @@ export function buildDemoBrainstormScript(messages: readonly ContextMessage[]): 
   if (wantsTable) {
     const ops: GraphOp[] = [
       {
-        op: "update_node",
-        nodeId: focusAlias,
-        mode: "append",
-        keyPoints: ["已补充横向对比维度"],
+        op: "create_node",
+        tempId: "t_sub_tbl",
+        parentId: focusAlias,
+        kind: "note",
+        title: `细化 · ${topic}`,
+        keyPoints: [],
+        content: `针对「${focusNode?.title ?? focusAlias}」的落地权衡补充，便于对照右侧方案矩阵决策。`,
       },
       {
         op: "create_node",
@@ -507,35 +644,38 @@ export function buildDemoBrainstormScript(messages: readonly ContextMessage[]): 
       },
       {
         op: "connect_nodes",
-        sourceId: focusAlias,
+        sourceId: "t_sub_tbl",
         targetId: "t_tbl",
         kind: "cross_link",
         label: "对比",
       },
     ];
     return {
-      chatText: "已生成方案对比表并与当前分支建立「对比」关联，可继续追问细节。",
+      chatText: "已生成方案对比表并与细分节点建立「对比」关联，可继续追问细节。",
       ops,
     };
   }
 
-  // Default contextual Turn 2+: update focus node + add refined child + add comparison table + cross_link
+  // Default contextual Turn 2+: extend focus node directly into clean atomic subnodes + comparison table
+  // (NEVER hoards bullets or prose inside the parent hub node!)
   const ops: GraphOp[] = [
-    {
-      op: "update_node",
-      nodeId: focusAlias,
-      mode: "append",
-      content: `补充方向：围绕「${topic}」进一步细化边界条件与验证标准。`,
-      keyPoints: [`聚焦：${topic}`],
-    },
     {
       op: "create_node",
       tempId: "t_detail",
       parentId: focusAlias,
       kind: "note",
       title: `细化 · ${topic}`,
-      content: `针对「${focusNode?.title ?? focusAlias}」的深化拆解，列出可直接落地的执行动作与验收标准。`,
-      keyPoints: ["拆出可验证的最小步骤", "明确负责人与检查节点"],
+      content: `围绕「${focusNode?.title ?? focusAlias}」收敛最小可执行动作与边界条件，便于逐步验证。`,
+      keyPoints: [],
+    },
+    {
+      op: "create_node",
+      tempId: "t_boundary",
+      parentId: focusAlias,
+      kind: "note",
+      title: `边界 · ${topic}`,
+      content: "",
+      keyPoints: [],
     },
     {
       op: "create_node",
@@ -579,7 +719,7 @@ export function buildDemoBrainstormScript(messages: readonly ContextMessage[]): 
   ];
 
   return {
-    chatText: `已补充「${focusNode?.title ?? focusAlias}」细节、新增对比表并建立关联，还需调整吗？`,
+    chatText: `已沿「${focusNode?.title ?? focusAlias}」拆出细分节点并补充对比表，还需深入吗？`,
     ops,
   };
 }

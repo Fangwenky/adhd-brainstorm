@@ -721,24 +721,52 @@ describe("Brainstorm cross-model single-stream protocol & parser", () => {
       },
     });
 
-    // 4. Dual-layer BRAINSTORM_SYSTEM_PROMPT encodes keyPoints + content (80-180 chars), forbids shell nodes & fake counts
-    expect(BRAINSTORM_SYSTEM_PROMPT).toContain("empty-body shell nodes");
-    expect(BRAINSTORM_SYSTEM_PROMPT).toContain("80-180 chars");
+    // 4. v0.8 tree-first BRAINSTORM_SYSTEM_PROMPT encodes pure-title hubs, optional leaf notes,
+    // unlabeled branch edges, labeled cross_links, BULLET_HOARDING_DRIFT, and zero fake counts
+    expect(BRAINSTORM_SYSTEM_PROMPT).toContain("树状细分优先、叶子承载补充");
+    expect(BRAINSTORM_SYSTEM_PROMPT).toContain("HUB");
+    expect(BRAINSTORM_SYSTEM_PROMPT).toContain("LEAF");
+    expect(BRAINSTORM_SYSTEM_PROMPT).toContain("BULLET_HOARDING_DRIFT");
+    expect(BRAINSTORM_SYSTEM_PROMPT).not.toContain("empty-body shell nodes");
+    expect(BRAINSTORM_SYSTEM_PROMPT).not.toContain("80-180 chars");
     expect(BRAINSTORM_SYSTEM_PROMPT).toContain("NEVER use update_node as a substitute");
     expect(BRAINSTORM_SYSTEM_PROMPT).toContain("NEVER promise or invent exact node/edge counts");
-    // Every example create_node line in BRAINSTORM_SYSTEM_PROMPT parses cleanly with BOTH keyPoints & non-empty content!
+    expect(BRAINSTORM_SYSTEM_PROMPT).toContain("Parent-child branch edges take NO label");
+    // Every example op in BRAINSTORM_SYSTEM_PROMPT parses cleanly as a 4-level atomic tree:
+    // hubs have NO keyPoints & NO content, NO branch edgeLabel, and leaves carry optional concise notes!
     const exampleCreateLines = BRAINSTORM_SYSTEM_PROMPT.split("\n").filter((line) =>
       line.startsWith('{"op":"create_node"'),
     );
-    expect(exampleCreateLines.length).toBeGreaterThanOrEqual(5);
-    for (const line of exampleCreateLines) {
+    expect(exampleCreateLines.length).toBeGreaterThanOrEqual(8);
+    const parsedCreates = exampleCreateLines.map((line) => {
       const validated = validateAndNormalizeGraphOp(JSON.parse(line));
       expect(validated.ok).toBe(true);
-      if (validated.ok && validated.op.op === "create_node") {
-        expect(validated.op.keyPoints?.length).toBeGreaterThanOrEqual(2);
-        expect((validated.op.content ?? "").trim().length).toBeGreaterThanOrEqual(30);
+      if (!validated.ok || validated.op.op !== "create_node") {
+        throw new Error("Expected valid create_node example");
+      }
+      return validated.op;
+    });
+    const parentIds = new Set(
+      parsedCreates
+        .map((op) => op.parentId)
+        .filter((pid): pid is string => typeof pid === "string"),
+    );
+    for (const op of parsedCreates) {
+      expect(op.edgeLabel).toBeUndefined();
+      expect(op.keyPoints ?? []).toEqual([]);
+      const isHub = op.isRoot === true || (op.tempId !== undefined && parentIds.has(op.tempId));
+      if (isHub) {
+        expect((op.content ?? "").trim()).toBe("");
       }
     }
+    const leaves = parsedCreates.filter(
+      (op) => op.isRoot !== true && !(op.tempId !== undefined && parentIds.has(op.tempId)),
+    );
+    expect(leaves.some((op) => (op.content ?? "").trim().length > 0)).toBe(true);
+    expect(leaves.some((op) => (op.content ?? "").trim().length === 0)).toBe(true);
+    // Verify 4-level depth (t1 -> t2 -> t4 -> t6) and labeled cross_link
+    expect(BRAINSTORM_SYSTEM_PROMPT).toContain('"parentId":"t4"');
+    expect(BRAINSTORM_SYSTEM_PROMPT).toContain('"kind":"cross_link","label":"约束"');
   });
 
   it("[v0.7-M1 D6] wires L3 workingMemory compression into buildBrainstormPromptMessages keeping system static, starting with role='user', and escaping XML tags", () => {

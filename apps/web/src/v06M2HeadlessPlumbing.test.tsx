@@ -202,16 +202,16 @@ describe("ADHD-Brainstorm v0.6-M2: SpatialApp headless BrainstormController wiri
         userMessage: "实时同步引擎演进",
       }).done;
       expect(res.status).toBe("completed");
-      expect(res.summary.createdNodes).toBe(8);
+      expect(res.summary.createdNodes).toBe(10);
     });
 
-    // All 8 created cards (3-level tree) should now be persisted in storage & rendered on canvas
+    // All 10 created cards (v0.8 4-level pure-title tree) should now be persisted in storage & rendered on canvas
     await waitFor(
       async () => {
         const storedNodes = await storage.listEntities("nodes", { workspaceId: ws.id });
-        expect(storedNodes).toHaveLength(8);
+        expect(storedNodes).toHaveLength(10);
         const renderedCards = container.querySelectorAll("[data-node-id]");
-        expect(renderedCards.length).toBe(8);
+        expect(renderedCards.length).toBe(10);
       },
       { timeout: 5000 },
     );

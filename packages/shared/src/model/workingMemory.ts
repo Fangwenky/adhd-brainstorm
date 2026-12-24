@@ -40,7 +40,7 @@ interface ConversationalTurnUnit<T extends WorkingMemoryHistoryTurn> {
 }
 
 const PREFERENCE_DIRECTIVE_PATTERN =
-  /(?:保持|简洁|简短|精简|详细|充实|展开|不要|别|禁止|避免|只|仅|用中文|用英文|重点|聚焦|风格|格式|层级|深度|表格|时间线|控制|限制|偏好|约束|要求|必须|\b(?:keep|concise|brief|detailed|avoid|don't|do not|never|only|focus on|in english|in chinese|format|style|depth|prefer|constraint|must|should)\b)/i;
+  /(?:保持|简洁|简短|精简|详细|充实|展开|拆解|细分|分层|树状|子节点|纯标题|堆字|不要|别|禁止|避免|只|仅|用中文|用英文|重点|聚焦|风格|格式|层级|深度|表格|时间线|控制|限制|偏好|约束|要求|必须|\b(?:keep|concise|brief|detailed|avoid|don't|do not|never|only|focus on|in english|in chinese|format|style|depth|prefer|constraint|must|should|subnode|child\s+nodes?|branch\s+tree|title[- ]?only)\b)/i;
 
 function finiteBoundedInt(value: number | undefined, fallback: number, min = 0): number {
   if (value === undefined || !Number.isFinite(value)) {

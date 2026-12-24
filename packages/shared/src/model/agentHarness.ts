@@ -9,7 +9,7 @@ import type {
 } from "../graph/graphOps.js";
 import type { WorkspaceGraphSnapshot } from "../graph/graphSnapshot.js";
 import { clampUtf16Safe } from "../graph/tableClamp.js";
-import type { CanvasEdge, CanvasNode } from "../schema/domain.js";
+import { type CanvasEdge, type CanvasNode, isNoteLikeKind } from "../schema/domain.js";
 import type { BrainstormStepStatusSignal } from "./brainstormStream.js";
 import { escapePromptControlTags } from "./promptTags.js";
 
@@ -39,6 +39,44 @@ export interface PlanBrainstormStepsOptions {
   readonly maxSteps?: number;
 }
 
+export const BULLET_HOARDING_MIN_KEY_POINTS = 3;
+export const BULLET_HOARDING_MIN_LIST_ITEMS = 3;
+
+export type IntentDriftKind = "update_only_no_create" | "bullet_hoarding";
+
+export interface BulletHoardingNodeSignal {
+  readonly nodeId: string;
+  readonly alias?: string;
+  readonly title: string;
+  readonly op: "create_node" | "update_node";
+  readonly isHub: boolean;
+  readonly keyPointsCount: number;
+  readonly markdownListItemCount: number;
+  readonly contentChars: number;
+  readonly childNodesCreatedInStep: number;
+}
+
+export interface StepAppliedMutationRecord {
+  readonly op: "create_node" | "update_node";
+  readonly nodeId: string;
+  readonly parentId?: string | null;
+  readonly keyPoints?: readonly string[];
+  readonly content?: string;
+}
+
+export interface AnalyzeBulletHoardingInput {
+  readonly mutations: readonly StepAppliedMutationRecord[];
+  readonly postStepNodes: readonly CanvasNode[];
+  readonly postStepEdges: readonly CanvasEdge[];
+  readonly preStepHubNodeIds?: ReadonlySet<string>;
+  readonly expansionTargetNodeIds?: readonly string[];
+  readonly realIdToAlias?: Readonly<Record<string, string>>;
+}
+
+export interface DetectIntentDriftOptions {
+  readonly userPrompt?: string;
+}
+
 export interface HarnessStepOutcome {
   readonly createdNodes: number;
   readonly updatedNodes: number;
@@ -47,11 +85,15 @@ export interface HarnessStepOutcome {
   readonly deletedEdges?: number;
   readonly skippedOps: number;
   readonly finishReason: "stop" | "length" | "aborted";
+  /** Optional per-step bullet/list hoarding signals detected from applied ops and graph topology. */
+  readonly bulletHoardingNodes?: readonly BulletHoardingNodeSignal[];
 }
 
 export interface IntentDriftResult {
   readonly drifted: boolean;
+  readonly kind?: IntentDriftKind;
   readonly warning: string | null;
+  readonly offendingNodes?: readonly BulletHoardingNodeSignal[];
 }
 
 export interface StepObservationCreatedNode {
@@ -150,6 +192,12 @@ export interface BuildHonestFactSummaryOptions {
   readonly status: "completed" | "aborted" | "error";
   readonly stopReason?: HarnessStopReason;
   readonly errorMessage?: string;
+  /** Optional v0.8 breakdown: cross-branch horizontal links created during this turn. */
+  readonly createdCrossLinks?: number;
+  /** Optional v0.8 breakdown: leaf nodes that received concise note supplements during this turn. */
+  readonly enrichedLeafNodes?: number;
+  /** Optional v0.8 signal: whether bullet-hoarding drift remained unresolved at turn end. */
+  readonly bulletHoardingUnresolved?: boolean;
 }
 
 export interface SanitizeModelSupplementOptions {
@@ -163,6 +211,8 @@ export interface DeriveSuggestedNextActionsOptions {
   readonly crossLinkCount?: number;
   readonly intent?: BrainstormIntentKind;
   readonly status?: "completed" | "aborted" | "error";
+  readonly stopReason?: HarnessStopReason;
+  readonly bulletHoardingUnresolved?: boolean;
   readonly isPureQa?: boolean;
 }
 
@@ -178,7 +228,12 @@ const BROAD_EXPAND_PATTERN =
   /(?:展开|拆解|细化|延伸|深化|扩充|扩展|\b(?:expand|elaborate|break\s+down|deepen)\b)/i;
 
 const ENRICH_CONTENT_PATTERN =
-  /(?:补全正文|补充详细内容|补齐正文|补正文|补充正文|写详细|充实正文|补齐内容|补全内容|\b(?:fill(?:\s+in)?\s+(?:the\s+)?(?:body|content|details)|enrich\s+(?:content|body|nodes))\b)/i;
+  /(?:补全正文|补充详细内容|补齐正文|补正文|补充正文|写详细|充实正文|补齐内容|补全内容|补精炼说明|补充精炼说明|润色|写详细笔记|详细笔记|\b(?:fill(?:\s+in)?\s+(?:the\s+)?(?:body|content|details|notes?)|enrich\s+(?:content|body|nodes?)|polish|detailed\s+notes?)\b)/i;
+
+const EXPLICIT_SUBNODE_EXPANSION_PATTERN =
+  /(?:子节点|拆解成|拆成|展开成|思维导图|知识图谱|脑图|树状|分层拆解|逐层拆解|\b(?:subnodes?|child\s+nodes?|mind\s+map|branch\s+tree|break\s+down\s+into\s+(?:children|subnodes?))\b)/i;
+
+const MARKDOWN_LIST_LINE_PATTERN = /^\s*(?:[-*+]\s+\S|•\s*\S|\d+(?:\.\s*\D|\)\s*\S|、\s*\S))/;
 
 const LOCAL_OR_QA_PATTERN =
   /(?:重命名|改名|改一下标题|删掉|删除|移除|断开|连接|连线|整理布局|重排|一键整理|什么是|为什么|怎么理解|解释一下|\b(?:rename|delete|remove|disconnect|connect|organize|tidy|layout|what\s+is|why\s+is|explain)\b)/i;
@@ -557,7 +612,7 @@ export function classifyBrainstormIntent(
   const hasBroadExpand = BROAD_EXPAND_PATTERN.test(prompt);
   const hasLocalOrQa = LOCAL_OR_QA_PATTERN.test(prompt);
 
-  if (explicitTargets.length >= 2) {
+  if (explicitTargets.length >= 1) {
     return hasEnrichContent && !hasBroadExpand ? "enrich_content" : "expand_children";
   }
 
@@ -714,20 +769,260 @@ export function planBrainstormSteps(
 }
 
 /**
- * Detects intent drift when the user asked to expand child branches (`expand_children`)
- * but the step created 0 nodes and only updated `>= 1` existing node (P1-3).
+ * Counts non-empty Markdown list lines (`- `, `* `, `+ `, `• `, `1. `, `1) `, `1、`) in `content`
+ * without mistaking decimals (e.g. `0.8`) or bold markers (`**text**`) for bullets.
+ */
+export function countMarkdownListItems(content: string): number {
+  if (content.trim().length === 0) {
+    return 0;
+  }
+  let count = 0;
+  for (const line of content.split(/\r?\n/)) {
+    if (MARKDOWN_LIST_LINE_PATTERN.test(line)) {
+      count += 1;
+    }
+  }
+  return count;
+}
+
+/**
+ * Inspects a step's applied `create_node` / `update_node` mutations against post-step topology
+ * to surface `BULLET_HOARDING_DRIFT` candidates:
+ * 1. `update_node` stuffing `>= 3` `keyPoints` or `>= 3` Markdown list items into an existing
+ *    `[HUB]` (or planned expansion target) without producing child nodes under it; OR
+ * 2. `create_node` creating `[HUB]` / root nodes with `>= 3` `keyPoints` or `>= 3` Markdown list
+ *    items, or batch-creating (`>= 2`, or lone `1/1`) thick cards with hoarded bullets instead of
+ *    splitting them into `create_node(parentId)` child nodes.
+ */
+export function analyzeBulletHoardingInStep(
+  input: AnalyzeBulletHoardingInput,
+): BulletHoardingNodeSignal[] {
+  if (input.mutations.length === 0) {
+    return [];
+  }
+
+  const activeNodeById = new Map<string, CanvasNode>();
+  for (const node of input.postStepNodes) {
+    if (node.deletedAt === null) {
+      activeNodeById.set(node.id, node);
+    }
+  }
+  const postChildCountByParent = computeDirectChildCountByNodeId(
+    input.postStepNodes,
+    input.postStepEdges,
+  );
+  const expansionTargetSet = new Set(input.expansionTargetNodeIds ?? []);
+
+  const createdChildrenByParent = new Map<string, number>();
+  let totalCreatedNoteNodesInStep = 0;
+
+  interface AggregatedMutation {
+    op: "create_node" | "update_node";
+    keyPointsCount: number;
+    markdownListItemCount: number;
+    contentChars: number;
+  }
+  const aggregatedByNodeId = new Map<string, AggregatedMutation>();
+
+  for (const mut of input.mutations) {
+    const node = activeNodeById.get(mut.nodeId);
+    if (!node) {
+      continue;
+    }
+
+    if (mut.op === "create_node") {
+      if (isNoteLikeKind(node.kind)) {
+        totalCreatedNoteNodesInStep += 1;
+      }
+      const resolvedParentId = mut.parentId !== undefined ? mut.parentId : node.parentId;
+      if (resolvedParentId !== null && resolvedParentId !== mut.nodeId) {
+        createdChildrenByParent.set(
+          resolvedParentId,
+          (createdChildrenByParent.get(resolvedParentId) ?? 0) + 1,
+        );
+      }
+    }
+
+    if (!isNoteLikeKind(node.kind)) {
+      continue;
+    }
+
+    const opKeyPointsCount =
+      mut.keyPoints !== undefined
+        ? Math.max(
+            mut.keyPoints.filter((kp) => kp.trim().length > 0).length,
+            node.aiMeta?.keyPoints?.filter((kp) => kp.trim().length > 0).length ?? 0,
+          )
+        : 0;
+    const opListItemsCount =
+      mut.content !== undefined
+        ? Math.max(countMarkdownListItems(mut.content), countMarkdownListItems(node.content))
+        : 0;
+    const opContentChars =
+      mut.content !== undefined
+        ? Math.max(mut.content.trim().length, node.content.trim().length)
+        : 0;
+
+    const existing = aggregatedByNodeId.get(mut.nodeId);
+    if (!existing) {
+      aggregatedByNodeId.set(mut.nodeId, {
+        op: mut.op,
+        keyPointsCount: opKeyPointsCount,
+        markdownListItemCount: opListItemsCount,
+        contentChars: opContentChars,
+      });
+    } else {
+      if (mut.op === "create_node") {
+        existing.op = "create_node";
+      }
+      existing.keyPointsCount = Math.max(existing.keyPointsCount, opKeyPointsCount);
+      existing.markdownListItemCount = Math.max(existing.markdownListItemCount, opListItemsCount);
+      existing.contentChars = Math.max(existing.contentChars, opContentChars);
+    }
+  }
+
+  const updateOffenders: BulletHoardingNodeSignal[] = [];
+  const createdHubOffenders: BulletHoardingNodeSignal[] = [];
+  const createdThickCards: BulletHoardingNodeSignal[] = [];
+
+  for (const [nodeId, agg] of aggregatedByNodeId.entries()) {
+    const node = activeNodeById.get(nodeId);
+    if (!node) {
+      continue;
+    }
+    const isHoardingPayload =
+      agg.keyPointsCount >= BULLET_HOARDING_MIN_KEY_POINTS ||
+      agg.markdownListItemCount >= BULLET_HOARDING_MIN_LIST_ITEMS;
+    if (!isHoardingPayload) {
+      continue;
+    }
+
+    const isHub =
+      node.isRoot ||
+      (postChildCountByParent.get(nodeId) ?? 0) > 0 ||
+      (input.preStepHubNodeIds?.has(nodeId) ?? false);
+    const childNodesCreatedInStep = createdChildrenByParent.get(nodeId) ?? 0;
+    const alias = input.realIdToAlias?.[nodeId];
+    const signal: BulletHoardingNodeSignal = {
+      nodeId,
+      ...(alias !== undefined ? { alias } : {}),
+      title: node.title,
+      op: agg.op,
+      isHub,
+      keyPointsCount: agg.keyPointsCount,
+      markdownListItemCount: agg.markdownListItemCount,
+      contentChars: agg.contentChars,
+      childNodesCreatedInStep,
+    };
+
+    if (agg.op === "update_node") {
+      if (childNodesCreatedInStep === 0 && (isHub || expansionTargetSet.has(nodeId))) {
+        updateOffenders.push(signal);
+      }
+    } else if (isHub) {
+      createdHubOffenders.push(signal);
+    } else if (childNodesCreatedInStep === 0) {
+      createdThickCards.push(signal);
+    }
+  }
+
+  const includeThickCards =
+    createdThickCards.length >= 2 ||
+    (createdThickCards.length === 1 && totalCreatedNoteNodesInStep === 1);
+
+  return [
+    ...updateOffenders,
+    ...createdHubOffenders,
+    ...(includeThickCards ? createdThickCards : []),
+  ];
+}
+
+function isExplicitEnrichOnlyPrompt(prompt?: string): boolean {
+  if (!prompt) {
+    return false;
+  }
+  const clean = sanitizeInline(prompt);
+  if (clean.length === 0) {
+    return false;
+  }
+  return (
+    ENRICH_CONTENT_PATTERN.test(clean) &&
+    !BROAD_EXPAND_PATTERN.test(clean) &&
+    !EXPLICIT_SUBNODE_EXPANSION_PATTERN.test(clean)
+  );
+}
+
+function isSubnodeExpansionPrompt(prompt?: string): boolean {
+  if (!prompt) {
+    return false;
+  }
+  const clean = sanitizeInline(prompt);
+  if (clean.length === 0) {
+    return false;
+  }
+  return EXPLICIT_SUBNODE_EXPANSION_PATTERN.test(clean) && !isExplicitEnrichOnlyPrompt(clean);
+}
+
+/**
+ * Detects intent drift during tree-expansion turns:
+ * 1. `BULLET_HOARDING_DRIFT`: stuffing `>= 3` `keyPoints` or `>= 3` Markdown list items into
+ *    `[HUB]` / parent nodes or batch-created thick cards instead of splitting them into
+ *    `create_node(parentId)` child nodes. NEVER triggers under `enrich_content` or explicit
+ *    polish/detailed-note prompts.
+ * 2. Classic `update_only_no_create` drift: `expand_children` with `createdNodes === 0` and
+ *    `updatedNodes >= 1`.
  */
 export function detectIntentDrift(
   intent: BrainstormIntentKind,
   stepOutcome: HarnessStepOutcome,
+  options: DetectIntentDriftOptions = {},
 ): IntentDriftResult {
+  if (intent === "enrich_content") {
+    return { drifted: false, warning: null };
+  }
+
+  const cleanPrompt = options.userPrompt ? sanitizeInline(options.userPrompt) : "";
+  const isExplicitEnrichOnly = isExplicitEnrichOnlyPrompt(cleanPrompt);
+  const isSubnodeExpand = isSubnodeExpansionPrompt(cleanPrompt);
+  const hasBroadExpandPrompt = cleanPrompt.length > 0 && BROAD_EXPAND_PATTERN.test(cleanPrompt);
+  const hasCreatedHoardingNode =
+    stepOutcome.bulletHoardingNodes?.some((n) => n.op === "create_node") ?? false;
+
+  const shouldCheckBulletHoarding =
+    !isExplicitEnrichOnly &&
+    (intent === "expand_children" ||
+      isSubnodeExpand ||
+      hasBroadExpandPrompt ||
+      hasCreatedHoardingNode);
+
   if (
-    intent === "expand_children" &&
+    shouldCheckBulletHoarding &&
+    stepOutcome.bulletHoardingNodes &&
+    stepOutcome.bulletHoardingNodes.length > 0
+  ) {
+    const offendingList = stepOutcome.bulletHoardingNodes
+      .slice(0, 6)
+      .map((n) => {
+        const cleanTitle = clampWithEllipsis(sanitizeInline(n.title), 20);
+        return n.alias ? `${n.alias}(${cleanTitle})` : cleanTitle;
+      })
+      .join(", ");
+    return {
+      drifted: true,
+      kind: "bullet_hoarding",
+      warning: `DRIFT_WARNING [BULLET_HOARDING_DRIFT]: 检测到节点 [${offendingList}] 内囤积了多条要点或分点列表而未外化拆解；下一步请使用 create_node 并指定 parentId 将这些细节拆为独立子节点，保持父节点纯标题简洁（keyPoints 留空）！`,
+      offendingNodes: stepOutcome.bulletHoardingNodes,
+    };
+  }
+
+  if (
+    (intent === "expand_children" || isSubnodeExpand) &&
     stepOutcome.createdNodes === 0 &&
     stepOutcome.updatedNodes >= 1
   ) {
     return {
       drifted: true,
+      kind: "update_only_no_create",
       warning: `DRIFT_WARNING: 用户要求展开子节点，但本步 created=0 仅 updated=${stepOutcome.updatedNodes}；下一步必须使用 create_node 并指定 parentId 生成新的子节点！`,
     };
   }
@@ -807,6 +1102,28 @@ export function buildStepObservation(input: BuildStepObservationInput): string {
 
   if (input.directive && input.directive.trim().length > 0) {
     lines.push(`next_directive: ${escapePromptControlTags(sanitizeInline(input.directive))}`);
+  } else if (input.intentDrift?.drifted && input.intentDrift.kind === "bullet_hoarding") {
+    const hoardingDesc = (input.intentDrift.offendingNodes ?? [])
+      .slice(0, 6)
+      .map((n) => {
+        const cleanTitle = escapePromptControlTags(clampWithEllipsis(sanitizeInline(n.title), 24));
+        return n.alias ? `${escapePromptControlTags(n.alias)}(${cleanTitle})` : cleanTitle;
+      })
+      .join(", ");
+    const targetDesc =
+      hoardingDesc.length > 0
+        ? hoardingDesc
+        : (input.nextBatchTargets ?? [])
+            .map(
+              (t) =>
+                `${escapePromptControlTags(t.alias)}(${escapePromptControlTags(clampWithEllipsis(sanitizeInline(t.title), 24))})`,
+            )
+            .join(", ");
+    lines.push(
+      targetDesc.length > 0
+        ? `next_directive: 温和纠偏：节点 [${targetDesc}] 内囤积了多条要点或分点列表，请下一步使用 create_node 并指定 parentId 将其外化拆成独立子节点，保持父节点纯标题简洁（keyPoints 留空，branch 边不填 label）。`
+        : "next_directive: 温和纠偏：部分节点内囤积了多条要点或分点列表，请下一步使用 create_node 并指定 parentId 将其外化拆成独立子节点，保持父节点纯标题简洁（keyPoints 留空，branch 边不填 label）。",
+    );
   } else if (input.nextBatchTargets && input.nextBatchTargets.length > 0) {
     const batchDesc = input.nextBatchTargets
       .map(
@@ -816,11 +1133,11 @@ export function buildStepObservation(input: BuildStepObservationInput): string {
       .join(", ");
     if (input.intent === "enrich_content") {
       lines.push(
-        `next_directive: 请优先为本批目标 [${batchDesc}] 使用 update_node 补全 80-180 字结构化正文与要点。`,
+        `next_directive: 请优先为本批叶子目标 [${batchDesc}] 使用 update_node 按需补充精炼、有信息增量的说明正文（定义、机制、示例或边界条件）。`,
       );
     } else {
       lines.push(
-        `next_directive: 请专注展开本批目标 [${batchDesc}]，为每个目标使用 create_node 并指定 parentId 创建 2-3 个包含 keyPoints 与 80-180 字 content 的子节点，并补充必要的 cross_link。`,
+        `next_directive: 请专注展开本批目标 [${batchDesc}]，将可拆解细节直接用 create_node(parentId) 外化为 2-4 个简洁子节点（父节点保持纯标题不堆 keyPoints/长正文，branch 边不填 label，仅关键叶子按需写精炼说明，并按需补充 2-4 字短标签 cross_link）。`,
       );
     }
   }
@@ -956,10 +1273,16 @@ export function decideNextHarnessAction(input: DecideNextHarnessActionInput): Ha
 
   // 1. Intent drift self-healing (at most 1 repair attempt per batch before stall guard settles it)
   if (input.intentDrift.drifted && input.driftRepairCountOnBatch < 1) {
+    const hoardingTargetIds =
+      input.intentDrift.kind === "bullet_hoarding" && input.intentDrift.offendingNodes
+        ? dedupeIds(input.intentDrift.offendingNodes.map((n) => n.nodeId))
+        : [];
     const repairTargets =
-      input.currentBatchTargetIds.length > 0
-        ? [...input.currentBatchTargetIds]
-        : pickNextBatchTargetIds(unresolvedUnion, input.batchSize);
+      hoardingTargetIds.length > 0
+        ? hoardingTargetIds
+        : input.currentBatchTargetIds.length > 0
+          ? [...input.currentBatchTargetIds]
+          : pickNextBatchTargetIds(unresolvedUnion, input.batchSize);
     return {
       action: "repair_step",
       reason: "intent_drift",
@@ -1040,18 +1363,39 @@ function formatAppliedMutationsClause(
     BrainstormAppliedSummary,
     "createdNodes" | "updatedNodes" | "deletedNodes" | "createdEdges" | "deletedEdges"
   >,
+  options?: Pick<
+    BuildHonestFactSummaryOptions,
+    "intent" | "createdCrossLinks" | "enrichedLeafNodes"
+  >,
 ): string {
   const clauses: string[] = [];
+  const crossLinks = options?.createdCrossLinks ?? 0;
+  const crossLinkSuffix = crossLinks > 0 ? `（含 ${crossLinks} 条跨分支关联）` : "";
+
   if (summary.createdNodes > 0 && summary.createdEdges > 0) {
-    clauses.push(`新增 ${summary.createdNodes} 个节点、${summary.createdEdges} 条连线`);
+    clauses.push(
+      `新增 ${summary.createdNodes} 个节点、${summary.createdEdges} 条连线${crossLinkSuffix}`,
+    );
   } else if (summary.createdNodes > 0) {
     clauses.push(`新增 ${summary.createdNodes} 个节点`);
   } else if (summary.createdEdges > 0) {
-    clauses.push(`新增 ${summary.createdEdges} 条连线`);
+    clauses.push(`新增 ${summary.createdEdges} 条连线${crossLinkSuffix}`);
   }
 
   if (summary.updatedNodes > 0) {
-    clauses.push(`更新 ${summary.updatedNodes} 个节点`);
+    const enrichedLeaves = options?.enrichedLeafNodes ?? 0;
+    if (options?.intent === "enrich_content" && enrichedLeaves > 0 && summary.createdNodes === 0) {
+      if (enrichedLeaves === summary.updatedNodes) {
+        clauses.push(`为 ${enrichedLeaves} 个叶子节点补充精炼说明`);
+      } else if (summary.updatedNodes > enrichedLeaves) {
+        const otherUpdated = summary.updatedNodes - enrichedLeaves;
+        clauses.push(`为 ${enrichedLeaves} 个叶子节点补充精炼说明，另更新 ${otherUpdated} 个节点`);
+      } else {
+        clauses.push(`更新 ${summary.updatedNodes} 个节点`);
+      }
+    } else {
+      clauses.push(`更新 ${summary.updatedNodes} 个节点`);
+    }
   }
   if (summary.deletedNodes > 0) {
     clauses.push(`删除 ${summary.deletedNodes} 个节点`);
@@ -1097,7 +1441,7 @@ export function buildHonestTurnFactSummary(
     summary.deletedNodes > 0 ||
     summary.createdEdges > 0 ||
     summary.deletedEdges > 0;
-  const mutationText = formatAppliedMutationsClause(summary);
+  const mutationText = formatAppliedMutationsClause(summary, options);
   const remainingRange = formatRemainingTargetsSummary(summary.remainingTargets);
   const stepsCompleted = summary.stepsCompleted ?? 0;
 
@@ -1175,6 +1519,8 @@ export function buildHonestTurnFactSummary(
     if (remainingRange.length > 0) {
       const pendingVerb = options.intent === "enrich_content" ? "还没补全正文" : "还没展开";
       parts.push(`${remainingRange} ${pendingVerb}`);
+    } else if (options.bulletHoardingUnresolved === true) {
+      parts.push("部分节点内要点较多，建议继续拆为子节点");
     }
     if (summary.skippedOps > 0) {
       parts.push(`${summary.skippedOps} 项操作未生效`);
@@ -1292,12 +1638,21 @@ export function deriveSuggestedNextActions(
       kind: "continue_expand",
       label,
       prompt: isEnrich
-        ? `继续为以下节点补全 80-180 字的结构化 Markdown 正文与要点：${titleList}`
-        : `继续展开以下未展开的模块，每个模块新增 2-3 个包含要点与正文的子节点：${titleList}`,
+        ? `继续为以下叶子节点补充精炼说明（按需阐明定义、机制、示例或边界条件）：${titleList}`
+        : `继续将以下未展开的分支拆解成 2-4 个清晰子节点（父节点保持纯标题不堆要点，仅叶子按需写精炼说明）：${titleList}`,
       primary: true,
       targetNodeIds: remainingTargets.map((t) => t.nodeId),
     });
   }
+
+  const isCleanlySelfHealed =
+    options.status === "completed" &&
+    options.stopReason === "completed" &&
+    remainingTargets.length === 0 &&
+    summary.skippedOps === 0 &&
+    summary.truncated !== true &&
+    summary.createdNodes > 0 &&
+    options.bulletHoardingUnresolved !== true;
 
   const failedSteps = (summary.stepSummaries ?? []).filter(
     (s) =>
@@ -1307,12 +1662,17 @@ export function deriveSuggestedNextActions(
       s.finishReason === "length",
   );
   const hasFailedOrDrifted =
-    options.status === "error" ||
-    summary.truncated === true ||
-    summary.intentDriftDetected === true ||
-    summary.skippedOps > 0 ||
-    failedSteps.length > 0 ||
-    (options.intent === "expand_children" && summary.createdNodes === 0);
+    !isCleanlySelfHealed &&
+    (options.status === "error" ||
+      options.bulletHoardingUnresolved === true ||
+      options.stopReason === "intent_drift" ||
+      options.stopReason === "stalled" ||
+      options.stopReason === "all_skipped" ||
+      summary.truncated === true ||
+      summary.intentDriftDetected === true ||
+      summary.skippedOps > 0 ||
+      failedSteps.length > 0 ||
+      (options.intent === "expand_children" && summary.createdNodes === 0));
 
   if (hasFailedOrDrifted && actions.length < 2) {
     const failedTargetIds = dedupeIds([
@@ -1324,28 +1684,37 @@ export function deriveSuggestedNextActions(
       label: "重试未完成项",
       prompt:
         options.intent === "enrich_content"
-          ? "请重试上一轮未完成或失败的正文补全项，使用 update_node 补充 80-180 字结构化正文与要点。"
-          : "请重试上一轮未完成或被跳过的展开项，使用 create_node 并指定 parentId 生成新的子节点与结构化正文。",
+          ? "请重试上一轮未完成或失败的说明补充项，使用 update_node 为叶子节点补充精炼说明。"
+          : "请重试上一轮未完成或被跳过的展开项，使用 create_node 并指定 parentId 生成清晰子节点，保持父节点纯标题不堆要点。",
       primary: actions.length === 0,
       ...(failedTargetIds.length > 0 ? { targetNodeIds: failedTargetIds } : {}),
     });
   }
 
-  // P2-4: Only suggest "给已展开节点补正文" when this turn actually created nodes (never blindly on
-  // pure Q&A or zero-created-node turns just because historical empty-body nodes exist elsewhere).
+  // v0.8 tree-first workflow: when no remainingTargets are pending, suggest expanding any
+  // genuinely unexpanded L1 branch hubs (`展开 <未细化分支>`).
+  const unexpandedBranches = postSnapshot.moduleCoverage.filter((m) => m.isLeaf);
   if (
     options.status !== "error" &&
     summary.createdNodes > 0 &&
-    postSnapshot.emptyBodyNodeIds.length > 0 &&
+    remainingTargets.length === 0 &&
+    unexpandedBranches.length > 0 &&
     actions.length < 2
   ) {
+    const branchRange = formatTargetRangeLabel(unexpandedBranches.slice(0, 3).map((m) => m.title));
+    const branchTitles = unexpandedBranches
+      .slice(0, 6)
+      .map((m) => sanitizeInline(m.title))
+      .join("、");
     actions.push({
-      kind: "fill_content",
-      label: "给已展开节点补正文",
-      prompt:
-        "请为当前缺少正文的节点补充 80-180 字的结构化 Markdown 正文，阐明核心机制、关键权衡与例子。",
+      kind: "continue_expand",
+      label: clampWithEllipsis(
+        branchRange.length > 0 ? `展开 ${branchRange}` : "展开未细化分支",
+        28,
+      ),
+      prompt: `请将以下未细化分支直接拆解成 2-4 个清晰子节点，父节点保持纯标题不堆要点：${branchTitles}`,
       primary: false,
-      targetNodeIds: postSnapshot.emptyBodyNodeIds.slice(0, 12),
+      targetNodeIds: unexpandedBranches.slice(0, 6).map((m) => m.nodeId),
     });
   }
 
@@ -1366,8 +1735,26 @@ export function deriveSuggestedNextActions(
       kind: "add_cross_links",
       label: "补齐跨分支关系",
       prompt:
-        "请梳理各一级模块与子节点之间的逻辑依赖、对比与制约关系，补充简洁（2-4字）的 cross_link 跨分支连线。",
+        "请梳理各分支与叶子节点之间的真实依赖、约束、对比或触发关系，补充 2-4 字短标签的 cross_link 跨分支连线（父子连线不填标签）。",
       primary: false,
+    });
+  }
+
+  // Only suggest "给叶子补精炼说明" when this turn actually created nodes and real empty-body
+  // [LEAF] note nodes exist (`emptyBodyNodeIds` never pressures [HUB] parents).
+  if (
+    options.status !== "error" &&
+    summary.createdNodes > 0 &&
+    postSnapshot.emptyBodyNodeIds.length > 0 &&
+    actions.length < 2
+  ) {
+    actions.push({
+      kind: "fill_content",
+      label: "给叶子补精炼说明",
+      prompt:
+        "请为当前缺少说明的关键叶子节点按需补充精炼正文（定义、机制、示例或边界条件），保持父节点纯标题不堆要点。",
+      primary: false,
+      targetNodeIds: postSnapshot.emptyBodyNodeIds.slice(0, 12),
     });
   }
 
@@ -1412,7 +1799,15 @@ export function buildStepSummaryRecord(params: {
   } else if (params.intentDrift?.drifted) {
     status = "partial";
     reasonCode = "intent_drift";
-    reasonText = `仅更新了 ${outcome.updatedNodes} 个节点，未新增子节点`;
+    if (params.intentDrift.kind === "bullet_hoarding") {
+      const count = params.intentDrift.offendingNodes?.length ?? 0;
+      reasonText =
+        count > 0
+          ? `检测到 ${count} 个节点囤积要点，待外化为子节点`
+          : "节点内囤积要点，待外化为子节点";
+    } else {
+      reasonText = `仅更新了 ${outcome.updatedNodes} 个节点，未新增子节点`;
+    }
   } else if (outcome.finishReason === "length") {
     status = "partial";
     reasonCode = "truncated";

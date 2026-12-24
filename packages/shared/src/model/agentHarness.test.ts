@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import { serializeWorkspaceGraphForAi } from "../graph/graphSnapshot.js";
 import { createCanvasEdge, createNoteNode } from "../schema/domain.js";
 import {
+  analyzeBulletHoardingInStep,
   buildHonestTurnFactSummary,
   buildStepObservation,
   buildStepSummaryRecord,
@@ -9,6 +10,7 @@ import {
   computeDirectChildCountByNodeId,
   computeMonotonicSupplementMaxChars,
   countEffectiveCompletedSteps,
+  countMarkdownListItems,
   decideNextHarnessAction,
   deriveSuggestedNextActions,
   detectIntentDrift,
@@ -982,5 +984,580 @@ describe("agentHarness — pure multi-step planning, observation, drift self-hea
       userPrompt: "把所有叶子节点都补全",
     });
     expect(leafPlan.flatMap((s) => s.targetNodeIds)).toEqual(snap7Expanded.leafNodeIds);
+  });
+
+  it("[v0.8-M3 D3] detects BULLET_HOARDING_DRIFT on HUB update_node & batch create_node, spares enrich_content, enforces maxSteps=Infinity + stall guard, and derives v0.8 chips", () => {
+    // 1. countMarkdownListItems accurately counts bullets/ordered lists while ignoring decimals & bold text
+    expect(countMarkdownListItems("- 要点一\n- 要点二\n- 要点三")).toBe(3);
+    expect(countMarkdownListItems("1. 第一步\n2. 第二步\n3、第三步\n* 补充项")).toBe(4);
+    expect(countMarkdownListItems("v0.8 版本说明\n**加粗标题**\n普通段落 0.85 数值")).toBe(0);
+
+    // 2. Condition 1: update_node stuffs >= 3 keyPoints or Markdown list items into an existing [HUB] without creating children
+    const wsId = "ws-v08-drift";
+    const root = createNoteNode({
+      id: "n-root",
+      workspaceId: wsId,
+      title: "系统架构",
+      isRoot: true,
+      createdAt: 1_000,
+      updatedAt: 1_000,
+    });
+    const hub = createNoteNode({
+      id: "n-hub",
+      workspaceId: wsId,
+      parentId: root.id,
+      title: "核心引擎",
+      content: "- 子要点 A\n- 子要点 B\n- 子要点 C",
+      aiMeta: {
+        providerId: "p1",
+        model: "m1",
+        status: "completed",
+        timestampLabel: "",
+        keyPoints: ["要点 A", "要点 B", "要点 C"],
+      },
+      createdAt: 1_100,
+      updatedAt: 1_100,
+    });
+    const existingChild = createNoteNode({
+      id: "n-child-old",
+      workspaceId: wsId,
+      parentId: hub.id,
+      title: "既有子节点",
+      createdAt: 1_200,
+      updatedAt: 1_200,
+    });
+    const baseEdges = [
+      createCanvasEdge({
+        id: "e-r-h",
+        workspaceId: wsId,
+        sourceNodeId: root.id,
+        targetNodeId: hub.id,
+        kind: "branch",
+      }),
+      createCanvasEdge({
+        id: "e-h-c",
+        workspaceId: wsId,
+        sourceNodeId: hub.id,
+        targetNodeId: existingChild.id,
+        kind: "branch",
+      }),
+    ];
+
+    const hubHoardingSignals = analyzeBulletHoardingInStep({
+      mutations: [
+        {
+          op: "update_node",
+          nodeId: hub.id,
+          keyPoints: ["要点 A", "要点 B", "要点 C"],
+          content: "- 子要点 A\n- 子要点 B\n- 子要点 C",
+        },
+      ],
+      postStepNodes: [root, hub, existingChild],
+      postStepEdges: baseEdges,
+      preStepHubNodeIds: new Set([root.id, hub.id]),
+      realIdToAlias: { [root.id]: "N1", [hub.id]: "N2", [existingChild.id]: "N3" },
+    });
+    expect(hubHoardingSignals).toHaveLength(1);
+    expect(hubHoardingSignals[0]).toMatchObject({
+      nodeId: hub.id,
+      alias: "N2",
+      op: "update_node",
+      isHub: true,
+      keyPointsCount: 3,
+      markdownListItemCount: 3,
+      childNodesCreatedInStep: 0,
+    });
+
+    const hubDrift = detectIntentDrift("expand_children", {
+      createdNodes: 0,
+      updatedNodes: 1,
+      createdEdges: 0,
+      deletedNodes: 0,
+      skippedOps: 0,
+      finishReason: "stop",
+      bulletHoardingNodes: hubHoardingSignals,
+    });
+    expect(hubDrift.drifted).toBe(true);
+    expect(hubDrift.kind).toBe("bullet_hoarding");
+    expect(hubDrift.warning).toContain("BULLET_HOARDING_DRIFT");
+    expect(hubDrift.warning).toContain("N2(核心引擎)");
+
+    // StepObservation records BULLET_HOARDING_DRIFT warning & gentle repair directive cleanly
+    const obsHoard = buildStepObservation({
+      step: 1,
+      totalPlannedSteps: 2,
+      finishReason: "stop",
+      outcome: {
+        createdNodes: 0,
+        updatedNodes: 1,
+        createdEdges: 0,
+        deletedNodes: 0,
+        skippedOps: 0,
+        finishReason: "stop",
+        bulletHoardingNodes: hubHoardingSignals,
+      },
+      intentDrift: hubDrift,
+      intent: "expand_children",
+    });
+    expect(obsHoard).toContain("BULLET_HOARDING_DRIFT");
+    expect(obsHoard).toContain("N2(核心引擎)");
+    expect(obsHoard).toContain("create_node");
+    expect(obsHoard).not.toContain("80-180");
+
+    // 3. Condition 2: batch create_node creating thick cards with >= 3 keyPoints and 0 children -> BULLET_HOARDING_DRIFT
+    const thickA = createNoteNode({
+      id: "n-thick-a",
+      workspaceId: wsId,
+      parentId: root.id,
+      title: "厚卡模块 A",
+      aiMeta: {
+        providerId: "p1",
+        model: "m1",
+        status: "completed",
+        timestampLabel: "",
+        keyPoints: ["A1", "A2", "A3"],
+      },
+      createdAt: 2_000,
+      updatedAt: 2_000,
+    });
+    const thickB = createNoteNode({
+      id: "n-thick-b",
+      workspaceId: wsId,
+      parentId: root.id,
+      title: "厚卡模块 B",
+      content: "1. B1 机制\n2. B2 约束\n3. B3 例子",
+      createdAt: 2_010,
+      updatedAt: 2_010,
+    });
+    const batchHoardingSignals = analyzeBulletHoardingInStep({
+      mutations: [
+        { op: "create_node", nodeId: thickA.id, parentId: root.id, keyPoints: ["A1", "A2", "A3"] },
+        {
+          op: "create_node",
+          nodeId: thickB.id,
+          parentId: root.id,
+          content: "1. B1 机制\n2. B2 约束\n3. B3 例子",
+        },
+      ],
+      postStepNodes: [root, thickA, thickB],
+      postStepEdges: [
+        createCanvasEdge({
+          id: "ea",
+          workspaceId: wsId,
+          sourceNodeId: root.id,
+          targetNodeId: thickA.id,
+          kind: "branch",
+        }),
+        createCanvasEdge({
+          id: "eb",
+          workspaceId: wsId,
+          sourceNodeId: root.id,
+          targetNodeId: thickB.id,
+          kind: "branch",
+        }),
+      ],
+      realIdToAlias: { [root.id]: "N1", [thickA.id]: "N2", [thickB.id]: "N3" },
+    });
+    expect(batchHoardingSignals).toHaveLength(2);
+    const batchDrift = detectIntentDrift("expand_children", {
+      createdNodes: 2,
+      updatedNodes: 0,
+      createdEdges: 2,
+      deletedNodes: 0,
+      skippedOps: 0,
+      finishReason: "stop",
+      bulletHoardingNodes: batchHoardingSignals,
+    });
+    expect(batchDrift.drifted).toBe(true);
+    expect(batchDrift.kind).toBe("bullet_hoarding");
+
+    // decideNextHarnessAction routes repair_step directly to the offending thick cards!
+    const repairDecision = decideNextHarnessAction({
+      step: 1,
+      intent: "expand_children",
+      outcome: {
+        createdNodes: 2,
+        updatedNodes: 0,
+        createdEdges: 2,
+        deletedNodes: 0,
+        skippedOps: 0,
+        finishReason: "stop",
+        bulletHoardingNodes: batchHoardingSignals,
+      },
+      stepStatus: null,
+      intentDrift: batchDrift,
+      currentBatchTargetIds: [],
+      unresolvedCurrentBatchTargetIds: [],
+      remainingTargetIds: [],
+      consecutiveZeroProgressSteps: 0,
+      driftRepairCountOnBatch: 0,
+      truncationRetryCountOnBatch: 0,
+      aborted: false,
+      fatalError: false,
+    });
+    expect(repairDecision).toEqual({
+      action: "repair_step",
+      reason: "intent_drift",
+      targetNodeIds: ["n-thick-a", "n-thick-b"],
+      nextZeroProgressCount: 1,
+    });
+
+    // Stubborn model repeating hoarding on Step 2 trips stall guard cleanly (maxSteps remains Infinity!)
+    const stubbornDecision = decideNextHarnessAction({
+      step: 2,
+      intent: "expand_children",
+      outcome: {
+        createdNodes: 0,
+        updatedNodes: 2,
+        createdEdges: 0,
+        deletedNodes: 0,
+        skippedOps: 0,
+        finishReason: "stop",
+        bulletHoardingNodes: batchHoardingSignals,
+      },
+      stepStatus: null,
+      intentDrift: batchDrift,
+      currentBatchTargetIds: ["n-thick-a", "n-thick-b"],
+      unresolvedCurrentBatchTargetIds: ["n-thick-a", "n-thick-b"],
+      remainingTargetIds: ["n-thick-a", "n-thick-b"],
+      consecutiveZeroProgressSteps: 1,
+      driftRepairCountOnBatch: 1,
+      truncationRetryCountOnBatch: 0,
+      aborted: false,
+      fatalError: false,
+    });
+    expect(stubbornDecision).toEqual({
+      action: "converge",
+      stopReason: "intent_drift",
+      nextZeroProgressCount: 2,
+    });
+
+    // 4. enrich_content & explicit polish/detailed-note prompts NEVER false-trigger BULLET_HOARDING_DRIFT!
+    expect(
+      detectIntentDrift("enrich_content", {
+        createdNodes: 0,
+        updatedNodes: 2,
+        createdEdges: 0,
+        deletedNodes: 0,
+        skippedOps: 0,
+        finishReason: "stop",
+        bulletHoardingNodes: hubHoardingSignals,
+      }).drifted,
+    ).toBe(false);
+    expect(
+      detectIntentDrift(
+        "fast_path",
+        {
+          createdNodes: 0,
+          updatedNodes: 1,
+          createdEdges: 0,
+          deletedNodes: 0,
+          skippedOps: 0,
+          finishReason: "stop",
+          bulletHoardingNodes: hubHoardingSignals,
+        },
+        { userPrompt: "帮我润色一下这个节点的详细笔记" },
+      ).drifted,
+    ).toBe(false);
+    // Single-node "展开子节点" prompt on fast_path DOES catch BULLET_HOARDING_DRIFT!
+    expect(
+      detectIntentDrift(
+        "fast_path",
+        {
+          createdNodes: 0,
+          updatedNodes: 1,
+          createdEdges: 0,
+          deletedNodes: 0,
+          skippedOps: 0,
+          finishReason: "stop",
+          bulletHoardingNodes: hubHoardingSignals,
+        },
+        { userPrompt: "@核心引擎 请把这个节点拆解成 3–5 个清晰的子节点" },
+      ),
+    ).toMatchObject({ drifted: true, kind: "bullet_hoarding" });
+
+    // 5. v0.8 layered factSummary & next-step chips (展开 <未细化分支>, 补齐跨分支关系, 给叶子补精炼说明)
+    expect(
+      buildHonestTurnFactSummary(
+        {
+          createdNodes: 10,
+          updatedNodes: 0,
+          deletedNodes: 0,
+          createdEdges: 11,
+          deletedEdges: 0,
+          skippedOps: 0,
+          stepsCompleted: 1,
+        },
+        { status: "completed", intent: "expand_children", createdCrossLinks: 2 },
+      ),
+    ).toBe("完成：新增 10 个节点、11 条连线（含 2 条跨分支关联）。");
+    expect(
+      buildHonestTurnFactSummary(
+        {
+          createdNodes: 0,
+          updatedNodes: 3,
+          deletedNodes: 0,
+          createdEdges: 0,
+          deletedEdges: 0,
+          skippedOps: 0,
+          stepsCompleted: 1,
+        },
+        { status: "completed", intent: "enrich_content", enrichedLeafNodes: 3 },
+      ),
+    ).toBe("完成：为 3 个叶子节点补充精炼说明。");
+
+    // Unexpanded branches + empty leaf notes -> suggests `展开 ...` & `给叶子补精炼说明` (<= 2 chips)
+    const snapUnexpanded = makeSevenModuleSnapshot({ emptyBodies: true, withChildren: false });
+    const v08ChipsBranch = deriveSuggestedNextActions(
+      { createdNodes: 7, skippedOps: 0, remainingTargets: [] },
+      snapUnexpanded,
+      { intent: "fast_path" },
+    );
+    expect(v08ChipsBranch).toHaveLength(2);
+    expect(v08ChipsBranch[0]?.label).toBe("展开 01–03");
+    expect(v08ChipsBranch[1]?.label).toBe("给叶子补精炼说明");
+    expect(v08ChipsBranch[1]?.prompt).not.toContain("80-180");
+
+    // All branches expanded, empty leaves exist, 0 cross_links -> suggests `补齐跨分支关系` & `给叶子补精炼说明`
+    const snapExpandedEmptyLeaves = makeSevenModuleSnapshot({
+      emptyBodies: true,
+      withChildren: true,
+    });
+    const v08ChipsExpanded = deriveSuggestedNextActions(
+      { createdNodes: 7, skippedOps: 0, remainingTargets: [] },
+      snapExpandedEmptyLeaves,
+      { crossLinkCount: 0, intent: "expand_children" },
+    );
+    expect(v08ChipsExpanded).toHaveLength(2);
+    expect(v08ChipsExpanded[0]?.label).toBe("补齐跨分支关系");
+    expect(v08ChipsExpanded[1]?.label).toBe("给叶子补精炼说明");
+    // targetNodeIds for fill_content only include leaf children, NEVER [HUB] modules or root!
+    expect(v08ChipsExpanded[1]?.targetNodeIds?.every((id) => id.startsWith("n-ch-"))).toBe(true);
+  });
+
+  it("[v0.8-M3 R2] covers P1-1/P1-2/P1-5/P1-6/P2-3: empty-canvas hoarding, single-node update_only_no_create, 1-target explicit intent, mixed enrich factSummary, and self-healed chips", () => {
+    const wsId = "ws-v08-r2";
+    const snap = makeSevenModuleSnapshot({ emptyBodies: true, withChildren: false });
+
+    // P1-1a: Empty-canvas natural language prompt (no "思维导图/子节点/展开") creating thick cards triggers BULLET_HOARDING_DRIFT
+    const createdThickSignal = [
+      {
+        nodeId: "n-t1",
+        alias: "N2",
+        title: "缓存架构",
+        op: "create_node" as const,
+        isHub: false,
+        keyPointsCount: 4,
+        markdownListItemCount: 0,
+        contentChars: 0,
+        childNodesCreatedInStep: 0,
+      },
+      {
+        nodeId: "n-t2",
+        alias: "N3",
+        title: "淘汰策略",
+        op: "create_node" as const,
+        isHub: false,
+        keyPointsCount: 3,
+        markdownListItemCount: 3,
+        contentChars: 42,
+        childNodesCreatedInStep: 0,
+      },
+    ];
+    expect(
+      detectIntentDrift(
+        "fast_path",
+        {
+          createdNodes: 3,
+          updatedNodes: 0,
+          createdEdges: 2,
+          deletedNodes: 0,
+          skippedOps: 0,
+          finishReason: "stop",
+          bulletHoardingNodes: createdThickSignal,
+        },
+        { userPrompt: "帮我梳理一下分布式缓存的核心设计" },
+      ),
+    ).toMatchObject({ drifted: true, kind: "bullet_hoarding" });
+
+    // P1-1b: Explicit single-node subnode prompt with 0 createdNodes & >= 1 updatedNodes triggers update_only_no_create
+    expect(
+      detectIntentDrift(
+        "fast_path",
+        {
+          createdNodes: 0,
+          updatedNodes: 1,
+          createdEdges: 0,
+          deletedNodes: 0,
+          skippedOps: 0,
+          finishReason: "stop",
+        },
+        { userPrompt: "@淘汰算法 请把这个节点拆解成 3–5 个清晰的子节点" },
+      ),
+    ).toMatchObject({ drifted: true, kind: "update_only_no_create" });
+
+    // P1-1c: Explicit enrich-only prompt still never false-triggers BULLET_HOARDING_DRIFT
+    expect(
+      detectIntentDrift(
+        "fast_path",
+        {
+          createdNodes: 1,
+          updatedNodes: 0,
+          createdEdges: 0,
+          deletedNodes: 0,
+          skippedOps: 0,
+          finishReason: "stop",
+          bulletHoardingNodes: createdThickSignal,
+        },
+        { userPrompt: "帮我润色一下详细笔记" },
+      ).drifted,
+    ).toBe(false);
+
+    // P1-2: Single explicit target (explicitTargetNodeIds.length === 1) does NOT downgrade to fast_path
+    expect(
+      classifyBrainstormIntent(
+        "请将以下未细化分支直接拆解成 2-4 个清晰子节点：01 | 任务契约",
+        snap,
+        {
+          explicitTargetNodeIds: ["n-mod-1"],
+        },
+      ),
+    ).toBe("expand_children");
+    expect(
+      classifyBrainstormIntent("请为该叶子节点补充精炼说明", snap, {
+        explicitTargetNodeIds: ["n-mod-1"],
+      }),
+    ).toBe("enrich_content");
+
+    // P1-5: Mixed enrich_content updates and title-only updates report exact counts without swallowing non-leaf updates
+    expect(
+      buildHonestTurnFactSummary(
+        {
+          createdNodes: 0,
+          updatedNodes: 3,
+          deletedNodes: 0,
+          createdEdges: 0,
+          deletedEdges: 0,
+          skippedOps: 0,
+          stepsCompleted: 1,
+        },
+        { status: "completed", intent: "enrich_content", enrichedLeafNodes: 2 },
+      ),
+    ).toBe("完成：为 2 个叶子节点补充精炼说明，另更新 1 个节点。");
+    expect(
+      buildHonestTurnFactSummary(
+        {
+          createdNodes: 0,
+          updatedNodes: 1,
+          deletedNodes: 0,
+          createdEdges: 0,
+          deletedEdges: 0,
+          skippedOps: 0,
+          stepsCompleted: 1,
+        },
+        { status: "completed", intent: "enrich_content", enrichedLeafNodes: 0 },
+      ),
+    ).toBe("完成：更新 1 个节点。");
+
+    // P1-6: Self-healed BULLET_HOARDING_DRIFT (Step 1 drifted, Step 2 converged cleanly) does NOT suggest "重试未完成项"
+    const healedStepSummaries = [
+      buildStepSummaryRecord({
+        step: 1,
+        goal: "展开 01 任务契约",
+        outcome: {
+          createdNodes: 0,
+          updatedNodes: 1,
+          createdEdges: 0,
+          deletedNodes: 0,
+          skippedOps: 0,
+          finishReason: "stop",
+        },
+        intentDrift: {
+          drifted: true,
+          kind: "bullet_hoarding",
+          warning: "DRIFT_WARNING [BULLET_HOARDING_DRIFT]",
+        },
+      }),
+      buildStepSummaryRecord({
+        step: 2,
+        goal: "展开 01 任务契约",
+        outcome: {
+          createdNodes: 3,
+          updatedNodes: 0,
+          createdEdges: 3,
+          deletedNodes: 0,
+          skippedOps: 0,
+          finishReason: "stop",
+        },
+      }),
+    ];
+    const healedActions = deriveSuggestedNextActions(
+      {
+        createdNodes: 3,
+        skippedOps: 0,
+        truncated: false,
+        intentDriftDetected: true,
+        remainingTargets: [],
+        stepSummaries: healedStepSummaries,
+      },
+      snap,
+      {
+        intent: "expand_children",
+        status: "completed",
+        stopReason: "completed",
+        bulletHoardingUnresolved: false,
+      },
+    );
+    expect(healedActions.some((a) => a.kind === "retry_failed")).toBe(false);
+    expect(healedActions.some((a) => a.label === "重试未完成项")).toBe(false);
+
+    // Unresolved hoarding at turn end STILL suggests "重试未完成项"
+    const unresolvedActions = deriveSuggestedNextActions(
+      {
+        createdNodes: 2,
+        skippedOps: 0,
+        truncated: false,
+        intentDriftDetected: true,
+        remainingTargets: [],
+        stepSummaries: healedStepSummaries,
+      },
+      snap,
+      {
+        intent: "expand_children",
+        status: "completed",
+        stopReason: "intent_drift",
+        bulletHoardingUnresolved: true,
+      },
+    );
+    expect(unresolvedActions[0]).toMatchObject({
+      kind: "retry_failed",
+      label: "重试未完成项",
+      primary: true,
+    });
+
+    // P2-3: buildStepObservation never emits empty `[]` when offendingNodes & nextBatchTargets are empty
+    const obsEmptyTargets = buildStepObservation({
+      step: 1,
+      finishReason: "stop",
+      outcome: {
+        createdNodes: 0,
+        updatedNodes: 1,
+        createdEdges: 0,
+        deletedNodes: 0,
+        skippedOps: 0,
+        finishReason: "stop",
+      },
+      intentDrift: {
+        drifted: true,
+        kind: "bullet_hoarding",
+        warning: "DRIFT_WARNING [BULLET_HOARDING_DRIFT]",
+      },
+      intent: "expand_children",
+    });
+    expect(obsEmptyTargets).not.toContain("[]");
+    expect(obsEmptyTargets).toContain("部分节点内囤积了多条要点或分点列表");
+
+    // Verify wsId clean usage
+    expect(wsId).toBe("ws-v08-r2");
   });
 });

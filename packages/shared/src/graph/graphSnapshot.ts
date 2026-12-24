@@ -216,10 +216,9 @@ function formatOutlineNode(
   const rawTitle = sanitizeInline(node.title) || alias;
 
   if (mode === "ultra_compact") {
-    const tags = [alias, `d${depth}`, `ch:${directChildCount}`];
-    if (isLeaf) {
-      tags.push("LEAF");
-    }
+    const tags = isLeaf
+      ? [alias, `d${depth}`, "LEAF"]
+      : [alias, `d${depth}`, "HUB", `ch:${directChildCount}`];
     const titleRes = truncateWithEllipsis(rawTitle, 18);
     return {
       text: `${indent}- [${tags.join("|")}] ${titleRes.text}`,
@@ -234,11 +233,15 @@ function formatOutlineNode(
   if (node.isRoot) {
     tags.push("root");
   }
-  tags.push(`d${depth}`, `ch:${directChildCount}`);
+  tags.push(`d${depth}`);
   if (isLeaf) {
     tags.push("LEAF");
+    if (bodyChars > 0) {
+      tags.push(`note:${bodyChars}c`);
+    }
+  } else {
+    tags.push("HUB", `ch:${directChildCount}`);
   }
-  tags.push(`body:${bodyChars}c`);
   const tagHeader = `[${tags.join("|")}]`;
 
   if (mode === "compact") {
@@ -516,9 +519,9 @@ function buildDfsOutlineAndCoverage(
     }
     if (entry.isLeaf) {
       leafNodeIds.push(entry.node.id);
-    }
-    if (isNoteLikeKind(entry.node.kind) && entry.bodyChars === 0) {
-      emptyBodyNodeIds.push(entry.node.id);
+      if (isNoteLikeKind(entry.node.kind) && entry.bodyChars === 0) {
+        emptyBodyNodeIds.push(entry.node.id);
+      }
     }
   }
 
@@ -528,8 +531,9 @@ function buildDfsOutlineAndCoverage(
 /**
  * Serializes a workspace canvas graph into a Token-budgeted L1/L2 prompt snapshot using deterministic
  * short aliases (`N1..Nk` sorted by `createdAt ASC, id ASC`), an indented L1 Tree Topology Outline
- * with structural coverage signals (`[N#|root?|d#|ch:#|LEAF?|body:#c]`), L2 Focused Context,
- * compact cross-link / edge topology, and progressive budget tightening.
+ * with `[HUB]` vs `[LEAF]` layered signals (`[N#|root?|d#|HUB|ch:#]` for hubs without `body:0c`
+ * pressure; `[N#|d#|LEAF]` / `[N#|d#|LEAF|note:#c]` for leaves), L2 Focused Context, compact
+ * cross-link / edge topology, and progressive budget tightening.
  *
  * Guarantees:
  * - Strictly `promptText.length <= maxChars` (default `8_500`).
@@ -699,7 +703,7 @@ export function serializeWorkspaceGraphForAi(
   // Stage 0: Full L1 outline (with keyPoints) + Full L2 focus (600c) + Full edges
   // Stage 1: Full L1 outline + Shrank L2 focus (300c @ref / 200c other) + Cross/labeled edges
   // Stage 2: Title-only L1 outline + L2 focus (240c @ref / 160c other) + Cross/labeled edges
-  // Stage 3: Compact L1 outline (preserves [N#|d#|ch:#|LEAF|body:#c]) + Compact L2 + Compact cross/labeled edges
+  // Stage 3: Compact L1 outline (preserves [N#|d#|HUB|ch:#] / [N#|d#|LEAF|note:#c]) + Compact L2 + Compact cross/labeled edges
   // Stage 4a: Ultra-compact L1 outline + Minimal L2 + Compact cross/labeled edges
   const stages = [
     {

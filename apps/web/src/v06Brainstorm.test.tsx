@@ -258,16 +258,16 @@ describe("ADHD-Brainstorm v0.6-M3: Single Right-Panel 对话 | 卡片 Fusion, Br
     fireEvent.change(chatInput, { target: { value: "设计一个个人知识管理系统" } });
     fireEvent.keyDown(chatInput, { key: "Enter" });
 
-    // Wait for Turn 1 completion: canvas creates 8 nodes (3-level tree) + receipt shows 图谱 · 第 1 轮
+    // Wait for Turn 1 completion: canvas creates 10 nodes (v0.8 4-level pure-title tree) + receipt shows 图谱 · 第 1 轮
     const receipt1 = await waitFor(() => {
       const r = panel.querySelector<HTMLElement>("[data-chat-receipt]");
       expect(r?.textContent).toContain("图谱 · 第 1 轮");
-      expect(r?.textContent).toContain("+8 节点");
+      expect(r?.textContent).toContain("+10 节点");
       return r as HTMLElement;
     });
 
     const turn1NodeCount = document.querySelectorAll(".workspace-layer .card[data-node-id]").length;
-    expect(turn1NodeCount).toBe(8);
+    expect(turn1NodeCount).toBe(10);
 
     // Clicking a node name in the receipt pulses it while STAYING in "chat" view!
     const receiptNodeBtn = receipt1.querySelector<HTMLButtonElement>(
