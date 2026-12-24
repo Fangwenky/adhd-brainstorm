@@ -20,7 +20,7 @@
   /* v0.2 layout & geometry tokens */
   --side-l-w: 264px;
   --side-r-w: 296px;
-  --panel-gap: 12px;
+  --panel-gap: 8px;
   --search-w: 208px;
   --search-w-open: 440px;
   --bar-h: 32px;
@@ -43,7 +43,7 @@
   --fs-code-block: calc(13.5px * var(--font-scale));
   --fs-table: calc(14px * var(--font-scale));
   --fs-table-head: calc(13px * var(--font-scale));
-  --reading-w: clamp(420px, 36vw, 560px);
+  --reading-w: clamp(340px, 26vw, 400px);
   --reading-z: 40;
   --selbar-z: 50;
   --dialog-z: 60;
@@ -55,12 +55,16 @@
   --lod-min-px: 9.5;
   --default-ws-zoom-min: 0.92;
 
-  /* v0.4 unified panel, ask AI & glyph tokens (Designer spec §7) */
-  --panel-w: clamp(420px, 36vw, 560px);
+  /* v0.4 / v0.8-M1 unified panel, resize handle & glyph tokens */
+  --panel-w: clamp(340px, 26vw, 400px);
+  --panel-w-min: 320px;
+  --panel-w-max: 560px;
+  --resize-hit: 10px;
+  --gesture-hint-ms: 6000;
   --panel-z: 40;
-  --panel-head-h: 52px;
-  --panel-tabs-h: 36px;
-  --panel-tab-gap: 20px;
+  --panel-head-h: 44px;
+  --panel-tabs-h: 32px;
+  --panel-tab-gap: 16px;
   --panel-tab-indicator: 2px;
   --panel-foot-h: 64px;
   --ask-h: 28px;
@@ -134,13 +138,13 @@
   --topbar-h: 48px;
   --drawer-left-w: min(84vw, 320px);
 
-  /* v0.6-M3 Brainstorm chat, receipts, growth pulse, camera follow & mobile compact tokens */
-  --chat-msg-gap: 16px;
-  --chat-user-max: 84%;
-  --chat-ai-max: 92%;
-  --chat-bubble-radius: 14px 14px 4px 14px;
-  --chat-input-min-h: 48px;
-  --chat-input-max-lines: 8;
+  /* v0.6-M3 / v0.8-M1 Brainstorm chat, receipts, growth pulse, camera follow & mobile compact tokens */
+  --chat-msg-gap: 10px;
+  --chat-user-max: 88%;
+  --chat-ai-max: 94%;
+  --chat-bubble-radius: 12px 12px 4px 12px;
+  --chat-input-min-h: 30px;
+  --chat-input-max-lines: 6;
   --mention-radius: 6px;
   --receipt-radius: 10px;
   --receipt-max-rows: 5;
