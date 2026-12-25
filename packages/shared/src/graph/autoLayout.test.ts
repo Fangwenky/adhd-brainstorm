@@ -9,9 +9,11 @@ import {
   createTimelineTaskNode,
 } from "../schema/domain.js";
 import {
+  AUTO_LAYOUT_BALANCED_COLUMN_GAP_PX,
   AUTO_LAYOUT_COLUMN_GAP_PX,
   AUTO_LAYOUT_GROUP_GAP_PX,
   AUTO_LAYOUT_MIN_GAP_PX,
+  AUTO_LAYOUT_SUBTREE_GAP_PX,
   computeRectAxisGap,
   estimateNodeSize,
   type LayoutRect,
@@ -21,6 +23,7 @@ import {
   placeNewBrainstormNode,
   relaxAfterNodeResize,
   resolveLayoutNodeSize,
+  resolveNodeBranchSide,
 } from "./autoLayout.js";
 
 function makeNode(
@@ -141,7 +144,9 @@ describe("autoLayout — stable-anchor incremental brainstorm layout engine", ()
           edges,
           pinnedNodeIds: pinnedIds,
         });
-        expect(pos.x).toBeGreaterThanOrEqual(root.x + root.width + AUTO_LAYOUT_COLUMN_GAP_PX);
+        const isRight = pos.x >= root.x + root.width + AUTO_LAYOUT_BALANCED_COLUMN_GAP_PX;
+        const isLeft = pos.x + 300 <= root.x - AUTO_LAYOUT_BALANCED_COLUMN_GAP_PX;
+        expect(isRight || isLeft).toBe(true);
         const child = makeNode(`c${i}`, {
           parentId: "root",
           x: pos.x,
@@ -415,7 +420,7 @@ describe("autoLayout — stable-anchor incremental brainstorm layout engine", ()
       // Zero overlap >= 24px across all nodes
       assertAllPairsMinGap(organizedNodes, AUTO_LAYOUT_MIN_GAP_PX);
 
-      // Left-to-right tree column ordering preserved for group 1
+      // Balanced bilateral column ordering preserved for group 1 (g1a has child -> right, g1b -> left)
       const posG1R = organizedNodes.find((n) => n.id === "g1r");
       const posG1A = organizedNodes.find((n) => n.id === "g1a");
       const posG1B = organizedNodes.find((n) => n.id === "g1b");
@@ -424,9 +429,23 @@ describe("autoLayout — stable-anchor incremental brainstorm layout engine", ()
       if (!posG1R || !posG1A || !posG1B || !posG1A1 || !posG2R) {
         throw new Error("Expected organized nodes");
       }
-      expect(posG1A.x).toBe(posG1R.x + posG1R.width + AUTO_LAYOUT_COLUMN_GAP_PX);
-      expect(posG1B.x).toBe(posG1A.x);
-      expect(posG1A1.x).toBe(posG1A.x + posG1A.width + AUTO_LAYOUT_COLUMN_GAP_PX);
+      expect(posG1A.x).toBe(posG1R.x + posG1R.width + AUTO_LAYOUT_BALANCED_COLUMN_GAP_PX);
+      expect(posG1B.x + posG1B.width).toBe(posG1R.x - AUTO_LAYOUT_BALANCED_COLUMN_GAP_PX);
+      expect(posG1A1.x).toBe(posG1A.x + posG1A.width + AUTO_LAYOUT_BALANCED_COLUMN_GAP_PX);
+
+      // Legacy layoutMode: "right" preserves single-sided left-to-right columns
+      const rightOnly = organizeWorkspaceLayout({
+        nodes: originalNodes,
+        edges,
+        layoutMode: "right",
+      });
+      const rightG1R = rightOnly.positions.get("g1r") ?? g1Root;
+      const rightG1A = rightOnly.positions.get("g1a") ?? g1A;
+      const rightG1B = rightOnly.positions.get("g1b") ?? g1B;
+      const rightG1A1 = rightOnly.positions.get("g1a1") ?? g1A1;
+      expect(rightG1A.x).toBe(rightG1R.x + g1Root.width + AUTO_LAYOUT_COLUMN_GAP_PX);
+      expect(rightG1B.x).toBe(rightG1A.x);
+      expect(rightG1A1.x).toBe(rightG1A.x + g1A.width + AUTO_LAYOUT_COLUMN_GAP_PX);
 
       // Inter-group gap >= 96px between group 1 and group 2
       const g1Bottom = Math.max(posG1R.y + 160, posG1A.y + 180, posG1B.y + 180, posG1A1.y + 160);
@@ -684,7 +703,7 @@ describe("autoLayout — stable-anchor incremental brainstorm layout engine", ()
         edges: [selfEdge],
       });
       // First real child should sit directly centered (siblingIndex === 0), not offset by self-loop
-      expect(placed.x).toBe(300 + AUTO_LAYOUT_COLUMN_GAP_PX);
+      expect(placed.x).toBe(300 + AUTO_LAYOUT_BALANCED_COLUMN_GAP_PX);
       expect(placed.y).toBe(0);
 
       // 300-node stress test for findRigidSubtreeAnchor X-filtering
@@ -944,31 +963,45 @@ describe("autoLayout — stable-anchor incremental brainstorm layout engine", ()
       });
       assertAllPairsMinGap(placed24, AUTO_LAYOUT_MIN_GAP_PX);
 
-      // Same-depth columns are strictly left-aligned
-      const l1Xs = new Set(placed24.filter((n) => n.id.startsWith("l1-")).map((n) => n.x));
-      const l2Xs = new Set(placed24.filter((n) => n.id.startsWith("l2-")).map((n) => n.x));
-      const l3Xs = new Set(placed24.filter((n) => n.id.startsWith("l3-")).map((n) => n.x));
-      expect(l1Xs.size).toBe(1);
-      expect(l2Xs.size).toBe(1);
-      expect(l3Xs.size).toBe(1);
-      const l1X = [...l1Xs][0];
-      const l2X = [...l2Xs][0];
-      const l3X = [...l3Xs][0];
+      // Balanced bidirectional layout splits 6 L1 branches symmetrically across left and right columns
       const rootPlaced = placed24[0];
-      expect(l1X).toBeDefined();
-      expect(l2X).toBeDefined();
-      expect(l3X).toBeDefined();
       expect(rootPlaced).toBeDefined();
-      if (l1X !== undefined && l2X !== undefined && l3X !== undefined && rootPlaced) {
-        expect(l1X).toBeGreaterThan(rootPlaced.x);
-        expect(l2X).toBeGreaterThan(l1X);
-        expect(l3X).toBeGreaterThan(l2X);
+      if (rootPlaced) {
+        const rightL1 = placed24.filter((n) => n.id.startsWith("l1-") && n.x > rootPlaced.x);
+        const leftL1 = placed24.filter((n) => n.id.startsWith("l1-") && n.x < rootPlaced.x);
+        expect(rightL1.length).toBe(3);
+        expect(leftL1.length).toBe(3);
+        // Same-depth right columns are strictly left-aligned
+        expect(new Set(rightL1.map((n) => n.x)).size).toBe(1);
+        // Same-depth left columns are strictly right-aligned against parent left edge
+        expect(new Set(leftL1.map((n) => n.x + estimateNodeSize(n).width)).size).toBe(1);
       }
 
-      // Total tree height fits cleanly in one desktop viewport (~850px)
+      // Total balanced contour tree height fits easily in a compact desktop viewport (<< 500px vs ~750px right-only)
       const minY24 = Math.min(...placed24.map((n) => n.y));
       const maxY24 = Math.max(...placed24.map((n) => n.y + estimateNodeSize(n).height));
-      expect(maxY24 - minY24).toBeLessThan(900);
+      expect(maxY24 - minY24).toBeLessThan(500);
+
+      // Right-only mode preserves strictly single-sided aligned columns
+      const org24Right = organizeWorkspaceLayout({
+        nodes: nodes24,
+        edges: edges24,
+        layoutMode: "right",
+      });
+      const placed24Right = nodes24.map((n) => {
+        const p = org24Right.positions.get(n.id);
+        return p ? { ...n, x: p.x, y: p.y } : n;
+      });
+      assertAllPairsMinGap(placed24Right, AUTO_LAYOUT_MIN_GAP_PX);
+      expect(
+        new Set(placed24Right.filter((n) => n.id.startsWith("l1-")).map((n) => n.x)).size,
+      ).toBe(1);
+      expect(
+        new Set(placed24Right.filter((n) => n.id.startsWith("l2-")).map((n) => n.x)).size,
+      ).toBe(1);
+      expect(
+        new Set(placed24Right.filter((n) => n.id.startsWith("l3-")).map((n) => n.x)).size,
+      ).toBe(1);
     });
 
     it("pushes single-level and multi-level cascading siblings downward when a title grows from 1 line to 2 lines", () => {
@@ -1315,6 +1348,7 @@ describe("autoLayout — stable-anchor incremental brainstorm layout engine", ()
         nodes: [sibA, sibB, sibC],
         edges: [makeBranch("e1", "sib-a", "sib-b"), makeBranch("e2", "sib-a", "sib-c")],
         fontScaleFactor: 1.25,
+        layoutMode: "right",
       });
       const posB = organized.positions.get("sib-b");
       const posC = organized.positions.get("sib-c");
@@ -1335,6 +1369,7 @@ describe("autoLayout — stable-anchor incremental brainstorm layout engine", ()
         nodes: [sibA, sibB, sibCRich],
         edges: [makeBranch("e1", "sib-a", "sib-b"), makeBranch("e2", "sib-a", "sib-c")],
         fontScaleFactor: 1.25,
+        layoutMode: "right",
       });
       expect(organizedRich.positions.get("sib-b")).toEqual(posB);
       expect(organizedRich.positions.get("sib-c")).toEqual(posC);
@@ -1363,7 +1398,7 @@ describe("autoLayout — stable-anchor incremental brainstorm layout engine", ()
       const resolvedRoot = resolveLayoutNodeSize(implicitRoot, staleLeafSizes, { isRoot: true });
       expect(resolvedRoot.width).toBe(300);
 
-      // 1. placeNewBrainstormNode with implicit depth-0 root parent -> child placed at x >= 0 + 300 + 60 = 360
+      // 1. placeNewBrainstormNode with implicit depth-0 root parent -> child placed at x >= 0 + 300 + 48 = 348
       const placedChild = placeNewBrainstormNode({
         parentId: implicitRoot.id,
         newNodeKind: "note",
@@ -1372,10 +1407,10 @@ describe("autoLayout — stable-anchor incremental brainstorm layout engine", ()
         nodeSizes: staleLeafSizes,
       });
       expect(placedChild.x).toBeGreaterThanOrEqual(
-        implicitRoot.x + rootRenderedSize.width + AUTO_LAYOUT_COLUMN_GAP_PX,
+        implicitRoot.x + rootRenderedSize.width + AUTO_LAYOUT_BALANCED_COLUMN_GAP_PX,
       );
 
-      // 2. organizeWorkspaceLayout with implicit depth-0 root + 2 children -> column 1 starts at x >= 360
+      // 2. organizeWorkspaceLayout with implicit depth-0 root + 2 children -> right child clears 300px root width & left child clears root left edge
       const child1 = makeNode("c1", {
         x: 200,
         y: 0,
@@ -1403,10 +1438,533 @@ describe("autoLayout — stable-anchor incremental brainstorm layout engine", ()
       expect(pos2).toBeDefined();
       if (pos1 && pos2) {
         expect(pos1.x).toBeGreaterThanOrEqual(
-          implicitRoot.x + rootRenderedSize.width + AUTO_LAYOUT_COLUMN_GAP_PX,
+          implicitRoot.x + rootRenderedSize.width + AUTO_LAYOUT_BALANCED_COLUMN_GAP_PX,
         );
-        expect(pos2.x).toBe(pos1.x);
+        const c2W = estimateNodeSize(child2).width;
+        expect(pos2.x + c2W).toBeLessThanOrEqual(
+          implicitRoot.x - AUTO_LAYOUT_BALANCED_COLUMN_GAP_PX,
+        );
       }
+    });
+  });
+
+  describe("[v1.1 Lane 3] balanced bidirectional Reingold-Tilford contour tree, side-affinity & collapse integration", () => {
+    it("balances 2, 4, 6, and 12 L1 branches symmetrically around root with 0 overlap, and keeps single branch rightward", () => {
+      // Single branch -> always grows right
+      const singleRoot = makeNode("sr", {
+        x: 0,
+        y: 0,
+        height: null,
+        isRoot: true,
+        title: "单支根",
+      });
+      const singleChild = makeNode("sc", {
+        x: 0,
+        y: 0,
+        height: null,
+        parentId: "sr",
+        title: "唯一分支",
+        createdAt: 2,
+      });
+      const singleOrg = organizeWorkspaceLayout({
+        nodes: [singleRoot, singleChild],
+        edges: [makeBranch("se", "sr", "sc")],
+      });
+      const singleChildPos = singleOrg.positions.get("sc");
+      expect(singleChildPos?.x).toBe(
+        estimateNodeSize(singleRoot, { isRoot: true }).width + AUTO_LAYOUT_BALANCED_COLUMN_GAP_PX,
+      );
+
+      for (const branchCount of [2, 4, 6, 12]) {
+        const root = makeNode(`r-${branchCount}`, {
+          x: 0,
+          y: 0,
+          height: null,
+          isRoot: true,
+          title: `主题 ${branchCount}`,
+          createdAt: 1,
+        });
+        const nodes: CanvasNode[] = [root];
+        const edges: CanvasEdge[] = [];
+        let ts = 10;
+        for (let i = 1; i <= branchCount; i += 1) {
+          const bId = `b-${branchCount}-${i}`;
+          nodes.push(
+            makeNode(bId, {
+              x: 0,
+              y: 0,
+              height: null,
+              parentId: root.id,
+              title: `分支 ${i}`,
+              createdAt: ts++,
+            }),
+          );
+          edges.push(makeBranch(`e-r-${bId}`, root.id, bId));
+          const childCount = i % 3 === 0 ? 3 : 1;
+          for (let j = 1; j <= childCount; j += 1) {
+            const cId = `c-${branchCount}-${i}-${j}`;
+            nodes.push(
+              makeNode(cId, {
+                x: 0,
+                y: 0,
+                height: null,
+                parentId: bId,
+                title: `节点 ${i}.${j}`,
+                createdAt: ts++,
+              }),
+            );
+            edges.push(makeBranch(`e-${bId}-${cId}`, bId, cId));
+          }
+        }
+
+        const res = organizeWorkspaceLayout({ nodes, edges });
+        const placed = nodes.map((n) => {
+          const p = res.positions.get(n.id);
+          return p ? { ...n, x: p.x, y: p.y } : n;
+        });
+
+        assertAllPairsMinGap(placed, AUTO_LAYOUT_MIN_GAP_PX);
+
+        const placedRoot = placed[0] as CanvasNode;
+        const l1Placed = placed.filter((n) => n.parentId === root.id);
+        const rightL1 = l1Placed.filter((n) => n.x > placedRoot.x);
+        const leftL1 = l1Placed.filter((n) => n.x < placedRoot.x);
+        expect(rightL1.length).toBeGreaterThanOrEqual(1);
+        expect(leftL1.length).toBeGreaterThanOrEqual(1);
+
+        // Visual vertical span balance across left & right sides (LPT balances visual height, not blind count!)
+        const rightNodes = placed.filter((n) => n.id !== placedRoot.id && n.x > placedRoot.x);
+        const leftNodes = placed.filter((n) => n.id !== placedRoot.id && n.x < placedRoot.x);
+        const rightSpan =
+          Math.max(...rightNodes.map((n) => n.y + estimateNodeSize(n).height)) -
+          Math.min(...rightNodes.map((n) => n.y));
+        const leftSpan =
+          Math.max(...leftNodes.map((n) => n.y + estimateNodeSize(n).height)) -
+          Math.min(...leftNodes.map((n) => n.y));
+        expect(Math.abs(rightSpan - leftSpan)).toBeLessThanOrEqual(140);
+
+        // Verify strict idempotency on second pass
+        const res2 = organizeWorkspaceLayout({ nodes: placed, edges });
+        expect(res2.movedNodeIds).toEqual([]);
+      }
+    });
+
+    it("packs alternating deep and shallow branches via Reingold-Tilford contours to achieve >= 30% height reduction over rectangular right-only stacking", () => {
+      // Build an uneven 6-branch tree: deep branches alternate with single-node shallow branches
+      const root = makeNode("root", {
+        x: 0,
+        y: 0,
+        height: null,
+        isRoot: true,
+        title: "凹凸轮廓压测根节点",
+        createdAt: 1,
+      });
+      const nodes: CanvasNode[] = [root];
+      const edges: CanvasEdge[] = [];
+      let ts = 10;
+
+      for (let i = 1; i <= 6; i += 1) {
+        const l1 = `l1-${i}`;
+        nodes.push(
+          makeNode(l1, {
+            x: 0,
+            y: 0,
+            height: null,
+            parentId: "root",
+            title: `一级分支 ${i}`,
+            createdAt: ts++,
+          }),
+        );
+        edges.push(makeBranch(`e-0-${i}`, "root", l1));
+
+        // Odd branches are deep (4 L2 children, 2 of which have 2 L3 grandchildren); even branches are shallow leaves
+        if (i % 2 === 1) {
+          for (let j = 1; j <= 4; j += 1) {
+            const l2 = `l2-${i}-${j}`;
+            nodes.push(
+              makeNode(l2, {
+                x: 0,
+                y: 0,
+                height: null,
+                parentId: l1,
+                title: `二级 ${i}.${j}`,
+                createdAt: ts++,
+              }),
+            );
+            edges.push(makeBranch(`e-1-${i}-${j}`, l1, l2));
+            if (j <= 2) {
+              for (let k = 1; k <= 2; k += 1) {
+                const l3 = `l3-${i}-${j}-${k}`;
+                nodes.push(
+                  makeNode(l3, {
+                    x: 0,
+                    y: 0,
+                    height: null,
+                    parentId: l2,
+                    title: `三级 ${i}.${j}.${k}`,
+                    createdAt: ts++,
+                  }),
+                );
+                edges.push(makeBranch(`e-2-${i}-${j}-${k}`, l2, l3));
+              }
+            }
+          }
+        }
+      }
+
+      // Compute legacy rectangular right-only height baseline (each deep branch has 6 leaves => ~6*48=288px, 3 deep + 3 shallow)
+      const leafH = 36;
+      const legacyDeepSpan = 6 * leafH + 5 * AUTO_LAYOUT_MIN_GAP_PX;
+      const legacyRectRightHeight = 3 * legacyDeepSpan + 3 * leafH + 5 * AUTO_LAYOUT_SUBTREE_GAP_PX;
+
+      // 1. Right-only contour packing already compresses shallow branches into deep cavities
+      const rightContourRes = organizeWorkspaceLayout({
+        nodes,
+        edges,
+        layoutMode: "right",
+      });
+      const rightPlaced = nodes.map((n) => {
+        const p = rightContourRes.positions.get(n.id);
+        return p ? { ...n, x: p.x, y: p.y } : n;
+      });
+      assertAllPairsMinGap(rightPlaced, AUTO_LAYOUT_MIN_GAP_PX);
+      const rightContourHeight =
+        Math.max(...rightPlaced.map((n) => n.y + estimateNodeSize(n).height)) -
+        Math.min(...rightPlaced.map((n) => n.y));
+      expect(rightContourHeight).toBeLessThan(legacyRectRightHeight);
+
+      // 2. Balanced bidirectional contour tree cuts height by >= 45% (>> 30% target) with 0 overlap!
+      const balancedRes = organizeWorkspaceLayout({ nodes, edges });
+      const balancedPlaced = nodes.map((n) => {
+        const p = balancedRes.positions.get(n.id);
+        return p ? { ...n, x: p.x, y: p.y } : n;
+      });
+      assertAllPairsMinGap(balancedPlaced, AUTO_LAYOUT_MIN_GAP_PX);
+      const balancedHeight =
+        Math.max(...balancedPlaced.map((n) => n.y + estimateNodeSize(n).height)) -
+        Math.min(...balancedPlaced.map((n) => n.y));
+      const heightReductionRatio = 1 - balancedHeight / legacyRectRightHeight;
+      expect(heightReductionRatio).toBeGreaterThanOrEqual(0.4);
+    });
+
+    it("computes per-side independent column widths and right-aligns left branches against parent left edge", () => {
+      const root = makeNode("root", {
+        x: 0,
+        y: 0,
+        width: 180,
+        height: 40,
+        isRoot: true,
+        title: "核心",
+        createdAt: 1,
+      });
+      // Left L1 is a very wide 268px table card; Right L1 is a narrow 140px card
+      const leftWide = createTableNode({
+        id: "left-wide",
+        workspaceId: "ws-1",
+        parentId: "root",
+        title: "左侧超宽多维度方案对比矩阵表",
+        x: -400,
+        y: 0,
+        width: 268,
+        height: 40,
+        createdAt: 2,
+      });
+      const leftGrandchild = makeNode("left-gc", {
+        x: -700,
+        y: 0,
+        width: 150,
+        height: 36,
+        parentId: "left-wide",
+        title: "左孙",
+        createdAt: 3,
+      });
+      const rightNarrow = makeNode("right-narrow", {
+        x: 300,
+        y: 0,
+        width: 140,
+        height: 36,
+        parentId: "root",
+        title: "右窄",
+        createdAt: 4,
+      });
+      const rightGrandchild = makeNode("right-gc", {
+        x: 500,
+        y: 0,
+        width: 150,
+        height: 36,
+        parentId: "right-narrow",
+        title: "右孙",
+        createdAt: 5,
+      });
+
+      const nodeSizes = new Map<string, NodeSizeInput>([
+        ["root", { width: 180, height: 40 }],
+        ["left-wide", { width: 268, height: 40 }],
+        ["left-gc", { width: 150, height: 36 }],
+        ["right-narrow", { width: 140, height: 36 }],
+        ["right-gc", { width: 150, height: 36 }],
+      ]);
+
+      const nodes = [root, leftWide, leftGrandchild, rightNarrow, rightGrandchild];
+      const edges = [
+        makeBranch("e1", "root", "left-wide"),
+        makeBranch("e2", "left-wide", "left-gc"),
+        makeBranch("e3", "root", "right-narrow"),
+        makeBranch("e4", "right-narrow", "right-gc"),
+      ];
+
+      const res = organizeWorkspaceLayout({ nodes, edges, nodeSizes });
+      const placed = nodes.map((n) => {
+        const p = res.positions.get(n.id);
+        return p ? { ...n, x: p.x, y: p.y } : n;
+      });
+      assertAllPairsMinGap(placed, AUTO_LAYOUT_MIN_GAP_PX, nodeSizes);
+
+      const pRoot = placed.find((n) => n.id === "root") as CanvasNode;
+      const pLeft = placed.find((n) => n.id === "left-wide") as CanvasNode;
+      const pLeftGc = placed.find((n) => n.id === "left-gc") as CanvasNode;
+      const pRight = placed.find((n) => n.id === "right-narrow") as CanvasNode;
+      const pRightGc = placed.find((n) => n.id === "right-gc") as CanvasNode;
+
+      // Left branch right-aligned to root left edge - columnGap; left grandchild right-aligned to leftWide left edge - columnGap
+      expect(pLeft.x + 268).toBe(pRoot.x - AUTO_LAYOUT_BALANCED_COLUMN_GAP_PX);
+      expect(pLeftGc.x + 150).toBe(pLeft.x - AUTO_LAYOUT_BALANCED_COLUMN_GAP_PX);
+
+      // Right branch uses its OWN column width (140px), NOT polluted by leftWide's 268px!
+      expect(pRight.x).toBe(pRoot.x + 180 + AUTO_LAYOUT_BALANCED_COLUMN_GAP_PX);
+      expect(pRightGc.x).toBe(pRight.x + 140 + AUTO_LAYOUT_BALANCED_COLUMN_GAP_PX);
+    });
+
+    it("locks existing branch sides across incremental additions (zero side-flip) unless forceRebalance is true", () => {
+      const root = makeNode("root", {
+        x: 0,
+        y: 0,
+        width: 180,
+        height: 40,
+        isRoot: true,
+        createdAt: 1,
+      });
+      // Existing branches already placed on right (bR) and left (bL)
+      const bR = makeNode("bR", {
+        x: 228,
+        y: 0,
+        width: 160,
+        height: 36,
+        parentId: "root",
+        createdAt: 2,
+      });
+      const bL = makeNode("bL", {
+        x: -208,
+        y: 0,
+        width: 160,
+        height: 36,
+        parentId: "root",
+        createdAt: 3,
+      });
+      // Grow 4 new children under bL (making bL much heavier than bR!)
+      const bLChildren = Array.from({ length: 4 }, (_, i) =>
+        makeNode(`bL-c${i + 1}`, {
+          x: -416,
+          y: i * 48,
+          width: 160,
+          height: 36,
+          parentId: "bL",
+          createdAt: 10 + i,
+        }),
+      );
+      // Plus a brand-new unassigned L1 branch stacked near root
+      const bNew = makeNode("bNew", {
+        x: 10,
+        y: 10,
+        width: 160,
+        height: 36,
+        parentId: "root",
+        createdAt: 20,
+      });
+
+      const nodes = [root, bR, bL, ...bLChildren, bNew];
+      const edges = [
+        makeBranch("e-r", "root", "bR"),
+        makeBranch("e-l", "root", "bL"),
+        makeBranch("e-new", "root", "bNew"),
+        ...bLChildren.map((c, i) => makeBranch(`e-lc-${i}`, "bL", c.id)),
+      ];
+
+      // Default preserveExistingSides=true: bL stays LEFT, bR stays RIGHT, bNew goes to lighter RIGHT!
+      const preserved = organizeWorkspaceLayout({ nodes, edges });
+      const placedPreserved = nodes.map((n) => {
+        const p = preserved.positions.get(n.id);
+        return p ? { ...n, x: p.x, y: p.y } : n;
+      });
+      assertAllPairsMinGap(placedPreserved, AUTO_LAYOUT_MIN_GAP_PX);
+      const pRoot = placedPreserved.find((n) => n.id === "root") as CanvasNode;
+      expect((placedPreserved.find((n) => n.id === "bL") as CanvasNode).x).toBeLessThan(pRoot.x);
+      expect((placedPreserved.find((n) => n.id === "bR") as CanvasNode).x).toBeGreaterThan(pRoot.x);
+      expect((placedPreserved.find((n) => n.id === "bNew") as CanvasNode).x).toBeGreaterThan(
+        pRoot.x,
+      );
+
+      // forceRebalance=true ignores existing sides and rebalances purely by weight (heavy bL -> right, lighter bR + bNew -> left)
+      const rebalanced = organizeWorkspaceLayout({ nodes, edges, forceRebalance: true });
+      const placedRebal = nodes.map((n) => {
+        const p = rebalanced.positions.get(n.id);
+        return p ? { ...n, x: p.x, y: p.y } : n;
+      });
+      assertAllPairsMinGap(placedRebal, AUTO_LAYOUT_MIN_GAP_PX);
+      const rRoot = placedRebal.find((n) => n.id === "root") as CanvasNode;
+      expect((placedRebal.find((n) => n.id === "bL") as CanvasNode).x).toBeGreaterThan(rRoot.x);
+      expect((placedRebal.find((n) => n.id === "bR") as CanvasNode).x).toBeLessThan(rRoot.x);
+    });
+
+    it("excludes hiddenNodeIds from layout, leaves hidden coordinates untouched, and tightens visible siblings", () => {
+      const root = makeNode("root", {
+        x: 0,
+        y: 0,
+        width: 180,
+        height: 40,
+        isRoot: true,
+        createdAt: 1,
+      });
+      const b1 = makeNode("b1", {
+        x: 228,
+        y: 0,
+        width: 160,
+        height: 36,
+        parentId: "root",
+        createdAt: 2,
+      });
+      const b1c1 = makeNode("b1-c1", {
+        x: 436,
+        y: -100,
+        width: 160,
+        height: 36,
+        parentId: "b1",
+        createdAt: 3,
+      });
+      const b1c2 = makeNode("b1-c2", {
+        x: 436,
+        y: 0,
+        width: 160,
+        height: 36,
+        parentId: "b1",
+        createdAt: 4,
+      });
+      const b1c3 = makeNode("b1-c3", {
+        x: 436,
+        y: 100,
+        width: 160,
+        height: 36,
+        parentId: "b1",
+        createdAt: 5,
+      });
+      const b2 = makeNode("b2", {
+        x: 228,
+        y: 200,
+        width: 160,
+        height: 36,
+        parentId: "root",
+        createdAt: 6,
+      });
+
+      const nodes = [root, b1, b1c1, b1c2, b1c3, b2];
+      const edges = [
+        makeBranch("e1", "root", "b1"),
+        makeBranch("e2", "b1", "b1-c1"),
+        makeBranch("e3", "b1", "b1-c2"),
+        makeBranch("e4", "b1", "b1-c3"),
+        makeBranch("e5", "root", "b2"),
+      ];
+
+      // Expanded (layoutMode: "right" so b1 and b2 share the right column)
+      const expanded = organizeWorkspaceLayout({ nodes, edges, layoutMode: "right" });
+      const expB1 = expanded.positions.get("b1") ?? b1;
+      const expB2 = expanded.positions.get("b2") ?? b2;
+      const expandedGap = expB2.y - (expB1.y + 36);
+
+      // Collapsed: hide b1's 3 children -> b2 tightens right up to siblingGap below b1, and hidden children are untouched!
+      const hidden = new Set(["b1-c1", "b1-c2", "b1-c3"]);
+      const collapsed = organizeWorkspaceLayout({
+        nodes,
+        edges,
+        layoutMode: "right",
+        hiddenNodeIds: hidden,
+      });
+      expect(collapsed.positions.has("b1-c1")).toBe(false);
+      expect(collapsed.positions.has("b1-c2")).toBe(false);
+      expect(collapsed.positions.has("b1-c3")).toBe(false);
+      const colB1 = collapsed.positions.get("b1") ?? b1;
+      const colB2 = collapsed.positions.get("b2") ?? b2;
+      const collapsedGap = colB2.y - (colB1.y + 36);
+      expect(collapsedGap).toBe(AUTO_LAYOUT_MIN_GAP_PX);
+      expect(collapsedGap).toBeLessThan(expandedGap);
+    });
+
+    it("resolves node branch sides accurately via resolveNodeBranchSide and grows new children leftward on left subtrees", () => {
+      const root = makeNode("root", {
+        x: 0,
+        y: 0,
+        width: 180,
+        height: 40,
+        isRoot: true,
+        createdAt: 1,
+      });
+      const leftBranch = makeNode("left-1", {
+        x: -208,
+        y: 0,
+        width: 160,
+        height: 36,
+        parentId: "root",
+        createdAt: 2,
+      });
+      const leftLeaf = makeNode("left-1-1", {
+        x: -416,
+        y: 0,
+        width: 160,
+        height: 36,
+        parentId: "left-1",
+        createdAt: 3,
+      });
+      const rightBranch = makeNode("right-1", {
+        x: 228,
+        y: 0,
+        width: 160,
+        height: 36,
+        parentId: "root",
+        createdAt: 4,
+      });
+
+      const nodes = [root, leftBranch, leftLeaf, rightBranch];
+      const edges = [
+        makeBranch("e1", "root", "left-1"),
+        makeBranch("e2", "left-1", "left-1-1"),
+        makeBranch("e3", "root", "right-1"),
+      ];
+
+      const sides = resolveNodeBranchSide(nodes, edges);
+      expect(sides.get("root")).toBe("right");
+      expect(sides.get("left-1")).toBe("left");
+      expect(sides.get("left-1-1")).toBe("left");
+      expect(sides.get("right-1")).toBe("right");
+
+      // Adding a child to leftLeaf MUST grow LEFT (not right!)
+      const newLeftChildPos = placeNewBrainstormNode({
+        parentId: "left-1-1",
+        newNodeSize: { width: 150, height: 36 },
+        nodes,
+        edges,
+      });
+      expect(newLeftChildPos.x).toBe(leftLeaf.x - AUTO_LAYOUT_BALANCED_COLUMN_GAP_PX - 150);
+
+      // Adding a child to rightBranch MUST grow RIGHT
+      const newRightChildPos = placeNewBrainstormNode({
+        parentId: "right-1",
+        newNodeSize: { width: 150, height: 36 },
+        nodes,
+        edges,
+      });
+      expect(newRightChildPos.x).toBe(
+        rightBranch.x + rightBranch.width + AUTO_LAYOUT_BALANCED_COLUMN_GAP_PX,
+      );
     });
   });
 });

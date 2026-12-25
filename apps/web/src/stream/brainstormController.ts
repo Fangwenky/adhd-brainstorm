@@ -151,6 +151,8 @@ export interface BrainstormTurnResult {
   readonly summary: BrainstormAppliedSummary;
   readonly finishReason?: "stop" | "length" | "aborted";
   readonly undoEntry: BrainstormTurnUndoEntry | null;
+  readonly layoutMovedPositions?: ReadonlyMap<string, LayoutPoint>;
+  readonly layoutPreviousPositions?: ReadonlyMap<string, LayoutPoint>;
   readonly errorCode?: StreamErrorCode;
   readonly errorMessage?: string;
 }
@@ -2243,6 +2245,8 @@ export class BrainstormController {
             nodeSizes,
             pinnedNodeIds: effectivePinned,
             respectPinned: true,
+            layoutMode: "balanced",
+            preserveExistingSides: true,
             scope: req?.scope ?? op.scope ?? "workspace",
             ...(req?.rootNodeId !== undefined ? { rootNodeId: req.rootNodeId } : {}),
             ...(fontScaleFactor !== undefined ? { fontScaleFactor } : {}),
@@ -3146,6 +3150,140 @@ export class BrainstormController {
       // P0-2: Sync live graph right before terminal finalize() so any post-step user edit/blur is captured!
       syncCurrentStateFromLiveGraph();
 
+      // v1.1 Lane 3: End-of-turn lightweight balanced bidirectional contour tidy when >= 2 active nodes
+      // were created in this completed, un-aborted turn. Anchors pre-existing / pinned / busy / externally-modified
+      // nodes so existing branches never flip sides or drift, and folds all coordinate updates into the
+      // SINGLE atomic BrainstormTurnUndoEntry for one-step ⌘Z reversal.
+      let turnAutoLayoutMovedPositions: ReadonlyMap<string, LayoutPoint> | undefined;
+      let turnAutoLayoutPreviousPositions: ReadonlyMap<string, LayoutPoint> | undefined;
+      const activeCreatedInTurnCount = currentState.nodes.reduce(
+        (count, node) =>
+          node.deletedAt === null && createdInThisTurn.has(node.id) ? count + 1 : count,
+        0,
+      );
+      if (
+        terminalStatus === "completed" &&
+        !active.discarded &&
+        !controller.signal.aborted &&
+        activeCreatedInTurnCount >= 2 &&
+        appliedOps[appliedOps.length - 1]?.op !== "organize_layout"
+      ) {
+        refreshLiveBusyIds();
+        const autoPinned = new Set<string>(this.getPinnedNodeIds?.(targetWorkspaceId) ?? []);
+        for (const busyId of liveBusyIds) {
+          autoPinned.add(busyId);
+        }
+        for (const extId of externallyModifiedNodeIds) {
+          autoPinned.add(extId);
+        }
+        for (const node of currentState.nodes) {
+          if (
+            node.deletedAt === null &&
+            initialNodeUpdatedAt.has(node.id) &&
+            !createdInThisTurn.has(node.id)
+          ) {
+            autoPinned.add(node.id);
+          }
+        }
+
+        const autoParentIds = new Set<string>();
+        const autoChildIds = new Set<string>();
+        for (const node of currentState.nodes) {
+          if (node.deletedAt !== null) continue;
+          if (node.parentId !== null && node.parentId !== node.id) {
+            autoParentIds.add(node.parentId);
+            autoChildIds.add(node.id);
+          }
+        }
+        for (const edge of currentState.edges) {
+          if (
+            edge.deletedAt === null &&
+            edge.kind === "branch" &&
+            edge.sourceNodeId !== edge.targetNodeId
+          ) {
+            autoParentIds.add(edge.sourceNodeId);
+            autoChildIds.add(edge.targetNodeId);
+          }
+        }
+
+        const autoFontScaleFactor = this.getFontScaleFactor?.();
+        const autoEstimateOpts =
+          autoFontScaleFactor !== undefined ? { fontScaleFactor: autoFontScaleFactor } : undefined;
+        const rawAutoSizes = this.getNodeSizes?.(targetWorkspaceId);
+        const mergedAutoSizes = new Map<string, NodeSizeInput>(rawAutoSizes ?? []);
+        for (const node of currentState.nodes) {
+          if (node.deletedAt !== null) continue;
+          const promotedRoot =
+            node.isRoot ||
+            (node.parentId === null && autoParentIds.has(node.id) && !autoChildIds.has(node.id));
+          if (createdInThisTurn.has(node.id) || updatedInThisTurn.has(node.id) || promotedRoot) {
+            const existingSize = mergedAutoSizes.get(node.id);
+            const baseHeight =
+              existingSize?.height ??
+              (node.height !== null && Number.isFinite(node.height) && node.height > 0
+                ? node.height
+                : 0);
+            const estimated = estimateNodeSize(node, {
+              ...autoEstimateOpts,
+              ...(promotedRoot ? { isRoot: true } : {}),
+            });
+            mergedAutoSizes.set(node.id, {
+              width: existingSize ? Math.max(existingSize.width, estimated.width) : estimated.width,
+              height: Math.max(baseHeight, estimated.height),
+            });
+          }
+        }
+
+        const autoDelta = organizeWorkspaceLayout({
+          nodes: currentState.nodes,
+          edges: currentState.edges,
+          nodeSizes: mergedAutoSizes,
+          pinnedNodeIds: autoPinned,
+          respectPinned: true,
+          scope: "workspace",
+          layoutMode: "balanced",
+          preserveExistingSides: true,
+          ...(autoFontScaleFactor !== undefined ? { fontScaleFactor: autoFontScaleFactor } : {}),
+        });
+
+        if (autoDelta.movedNodeIds.length > 0) {
+          const moveTs = this.now();
+          const organizedNodes = currentState.nodes.map((node) => {
+            const targetPos = autoDelta.positions.get(node.id);
+            if (!targetPos) {
+              return node;
+            }
+            if (!createdInThisTurn.has(node.id) && !layoutPreMoveNodes.has(node.id)) {
+              layoutPreMoveNodes.set(node.id, cloneNode(node));
+            }
+            layoutTouchedNodeIds.add(node.id);
+            active.protectedIds.add(node.id);
+            const movedNode: CanvasNode = {
+              ...node,
+              x: targetPos.x,
+              y: targetPos.y,
+              updatedAt: nextMonotonicTimestamp(moveTs, node.updatedAt),
+            };
+            aiWrittenNodeUpdatedAt.set(node.id, movedNode.updatedAt);
+            aiWrittenNodeSnapshots.set(node.id, cloneNode(movedNode));
+            return movedNode;
+          });
+          currentState = {
+            workspaceId: targetWorkspaceId,
+            nodes: organizedNodes,
+            edges: currentState.edges,
+          };
+          turnAutoLayoutMovedPositions = autoDelta.positions;
+          turnAutoLayoutPreviousPositions = autoDelta.previousPositions;
+          if (!active.discarded) {
+            this.applyWorkspaceGraph(targetWorkspaceId, {
+              nodes: currentState.nodes,
+              edges: currentState.edges,
+            });
+          }
+        }
+      }
+
       // Finalize turn state & merge layout-moved pre-existing nodes into the SINGLE atomic BrainstormTurnUndoEntry.
       const finalized = executor.finalize(currentState);
       const finalNodeById = new Map(currentState.nodes.map((n) => [n.id, n]));
@@ -3568,6 +3706,12 @@ export class BrainstormController {
         summary: finalSummary,
         ...(finishReason !== undefined ? { finishReason } : {}),
         undoEntry: persistedUndoEntry,
+        ...(turnAutoLayoutMovedPositions !== undefined
+          ? { layoutMovedPositions: turnAutoLayoutMovedPositions }
+          : {}),
+        ...(turnAutoLayoutPreviousPositions !== undefined
+          ? { layoutPreviousPositions: turnAutoLayoutPreviousPositions }
+          : {}),
         ...(errorCode !== undefined ? { errorCode } : {}),
         ...(errorMessage !== undefined ? { errorMessage } : {}),
       };

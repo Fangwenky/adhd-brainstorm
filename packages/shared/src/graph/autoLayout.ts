@@ -9,17 +9,20 @@ import {
 } from "../schema/domain.js";
 import { deriveWorkspaceGroups } from "./groups.js";
 
-/** Default horizontal column gap (px) between parent and child columns (v0.8 pure-title tree). */
-export const AUTO_LAYOUT_COLUMN_GAP_PX = 60;
+/** Default horizontal column gap (px) between parent and child columns (v0.8 right-tree compatibility). */
+export const AUTO_LAYOUT_COLUMN_GAP_PX = 56;
+
+/** Compact horizontal column gap (px) for balanced bidirectional contour tree layout. */
+export const AUTO_LAYOUT_BALANCED_COLUMN_GAP_PX = 48;
 
 /** Default minimum clearance (px) enforced between sibling cards on both axes. */
 export const AUTO_LAYOUT_MIN_GAP_PX = 12;
 
 /** Default vertical gap (px) separating adjacent sibling subtrees in a tree column. */
-export const AUTO_LAYOUT_SUBTREE_GAP_PX = 18;
+export const AUTO_LAYOUT_SUBTREE_GAP_PX = 16;
 
 /** Default vertical gap (px) separating distinct workspace groups. */
-export const AUTO_LAYOUT_GROUP_GAP_PX = 24;
+export const AUTO_LAYOUT_GROUP_GAP_PX = 28;
 
 /** Maximum iterations for bounded local 2-hop collision relaxation. */
 export const AUTO_LAYOUT_DEFAULT_RELAX_ITERATIONS = 8;
@@ -86,6 +89,10 @@ export interface LayoutRect {
   readonly height: number;
 }
 
+export type AutoLayoutMode = "balanced" | "right";
+export type AutoLayoutDirection = "bidirectional" | "right";
+export type NodeBranchSide = "left" | "right";
+
 export interface PlaceNewBrainstormNodeOptions {
   readonly parentId: string | null;
   readonly newNodeKind?: CanvasNodeKind;
@@ -94,6 +101,9 @@ export interface PlaceNewBrainstormNodeOptions {
   readonly edges: readonly CanvasEdge[];
   readonly nodeSizes?: ReadonlyMap<string, NodeSizeInput>;
   readonly pinnedNodeIds?: ReadonlySet<string>;
+  readonly hiddenNodeIds?: ReadonlySet<string>;
+  readonly layoutMode?: AutoLayoutMode;
+  readonly layoutDirection?: AutoLayoutDirection;
   readonly viewportAnchor?: Readonly<LayoutPoint> | null;
   readonly columnGap?: number;
   readonly minGap?: number;
@@ -132,6 +142,24 @@ export interface OrganizeWorkspaceLayoutOptions {
   readonly respectPinned?: boolean;
   readonly scope?: "workspace" | "group";
   readonly rootNodeId?: string;
+  /**
+   * Layout mode:
+   * - `"balanced"` (default): bilateral contour tree centered on root when L1 branches >= 2;
+   *   single branch grows right.
+   * - `"right"`: legacy single-sided rightward contour tree.
+   */
+  readonly layoutMode?: AutoLayoutMode;
+  /** Alias for `layoutMode` (`"bidirectional"` === `"balanced"`, `"right"` === `"right"`). */
+  readonly layoutDirection?: AutoLayoutDirection;
+  /**
+   * When true (default), locks L1 branches that already reside clearly left/right of root to
+   * their current side so multi-turn incremental edits never flip branches across the root.
+   */
+  readonly preserveExistingSides?: boolean;
+  /** When true, ignores existing L1 branch sides and globally rebalances unpinned branches. */
+  readonly forceRebalance?: boolean;
+  /** Optional hidden node IDs (e.g. collapsed subtrees) excluded from layout & left untouched. */
+  readonly hiddenNodeIds?: ReadonlySet<string>;
   readonly columnGap?: number;
   readonly siblingGap?: number;
   readonly groupGap?: number;
@@ -630,6 +658,7 @@ function findBidirectionalCollisionFreePosition(
     readonly maxVerticalTravel: number;
     readonly preferDirection: 1 | -1;
     readonly allowUpward?: boolean;
+    readonly horizontalDirection?: 1 | -1;
   },
 ): LayoutPoint {
   const startX = Math.round(finiteOr(anchor.x, 0));
@@ -638,11 +667,12 @@ function findBidirectionalCollisionFreePosition(
   const columnGap = Math.max(minGap, options.columnGap);
   const maxTravel = Math.max(size.height + minGap, options.maxVerticalTravel);
   const allowUpward = options.allowUpward ?? true;
+  const horizontalDir: 1 | -1 = options.horizontalDirection ?? 1;
   const colStep = Math.ceil(size.width + columnGap);
   const maxCols = Math.max(16, obstacles.length + 2);
 
   for (let col = 0; col < maxCols; col += 1) {
-    const colX = startX + col * colStep;
+    const colX = startX + col * horizontalDir * colStep;
     const downY = findColumnFreeDown(colX, startY, size, obstacles, minGap, maxTravel);
     const upY = allowUpward
       ? findColumnFreeUp(colX, startY, size, obstacles, minGap, maxTravel)
@@ -667,6 +697,19 @@ function findBidirectionalCollisionFreePosition(
     }
   }
 
+  if (horizontalDir < 0) {
+    let minLeft = startX;
+    for (const obs of obstacles) {
+      if (obs.x < minLeft) {
+        minLeft = obs.x;
+      }
+    }
+    return {
+      x: Math.floor(Math.min(startX, minLeft - columnGap - size.width)),
+      y: startY,
+    };
+  }
+
   let maxRight = startX;
   for (const obs of obstacles) {
     const right = obs.x + obs.width;
@@ -680,15 +723,156 @@ function findBidirectionalCollisionFreePosition(
   };
 }
 
+function resolveEffectiveLayoutMode(
+  layoutMode?: AutoLayoutMode,
+  layoutDirection?: AutoLayoutDirection,
+): AutoLayoutMode {
+  if (layoutMode === "right" || layoutMode === "balanced") {
+    return layoutMode;
+  }
+  return layoutDirection === "right" ? "right" : "balanced";
+}
+
+function buildActiveParentMap(
+  nodes: readonly CanvasNode[],
+  edges: readonly CanvasEdge[],
+  hiddenNodeIds?: ReadonlySet<string>,
+): {
+  readonly activeById: ReadonlyMap<string, CanvasNode>;
+  readonly parentById: ReadonlyMap<string, string>;
+} {
+  const activeById = new Map<string, CanvasNode>();
+  for (const node of nodes) {
+    if (node.deletedAt !== null || hiddenNodeIds?.has(node.id)) {
+      continue;
+    }
+    activeById.set(node.id, node);
+  }
+  const parentById = new Map<string, string>();
+  for (const edge of edges) {
+    if (
+      edge.deletedAt !== null ||
+      edge.kind !== "branch" ||
+      edge.sourceNodeId === edge.targetNodeId ||
+      !activeById.has(edge.sourceNodeId) ||
+      !activeById.has(edge.targetNodeId)
+    ) {
+      continue;
+    }
+    if (!parentById.has(edge.targetNodeId)) {
+      parentById.set(edge.targetNodeId, edge.sourceNodeId);
+    }
+  }
+  for (const node of activeById.values()) {
+    if (
+      node.parentId !== null &&
+      node.parentId !== node.id &&
+      activeById.has(node.parentId) &&
+      !parentById.has(node.id)
+    ) {
+      parentById.set(node.id, node.parentId);
+    }
+  }
+  return { activeById, parentById };
+}
+
+/**
+ * Resolves whether each active node belongs to the `"left"` or `"right"` side of its tree root,
+ * enabling UI controls (such as collapse/expand toggles) and incremental child placement to
+ * attach on the outward growth edge away from the parent.
+ */
+export function resolveNodeBranchSide(
+  nodes: readonly CanvasNode[],
+  edges: readonly CanvasEdge[],
+  nodeSizes?: ReadonlyMap<string, NodeSizeInput>,
+  fontScaleFactor?: number,
+): ReadonlyMap<string, NodeBranchSide> {
+  const { activeById, parentById } = buildActiveParentMap(nodes, edges);
+  const sideById = new Map<string, NodeBranchSide>();
+  const sizeOpts = fontScaleFactor !== undefined ? { fontScaleFactor } : undefined;
+  const centerXCache = new Map<string, number>();
+
+  const getCenterX = (node: CanvasNode, isRoot: boolean): number => {
+    const cacheKey = `${node.id}:${isRoot ? 1 : 0}`;
+    const cached = centerXCache.get(cacheKey);
+    if (cached !== undefined) {
+      return cached;
+    }
+    const size = resolveLayoutNodeSize(
+      node,
+      nodeSizes,
+      isRoot ? { ...sizeOpts, isRoot: true } : sizeOpts,
+    );
+    const cx = finiteOr(node.x, 0) + size.width / 2;
+    centerXCache.set(cacheKey, cx);
+    return cx;
+  };
+
+  for (const node of activeById.values()) {
+    const immediateParentId = parentById.get(node.id);
+    if (!immediateParentId) {
+      sideById.set(node.id, "right");
+      continue;
+    }
+
+    // Walk up to tree root while tracking the depth-1 ancestor on this branch.
+    let currId = node.id;
+    let l1AncestorId = node.id;
+    const visited = new Set<string>([currId]);
+    let rootId = currId;
+    while (true) {
+      const pId = parentById.get(currId);
+      if (!pId || visited.has(pId)) {
+        rootId = currId;
+        break;
+      }
+      visited.add(pId);
+      l1AncestorId = currId;
+      currId = pId;
+      if (!parentById.has(currId)) {
+        rootId = currId;
+        break;
+      }
+    }
+
+    const rootNode = activeById.get(rootId);
+    const l1Node = activeById.get(l1AncestorId);
+    if (rootNode && l1Node && rootId !== l1AncestorId) {
+      const rootCx = getCenterX(rootNode, true);
+      const l1Cx = getCenterX(l1Node, false);
+      if (l1Cx < rootCx - 1) {
+        sideById.set(node.id, "left");
+        continue;
+      }
+      if (l1Cx > rootCx + 1) {
+        sideById.set(node.id, "right");
+        continue;
+      }
+    }
+
+    const immediateParent = activeById.get(immediateParentId);
+    if (immediateParent) {
+      const parentCx = getCenterX(immediateParent, !parentById.has(immediateParent.id));
+      const nodeCx = getCenterX(node, false);
+      sideById.set(node.id, nodeCx < parentCx - 1 ? "left" : "right");
+    } else {
+      sideById.set(node.id, "right");
+    }
+  }
+
+  return sideById;
+}
+
 function getActiveBranchChildIds(
   parentId: string,
   nodes: readonly CanvasNode[],
   edges: readonly CanvasEdge[],
   excludeNodeId?: string,
+  hiddenNodeIds?: ReadonlySet<string>,
 ): string[] {
   const activeIds = new Set<string>();
   for (const n of nodes) {
-    if (n.deletedAt === null) {
+    if (n.deletedAt === null && !hiddenNodeIds?.has(n.id)) {
       activeIds.add(n.id);
     }
   }
@@ -708,6 +892,7 @@ function getActiveBranchChildIds(
   for (const node of nodes) {
     if (
       node.deletedAt === null &&
+      !hiddenNodeIds?.has(node.id) &&
       node.parentId === parentId &&
       node.id !== parentId &&
       node.id !== excludeNodeId
@@ -719,23 +904,30 @@ function getActiveBranchChildIds(
 }
 
 /**
- * Stable-anchor incremental placement for a newly added Brainstorm node.
+ * Stable-anchor, direction-aware incremental placement for a newly added Brainstorm node.
  *
  * Invariants:
  * - Existing nodes and `pinnedNodeIds` are NEVER moved (displacement strictly `0`).
- * - With `parentId`: places in the column `columnGap` (80px) to the right of parent, fanning
- *   vertically symmetrically around the parent's vertical center (`parent.y + parentHeight / 2`),
- *   then resolves collisions with `minGap >= 24px` clearance.
+ * - With `parentId`:
+ *   - If `parent` resides on a left-side subtree, new children extend to the LEFT
+ *     (`parent.x - columnGap - newWidth`), preventing cross-back edges.
+ *   - If `parent` is a tree root in `"balanced"` mode and already has >= 1 child, balances
+ *     new L1 branches between right (+1) and left (-1); first branch always grows right.
+ *   - Fans siblings symmetrically around the parent's vertical center and resolves collisions
+ *     with `minGap` clearance.
  * - Without `parentId`: places at `(0, 0)` (or `viewportAnchor`) when the workspace is empty,
- *   or left-aligned `groupGap` (96px) below the existing bounding box with `>= 24px` clearance.
+ *   or left-aligned `groupGap` below the existing bounding box.
  */
 export function placeNewBrainstormNode(options: PlaceNewBrainstormNodeOptions): LayoutPoint {
   const kind: CanvasNodeKind = options.newNodeKind ?? "note";
+  const resolvedMode = resolveEffectiveLayoutMode(options.layoutMode, options.layoutDirection);
   const newSize: NodeSizeInput = {
     width: positiveFiniteOr(options.newNodeSize?.width, AUTO_LAYOUT_COLLAPSED_DEFAULT_WIDTHS[kind]),
     height: positiveFiniteOr(options.newNodeSize?.height, AUTO_LAYOUT_CONSERVATIVE_HEIGHTS[kind]),
   };
-  const columnGap = Math.max(0, finiteOr(options.columnGap, AUTO_LAYOUT_COLUMN_GAP_PX));
+  const defaultColGap =
+    resolvedMode === "balanced" ? AUTO_LAYOUT_BALANCED_COLUMN_GAP_PX : AUTO_LAYOUT_COLUMN_GAP_PX;
+  const columnGap = Math.max(0, finiteOr(options.columnGap, defaultColGap));
   const minGap = Math.max(0, finiteOr(options.minGap, AUTO_LAYOUT_MIN_GAP_PX));
   const groupGap = Math.max(minGap, finiteOr(options.groupGap, AUTO_LAYOUT_GROUP_GAP_PX));
   const maxVerticalTravel = Math.max(
@@ -746,13 +938,15 @@ export function placeNewBrainstormNode(options: PlaceNewBrainstormNodeOptions): 
   const obstacles = collectActiveNodeRects(
     options.nodes,
     options.nodeSizes,
-    undefined,
+    options.hiddenNodeIds,
     options.fontScaleFactor,
   );
 
   // Parented branch placement
   if (options.parentId !== null) {
-    const parent = options.nodes.find((n) => n.id === options.parentId && n.deletedAt === null);
+    const parent = options.nodes.find(
+      (n) => n.id === options.parentId && n.deletedAt === null && !options.hiddenNodeIds?.has(n.id),
+    );
     if (parent) {
       const parentIsRoot =
         parent.isRoot ||
@@ -762,7 +956,8 @@ export function placeNewBrainstormNode(options: PlaceNewBrainstormNodeOptions): 
               e.deletedAt === null &&
               e.kind === "branch" &&
               e.targetNodeId === parent.id &&
-              e.sourceNodeId !== parent.id,
+              e.sourceNodeId !== parent.id &&
+              !options.hiddenNodeIds?.has(e.sourceNodeId),
           ));
       const parentSize = resolveLayoutNodeSize(parent, options.nodeSizes, {
         ...(options.fontScaleFactor !== undefined
@@ -786,10 +981,67 @@ export function placeNewBrainstormNode(options: PlaceNewBrainstormNodeOptions): 
       }
       const parentX = finiteOr(parent.x, 0);
       const parentY = finiteOr(parent.y, 0);
+      const parentCenterX = parentX + parentSize.width / 2;
       const parentCenterY = parentY + parentSize.height / 2;
 
-      const existingSiblings = getActiveBranchChildIds(parent.id, options.nodes, options.edges);
-      const siblingIndex = existingSiblings.length;
+      const existingSiblings = getActiveBranchChildIds(
+        parent.id,
+        options.nodes,
+        options.edges,
+        undefined,
+        options.hiddenNodeIds,
+      );
+
+      const visibleNodes = options.hiddenNodeIds
+        ? options.nodes.filter((n) => !options.hiddenNodeIds?.has(n.id))
+        : options.nodes;
+      const visibleById = new Map<string, CanvasNode>();
+      for (const n of visibleNodes) {
+        if (n.deletedAt === null) {
+          visibleById.set(n.id, n);
+        }
+      }
+      const sizeOpts =
+        options.fontScaleFactor !== undefined
+          ? { fontScaleFactor: options.fontScaleFactor }
+          : undefined;
+
+      let horizontalDirection: 1 | -1 = 1;
+      let sameSideCount = existingSiblings.length;
+
+      if (!parentIsRoot) {
+        const branchSides = resolveNodeBranchSide(
+          visibleNodes,
+          options.edges,
+          options.nodeSizes,
+          options.fontScaleFactor,
+        );
+        const parentSide = branchSides.get(parent.id) ?? "right";
+        horizontalDirection = parentSide === "left" ? -1 : 1;
+      } else if (resolvedMode === "balanced" && existingSiblings.length >= 1) {
+        let rightCount = 0;
+        let leftCount = 0;
+        for (const sibId of existingSiblings) {
+          const sibNode = visibleById.get(sibId);
+          if (!sibNode) continue;
+          const sibSize = resolveLayoutNodeSize(sibNode, options.nodeSizes, sizeOpts);
+          const sibCx = finiteOr(sibNode.x, 0) + sibSize.width / 2;
+          if (sibCx < parentCenterX - 1) {
+            leftCount += 1;
+          } else {
+            rightCount += 1;
+          }
+        }
+        if (rightCount > leftCount) {
+          horizontalDirection = -1;
+          sameSideCount = leftCount;
+        } else {
+          horizontalDirection = 1;
+          sameSideCount = rightCount;
+        }
+      }
+
+      const siblingIndex = sameSideCount;
       const ring = Math.ceil(siblingIndex / 2);
       const preferDirection: 1 | -1 = siblingIndex % 2 === 1 ? 1 : -1;
       const verticalStep = newSize.height + minGap;
@@ -797,7 +1049,10 @@ export function placeNewBrainstormNode(options: PlaceNewBrainstormNodeOptions): 
         siblingIndex === 0
           ? Math.round(parentCenterY - newSize.height / 2)
           : Math.round(parentCenterY - newSize.height / 2 + preferDirection * ring * verticalStep);
-      const idealX = Math.round(parentX + parentSize.width + columnGap);
+      const idealX =
+        horizontalDirection < 0
+          ? Math.round(parentX - columnGap - newSize.width)
+          : Math.round(parentX + parentSize.width + columnGap);
 
       return findBidirectionalCollisionFreePosition({ x: idealX, y: idealY }, newSize, obstacles, {
         minGap,
@@ -805,6 +1060,7 @@ export function placeNewBrainstormNode(options: PlaceNewBrainstormNodeOptions): 
         maxVerticalTravel,
         preferDirection,
         allowUpward: true,
+        horizontalDirection,
       });
     }
   }
@@ -1359,15 +1615,246 @@ interface TreeLayoutNode {
   readonly height: number;
   readonly depth: number;
   readonly children: TreeLayoutNode[];
-  subtreeHeight: number;
+  side: NodeBranchSide;
+  subtreeNodeCount: number;
+  topContour: number[];
+  bottomContour: number[];
+  offsetFromParentY: number;
+  contourSpan: number;
   idealX: number;
   idealY: number;
 }
 
+function packSiblingContourSubtrees(
+  siblings: readonly TreeLayoutNode[],
+  siblingGap: number,
+  subtreeGap: number,
+): {
+  readonly shifts: readonly number[];
+  readonly accTop: readonly number[];
+  readonly accBottom: readonly number[];
+  readonly firstCenter: number;
+  readonly lastCenter: number;
+} {
+  if (siblings.length === 0) {
+    return { shifts: [], accTop: [], accBottom: [], firstCenter: 0, lastCenter: 0 };
+  }
+  const first = siblings[0] as TreeLayoutNode;
+  const shifts: number[] = [0];
+  const accTop = [...first.topContour];
+  const accBottom = [...first.bottomContour];
+
+  for (let i = 1; i < siblings.length; i += 1) {
+    const prev = siblings[i - 1] as TreeLayoutNode;
+    const curr = siblings[i] as TreeLayoutNode;
+    const overlapDepth = Math.min(accBottom.length, curr.topContour.length);
+    const level0Gap =
+      prev.children.length > 0 || curr.children.length > 0 ? subtreeGap : siblingGap;
+
+    let rawShift = -Infinity;
+    for (let d = 0; d < overlapDepth; d += 1) {
+      const gap = d === 0 ? level0Gap : siblingGap;
+      const candidate = (accBottom[d] ?? 0) + gap - (curr.topContour[d] ?? 0);
+      if (candidate > rawShift) {
+        rawShift = candidate;
+      }
+    }
+    const shift = Number.isFinite(rawShift) ? Math.ceil(rawShift) : 0;
+    shifts.push(shift);
+
+    for (let d = 0; d < curr.topContour.length; d += 1) {
+      const shiftedTop = (curr.topContour[d] ?? 0) + shift;
+      const shiftedBottom = (curr.bottomContour[d] ?? 0) + shift;
+      if (d < accTop.length) {
+        accTop[d] = Math.min(accTop[d] as number, shiftedTop);
+        accBottom[d] = Math.max(accBottom[d] as number, shiftedBottom);
+      } else {
+        accTop.push(shiftedTop);
+        accBottom.push(shiftedBottom);
+      }
+    }
+  }
+
+  const last = siblings[siblings.length - 1] as TreeLayoutNode;
+  const firstCenter = (shifts[0] ?? 0) + first.height / 2;
+  const lastCenter = (shifts[shifts.length - 1] ?? 0) + last.height / 2;
+  return { shifts, accTop, accBottom, firstCenter, lastCenter };
+}
+
+function computeSubtreeContour(
+  tNode: TreeLayoutNode,
+  siblingGap: number,
+  subtreeGap: number,
+): void {
+  if (tNode.children.length === 0) {
+    tNode.subtreeNodeCount = 1;
+    tNode.topContour = [0];
+    tNode.bottomContour = [tNode.height];
+    tNode.contourSpan = tNode.height;
+    return;
+  }
+
+  let totalNodes = 1;
+  for (const child of tNode.children) {
+    computeSubtreeContour(child, siblingGap, subtreeGap);
+    totalNodes += child.subtreeNodeCount;
+  }
+  tNode.subtreeNodeCount = totalNodes;
+
+  const packed = packSiblingContourSubtrees(tNode.children, siblingGap, subtreeGap);
+  const childrenMidY = (packed.firstCenter + packed.lastCenter) / 2;
+  const parentTopInChildCoords = Math.round(childrenMidY - tNode.height / 2);
+
+  for (let i = 0; i < tNode.children.length; i += 1) {
+    const child = tNode.children[i];
+    if (!child) continue;
+    child.offsetFromParentY = (packed.shifts[i] ?? 0) - parentTopInChildCoords;
+  }
+
+  const topContour: number[] = [0];
+  const bottomContour: number[] = [tNode.height];
+  let minY = 0;
+  let maxY = tNode.height;
+  for (let d = 0; d < packed.accTop.length; d += 1) {
+    const relTop = (packed.accTop[d] ?? 0) - parentTopInChildCoords;
+    const relBottom = (packed.accBottom[d] ?? 0) - parentTopInChildCoords;
+    topContour.push(relTop);
+    bottomContour.push(relBottom);
+    if (relTop < minY) minY = relTop;
+    if (relBottom > maxY) maxY = relBottom;
+  }
+
+  tNode.topContour = topContour;
+  tNode.bottomContour = bottomContour;
+  tNode.contourSpan = Math.max(tNode.height, maxY - minY);
+}
+
+function subtreeContainsPinned(tNode: TreeLayoutNode, pinned: ReadonlySet<string>): boolean {
+  if (pinned.has(tNode.id)) {
+    return true;
+  }
+  for (const child of tNode.children) {
+    if (subtreeContainsPinned(child, pinned)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function markSubtreeSide(tNode: TreeLayoutNode, side: NodeBranchSide): void {
+  tNode.side = side;
+  for (const child of tNode.children) {
+    markSubtreeSide(child, side);
+  }
+}
+
+function layoutOneSideContourTree(options: {
+  readonly rootTree: TreeLayoutNode;
+  readonly sideBranches: readonly TreeLayoutNode[];
+  readonly side: NodeBranchSide;
+  readonly rootIdealX: number;
+  readonly rootIdealY: number;
+  readonly columnGap: number;
+  readonly siblingGap: number;
+  readonly subtreeGap: number;
+  readonly pinned: ReadonlySet<string>;
+}): void {
+  const {
+    rootTree,
+    sideBranches,
+    side,
+    rootIdealX,
+    rootIdealY,
+    columnGap,
+    siblingGap,
+    subtreeGap,
+    pinned,
+  } = options;
+  if (sideBranches.length === 0) {
+    return;
+  }
+
+  // 1. Per-side independent column max widths per depth (depth >= 1)
+  const sideColMaxWidth = new Map<number, number>();
+  const collectSideWidths = (tNode: TreeLayoutNode): void => {
+    sideColMaxWidth.set(tNode.depth, Math.max(sideColMaxWidth.get(tNode.depth) ?? 0, tNode.width));
+    for (const child of tNode.children) {
+      collectSideWidths(child);
+    }
+  };
+  for (const branch of sideBranches) {
+    markSubtreeSide(branch, side);
+    collectSideWidths(branch);
+  }
+
+  const maxDepth = Math.max(1, ...sideColMaxWidth.keys());
+  const colEdgeByDepth = new Map<number, number>();
+  if (side === "right") {
+    let runningLeft = rootIdealX + rootTree.width + columnGap;
+    for (let d = 1; d <= maxDepth; d += 1) {
+      colEdgeByDepth.set(d, Math.round(runningLeft));
+      runningLeft += (sideColMaxWidth.get(d) ?? 0) + columnGap;
+    }
+  } else {
+    let runningRight = rootIdealX - columnGap;
+    for (let d = 1; d <= maxDepth; d += 1) {
+      colEdgeByDepth.set(d, Math.round(runningRight));
+      runningRight -= (sideColMaxWidth.get(d) ?? 0) + columnGap;
+    }
+  }
+
+  // 2. Pack this side's L1 branches via Reingold-Tilford contour packing and center on rootCenterY
+  const packed = packSiblingContourSubtrees(sideBranches, siblingGap, subtreeGap);
+  const rootCenterY = rootIdealY + rootTree.height / 2;
+  const sideMidY = (packed.firstCenter + packed.lastCenter) / 2;
+  const sideBaseY = Math.round(rootCenterY - sideMidY);
+
+  const assignSubtree = (
+    tNode: TreeLayoutNode,
+    targetY: number,
+    pinnedParentOffsetX: number | null,
+  ): void => {
+    const colEdge = colEdgeByDepth.get(tNode.depth) ?? rootIdealX;
+    const defaultIdealX = side === "right" ? colEdge : colEdge - tNode.width;
+    tNode.idealX = Math.round(
+      pinnedParentOffsetX !== null ? defaultIdealX + pinnedParentOffsetX : defaultIdealX,
+    );
+    tNode.idealY = Math.round(targetY);
+
+    const nodeIsPinned = pinned.has(tNode.id);
+    const effectiveY = nodeIsPinned
+      ? Math.round(finiteOr(tNode.node.y, tNode.idealY))
+      : tNode.idealY;
+    const effectiveX = nodeIsPinned
+      ? Math.round(finiteOr(tNode.node.x, tNode.idealX))
+      : tNode.idealX;
+    const nextPinnedOffsetX = nodeIsPinned
+      ? side === "right"
+        ? effectiveX + tNode.width - (colEdge + (sideColMaxWidth.get(tNode.depth) ?? tNode.width))
+        : effectiveX - (colEdge - (sideColMaxWidth.get(tNode.depth) ?? tNode.width))
+      : pinnedParentOffsetX;
+
+    for (const child of tNode.children) {
+      assignSubtree(child, effectiveY + child.offsetFromParentY, nextPinnedOffsetX);
+    }
+  };
+
+  for (let i = 0; i < sideBranches.length; i += 1) {
+    const branch = sideBranches[i];
+    if (!branch) continue;
+    assignSubtree(branch, sideBaseY + (packed.shifts[i] ?? 0), null);
+  }
+}
+
 /**
- * Computes a clean left-to-right layered tree layout per group (via `deriveWorkspaceGroups`),
- * respecting `pinnedNodeIds` (default `respectPinned = true`), `columnGap = 80px`,
- * `siblingGap = 24px`, and `groupGap = 96px`.
+ * Computes a clean balanced bidirectional Reingold-Tilford contour tree layout per group
+ * (via `deriveWorkspaceGroups`), respecting `pinnedNodeIds` (default `respectPinned = true`),
+ * `hiddenNodeIds` (collapsed subtrees), and `preserveExistingSides` (default `true`).
+ *
+ * - Default `layoutMode = "balanced"`: when a group root has `>= 2` visible L1 branches,
+ *   distributes branches symmetrically across right (+1) and left (-1) with per-side independent
+ *   column widths and per-depth contour packing; single branch grows right.
+ * - `layoutMode = "right"`: single-sided rightward contour tree for backward compatibility.
  *
  * Returns `{ positions, previousPositions, movedNodeIds }` so a single atomic `⌘Z` restores
  * 100% of moved nodes to their exact prior coordinates.
@@ -1375,24 +1862,41 @@ interface TreeLayoutNode {
 export function organizeWorkspaceLayout(
   options: OrganizeWorkspaceLayoutOptions,
 ): LayoutDeltaResult {
-  const columnGap = Math.max(0, finiteOr(options.columnGap, AUTO_LAYOUT_COLUMN_GAP_PX));
+  const resolvedMode = resolveEffectiveLayoutMode(options.layoutMode, options.layoutDirection);
+  const preserveExistingSides =
+    options.forceRebalance === true ? false : (options.preserveExistingSides ?? true);
+  const defaultColumnGap =
+    resolvedMode === "balanced" ? AUTO_LAYOUT_BALANCED_COLUMN_GAP_PX : AUTO_LAYOUT_COLUMN_GAP_PX;
+  const columnGap = Math.max(0, finiteOr(options.columnGap, defaultColumnGap));
   const siblingGap = Math.max(0, finiteOr(options.siblingGap, AUTO_LAYOUT_MIN_GAP_PX));
   const groupGap = Math.max(siblingGap, finiteOr(options.groupGap, AUTO_LAYOUT_GROUP_GAP_PX));
   const respectPinned = options.respectPinned ?? true;
   const pinned = respectPinned ? (options.pinnedNodeIds ?? new Set<string>()) : new Set<string>();
+  const hidden = options.hiddenNodeIds;
   const scope = options.scope ?? "workspace";
 
-  const activeNodes = options.nodes.filter((n) => n.deletedAt === null);
-  if (activeNodes.length === 0) {
+  const visibleActiveNodes = options.nodes.filter(
+    (n) => n.deletedAt === null && !hidden?.has(n.id),
+  );
+  if (visibleActiveNodes.length === 0) {
     return { positions: new Map(), previousPositions: new Map(), movedNodeIds: [] };
   }
 
   const activeById = new Map<string, CanvasNode>();
-  for (const node of activeNodes) {
+  for (const node of visibleActiveNodes) {
     activeById.set(node.id, node);
   }
+  const visibleEdges =
+    hidden && hidden.size > 0
+      ? options.edges.filter(
+          (e) =>
+            e.deletedAt === null &&
+            activeById.has(e.sourceNodeId) &&
+            activeById.has(e.targetNodeId),
+        )
+      : options.edges;
 
-  const derived = deriveWorkspaceGroups({ nodes: options.nodes, edges: options.edges });
+  const derived = deriveWorkspaceGroups({ nodes: visibleActiveNodes, edges: visibleEdges });
   let targetGroups = derived.groups;
   if (scope === "group") {
     const trimmedRootId = options.rootNodeId?.trim();
@@ -1414,13 +1918,13 @@ export function organizeWorkspaceLayout(
     }
   }
 
-  // Stationary rects: all active nodes NOT being organized + all pinned nodes inside target groups.
+  // Stationary rects: all visible active nodes NOT being organized + all pinned nodes inside target groups.
   const sizeOpts =
     options.fontScaleFactor !== undefined
       ? { fontScaleFactor: options.fontScaleFactor }
       : undefined;
   const placedRects: LayoutRect[] = [];
-  for (const node of activeNodes) {
+  for (const node of visibleActiveNodes) {
     if (!targetMemberIds.has(node.id) || pinned.has(node.id)) {
       const size = resolveLayoutNodeSize(node, options.nodeSizes, sizeOpts);
       placedRects.push({
@@ -1433,14 +1937,14 @@ export function organizeWorkspaceLayout(
     }
   }
 
-  // Build active branch adjacency once.
+  // Build active visible branch adjacency once.
   const branchChildren = new Map<string, string[]>();
   const undirectedNeighbors = new Map<string, string[]>();
-  for (const node of activeNodes) {
+  for (const node of visibleActiveNodes) {
     branchChildren.set(node.id, []);
     undirectedNeighbors.set(node.id, []);
   }
-  for (const edge of options.edges) {
+  for (const edge of visibleEdges) {
     if (
       edge.deletedAt !== null ||
       !activeById.has(edge.sourceNodeId) ||
@@ -1455,7 +1959,7 @@ export function organizeWorkspaceLayout(
     undirectedNeighbors.get(edge.sourceNodeId)?.push(edge.targetNodeId);
     undirectedNeighbors.get(edge.targetNodeId)?.push(edge.sourceNodeId);
   }
-  for (const node of activeNodes) {
+  for (const node of visibleActiveNodes) {
     if (node.parentId !== null && activeById.has(node.parentId) && node.parentId !== node.id) {
       const list = branchChildren.get(node.parentId);
       if (list && !list.includes(node.id)) {
@@ -1473,6 +1977,7 @@ export function organizeWorkspaceLayout(
     nextGroupTopY = Math.round(finiteOr(anchor?.y, 0));
   }
 
+  const subtreeGap = Math.max(siblingGap, Math.min(groupGap, AUTO_LAYOUT_SUBTREE_GAP_PX));
   const finalCoords = new Map<string, LayoutPoint>();
 
   for (const group of targetGroups) {
@@ -1524,7 +2029,6 @@ export function organizeWorkspaceLayout(
       const attachParent = neighbors[0] ?? anchorNode.id;
       visited.add(orphan.id);
       childrenMap.get(attachParent)?.push(orphan.id);
-      // Also pull any directed branch descendants of this orphan under it.
       const subQueue: string[] = [orphan.id];
       let subHead = 0;
       while (subHead < subQueue.length) {
@@ -1546,10 +2050,8 @@ export function organizeWorkspaceLayout(
       }
     }
 
-    // Construct TreeLayoutNode hierarchy & compute max column widths per depth.
-    const colMaxWidth = new Map<number, number>();
+    // Construct TreeLayoutNode hierarchy & compute per-branch contours.
     const allTreeNodes: TreeLayoutNode[] = [];
-
     const buildTree = (id: string, depth: number): TreeLayoutNode => {
       const node = activeById.get(id) as CanvasNode;
       const childIds = childrenMap.get(id) ?? [];
@@ -1559,7 +2061,6 @@ export function organizeWorkspaceLayout(
         options.nodeSizes,
         isRootNode ? { ...sizeOpts, isRoot: true } : sizeOpts,
       );
-      colMaxWidth.set(depth, Math.max(colMaxWidth.get(depth) ?? 0, size.width));
       const children = childIds.map((cid) => buildTree(cid, depth + 1));
       const tNode: TreeLayoutNode = {
         id,
@@ -1568,7 +2069,12 @@ export function organizeWorkspaceLayout(
         height: size.height,
         depth,
         children,
-        subtreeHeight: size.height,
+        side: "right",
+        subtreeNodeCount: 1,
+        topContour: [0],
+        bottomContour: [size.height],
+        offsetFromParentY: 0,
+        contourSpan: size.height,
         idealX: 0,
         idealY: 0,
       };
@@ -1577,74 +2083,147 @@ export function organizeWorkspaceLayout(
     };
 
     const rootTree = buildTree(anchorNode.id, 0);
-
-    // Compute X offset for each depth column.
-    const maxDepth = Math.max(0, ...colMaxWidth.keys());
-    const colX = new Map<number, number>();
-    let runningX = originX;
-    for (let d = 0; d <= maxDepth; d += 1) {
-      colX.set(d, Math.round(runningX));
-      runningX += (colMaxWidth.get(d) ?? 0) + columnGap;
+    for (const l1Branch of rootTree.children) {
+      computeSubtreeContour(l1Branch, siblingGap, subtreeGap);
     }
 
-    // Bottom-up subtree height calculation with slightly wider subtree gap between branched siblings.
-    const subtreeGap = Math.max(siblingGap, Math.min(groupGap, AUTO_LAYOUT_SUBTREE_GAP_PX));
-    const gapBetweenChildren = (prevChild: TreeLayoutNode, nextChild: TreeLayoutNode): number =>
-      prevChild.children.length > 0 || nextChild.children.length > 0 ? subtreeGap : siblingGap;
+    // Partition L1 branches into rightBranches & leftBranches
+    let rightBranches: TreeLayoutNode[] = [];
+    const leftBranches: TreeLayoutNode[] = [];
 
-    const computeHeights = (tNode: TreeLayoutNode): number => {
-      if (tNode.children.length === 0) {
-        tNode.subtreeHeight = tNode.height;
-        return tNode.subtreeHeight;
-      }
-      let childrenTotal = 0;
-      for (let i = 0; i < tNode.children.length; i += 1) {
-        const child = tNode.children[i];
-        if (!child) continue;
-        childrenTotal += computeHeights(child);
-        if (i > 0) {
-          const prevChild = tNode.children[i - 1];
-          childrenTotal += prevChild ? gapBetweenChildren(prevChild, child) : siblingGap;
+    if (resolvedMode === "right" || rootTree.children.length <= 1) {
+      rightBranches = [...rootTree.children];
+    } else {
+      const rootExistingCx = finiteOr(anchorNode.x, 0) + rootTree.width / 2;
+      const sideThreshold = Math.max(24, rootTree.width * 0.25);
+
+      const branchMeta = rootTree.children.map((branch) => {
+        const weight = branch.contourSpan + branch.subtreeNodeCount * 4;
+        const hasPinned = subtreeContainsPinned(branch, pinned);
+        const branchCx = finiteOr(branch.node.x, 0) + branch.width / 2;
+        let existingSide: NodeBranchSide | null = null;
+        if (branchCx < rootExistingCx - sideThreshold) {
+          existingSide = "left";
+        } else if (branchCx > rootExistingCx + sideThreshold) {
+          existingSide = "right";
+        }
+        return { branch, weight, hasPinned, existingSide };
+      });
+
+      let rightWeight = 0;
+      let leftWeight = 0;
+      const unassigned: typeof branchMeta = [];
+
+      // Count existing distribution to detect degenerate one-sided unorganized trees
+      let existingLeftCount = 0;
+      let existingRightCount = 0;
+      for (const item of branchMeta) {
+        if (item.hasPinned) {
+          const pinSide: NodeBranchSide = item.existingSide ?? "right";
+          if (pinSide === "left") existingLeftCount += 1;
+          else existingRightCount += 1;
+        } else if (preserveExistingSides && item.existingSide === "left") {
+          existingLeftCount += 1;
+        } else if (preserveExistingSides && item.existingSide === "right") {
+          existingRightCount += 1;
         }
       }
-      tNode.subtreeHeight = Math.max(tNode.height, childrenTotal);
-      return tNode.subtreeHeight;
-    };
-    computeHeights(rootTree);
+      const oneSideEmpty =
+        (existingLeftCount === 0 && existingRightCount >= 2) ||
+        (existingRightCount === 0 && existingLeftCount >= 2);
 
-    // Top-down Y assignment centered within subtree spans.
-    const assignIdealPositions = (tNode: TreeLayoutNode, spanTop: number): void => {
-      tNode.idealX = colX.get(tNode.depth) ?? originX;
-      tNode.idealY = Math.round(spanTop + (tNode.subtreeHeight - tNode.height) / 2);
-
-      if (tNode.children.length === 0) {
-        return;
-      }
-      let childrenTotal = 0;
-      for (let i = 0; i < tNode.children.length; i += 1) {
-        const child = tNode.children[i];
-        if (!child) continue;
-        childrenTotal += child.subtreeHeight;
-        if (i > 0) {
-          const prevChild = tNode.children[i - 1];
-          childrenTotal += prevChild ? gapBetweenChildren(prevChild, child) : siblingGap;
+      for (const item of branchMeta) {
+        if (item.hasPinned) {
+          const pinSide: NodeBranchSide =
+            item.existingSide ??
+            (finiteOr(item.branch.node.x, 0) + item.branch.width / 2 < rootExistingCx
+              ? "left"
+              : "right");
+          if (pinSide === "left") {
+            leftBranches.push(item.branch);
+            leftWeight += item.weight;
+          } else {
+            rightBranches.push(item.branch);
+            rightWeight += item.weight;
+          }
+        } else if (preserveExistingSides && !oneSideEmpty && item.existingSide !== null) {
+          if (item.existingSide === "left") {
+            leftBranches.push(item.branch);
+            leftWeight += item.weight;
+          } else {
+            rightBranches.push(item.branch);
+            rightWeight += item.weight;
+          }
+        } else {
+          unassigned.push(item);
         }
       }
-      let cursorY = spanTop + (tNode.subtreeHeight - childrenTotal) / 2;
-      for (let i = 0; i < tNode.children.length; i += 1) {
-        const child = tNode.children[i];
-        if (!child) continue;
-        assignIdealPositions(child, cursorY);
-        const nextChild = tNode.children[i + 1];
-        cursorY +=
-          child.subtreeHeight + (nextChild ? gapBetweenChildren(child, nextChild) : siblingGap);
+
+      // LPT greedy balance by contour weight descending (tie-break deterministically)
+      unassigned.sort(
+        (a, b) => b.weight - a.weight || compareNodesDeterministic(a.branch.node, b.branch.node),
+      );
+      for (const item of unassigned) {
+        if (rightWeight <= leftWeight) {
+          rightBranches.push(item.branch);
+          rightWeight += item.weight;
+        } else {
+          leftBranches.push(item.branch);
+          leftWeight += item.weight;
+        }
       }
-    };
-    const groupSpanTop =
-      scope === "group" && targetGroups.length === 1
-        ? Math.round(finiteOr(anchorNode.y, 0)) - (rootTree.subtreeHeight - rootTree.height) / 2
-        : nextGroupTopY;
-    assignIdealPositions(rootTree, groupSpanTop);
+
+      // Restore deterministic logical creation order top-to-bottom within each side
+      rightBranches.sort((a, b) => compareNodesDeterministic(a.node, b.node));
+      leftBranches.sort((a, b) => compareNodesDeterministic(a.node, b.node));
+    }
+
+    const anchorIsPinned = pinned.has(anchorNode.id);
+    const keepAnchorStationary = (scope === "group" && targetGroups.length === 1) || anchorIsPinned;
+    const rootIdealX = keepAnchorStationary ? Math.round(finiteOr(anchorNode.x, 0)) : originX;
+    const rootIdealY = keepAnchorStationary ? Math.round(finiteOr(anchorNode.y, 0)) : nextGroupTopY;
+
+    rootTree.idealX = rootIdealX;
+    rootTree.idealY = rootIdealY;
+
+    layoutOneSideContourTree({
+      rootTree,
+      sideBranches: rightBranches,
+      side: "right",
+      rootIdealX,
+      rootIdealY,
+      columnGap,
+      siblingGap,
+      subtreeGap,
+      pinned,
+    });
+    layoutOneSideContourTree({
+      rootTree,
+      sideBranches: leftBranches,
+      side: "left",
+      rootIdealX,
+      rootIdealY,
+      columnGap,
+      siblingGap,
+      subtreeGap,
+      pinned,
+    });
+
+    // Shift non-anchored workspace groups cleanly below previous groups so groups never collide.
+    if (!keepAnchorStationary) {
+      let groupMinY = Infinity;
+      for (const item of allTreeNodes) {
+        if (item.idealY < groupMinY) {
+          groupMinY = item.idealY;
+        }
+      }
+      if (Number.isFinite(groupMinY) && groupMinY !== nextGroupTopY) {
+        const shiftY = Math.round(nextGroupTopY - groupMinY);
+        for (const item of allTreeNodes) {
+          item.idealY += shiftY;
+        }
+      }
+    }
 
     // Place unpinned nodes in deterministic (depth ASC, idealY ASC, id ASC) order, routing around pinned & placed rects.
     const placementOrder = [...allTreeNodes].sort(
@@ -1652,7 +2231,7 @@ export function organizeWorkspaceLayout(
         a.depth - b.depth || a.idealY - b.idealY || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0),
     );
 
-    let groupMaxBottom = groupSpanTop + rootTree.subtreeHeight;
+    let groupMaxBottom = -Infinity;
 
     for (const item of placementOrder) {
       if (pinned.has(item.id)) {
@@ -1679,7 +2258,8 @@ export function organizeWorkspaceLayout(
             columnGap,
             maxVerticalTravel: AUTO_LAYOUT_MAX_VERTICAL_TRAVEL_PX,
             preferDirection: 1,
-            allowUpward: false,
+            allowUpward: true,
+            horizontalDirection: item.side === "left" ? -1 : 1,
           },
         );
       }
@@ -1694,7 +2274,9 @@ export function organizeWorkspaceLayout(
       groupMaxBottom = Math.max(groupMaxBottom, chosen.y + item.height);
     }
 
-    nextGroupTopY = Math.ceil(groupMaxBottom + groupGap);
+    if (Number.isFinite(groupMaxBottom)) {
+      nextGroupTopY = Math.ceil(groupMaxBottom + groupGap);
+    }
   }
 
   const positions = new Map<string, LayoutPoint>();
