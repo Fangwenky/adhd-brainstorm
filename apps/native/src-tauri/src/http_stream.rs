@@ -205,7 +205,10 @@ pub fn resolve_redirect_policy_and_headers(
     let mut outbound_headers = HashMap::with_capacity(headers.len());
 
     for (raw_name, raw_value) in headers {
-        if raw_name.trim().eq_ignore_ascii_case(INTERNAL_REDIRECT_POLICY_HEADER) {
+        if raw_name
+            .trim()
+            .eq_ignore_ascii_case(INTERNAL_REDIRECT_POLICY_HEADER)
+        {
             if contains_header_injection(raw_value) {
                 return Err("Invalid redirect policy header value".to_string());
             }
@@ -418,13 +421,22 @@ mod tests {
     #[test]
     fn resolves_redirect_policy_and_strips_internal_control_header() {
         assert_eq!(parse_redirect_policy(None).unwrap(), RedirectPolicy::Follow);
-        assert_eq!(parse_redirect_policy(Some("follow")).unwrap(), RedirectPolicy::Follow);
-        assert_eq!(parse_redirect_policy(Some("manual")).unwrap(), RedirectPolicy::Manual);
+        assert_eq!(
+            parse_redirect_policy(Some("follow")).unwrap(),
+            RedirectPolicy::Follow
+        );
+        assert_eq!(
+            parse_redirect_policy(Some("manual")).unwrap(),
+            RedirectPolicy::Manual
+        );
         assert!(parse_redirect_policy(Some("error")).is_err());
 
         let mut raw_headers = HashMap::new();
         raw_headers.insert("Accept".to_string(), "text/html".to_string());
-        raw_headers.insert(INTERNAL_REDIRECT_POLICY_HEADER.to_string(), "manual".to_string());
+        raw_headers.insert(
+            INTERNAL_REDIRECT_POLICY_HEADER.to_string(),
+            "manual".to_string(),
+        );
         let (policy, outbound) = resolve_redirect_policy_and_headers(&raw_headers, None).unwrap();
         assert_eq!(policy, RedirectPolicy::Manual);
         assert!(outbound.get(INTERNAL_REDIRECT_POLICY_HEADER).is_none());
@@ -450,7 +462,10 @@ mod tests {
         let serialized = serde_json::to_value(&event).unwrap();
         assert_eq!(serialized["event"], "meta");
         assert_eq!(serialized["data"]["status"], 302);
-        assert_eq!(serialized["data"]["finalUrl"], "https://short.example/redirect");
+        assert_eq!(
+            serialized["data"]["finalUrl"],
+            "https://short.example/redirect"
+        );
         assert_eq!(
             serialized["data"]["headers"]["location"],
             "http://169.254.169.254/latest/meta-data/"
