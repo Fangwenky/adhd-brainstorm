@@ -220,12 +220,24 @@ export function sideAnchor(
 
 /**
  * Builds a cubic Bezier exiting and entering perpendicularly to the anchor normals.
- * Control handle distance `k = clamp(0.4 * dist, 24, 120)`.
+ *
+ * - Default edges: control handle distance `k = clamp(0.4 * dist, 24, 120)`.
+ * - Horizontal tree S-curve edges (`isHorizontalTreeEdge = true`, `["r"]->["l"]` or `["l"]->["r"]`):
+ *   control handle distance scales strictly with horizontal column span `|dx|` so large vertical
+ *   drops (`|dy| >> |dx|`) NEVER overshoot `columnGap` or pierce adjacent cards.
  */
 export function buildPerpendicularBezier(
   a: Readonly<AnchorPoint>,
   b: Readonly<AnchorPoint>,
+  isHorizontalTreeEdge = false,
 ): CubicBezier {
+  if (isHorizontalTreeEdge) {
+    const dx = Math.abs(b.x - a.x);
+    const maxK = Math.min(120, Math.max(0, dx * 0.62));
+    const minK = Math.min(16, maxK);
+    const k = dx <= 1e-3 ? 0 : clamp(dx * 0.48, minK, maxK);
+    return [a.x, a.y, a.x + a.nx * k, a.y + a.ny * k, b.x + b.nx * k, b.y + b.ny * k, b.x, b.y];
+  }
   const d = Math.hypot(b.x - a.x, b.y - a.y);
   const k = clamp(d * 0.4, 24, 120);
   return [a.x, a.y, a.x + a.nx * k, a.y + a.ny * k, b.x + b.nx * k, b.y + b.ny * k, b.x, b.y];
@@ -638,7 +650,9 @@ function routeEdgesBatchUncached(
         centerH,
       );
       const b = sideAnchor(rbSide, s2, caSide[0], caSide[1], cornerMarginPx, undefined, centerH);
-      const curve = buildPerpendicularBezier(a, b);
+      const isHorizontalTreeEdge =
+        centerH && ((s1 === "r" && s2 === "l") || (s1 === "l" && s2 === "r"));
+      const curve = buildPerpendicularBezier(a, b, isHorizontalTreeEdge);
       const { cost, polyline } = evaluateCandidateCost(
         a,
         b,
@@ -715,7 +729,11 @@ function routeEdgesBatchUncached(
         undefined,
         centerH,
       );
-      finalCurve = buildPerpendicularBezier(aRender, bRender);
+      const isHorizontalTreeEdge =
+        centerH &&
+        ((chosen.sides[0] === "r" && chosen.sides[1] === "l") ||
+          (chosen.sides[0] === "l" && chosen.sides[1] === "r"));
+      finalCurve = buildPerpendicularBezier(aRender, bRender, isHorizontalTreeEdge);
     }
 
     const mid = bezierMidpoint(finalCurve);

@@ -275,4 +275,73 @@ describe("edgeRouting: auto-side selection, third-card/edge avoidance, and drag 
     expect(routedLeft?.start).toEqual([300, 220]);
     expect(routedLeft?.end).toEqual([180, 638]);
   });
+
+  it("[v1.1 Lane 3] prevents horizontal S-curve control-handle overshoot and card piercing on compact 48px columns with huge vertical drops (both r->l and l->r)", () => {
+    // Compact 48px column gap with huge 520px vertical drop on BOTH right and left subtrees
+    const cards = new Map<string, RectBox>([
+      ["root", { id: "root", x: 0, y: 200, w: 180, h: 40, r: 10 }],
+      ["right-far", { id: "right-far", x: 228, y: 720, w: 180, h: 36, r: 8 }],
+      ["left-far-top", { id: "left-far-top", x: -228, y: -320, w: 180, h: 36, r: 8 }],
+      ["left-far-bot", { id: "left-far-bot", x: -228, y: 720, w: 180, h: 36, r: 8 }],
+    ]);
+
+    const routed = routeEdgesBatch({
+      cardsById: cards,
+      edges: [
+        { id: "e-r", sourceId: "root", targetId: "right-far", anchorAtVerticalMidline: true },
+        { id: "e-lt", sourceId: "root", targetId: "left-far-top", anchorAtVerticalMidline: true },
+        { id: "e-lb", sourceId: "root", targetId: "left-far-bot", anchorAtVerticalMidline: true },
+      ],
+    });
+
+    const rightEdge = routed[0];
+    const leftTopEdge = routed[1];
+    const leftBotEdge = routed[2];
+    expect(rightEdge?.sides).toEqual(["r", "l"]);
+    expect(leftTopEdge?.sides).toEqual(["l", "r"]);
+    expect(leftBotEdge?.sides).toEqual(["l", "r"]);
+
+    // Verify exact vertical midline anchoring on left-growing edges
+    expect(leftTopEdge?.start).toEqual([0, 220]);
+    expect(leftTopEdge?.end).toEqual([-48, -302]);
+    expect(leftBotEdge?.start).toEqual([0, 220]);
+    expect(leftBotEdge?.end).toEqual([-48, 738]);
+
+    // Verify ZERO horizontal overshoot along the entire Bezier curve for all 3 edges
+    for (const edge of [rightEdge, leftTopEdge, leftBotEdge]) {
+      expect(edge).toBeDefined();
+      if (!edge) continue;
+      const minX = Math.min(edge.start[0], edge.end[0]);
+      const maxX = Math.max(edge.start[0], edge.end[0]);
+      // Control points must never cross past the opposite endpoint
+      expect(edge.curve[2]).toBeGreaterThanOrEqual(minX);
+      expect(edge.curve[2]).toBeLessThanOrEqual(maxX);
+      expect(edge.curve[4]).toBeGreaterThanOrEqual(minX);
+      expect(edge.curve[4]).toBeLessThanOrEqual(maxX);
+      // Sample 32 points along curve: strictly bounded inside [minX, maxX] -> 0 card piercing!
+      for (let i = 0; i <= 32; i += 1) {
+        const [x] = evalBezier(edge.curve, i / 32);
+        expect(x).toBeGreaterThanOrEqual(minX - 1e-6);
+        expect(x).toBeLessThanOrEqual(maxX + 1e-6);
+      }
+    }
+
+    // Low-zoom narrow horizontal gap (16px screen dx, 240px dy) also stays strictly overshoot-free
+    const zoomedOutCards = new Map<string, RectBox>([
+      ["p", { id: "p", x: 100, y: 100, w: 60, h: 14, r: 3 }],
+      ["c", { id: "c", x: 24, y: 340, w: 60, h: 12, r: 3 }],
+    ]);
+    const [zoomedEdge] = routeEdgesBatch({
+      cardsById: zoomedOutCards,
+      edges: [{ id: "e-z", sourceId: "p", targetId: "c", anchorAtVerticalMidline: true }],
+    });
+    expect(zoomedEdge?.sides).toEqual(["l", "r"]);
+    if (zoomedEdge) {
+      for (let i = 0; i <= 24; i += 1) {
+        const [x] = evalBezier(zoomedEdge.curve, i / 24);
+        expect(x).toBeGreaterThanOrEqual(84 - 1e-6);
+        expect(x).toBeLessThanOrEqual(100 + 1e-6);
+      }
+    }
+  });
 });

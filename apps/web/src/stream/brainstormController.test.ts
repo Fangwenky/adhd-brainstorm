@@ -4950,4 +4950,470 @@ describe("BrainstormController — concurrency, isolation, persistence & atomic 
       "部分完成：更新 1 个节点；已有说明叶子 · 改名 还没补全正文。",
     );
   });
+
+  it("[v1.1 Lane 3] auto-organizes a fresh multi-branch Brainstorm turn into a balanced bidirectional contour tree, locks sides on Turn 2 follow-ups, and undoes atomically in 1 step", async () => {
+    const storage = new MemoryStorage();
+    const wsId = "ws-v11-balanced";
+    const workspaces = new Map<string, WorkspaceGraphData>([[wsId, { nodes: [], edges: [] }]]);
+    let tick = 20_000;
+    let seq = 0;
+    let turnNumber = 0;
+
+    const adapter: ModelAdapter = {
+      kind: "openai_compat",
+      requiresDesktop: false,
+      async *stream(req: StreamRequest): AsyncIterable<StreamChunk> {
+        turnNumber += 1;
+        yield { type: "start", model: req.model, startedAt: tick };
+        if (turnNumber === 1) {
+          // Turn 1: create 1 root + 4 L1 branches + 2 L2 leaves
+          yield {
+            type: "delta",
+            text: [
+              BRAINSTORM_CHAT_MARKER,
+              "已构建四分支双侧导图主干。",
+              BRAINSTORM_OPS_MARKER,
+              JSON.stringify({ op: "create_node", tempId: "r", title: "核心规划", isRoot: true }),
+              JSON.stringify({ op: "create_node", tempId: "b1", parentId: "r", title: "分支一" }),
+              JSON.stringify({ op: "create_node", tempId: "b2", parentId: "r", title: "分支二" }),
+              JSON.stringify({ op: "create_node", tempId: "b3", parentId: "r", title: "分支三" }),
+              JSON.stringify({ op: "create_node", tempId: "b4", parentId: "r", title: "分支四" }),
+              JSON.stringify({
+                op: "create_node",
+                tempId: "c1",
+                parentId: "b1",
+                title: "细节 1.1",
+              }),
+              JSON.stringify({
+                op: "create_node",
+                tempId: "c2",
+                parentId: "b2",
+                title: "细节 2.1",
+              }),
+              BRAINSTORM_END_OPS_MARKER,
+              BRAINSTORM_STEP_STATUS_DONE_MARKER,
+            ].join("\n"),
+          };
+        } else {
+          // Turn 2: expand an existing left-side branch (N3 = b2) with 3 new children
+          yield {
+            type: "delta",
+            text: [
+              BRAINSTORM_CHAT_MARKER,
+              "已为左侧分支补充三个子节点。",
+              BRAINSTORM_OPS_MARKER,
+              JSON.stringify({
+                op: "create_node",
+                tempId: "s1",
+                parentId: "N3",
+                title: "左延展 A",
+              }),
+              JSON.stringify({
+                op: "create_node",
+                tempId: "s2",
+                parentId: "N3",
+                title: "左延展 B",
+              }),
+              JSON.stringify({
+                op: "create_node",
+                tempId: "s3",
+                parentId: "N3",
+                title: "左延展 C",
+              }),
+              BRAINSTORM_END_OPS_MARKER,
+              BRAINSTORM_STEP_STATUS_DONE_MARKER,
+            ].join("\n"),
+          };
+        }
+        yield { type: "done", finishReason: "stop" };
+      },
+    };
+
+    const controller = new BrainstormController({
+      storage,
+      adapters: new Map([["openai_compat", adapter]]),
+      getWorkspaceGraph: (id) => workspaces.get(id),
+      applyWorkspaceGraph: (id, next) => {
+        workspaces.set(id, { nodes: [...next.nodes], edges: [...next.edges] });
+      },
+      now: () => {
+        tick += 10;
+        return tick;
+      },
+      generateId: (prefix) => {
+        seq += 1;
+        return `${prefix}_v11_${seq}`;
+      },
+    });
+
+    // Turn 1: fresh tree auto-organizes into a balanced bilateral tree with 2 right & 2 left L1 branches
+    const t1 = await controller.startTurn({
+      workspaceId: wsId,
+      userMessage: "构建双侧规划导图",
+      profile: makeProfile(),
+    }).done;
+    expect(t1.status).toBe("completed");
+
+    const t1Nodes = (workspaces.get(wsId)?.nodes ?? []).filter((n) => n.deletedAt === null);
+    expect(t1Nodes).toHaveLength(7);
+    const rootNode = t1Nodes.find((n) => n.title === "核心规划");
+    expect(rootNode).toBeDefined();
+    if (!rootNode) throw new Error("Missing root node");
+
+    const l1NodesAfterT1 = t1Nodes.filter((n) => n.parentId === rootNode.id);
+    const rightAfterT1 = l1NodesAfterT1.filter((n) => n.x > rootNode.x);
+    const leftAfterT1 = l1NodesAfterT1.filter((n) => n.x < rootNode.x);
+    expect(rightAfterT1).toHaveLength(2);
+    expect(leftAfterT1).toHaveLength(2);
+
+    // Zero pairwise overlap after Turn 1
+    for (let i = 0; i < t1Nodes.length; i += 1) {
+      const a = t1Nodes[i] as CanvasNode;
+      const sa = resolveLayoutNodeSize(a, undefined, a.isRoot ? { isRoot: true } : undefined);
+      for (let j = i + 1; j < t1Nodes.length; j += 1) {
+        const b = t1Nodes[j] as CanvasNode;
+        const sb = resolveLayoutNodeSize(b, undefined, b.isRoot ? { isRoot: true } : undefined);
+        expect(
+          computeRectAxisGap(
+            { x: a.x, y: a.y, width: sa.width, height: sa.height },
+            { x: b.x, y: b.y, width: sb.width, height: sb.height },
+          ),
+        ).toBeGreaterThanOrEqual(AUTO_LAYOUT_MIN_GAP_PX);
+      }
+    }
+
+    const t1CoordsById = new Map(t1Nodes.map((n) => [n.id, { x: n.x, y: n.y }]));
+    const t1SideById = new Map(
+      l1NodesAfterT1.map((n) => [n.id, n.x < rootNode.x ? "left" : "right"]),
+    );
+
+    // Turn 2: expand existing left branch -> zero side-flip on existing L1 branches, new children extend LEFT, 0 overlap
+    const t2 = await controller.startTurn({
+      workspaceId: wsId,
+      userMessage: "继续细化分支二",
+      profile: makeProfile(),
+    }).done;
+    expect(t2.status).toBe("completed");
+
+    const t2Nodes = (workspaces.get(wsId)?.nodes ?? []).filter((n) => n.deletedAt === null);
+    expect(t2Nodes).toHaveLength(10);
+    const rootAfterT2 = t2Nodes.find((n) => n.id === rootNode.id) as CanvasNode;
+    for (const [id, prevSide] of t1SideById.entries()) {
+      const curr = t2Nodes.find((n) => n.id === id) as CanvasNode;
+      expect(curr.x < rootAfterT2.x ? "left" : "right").toBe(prevSide);
+    }
+
+    const b2AfterT2 = t2Nodes.find((n) => n.title === "分支二") as CanvasNode;
+    const newLeftChildren = t2Nodes.filter((n) => n.title.startsWith("左延展"));
+    expect(newLeftChildren).toHaveLength(3);
+    if (b2AfterT2.x < rootAfterT2.x) {
+      for (const child of newLeftChildren) {
+        expect(child.x).toBeLessThan(b2AfterT2.x);
+      }
+    }
+
+    // Zero pairwise overlap after Turn 2
+    for (let i = 0; i < t2Nodes.length; i += 1) {
+      const a = t2Nodes[i] as CanvasNode;
+      const sa = resolveLayoutNodeSize(a, undefined, a.isRoot ? { isRoot: true } : undefined);
+      for (let j = i + 1; j < t2Nodes.length; j += 1) {
+        const b = t2Nodes[j] as CanvasNode;
+        const sb = resolveLayoutNodeSize(b, undefined, b.isRoot ? { isRoot: true } : undefined);
+        expect(
+          computeRectAxisGap(
+            { x: a.x, y: a.y, width: sa.width, height: sa.height },
+            { x: b.x, y: b.y, width: sb.width, height: sb.height },
+          ),
+        ).toBeGreaterThanOrEqual(AUTO_LAYOUT_MIN_GAP_PX);
+      }
+    }
+
+    // Single atomic undo of Turn 2 removes all 3 created nodes AND restores exact Turn 1 coordinates!
+    const undo2 = await controller.undoTurn(wsId);
+    expect(undo2).not.toBeNull();
+    const afterUndo2 = (workspaces.get(wsId)?.nodes ?? []).filter((n) => n.deletedAt === null);
+    expect(afterUndo2).toHaveLength(7);
+    for (const node of afterUndo2) {
+      expect({ x: node.x, y: node.y }).toEqual(t1CoordsById.get(node.id));
+    }
+
+    // Single atomic undo of Turn 1 clears all 7 Turn 1 nodes cleanly!
+    const undo1 = await controller.undoTurn(wsId);
+    expect(undo1).not.toBeNull();
+    const afterUndo1 = (workspaces.get(wsId)?.nodes ?? []).filter((n) => n.deletedAt === null);
+    expect(afterUndo1).toHaveLength(0);
+  });
+
+  it("[v1.1 Lane 3 P1-1 & P2-1] smoothly yields same-side unpinned sibling when Turn 2 appends 5 children, keeps unaffected groups & hidden nodes stationary, and restores/replays yielded coords via 1-step undo/redo", async () => {
+    const storage = new MemoryStorage();
+    const wsId = "ws-v11-p1-1";
+
+    // Pre-existing tree (Group 1) with root + 2 left branches (bL1 above bL2) + 1 right branch (bR1)
+    // + a collapsed hidden child under bR1 + an unrelated Group 2 that MUST stay stationary!
+    const root = createNoteNode({
+      id: "root",
+      workspaceId: wsId,
+      title: "主根主题",
+      x: 0,
+      y: 0,
+      height: null,
+      isRoot: true,
+      createdAt: 1_000,
+      updatedAt: 1_000,
+    });
+    const bR1 = createNoteNode({
+      id: "bR1",
+      workspaceId: wsId,
+      parentId: "root",
+      title: "右分支",
+      x: 260,
+      y: 0,
+      height: null,
+      createdAt: 1_001,
+      updatedAt: 1_001,
+    });
+    const hiddenChild = createNoteNode({
+      id: "bR1-hidden",
+      workspaceId: wsId,
+      parentId: "bR1",
+      title: "折叠隐藏子节点",
+      x: 520,
+      y: 999,
+      height: null,
+      createdAt: 1_002,
+      updatedAt: 1_002,
+    });
+    const bL1 = createNoteNode({
+      id: "bL1",
+      workspaceId: wsId,
+      parentId: "root",
+      title: "左分支一",
+      x: -240,
+      y: -30,
+      height: null,
+      createdAt: 1_003,
+      updatedAt: 1_003,
+    });
+    const bL2 = createNoteNode({
+      id: "bL2",
+      workspaceId: wsId,
+      parentId: "root",
+      title: "左分支二",
+      x: -240,
+      y: 26,
+      height: null,
+      createdAt: 1_004,
+      updatedAt: 1_004,
+    });
+    const unrelatedG2 = createNoteNode({
+      id: "g2-isolated",
+      workspaceId: wsId,
+      title: "无关连通组二",
+      x: 1200,
+      y: 800,
+      height: null,
+      isRoot: true,
+      createdAt: 1_005,
+      updatedAt: 1_005,
+    });
+
+    const initialNodes = [root, bR1, hiddenChild, bL1, bL2, unrelatedG2];
+    const initialEdges = [
+      createCanvasEdge({
+        id: "e-r-br1",
+        workspaceId: wsId,
+        sourceNodeId: "root",
+        targetNodeId: "bR1",
+        kind: "branch",
+        createdAt: 1_001,
+        updatedAt: 1_001,
+      }),
+      createCanvasEdge({
+        id: "e-br1-hid",
+        workspaceId: wsId,
+        sourceNodeId: "bR1",
+        targetNodeId: "bR1-hidden",
+        kind: "branch",
+        createdAt: 1_002,
+        updatedAt: 1_002,
+      }),
+      createCanvasEdge({
+        id: "e-r-bl1",
+        workspaceId: wsId,
+        sourceNodeId: "root",
+        targetNodeId: "bL1",
+        kind: "branch",
+        createdAt: 1_003,
+        updatedAt: 1_003,
+      }),
+      createCanvasEdge({
+        id: "e-r-bl2",
+        workspaceId: wsId,
+        sourceNodeId: "root",
+        targetNodeId: "bL2",
+        kind: "branch",
+        createdAt: 1_004,
+        updatedAt: 1_004,
+      }),
+    ];
+
+    const workspaces = new Map<string, WorkspaceGraphData>([
+      [wsId, { nodes: initialNodes, edges: initialEdges }],
+    ]);
+    const hiddenSet = new Set<string>(["bR1-hidden"]);
+    let tick = 30_000;
+    let seq = 0;
+
+    // Turn appends 5 new children to bL1 (alias N4 in snapshot order, or target by alias lookup)
+    const adapter: ModelAdapter = {
+      kind: "openai_compat",
+      requiresDesktop: false,
+      async *stream(req: StreamRequest): AsyncIterable<StreamChunk> {
+        yield { type: "start", model: req.model, startedAt: tick };
+        // Extract exact alias for "左分支一" from <canvas_state>
+        const userText = req.messages.find((m) => m.role === "user")?.content ?? "";
+        const aliasMatch = /\[(N\d+)\|[^\]]*\]\s*左分支一/.exec(userText);
+        const bL1Alias = aliasMatch?.[1] ?? "N4";
+        yield {
+          type: "delta",
+          text: [
+            BRAINSTORM_CHAT_MARKER,
+            "已为左分支一展开 5 个子节点并平滑让位下方兄弟。",
+            BRAINSTORM_OPS_MARKER,
+            JSON.stringify({
+              op: "create_node",
+              tempId: "k1",
+              parentId: bL1Alias,
+              title: "子项 1",
+            }),
+            JSON.stringify({
+              op: "create_node",
+              tempId: "k2",
+              parentId: bL1Alias,
+              title: "子项 2",
+            }),
+            JSON.stringify({
+              op: "create_node",
+              tempId: "k3",
+              parentId: bL1Alias,
+              title: "子项 3",
+            }),
+            JSON.stringify({
+              op: "create_node",
+              tempId: "k4",
+              parentId: bL1Alias,
+              title: "子项 4",
+            }),
+            JSON.stringify({
+              op: "create_node",
+              tempId: "k5",
+              parentId: bL1Alias,
+              title: "子项 5",
+            }),
+            BRAINSTORM_END_OPS_MARKER,
+            BRAINSTORM_STEP_STATUS_DONE_MARKER,
+          ].join("\n"),
+        };
+        yield { type: "done", finishReason: "stop" };
+      },
+    };
+
+    const controller = new BrainstormController({
+      storage,
+      adapters: new Map([["openai_compat", adapter]]),
+      getWorkspaceGraph: (id) => workspaces.get(id),
+      applyWorkspaceGraph: (id, next) => {
+        workspaces.set(id, { nodes: [...next.nodes], edges: [...next.edges] });
+      },
+      getHiddenNodeIds: () => hiddenSet,
+      now: () => {
+        tick += 10;
+        return tick;
+      },
+      generateId: (prefix) => {
+        seq += 1;
+        return `${prefix}_p11_${seq}`;
+      },
+    });
+
+    const res = await controller.startTurn({
+      workspaceId: wsId,
+      userMessage: "为左分支一追加 5 个子节点",
+      profile: makeProfile(),
+    }).done;
+    expect(res.status).toBe("completed");
+    expect(res.summary.createdNodes).toBe(5);
+
+    const afterTurn = (workspaces.get(wsId)?.nodes ?? []).filter((n) => n.deletedAt === null);
+    const pRoot = afterTurn.find((n) => n.id === "root") as CanvasNode;
+    const pBL1 = afterTurn.find((n) => n.id === "bL1") as CanvasNode;
+    const pBL2 = afterTurn.find((n) => n.id === "bL2") as CanvasNode;
+    const pBR1 = afterTurn.find((n) => n.id === "bR1") as CanvasNode;
+    const pHidden = afterTurn.find((n) => n.id === "bR1-hidden") as CanvasNode;
+    const pG2 = afterTurn.find((n) => n.id === "g2-isolated") as CanvasNode;
+    const newKids = afterTurn
+      .filter((n) => n.title.startsWith("子项 "))
+      .sort((a, b) => a.createdAt - b.createdAt);
+
+    // 1. Root anchored at (0,0), unrelated Group 2 and collapsed hidden node untouched (0px displacement)
+    expect({ x: pRoot.x, y: pRoot.y }).toEqual({ x: 0, y: 0 });
+    expect({ x: pG2.x, y: pG2.y }).toEqual({ x: 1200, y: 800 });
+    expect({ x: pHidden.x, y: pHidden.y }).toEqual({ x: 520, y: 999 });
+
+    // 2. Side affinity strictly preserved (bL1 & bL2 remain left; bR1 remains right)
+    expect(pBL1.x).toBeLessThan(pRoot.x);
+    expect(pBL2.x).toBeLessThan(pRoot.x);
+    expect(pBR1.x).toBeGreaterThan(pRoot.x);
+
+    // 3. Same-side unpinned sibling bL2 smoothly yielded downward below bL1 (was y=26 -> now strictly lower!)
+    expect(pBL2.y).toBeGreaterThan(26);
+    expect(pBL2.y).toBeGreaterThan(pBL1.y);
+
+    // 4. All 5 new children extend LEFT of bL1 in strict monotone top-to-bottom order (zero crossing!)
+    expect(newKids).toHaveLength(5);
+    for (let i = 0; i < newKids.length; i += 1) {
+      const kid = newKids[i] as CanvasNode;
+      expect(kid.x).toBeLessThan(pBL1.x);
+      if (i > 0) {
+        const prev = newKids[i - 1] as CanvasNode;
+        expect(kid.y).toBeGreaterThan(prev.y);
+      }
+    }
+
+    // 5. Zero pairwise overlap among ALL visible nodes
+    const visibleAfterTurn = afterTurn.filter((n) => !hiddenSet.has(n.id));
+    for (let i = 0; i < visibleAfterTurn.length; i += 1) {
+      const a = visibleAfterTurn[i] as CanvasNode;
+      const sa = resolveLayoutNodeSize(a, undefined, a.isRoot ? { isRoot: true } : undefined);
+      for (let j = i + 1; j < visibleAfterTurn.length; j += 1) {
+        const b = visibleAfterTurn[j] as CanvasNode;
+        const sb = resolveLayoutNodeSize(b, undefined, b.isRoot ? { isRoot: true } : undefined);
+        expect(
+          computeRectAxisGap(
+            { x: a.x, y: a.y, width: sa.width, height: sa.height },
+            { x: b.x, y: b.y, width: sb.width, height: sb.height },
+          ),
+        ).toBeGreaterThanOrEqual(AUTO_LAYOUT_MIN_GAP_PX);
+      }
+    }
+
+    const postTurnBL1Pos = { x: pBL1.x, y: pBL1.y };
+    const postTurnBL2Pos = { x: pBL2.x, y: pBL2.y };
+
+    // 6. Single-step undoTurn removes all 5 created nodes AND restores bL1 & bL2 to exact pre-turn coords!
+    const undoRes = await controller.undoTurn(wsId);
+    expect(undoRes).not.toBeNull();
+    const afterUndo = (workspaces.get(wsId)?.nodes ?? []).filter((n) => n.deletedAt === null);
+    expect(afterUndo).toHaveLength(6);
+    expect(afterUndo.find((n) => n.id === "bL1")).toMatchObject({ x: -240, y: -30 });
+    expect(afterUndo.find((n) => n.id === "bL2")).toMatchObject({ x: -240, y: 26 });
+
+    // 7. Single-step redoTurn cleanly replays all 5 created nodes AND exact yielded coords of bL1 & bL2!
+    const redoRes = await controller.redoTurn(wsId);
+    expect(redoRes).not.toBeNull();
+    const afterRedo = (workspaces.get(wsId)?.nodes ?? []).filter((n) => n.deletedAt === null);
+    expect(afterRedo).toHaveLength(11);
+    expect(afterRedo.find((n) => n.id === "bL1")).toMatchObject(postTurnBL1Pos);
+    expect(afterRedo.find((n) => n.id === "bL2")).toMatchObject(postTurnBL2Pos);
+  });
 });
