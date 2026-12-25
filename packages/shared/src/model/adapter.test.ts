@@ -9,6 +9,7 @@ import {
   isProviderProfile,
   isStreamChunk,
   isStreamErrorCode,
+  isToolCallRequest,
   type ProviderProfile,
 } from "./adapter.js";
 
@@ -355,6 +356,152 @@ describe("model adapter & cloud-safe ProviderProfile contracts", () => {
         },
         { allowTableCellKeys: true },
       ),
+    ).toBe(true);
+  });
+
+  it("[v1.2-L1] validates native tool calling StreamChunk, ToolCallRequest, ContextMessage, and TOOLS_UNSUPPORTED error code", () => {
+    expect(isStreamErrorCode("TOOLS_UNSUPPORTED")).toBe(true);
+
+    expect(
+      isToolCallRequest({
+        id: "call_1",
+        name: "create_node",
+        argumentsJson: '{"title":"Root"}',
+        arguments: { title: "Root" },
+        thoughtSignature: "sig_gemini_opaque_token",
+      }),
+    ).toBe(true);
+    expect(
+      isToolCallRequest({
+        id: "call_2",
+        name: "inspect_spatial_layout",
+        argumentsJson: "",
+      }),
+    ).toBe(true);
+    expect(isToolCallRequest({ id: "", name: "create_node", argumentsJson: "{}" })).toBe(false);
+    expect(
+      isToolCallRequest({
+        id: "call_1",
+        name: "create_node",
+        argumentsJson: "[]",
+        arguments: [] as unknown as Record<string, unknown>,
+      }),
+    ).toBe(false);
+    expect(
+      isToolCallRequest({
+        id: "call_1",
+        name: "create_node",
+        argumentsJson: "{}",
+        thoughtSignature: 123,
+      }),
+    ).toBe(false);
+
+    expect(
+      isContextMessage({
+        role: "assistant",
+        content: "",
+        toolCalls: [
+          {
+            id: "call_1",
+            name: "create_node",
+            argumentsJson: '{"title":"Node A"}',
+            arguments: { title: "Node A" },
+            thoughtSignature: "sig-1",
+          },
+        ],
+      }),
+    ).toBe(true);
+    expect(
+      isContextMessage({
+        role: "assistant",
+        content: "",
+        toolCalls: [{ id: "", name: "bad", argumentsJson: "{}" }],
+      }),
+    ).toBe(false);
+    expect(
+      isContextMessage({
+        role: "tool",
+        content: '{"ok":true}',
+        toolCallId: "call_1",
+        toolName: "create_node",
+        isError: false,
+      }),
+    ).toBe(true);
+    expect(
+      isContextMessage({
+        role: "tool",
+        content: "missing toolCallId",
+      }),
+    ).toBe(false);
+    expect(
+      isContextMessage({
+        role: "tool",
+        content: "bad isError",
+        toolCallId: "call_1",
+        isError: "yes",
+      }),
+    ).toBe(false);
+
+    expect(
+      isStreamChunk({
+        type: "tool_call_start",
+        id: "call_1",
+        name: "create_node",
+        index: 0,
+      }),
+    ).toBe(true);
+    expect(
+      isStreamChunk({
+        type: "tool_call_start",
+        id: "call_1",
+        name: "create_node",
+        index: -1,
+      }),
+    ).toBe(false);
+    expect(
+      isStreamChunk({
+        type: "tool_call_delta",
+        id: "call_1",
+        index: 0,
+        argumentsDelta: '{"title":"Hi',
+      }),
+    ).toBe(true);
+    expect(
+      isStreamChunk({
+        type: "tool_call_delta",
+        id: "call_1",
+        index: 1.5,
+        argumentsDelta: "}",
+      }),
+    ).toBe(false);
+    expect(
+      isStreamChunk({
+        type: "tool_call_done",
+        index: 0,
+        call: {
+          id: "call_1",
+          name: "create_node",
+          argumentsJson: '{"title":"Hi"}',
+          arguments: { title: "Hi" },
+          thoughtSignature: "sig-xyz",
+        },
+      }),
+    ).toBe(true);
+    expect(
+      isStreamChunk({
+        type: "tool_call_done",
+        index: 0,
+        call: { id: "call_1", name: "", argumentsJson: "{}" },
+      }),
+    ).toBe(false);
+    expect(isStreamChunk({ type: "done", finishReason: "tool_calls" })).toBe(true);
+    expect(
+      isStreamChunk({
+        type: "error",
+        code: "TOOLS_UNSUPPORTED",
+        message: "HTTP 400: model does not support tools",
+        retryable: false,
+      }),
     ).toBe(true);
   });
 });

@@ -1,9 +1,15 @@
 import type {
   AdapterRuntimeContext,
+  ContextMessage,
   ModelAdapter,
   StreamChunk,
   StreamErrorCode,
+  StreamFinishReason,
   StreamRequest,
+  ToolCallRequest,
+  ToolChoice,
+  ToolDefinition,
+  ToolParameterSchema,
 } from "@adhd-brainstorm/shared";
 import {
   asNonNegativeInt,
@@ -11,11 +17,20 @@ import {
   executeStreamingFetch,
   mapThrownErrorToStreamError,
   normalizeBaseUrl,
+  type StreamingFetchResult,
   sanitizeErrorMessage,
 } from "./common.js";
 import { parseSseStream } from "./sseParser.js";
+import {
+  isToolsUnsupportedErrorMessage,
+  isToolsUnsupportedHttpError,
+  safeParseToolArguments,
+} from "./toolStreamParser.js";
 
 export const DEFAULT_GEMINI_BASE_URL = "https://generativelanguage.googleapis.com";
+
+const GEMINI_MIXED_SEARCH_AND_FUNCTION_TOOLS_PATTERN =
+  /google[_\s-]?search|search\s+tools?|multiple\s+tools|tool\s+use\s+with\s+function\s+calling\s+is\s+unsupported|cannot\s+use\s+both|combine.*search/i;
 
 function buildGeminiStreamUrl(baseUrl: string | undefined, model: string): string {
   const normalized = normalizeBaseUrl(baseUrl, DEFAULT_GEMINI_BASE_URL);
@@ -56,6 +71,185 @@ function mapGeminiError(errorObj: Record<string, unknown>): {
 }
 
 /**
+ * Recursively strips JSON Schema fields rejected by Gemini `v1beta` `Schema` proto
+ * (such as `additionalProperties`, `$schema`, `$ref`, `oneOf`, `anyOf`, `default`)
+ * while preserving the supported OpenAPI 3.0 subset (`type`, `description`, `enum`,
+ * `items`, `properties`, `required`).
+ */
+export function sanitizeGeminiSchema(schema: ToolParameterSchema): Record<string, unknown> {
+  const out: Record<string, unknown> = {
+    type: schema.type,
+  };
+  if (typeof schema.description === "string" && schema.description.length > 0) {
+    out.description = schema.description;
+  }
+  if (Array.isArray(schema.enum) && schema.enum.length > 0) {
+    out.enum = [...schema.enum];
+  }
+  if (schema.items !== undefined) {
+    out.items = sanitizeGeminiSchema(schema.items);
+  }
+  if (schema.properties !== undefined) {
+    const cleanProps: Record<string, unknown> = {};
+    for (const [propName, propSchema] of Object.entries(schema.properties)) {
+      cleanProps[propName] = sanitizeGeminiSchema(propSchema);
+    }
+    out.properties = cleanProps;
+  }
+  if (Array.isArray(schema.required) && schema.required.length > 0) {
+    out.required = [...schema.required];
+  }
+  return out;
+}
+
+function serializeGeminiFunctionDeclarations(
+  tools: readonly ToolDefinition[],
+): Array<Record<string, unknown>> {
+  return tools.map((tool) => ({
+    name: tool.name,
+    description: tool.description,
+    parameters: sanitizeGeminiSchema(tool.parameters),
+  }));
+}
+
+function serializeGeminiToolConfig(toolChoice: ToolChoice): Record<string, unknown> {
+  if (toolChoice === "auto") {
+    return { functionCallingConfig: { mode: "AUTO" } };
+  }
+  if (toolChoice === "none") {
+    return { functionCallingConfig: { mode: "NONE" } };
+  }
+  if (toolChoice === "required") {
+    return { functionCallingConfig: { mode: "ANY" } };
+  }
+  return {
+    functionCallingConfig: {
+      mode: "ANY",
+      allowedFunctionNames: [toolChoice.name],
+    },
+  };
+}
+
+function parseGeminiToolArgs(call: ToolCallRequest): Record<string, unknown> {
+  if (call.arguments && isPlainRecord(call.arguments)) {
+    return { ...call.arguments };
+  }
+  const parsed = safeParseToolArguments(call.argumentsJson);
+  return parsed.ok ? { ...parsed.value } : {};
+}
+
+function buildGeminiFunctionResponseObject(
+  content: string,
+  isError: boolean | undefined,
+): Record<string, unknown> {
+  const trimmed = content.trim();
+  if (trimmed.length > 0) {
+    try {
+      const parsed: unknown = JSON.parse(trimmed);
+      if (isPlainRecord(parsed)) {
+        return isError ? { ...parsed, isError: true } : parsed;
+      }
+    } catch {
+      // Plain text response; wrap in a structured object required by Gemini `Struct`.
+    }
+  }
+  if (isError) {
+    return { error: content };
+  }
+  return { result: content };
+}
+
+function buildGeminiContents(reqMessages: readonly ContextMessage[]): {
+  systemParts: string[];
+  contents: Array<{ role: "user" | "model"; parts: Array<Record<string, unknown>> }>;
+} {
+  const systemParts: string[] = [];
+  const contents: Array<{ role: "user" | "model"; parts: Array<Record<string, unknown>> }> = [];
+  const toolCallIdToName = new Map<string, string>();
+
+  for (const msg of reqMessages) {
+    if (msg.role === "assistant" && msg.toolCalls) {
+      for (const call of msg.toolCalls) {
+        toolCallIdToName.set(call.id, call.name);
+      }
+    }
+  }
+
+  const pushTurnParts = (role: "user" | "model", parts: Array<Record<string, unknown>>): void => {
+    if (parts.length === 0) {
+      return;
+    }
+    const previousTurn = contents[contents.length - 1];
+    if (previousTurn && previousTurn.role === role) {
+      previousTurn.parts.push(...parts);
+    } else {
+      contents.push({ role, parts });
+    }
+  };
+
+  for (const msg of reqMessages) {
+    if (msg.role === "system") {
+      if (msg.content.trim().length > 0) {
+        systemParts.push(msg.content);
+      }
+      continue;
+    }
+
+    if (msg.role === "tool") {
+      const resolvedName =
+        (typeof msg.toolName === "string" && msg.toolName.trim().length > 0
+          ? msg.toolName.trim()
+          : undefined) ??
+        (msg.toolCallId ? toolCallIdToName.get(msg.toolCallId) : undefined) ??
+        "tool";
+      pushTurnParts("user", [
+        {
+          functionResponse: {
+            name: resolvedName,
+            response: buildGeminiFunctionResponseObject(msg.content, msg.isError),
+          },
+        },
+      ]);
+      continue;
+    }
+
+    if (msg.role === "assistant" && msg.toolCalls && msg.toolCalls.length > 0) {
+      const parts: Array<Record<string, unknown>> = [];
+      if (msg.content.length > 0) {
+        parts.push({ text: msg.content });
+      }
+      for (const call of msg.toolCalls) {
+        parts.push({
+          functionCall: {
+            name: call.name,
+            args: parseGeminiToolArgs(call),
+          },
+          ...(typeof call.thoughtSignature === "string" && call.thoughtSignature.length > 0
+            ? { thoughtSignature: call.thoughtSignature }
+            : {}),
+        });
+      }
+      pushTurnParts("model", parts);
+      continue;
+    }
+
+    const geminiRole: "user" | "model" = msg.role === "assistant" ? "model" : "user";
+    pushTurnParts(geminiRole, [{ text: msg.content }]);
+  }
+
+  return { systemParts, contents };
+}
+
+function isGeminiMixedToolsHttpError(
+  fetched: Extract<StreamingFetchResult, { ok: false }>,
+): boolean {
+  return (
+    (fetched.httpStatus === 400 || fetched.httpStatus === 422) &&
+    GEMINI_MIXED_SEARCH_AND_FUNCTION_TOOLS_PATTERN.test(fetched.errorChunk.message)
+  );
+}
+
+/**
  * Native Google Gemini SSE streaming adapter
  * (`POST {baseUrl}/v1beta/models/{model}:streamGenerateContent?alt=sse`).
  */
@@ -68,6 +262,8 @@ export class GeminiAdapter implements ModelAdapter {
     const secrets = [secret, runtime.authToken];
     const model = req.model || runtime.profile.defaultModel;
     const targetUrl = buildGeminiStreamUrl(runtime.profile.baseUrl, model);
+    const hasTools = Array.isArray(req.tools) && req.tools.length > 0;
+    const wantsGoogleSearch = req.enableProviderWebSearch === true;
 
     const headers: Record<string, string> = {
       "Content-Type": "application/json",
@@ -78,69 +274,113 @@ export class GeminiAdapter implements ModelAdapter {
       headers["x-goog-api-key"] = secret.trim();
     }
 
-    const systemParts: string[] = [];
-    const contents: Array<{ role: "user" | "model"; parts: Array<{ text: string }> }> = [];
+    const { systemParts, contents } = buildGeminiContents(req.messages);
 
-    for (const msg of req.messages) {
-      if (msg.role === "system") {
-        if (msg.content.trim().length > 0) {
-          systemParts.push(msg.content);
-        }
-      } else {
-        const geminiRole: "user" | "model" = msg.role === "assistant" ? "model" : "user";
-        const previousTurn = contents[contents.length - 1];
-        if (previousTurn && previousTurn.role === geminiRole) {
-          previousTurn.parts.push({ text: msg.content });
-        } else {
-          contents.push({
-            role: geminiRole,
-            parts: [{ text: msg.content }],
-          });
-        }
-      }
-    }
-
-    const body: Record<string, unknown> = {
-      contents,
-    };
-    if (systemParts.length > 0) {
-      body.systemInstruction = {
-        parts: [{ text: systemParts.join("\n\n") }],
+    const buildRequestBody = (includeGoogleSearch: boolean): Record<string, unknown> => {
+      const body: Record<string, unknown> = {
+        contents,
       };
-    }
+      if (systemParts.length > 0) {
+        body.systemInstruction = {
+          parts: [{ text: systemParts.join("\n\n") }],
+        };
+      }
 
-    const generationConfig: Record<string, unknown> = {};
-    if (req.temperature !== undefined) {
-      generationConfig.temperature = req.temperature;
-    }
-    const validMaxTokens = asPositiveInt(req.maxTokens);
-    if (validMaxTokens !== undefined) {
-      generationConfig.maxOutputTokens = validMaxTokens;
-    }
-    if (Object.keys(generationConfig).length > 0) {
-      body.generationConfig = generationConfig;
-    }
+      const generationConfig: Record<string, unknown> = {};
+      if (req.temperature !== undefined) {
+        generationConfig.temperature = req.temperature;
+      }
+      const validMaxTokens = asPositiveInt(req.maxTokens);
+      if (validMaxTokens !== undefined) {
+        generationConfig.maxOutputTokens = validMaxTokens;
+      }
+      if (Object.keys(generationConfig).length > 0) {
+        body.generationConfig = generationConfig;
+      }
 
-    const fetched = await executeStreamingFetch({
+      const toolsList: Array<Record<string, unknown>> = [];
+      if (hasTools && req.tools) {
+        toolsList.push({
+          functionDeclarations: serializeGeminiFunctionDeclarations(req.tools),
+        });
+      }
+      if (includeGoogleSearch) {
+        toolsList.push({ google_search: {} });
+      }
+      if (toolsList.length > 0) {
+        body.tools = toolsList;
+      }
+      if (hasTools && req.toolChoice !== undefined) {
+        body.toolConfig = serializeGeminiToolConfig(req.toolChoice);
+      }
+
+      return body;
+    };
+
+    let fetched = await executeStreamingFetch({
       targetUrl,
       headers,
-      body,
+      body: buildRequestBody(wantsGoogleSearch),
       runtime,
       signal: req.signal,
       secretsToRedact: secrets,
     });
 
+    // Some Gemini endpoints reject mixing `functionDeclarations` and `google_search` in the
+    // same request. Retry ONCE cleanly with `functionDeclarations` alone so tool calling works.
+    if (
+      !fetched.ok &&
+      hasTools &&
+      wantsGoogleSearch &&
+      !req.signal.aborted &&
+      isGeminiMixedToolsHttpError(fetched)
+    ) {
+      const retryRuntime: AdapterRuntimeContext =
+        fetched.usedProxy &&
+        runtime.profile.config.useProxy !== true &&
+        typeof runtime.fallbackProxyUrl === "string" &&
+        runtime.fallbackProxyUrl.trim().length > 0
+          ? {
+              ...runtime,
+              profile: {
+                ...runtime.profile,
+                config: { ...runtime.profile.config, useProxy: true },
+              },
+              proxyUrl: runtime.fallbackProxyUrl.trim(),
+            }
+          : runtime;
+      fetched = await executeStreamingFetch({
+        targetUrl,
+        headers,
+        body: buildRequestBody(false),
+        runtime: retryRuntime,
+        signal: req.signal,
+        secretsToRedact: secrets,
+      });
+    }
+
     if (!fetched.ok) {
+      if (hasTools && isToolsUnsupportedHttpError(fetched.httpStatus, fetched.errorChunk.message)) {
+        yield {
+          type: "error",
+          code: "TOOLS_UNSUPPORTED",
+          message: fetched.errorChunk.message,
+          retryable: false,
+        };
+        return;
+      }
       yield fetched.errorChunk;
       return;
     }
 
     yield { type: "start", model, startedAt: Date.now() };
 
-    let finishReason: "stop" | "length" | "aborted" = "stop";
+    let finishReason: StreamFinishReason = "stop";
     let inputTokens: number | undefined;
     let outputTokens: number | undefined;
     let cacheReadInputTokens: number | undefined;
+    let nextToolIndex = 0;
+    let sawFunctionCall = false;
 
     try {
       for await (const event of parseSseStream(
@@ -170,11 +410,13 @@ export class GeminiAdapter implements ModelAdapter {
             typeof payload.error.message === "string"
               ? payload.error.message
               : "Gemini streaming error";
+          const sanitizedMsg = sanitizeErrorMessage(rawMsg, secrets);
+          const toolsUnsupported = hasTools && isToolsUnsupportedErrorMessage(sanitizedMsg);
           yield {
             type: "error",
-            code: mapped.code,
-            message: sanitizeErrorMessage(rawMsg, secrets),
-            retryable: mapped.retryable,
+            code: toolsUnsupported ? "TOOLS_UNSUPPORTED" : mapped.code,
+            message: sanitizedMsg,
+            retryable: toolsUnsupported ? false : mapped.retryable,
           };
           return;
         }
@@ -184,12 +426,58 @@ export class GeminiAdapter implements ModelAdapter {
           if (isPlainRecord(candidate)) {
             if (isPlainRecord(candidate.content) && Array.isArray(candidate.content.parts)) {
               for (const part of candidate.content.parts) {
-                if (isPlainRecord(part) && typeof part.text === "string" && part.text.length > 0) {
+                if (!isPlainRecord(part)) {
+                  continue;
+                }
+                if (typeof part.text === "string" && part.text.length > 0) {
                   if (part.thought === true) {
                     yield { type: "thinking", text: part.text };
                   } else {
                     yield { type: "delta", text: part.text };
                   }
+                }
+                if (
+                  isPlainRecord(part.functionCall) &&
+                  typeof part.functionCall.name === "string" &&
+                  part.functionCall.name.trim().length > 0
+                ) {
+                  const fc = part.functionCall;
+                  const fcName = part.functionCall.name;
+                  const toolIndex = nextToolIndex;
+                  nextToolIndex += 1;
+                  const callId =
+                    typeof fc.id === "string" && fc.id.trim().length > 0
+                      ? fc.id.trim()
+                      : `gemini_call_${req.requestId}_${toolIndex}`;
+                  const argsObj = isPlainRecord(fc.args) ? fc.args : {};
+                  const argumentsJson = JSON.stringify(argsObj);
+                  const thoughtSignature =
+                    typeof part.thoughtSignature === "string" && part.thoughtSignature.length > 0
+                      ? part.thoughtSignature
+                      : typeof part.thought_signature === "string" &&
+                          part.thought_signature.length > 0
+                        ? part.thought_signature
+                        : undefined;
+
+                  sawFunctionCall = true;
+                  yield {
+                    type: "tool_call_start",
+                    id: callId,
+                    name: fcName,
+                    index: toolIndex,
+                  };
+                  const call: ToolCallRequest = {
+                    id: callId,
+                    name: fcName,
+                    argumentsJson,
+                    arguments: argsObj,
+                    ...(thoughtSignature !== undefined ? { thoughtSignature } : {}),
+                  };
+                  yield {
+                    type: "tool_call_done",
+                    call,
+                    index: toolIndex,
+                  };
                 }
               }
             }
@@ -227,6 +515,10 @@ export class GeminiAdapter implements ModelAdapter {
         retryable: false,
       };
       return;
+    }
+
+    if (sawFunctionCall && finishReason === "stop") {
+      finishReason = "tool_calls";
     }
 
     if (
