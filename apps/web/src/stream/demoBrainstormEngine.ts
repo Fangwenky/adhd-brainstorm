@@ -11,8 +11,10 @@ import {
   clampUtf16Safe,
   type GraphOp,
   type ModelAdapter,
+  type NodeSourceCitation,
   type StreamChunk,
   type StreamRequest,
+  type ToolCallRequest,
 } from "@adhd-brainstorm/shared";
 
 export const DEMO_BRAINSTORM_PROFILE_ID = "demo-brainstorm";
@@ -762,11 +764,618 @@ function waitDelay(ms: number, signal: AbortSignal): Promise<void> {
   });
 }
 
+interface DemoToolCallSpec {
+  readonly id: string;
+  readonly name: string;
+  readonly args: Readonly<Record<string, unknown>>;
+}
+
+interface DemoToolRoundPlan {
+  readonly chatText?: string;
+  readonly toolCalls: readonly DemoToolCallSpec[];
+}
+
+function getInitialUserPromptFromMessages(messages: readonly ContextMessage[]): {
+  readonly canvasState: string;
+  readonly userMessage: string;
+  readonly existingNodes: readonly ParsedAliasNode[];
+  readonly topic: string;
+} {
+  const firstUser =
+    messages.find((m) => m.role === "user" && m.content.includes("<user_message>")) ??
+    [...messages].reverse().find((m) => m.role === "user");
+  const rawContent = firstUser?.content ?? "";
+  const canvasState = extractTagContent(rawContent, "canvas_state");
+  const userMessage = extractTagContent(rawContent, "user_message") || rawContent.trim();
+  const existingNodes = parseCanvasAliases(canvasState);
+  const topic = deriveTopicLabel(userMessage);
+  return { canvasState, userMessage, existingNodes, topic };
+}
+
+function parseUrlsFromSearchToolMessages(
+  messages: readonly ContextMessage[],
+): NodeSourceCitation[] {
+  const citations: NodeSourceCitation[] = [];
+  const seen = new Set<string>();
+  const urlLineRe =
+    /^\s*\d+\.\s+(.+?)\s+\(([^|)]+?)(?:\s*\|[^)]+)?\)\s*\n\s*URL:\s*(https?:\/\/\S+)(?:\n\s*(.+))?/gm;
+
+  for (const msg of messages) {
+    if (msg.role !== "tool" || msg.toolName !== "web_search") {
+      continue;
+    }
+    let match = urlLineRe.exec(msg.content);
+    while (match !== null) {
+      const title = (match[1] ?? "").trim();
+      const siteName = (match[2] ?? "").trim();
+      const url = (match[3] ?? "").trim();
+      const snippet = (match[4] ?? "").trim();
+      if (url.length > 0 && !seen.has(url)) {
+        seen.add(url);
+        citations.push({
+          url,
+          title: title || siteName || url,
+          ...(siteName ? { siteName } : {}),
+          ...(snippet ? { snippet } : {}),
+        });
+      }
+      match = urlLineRe.exec(msg.content);
+    }
+  }
+  return citations;
+}
+
+function parseClarifyFocusFromMessages(messages: readonly ContextMessage[]): {
+  readonly skipped: boolean;
+  readonly focusLabel: string;
+} {
+  const askToolMsg = messages.find((m) => m.role === "tool" && m.toolName === "ask_user");
+  if (!askToolMsg) {
+    return { skipped: true, focusLabel: "全维度均衡" };
+  }
+  try {
+    const parsed = JSON.parse(askToolMsg.content) as {
+      skipped?: boolean;
+      summaryLine?: string;
+      answers?: Array<{ selectedLabels?: string[]; customText?: string }>;
+    };
+    if (parsed.skipped === true) {
+      return { skipped: true, focusLabel: "全维度均衡" };
+    }
+    const firstLabel = parsed.answers?.[0]?.selectedLabels?.[0]?.trim();
+    return {
+      skipped: false,
+      focusLabel: firstLabel && firstLabel.length > 0 ? firstLabel : "定向深入",
+    };
+  } catch {
+    return { skipped: false, focusLabel: "定向深入" };
+  }
+}
+
+function buildDemoSpatialToolPlan(
+  req: StreamRequest,
+  userMessage: string,
+  existingNodes: readonly ParsedAliasNode[],
+): DemoToolRoundPlan | null {
+  const hasSpatialTools =
+    req.tools?.some((t) => t.name === "move_subtree") === true &&
+    req.tools?.some((t) => t.name === "arrange_nodes") === true;
+  if (!hasSpatialTools || existingNodes.length === 0) {
+    return null;
+  }
+
+  // Check if a spatial tool already executed in this turn -> finish with honest spatial receipt
+  const spatialToolNames = new Set([
+    "move_subtree",
+    "set_branch_side",
+    "arrange_nodes",
+    "organize_layout",
+  ]);
+  const ranSpatialTool = req.messages.some(
+    (m) => m.role === "tool" && m.toolName !== undefined && spatialToolNames.has(m.toolName),
+  );
+  if (ranSpatialTool) {
+    return {
+      chatText: "已完成空间排布调整并确保卡片零重叠，可随时按 ⌘Z 一步撤回。",
+      toolCalls: [],
+    };
+  }
+
+  const lower = userMessage.toLowerCase();
+  const rootNode = existingNodes.find((n) => n.isRoot) ?? existingNodes[0];
+  const referencedNodes = existingNodes.filter((n) => n.isReferenced);
+  const l1Branches = existingNodes.filter(
+    (n) => !n.isRoot && n.alias !== rootNode?.alias && n.depth === 1,
+  );
+  const nonRootNodes = existingNodes.filter((n) => !n.isRoot && n.alias !== rootNode?.alias);
+  const targetNode = referencedNodes[0] ?? l1Branches[0] ?? nonRootNodes[0] ?? rootNode;
+  const rootAlias = rootNode?.alias ?? "N1";
+  const targetAlias = targetNode?.alias ?? rootAlias;
+
+  // 1. Arrange patterns (two_column_compare / row / column / grid / timeline_horizontal)
+  const arrangeTargets =
+    referencedNodes.length >= 2
+      ? referencedNodes.map((n) => n.alias)
+      : l1Branches.length >= 2
+        ? l1Branches.slice(0, 4).map((n) => n.alias)
+        : nonRootNodes.length >= 2
+          ? nonRootNodes.slice(0, 4).map((n) => n.alias)
+          : existingNodes.slice(0, 4).map((n) => n.alias);
+
+  if (/并排对比|两列对比|双列对比|two_column_compare/.test(lower)) {
+    return {
+      toolCalls: [
+        {
+          id: "demo_spatial_arrange",
+          name: "arrange_nodes",
+          args: {
+            nodeIds: arrangeTargets,
+            pattern: "two_column_compare",
+            anchor: "below_all",
+            gap: "balanced",
+          },
+        },
+      ],
+    };
+  }
+  if (/水平时间线|时间线横排|timeline_horizontal/.test(lower)) {
+    return {
+      toolCalls: [
+        {
+          id: "demo_spatial_arrange",
+          name: "arrange_nodes",
+          args: {
+            nodeIds: arrangeTargets,
+            pattern: "timeline_horizontal",
+            anchor: "in_place",
+            gap: "balanced",
+          },
+        },
+      ],
+    };
+  }
+  if (/横排|横向排列|排成一行|并排|\brow\b/.test(lower)) {
+    return {
+      toolCalls: [
+        {
+          id: "demo_spatial_arrange",
+          name: "arrange_nodes",
+          args: {
+            nodeIds: arrangeTargets,
+            pattern: "row",
+            anchor: "in_place",
+            gap: "balanced",
+          },
+        },
+      ],
+    };
+  }
+  if (/竖排|纵向排列|排成一列|\bcolumn\b/.test(lower)) {
+    return {
+      toolCalls: [
+        {
+          id: "demo_spatial_arrange",
+          name: "arrange_nodes",
+          args: {
+            nodeIds: arrangeTargets,
+            pattern: "column",
+            anchor: "in_place",
+            gap: "balanced",
+          },
+        },
+      ],
+    };
+  }
+  if (/网格|宫格|\bgrid\b/.test(lower)) {
+    return {
+      toolCalls: [
+        {
+          id: "demo_spatial_arrange",
+          name: "arrange_nodes",
+          args: {
+            nodeIds: arrangeTargets,
+            pattern: "grid",
+            anchor: "in_place",
+            gap: "balanced",
+          },
+        },
+      ],
+    };
+  }
+
+  // 2. Density / mode organize_layout (compact / spacious / by_group)
+  if (/整理成紧凑|紧凑布局|紧凑一点|\bcompact\b/.test(lower)) {
+    return {
+      toolCalls: [
+        {
+          id: "demo_spatial_organize",
+          name: "organize_layout",
+          args: {
+            scope: "workspace",
+            mode: "balanced",
+            density: "compact",
+          },
+        },
+      ],
+    };
+  }
+  if (/整理成宽松|宽松布局|拉开间距|宽松一点|\bspacious\b/.test(lower)) {
+    return {
+      toolCalls: [
+        {
+          id: "demo_spatial_organize",
+          name: "organize_layout",
+          args: {
+            scope: "workspace",
+            mode: "balanced",
+            density: "spacious",
+          },
+        },
+      ],
+    };
+  }
+  if (/按群整理|分组整理|by_group/.test(lower)) {
+    return {
+      toolCalls: [
+        {
+          id: "demo_spatial_organize",
+          name: "organize_layout",
+          args: {
+            scope: "workspace",
+            mode: "by_group",
+            density: "balanced",
+          },
+        },
+      ],
+    };
+  }
+
+  // 3. Explicit subtree relocation (independent zone / corner / above / below / viewport center)
+  const wantsSubtreeMove =
+    /独立(?:成)?区|左上|右上|左下|右下|上方|下方|顶部|底部|视口中心|挪到左|挪到右|move\s+subtree/.test(
+      lower,
+    );
+  if (wantsSubtreeMove) {
+    const placement = /左上/.test(lower)
+      ? "top_left"
+      : /右上/.test(lower)
+        ? "top_right"
+        : /左下/.test(lower)
+          ? "bottom_left"
+          : /右下/.test(lower)
+            ? "bottom_right"
+            : /上方|顶部/.test(lower)
+              ? "above"
+              : /下方|底部/.test(lower)
+                ? "below"
+                : /视口中心/.test(lower)
+                  ? "near_viewport_center"
+                  : /右/.test(lower)
+                    ? "right_of"
+                    : "left_of";
+    return {
+      toolCalls: [
+        {
+          id: "demo_spatial_move",
+          name: "move_subtree",
+          args: {
+            nodeId: targetAlias,
+            placement,
+            ...(targetAlias !== rootAlias ? { referenceNodeId: rootAlias } : {}),
+            pin: true,
+          },
+        },
+      ],
+    };
+  }
+
+  // 4. Branch side flip (left / right)
+  const wantsLeftSide =
+    /放到?左[边侧]|放左[边侧]|切到?左[边侧]|移到?左[边侧]|move.*left|left\s+side/.test(lower);
+  const wantsRightSide =
+    /放到?右[边侧]|放右[边侧]|切到?右[边侧]|移到?右[边侧]|move.*right|right\s+side/.test(lower);
+  if (wantsLeftSide || wantsRightSide) {
+    const side = wantsLeftSide ? "left" : "right";
+    const isL1 = targetNode !== undefined && !targetNode.isRoot && targetNode.depth === 1;
+    if (isL1) {
+      return {
+        toolCalls: [
+          {
+            id: "demo_spatial_side",
+            name: "set_branch_side",
+            args: {
+              nodeId: targetAlias,
+              side,
+            },
+          },
+        ],
+      };
+    }
+    return {
+      toolCalls: [
+        {
+          id: "demo_spatial_move_side",
+          name: "move_subtree",
+          args: {
+            nodeId: targetAlias,
+            placement: side === "left" ? "left_of" : "right_of",
+            ...(targetAlias !== rootAlias ? { referenceNodeId: rootAlias } : {}),
+            pin: true,
+          },
+        },
+      ],
+    };
+  }
+
+  return null;
+}
+
+function buildDemoExploreRoundPlan(req: StreamRequest): DemoToolRoundPlan | null {
+  const isExploreMode = req.tools?.some((t) => t.name === "ask_user") === true;
+  if (!isExploreMode) {
+    return null;
+  }
+
+  const { userMessage, existingNodes, topic } = getInitialUserPromptFromMessages(req.messages);
+
+  // If user issued a spatial rearrangement command on a populated canvas even in explore mode, handle it directly!
+  const spatialPlan = buildDemoSpatialToolPlan(req, userMessage, existingNodes);
+  if (spatialPlan !== null) {
+    return spatialPlan;
+  }
+
+  const lastMessage = req.messages[req.messages.length - 1];
+  const isCriticPass =
+    lastMessage?.role === "user" && lastMessage.content.includes("[CRITIC_SELF_CHECK]");
+  if (isCriticPass) {
+    return {
+      chatText:
+        "自检完成：左右分支均衡、关键叶子均附带结构化来源引用且无重复节点，可随时点选卡片查看出处或按 ⌘Z 一步撤回。",
+      toolCalls: [],
+    };
+  }
+
+  const toolMessages = req.messages.filter((m) => m.role === "tool");
+  const hasAskUserResult = toolMessages.some((m) => m.toolName === "ask_user");
+  const hasWebSearchResult = toolMessages.some((m) => m.toolName === "web_search");
+  const hasCreatedNodes = toolMessages.some((m) => m.toolName === "create_node");
+  const hasWebSearchTool = req.tools?.some((t) => t.name === "web_search") === true;
+
+  // Round 1: Ask 2 crisp, high-leverage clarifying questions
+  if (!hasAskUserResult && !hasCreatedNodes) {
+    return {
+      toolCalls: [
+        {
+          id: "demo_ask_user_1",
+          name: "ask_user",
+          args: {
+            summary: `开始深度探索「${topic}」前，先确认 2 个方向以聚焦地图结构。`,
+            questions: [
+              {
+                id: "q_focus",
+                question: "本次探索更侧重哪个维度？",
+                options: [
+                  { label: "架构与技术选型", value: "architecture", recommended: true },
+                  { label: "落地路线与避坑", value: "roadmap" },
+                  { label: "全维度均衡拆解", value: "balanced" },
+                ],
+                allowCustom: true,
+                multiSelect: false,
+              },
+              {
+                id: "q_format",
+                question: "希望优先附带哪类结构化卡片？",
+                options: [
+                  { label: "方案对比表", value: "table", recommended: true },
+                  { label: "阶段里程碑时间线", value: "timeline" },
+                  { label: "仅保留精简导图树", value: "tree_only" },
+                ],
+                allowCustom: false,
+                multiSelect: false,
+              },
+            ],
+          },
+        },
+      ],
+    };
+  }
+
+  // Round 2: Simulate concurrent web_search research phase when web search is enabled
+  if (hasWebSearchTool && !hasWebSearchResult && !hasCreatedNodes) {
+    return {
+      toolCalls: [
+        {
+          id: "demo_search_1",
+          name: "web_search",
+          args: {
+            query: `${topic} architecture trade-offs`,
+            maxResults: 3,
+            recency: "year",
+          },
+        },
+        {
+          id: "demo_search_2",
+          name: "web_search",
+          args: {
+            query: `${topic} engineering best practices`,
+            maxResults: 3,
+            recency: "year",
+          },
+        },
+      ],
+    };
+  }
+
+  // Round 3: Incrementally grow a balanced multi-level knowledge map with verified structured sources
+  if (!hasCreatedNodes) {
+    const clarify = parseClarifyFocusFromMessages(req.messages);
+    const searchCitations = hasWebSearchTool ? parseUrlsFromSearchToolMessages(req.messages) : [];
+    const fallbackCitations: NodeSourceCitation[] = hasWebSearchTool
+      ? [
+          {
+            url: "https://docs.example.org/guides/architecture",
+            title: `${topic} · 架构权衡与工程实践`,
+            siteName: "docs.example.org",
+            snippet: `总结「${topic}」核心设计边界与生产落地最佳实践。`,
+          },
+          {
+            url: "https://research.example.dev/benchmarks/matrix",
+            title: `${topic} · 主流方案基准评测`,
+            siteName: "research.example.dev",
+            snippet: "对比主流技术路线在延迟、一致性与维护成本上的真实表现。",
+          },
+        ]
+      : [];
+    const citeA = hasWebSearchTool ? (searchCitations[0] ?? fallbackCitations[0]) : undefined;
+    const citeB = hasWebSearchTool
+      ? (searchCitations[1] ?? fallbackCitations[1] ?? citeA)
+      : undefined;
+    const rootFocusTitle = clarify.skipped ? topic : `${topic}`;
+
+    return {
+      toolCalls: [
+        {
+          id: "demo_ex_1",
+          name: "create_node",
+          args: {
+            tempId: "t_ex_root",
+            kind: "note",
+            title: rootFocusTitle,
+            isRoot: true,
+          },
+        },
+        {
+          id: "demo_ex_2",
+          name: "create_node",
+          args: {
+            tempId: "t_ex_arch",
+            parentId: "t_ex_root",
+            kind: "note",
+            title: "核心架构与边界",
+          },
+        },
+        {
+          id: "demo_ex_3",
+          name: "create_node",
+          args: {
+            tempId: "t_ex_tradeoff",
+            parentId: "t_ex_root",
+            kind: "note",
+            title: "关键权衡与风险",
+          },
+        },
+        {
+          id: "demo_ex_4",
+          name: "create_node",
+          args: {
+            tempId: "t_ex_delivery",
+            parentId: "t_ex_root",
+            kind: "note",
+            title: `演进路线（${clarify.focusLabel}）`,
+          },
+        },
+        {
+          id: "demo_ex_5",
+          name: "create_node",
+          args: {
+            tempId: "t_ex_leaf1",
+            parentId: "t_ex_arch",
+            kind: "note",
+            title: "状态同步与一致性模型",
+            content: `围绕「${topic}」优先采用可回溯单一数据源，将高频写入与持久化边界解耦。`,
+            ...(citeA ? { sources: [citeA] } : {}),
+          },
+        },
+        {
+          id: "demo_ex_6",
+          name: "create_node",
+          args: {
+            tempId: "t_ex_leaf2",
+            parentId: "t_ex_tradeoff",
+            kind: "note",
+            title: "常见瓶颈与降级兜底",
+            content: "针对网络抖动、冲突合并与体积上限预设熔断与降级策略，防止单点故障扩大。",
+            ...(citeB ? { sources: [citeB] } : {}),
+          },
+        },
+        {
+          id: "demo_ex_7",
+          name: "create_node",
+          args: {
+            tempId: "t_ex_leaf3",
+            parentId: "t_ex_delivery",
+            kind: "note",
+            title: "分阶段验证与回滚基线",
+            content: "先通过最小闭环验证端到端延迟与正确率，再按灰度节奏逐步放量。",
+            ...(citeA ? { sources: [citeA] } : {}),
+          },
+        },
+        {
+          id: "demo_ex_8",
+          name: "create_node",
+          args: {
+            tempId: "t_ex_table",
+            parentId: "t_ex_root",
+            kind: "table",
+            title: "方案对比矩阵",
+            table: {
+              caption: `${topic} 选型对比`,
+              columns: [
+                { id: "opt", label: "路线", align: "left" },
+                { id: "pro", label: "核心优势", align: "left" },
+                { id: "risk", label: "主要权衡", align: "left" },
+              ],
+              rows: [
+                {
+                  id: "r1",
+                  cells: [
+                    { columnId: "opt", value: "轻量本地优先" },
+                    { columnId: "pro", value: "响应快、运维极简" },
+                    { columnId: "risk", value: "跨端冲突需增量同步" },
+                  ],
+                },
+                {
+                  id: "r2",
+                  cells: [
+                    { columnId: "opt", value: "云端协同架构" },
+                    { columnId: "pro", value: "多端实时一致" },
+                    { columnId: "risk", value: "初期架构与带宽成本更高" },
+                  ],
+                },
+              ],
+            },
+            ...(citeB ? { sources: [citeB] } : {}),
+          },
+        },
+        {
+          id: "demo_ex_9",
+          name: "connect_nodes",
+          args: {
+            sourceId: "t_ex_leaf1",
+            targetId: "t_ex_table",
+            kind: "cross_link",
+            label: "对比",
+          },
+        },
+      ],
+    };
+  }
+
+  // Round 4: Wrap up build phase (triggers on-demand Critic self-check in Explore mode!)
+  return {
+    chatText: `已完成围绕「${topic}」的探索建图与来源整理。`,
+    toolCalls: [],
+  };
+}
+
 /**
  * Zero-key deterministic streaming `ModelAdapter` for Brainstorm Demo mode.
- * Streams standard `<!--CHAT-->` + NDJSON `<!--GRAPH_OPS-->` + `<!--END_OPS-->` chunks so it
- * executes through 100% the exact same `BrainstormController` + `brainstormStream` + `graphOps` +
- * `autoLayout` pipeline as real BYOK models.
+ * - In `fast` mode: streams Plan-A NDJSON (`<!--CHAT-->` + `<!--GRAPH_OPS-->`) for full backward
+ *   compatibility, and executes native spatial tool calls (`move_subtree`, `set_branch_side`,
+ *   `arrange_nodes`, `organize_layout`) when spatial rearrangement commands are issued.
+ * - In `explore` mode: executes the complete native Tool Calling Explore lifecycle
+ *   (`ask_user` clarification -> `web_search` research -> live incremental `create_node` with
+ *   structured `sources` -> on-demand Critic self-check).
  */
 export class DemoBrainstormModelAdapter implements ModelAdapter {
   readonly kind = "openai_compat" as const;
@@ -788,6 +1397,87 @@ export class DemoBrainstormModelAdapter implements ModelAdapter {
     this.now = options.now ?? (() => Date.now());
   }
 
+  private async *emitToolRound(
+    plan: DemoToolRoundPlan,
+    signal: AbortSignal,
+  ): AsyncIterable<StreamChunk> {
+    if (plan.chatText && plan.chatText.length > 0) {
+      const chars = Array.from(plan.chatText);
+      for (let cursor = 0; cursor < chars.length; cursor += this.chunkSize) {
+        if (signal.aborted) {
+          yield { type: "done", finishReason: "aborted" };
+          return;
+        }
+        if (this.chunkDelayMs > 0 && cursor > 0) {
+          await waitDelay(this.chunkDelayMs, signal);
+          if (signal.aborted) {
+            yield { type: "done", finishReason: "aborted" };
+            return;
+          }
+        }
+        yield { type: "delta", text: chars.slice(cursor, cursor + this.chunkSize).join("") };
+      }
+    }
+
+    for (let idx = 0; idx < plan.toolCalls.length; idx += 1) {
+      if (signal.aborted) {
+        yield { type: "done", finishReason: "aborted" };
+        return;
+      }
+      const spec = plan.toolCalls[idx];
+      if (!spec) {
+        continue;
+      }
+      const argsJson = JSON.stringify(spec.args);
+      yield { type: "tool_call_start", id: spec.id, name: spec.name, index: idx };
+
+      const argChars = Array.from(argsJson);
+      const step = Math.max(12, this.chunkSize);
+      for (let cursor = 0; cursor < argChars.length; cursor += step) {
+        if (signal.aborted) {
+          yield { type: "done", finishReason: "aborted" };
+          return;
+        }
+        if (this.chunkDelayMs > 0 && cursor > 0) {
+          await waitDelay(this.chunkDelayMs, signal);
+          if (signal.aborted) {
+            yield { type: "done", finishReason: "aborted" };
+            return;
+          }
+        }
+        yield {
+          type: "tool_call_delta",
+          id: spec.id,
+          index: idx,
+          argumentsDelta: argChars.slice(cursor, cursor + step).join(""),
+        };
+      }
+
+      if (signal.aborted) {
+        yield { type: "done", finishReason: "aborted" };
+        return;
+      }
+
+      const call: ToolCallRequest = {
+        id: spec.id,
+        name: spec.name,
+        argumentsJson: argsJson,
+        arguments: spec.args,
+      };
+      yield { type: "tool_call_done", call, index: idx };
+    }
+
+    if (signal.aborted) {
+      yield { type: "done", finishReason: "aborted" };
+      return;
+    }
+
+    yield {
+      type: "done",
+      finishReason: plan.toolCalls.length > 0 ? "tool_calls" : "stop",
+    };
+  }
+
   async *stream(req: StreamRequest, _runtime: AdapterRuntimeContext): AsyncIterable<StreamChunk> {
     const model = req.model || DEMO_BRAINSTORM_MODEL_ID;
     yield { type: "start", model, startedAt: this.now() };
@@ -797,6 +1487,22 @@ export class DemoBrainstormModelAdapter implements ModelAdapter {
       return;
     }
 
+    // 1. Explore Mode full native Tool Calling lifecycle
+    const explorePlan = buildDemoExploreRoundPlan(req);
+    if (explorePlan !== null) {
+      yield* this.emitToolRound(explorePlan, req.signal);
+      return;
+    }
+
+    // 2. Fast Mode explicit spatial rearrangement commands via deterministic spatial tools
+    const { userMessage, existingNodes } = getInitialUserPromptFromMessages(req.messages);
+    const spatialPlan = buildDemoSpatialToolPlan(req, userMessage, existingNodes);
+    if (spatialPlan !== null) {
+      yield* this.emitToolRound(spatialPlan, req.signal);
+      return;
+    }
+
+    // 3. Classic Fast Mode Plan-A NDJSON stream (100% backward compatible)
     const plan = buildDemoBrainstormScript(req.messages);
     const wirePayload = formatDemoBrainstormProtocol(plan);
     const chars = Array.from(wirePayload);

@@ -1207,4 +1207,30 @@ describe("Brainstorm cross-model single-stream protocol & parser", () => {
     expect(charParity2.chatText.endsWith("\n")).toBe(false);
     expect(charParity2.stepStatus).toBe("continue");
   });
+
+  it("[v1.2-M2a R2 P2-5] normalizes array-shaped table cells safely without prototype pollution", () => {
+    const payload = {
+      columns: [
+        { id: "c1", label: "指标" },
+        { id: "c2", label: "数值" },
+      ],
+      rows: [
+        {
+          id: "r1",
+          cells: [
+            { columnId: "__proto__", value: "polluted" },
+            { columnId: "constructor", value: "polluted" },
+            { columnId: "prototype", value: "polluted" },
+            { columnId: "c1", value: "延迟" },
+            { columnId: "c2", value: "10ms" },
+          ],
+        },
+      ],
+    };
+    const sanitized = sanitizeAiTableData(payload);
+    expect(sanitized).not.toBeNull();
+    expect(sanitized?.columns.map((c) => c.id)).toEqual(["col-1", "col-2"]);
+    expect(sanitized?.rows[0]?.cells).toEqual({ "col-1": "延迟", "col-2": "10ms" });
+    expect(({} as Record<string, unknown>).polluted).toBeUndefined();
+  });
 });

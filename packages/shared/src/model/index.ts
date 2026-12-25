@@ -172,11 +172,20 @@ export {
   validateAndNormalizeGraphOp,
 } from "./brainstormStream.js";
 export {
+  buildExploreClarifySummary,
+  buildExploreClarifyToolResultPayload,
+  canonicalizeExploreToolSignature,
+  createExploreClarifyToolMessage,
   createExploreMachineState,
+  createInitialExploreProgressSteps,
   DEFAULT_EXPLORE_LOOP_FUSE_CONFIG,
+  drainExploreSteeringQueue,
+  EXPLORE_PROGRESS_STEP_LABELS,
   type ExploreLoopFuseConfig,
   type ExploreMachineEvent,
   type ExploreMachineState,
+  formatSteeringMessagesBlock,
+  isExploreTerminalPhase,
   recordExploreToolSignature,
   shouldTriggerExploreCritic,
   transitionExploreMachine,
@@ -184,9 +193,13 @@ export {
 export {
   buildExploreSystemPrompt,
   buildToolCallingSystemPrompt,
+  EXPLORE_STATIC_SYSTEM_PROMPT,
   type ExploreAttachedSource,
   type ExplorePromptContext,
+  FAST_TOOL_CALLING_STATIC_SYSTEM_PROMPT,
+  wrapAttachedSourceForPrompt,
   wrapExternalWebContentForPrompt,
+  wrapUserSteeringForPrompt,
 } from "./explorePrompt.js";
 export { escapePromptControlTags } from "./promptTags.js";
 export {
