@@ -9,12 +9,14 @@ import {
   type KeyboardEvent,
   memo,
   useEffect,
+  useId,
   useMemo,
   useRef,
   useState,
 } from "react";
 
 export interface ExploreClarifyCardProps {
+  readonly requestId?: string;
   readonly questions: readonly ExploreClarifyQuestion[];
   readonly summary?: string;
   readonly submission?: ExploreClarifySubmission | null;
@@ -41,12 +43,24 @@ function isImeComposingEvent(e: {
   );
 }
 
-function orderOptionsRecommendedFirst(
+function normalizeSingleLine(value: string): string {
+  return value
+    .replace(/[\r\n]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function dedupeAndOrderOptionsRecommendedFirst(
   options: readonly ExploreClarifyOption[],
 ): readonly ExploreClarifyOption[] {
+  const seenValues = new Set<string>();
   const recommended: ExploreClarifyOption[] = [];
   const rest: ExploreClarifyOption[] = [];
   for (const opt of options) {
+    if (seenValues.has(opt.value)) {
+      continue;
+    }
+    seenValues.add(opt.value);
     if (opt.recommended) {
       recommended.push(opt);
     } else {
@@ -61,7 +75,7 @@ function buildInitialSelections(
 ): Record<string, readonly string[]> {
   const initial: Record<string, readonly string[]> = {};
   for (const q of questions) {
-    const ordered = orderOptionsRecommendedFirst(q.options);
+    const ordered = dedupeAndOrderOptionsRecommendedFirst(q.options);
     const recommendedValues = ordered.filter((opt) => opt.recommended).map((opt) => opt.value);
     if (q.multiSelect) {
       initial[q.id] = recommendedValues;
@@ -75,13 +89,40 @@ function buildInitialSelections(
   return initial;
 }
 
+function resolveAnswerDisplayParts(
+  question: ExploreClarifyQuestion | undefined,
+  answer: ExploreClarifyAnswer | undefined,
+): readonly string[] {
+  if (!answer) {
+    return [];
+  }
+  const labelMap = new Map<string, string>();
+  if (question) {
+    for (const opt of question.options) {
+      labelMap.set(opt.value, opt.label);
+    }
+  }
+  const parts: string[] = [];
+  for (const val of answer.selectedValues) {
+    const label = normalizeSingleLine(labelMap.get(val) ?? val);
+    if (label.length > 0) {
+      parts.push(label);
+    }
+  }
+  const custom = normalizeSingleLine(answer.customText ?? "");
+  if (custom.length > 0) {
+    parts.push(custom);
+  }
+  return parts;
+}
+
 function formatCollapsedSummary(
   questions: readonly ExploreClarifyQuestion[],
   submission: ExploreClarifySubmission,
   explicitSummaryLine?: string | null,
 ): string {
-  if (explicitSummaryLine && explicitSummaryLine.trim().length > 0) {
-    return explicitSummaryLine.trim();
+  if (explicitSummaryLine && normalizeSingleLine(explicitSummaryLine).length > 0) {
+    return normalizeSingleLine(explicitSummaryLine);
   }
   if (submission.skipped) {
     return "已跳过澄清 · 按全维度默认探索";
@@ -92,23 +133,12 @@ function formatCollapsedSummary(
   }
   const parts: string[] = [];
   for (const ans of submission.answers) {
-    const q = byId.get(ans.questionId);
-    const labelMap = new Map<string, string>();
-    if (q) {
-      for (const opt of q.options) {
-        labelMap.set(opt.value, opt.label);
-      }
-    }
-    const labels = ans.selectedValues
-      .map((val) => (labelMap.get(val) ?? val).trim())
-      .filter((label) => label.length > 0);
-    const custom = ans.customText?.trim() ?? "";
-    const combined = custom.length > 0 ? [...labels, custom] : labels;
-    if (combined.length > 0) {
-      parts.push(combined.join(" / "));
+    const resolved = resolveAnswerDisplayParts(byId.get(ans.questionId), ans);
+    if (resolved.length > 0) {
+      parts.push(resolved.join(" / "));
     }
   }
-  const note = submission.customNote?.trim() ?? "";
+  const note = normalizeSingleLine(submission.customNote ?? "");
   if (note.length > 0) {
     parts.push(note);
   }
@@ -172,6 +202,7 @@ const INPUT_STYLE: CSSProperties = {
  * with click-to-expand read-only review.
  */
 export const ExploreClarifyCard = memo(function ExploreClarifyCard({
+  requestId,
   questions,
   summary,
   submission,
@@ -182,45 +213,71 @@ export const ExploreClarifyCard = memo(function ExploreClarifyCard({
   onSubmit,
   onSkip,
 }: ExploreClarifyCardProps) {
+  const idPrefix = useId();
+
   const visibleQuestions = useMemo(
     () =>
       questions
         .slice(0, MAX_DISPLAY_QUESTIONS)
-        .map((q) => ({ ...q, options: orderOptionsRecommendedFirst(q.options) })),
+        .map((q) => ({ ...q, options: dedupeAndOrderOptionsRecommendedFirst(q.options) })),
     [questions],
   );
 
   const questionsKey = useMemo(
     () =>
-      visibleQuestions.map((q) => `${q.id}:${q.options.map((o) => o.value).join(",")}`).join("|"),
-    [visibleQuestions],
+      JSON.stringify([
+        requestId ?? "",
+        visibleQuestions.map((q) => [
+          q.id,
+          q.question,
+          Boolean(q.multiSelect),
+          q.options.map((o) => [o.value, o.label, Boolean(o.recommended)]),
+        ]),
+      ]),
+    [requestId, visibleQuestions],
   );
+
+  const visibleQuestionsRef = useRef(visibleQuestions);
+  visibleQuestionsRef.current = visibleQuestions;
+  const prevQuestionsKeyRef = useRef(questionsKey);
 
   const [selections, setSelections] = useState<Record<string, readonly string[]>>(() =>
     buildInitialSelections(visibleQuestions),
   );
   const [customNote, setCustomNote] = useState("");
   const [localSubmission, setLocalSubmission] = useState<ExploreClarifySubmission | null>(null);
+  const [pendingSubmit, setPendingSubmit] = useState(false);
   const [reviewExpanded, setReviewExpanded] = useState(false);
-  const submitLockRef = useRef(false);
   const chipRefs = useRef<Map<string, HTMLButtonElement | null>>(new Map());
 
+  const isControlled = submission !== undefined;
+
   useEffect(() => {
-    void questionsKey;
-    setSelections(buildInitialSelections(visibleQuestions));
+    if (prevQuestionsKeyRef.current === questionsKey) {
+      return;
+    }
+    prevQuestionsKeyRef.current = questionsKey;
+    setSelections(buildInitialSelections(visibleQuestionsRef.current));
     setCustomNote("");
     setLocalSubmission(null);
+    setPendingSubmit(false);
     setReviewExpanded(false);
-    submitLockRef.current = false;
-  }, [questionsKey, visibleQuestions]);
+  }, [questionsKey]);
 
-  const effectiveSubmission = submission ?? localSubmission;
+  // Reset controlled submission lock whenever `submitting` settles back to false or submission updates.
+  useEffect(() => {
+    if (isControlled && pendingSubmit && !submitting) {
+      setPendingSubmit(false);
+    }
+  }, [isControlled, pendingSubmit, submitting]);
 
-  if (visibleQuestions.length === 0) {
+  const effectiveSubmission = isControlled ? submission : localSubmission;
+
+  if (effectiveSubmission === null && visibleQuestions.length === 0) {
     return null;
   }
 
-  const isLocked = submitting || disabled || submitLockRef.current;
+  const isLocked = submitting || disabled || pendingSubmit;
 
   const toggleOption = (question: ExploreClarifyQuestion, optionValue: string) => {
     if (isLocked) {
@@ -270,7 +327,7 @@ export const ExploreClarifyCard = memo(function ExploreClarifyCard({
     if (isLocked) {
       return;
     }
-    submitLockRef.current = true;
+    setPendingSubmit(true);
     const answers: ExploreClarifyAnswer[] = visibleQuestions.map((q) => ({
       questionId: q.id,
       selectedValues: [...(selections[q.id] ?? [])],
@@ -282,7 +339,9 @@ export const ExploreClarifyCard = memo(function ExploreClarifyCard({
       ...(trimmedNote.length > 0 ? { customNote: trimmedNote } : {}),
       submittedAt: Date.now(),
     };
-    setLocalSubmission(payload);
+    if (!isControlled) {
+      setLocalSubmission(payload);
+    }
     onSubmit(payload);
   };
 
@@ -290,13 +349,15 @@ export const ExploreClarifyCard = memo(function ExploreClarifyCard({
     if (isLocked) {
       return;
     }
-    submitLockRef.current = true;
+    setPendingSubmit(true);
     const payload: ExploreClarifySubmission = {
       skipped: true,
       answers: [],
       submittedAt: Date.now(),
     };
-    setLocalSubmission(payload);
+    if (!isControlled) {
+      setLocalSubmission(payload);
+    }
     onSkip(payload);
   };
 
@@ -306,6 +367,10 @@ export const ExploreClarifyCard = memo(function ExploreClarifyCard({
     for (const ans of effectiveSubmission.answers) {
       answerByQuestionId.set(ans.questionId, ans);
     }
+    const hasCustomNote = Boolean(
+      effectiveSubmission.customNote && effectiveSubmission.customNote.trim().length > 0,
+    );
+    const hasReviewContent = visibleQuestions.length > 0 || hasCustomNote;
 
     return (
       <section
@@ -326,41 +391,40 @@ export const ExploreClarifyCard = memo(function ExploreClarifyCard({
             )}
             {line}
           </span>
-          <button
-            type="button"
-            className="explore-clarify-card__toggle-review"
-            aria-expanded={reviewExpanded}
-            onClick={() => setReviewExpanded((prev) => !prev)}
-            style={GHOST_BTN_STYLE}
-          >
-            {reviewExpanded ? "收起" : "展开"}
-          </button>
+          {hasReviewContent && (
+            <button
+              type="button"
+              className="explore-clarify-card__toggle-review"
+              aria-expanded={reviewExpanded}
+              onClick={() => setReviewExpanded((prev) => !prev)}
+              style={GHOST_BTN_STYLE}
+            >
+              {reviewExpanded ? "收起" : "展开"}
+            </button>
+          )}
         </div>
 
-        {reviewExpanded && (
+        {hasReviewContent && reviewExpanded && (
           <div className="explore-clarify-card__review" data-explore-clarify-review="true">
             {visibleQuestions.map((q) => {
               const ans = answerByQuestionId.get(q.id);
-              const selectedSet = new Set(ans?.selectedValues ?? []);
-              const chosenLabels = q.options
-                .filter((opt) => selectedSet.has(opt.value))
-                .map((opt) => opt.label);
+              const displayParts = resolveAnswerDisplayParts(q, ans);
               return (
                 <div key={q.id} className="explore-clarify-card__review-item">
                   <span className="explore-clarify-card__review-q">{q.question}</span>
                   <span className="explore-clarify-card__review-a">
                     {effectiveSubmission.skipped
                       ? "已跳过"
-                      : chosenLabels.length > 0
-                        ? chosenLabels.join(" / ")
+                      : displayParts.length > 0
+                        ? displayParts.join(" / ")
                         : "默认"}
                   </span>
                 </div>
               );
             })}
-            {effectiveSubmission.customNote && (
+            {hasCustomNote && (
               <div className="explore-clarify-card__review-note">
-                补充：{effectiveSubmission.customNote}
+                补充：{effectiveSubmission.customNote?.trim()}
               </div>
             )}
           </div>
@@ -403,7 +467,7 @@ export const ExploreClarifyCard = memo(function ExploreClarifyCard({
         {visibleQuestions.map((q) => {
           const selectedValues = selections[q.id] ?? [];
           const isMulti = Boolean(q.multiSelect);
-          const groupLabelId = `explore-clarify-q-${q.id}`;
+          const groupLabelId = `${idPrefix}-q-${q.id}`;
           return (
             <div key={q.id} className="explore-clarify-card__question" data-question-id={q.id}>
               <div className="explore-clarify-card__prompt" id={groupLabelId}>

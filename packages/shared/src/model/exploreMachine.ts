@@ -322,6 +322,13 @@ function sanitizeClarifyQuestions(
   return valid;
 }
 
+function normalizeSingleLineText(value: string): string {
+  return value
+    .replace(/[\r\n]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
 /**
  * Formats a compact single-line summary for the collapsed 28px clarification bar.
  */
@@ -348,16 +355,16 @@ export function buildExploreClarifySummary(
       }
     }
     const chosenLabels = answer.selectedValues
-      .map((value) => (labelByValue.get(value) ?? value).trim())
+      .map((value) => normalizeSingleLineText(labelByValue.get(value) ?? value))
       .filter((label) => label.length > 0);
-    const customText = answer.customText?.trim() ?? "";
+    const customText = normalizeSingleLineText(answer.customText ?? "");
     const parts = customText.length > 0 ? [...chosenLabels, customText] : chosenLabels;
     if (parts.length > 0) {
       segments.push(parts.join(" / "));
     }
   }
 
-  const customNote = submission.customNote?.trim() ?? "";
+  const customNote = normalizeSingleLineText(submission.customNote ?? "");
   if (customNote.length > 0) {
     segments.push(customNote);
   }
@@ -381,7 +388,7 @@ export function buildExploreClarifyToolResultPayload(
     questionById.set(question.id, question);
   }
 
-  const summaryLine = buildExploreClarifySummary(questions, submission);
+  const summaryLine = escapePromptControlTags(buildExploreClarifySummary(questions, submission));
   const resolvedAnswers = submission.answers.map((answer) => {
     const question = questionById.get(answer.questionId);
     const labelByValue = new Map<string, string>();
@@ -390,25 +397,32 @@ export function buildExploreClarifyToolResultPayload(
         labelByValue.set(opt.value, opt.label);
       }
     }
+    const safeCustomText =
+      answer.customText && answer.customText.trim().length > 0
+        ? escapePromptControlTags(answer.customText.trim())
+        : undefined;
     return {
-      questionId: answer.questionId,
-      ...(question ? { question: question.question } : {}),
-      selectedValues: [...answer.selectedValues],
-      selectedLabels: answer.selectedValues.map((value) => labelByValue.get(value) ?? value),
-      ...(answer.customText && answer.customText.trim().length > 0
-        ? { customText: answer.customText.trim() }
-        : {}),
+      questionId: escapePromptControlTags(answer.questionId),
+      ...(question ? { question: escapePromptControlTags(question.question) } : {}),
+      selectedValues: answer.selectedValues.map((value) => escapePromptControlTags(value)),
+      selectedLabels: answer.selectedValues.map((value) =>
+        escapePromptControlTags(labelByValue.get(value) ?? value),
+      ),
+      ...(safeCustomText !== undefined ? { customText: safeCustomText } : {}),
     };
   });
+
+  const safeCustomNote =
+    submission.customNote && submission.customNote.trim().length > 0
+      ? escapePromptControlTags(submission.customNote.trim())
+      : undefined;
 
   const payload = {
     status: submission.skipped ? "skipped" : "answered",
     skipped: submission.skipped,
     summaryLine,
     answers: resolvedAnswers,
-    ...(submission.customNote && submission.customNote.trim().length > 0
-      ? { customNote: submission.customNote.trim() }
-      : {}),
+    ...(safeCustomNote !== undefined ? { customNote: safeCustomNote } : {}),
     submittedAt: submission.submittedAt,
     instruction: submission.skipped
       ? "User skipped clarification. Proceed directly with sensible default assumptions and begin researching and building the map."
@@ -490,7 +504,7 @@ function stableJsonNormalize(value: unknown): unknown {
     const entries = Object.entries(value as Record<string, unknown>).sort(([a], [b]) =>
       a < b ? -1 : a > b ? 1 : 0,
     );
-    const sorted: Record<string, unknown> = {};
+    const sorted = Object.create(null) as Record<string, unknown>;
     for (const [key, val] of entries) {
       sorted[key] = stableJsonNormalize(val);
     }
@@ -662,6 +676,8 @@ export function transitionExploreMachine(
         clarifySubmission: event.submission,
         clarifySummary,
         consecutiveZeroProgressRounds: 0,
+        lastToolSignature: null,
+        repeatedToolSignatureCount: 0,
         progressSteps: nextSteps,
       };
     }
@@ -670,10 +686,11 @@ export function transitionExploreMachine(
       if (state.phase !== "clarifying" && state.phase !== "waiting_user_answer") {
         return state;
       }
+      const orientMetric = state.phase === "waiting_user_answer" ? "已跳过澄清" : "需求清晰";
       let nextSteps = updateProgressStep(state.progressSteps, state.mode, "orient", (step) => ({
         ...step,
         status: "done",
-        ...(step.metric ? {} : { metric: "需求清晰" }),
+        metric: !step.metric || step.metric.startsWith("待确认") ? orientMetric : step.metric,
       }));
       nextSteps = updateProgressStep(nextSteps, state.mode, "build", (step) => ({
         ...step,
@@ -741,22 +758,28 @@ export function transitionExploreMachine(
           const domains = mergeUniqueDomains(step.domains, event.domains);
           const metric = formatResearchMetric(nextSearches, nextFetched);
           const degradedText = event.researchDegradedDetail?.trim();
+          const recoveredFromDegraded =
+            !degradedText && researchTouchedThisRound && step.status === "degraded";
           const nextStatus: ExploreProgressStatus = degradedText
             ? "degraded"
-            : researchTouchedThisRound && nextPhaseBase !== "critic_self_check"
-              ? "active"
+            : researchTouchedThisRound
+              ? nextPhaseBase === "critic_self_check"
+                ? "done"
+                : "active"
               : step.status === "degraded"
                 ? "degraded"
                 : "done";
+          const { detail: existingDetail, ...stepWithoutDetail } = step;
+          const nextDetail = degradedText
+            ? degradedText
+            : recoveredFromDegraded
+              ? undefined
+              : existingDetail;
           return {
-            ...step,
+            ...stepWithoutDetail,
             status: nextStatus,
             ...(metric !== undefined ? { metric } : {}),
-            ...(degradedText
-              ? { detail: degradedText }
-              : step.detail !== undefined
-                ? { detail: step.detail }
-                : {}),
+            ...(nextDetail !== undefined ? { detail: nextDetail } : {}),
             ...(queries !== undefined ? { queries } : {}),
             ...(domains !== undefined ? { domains } : {}),
           };
@@ -790,6 +813,7 @@ export function transitionExploreMachine(
         return {
           ...nextState,
           phase: "converged",
+          pendingSteeringQueue: [],
           fuseTrippedReason: "stall_fuse",
           progressSteps: finalizeProgressSteps(nextSteps, state.mode, "done"),
           convergenceSummary: buildDefaultConvergenceSummary(nextState, "stall_fuse"),
@@ -814,6 +838,8 @@ export function transitionExploreMachine(
       return {
         ...state,
         consecutiveZeroProgressRounds: 0,
+        lastToolSignature: null,
+        repeatedToolSignatureCount: 0,
         pendingSteeringQueue: [
           ...state.pendingSteeringQueue,
           {
@@ -857,6 +883,9 @@ export function transitionExploreMachine(
         return {
           ...executionState,
           phase: "critic_self_check",
+          consecutiveZeroProgressRounds: 0,
+          lastToolSignature: null,
+          repeatedToolSignatureCount: 0,
           progressSteps: nextSteps,
         };
       }
@@ -865,13 +894,17 @@ export function transitionExploreMachine(
       return {
         ...executionState,
         phase: "converged",
+        pendingSteeringQueue: [],
         progressSteps: nextSteps,
         convergenceSummary: buildDefaultConvergenceSummary(executionState, "completed"),
       };
     }
 
     case "critic_started": {
-      if (state.phase !== "planning_and_executing" && state.phase !== "critic_self_check") {
+      if (
+        state.mode !== "explore" ||
+        (state.phase !== "planning_and_executing" && state.phase !== "critic_self_check")
+      ) {
         return state;
       }
       let nextSteps = finalizeProgressSteps(state.progressSteps, state.mode, "done");
@@ -883,6 +916,9 @@ export function transitionExploreMachine(
       return {
         ...state,
         phase: "critic_self_check",
+        consecutiveZeroProgressRounds: 0,
+        lastToolSignature: null,
+        repeatedToolSignatureCount: 0,
         progressSteps: nextSteps,
       };
     }
@@ -901,6 +937,7 @@ export function transitionExploreMachine(
         ...state,
         phase: "converged",
         criticCompleted: true,
+        pendingSteeringQueue: [],
         progressSteps: nextSteps,
         convergenceSummary: buildDefaultConvergenceSummary(
           state,
@@ -919,6 +956,7 @@ export function transitionExploreMachine(
         ...state,
         phase: "converged",
         pendingClarifyQuestions: [],
+        pendingSteeringQueue: [],
         progressSteps: nextSteps,
         convergenceSummary: buildDefaultConvergenceSummary(state, "completed", event.summary),
       };
@@ -933,6 +971,7 @@ export function transitionExploreMachine(
         ...state,
         phase: "aborted",
         pendingClarifyQuestions: [],
+        pendingSteeringQueue: [],
         progressSteps: nextSteps,
         convergenceSummary: buildDefaultConvergenceSummary(state, "aborted"),
       };
@@ -1001,6 +1040,7 @@ export function recordExploreToolSignature(
     const fusedState: ExploreMachineState = {
       ...state,
       phase: "converged",
+      pendingSteeringQueue: [],
       lastToolSignature: signature,
       repeatedToolSignatureCount: nextCount,
       fuseTrippedReason: "duplicate_tool_fuse",

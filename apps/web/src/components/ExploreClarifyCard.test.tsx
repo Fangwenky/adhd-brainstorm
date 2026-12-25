@@ -138,4 +138,213 @@ describe("ExploreClarifyCard", () => {
     expect(src).not.toMatch(/\bhsla?\s*\(/i);
     expect(src).not.toContain("dangerouslySetInnerHTML");
   });
+
+  it("[P1-3] preserves user selections and custom note when parent re-renders with new identical questions array reference", () => {
+    const onSubmit = vi.fn();
+    const onSkip = vi.fn();
+    const makeQuestions = (): ExploreClarifyQuestion[] => [
+      {
+        id: "q1",
+        question: "你的目标团队规模是？",
+        options: [
+          { label: "小团队协作", value: "team" },
+          { label: "独立开发者", value: "solo", recommended: true },
+        ],
+      },
+    ];
+
+    const { rerender } = render(
+      <ExploreClarifyCard
+        requestId="req-1"
+        questions={makeQuestions()}
+        onSubmit={onSubmit}
+        onSkip={onSkip}
+      />,
+    );
+
+    const teamBtn = screen.getByRole("button", { name: "小团队协作" });
+    fireEvent.click(teamBtn);
+    const input = screen.getByLabelText("补充限定或偏好") as HTMLInputElement;
+    fireEvent.change(input, { target: { value: "保持输入不丢失" } });
+
+    // Parent re-renders with a fresh array reference holding the same content
+    rerender(
+      <ExploreClarifyCard
+        requestId="req-1"
+        questions={makeQuestions()}
+        onSubmit={onSubmit}
+        onSkip={onSkip}
+      />,
+    );
+
+    expect(screen.getByRole("button", { name: /小团队协作/ }).getAttribute("aria-pressed")).toBe(
+      "true",
+    );
+    expect((screen.getByLabelText("补充限定或偏好") as HTMLInputElement).value).toBe(
+      "保持输入不丢失",
+    );
+
+    // Changing requestId cleanly resets the form for a new clarification prompt
+    rerender(
+      <ExploreClarifyCard
+        requestId="req-2"
+        questions={makeQuestions()}
+        onSubmit={onSubmit}
+        onSkip={onSkip}
+      />,
+    );
+    expect((screen.getByLabelText("补充限定或偏好") as HTMLInputElement).value).toBe("");
+    expect(screen.getByRole("button", { name: /独立开发者/ }).getAttribute("aria-pressed")).toBe(
+      "true",
+    );
+  });
+
+  it("[P1-4 & P2-5] renders collapsed summary bar even with empty questions, conditionally hides toggle, dedupes options, shows customText/non-preset values, and uses unique useId", () => {
+    const skippedOnly: ExploreClarifySubmission = {
+      skipped: true,
+      answers: [],
+      submittedAt: 1,
+    };
+    const { rerender } = render(
+      <ExploreClarifyCard
+        questions={[]}
+        submission={skippedOnly}
+        onSubmit={vi.fn()}
+        onSkip={vi.fn()}
+      />,
+    );
+
+    // Must NOT return null when submission exists even with empty questions
+    expect(screen.getByLabelText("已确认探索方向")).toBeTruthy();
+    expect(screen.getByText(/已跳过澄清 · 按全维度默认探索/)).toBeTruthy();
+    // No reviewable questions or customNote -> hide "展开" button
+    expect(screen.queryByRole("button", { name: "展开" })).toBeNull();
+
+    // With customNote only, "展开" button appears and shows customNote
+    rerender(
+      <ExploreClarifyCard
+        questions={[]}
+        submission={{ skipped: false, answers: [], customNote: "聚焦 Rust 生态", submittedAt: 2 }}
+        onSubmit={vi.fn()}
+        onSkip={vi.fn()}
+      />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "展开" }));
+    expect(screen.getByText("补充：聚焦 Rust 生态")).toBeTruthy();
+
+    // P2-5: review displays ans.customText and non-preset selectedValues; duplicate opt.value deduped
+    rerender(
+      <ExploreClarifyCard
+        questions={[
+          {
+            id: "q-dup",
+            question: "选择语言",
+            options: [
+              { label: "TypeScript", value: "ts", recommended: true },
+              { label: "TypeScript Duplicate", value: "ts" },
+            ],
+          },
+        ]}
+        submission={{
+          skipped: false,
+          answers: [
+            {
+              questionId: "q-dup",
+              selectedValues: ["ts", "rust_custom"],
+              customText: "偏好严格类型",
+            },
+          ],
+          submittedAt: 3,
+        }}
+        onSubmit={vi.fn()}
+        onSkip={vi.fn()}
+      />,
+    );
+    const review = screen.getByLabelText("已确认探索方向");
+    expect(review.textContent).toContain("TypeScript / rust_custom / 偏好严格类型");
+
+    // Two mounted cards generate distinct prompt IDs via useId
+    cleanup();
+    const { container } = render(
+      <div>
+        <ExploreClarifyCard
+          questions={[
+            {
+              id: "same-q",
+              question: "问题 A",
+              options: [
+                { label: "选项1", value: "dup" },
+                { label: "选项1重复", value: "dup" },
+              ],
+            },
+          ]}
+          onSubmit={vi.fn()}
+          onSkip={vi.fn()}
+        />
+        <ExploreClarifyCard
+          questions={[
+            { id: "same-q", question: "问题 B", options: [{ label: "选项2", value: "b" }] },
+          ]}
+          onSubmit={vi.fn()}
+          onSkip={vi.fn()}
+        />
+      </div>,
+    );
+    const promptEls = container.querySelectorAll(".explore-clarify-card__prompt");
+    expect(promptEls).toHaveLength(2);
+    expect(promptEls[0]?.id).not.toBe(promptEls[1]?.id);
+    // Duplicate option value deduped to 1 chip in first card
+    const firstCardChips = container
+      .querySelectorAll(".explore-clarify-card")[0]
+      ?.querySelectorAll(".explore-clarify-card__chip");
+    expect(firstCardChips).toHaveLength(1);
+  });
+
+  it("[P1-5] keeps controlled submitting state reachable and unlocks for retry when submission fails", () => {
+    const onSubmit = vi.fn();
+    const onSkip = vi.fn();
+
+    const { rerender } = render(
+      <ExploreClarifyCard
+        questions={SAMPLE_QUESTIONS}
+        submission={null}
+        submitting={false}
+        onSubmit={onSubmit}
+        onSkip={onSkip}
+      />,
+    );
+
+    // Click submit in controlled mode -> does NOT collapse locally
+    fireEvent.click(screen.getByRole("button", { name: "开始探索" }));
+    expect(onSubmit).toHaveBeenCalledTimes(1);
+    expect(screen.queryByLabelText("已确认探索方向")).toBeNull();
+
+    // Parent sets submitting=true -> shows "准备探索…" and disables buttons
+    rerender(
+      <ExploreClarifyCard
+        questions={SAMPLE_QUESTIONS}
+        submission={null}
+        submitting={true}
+        onSubmit={onSubmit}
+        onSkip={onSkip}
+      />,
+    );
+    const submittingBtn = screen.getByRole("button", { name: "准备探索…" }) as HTMLButtonElement;
+    expect(submittingBtn.disabled).toBe(true);
+
+    // Submission fails -> parent resets submitting=false -> user can retry!
+    rerender(
+      <ExploreClarifyCard
+        questions={SAMPLE_QUESTIONS}
+        submission={null}
+        submitting={false}
+        onSubmit={onSubmit}
+        onSkip={onSkip}
+      />,
+    );
+    const retryBtn = screen.getByRole("button", { name: "开始探索" }) as HTMLButtonElement;
+    expect(retryBtn.disabled).toBe(false);
+    fireEvent.click(retryBtn);
+    expect(onSubmit).toHaveBeenCalledTimes(2);
+  });
 });

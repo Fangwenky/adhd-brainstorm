@@ -26,9 +26,10 @@ describe("ResearchSettingsSection", () => {
       />,
     );
 
-    const providerGroup = screen.getByRole("group", { name: "搜索提供方" });
-    const providerButtons = providerGroup.querySelectorAll("[data-search-provider]");
-    expect(providerButtons).toHaveLength(SEARCH_PROVIDER_IDS.length);
+    const radioGroup = screen.getByRole("radiogroup", { name: "搜索提供方" });
+    expect(radioGroup).toBeTruthy();
+    const radios = screen.getAllByRole("radio");
+    expect(radios).toHaveLength(SEARCH_PROVIDER_IDS.length);
     for (const providerId of SEARCH_PROVIDER_IDS) {
       expect(container.querySelector(`[data-search-provider="${providerId}"]`)).not.toBeNull();
     }
@@ -134,7 +135,7 @@ describe("ResearchSettingsSection", () => {
     fireEvent.keyDown(jinaCard, { key: "ArrowRight" });
 
     const offCard = container.querySelector('[data-search-provider="off"]') as HTMLButtonElement;
-    expect(offCard.getAttribute("aria-pressed")).toBe("true");
+    expect(offCard.getAttribute("aria-checked")).toBe("true");
     expect(document.activeElement).toBe(offCard);
     expect(container.querySelector('[data-research-key-field="true"]')).toBeNull();
     expect(screen.queryByRole("button", { name: "测试搜索" })).toBeNull();
@@ -153,5 +154,105 @@ describe("ResearchSettingsSection", () => {
     expect(src).not.toMatch(/\brgba?\s*\(/i);
     expect(src).not.toMatch(/\bhsla?\s*\(/i);
     expect(src).not.toContain("dangerouslySetInnerHTML");
+  });
+
+  it("[P1-6 & P2-5] discards stale async test results on provider switch, locks switching & prevents concurrent save, resets status on external prop sync, and generates unique input IDs", async () => {
+    let resolveSlowTest!: (v: { ok: true; resultCount: number; latencyMs: number }) => void;
+    const slowTestPromise = new Promise<{ ok: true; resultCount: number; latencyMs: number }>(
+      (resolve) => {
+        resolveSlowTest = resolve;
+      },
+    );
+    let resolveSave!: (v: { ok: boolean }) => void;
+    const savePromise = new Promise<{ ok: boolean }>((resolve) => {
+      resolveSave = resolve;
+    });
+
+    const onTestSearch = vi.fn(() => slowTestPromise);
+    const onSave = vi.fn(() => savePromise);
+
+    const { container, rerender } = render(
+      <ResearchSettingsSection
+        settings={{ defaultSearchProvider: "tavily" }}
+        savedKeyProviders={["tavily"]}
+        onSave={onSave}
+        onTestSearch={onTestSearch}
+      />,
+    );
+
+    // Start slow search test on tavily, then switch to brave before it resolves
+    fireEvent.click(screen.getByRole("button", { name: "测试搜索" }));
+    expect(screen.getByRole("status").textContent).toContain("正在测试搜索");
+    fireEvent.click(container.querySelector('[data-search-provider="brave"]') as HTMLElement);
+    expect(screen.getByRole("status").getAttribute("data-research-status")).toBe("idle");
+
+    // Resolve stale tavily test -> MUST be discarded (not overwrite brave status)
+    resolveSlowTest({ ok: true, resultCount: 9, latencyMs: 111 });
+    await Promise.resolve();
+    expect(screen.getByRole("status").getAttribute("data-research-status")).toBe("idle");
+
+    // Start save -> provider cards disabled & second submit blocked while in flight
+    const form = container.querySelector("form") as HTMLFormElement;
+    fireEvent.submit(form);
+    fireEvent.submit(form);
+    expect(onSave).toHaveBeenCalledTimes(1);
+    const tavilyCard = container.querySelector(
+      '[data-search-provider="tavily"]',
+    ) as HTMLButtonElement;
+    expect(tavilyCard.disabled).toBe(true);
+
+    resolveSave({ ok: true });
+    await waitFor(() => {
+      expect(screen.getByRole("status").getAttribute("data-research-status")).toBe("saved");
+    });
+
+    // External provider prop change resets status to idle
+    rerender(
+      <ResearchSettingsSection
+        settings={{ defaultSearchProvider: "exa" }}
+        onSave={onSave}
+        onTestSearch={onTestSearch}
+      />,
+    );
+    expect(screen.getByRole("status").getAttribute("data-research-status")).toBe("idle");
+
+    // Two mounted instances have distinct input IDs via useId
+    cleanup();
+    const { container: dual } = render(
+      <div>
+        <ResearchSettingsSection settings={{ defaultSearchProvider: "tavily" }} onSave={vi.fn()} />
+        <ResearchSettingsSection settings={{ defaultSearchProvider: "brave" }} onSave={vi.fn()} />
+      </div>,
+    );
+    const inputs = dual.querySelectorAll("input.research-settings__key-input");
+    expect(inputs).toHaveLength(2);
+    expect(inputs[0]?.id).not.toBe(inputs[1]?.id);
+  });
+
+  it("[P1-7] disables test search after clicking clear key for key-required providers until saved or new key typed", () => {
+    const onTestSearch = vi.fn(async () => ({ ok: true as const, resultCount: 3, latencyMs: 90 }));
+    render(
+      <ResearchSettingsSection
+        settings={{ defaultSearchProvider: "tavily" }}
+        savedKeyProviders={["tavily"]}
+        onSave={vi.fn(() => ({ ok: true }))}
+        onTestSearch={onTestSearch}
+      />,
+    );
+
+    const testBtn = screen.getByRole("button", { name: "测试搜索" }) as HTMLButtonElement;
+    expect(testBtn.disabled).toBe(false);
+
+    // Click "清除密钥" -> disables test search and shows clear hint
+    fireEvent.click(screen.getByRole("button", { name: "清除密钥" }));
+    expect(testBtn.disabled).toBe(true);
+    expect(screen.getByText(/请先保存配置或输入新密钥/)).toBeTruthy();
+
+    fireEvent.click(testBtn);
+    expect(onTestSearch).not.toHaveBeenCalled();
+
+    // Typing a new API key re-enables test search
+    fireEvent.change(screen.getByLabelText("Tavily API Key"), { target: { value: "tvly-new" } });
+    expect(testBtn.disabled).toBe(false);
   });
 });

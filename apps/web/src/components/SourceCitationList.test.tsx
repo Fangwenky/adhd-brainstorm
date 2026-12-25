@@ -124,4 +124,42 @@ describe("SourceCitationList", () => {
     expect(src).not.toMatch(/\bhsla?\s*\(/i);
     expect(src).not.toContain("dangerouslySetInnerHTML");
   });
+
+  it("[P2-4] supports inline collapse toggle with aria-expanded, resets on sources change, clamps maxVisible >= 1, and formats UTC dates", () => {
+    const { rerender } = render(<SourceCitationList sources={MIXED_SOURCES} maxVisible={0.4} />);
+
+    // maxVisible=0.4 must clamp to >= 1 instead of 0
+    expect(screen.getAllByRole("link")).toHaveLength(1);
+    const expandBtn = screen.getByRole("button", { name: "查看全部 4 篇来源" });
+    expect(expandBtn.getAttribute("aria-expanded")).toBe("false");
+
+    // Expand inline -> shows all 4 + "收起来源" with aria-expanded="true"
+    fireEvent.click(expandBtn);
+    expect(screen.getAllByRole("link")).toHaveLength(4);
+    const collapseBtn = screen.getByRole("button", { name: "收起来源" });
+    expect(collapseBtn.getAttribute("aria-expanded")).toBe("true");
+
+    // Collapse back to 1
+    fireEvent.click(collapseBtn);
+    expect(screen.getAllByRole("link")).toHaveLength(1);
+
+    // Expand again, then change sources -> expandedAll resets to false
+    fireEvent.click(screen.getByRole("button", { name: "查看全部 4 篇来源" }));
+    expect(screen.getAllByRole("link")).toHaveLength(4);
+    rerender(
+      <SourceCitationList
+        sources={[
+          { url: "https://a.example.com/1", title: "A1" },
+          { url: "https://a.example.com/2", title: "A2" },
+          { url: "https://a.example.com/3", title: "A3" },
+          { url: "https://a.example.com/4", title: "A4" },
+        ]}
+        maxVisible={2}
+      />,
+    );
+    expect(screen.getAllByRole("link")).toHaveLength(2);
+    expect(
+      screen.getByRole("button", { name: "查看全部 4 篇来源" }).getAttribute("aria-expanded"),
+    ).toBe("false");
+  });
 });

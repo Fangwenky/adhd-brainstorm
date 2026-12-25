@@ -433,4 +433,47 @@ describe("executeInspectBranchTool", () => {
     expect(result.totalDescendantCount).toBe(2);
     expect(result.truncatedByDepth).toBe(false);
   });
+
+  it("[P1-1] distinguishes card-level node.collapsed from subtree collapsedNodeIds and prunes leaf IDs", () => {
+    const parentCardCollapsed = createNoteNode({
+      id: "p-collapsed-card",
+      workspaceId: WS,
+      title: "Pure-title parent card",
+      collapsed: true,
+      parentId: null,
+    });
+    const childLeaf = createNoteNode({
+      id: "c-leaf",
+      workspaceId: WS,
+      title: "Child leaf",
+      collapsed: true,
+      parentId: "p-collapsed-card",
+    });
+
+    const withoutSubtreeCollapse = executeInspectBranchTool({
+      nodes: [parentCardCollapsed, childLeaf],
+      edges: [],
+      rootNodeId: "p-collapsed-card",
+      collapsedNodeIds: [],
+    });
+    expect(withoutSubtreeCollapse.found).toBe(true);
+    const parentEntry = withoutSubtreeCollapse.nodes.find((n) => n.nodeId === "p-collapsed-card");
+    const leafEntry = withoutSubtreeCollapse.nodes.find((n) => n.nodeId === "c-leaf");
+    expect(parentEntry?.collapsed).toBe(false);
+    expect(parentEntry?.hiddenDescendantCount).toBe(0);
+    expect(leafEntry?.collapsed).toBe(false);
+    expect(leafEntry?.hiddenDescendantCount).toBe(0);
+
+    // Passing a leaf ID in collapsedNodeIds must be pruned via prunedCollapsedIds
+    const leafPassedAsCollapsed = executeInspectBranchTool({
+      nodes: [parentCardCollapsed, childLeaf],
+      edges: [],
+      rootNodeId: "p-collapsed-card",
+      collapsedNodeIds: ["c-leaf"],
+    });
+    expect(leafPassedAsCollapsed.nodes.find((n) => n.nodeId === "c-leaf")?.collapsed).toBe(false);
+    expect(
+      leafPassedAsCollapsed.nodes.find((n) => n.nodeId === "c-leaf")?.hiddenDescendantCount,
+    ).toBe(0);
+  });
 });

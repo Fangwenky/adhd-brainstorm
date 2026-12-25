@@ -9,6 +9,7 @@ import {
   type KeyboardEvent,
   memo,
   useEffect,
+  useId,
   useMemo,
   useRef,
   useState,
@@ -197,6 +198,7 @@ export const ResearchSettingsSection = memo(function ResearchSettingsSection({
   onSave,
   onTestSearch,
 }: ResearchSettingsSectionProps) {
+  const apiKeyInputId = useId();
   const [selectedProvider, setSelectedProvider] = useState<SearchProviderId>(
     settings.defaultSearchProvider,
   );
@@ -206,6 +208,9 @@ export const ResearchSettingsSection = memo(function ResearchSettingsSection({
   const [status, setStatus] = useState<InlineStatusState>({ phase: "idle" });
 
   const mountedRef = useRef(true);
+  const requestSeqRef = useRef(0);
+  const saveInFlightRef = useRef(false);
+  const prevExternalProviderRef = useRef(settings.defaultSearchProvider);
   const cardRefs = useRef<Map<SearchProviderId, HTMLButtonElement | null>>(new Map());
 
   useEffect(() => {
@@ -216,10 +221,16 @@ export const ResearchSettingsSection = memo(function ResearchSettingsSection({
   }, []);
 
   useEffect(() => {
+    if (prevExternalProviderRef.current === settings.defaultSearchProvider) {
+      return;
+    }
+    prevExternalProviderRef.current = settings.defaultSearchProvider;
+    requestSeqRef.current += 1;
     setSelectedProvider(settings.defaultSearchProvider);
     setApiKeyInput("");
     setClearSavedKey(false);
     setShowApiKey(false);
+    setStatus({ phase: "idle" });
   }, [settings.defaultSearchProvider]);
 
   const savedSet = useMemo(
@@ -235,9 +246,20 @@ export const ResearchSettingsSection = memo(function ResearchSettingsSection({
   );
 
   const hasSavedKeyForSelected = savedSet.has(selectedProvider) && !clearSavedKey;
-  const isBusy = status.phase === "saving" || status.phase === "testing";
+  const isSaving = status.phase === "saving";
+  const isBusy = isSaving || status.phase === "testing";
+  const testBlockedByPendingKeyClear = Boolean(
+    activeProviderMeta?.supportsApiKey &&
+      !activeProviderMeta.keyOptional &&
+      clearSavedKey &&
+      apiKeyInput.trim().length === 0,
+  );
 
   const handleSelectProvider = (providerId: SearchProviderId) => {
+    if (isSaving || saveInFlightRef.current) {
+      return;
+    }
+    requestSeqRef.current += 1;
     setSelectedProvider(providerId);
     setApiKeyInput("");
     setClearSavedKey(false);
@@ -246,6 +268,9 @@ export const ResearchSettingsSection = memo(function ResearchSettingsSection({
   };
 
   const handleCardKeyDown = (e: KeyboardEvent<HTMLButtonElement>, index: number) => {
+    if (isSaving || saveInFlightRef.current) {
+      return;
+    }
     const count = RESEARCH_SEARCH_PROVIDERS.length;
     let nextIndex = -1;
     if (e.key === "ArrowRight" || e.key === "ArrowDown") {
@@ -265,9 +290,11 @@ export const ResearchSettingsSection = memo(function ResearchSettingsSection({
 
   const handleSave = async (e: FormEvent) => {
     e.preventDefault();
-    if (isBusy) {
+    if (isBusy || saveInFlightRef.current) {
       return;
     }
+    saveInFlightRef.current = true;
+    const seq = ++requestSeqRef.current;
     setStatus({ phase: "saving" });
     const trimmedKey = apiKeyInput.trim();
     try {
@@ -282,7 +309,7 @@ export const ResearchSettingsSection = memo(function ResearchSettingsSection({
           : {}),
         ...(activeProviderMeta?.supportsApiKey && clearSavedKey ? { clearApiKey: true } : {}),
       });
-      if (!mountedRef.current) {
+      if (!mountedRef.current || requestSeqRef.current !== seq) {
         return;
       }
       if (result.ok) {
@@ -294,20 +321,29 @@ export const ResearchSettingsSection = memo(function ResearchSettingsSection({
         setStatus({ phase: "save_err", error: result.error ?? "保存失败，请重试" });
       }
     } catch (err) {
-      if (!mountedRef.current) {
+      if (!mountedRef.current || requestSeqRef.current !== seq) {
         return;
       }
       setStatus({
         phase: "save_err",
         error: err instanceof Error ? err.message : "保存失败，请重试",
       });
+    } finally {
+      saveInFlightRef.current = false;
     }
   };
 
   const handleTestSearch = async () => {
-    if (!onTestSearch || isBusy || selectedProvider === "off") {
+    if (
+      !onTestSearch ||
+      isBusy ||
+      saveInFlightRef.current ||
+      selectedProvider === "off" ||
+      testBlockedByPendingKeyClear
+    ) {
       return;
     }
+    const seq = ++requestSeqRef.current;
     setStatus({ phase: "testing" });
     const trimmedKey = apiKeyInput.trim();
     try {
@@ -317,7 +353,7 @@ export const ResearchSettingsSection = memo(function ResearchSettingsSection({
           ? { apiKey: trimmedKey }
           : {}),
       });
-      if (!mountedRef.current) {
+      if (!mountedRef.current || requestSeqRef.current !== seq) {
         return;
       }
       if (result.ok) {
@@ -331,7 +367,7 @@ export const ResearchSettingsSection = memo(function ResearchSettingsSection({
         setStatus({ phase: "test_err", error: result.error });
       }
     } catch (err) {
-      if (!mountedRef.current) {
+      if (!mountedRef.current || requestSeqRef.current !== seq) {
         return;
       }
       setStatus({
@@ -354,22 +390,22 @@ export const ResearchSettingsSection = memo(function ResearchSettingsSection({
         </span>
       </div>
 
-      <fieldset
-        className="research-settings__grid"
-        aria-label="搜索提供方"
-        style={{ border: 0, margin: 0, padding: 0 }}
-      >
+      <div className="research-settings__grid" role="radiogroup" aria-label="搜索提供方">
         {RESEARCH_SEARCH_PROVIDERS.map((provider, idx) => {
           const isSelected = selectedProvider === provider.id;
           const hasKey = savedSet.has(provider.id);
           return (
+            // biome-ignore lint/a11y/useSemanticElements: card-style radio option inside WAI-ARIA radiogroup
             <button
               key={provider.id}
               ref={(el) => {
                 cardRefs.current.set(provider.id, el);
               }}
               type="button"
-              aria-pressed={isSelected}
+              role="radio"
+              aria-checked={isSelected}
+              tabIndex={isSelected ? 0 : -1}
+              disabled={isSaving}
               className={["research-settings__card", isSelected ? "is-selected" : ""]
                 .filter(Boolean)
                 .join(" ")}
@@ -397,12 +433,12 @@ export const ResearchSettingsSection = memo(function ResearchSettingsSection({
             </button>
           );
         })}
-      </fieldset>
+      </div>
 
       {activeProviderMeta?.supportsApiKey && (
         <div className="drawer__field research-settings__key-field" data-research-key-field="true">
           <div className="research-settings__key-head">
-            <label htmlFor="research-provider-api-key" className="research-settings__label">
+            <label htmlFor={apiKeyInputId} className="research-settings__label">
               {activeProviderMeta.label} API Key
               {activeProviderMeta.keyOptional ? "（选填）" : ""}
             </label>
@@ -415,7 +451,7 @@ export const ResearchSettingsSection = memo(function ResearchSettingsSection({
 
           <div className="research-settings__key-input-row">
             <input
-              id="research-provider-api-key"
+              id={apiKeyInputId}
               type={showApiKey ? "text" : "password"}
               className="drawer__input research-settings__key-input"
               autoComplete="off"
@@ -450,6 +486,7 @@ export const ResearchSettingsSection = memo(function ResearchSettingsSection({
                 className="drawer__btn-secondary research-settings__clear-key-btn"
                 disabled={isBusy}
                 onClick={() => {
+                  requestSeqRef.current += 1;
                   setApiKeyInput("");
                   setClearSavedKey(true);
                   setStatus({ phase: "idle" });
@@ -462,7 +499,9 @@ export const ResearchSettingsSection = memo(function ResearchSettingsSection({
 
           {clearSavedKey && (
             <p className="research-settings__clear-hint" style={SECONDARY_TEXT_STYLE}>
-              将在点击「保存配置」后清除当前已保存的 {activeProviderMeta.label} 密钥。
+              {activeProviderMeta.keyOptional
+                ? `将在点击「保存配置」后清除当前已保存的 ${activeProviderMeta.label} 密钥。`
+                : `将在点击「保存配置」后清除当前已保存的 ${activeProviderMeta.label} 密钥；如需测试搜索，请先保存配置或输入新密钥。`}
             </p>
           )}
         </div>
@@ -483,7 +522,8 @@ export const ResearchSettingsSection = memo(function ResearchSettingsSection({
           <button
             type="button"
             className="drawer__btn-secondary"
-            disabled={isBusy || !onTestSearch}
+            disabled={isBusy || !onTestSearch || testBlockedByPendingKeyClear}
+            title={testBlockedByPendingKeyClear ? "请先保存清除操作或输入新的 API Key" : undefined}
             onClick={handleTestSearch}
           >
             {status.phase === "testing" ? "测试中…" : "测试搜索"}

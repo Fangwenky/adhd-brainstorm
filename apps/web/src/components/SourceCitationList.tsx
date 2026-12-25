@@ -1,5 +1,5 @@
 import { type NodeSourceCitation, sanitizeNodeSourceCitations } from "@adhd-brainstorm/shared";
-import { type CSSProperties, memo, useMemo, useState } from "react";
+import { type CSSProperties, memo, useEffect, useMemo, useRef, useState } from "react";
 
 export type SourceCitationListVariant = "compact" | "detailed";
 
@@ -36,9 +36,9 @@ function formatFetchedTimestamp(fetchedAt: number | undefined): string | null {
   if (Number.isNaN(date.getTime())) {
     return null;
   }
-  const yyyy = date.getFullYear();
-  const mm = String(date.getMonth() + 1).padStart(2, "0");
-  const dd = String(date.getDate()).padStart(2, "0");
+  const yyyy = date.getUTCFullYear();
+  const mm = String(date.getUTCMonth() + 1).padStart(2, "0");
+  const dd = String(date.getUTCDate()).padStart(2, "0");
   return `${yyyy}-${mm}-${dd}`;
 }
 
@@ -86,21 +86,31 @@ export const SourceCitationList = memo(function SourceCitationList({
   onRemoveSource,
 }: SourceCitationListProps) {
   const safeSources = useMemo(() => sanitizeNodeSourceCitations(sources), [sources]);
+  const sourcesKey = useMemo(() => safeSources.map((s) => s.url).join("\n"), [safeSources]);
+  const prevSourcesKeyRef = useRef(sourcesKey);
   const [expandedAll, setExpandedAll] = useState(false);
+
+  useEffect(() => {
+    if (prevSourcesKeyRef.current === sourcesKey) {
+      return;
+    }
+    prevSourcesKeyRef.current = sourcesKey;
+    setExpandedAll(false);
+  }, [sourcesKey]);
 
   if (safeSources.length === 0) {
     return null;
   }
 
-  let visibleCount = safeSources.length;
-  if (!expandedAll) {
-    if (maxVisible !== undefined && Number.isFinite(maxVisible) && maxVisible > 0) {
-      visibleCount = Math.min(safeSources.length, Math.floor(maxVisible));
-    } else if (variant === "compact" && safeSources.length > DEFAULT_COMPACT_OVERFLOW_THRESHOLD) {
-      visibleCount = DEFAULT_COMPACT_COLLAPSED_COUNT;
-    }
+  let collapsedLimit = safeSources.length;
+  if (maxVisible !== undefined && Number.isFinite(maxVisible)) {
+    collapsedLimit = Math.min(safeSources.length, Math.max(1, Math.floor(maxVisible)));
+  } else if (variant === "compact" && safeSources.length > DEFAULT_COMPACT_OVERFLOW_THRESHOLD) {
+    collapsedLimit = DEFAULT_COMPACT_COLLAPSED_COUNT;
   }
 
+  const canToggleOverflow = safeSources.length > collapsedLimit;
+  const visibleCount = expandedAll && !onViewAll ? safeSources.length : collapsedLimit;
   const visibleSources = safeSources.slice(0, visibleCount);
   const hasOverflow = safeSources.length > visibleCount;
 
@@ -196,21 +206,22 @@ export const SourceCitationList = memo(function SourceCitationList({
         })}
       </ol>
 
-      {hasOverflow && (
+      {canToggleOverflow && (onViewAll ? hasOverflow : true) && (
         <button
           type="button"
           className="source-citation-list__more"
+          aria-expanded={!onViewAll ? expandedAll : false}
           style={GHOST_BUTTON_STYLE}
           onClick={(e) => {
             e.stopPropagation();
             if (onViewAll) {
               onViewAll();
             } else {
-              setExpandedAll(true);
+              setExpandedAll((prev) => !prev);
             }
           }}
         >
-          查看全部 {safeSources.length} 篇来源
+          {!onViewAll && expandedAll ? "收起来源" : `查看全部 ${safeSources.length} 篇来源`}
         </button>
       )}
     </section>

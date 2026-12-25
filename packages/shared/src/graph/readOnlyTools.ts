@@ -465,12 +465,7 @@ export function executeInspectBranchTool(input: InspectBranchToolInput): Inspect
   const activeEdges = input.edges.filter((edge) => edge.deletedAt === null);
   const childrenByParentId = buildOrderedChildrenMap(activeNodes, activeEdges);
 
-  const collapsedSet = new Set<string>(toReadonlySet(input.collapsedNodeIds));
-  for (const node of activeNodes) {
-    if (node.collapsed) {
-      collapsedSet.add(node.id);
-    }
-  }
+  const collapsedSet = toReadonlySet(input.collapsedNodeIds);
   const pinnedSet = toReadonlySet(input.pinnedNodeIds);
   const collapseState = computeSubtreeCollapseState(activeNodes, activeEdges, collapsedSet);
 
@@ -509,7 +504,7 @@ export function executeInspectBranchTool(input: InspectBranchToolInput): Inspect
       kind: normalizeVisibleNodeKind(node.kind),
       depth: current.depth,
       parentId: node.parentId,
-      collapsed: collapsedSet.has(node.id),
+      collapsed: collapseState.prunedCollapsedIds.has(node.id),
       hiddenDescendantCount: collapseState.hiddenDescendantCountByNodeId.get(node.id) ?? 0,
       directChildCount: collapseState.childCountByNodeId.get(node.id) ?? 0,
       hasContent: node.content.trim().length > 0,
