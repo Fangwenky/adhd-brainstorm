@@ -9,7 +9,7 @@ html[data-native-platform="macos"] .native-macos-drag-strip {
   left: var(--titlebar-inset-left, 80px);
   right: 0;
   height: var(--titlebar-h, 44px);
-  z-index: 20;
+  z-index: 10;
   background: transparent;
   user-select: none;
   -webkit-user-select: none;
@@ -42,6 +42,10 @@ html[data-native-platform="macos"] .hud--banner {
 
 /* Left & right sidebars clear the 44px titlebar band + 8px breathing gap (52px) */
 html[data-native-platform="macos"] .left-sidebar {
+  top: var(--panel-top-mac, 52px);
+}
+
+html[data-native-platform="macos"] .right-inspector {
   top: var(--panel-top-mac, 52px);
 }
 

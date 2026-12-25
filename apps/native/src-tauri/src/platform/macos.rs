@@ -1,7 +1,7 @@
 #![cfg(target_os = "macos")]
 //! Stage 1 Lane A (macOS) isolated Rust platform hook.
 //! Configures the native macOS menu bar, custom menu action IPC events,
-//! and native fullscreen transition events for the Overlay titlebar safe area.
+//! safe close-sync Cmd+Q quit handling, and native fullscreen transition events.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -12,6 +12,7 @@ use tauri::{App, AppHandle, Emitter, Manager, WebviewWindow, WindowEvent, Wry};
 pub const EVENT_MACOS_MENU: &str = "native-macos-menu";
 pub const EVENT_MACOS_FULLSCREEN: &str = "native-macos-fullscreen";
 
+pub const MENU_ACTION_QUIT: &str = "quit";
 pub const MENU_ACTION_SETTINGS: &str = "settings";
 pub const MENU_ACTION_NEW_CANVAS: &str = "new-canvas";
 pub const MENU_ACTION_NEW_NOTE: &str = "new-note";
@@ -38,8 +39,25 @@ pub const MENU_ACTION_IDS: &[&str] = &[
     MENU_ACTION_TOGGLE_THEME,
 ];
 
+#[derive(Debug, PartialEq, Eq)]
+pub enum MenuDispatchTarget<'a> {
+    QuitApp,
+    EmitAction(&'a str),
+    Ignore,
+}
+
 pub fn is_known_menu_action(id: &str) -> bool {
     MENU_ACTION_IDS.contains(&id)
+}
+
+pub fn classify_menu_event(id: &str) -> MenuDispatchTarget<'_> {
+    if id == MENU_ACTION_QUIT {
+        MenuDispatchTarget::QuitApp
+    } else if is_known_menu_action(id) {
+        MenuDispatchTarget::EmitAction(id)
+    } else {
+        MenuDispatchTarget::Ignore
+    }
 }
 
 pub fn next_fullscreen_emission(prev: bool, current: bool) -> Option<bool> {
@@ -59,7 +77,10 @@ fn build_macos_menu(app: &App<Wry>) -> tauri::Result<Menu<Wry>> {
     let hide_item = PredefinedMenuItem::hide(app, Some("隐藏 ADHD-Brainstorm"))?;
     let hide_others_item = PredefinedMenuItem::hide_others(app, Some("隐藏其他"))?;
     let show_all_item = PredefinedMenuItem::show_all(app, Some("全部显示"))?;
-    let quit_item = PredefinedMenuItem::quit(app, Some("退出 ADHD-Brainstorm"))?;
+    // Route Cmd+Q through a custom menu item so window.close() invokes the Stage 0 close-sync guard.
+    let quit_item = MenuItemBuilder::with_id(MENU_ACTION_QUIT, "退出 ADHD-Brainstorm")
+        .accelerator("CmdOrCtrl+Q")
+        .build(app)?;
 
     let app_submenu = SubmenuBuilder::new(app, "ADHD-Brainstorm")
         .item(&about_item)
@@ -196,11 +217,20 @@ pub fn setup(app: &mut App<Wry>) -> tauri::Result<()> {
 
     app.on_menu_event(|app_handle, event| {
         let action_id = event.id().as_ref();
-        if !is_known_menu_action(action_id) {
-            return;
-        }
-        if let Some(window) = resolve_target_window(app_handle) {
-            let _ = window.emit(EVENT_MACOS_MENU, action_id);
+        match classify_menu_event(action_id) {
+            MenuDispatchTarget::QuitApp => {
+                if let Some(window) = resolve_target_window(app_handle) {
+                    let _ = window.close();
+                } else {
+                    app_handle.exit(0);
+                }
+            }
+            MenuDispatchTarget::EmitAction(id) => {
+                if let Some(window) = resolve_target_window(app_handle) {
+                    let _ = window.emit(EVENT_MACOS_MENU, id);
+                }
+            }
+            MenuDispatchTarget::Ignore => {}
         }
     });
 
@@ -222,9 +252,17 @@ mod tests {
         assert_eq!(unique.len(), MENU_ACTION_IDS.len());
         for id in MENU_ACTION_IDS {
             assert!(is_known_menu_action(id), "missing action id: {id}");
+            assert_eq!(classify_menu_event(id), MenuDispatchTarget::EmitAction(id));
         }
+        assert!(!is_known_menu_action(MENU_ACTION_QUIT));
         assert!(!is_known_menu_action("unknown-action"));
         assert!(!is_known_menu_action(""));
+    }
+
+    #[test]
+    fn quit_menu_event_routes_to_safe_close_sync_guard() {
+        assert_eq!(classify_menu_event(MENU_ACTION_QUIT), MenuDispatchTarget::QuitApp);
+        assert_eq!(classify_menu_event("unknown-action"), MenuDispatchTarget::Ignore);
     }
 
     #[test]

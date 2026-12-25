@@ -1,5 +1,5 @@
 import type { PlatformBridge } from "@adhd-brainstorm/shared";
-import { loadLocalPreferences, saveLocalPreferences } from "../../persistence/localPreferences.js";
+import { DEFAULT_PINCH_ZOOM_SENSITIVITY, MAX_ABS_PINCH_DELTA_PX } from "../../canvas/gestures.js";
 
 export const MACOS_MENU_EVENT = "native-macos-menu";
 export const MACOS_FULLSCREEN_EVENT = "native-macos-fullscreen";
@@ -29,6 +29,8 @@ export type MacosEventListenerFn = (
 export interface InitMacosPlatformOptions {
   /** Optional injectable event listener for deterministic unit tests. */
   readonly listen?: MacosEventListenerFn;
+  /** Optional injectable fullscreen query for deterministic unit tests. */
+  readonly queryIsFullscreen?: () => Promise<boolean | null>;
 }
 
 interface TauriInternalsLike {
@@ -46,9 +48,10 @@ interface TauriEventPluginInternalsLike {
   readonly unregisterListener?: (event: string, eventId: number) => void;
 }
 
-const PINCH_ZOOM_SENSITIVITY = 0.008;
 const MENU_ZOOM_STEP_DELTA_Y = 28;
 const MAX_FIT_ZOOM_ITERATIONS = 16;
+const BLOCKING_MODAL_SELECTOR = ".native-connect, .auth-gate, .native-modal-scrim";
+const SETTINGS_MODAL_SELECTOR = ".settings-modal";
 
 let activeMacosCleanup: (() => void) | null = null;
 
@@ -71,6 +74,19 @@ function getTauriEventPluginInternals(): TauriEventPluginInternalsLike | null {
     __TAURI_EVENT_PLUGIN_INTERNALS__?: TauriEventPluginInternalsLike;
   };
   return rec.__TAURI_EVENT_PLUGIN_INTERNALS__ ?? null;
+}
+
+async function defaultQueryIsFullscreen(): Promise<boolean | null> {
+  const internals = getTauriInternals();
+  if (!internals?.invoke) {
+    return null;
+  }
+  try {
+    const result = await internals.invoke<boolean>("plugin:window|is_fullscreen");
+    return typeof result === "boolean" ? result : null;
+  } catch {
+    return null;
+  }
 }
 
 async function defaultListenTauriEvent(
@@ -135,12 +151,14 @@ function mountDragStrip(): HTMLDivElement | null {
   }
   const existing = document.querySelector<HTMLDivElement>(`[${MACOS_DRAG_STRIP_ATTR}="true"]`);
   if (existing) {
+    existing.setAttribute("data-ui-overlay", "true");
     return existing;
   }
   const strip = document.createElement("div");
   strip.className = "native-macos-drag-strip";
   strip.setAttribute(MACOS_DRAG_STRIP_ATTR, "true");
   strip.setAttribute("data-tauri-drag-region", "");
+  strip.setAttribute("data-ui-overlay", "true");
   strip.setAttribute("aria-hidden", "true");
   document.body.prepend(strip);
   return strip;
@@ -154,6 +172,32 @@ function isElementInteractable(el: Element | null): el is HTMLElement {
     return false;
   }
   return !el.closest("[inert]");
+}
+
+function isEditableTarget(el: Element | null): boolean {
+  if (!(el instanceof Element)) {
+    return false;
+  }
+  if (el instanceof HTMLElement && el.isContentEditable) {
+    return true;
+  }
+  return Boolean(
+    el.closest('input, textarea, [contenteditable="true"], [contenteditable=""], .cm-editor'),
+  );
+}
+
+export function hasBlockingModalOpen(): boolean {
+  if (typeof document === "undefined") {
+    return false;
+  }
+  return document.querySelector(BLOCKING_MODAL_SELECTOR) !== null;
+}
+
+export function hasSettingsModalOpen(): boolean {
+  if (typeof document === "undefined") {
+    return false;
+  }
+  return document.querySelector(SETTINGS_MODAL_SELECTOR) !== null;
 }
 
 function dispatchWindowShortcut(key: string, code: string, shiftKey = false): void {
@@ -224,7 +268,7 @@ function readCurrentCanvasZoom(): number | null {
     const parsed = match?.[1] ? Number.parseFloat(match[1]) : Number.NaN;
     return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
   }
-  const wsWorld = document.querySelector<HTMLElement>(".workspace-world");
+  const wsWorld = document.querySelector<HTMLElement>(".workspace-layer .world-container");
   const rawZoom = wsWorld?.style.getPropertyValue("--world-zoom") ?? "";
   const parsed = Number.parseFloat(rawZoom);
   return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
@@ -235,39 +279,31 @@ function dispatchCanvasZoomFit(): boolean {
   if (currentZoom === null) {
     return false;
   }
-  // scaleFactor = exp(-deltaY * PINCH_ZOOM_SENSITIVITY) => deltaY = ln(currentZoom) / sensitivity
-  let remainingDeltaY = Math.log(currentZoom) / PINCH_ZOOM_SENSITIVITY;
+  // scaleFactor = exp(-deltaY * DEFAULT_PINCH_ZOOM_SENSITIVITY) => deltaY = ln(currentZoom) / sensitivity
+  let remainingDeltaY = Math.log(currentZoom) / DEFAULT_PINCH_ZOOM_SENSITIVITY;
   if (Math.abs(remainingDeltaY) < 0.5) {
     return true;
   }
   let dispatched = false;
   for (let i = 0; i < MAX_FIT_ZOOM_ITERATIONS && Math.abs(remainingDeltaY) >= 0.5; i += 1) {
-    const step = Math.max(-60, Math.min(60, remainingDeltaY));
+    const step = Math.max(
+      -MAX_ABS_PINCH_DELTA_PX,
+      Math.min(MAX_ABS_PINCH_DELTA_PX, remainingDeltaY),
+    );
     dispatched = dispatchCanvasZoomWheel(step) || dispatched;
     remainingDeltaY -= step;
   }
   return dispatched;
 }
 
-function handleToggleTheme(bridge: PlatformBridge): void {
+function findInactiveThemeButton(): HTMLButtonElement | null {
   if (typeof document === "undefined") {
-    return;
+    return null;
   }
-  // If SettingsModal Appearance tab is mounted, click the inactive theme button so React state updates natively.
-  const inactiveThemeBtn = document.querySelector<HTMLButtonElement>(
+  const btn = document.querySelector<HTMLButtonElement>(
     'fieldset[aria-label="主题"] button[aria-pressed="false"]',
   );
-  if (isElementInteractable(inactiveThemeBtn)) {
-    inactiveThemeBtn.click();
-    return;
-  }
-
-  const currentTheme = document.documentElement.dataset.theme === "star" ? "star" : "paper";
-  const nextTheme = currentTheme === "star" ? "paper" : "star";
-  document.documentElement.dataset.theme = nextTheme;
-  const prefs = loadLocalPreferences();
-  saveLocalPreferences({ ...prefs, theme: nextTheme });
-  void bridge.windowControls.setTheme(nextTheme === "star" ? "dark" : "light");
+  return isElementInteractable(btn) ? btn : null;
 }
 
 function handleOpenChat(): void {
@@ -287,7 +323,7 @@ function handleOpenChat(): void {
   }
 }
 
-function handleNewCanvas(): void {
+function handleNewCanvas(scheduleTimer?: (cb: () => void) => void): void {
   if (typeof document === "undefined") {
     return;
   }
@@ -306,14 +342,22 @@ function handleNewCanvas(): void {
   const atlasBackLink = document.querySelector<HTMLButtonElement>(".hud--crumb .hud__link");
   if (isElementInteractable(atlasBackLink)) {
     atlasBackLink.click();
-    window.setTimeout(() => {
+    const clickAfterExit = () => {
+      if (hasBlockingModalOpen() || hasSettingsModalOpen()) {
+        return;
+      }
       const createCanvasBtn = document.querySelector<HTMLButtonElement>(
         "[data-hud-dock] button.hud__pill:not([data-dock-create-default]):not([data-dock-create-more])",
       );
       if (isElementInteractable(createCanvasBtn)) {
         createCanvasBtn.click();
       }
-    }, 0);
+    };
+    if (scheduleTimer) {
+      scheduleTimer(clickAfterExit);
+    } else if (typeof window !== "undefined") {
+      window.setTimeout(clickAfterExit, 0);
+    }
   }
 }
 
@@ -339,7 +383,61 @@ function handleNewNote(): void {
   }
 }
 
-export function dispatchMacosMenuAction(actionId: string, bridge: PlatformBridge): boolean {
+interface DispatchMenuInternals {
+  readonly scheduleNewCanvasTimer?: (cb: () => void) => void;
+}
+
+export function dispatchMacosMenuAction(
+  actionId: string,
+  _bridge?: PlatformBridge,
+  internals?: DispatchMenuInternals,
+): boolean {
+  // Never leak menu commands behind blocking auth / connect / close-sync overlays.
+  if (hasBlockingModalOpen()) {
+    return false;
+  }
+
+  // While SettingsModal is open, only allow toggling settings closed (or clicking mounted theme button).
+  if (hasSettingsModalOpen()) {
+    if (actionId === "settings") {
+      dispatchWindowShortcut(",", "Comma");
+      return true;
+    }
+    if (actionId === "toggle-theme") {
+      const inactiveThemeBtn = findInactiveThemeButton();
+      if (inactiveThemeBtn) {
+        inactiveThemeBtn.click();
+        return true;
+      }
+    }
+    return false;
+  }
+
+  if (actionId === "toggle-sidebar" && typeof document !== "undefined") {
+    if (isEditableTarget(document.activeElement)) {
+      return false;
+    }
+  }
+
+  // For toggle-theme outside SettingsModal, avoid mutating dataset.theme/localStorage directly
+  // (which would tear CSS vs Canvas2D); dispatch MACOS_MENU_EVENT for React-owned theme state.
+  if (actionId === "toggle-theme") {
+    const inactiveThemeBtn = findInactiveThemeButton();
+    if (inactiveThemeBtn) {
+      inactiveThemeBtn.click();
+      return true;
+    }
+    if (typeof window !== "undefined") {
+      window.dispatchEvent(
+        new CustomEvent(MACOS_MENU_EVENT, {
+          detail: { action: "toggle-theme" },
+          cancelable: true,
+        }),
+      );
+    }
+    return true;
+  }
+
   if (typeof window !== "undefined") {
     const customEvent = new CustomEvent(MACOS_MENU_EVENT, {
       detail: { action: actionId },
@@ -373,7 +471,7 @@ export function dispatchMacosMenuAction(actionId: string, bridge: PlatformBridge
       handleOpenChat();
       return true;
     case "new-canvas":
-      handleNewCanvas();
+      handleNewCanvas(internals?.scheduleNewCanvasTimer);
       return true;
     case "new-note":
       handleNewNote();
@@ -390,9 +488,6 @@ export function dispatchMacosMenuAction(actionId: string, bridge: PlatformBridge
     case "zoom-fit":
       dispatchCanvasZoomFit();
       return true;
-    case "toggle-theme":
-      handleToggleTheme(bridge);
-      return true;
     default:
       return false;
   }
@@ -401,7 +496,7 @@ export function dispatchMacosMenuAction(actionId: string, bridge: PlatformBridge
 /**
  * Stage 1 Lane A (macOS) isolated shell initialization slot.
  * Configures Overlay titlebar safe area (`--titlebar-inset-left`), top 44px drag strip,
- * fullscreen inset transitions, and native macOS menu bar command bridging.
+ * fullscreen inset hydration & transitions, and native macOS menu bar command bridging.
  */
 export function initMacosPlatform(
   bridge: PlatformBridge,
@@ -417,12 +512,40 @@ export function initMacosPlatform(
   }
 
   let disposed = false;
+  let pendingNewCanvasTimer: number | null = null;
   const unlisteners: Array<() => void> = [];
   const listen = options.listen ?? defaultListenTauriEvent;
+  const queryIsFullscreen = options.queryIsFullscreen ?? defaultQueryIsFullscreen;
+
+  const scheduleNewCanvasTimer = (cb: () => void) => {
+    if (pendingNewCanvasTimer !== null) {
+      window.clearTimeout(pendingNewCanvasTimer);
+      pendingNewCanvasTimer = null;
+    }
+    if (disposed || typeof window === "undefined") {
+      return;
+    }
+    pendingNewCanvasTimer = window.setTimeout(() => {
+      pendingNewCanvasTimer = null;
+      if (disposed) {
+        return;
+      }
+      cb();
+    }, 0);
+  };
 
   document.documentElement.dataset.nativePlatform = "macos";
   applyFullscreenInset(Boolean(document.fullscreenElement));
   const dragStrip = mountDragStrip();
+
+  // Hydrate initial macOS native fullscreen state (e.g. restored/launched fullscreen), falling back gracefully.
+  void queryIsFullscreen()
+    .then((isFs) => {
+      if (!disposed && typeof isFs === "boolean") {
+        applyFullscreenInset(isFs);
+      }
+    })
+    .catch(() => {});
 
   // Defense-in-depth: block browser/WebView page zoom hotkeys while letting canvas zoom handle them.
   const onKeyDownGuard = (event: KeyboardEvent) => {
@@ -439,7 +562,13 @@ export function initMacosPlatform(
   }
 
   const registerTauriListener = (eventName: string, handler: (payload: unknown) => void) => {
-    void listen(eventName, handler)
+    const guardedHandler = (payload: unknown) => {
+      if (disposed) {
+        return;
+      }
+      handler(payload);
+    };
+    void listen(eventName, guardedHandler)
       .then((unlisten) => {
         if (disposed) {
           unlisten();
@@ -458,7 +587,7 @@ export function initMacosPlatform(
 
   registerTauriListener(MACOS_MENU_EVENT, (payload) => {
     if (typeof payload === "string") {
-      dispatchMacosMenuAction(payload, bridge);
+      dispatchMacosMenuAction(payload, bridge, { scheduleNewCanvasTimer });
     }
   });
 
@@ -469,6 +598,10 @@ export function initMacosPlatform(
     disposed = true;
     if (activeMacosCleanup === cleanup) {
       activeMacosCleanup = null;
+    }
+    if (pendingNewCanvasTimer !== null) {
+      window.clearTimeout(pendingNewCanvasTimer);
+      pendingNewCanvasTimer = null;
     }
     if (typeof window !== "undefined") {
       window.removeEventListener("keydown", onKeyDownGuard);

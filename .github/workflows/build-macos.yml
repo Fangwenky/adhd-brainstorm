@@ -46,8 +46,8 @@ jobs:
         with:
           workspaces: apps/native/src-tauri
 
-      - name: Build web frontend
-        run: pnpm --filter @adhd-brainstorm/web build
+      - name: Prepare frontendDist placeholder for cargo test
+        run: mkdir -p apps/web/dist
 
       - name: Check macOS Rust formatting & unit tests
         run: |
@@ -59,7 +59,7 @@ jobs:
           APPLE_SIGNING_IDENTITY: "-"
         run: pnpm --dir apps/native tauri build --config src-tauri/tauri.macos.conf.json --bundles dmg
 
-      - name: Verify DMG artifact exists and is non-empty
+      - name: Verify DMG artifact exists, is non-empty, and print SHA-256
         run: |
           set -euo pipefail
           DMG_FILES=(apps/native/src-tauri/target/release/bundle/dmg/*.dmg)
@@ -71,6 +71,7 @@ jobs:
             size_bytes=$(stat -f%z "$dmg")
             echo "Verified DMG: $dmg (${size_bytes} bytes)"
             ls -lh "$dmg"
+            shasum -a 256 "$dmg"
             if [ "$size_bytes" -le 0 ]; then
               echo "ERROR: DMG artifact is empty: $dmg"
               exit 1
