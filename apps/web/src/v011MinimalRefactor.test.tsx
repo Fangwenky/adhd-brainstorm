@@ -64,6 +64,7 @@ function getWorkspaceCardScreenRect(el: HTMLElement) {
 
 beforeEach(() => {
   window.history.replaceState({}, "", "/");
+  window.localStorage.clear();
   window.sessionStorage.clear();
   document.documentElement.dataset.theme = "paper";
   vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(null);
