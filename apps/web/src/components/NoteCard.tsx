@@ -6,6 +6,7 @@ import {
   hasAiAnswer,
   type NoteNode,
   parseMarkdownDoc,
+  sanitizeNodeSourceCitations,
   staggeredPhaseDelaySec,
 } from "@adhd-brainstorm/shared";
 import {
@@ -23,6 +24,7 @@ import type { NodeTreeTier } from "../canvas/nodeExpandStateMachine.js";
 import type { AnchorLinkTarget } from "./AiBranchCard.js";
 import { CardQuickDeleteButton } from "./CardQuickDeleteButton.js";
 import { SafeMarkdown } from "./SafeMarkdown.js";
+import { SourceCitationList } from "./SourceCitationList.js";
 import { SubtreeCollapseToggle, type SubtreeCollapseToggleSide } from "./SubtreeCollapseToggle.js";
 import {
   type Cm6AnchorSpan,
@@ -91,6 +93,7 @@ export interface NoteCardProps {
   readonly flashing?: boolean;
   readonly pulsing?: boolean;
   readonly growing?: boolean;
+  readonly spatialGliding?: boolean;
   readonly previewOutline?: boolean;
   readonly isBrainstormGenerated?: boolean;
   readonly dragging: boolean;
@@ -126,6 +129,7 @@ export interface NoteCardProps {
   readonly onAbortStream?: (nodeId: string) => void;
   readonly onRetryStream?: (nodeId: string) => void;
   readonly onOpenModelSettings?: () => void;
+  readonly onOpenExternalUrl?: (url: string) => void;
   readonly onDeleteNode?: (nodeId: string) => void;
   readonly quickDeleteHidden?: boolean;
   readonly subtreeChildCount?: number;
@@ -151,6 +155,7 @@ export const NoteCard = memo(function NoteCard({
   flashing = false,
   pulsing = false,
   growing = false,
+  spatialGliding = false,
   previewOutline = false,
   dragging,
   emptyHintSeq = 0,
@@ -176,6 +181,7 @@ export const NoteCard = memo(function NoteCard({
   onAbortStream,
   onRetryStream,
   onOpenModelSettings,
+  onOpenExternalUrl,
   onDeleteNode,
   quickDeleteHidden = false,
   subtreeChildCount = 0,
@@ -452,11 +458,17 @@ export const NoteCard = memo(function NoteCard({
     [collapsedWidth, isRootTier, node],
   );
 
+  const verifiedSources = useMemo(
+    () => sanitizeNodeSourceCitations(node.aiMeta?.sources ?? []),
+    [node.aiMeta?.sources],
+  );
+  const hasSources = verifiedSources.length > 0;
+
   const phaseDelay = staggeredPhaseDelaySec(node.id, 2.4);
   const style: CSSProperties = {
     left: `${node.x}px`,
     top: `${node.y}px`,
-    width: `${isExpandedView ? 300 : resolvedCollapsedWidth}px`,
+    width: `${isExpandedView ? (hasSources ? 320 : 300) : resolvedCollapsedWidth}px`,
     ["--phase" as string]: `${phaseDelay.toFixed(3)}s`,
   };
 
@@ -515,6 +527,7 @@ export const NoteCard = memo(function NoteCard({
         flashing ? "is-flashing" : "",
         pulsing ? "is-pulsing" : "",
         growing ? "is-growing" : "",
+        spatialGliding ? "is-spatial-gliding" : "",
         previewOutline ? "is-preview-target" : "",
         dragging ? "is-dragging" : "",
         moreMenuOpen ? "has-menu-open" : "",
@@ -795,6 +808,16 @@ export const NoteCard = memo(function NoteCard({
             </div>
           ) : null}
 
+          {hasSources ? (
+            <SourceCitationList
+              sources={verifiedSources}
+              variant="compact"
+              className="card__expanded-sources"
+              onOpenUrl={onOpenExternalUrl ? (url) => onOpenExternalUrl(url) : undefined}
+              onViewAll={onOpenInSidebar ? () => onOpenInSidebar(node.id) : undefined}
+            />
+          ) : null}
+
           <div
             className="card__expanded-actions"
             data-no-drag="true"
@@ -933,7 +956,17 @@ export const NoteCard = memo(function NoteCard({
             <span className="card__pill-title" data-node-title="true">
               {resolvedTitleText}
             </span>
-            {hasDetailContent ? (
+            {hasSources ? (
+              <span
+                className="card__source-arrow"
+                data-node-source-arrow="true"
+                role="img"
+                title={`含 ${verifiedSources.length} 篇参考来源`}
+                aria-label="附参考来源"
+              >
+                ↗
+              </span>
+            ) : hasDetailContent ? (
               <span
                 className="card__detail-dot"
                 data-node-has-detail-dot="true"

@@ -1,4 +1,5 @@
 import {
+  type AgentExecutionMode,
   AI_META_BOUNDS,
   type AiNodeMeta,
   AUTO_LAYOUT_MIN_GAP_PX,
@@ -29,6 +30,7 @@ import {
   DEFAULT_CARD_WIDTHS,
   deriveSummary,
   deriveWorkspaceGroups,
+  type ExploreClarifySubmission,
   ensureValidTableData,
   estimateNodeSize,
   extractFallbackKeyPoints,
@@ -51,6 +53,9 @@ import {
   resolveNodeBranchSide,
   resolveTheme,
   type SearchDocumentHit,
+  type SpatialViewportBounds,
+  type SpatialZoneHighlight,
+  type SyncedResearchSettings,
   type SyncedUserSettings,
   serializeTableToMarkdown,
   summarizeTableData,
@@ -277,6 +282,12 @@ import {
 } from "../platform/index.js";
 import { syncThemeColorMeta } from "../pwa/registerServiceWorker.js";
 import {
+  executeFetchUrl,
+  executeWebSearch,
+  type ResearchClientContext,
+} from "../research/researchClient.js";
+import type { AttachedSourceItem } from "../research/sourceIngest.js";
+import {
   BrainstormController,
   type BrainstormControllerEvent,
   summarizeForHistory,
@@ -296,6 +307,9 @@ import {
   type BrainstormLiveStepState,
   type BrainstormLiveStreamState,
   CHAT_CHIP_USER_MSG_IDS_KEY,
+  type ExploreClarifyCardItem,
+  type ExploreLiveProgressState,
+  type ExploreSteeringChipItem,
   getNodeDisplayTitle,
 } from "./BrainstormChatPanel.js";
 import { CARD_KIND_META, CardKindGlyph, ORDERED_CARD_KINDS } from "./CardKindGlyph.js";
@@ -1519,6 +1533,43 @@ export function SpatialApp({
     () => new Set(),
   );
   const updatedFlashTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
+  // v1.2 Explore Mode & Spatial Rearrangement UI state (isolated per workspace)
+  const [agentMode, setAgentMode] = useState<AgentExecutionMode>("fast");
+  const agentModeRef = useRef<AgentExecutionMode>(agentMode);
+  agentModeRef.current = agentMode;
+  const [pendingClarificationByWs, setPendingClarificationByWs] = useState<
+    Readonly<Record<string, ExploreClarifyCardItem | null>>
+  >({});
+  const [resolvedClarificationsByWs, setResolvedClarificationsByWs] = useState<
+    Readonly<Record<string, readonly ExploreClarifyCardItem[]>>
+  >({});
+  const [exploreProgressByWs, setExploreProgressByWs] = useState<
+    Readonly<Record<string, ExploreLiveProgressState | null>>
+  >({});
+  const exploreProgressByWsRef = useRef(exploreProgressByWs);
+  exploreProgressByWsRef.current = exploreProgressByWs;
+  const [completedExploreProgressByMessageId, setCompletedExploreProgressByMessageId] = useState<
+    Readonly<Record<string, ExploreLiveProgressState>>
+  >({});
+  const [steeringChipsByWs, setSteeringChipsByWs] = useState<
+    Readonly<Record<string, readonly ExploreSteeringChipItem[]>>
+  >({});
+  const [attachedSourcesByWs, setAttachedSourcesByWs] = useState<
+    Readonly<Record<string, readonly AttachedSourceItem[]>>
+  >({});
+  const [spatialZoneHighlights, setSpatialZoneHighlights] = useState<
+    readonly {
+      readonly workspaceId: string;
+      readonly highlight: SpatialZoneHighlight;
+      readonly fading: boolean;
+    }[]
+  >([]);
+  const spatialZoneHoldTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const spatialZoneFadeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const [spatialGlidingNodeIds, setSpatialGlidingNodeIds] = useState<ReadonlySet<string>>(
+    () => new Set(),
+  );
+  const spatialGlideTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const lastUserCanvasInteractionAtRef = useRef<number>(0);
   const [offscreenChangePill, setOffscreenChangePill] = useState<{
     readonly count: number;
@@ -2110,6 +2161,9 @@ export function SpatialApp({
     getProxyUrl: () => string | undefined;
     getAuthToken: () => string | null;
     resolveProfileSecret: (profileId: string) => Promise<string | null>;
+    getResearchSettings: () => SyncedResearchSettings;
+    getResearchClientContext: () => ResearchClientContext;
+    refreshResearchKeyCache: () => Promise<unknown>;
   } | null>(null);
   const atlasInteractionModeRef = useRef<AtlasInteractionMode>("card");
   const searchOpenRef = useRef<boolean>(false);
@@ -3978,6 +4032,28 @@ export function SpatialApp({
     for (const t of updatedFlashTimersRef.current.values()) clearTimeout(t);
     updatedFlashTimersRef.current.clear();
     setUpdatedFlashNodeIds(new Set());
+    if (spatialZoneHoldTimerRef.current !== null) {
+      clearTimeout(spatialZoneHoldTimerRef.current);
+      spatialZoneHoldTimerRef.current = null;
+    }
+    if (spatialZoneFadeTimerRef.current !== null) {
+      clearTimeout(spatialZoneFadeTimerRef.current);
+      spatialZoneFadeTimerRef.current = null;
+    }
+    if (spatialGlideTimerRef.current !== null) {
+      clearTimeout(spatialGlideTimerRef.current);
+      spatialGlideTimerRef.current = null;
+    }
+    setSpatialZoneHighlights([]);
+    setSpatialGlidingNodeIds(new Set());
+    setPendingClarificationByWs({});
+    setResolvedClarificationsByWs({});
+    setExploreProgressByWs({});
+    setCompletedExploreProgressByMessageId({});
+    setSteeringChipsByWs({});
+    setAttachedSourcesByWs({});
+    setAgentMode("fast");
+    agentModeRef.current = "fast";
     setOffscreenChangePill(null);
     if (offscreenPillTimerRef.current !== null) {
       clearTimeout(offscreenPillTimerRef.current);
@@ -4044,12 +4120,63 @@ export function SpatialApp({
     clearUndoStack,
   ]);
 
+  const clearSpatialZoneHighlightsNow = useCallback(() => {
+    if (spatialZoneHoldTimerRef.current !== null) {
+      clearTimeout(spatialZoneHoldTimerRef.current);
+      spatialZoneHoldTimerRef.current = null;
+    }
+    if (spatialZoneFadeTimerRef.current !== null) {
+      clearTimeout(spatialZoneFadeTimerRef.current);
+      spatialZoneFadeTimerRef.current = null;
+    }
+    setSpatialZoneHighlights((prev) => (prev.length === 0 ? prev : []));
+  }, []);
+
+  const dismissSpatialZoneHighlightsEarly = useCallback(() => {
+    setSpatialZoneHighlights((prev) => {
+      if (prev.length === 0) return prev;
+      if (prev.every((item) => item.fading)) return prev;
+      if (spatialZoneHoldTimerRef.current !== null) {
+        clearTimeout(spatialZoneHoldTimerRef.current);
+        spatialZoneHoldTimerRef.current = null;
+      }
+      if (spatialZoneFadeTimerRef.current !== null) {
+        clearTimeout(spatialZoneFadeTimerRef.current);
+      }
+      spatialZoneFadeTimerRef.current = setTimeout(
+        () => {
+          spatialZoneFadeTimerRef.current = null;
+          setSpatialZoneHighlights([]);
+        },
+        reducedMotionRef.current ? 100 : 220,
+      );
+      return prev.map((item) => ({ ...item, fading: true }));
+    });
+  }, []);
+
   const handleSessionBoundaryReset = useCallback(() => {
     pendingColdStartViewportReconcileRef.current = false;
     viewportMemoryRef.current.clearAll();
     clearSubtreeCollapseAllRef.current?.();
     savedCamerasRef.current.clear();
     savedCameraPinnedRef.current.clear();
+    const ctrl = brainstormControllerRef.current;
+    if (ctrl) {
+      for (const ws of workspacesRef.current) {
+        ctrl.cancelExploreClarification(ws.id);
+      }
+    }
+    clearSpatialZoneHighlightsNow();
+    if (spatialGlideTimerRef.current !== null) {
+      clearTimeout(spatialGlideTimerRef.current);
+      spatialGlideTimerRef.current = null;
+    }
+    setSpatialGlidingNodeIds(new Set());
+    setPendingClarificationByWs({});
+    setResolvedClarificationsByWs({});
+    setExploreProgressByWs({});
+    setSteeringChipsByWs({});
+    setAttachedSourcesByWs({});
     const nowPinned = leftSidebarOpenRef.current && leftSidebarPinnedRef.current;
     const atlasCam = atlasCamRef.current;
     lastTrackedAtlasCamRef.current = {
@@ -4071,7 +4198,7 @@ export function SpatialApp({
     } else {
       lastTrackedWsCamRef.current = null;
     }
-  }, []);
+  }, [clearSpatialZoneHighlightsNow]);
 
   const handleLocalDataCleared = useCallback(() => {
     // P0-3: Explicitly reset all React UI & canvas state after logout-with-clear,
@@ -4141,7 +4268,19 @@ export function SpatialApp({
     getProxyUrl: cloudRuntime.getProxyUrl,
     getAuthToken: cloudRuntime.getAuthToken,
     resolveProfileSecret: cloudRuntime.resolveProfileSecret,
+    getResearchSettings: () => cloudRuntime.researchSettings,
+    getResearchClientContext: cloudRuntime.getResearchClientContext,
+    refreshResearchKeyCache: cloudRuntime.refreshResearchKeyCache,
   };
+
+  // Sync defaultAgentMode from synced/local research settings
+  useEffect(() => {
+    const prefMode = cloudRuntime.researchSettings.defaultAgentMode;
+    if (prefMode === "fast" || prefMode === "explore") {
+      setAgentMode((prev) => (prev === prefMode ? prev : prefMode));
+      agentModeRef.current = prefMode;
+    }
+  }, [cloudRuntime.researchSettings.defaultAgentMode]);
 
   const activeProfileRef = useRef(cloudRuntime.activeProfile);
   activeProfileRef.current = cloudRuntime.activeProfile;
@@ -7066,6 +7205,21 @@ export function SpatialApp({
       getFontScaleFactor: () =>
         FONT_SCALE_FACTORS[fontScaleRef.current] ?? FONT_SCALE_FACTORS.standard,
       getPinnedNodeIds: (wsId) => pinnedNodeIdsRef.current.get(wsId),
+      onApplyPinnedUpdates: (wsId, updates) => {
+        if (updates.size === 0) return;
+        let wsPinned = pinnedNodeIdsRef.current.get(wsId);
+        if (!wsPinned) {
+          wsPinned = new Set<string>();
+          pinnedNodeIdsRef.current.set(wsId, wsPinned);
+        }
+        for (const [nodeId, pinned] of updates.entries()) {
+          if (pinned) {
+            wsPinned.add(nodeId);
+          } else {
+            wsPinned.delete(nodeId);
+          }
+        }
+      },
       getHiddenNodeIds: (wsId) => {
         if (wsId === activeWorkspaceIdRef.current) {
           return hiddenNodeIdsRef.current;
@@ -7076,6 +7230,10 @@ export function SpatialApp({
         if (persisted.length === 0) return undefined;
         return computeSubtreeCollapseState(bundle.nodes, bundle.edges, new Set(persisted))
           .hiddenNodeIds;
+      },
+      getCollapsedNodeIds: (wsId) => {
+        const persisted = loadCollapsedBranchesForWorkspace(wsId);
+        return persisted.length > 0 ? new Set(persisted) : undefined;
       },
       getBusyNodeIds: () => getUserBusyEntityIds(),
       getViewportAnchor: (wsId) => {
@@ -7088,6 +7246,54 @@ export function SpatialApp({
           return null;
         }
         return screenToWorld(cam, width / 2, height / 2);
+      },
+      getViewportBounds: (wsId): SpatialViewportBounds | null => {
+        const { width, height } = viewportSizeRef.current;
+        const cam =
+          wsId === activeWorkspaceIdRef.current
+            ? wsCamRef.current
+            : (savedCamerasRef.current.get(wsId) ?? null);
+        if (!cam || width <= 0 || height <= 0) {
+          return null;
+        }
+        const topLeft = screenToWorld(cam, 0, 0);
+        const bottomRight = screenToWorld(cam, width, height);
+        return {
+          x: topLeft.x,
+          y: topLeft.y,
+          width: Math.max(1, bottomRight.x - topLeft.x),
+          height: Math.max(1, bottomRight.y - topLeft.y),
+          zoom: cam.zoom,
+        };
+      },
+      getWorkspaceTitle: (wsId) =>
+        workspacesRef.current.find((w) => w.id === wsId && w.deletedAt === null)?.title,
+      researchRuntime: {
+        getContext: () => cloudRuntimeControlsRef.current?.getResearchClientContext() ?? {},
+        webSearch: async (args, context) => {
+          await cloudRuntimeControlsRef.current?.refreshResearchKeyCache();
+          const liveCtx = {
+            ...(cloudRuntimeControlsRef.current?.getResearchClientContext() ?? {}),
+            ...context,
+          };
+          return executeWebSearch(args, liveCtx);
+        },
+        fetchUrl: async (args, context) => {
+          await cloudRuntimeControlsRef.current?.refreshResearchKeyCache();
+          const liveCtx = {
+            ...(cloudRuntimeControlsRef.current?.getResearchClientContext() ?? {}),
+            ...context,
+          };
+          return executeFetchUrl(args, liveCtx);
+        },
+      },
+      getWebSearchEnabled: () =>
+        (cloudRuntimeControlsRef.current?.getResearchSettings().defaultSearchProvider ?? "auto") !==
+        "off",
+      getEnableProviderWebSearch: () => {
+        const provider =
+          cloudRuntimeControlsRef.current?.getResearchSettings().defaultSearchProvider ?? "auto";
+        return provider === "provider_native" || provider === "auto";
       },
       resolveSecret: (profileId) =>
         cloudRuntimeControlsRef.current?.resolveProfileSecret(profileId) ??
@@ -7493,12 +7699,223 @@ export function SpatialApp({
         return;
       }
 
+      if (event.type === "clarify_requested") {
+        setPendingClarificationByWs((prev) => ({
+          ...prev,
+          [event.workspaceId]: {
+            turnId: event.turnId,
+            toolCallId: event.toolCallId,
+            ...(event.summary ? { summary: event.summary } : {}),
+            questions: event.questions,
+            submission: null,
+          },
+        }));
+        return;
+      }
+
+      if (event.type === "explore_progress_updated") {
+        const nextProgress: ExploreLiveProgressState = {
+          turnId: event.turnId,
+          mode: event.mode,
+          phase: event.phase,
+          steps: event.steps,
+          searchQueries: event.searchQueries,
+          sourceDomains: event.sourceDomains,
+          createdNodeCount: event.createdNodeCount,
+          updatedNodeCount: event.updatedNodeCount,
+          searchCount: event.searchCount,
+          fetchedSourceCount: event.fetchedSourceCount,
+          researchDegraded: event.researchDegraded,
+          ...(event.researchDegradedDetail !== undefined
+            ? { researchDegradedDetail: event.researchDegradedDetail }
+            : {}),
+          ...(event.clarifySummary !== undefined ? { clarifySummary: event.clarifySummary } : {}),
+          ...(event.convergenceSummary !== undefined
+            ? { convergenceSummary: event.convergenceSummary }
+            : {}),
+        };
+        setExploreProgressByWs((prev) => ({
+          ...prev,
+          [event.workspaceId]: nextProgress,
+        }));
+        if (event.clarifySummary) {
+          setResolvedClarificationsByWs((prev) => {
+            const list = prev[event.workspaceId];
+            if (!list || list.length === 0) return prev;
+            let changed = false;
+            const nextList = list.map((item) => {
+              if (item.turnId === event.turnId && item.summaryLine !== event.clarifySummary) {
+                changed = true;
+                return { ...item, summaryLine: event.clarifySummary };
+              }
+              return item;
+            });
+            return changed ? { ...prev, [event.workspaceId]: nextList } : prev;
+          });
+        }
+        return;
+      }
+
+      if (event.type === "tool_node_preview") {
+        if (!event.cleared && event.nodeId && event.workspaceId === activeWorkspaceIdRef.current) {
+          triggerUpdateFlash(event.nodeId);
+        }
+        return;
+      }
+
+      if (event.type === "spatial_rearranged") {
+        if (event.pinnedUpdates && event.pinnedUpdates.size > 0) {
+          let wsPinned = pinnedNodeIdsRef.current.get(event.workspaceId);
+          if (!wsPinned) {
+            wsPinned = new Set<string>();
+            pinnedNodeIdsRef.current.set(event.workspaceId, wsPinned);
+          }
+          for (const [nodeId, pinned] of event.pinnedUpdates.entries()) {
+            if (pinned) {
+              wsPinned.add(nodeId);
+            } else {
+              wsPinned.delete(nodeId);
+            }
+          }
+        }
+        if (event.workspaceId !== activeWorkspaceIdRef.current) {
+          return;
+        }
+        if (!reducedMotionRef.current) {
+          for (const [nodeId, targetPos] of event.positions.entries()) {
+            const prevPos = event.previousPositions.get(nodeId);
+            if (prevPos) {
+              const existingPending = pendingBrainstormMovesRef.current.get(nodeId);
+              pendingBrainstormMovesRef.current.set(nodeId, {
+                prevX: existingPending ? existingPending.prevX : prevPos.x,
+                prevY: existingPending ? existingPending.prevY : prevPos.y,
+                targetX: targetPos.x,
+                targetY: targetPos.y,
+              });
+            }
+          }
+        }
+        if (event.movedNodeIds.length > 0) {
+          setSpatialGlidingNodeIds(new Set(event.movedNodeIds));
+          if (spatialGlideTimerRef.current !== null) {
+            clearTimeout(spatialGlideTimerRef.current);
+          }
+          spatialGlideTimerRef.current = setTimeout(
+            () => {
+              spatialGlideTimerRef.current = null;
+              setSpatialGlidingNodeIds(new Set());
+            },
+            reducedMotionRef.current ? 140 : 400,
+          );
+        }
+        if (event.zoneHighlights.length > 0) {
+          if (spatialZoneHoldTimerRef.current !== null) {
+            clearTimeout(spatialZoneHoldTimerRef.current);
+            spatialZoneHoldTimerRef.current = null;
+          }
+          if (spatialZoneFadeTimerRef.current !== null) {
+            clearTimeout(spatialZoneFadeTimerRef.current);
+            spatialZoneFadeTimerRef.current = null;
+          }
+          setSpatialZoneHighlights(
+            event.zoneHighlights.map((highlight) => ({
+              workspaceId: event.workspaceId,
+              highlight,
+              fading: false,
+            })),
+          );
+          const holdMs = reducedMotionRef.current ? 900 : 1800;
+          const fadeMs = reducedMotionRef.current ? 160 : 500;
+          spatialZoneHoldTimerRef.current = setTimeout(() => {
+            spatialZoneHoldTimerRef.current = null;
+            setSpatialZoneHighlights((prev) => prev.map((item) => ({ ...item, fading: true })));
+            spatialZoneFadeTimerRef.current = setTimeout(() => {
+              spatialZoneFadeTimerRef.current = null;
+              setSpatialZoneHighlights([]);
+            }, fadeMs);
+          }, holdMs);
+        }
+        return;
+      }
+
       if (
         event.type === "turn_completed" ||
         event.type === "turn_aborted" ||
         event.type === "turn_error"
       ) {
         const wsId = event.workspaceId;
+        setPendingClarificationByWs((prev) =>
+          prev[wsId]?.turnId === event.turnId ? { ...prev, [wsId]: null } : prev,
+        );
+        setSteeringChipsByWs((prev) => {
+          const list = prev[wsId];
+          if (!list || list.length === 0) return prev;
+          const remaining = list.filter((chip) => chip.turnId !== event.turnId);
+          return remaining.length === list.length ? prev : { ...prev, [wsId]: remaining };
+        });
+        const liveExplore = exploreProgressByWsRef.current[wsId];
+        if (
+          event.result.mode === "explore" ||
+          (liveExplore && liveExplore.turnId === event.turnId && liveExplore.mode === "explore")
+        ) {
+          const finalSteps =
+            event.result.exploreProgressSteps && event.result.exploreProgressSteps.length > 0
+              ? event.result.exploreProgressSteps
+              : (liveExplore?.steps ?? []);
+          if (finalSteps.length > 0) {
+            const finalizedProgress: ExploreLiveProgressState = {
+              turnId: event.turnId,
+              mode: "explore",
+              phase:
+                event.result.explorePhase ??
+                (event.type === "turn_aborted" ? "aborted" : "converged"),
+              steps: finalSteps,
+              searchQueries: liveExplore?.searchQueries ?? [],
+              sourceDomains: liveExplore?.sourceDomains ?? [],
+              createdNodeCount:
+                event.result.exploreConvergenceSummary?.createdNodeCount ??
+                liveExplore?.createdNodeCount ??
+                event.result.summary.createdNodes,
+              updatedNodeCount: liveExplore?.updatedNodeCount ?? event.result.summary.updatedNodes,
+              searchCount: liveExplore?.searchCount ?? 0,
+              fetchedSourceCount:
+                event.result.exploreConvergenceSummary?.sourceCount ??
+                liveExplore?.fetchedSourceCount ??
+                0,
+              researchDegraded: liveExplore?.researchDegraded ?? false,
+              ...(liveExplore?.researchDegradedDetail !== undefined
+                ? { researchDegradedDetail: liveExplore.researchDegradedDetail }
+                : {}),
+              ...(liveExplore?.clarifySummary !== undefined
+                ? { clarifySummary: liveExplore.clarifySummary }
+                : {}),
+              ...(event.result.exploreConvergenceSummary !== undefined
+                ? { convergenceSummary: event.result.exploreConvergenceSummary }
+                : {}),
+            };
+            setCompletedExploreProgressByMessageId((prev) => ({
+              ...prev,
+              [event.result.assistantMessage.id]: finalizedProgress,
+            }));
+          }
+        }
+        setExploreProgressByWs((prev) =>
+          prev[wsId]?.turnId === event.turnId ? { ...prev, [wsId]: null } : prev,
+        );
+        if (event.result.pinnedUpdates && event.result.pinnedUpdates.size > 0) {
+          let wsPinned = pinnedNodeIdsRef.current.get(wsId);
+          if (!wsPinned) {
+            wsPinned = new Set<string>();
+            pinnedNodeIdsRef.current.set(wsId, wsPinned);
+          }
+          for (const [nodeId, pinned] of event.result.pinnedUpdates.entries()) {
+            if (pinned) {
+              wsPinned.add(nodeId);
+            } else {
+              wsPinned.delete(nodeId);
+            }
+          }
+        }
         const finishedMeta = activeTurnUserMetaRef.current.get(wsId);
         activeTurnUserMetaRef.current.delete(wsId);
         if (finishedMeta?.chipTriggered) {
@@ -7629,6 +8046,7 @@ export function SpatialApp({
       }
 
       if (event.type === "turn_undone") {
+        clearSpatialZoneHighlightsNow();
         undoStackRef.current = undoStackRef.current.filter(
           (entry) => !(entry.type === "brainstorm_turn" && entry.turnId === event.turnId),
         );
@@ -7651,6 +8069,7 @@ export function SpatialApp({
       }
 
       if (event.type === "turn_redone") {
+        clearSpatialZoneHighlightsNow();
         applyBrainstormIdRemap(event.workspaceId, event.redoResult.redoNodeIdMap);
         mergeNodeIdRemap(event.workspaceId, event.redoResult.redoNodeIdMap);
         const activeAfterRedo = new Set(
@@ -7704,12 +8123,25 @@ export function SpatialApp({
         clearTimeout(offscreenPillTimerRef.current);
         offscreenPillTimerRef.current = null;
       }
+      if (spatialZoneHoldTimerRef.current !== null) {
+        clearTimeout(spatialZoneHoldTimerRef.current);
+        spatialZoneHoldTimerRef.current = null;
+      }
+      if (spatialZoneFadeTimerRef.current !== null) {
+        clearTimeout(spatialZoneFadeTimerRef.current);
+        spatialZoneFadeTimerRef.current = null;
+      }
+      if (spatialGlideTimerRef.current !== null) {
+        clearTimeout(spatialGlideTimerRef.current);
+        spatialGlideTimerRef.current = null;
+      }
       if (brainstormControllerRef.current === controller) {
         brainstormControllerRef.current = null;
       }
       onBrainstormControllerReady?.(null);
     };
   }, [
+    clearSpatialZoneHighlightsNow,
     fetchImpl,
     getUserBusyEntityIds,
     onBrainstormControllerReady,
@@ -12006,50 +12438,54 @@ export function SpatialApp({
     handleHoverGroup,
   ]);
 
-  const handleWorkspacePointerDownCapture = useCallback((e: ReactPointerEvent<HTMLDivElement>) => {
-    if (e.pointerType === "touch") {
-      return;
-    }
-    const isPanOverride = e.button === 1 || (spacePanHeldRef.current && e.button === 0);
-    if (!isPanOverride) {
-      return;
-    }
-    if (
-      portalRef.current.getMode() !== "workspace" ||
-      settingsTabRef.current !== null ||
-      authGateVisibleRef.current ||
-      edgeLinkRef.current !== null
-    ) {
-      return;
-    }
-    const target = e.target as HTMLElement;
-    if (
-      target.closest(".selection-bar") ||
-      target.closest("[data-ui-overlay]") ||
-      target.closest("[data-right-panel-resize], .unified-panel")
-    ) {
-      return;
-    }
-    e.preventDefault();
-    e.stopPropagation();
-    if (spacePanHeldRef.current) {
-      spacePanDraggedRef.current = true;
-    }
-    wsPanOverrideActiveRef.current = true;
-    cameraFlyRef.current = null;
-    pendingSearchJumpRef.current = null;
-    lastUserCanvasInteractionAtRef.current = Date.now();
-    e.currentTarget.setPointerCapture?.(e.pointerId);
-    wsCamRef.current.vx = 0;
-    wsCamRef.current.vy = 0;
-    wsPanRef.current = {
-      startX: e.clientX,
-      startY: e.clientY,
-      camX: wsCamRef.current.x,
-      camY: wsCamRef.current.y,
-      history: [{ x: e.clientX, y: e.clientY, timeMs: performance.now() }],
-    };
-  }, []);
+  const handleWorkspacePointerDownCapture = useCallback(
+    (e: ReactPointerEvent<HTMLDivElement>) => {
+      if (e.pointerType === "touch") {
+        return;
+      }
+      const isPanOverride = e.button === 1 || (spacePanHeldRef.current && e.button === 0);
+      if (!isPanOverride) {
+        return;
+      }
+      if (
+        portalRef.current.getMode() !== "workspace" ||
+        settingsTabRef.current !== null ||
+        authGateVisibleRef.current ||
+        edgeLinkRef.current !== null
+      ) {
+        return;
+      }
+      const target = e.target as HTMLElement;
+      if (
+        target.closest(".selection-bar") ||
+        target.closest("[data-ui-overlay]") ||
+        target.closest("[data-right-panel-resize], .unified-panel")
+      ) {
+        return;
+      }
+      e.preventDefault();
+      e.stopPropagation();
+      if (spacePanHeldRef.current) {
+        spacePanDraggedRef.current = true;
+      }
+      wsPanOverrideActiveRef.current = true;
+      cameraFlyRef.current = null;
+      pendingSearchJumpRef.current = null;
+      lastUserCanvasInteractionAtRef.current = Date.now();
+      dismissSpatialZoneHighlightsEarly();
+      e.currentTarget.setPointerCapture?.(e.pointerId);
+      wsCamRef.current.vx = 0;
+      wsCamRef.current.vy = 0;
+      wsPanRef.current = {
+        startX: e.clientX,
+        startY: e.clientY,
+        camX: wsCamRef.current.x,
+        camY: wsCamRef.current.y,
+        history: [{ x: e.clientX, y: e.clientY, timeMs: performance.now() }],
+      };
+    },
+    [dismissSpatialZoneHighlightsEarly],
+  );
 
   const handleWorkspacePointerDown = useCallback(
     (e: ReactPointerEvent<HTMLDivElement>) => {
@@ -16478,6 +16914,28 @@ export function SpatialApp({
     for (const t of updatedFlashTimersRef.current.values()) clearTimeout(t);
     updatedFlashTimersRef.current.clear();
     setUpdatedFlashNodeIds(new Set());
+    if (spatialZoneHoldTimerRef.current !== null) {
+      clearTimeout(spatialZoneHoldTimerRef.current);
+      spatialZoneHoldTimerRef.current = null;
+    }
+    if (spatialZoneFadeTimerRef.current !== null) {
+      clearTimeout(spatialZoneFadeTimerRef.current);
+      spatialZoneFadeTimerRef.current = null;
+    }
+    if (spatialGlideTimerRef.current !== null) {
+      clearTimeout(spatialGlideTimerRef.current);
+      spatialGlideTimerRef.current = null;
+    }
+    setSpatialZoneHighlights([]);
+    setSpatialGlidingNodeIds(new Set());
+    setPendingClarificationByWs({});
+    setResolvedClarificationsByWs({});
+    setExploreProgressByWs({});
+    setCompletedExploreProgressByMessageId({});
+    setSteeringChipsByWs({});
+    setAttachedSourcesByWs({});
+    setAgentMode("fast");
+    agentModeRef.current = "fast";
     setOffscreenChangePill(null);
     if (offscreenPillTimerRef.current !== null) {
       clearTimeout(offscreenPillTimerRef.current);
@@ -19323,13 +19781,21 @@ export function SpatialApp({
     (
       text: string,
       referencedNodeIds: readonly string[],
-      retryingFailedMessageId?: string,
+      attachedSourcesOrRetryId?: readonly AttachedSourceItem[] | string,
+      explicitRetryMessageId?: string,
     ): boolean => {
       const wsId = activeWorkspaceIdRef.current;
       const ctrl = brainstormControllerRef.current;
       if (!wsId || !ctrl || ctrl.isStreaming(wsId)) return false;
       const trimmed = text.trim();
-      if (!trimmed) return false;
+      const attachedSources = Array.isArray(attachedSourcesOrRetryId)
+        ? attachedSourcesOrRetryId
+        : undefined;
+      const retryingFailedMessageId =
+        typeof attachedSourcesOrRetryId === "string"
+          ? attachedSourcesOrRetryId
+          : explicitRetryMessageId;
+      if (!trimmed && (!attachedSources || attachedSources.length === 0)) return false;
 
       // P0-4: If viewing a historical thread, automatically switch back to the latest thread before sending
       // so the newly created message can NEVER silently disappear into a filtered-out historical cutoff!
@@ -19398,6 +19864,8 @@ export function SpatialApp({
         const handle = ctrl.startTurn({
           workspaceId: wsId,
           userMessage: trimmed,
+          mode: agentModeRef.current,
+          ...(attachedSources && attachedSources.length > 0 ? { attachedSources } : {}),
           referencedNodeIds,
           selectedNodeId: effectiveSelectedId,
           profile: profile ?? null,
@@ -19422,6 +19890,111 @@ export function SpatialApp({
     ],
   );
 
+  const handleChangeAgentMode = useCallback(
+    (nextMode: AgentExecutionMode) => {
+      setAgentMode(nextMode);
+      agentModeRef.current = nextMode;
+      void cloudRuntime.updateDefaultAgentMode(nextMode);
+    },
+    [cloudRuntime],
+  );
+
+  const handleSubmitExploreClarification = useCallback(
+    (submission: ExploreClarifySubmission, turnId: string) => {
+      const wsId = activeWorkspaceIdRef.current;
+      if (!wsId) return;
+      const ctrl = brainstormControllerRef.current;
+      if (!ctrl) return;
+      const accepted = ctrl.submitExploreClarification(wsId, submission, turnId);
+      if (!accepted) return;
+      setPendingClarificationByWs((prev) => {
+        const item = prev[wsId];
+        if (!item || item.turnId !== turnId) return prev;
+        setResolvedClarificationsByWs((resolvedPrev) => {
+          const existing = resolvedPrev[wsId] ?? [];
+          if (existing.some((c) => c.turnId === item.turnId && c.toolCallId === item.toolCallId)) {
+            return resolvedPrev;
+          }
+          return {
+            ...resolvedPrev,
+            [wsId]: [...existing, { ...item, submission }],
+          };
+        });
+        return { ...prev, [wsId]: null };
+      });
+    },
+    [],
+  );
+
+  const handleSkipExploreClarification = useCallback(
+    (submission: ExploreClarifySubmission, turnId: string) => {
+      handleSubmitExploreClarification({ ...submission, skipped: true }, turnId);
+    },
+    [handleSubmitExploreClarification],
+  );
+
+  const handleEnqueueSteeringMessage = useCallback((text: string): boolean => {
+    const wsId = activeWorkspaceIdRef.current;
+    if (!wsId) return false;
+    const ctrl = brainstormControllerRef.current;
+    if (!ctrl) return false;
+    const msg = ctrl.enqueueSteeringMessage(wsId, text);
+    if (!msg) return false;
+    const turnId = activeTurnIdByWsRef.current.get(wsId) ?? "";
+    setSteeringChipsByWs((prev) => ({
+      ...prev,
+      [wsId]: [
+        ...(prev[wsId] ?? []),
+        { id: msg.id, turnId, text: msg.text, createdAt: msg.createdAt },
+      ],
+    }));
+    return true;
+  }, []);
+
+  const handleSkipExploreCritic = useCallback(() => {
+    const wsId = activeWorkspaceIdRef.current;
+    if (!wsId) return;
+    brainstormControllerRef.current?.skipExploreCritic(wsId);
+  }, []);
+
+  const handleOpenExternalUrl = useCallback((url: string) => {
+    void getPlatformBridge().openExternalUrl(url);
+  }, []);
+
+  const handleRemoveNodeSource = useCallback(
+    (nodeId: string, url: string) => {
+      const wsId = activeWorkspaceIdRef.current;
+      if (!wsId) return;
+      const bundle = workspaceContentRef.current[wsId];
+      if (!bundle) return;
+      const target = bundle.nodes.find((n) => n.id === nodeId && n.deletedAt === null);
+      if (!target?.aiMeta?.sources || target.aiMeta.sources.length === 0) return;
+      const nextSources = target.aiMeta.sources.filter((s) => s.url !== url);
+      const updatedNode: CanvasNode = {
+        ...target,
+        aiMeta: {
+          ...target.aiMeta,
+          sources: nextSources,
+        },
+        updatedAt: Date.now(),
+      };
+      const nextNodes = bundle.nodes.map((n) => (n.id === nodeId ? updatedNode : n));
+      workspaceContentRef.current = {
+        ...workspaceContentRef.current,
+        [wsId]: { ...bundle, nodes: nextNodes },
+      };
+      setWorkspaceContent((prev) => ({
+        ...prev,
+        [wsId]: { ...bundle, nodes: nextNodes },
+      }));
+      void enqueuePersist(async () => {
+        await storage.putEntity("nodes", canvasNodeToSyncInput(updatedNode));
+        await cloudRuntime.notifyLocalMutation();
+      });
+    },
+    [cloudRuntime, enqueuePersist, storage],
+  );
+
   const handleStopBrainstorm = useCallback(() => {
     const wsId = activeWorkspaceIdRef.current;
     if (!wsId) return;
@@ -19440,16 +20013,17 @@ export function SpatialApp({
     });
   }, []);
 
-  // Clear hover preview, jump request & stale auto-focus immediately when switching workspace
+  // Clear hover preview, jump request, zone highlights & stale auto-focus immediately when switching workspace
   useEffect(() => {
     void activeWorkspaceId;
+    clearSpatialZoneHighlightsNow();
     setPreviewTargetNodeIds((prev) => (prev.size === 0 ? prev : new Set()));
     setChatJumpRequest(null);
     setChatContextPopoverOpen(false);
     if (chatAutoFocusTargetWsIdRef.current !== activeWorkspaceId) {
       clearChatAutoFocus();
     }
-  }, [activeWorkspaceId, clearChatAutoFocus]);
+  }, [activeWorkspaceId, clearChatAutoFocus, clearSpatialZoneHighlightsNow]);
 
   const handleExecuteBrainstormNextAction = useCallback(
     (
@@ -21221,6 +21795,26 @@ export function SpatialApp({
         >
           <canvas ref={wsCanvasRef} className="workspace-canvas" />
           <div ref={worldRef} className="world-container" data-lod="full">
+            {/* Transient 1800ms -> 500ms Agent spatial rearrangement zone highlights (world coordinates) */}
+            {spatialZoneHighlights
+              .filter((item) => item.workspaceId === activeWorkspaceId)
+              .map((item) => (
+                <div
+                  key={item.highlight.id}
+                  className={`spatial-zone-highlight ${item.fading ? "is-fading" : ""}`.trim()}
+                  data-spatial-zone-highlight={item.highlight.id}
+                  data-spatial-zone-fading={item.fading ? "true" : "false"}
+                  aria-hidden="true"
+                  style={{
+                    left: `${item.highlight.x - 18}px`,
+                    top: `${item.highlight.y - 18}px`,
+                    width: `${Math.max(40, item.highlight.width + 36)}px`,
+                    height: `${Math.max(40, item.highlight.height + 36)}px`,
+                  }}
+                >
+                  <span className="spatial-zone-highlight__label">{item.highlight.label}</span>
+                </div>
+              ))}
             {domMounted
               ? currentBundle.nodes.map((node) => {
                   if (subtreeCollapse.collapseState.hiddenNodeIds.has(node.id)) {
@@ -21290,6 +21884,7 @@ export function SpatialApp({
                         flashing={flashingNodeId === node.id || updatedFlashNodeIds.has(node.id)}
                         pulsing={pulsingNodeId === node.id}
                         growing={growingNodeIds.has(node.id)}
+                        spatialGliding={spatialGlidingNodeIds.has(node.id)}
                         previewOutline={previewTargetNodeIds.has(node.id)}
                         isBrainstormGenerated={
                           nodeChatProvenanceByNodeId.has(node.id) &&
@@ -21327,6 +21922,7 @@ export function SpatialApp({
                         onAbortStream={handleAbortStream}
                         onRetryStream={handleRetryStream}
                         onOpenModelSettings={() => openSettingsModal("models")}
+                        onOpenExternalUrl={handleOpenExternalUrl}
                         onDeleteNode={handleDeleteNode}
                         quickDeleteHidden={edgeConnectActive}
                         subtreeChildCount={subtreeChildCount}
@@ -21360,6 +21956,7 @@ export function SpatialApp({
                         flashing={flashingNodeId === node.id || updatedFlashNodeIds.has(node.id)}
                         pulsing={pulsingNodeId === node.id}
                         growing={growingNodeIds.has(node.id)}
+                        spatialGliding={spatialGlidingNodeIds.has(node.id)}
                         previewOutline={previewTargetNodeIds.has(node.id)}
                         dragging={draggingCardId === node.id}
                         onSelect={handleSelectCard}
@@ -21377,6 +21974,7 @@ export function SpatialApp({
                         onDeleteTask={handleDeleteTimelineTask}
                         onOpenReading={openRightPanelForNode}
                         onOpenInSidebar={openRightPanelForNode}
+                        onOpenExternalUrl={handleOpenExternalUrl}
                         onDeleteNode={handleDeleteNode}
                         quickDeleteHidden={edgeConnectActive}
                         subtreeChildCount={subtreeChildCount}
@@ -21412,6 +22010,7 @@ export function SpatialApp({
                         flashing={flashingNodeId === node.id || updatedFlashNodeIds.has(node.id)}
                         pulsing={pulsingNodeId === node.id}
                         growing={growingNodeIds.has(node.id)}
+                        spatialGliding={spatialGlidingNodeIds.has(node.id)}
                         previewOutline={previewTargetNodeIds.has(node.id)}
                         dragging={draggingCardId === node.id}
                         streaming={streamingTableNodeIds.has(node.id)}
@@ -21428,6 +22027,7 @@ export function SpatialApp({
                         onGenerateTableWithAi={handleGenerateTableWithAi}
                         onAbortTableStream={handleAbortTableStream}
                         onOpenInSidebar={openRightPanelForNode}
+                        onOpenExternalUrl={handleOpenExternalUrl}
                         onDeleteNode={handleDeleteNode}
                         quickDeleteHidden={edgeConnectActive}
                         subtreeChildCount={subtreeChildCount}
@@ -21774,6 +22374,26 @@ export function SpatialApp({
                 </>
               )}
             </nav>
+            {uiMode === "workspace" &&
+            activeWorkspaceId &&
+            exploreProgressByWs[activeWorkspaceId] &&
+            exploreProgressByWs[activeWorkspaceId]?.mode === "explore" &&
+            exploreProgressByWs[activeWorkspaceId]?.phase !== "converged" &&
+            exploreProgressByWs[activeWorkspaceId]?.phase !== "aborted" ? (
+              <div
+                className="hud__explore-status-pill"
+                data-explore-canvas-pill="true"
+                role="status"
+                aria-live="polite"
+              >
+                <span className="hud__explore-status-dot" aria-hidden="true" />
+                <span>
+                  {exploreProgressByWs[activeWorkspaceId]?.createdNodeCount
+                    ? `调研中 · 已长出 ${exploreProgressByWs[activeWorkspaceId]?.createdNodeCount} 节点`
+                    : "探索调研中…"}
+                </span>
+              </div>
+            ) : null}
           </div>
         </>
       )}
@@ -21870,6 +22490,23 @@ export function SpatialApp({
                     [activeWorkspaceId]: { profileId, model },
                   })),
                 onOpenModelSettings: () => openSettingsModal("models"),
+                agentMode,
+                onChangeAgentMode: handleChangeAgentMode,
+                searchProvider: cloudRuntime.researchSettings.defaultSearchProvider,
+                onOpenResearchSettings: () => openSettingsModal("research"),
+                pendingClarification: pendingClarificationByWs[activeWorkspaceId] ?? null,
+                resolvedClarifications: resolvedClarificationsByWs[activeWorkspaceId] ?? [],
+                onSubmitClarification: handleSubmitExploreClarification,
+                onSkipClarification: handleSkipExploreClarification,
+                exploreProgress: exploreProgressByWs[activeWorkspaceId] ?? null,
+                completedExploreProgressByMessageId,
+                onSkipExploreCritic: handleSkipExploreCritic,
+                steeringChips: steeringChipsByWs[activeWorkspaceId] ?? [],
+                onEnqueueSteering: handleEnqueueSteeringMessage,
+                attachedSources: attachedSourcesByWs[activeWorkspaceId] ?? [],
+                onAttachedSourcesChange: (nextSources) =>
+                  setAttachedSourcesByWs((prev) => ({ ...prev, [activeWorkspaceId]: nextSources })),
+                onOpenExternalUrl: handleOpenExternalUrl,
                 draftText: chatDraftByWorkspace[activeWorkspaceId] ?? "",
                 onDraftChange: (text) =>
                   setChatDraftByWorkspace((prev) => ({ ...prev, [activeWorkspaceId]: text })),
@@ -21993,6 +22630,8 @@ export function SpatialApp({
         onDoubleClickProseWord={selectWordInAiBodyFromDoubleClick}
         onClearSelection={clearActiveSelection}
         onOpenModelSettings={() => openSettingsModal("models")}
+        onOpenExternalUrl={handleOpenExternalUrl}
+        onRemoveNodeSource={handleRemoveNodeSource}
         onDeleteNode={handleDeleteNode}
       />
 
@@ -22484,6 +23123,10 @@ export function SpatialApp({
         onConnectOpenRouter={cloudRuntime.connectOpenRouter}
         onMobileRowMenuOpenChange={setModelRowMenuOpen}
         mobileRowMenuCloseSignal={modelRowMenuCloseSignal}
+        researchSettings={cloudRuntime.researchSettings}
+        savedResearchKeyProviders={cloudRuntime.savedResearchKeyProviders}
+        onSaveResearchSettings={cloudRuntime.saveResearchSettings}
+        onTestResearchSearch={cloudRuntime.testResearchSearch}
         authStatus={cloudRuntime.authStatus}
         syncSnapshot={cloudRuntime.syncSnapshot}
         pendingOutboxCount={cloudRuntime.pendingOutboxCount}

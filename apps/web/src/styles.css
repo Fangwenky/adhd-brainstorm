@@ -10285,13 +10285,1105 @@ html[data-kb-open="true"] .unified-panel.is-mobile-sheet .brainstorm-chat__compo
   transition: none;
 }
 
+/* ==========================================================================
+ * v1.2 Explore Agent, Clarify Card, 4-Stage Progress, Citations, Spatial Feedback & Research Settings
+ * Strictly 100% pure monochrome semantic tokens (ZERO hardcoded color literals)
+ * ========================================================================== */
+
+/* --- v1.2 Two-Row Compact Composer (mode pill + web chip + attachments + actions) --- */
+.brainstorm-chat__input-box--v12 {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 6px;
+  padding: 8px 10px 7px;
+  border-radius: 11px;
+  background: var(--surface-canvas);
+  border: 1px solid var(--line-3);
+  transition: border-color 140ms ease;
+}
+
+.brainstorm-chat__input-box--v12:focus-within {
+  border-color: var(--line-5);
+}
+
+.brainstorm-chat__input-box--v12.is-drag-over {
+  border-style: dashed;
+  border-color: var(--ink-1);
+  background: var(--tint-1);
+}
+
+.brainstorm-chat__textarea--v12 {
+  width: 100%;
+  min-height: 20px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+}
+
+.brainstorm-chat__attachments {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.brainstorm-chat__attachment-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  max-width: 100%;
+  height: 22px;
+  padding: 0 6px 0 8px;
+  border-radius: var(--r-pill);
+  border: 1px solid var(--line-3);
+  background: var(--surface-card);
+  color: var(--ink-2);
+  font-size: 11px;
+  line-height: 1;
+}
+
+.brainstorm-chat__attachment-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 190px;
+}
+
+.brainstorm-chat__attachment-remove {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 15px;
+  height: 15px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--r-pill);
+  background: transparent;
+  color: var(--ink-3);
+  font-size: 13px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.brainstorm-chat__attachment-remove:hover {
+  background: var(--tint-2);
+  color: var(--ink-1);
+}
+
+.brainstorm-chat__attach-error {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 4px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--line-4);
+  background: var(--tint-1);
+  color: var(--ink-1);
+  font-size: 11.5px;
+}
+
+.brainstorm-chat__attach-error-close {
+  border: 0;
+  background: transparent;
+  color: var(--ink-3);
+  cursor: pointer;
+  font-size: 14px;
+  line-height: 1;
+  padding: 0 2px;
+}
+
+.brainstorm-chat__toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  min-height: var(--mode-pill-h);
+  flex-wrap: nowrap;
+}
+
+.brainstorm-chat__toolbar-left {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  flex-wrap: nowrap;
+}
+
+.brainstorm-chat__toolbar-right {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-shrink: 0;
+}
+
+.brainstorm-chat__mode-pill {
+  display: inline-flex;
+  align-items: center;
+  height: var(--mode-pill-h);
+  padding: 2px;
+  border-radius: 7px;
+  background: var(--tint-1);
+  border: 1px solid var(--line-2);
+  flex-shrink: 0;
+}
+
+.brainstorm-chat__mode-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 20px;
+  padding: 0 8px;
+  border: 1px solid transparent;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--ink-3);
+  font-size: 11.5px;
+  font-weight: 500;
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
+  transition:
+    background-color 140ms ease,
+    color 140ms ease,
+    border-color 140ms ease;
+}
+
+.brainstorm-chat__mode-btn:hover {
+  color: var(--ink-1);
+}
+
+.brainstorm-chat__mode-btn.is-active {
+  background: var(--surface-card);
+  border-color: var(--line-3);
+  color: var(--ink-1);
+  font-weight: 600;
+}
+
+.brainstorm-chat__mode-btn--explore.is-active {
+  background: var(--ink-1);
+  border-color: var(--ink-1);
+  color: var(--on-ink);
+  font-weight: 600;
+}
+
+.brainstorm-chat__research-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 22px;
+  padding: 0 7px;
+  border-radius: 6px;
+  border: 1px solid var(--line-2);
+  background: var(--surface-card);
+  color: var(--ink-2);
+  font-size: 11px;
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  transition:
+    border-color 140ms ease,
+    color 140ms ease,
+    background-color 140ms ease;
+}
+
+.brainstorm-chat__research-chip:hover {
+  border-color: var(--line-4);
+  color: var(--ink-1);
+}
+
+.brainstorm-chat__research-dot {
+  width: 5px;
+  height: 5px;
+  border-radius: var(--r-pill);
+  flex-shrink: 0;
+}
+
+.brainstorm-chat__research-dot.is-solid {
+  background: var(--ink-1);
+}
+
+.brainstorm-chat__research-dot.is-hollow {
+  border: 1px solid var(--ink-3);
+  background: transparent;
+}
+
+.brainstorm-chat__research-label-short {
+  display: none;
+}
+
+.brainstorm-chat__attach-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 22px;
+  padding: 0 7px;
+  border-radius: 6px;
+  border: 1px solid var(--line-2);
+  background: transparent;
+  color: var(--ink-3);
+  font-size: 11px;
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.brainstorm-chat__attach-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.brainstorm-chat__attach-btn:hover:not(:disabled) {
+  border-color: var(--line-4);
+  color: var(--ink-1);
+  background: var(--tint-1);
+}
+
+.brainstorm-chat__steer-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 24px;
+  padding: 0 9px;
+  border-radius: var(--r-pill);
+  border: 1px solid var(--line-4);
+  background: var(--surface-card);
+  color: var(--ink-1);
+  font-size: 11.5px;
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.brainstorm-chat__steer-btn:hover {
+  background: var(--ink-1);
+  color: var(--on-ink);
+  border-color: var(--ink-1);
+}
+
+.chat-msg--steering {
+  display: flex;
+  justify-content: flex-end;
+  margin: 4px 0;
+}
+
+.chat-steering-pill {
+  display: inline-flex;
+  align-items: center;
+  max-width: 88%;
+  padding: 3px 9px;
+  border-radius: var(--r-pill);
+  border: 1px solid var(--line-3);
+  background: var(--tint-1);
+  color: var(--ink-2);
+  font-size: 11.5px;
+  line-height: 1.4;
+}
+
+/* --- ExploreClarifyCard (Designer §2) --- */
+.explore-clarify-card {
+  width: 100%;
+  padding: 11px 12px 10px;
+  border-radius: var(--clarify-radius);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  transition:
+    padding 200ms ease-out,
+    border-color 160ms ease;
+}
+
+.explore-clarify-card--collapsed {
+  padding: 5px 10px;
+  gap: 6px;
+}
+
+.explore-clarify-card__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.explore-clarify-card__title-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.explore-clarify-card__star {
+  font-size: 12px;
+  line-height: 1;
+  color: var(--ink-1);
+}
+
+.explore-clarify-card__title {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--ink-1);
+}
+
+.explore-clarify-card__badge {
+  font-size: 11px;
+  padding: 2px 7px;
+  border-radius: var(--r-pill);
+  white-space: nowrap;
+}
+
+.explore-clarify-card__subtitle {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.explore-clarify-card__questions {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.explore-clarify-card__question {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.explore-clarify-card__prompt {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  font-size: 12.5px;
+  font-weight: 500;
+  line-height: 1.4;
+  color: var(--ink-1);
+}
+
+.explore-clarify-card__multi-tag {
+  font-size: 11px;
+  font-weight: 400;
+}
+
+.explore-clarify-card__chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.explore-clarify-card__chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-height: var(--clarify-chip-h);
+  padding: 0 9px;
+  font-size: 12px;
+  font-weight: 400;
+  line-height: 1.2;
+  cursor: pointer;
+  transition:
+    background-color 140ms ease,
+    color 140ms ease,
+    border-color 140ms ease;
+}
+
+.explore-clarify-card__chip.is-selected {
+  font-weight: 600;
+}
+
+.explore-clarify-card__chip:hover:not(:disabled):not(.is-selected) {
+  border-color: var(--line-5);
+  color: var(--ink-1);
+}
+
+.explore-clarify-card__chip-mark {
+  font-size: 10px;
+  line-height: 1;
+}
+
+.explore-clarify-card__custom-row {
+  display: flex;
+}
+
+.explore-clarify-card__input {
+  width: 100%;
+  height: 30px;
+  padding: 0 9px;
+  font-size: 12px;
+  outline: none;
+}
+
+.explore-clarify-card__input:focus {
+  border-color: var(--line-5);
+}
+
+.explore-clarify-card__actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-top: 8px;
+}
+
+.explore-clarify-card__primary-btn {
+  height: 28px;
+  padding: 0 12px;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.explore-clarify-card__primary-btn:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.explore-clarify-card__skip-btn {
+  font-size: 12px;
+  padding: 4px 6px;
+  cursor: pointer;
+}
+
+.explore-clarify-card__skip-btn:hover:not(:disabled) {
+  color: var(--ink-1);
+}
+
+.explore-clarify-card__summary-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-height: 18px;
+}
+
+.explore-clarify-card__summary-text {
+  font-size: 12px;
+  line-height: 1.35;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.explore-clarify-card__toggle-review {
+  font-size: 11.5px;
+  padding: 0 4px;
+  flex-shrink: 0;
+  cursor: pointer;
+}
+
+.explore-clarify-card__toggle-review:hover {
+  color: var(--ink-1);
+}
+
+.explore-clarify-card__review {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding-top: 6px;
+  border-top: 1px solid var(--line-2);
+  font-size: 11.5px;
+}
+
+.explore-clarify-card__review-item {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.explore-clarify-card__review-q {
+  color: var(--ink-3);
+}
+
+.explore-clarify-card__review-a {
+  color: var(--ink-1);
+  font-weight: 500;
+  text-align: right;
+}
+
+.explore-clarify-card__review-note {
+  color: var(--ink-2);
+}
+
+/* --- 4-Stage Explore Progress Card (Designer §3.1) --- */
+.explore-progress {
+  width: 100%;
+  border-radius: 9px;
+  background: var(--surface-canvas);
+  border: 1px solid var(--line-3);
+  overflow: hidden;
+}
+
+.explore-progress.is-done {
+  border-color: var(--line-2);
+}
+
+.explore-progress__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-height: 32px;
+  padding: 5px 10px;
+}
+
+.explore-progress.is-done .explore-progress__head {
+  min-height: 28px;
+  padding: 4px 10px;
+}
+
+.explore-progress__head-left {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.explore-progress__title {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--ink-1);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.explore-progress__stage-count {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--ink-3);
+  flex-shrink: 0;
+}
+
+.explore-progress__head-right {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.explore-progress__stats {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--ink-3);
+  white-space: nowrap;
+}
+
+.explore-progress__skip-critic,
+.explore-progress__toggle {
+  border: 0;
+  background: transparent;
+  color: var(--ink-3);
+  font-size: 11.5px;
+  padding: 2px 5px;
+  border-radius: 4px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.explore-progress__skip-critic {
+  border: 1px solid var(--line-3);
+  color: var(--ink-2);
+}
+
+.explore-progress__skip-critic:hover,
+.explore-progress__toggle:hover {
+  color: var(--ink-1);
+  background: var(--tint-1);
+}
+
+.explore-progress__steps {
+  list-style: none;
+  margin: 0;
+  padding: 6px 10px 9px;
+  border-top: 1px solid var(--line-2);
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.explore-progress__step {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.explore-progress__step-main {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--ink-1);
+}
+
+.explore-progress__step-label {
+  flex: 1;
+  min-width: 0;
+}
+
+.explore-progress__step.is-pending .explore-progress__step-label {
+  color: var(--ink-4);
+}
+
+.explore-progress__step-metric {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--ink-2);
+  white-space: nowrap;
+}
+
+.explore-progress__step-metric.is-muted {
+  color: var(--ink-4);
+}
+
+.explore-progress__tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  padding-left: 18px;
+}
+
+.explore-progress__qtag {
+  display: inline-flex;
+  align-items: center;
+  height: 20px;
+  padding: 0 7px;
+  border-radius: 5px;
+  background: var(--surface-card);
+  border: 1px solid var(--line-2);
+  color: var(--ink-2);
+  font-size: 11px;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.explore-progress__dtag {
+  display: inline-flex;
+  align-items: center;
+  height: 20px;
+  padding: 0 7px;
+  border-radius: 5px;
+  background: var(--tint-1);
+  border: 1px solid var(--line-2);
+  color: var(--ink-3);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  text-decoration: none;
+  white-space: nowrap;
+}
+
+.explore-progress__dtag:hover {
+  color: var(--ink-1);
+  border-color: var(--line-4);
+}
+
+.explore-progress__degraded,
+.explore-progress__detail {
+  padding-left: 18px;
+  font-size: 11px;
+  color: var(--ink-3);
+  line-height: 1.4;
+}
+
+/* --- Canvas Live Explore Pill beside Breadcrumb (Designer §3.2) --- */
+.hud__explore-status-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 28px;
+  padding: 0 10px;
+  border-radius: var(--r-pill);
+  background: var(--surface-card);
+  border: 1px solid var(--line-4);
+  color: var(--ink-1);
+  font-size: 11.5px;
+  font-weight: 500;
+  white-space: nowrap;
+  box-shadow: var(--shadow-lift);
+}
+
+.hud__explore-status-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: var(--r-pill);
+  background: var(--ink-1);
+  animation: explore-dot-breath 1.4s ease-in-out infinite;
+}
+
+@keyframes explore-dot-breath {
+  0%,
+  100% {
+    opacity: 0.35;
+  }
+  50% {
+    opacity: 1;
+  }
+}
+
+/* --- Collapsed Card Source Arrow & Expanded SourceCitationList (Designer §3.3) --- */
+.card__source-arrow {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 10.5px;
+  line-height: 1;
+  color: var(--ink-3);
+  flex-shrink: 0;
+  margin-left: 2px;
+}
+
+.card--tier-root .card__source-arrow {
+  color: var(--node-root-dot);
+}
+
+.source-citation-list {
+  padding-top: 8px;
+  margin-top: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.card__expanded-sources {
+  padding: 8px 12px 4px;
+  margin-top: 0;
+}
+
+.unified-panel__sources {
+  margin-top: 14px;
+  padding-top: 12px;
+}
+
+.source-citation-list__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 11px;
+  font-weight: 500;
+}
+
+.source-citation-list__items {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.source-citation-list__item {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.source-citation-list__row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 24px;
+}
+
+.source-citation-list__link {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: 1;
+  min-width: 0;
+  padding: 3px 5px;
+  margin: 0 -5px;
+  border-radius: 5px;
+  font-size: 12px;
+  line-height: 1.3;
+  transition: background-color 120ms ease;
+}
+
+.source-citation-list__link:hover {
+  background: var(--tint-1);
+}
+
+.source-citation-list__index {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  flex-shrink: 0;
+}
+
+.source-citation-list__title {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.source-citation-list__domain {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
+.source-citation-list__remove {
+  width: 20px;
+  height: 20px;
+  border-radius: 4px;
+  cursor: pointer;
+  flex-shrink: 0;
+  font-size: 14px;
+  line-height: 1;
+}
+
+.source-citation-list__remove:hover {
+  background: var(--tint-2);
+  color: var(--ink-1);
+}
+
+.source-citation-list__snippet {
+  margin: 0 0 0 24px;
+  font-size: 11.5px;
+  line-height: 1.45;
+}
+
+.source-citation-list__meta {
+  margin-left: 24px;
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+}
+
+.source-citation-list__more {
+  align-self: flex-start;
+  padding: 2px 0;
+  font-size: 11.5px;
+  cursor: pointer;
+}
+
+.source-citation-list__more:hover {
+  color: var(--ink-1);
+}
+
+/* --- Spatial Rearrangement 360ms Smooth Glide & 1800ms->500ms Zone Highlight (Designer §4.2) --- */
+.card.is-spatial-gliding {
+  transition:
+    left var(--spatial-tween-ms) cubic-bezier(0.22, 1, 0.36, 1),
+    top var(--spatial-tween-ms) cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.spatial-zone-highlight {
+  position: absolute;
+  pointer-events: none;
+  border-radius: 14px;
+  background: var(--tint-1);
+  border: 1px dashed var(--line-4);
+  z-index: 1;
+  opacity: 1;
+  transition: opacity var(--spatial-zone-fade-ms) ease-out;
+}
+
+.spatial-zone-highlight.is-fading {
+  opacity: 0;
+}
+
+.spatial-zone-highlight__label {
+  position: absolute;
+  top: -10px;
+  left: 12px;
+  display: inline-flex;
+  align-items: center;
+  height: 20px;
+  padding: 0 8px;
+  border-radius: var(--r-pill);
+  background: var(--surface-canvas);
+  border: 1px solid var(--line-3);
+  color: var(--ink-2);
+  font-size: 11px;
+  line-height: 1;
+  white-space: nowrap;
+}
+
+/* --- ResearchSettingsSection (Settings Tab 4: 联网研究, Designer §5, zero hard caps) --- */
+.research-settings {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.research-settings__hint {
+  font-size: 11.5px;
+  font-weight: 400;
+}
+
+.research-settings__grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.research-settings__card {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 5px;
+  padding: 10px;
+  text-align: left;
+  cursor: pointer;
+  transition:
+    border-color 140ms ease,
+    background-color 140ms ease;
+}
+
+.research-settings__card:hover:not(:disabled):not(.is-selected) {
+  border-color: var(--line-5);
+}
+
+.research-settings__card-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+  width: 100%;
+}
+
+.research-settings__card-title {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--ink-1);
+}
+
+.research-settings__badge {
+  font-size: 10px;
+  font-weight: 600;
+  padding: 1px 6px;
+  line-height: 1.4;
+}
+
+.research-settings__key-tag {
+  font-size: 10.5px;
+  margin-left: auto;
+}
+
+.research-settings__card-desc {
+  font-size: 11.5px;
+  line-height: 1.4;
+}
+
+.research-settings__key-field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.research-settings__key-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.research-settings__label {
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--ink-1);
+}
+
+.research-settings__vault-note {
+  font-size: 11px;
+}
+
+.research-settings__key-input-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.research-settings__key-input {
+  flex: 1;
+  min-width: 0;
+  font-family: var(--font-mono);
+}
+
+.research-settings__clear-hint,
+.research-settings__off-note {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.research-settings__actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.research-settings__status {
+  font-size: 12px;
+  color: var(--ink-1);
+  line-height: 1.4;
+}
+
+/* --- Mobile & Narrow Responsive Rules (360px / 390px zero-wrap, comfortable touch targets) --- */
+@media (max-width: 767px) {
+  .explore-clarify-card__chip {
+    min-height: 32px;
+    padding: 0 11px;
+  }
+
+  .research-settings__grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .brainstorm-chat__mode-btn,
+  .brainstorm-chat__research-chip,
+  .brainstorm-chat__attach-btn {
+    min-height: 28px;
+  }
+}
+
+@media (max-width: 400px) {
+  .brainstorm-chat__research-label-full {
+    display: none;
+  }
+
+  .brainstorm-chat__research-label-short {
+    display: inline;
+  }
+
+  .brainstorm-chat__attach-btn {
+    padding: 0 6px;
+  }
+}
+
+.reduced-motion .card.is-spatial-gliding,
+[data-motion="reduced"] .card.is-spatial-gliding,
+[data-reduced-motion="true"] .card.is-spatial-gliding,
+.reduced-motion .spatial-zone-highlight,
+[data-motion="reduced"] .spatial-zone-highlight,
+[data-reduced-motion="true"] .spatial-zone-highlight,
+.reduced-motion .hud__explore-status-dot,
+[data-motion="reduced"] .hud__explore-status-dot,
+[data-reduced-motion="true"] .hud__explore-status-dot,
+.reduced-motion .explore-clarify-card,
+[data-motion="reduced"] .explore-clarify-card,
+[data-reduced-motion="true"] .explore-clarify-card {
+  animation: none;
+  transition: none;
+}
+
 /* ----- Reduced motion: instant bottom sheet, drawer, HUD & subtree toggle snaps (MUST remain at end of stylesheet) ----- */
 @media (prefers-reduced-motion: reduce) {
   .world-container,
   .card.is-expanded,
+  .card.is-spatial-gliding,
   .card__pill,
   .card__leaf-bar,
-  .subtree-toggle {
+  .subtree-toggle,
+  .spatial-zone-highlight,
+  .explore-clarify-card {
     transition: none;
   }
 
@@ -10301,6 +11393,7 @@ html[data-kb-open="true"] .unified-panel.is-mobile-sheet .brainstorm-chat__compo
   .left-sidebar.is-mobile-drawer,
   .hud--dock,
   .hud--sys,
+  .hud__explore-status-dot,
   .kind-glyph__ai-dot.is-streaming,
   .note__stream-dot,
   .note__keypoint-item,

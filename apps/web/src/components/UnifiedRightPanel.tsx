@@ -52,6 +52,7 @@ import {
 import { getAskAiShortcutLabel } from "./NoteCard.js";
 import { SafeMarkdown } from "./SafeMarkdown.js";
 import type { ActiveTextSelection, SelectionBarAction } from "./SelectionFloatingBar.js";
+import { SourceCitationList } from "./SourceCitationList.js";
 import type { TimelineTaskEditPatch } from "./TimelineTaskCard.js";
 import {
   UnifiedMarkdownEditor,
@@ -321,6 +322,8 @@ export interface UnifiedRightPanelProps {
   readonly onDoubleClickProseWord?: (event: ReactMouseEvent<HTMLElement>) => void;
   readonly onClearSelection?: () => void;
   readonly onOpenModelSettings?: () => void;
+  readonly onOpenExternalUrl?: (url: string) => void;
+  readonly onRemoveNodeSource?: (nodeId: string, url: string) => void;
   readonly onDeleteNode: (nodeId: string) => void;
 }
 
@@ -559,6 +562,8 @@ export const UnifiedRightPanel = memo(function UnifiedRightPanel({
   onDoubleClickProseWord,
   onClearSelection,
   onOpenModelSettings,
+  onOpenExternalUrl,
+  onRemoveNodeSource,
   onDeleteNode,
 }: UnifiedRightPanelProps) {
   const detectedMobileViewport = useIsMobileViewport();
@@ -3545,6 +3550,18 @@ export const UnifiedRightPanel = memo(function UnifiedRightPanel({
                     </form>
                   </div>
                 )
+              ) : null}
+              {/* Verified Web Research Source Citations (detailed list in Card Tab for any node kind) */}
+              {node.aiMeta?.sources && node.aiMeta.sources.length > 0 ? (
+                <SourceCitationList
+                  sources={node.aiMeta.sources}
+                  variant="detailed"
+                  className="unified-panel__sources"
+                  onOpenUrl={onOpenExternalUrl ? (url) => onOpenExternalUrl(url) : undefined}
+                  onRemoveSource={
+                    onRemoveNodeSource ? (url) => onRemoveNodeSource(node.id, url) : undefined
+                  }
+                />
               ) : null}
             </>
           ) : null}

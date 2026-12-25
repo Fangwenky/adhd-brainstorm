@@ -5,6 +5,7 @@ import {
   isTableData,
   isValidTableJson,
   parseMarkdownDoc,
+  sanitizeNodeSourceCitations,
   serializeTableToMarkdown,
   summarizeTableData,
   TABLE_BOUNDS,
@@ -29,6 +30,7 @@ import { isNonDraggableControlTarget } from "../canvas/interactionStateMachine.j
 import type { NodeTreeTier } from "../canvas/nodeExpandStateMachine.js";
 import { CardQuickDeleteButton } from "./CardQuickDeleteButton.js";
 import type { CardClickMeta } from "./NoteCard.js";
+import { SourceCitationList } from "./SourceCitationList.js";
 import { SubtreeCollapseToggle, type SubtreeCollapseToggleSide } from "./SubtreeCollapseToggle.js";
 import {
   UnifiedMarkdownEditor,
@@ -47,6 +49,7 @@ export interface TableCardProps {
   readonly flashing?: boolean;
   readonly pulsing?: boolean;
   readonly growing?: boolean;
+  readonly spatialGliding?: boolean;
   readonly previewOutline?: boolean;
   readonly dragging: boolean;
   readonly streaming?: boolean;
@@ -67,6 +70,7 @@ export interface TableCardProps {
   readonly onAbortTableStream?: (nodeId: string) => void;
   readonly onOpenReading?: (nodeId: string) => void;
   readonly onOpenInSidebar?: (nodeId: string) => void;
+  readonly onOpenExternalUrl?: (url: string) => void;
   readonly onDeleteNode?: (nodeId: string) => void;
   readonly quickDeleteHidden?: boolean;
   readonly subtreeChildCount?: number;
@@ -130,6 +134,7 @@ export const TableCard = memo(function TableCard({
   flashing = false,
   pulsing = false,
   growing = false,
+  spatialGliding = false,
   previewOutline = false,
   dragging,
   streaming = false,
@@ -147,6 +152,7 @@ export const TableCard = memo(function TableCard({
   onAbortTableStream,
   onOpenReading,
   onOpenInSidebar,
+  onOpenExternalUrl,
   onDeleteNode,
   quickDeleteHidden = false,
   subtreeChildCount = 0,
@@ -649,6 +655,10 @@ export const TableCard = memo(function TableCard({
     width: `${isExpandedView ? Math.min(460, Math.max(360, node.width)) : resolvedCollapsedWidth}px`,
   };
 
+  const verifiedSources = useMemo(
+    () => sanitizeNodeSourceCitations(node.aiMeta?.sources ?? []),
+    [node.aiMeta?.sources],
+  );
   const metaSummary = summarizeTableData(node.table);
   const compactBadgeLabel = `${rows.length}×${columns.length} 表`;
   const hasDetailContent = rows.length > 0 || (node.table.caption?.trim().length ?? 0) > 0;
@@ -679,6 +689,7 @@ export const TableCard = memo(function TableCard({
         flashing ? "is-flashing" : "",
         pulsing ? "is-pulsing" : "",
         growing ? "is-growing" : "",
+        spatialGliding ? "is-spatial-gliding" : "",
         previewOutline ? "is-preview-target" : "",
         dragging ? "is-dragging" : "",
         streaming ? "is-streaming" : "",
@@ -786,7 +797,17 @@ export const TableCard = memo(function TableCard({
             <span className="card__kind-badge" data-node-kind-badge="true">
               {compactBadgeLabel}
             </span>
-            {hasDetailContent ? (
+            {verifiedSources.length > 0 ? (
+              <span
+                className="card__source-arrow"
+                data-node-source-arrow="true"
+                role="img"
+                title={`含 ${verifiedSources.length} 篇参考来源`}
+                aria-label="附参考来源"
+              >
+                ↗
+              </span>
+            ) : hasDetailContent ? (
               <span
                 className="card__detail-dot"
                 data-node-has-detail-dot="true"
@@ -1235,6 +1256,15 @@ export const TableCard = memo(function TableCard({
                 </span>
               ) : null}
             </div>
+          ) : null}
+          {!editing && verifiedSources.length > 0 ? (
+            <SourceCitationList
+              sources={verifiedSources}
+              variant="compact"
+              className="card__expanded-sources"
+              onOpenUrl={onOpenExternalUrl ? (url) => onOpenExternalUrl(url) : undefined}
+              onViewAll={openSidebarHandler ? () => openSidebarHandler(node.id) : undefined}
+            />
           ) : null}
           {!editing && (openSidebarHandler || (subtreeChildCount > 0 && onToggleSubtree)) ? (
             <div
