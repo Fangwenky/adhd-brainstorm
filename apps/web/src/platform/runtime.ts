@@ -69,11 +69,12 @@ export function detectNativePlatform(win?: Window, nav?: Partial<Navigator>): Na
   if (hint.includes("android")) {
     return "android";
   }
-  if (hint.includes("win")) {
-    return "windows";
-  }
+  // Check mac/darwin BEFORE win because "darwin".includes("win") === true!
   if (hint.includes("mac") || hint.includes("darwin")) {
     return "macos";
+  }
+  if (hint.includes("win")) {
+    return "windows";
   }
 
   const target = getWindowObject(win);

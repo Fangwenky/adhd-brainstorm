@@ -227,6 +227,7 @@ export function NativeConnectGate({
       if (ev.key === "Escape") {
         ev.preventDefault();
         ev.stopPropagation();
+        ev.stopImmediatePropagation();
         onClose();
       }
     };
@@ -433,7 +434,9 @@ export function NativeConnectGate({
             <i className="auth-gate__error-icon" aria-hidden="true">
               !
             </i>
-            <span>没有找到 ADHD-Brainstorm 服务，检查地址是否正确</span>
+            <span>
+              {probeState.reason?.trim() || "没有找到 ADHD-Brainstorm 服务，检查地址是否正确"}
+            </span>
           </div>
         );
     }
@@ -667,6 +670,7 @@ export interface NativeMergeConfirmDialogProps {
   readonly open: boolean;
   readonly localCanvasCount: number;
   readonly busy?: boolean;
+  readonly error?: string | null;
   readonly onUploadAndMerge: () => Promise<void> | void;
   readonly onUseCloudOnly: () => Promise<void> | void;
 }
@@ -675,6 +679,7 @@ export function NativeMergeConfirmDialog({
   open,
   localCanvasCount,
   busy = false,
+  error = null,
   onUploadAndMerge,
   onUseCloudOnly,
 }: NativeMergeConfirmDialogProps) {
@@ -698,6 +703,14 @@ export function NativeMergeConfirmDialog({
         <p className="native-modal-card__desc">
           选择「上传并合并」会将本机离线画布与云端自动合并；选择「仅使用云端」会清空本机离线数据并拉取云端快照。
         </p>
+        {error ? (
+          <div className="auth-gate__error" role="alert">
+            <i className="auth-gate__error-icon" aria-hidden="true">
+              !
+            </i>
+            <span>{error}</span>
+          </div>
+        ) : null}
         <div className="native-modal-card__actions">
           <button
             type="button"

@@ -20,12 +20,17 @@ export const DEFAULT_NATIVE_SERVER_CONFIG: NativeServerConfig = {
   offlineModeChosen: false,
 };
 
+const EXPLICIT_AUTHORITY_SCHEME_RE = /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//;
+const HOST_PORT_WITHOUT_SCHEME_RE =
+  /^(?:\[[0-9a-fA-F:]+\]|[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)*):[0-9]{1,5}(?:[/?#].*)?$/;
 const EXPLICIT_SCHEME_RE = /^[a-zA-Z][a-zA-Z0-9+.-]*:/;
+const LOOPBACK_SCHEMELESS_RE = /^(?:localhost|127\.0\.0\.1|\[::1\])(?::[0-9]{1,5})?(?:[/?#].*)?$/i;
 
 /**
  * Normalizes user-entered server URL input for native cloud connection:
  * - Empty/whitespace resolves to `""`.
- * - If no scheme is present (e.g. `adhd-brainstorm.fang.workers.dev`), automatically prepends `https://`.
+ * - If no scheme is present (including `host:port` like `localhost:8787` or
+ *   `worker.example.com:8443`), automatically prepends `http://` (loopback) or `https://`.
  * - Strips trailing slashes.
  * - Allows ONLY `https://` or loopback `http://localhost` / `http://127.0.0.1` / `http://[::1]`.
  * - Rejects `javascript:`, `file:`, non-loopback `http://`, userinfo, query strings, and fragments.
@@ -35,7 +40,16 @@ export function normalizeServerUrlInput(raw: string | undefined): ApiBaseUrlVali
     return { ok: true, value: "" };
   }
   const trimmed = raw.trim();
-  const candidate = EXPLICIT_SCHEME_RE.test(trimmed) ? trimmed : `https://${trimmed}`;
+  let candidate: string;
+  if (EXPLICIT_AUTHORITY_SCHEME_RE.test(trimmed)) {
+    candidate = trimmed;
+  } else if (HOST_PORT_WITHOUT_SCHEME_RE.test(trimmed)) {
+    candidate = LOOPBACK_SCHEMELESS_RE.test(trimmed) ? `http://${trimmed}` : `https://${trimmed}`;
+  } else if (EXPLICIT_SCHEME_RE.test(trimmed)) {
+    candidate = trimmed;
+  } else {
+    candidate = LOOPBACK_SCHEMELESS_RE.test(trimmed) ? `http://${trimmed}` : `https://${trimmed}`;
+  }
   return validateAndNormalizeApiBaseUrl(candidate);
 }
 
@@ -81,7 +95,7 @@ function parseServerConfigJson(raw: string | null): NativeServerConfig | null {
       typeof rec.apiBaseUrl === "string" ? normalizeServerUrlInput(rec.apiBaseUrl) : null;
     const apiBaseUrl = normalizedBase?.ok ? normalizedBase.value : "";
     const recentServerUrls = sanitizeRecentUrls(rec.recentServerUrls);
-    const offlineModeChosen = rec.offlineModeChosen === true;
+    const offlineModeChosen = apiBaseUrl.length > 0 ? false : rec.offlineModeChosen === true;
     return {
       apiBaseUrl,
       recentServerUrls,
@@ -103,15 +117,30 @@ function writeLocalStorageConfig(config: NativeServerConfig): void {
   }
 }
 
-let secureBackupQueue: Promise<void> = Promise.resolve();
+function readLocalStorageConfigStrict(): NativeServerConfig | null {
+  if (typeof window === "undefined") {
+    return null;
+  }
+  try {
+    return parseServerConfigJson(window.localStorage.getItem(SERVER_CONFIG_STORAGE_KEY));
+  } catch {
+    return null;
+  }
+}
 
-function scheduleNativeSecureBackup(config: NativeServerConfig): void {
+let secureBackupQueue: Promise<void> = Promise.resolve();
+let writeSeq = 0;
+
+function scheduleNativeSecureBackup(config: NativeServerConfig, seq: number): void {
   if (!isNativeRuntime()) {
     return;
   }
   const serialized = JSON.stringify(config);
   secureBackupQueue = secureBackupQueue
     .then(async () => {
+      if (seq < writeSeq) {
+        return;
+      }
       await getPlatformBridge().secureStorage.set(NATIVE_SERVER_CONFIG_SECURE_KEY, serialized);
     })
     .catch(() => {
@@ -124,67 +153,55 @@ export function flushServerConfigBackupForTest(): Promise<void> {
 }
 
 export function loadServerConfigSync(): NativeServerConfig {
-  if (typeof window === "undefined") {
-    return DEFAULT_NATIVE_SERVER_CONFIG;
-  }
-  try {
-    const parsed = parseServerConfigJson(window.localStorage.getItem(SERVER_CONFIG_STORAGE_KEY));
-    if (parsed) {
-      return parsed;
-    }
-  } catch {
-    // Ignore localStorage read errors.
-  }
-  return DEFAULT_NATIVE_SERVER_CONFIG;
+  return readLocalStorageConfigStrict() ?? DEFAULT_NATIVE_SERVER_CONFIG;
 }
 
 export function saveServerConfig(config: NativeServerConfig): NativeServerConfig {
+  writeSeq += 1;
+  const seq = writeSeq;
   const normalizedBase = normalizeServerUrlInput(config.apiBaseUrl);
+  const apiBaseUrl = normalizedBase.ok ? normalizedBase.value : "";
   const sanitized: NativeServerConfig = {
-    apiBaseUrl: normalizedBase.ok ? normalizedBase.value : "",
+    apiBaseUrl,
     recentServerUrls: sanitizeRecentUrls(config.recentServerUrls),
-    offlineModeChosen: config.offlineModeChosen === true,
+    offlineModeChosen: apiBaseUrl.length > 0 ? false : config.offlineModeChosen === true,
   };
   writeLocalStorageConfig(sanitized);
-  scheduleNativeSecureBackup(sanitized);
+  scheduleNativeSecureBackup(sanitized, seq);
   return sanitized;
 }
 
 /**
- * Hydrates persisted server configuration from native secure storage (preventing WebKit ITP
- * storage eviction from losing configured server URL or recent history on macOS).
+ * Hydrates persisted server configuration from native secure storage ONLY when `localStorage`
+ * is missing or corrupted (preventing WebKit ITP storage eviction from losing configured server
+ * URLs while never resurrecting an explicitly cleared/updated local config).
  */
 export async function hydrateServerConfigFromNative(): Promise<NativeServerConfig> {
-  const localConfig = loadServerConfigSync();
+  const startSeq = writeSeq;
+  const localStrict = readLocalStorageConfigStrict();
   if (!isNativeRuntime()) {
-    return localConfig;
+    return localStrict ?? DEFAULT_NATIVE_SERVER_CONFIG;
+  }
+  if (localStrict !== null) {
+    return localStrict;
   }
   try {
     const raw = await getPlatformBridge().secureStorage.get(NATIVE_SERVER_CONFIG_SECURE_KEY);
+    if (writeSeq !== startSeq) {
+      return loadServerConfigSync();
+    }
     const nativeConfig = parseServerConfigJson(raw);
     if (!nativeConfig) {
-      if (
-        localConfig.apiBaseUrl.length > 0 ||
-        localConfig.recentServerUrls.length > 0 ||
-        localConfig.offlineModeChosen
-      ) {
-        scheduleNativeSecureBackup(localConfig);
-      }
-      return localConfig;
+      return DEFAULT_NATIVE_SERVER_CONFIG;
     }
-    const mergedRecent = sanitizeRecentUrls([
-      ...localConfig.recentServerUrls,
-      ...nativeConfig.recentServerUrls,
-    ]);
-    const merged: NativeServerConfig = {
-      apiBaseUrl: localConfig.apiBaseUrl || nativeConfig.apiBaseUrl,
-      recentServerUrls: mergedRecent,
-      offlineModeChosen: localConfig.offlineModeChosen || nativeConfig.offlineModeChosen,
-    };
-    writeLocalStorageConfig(merged);
-    return merged;
+    const latestLocal = readLocalStorageConfigStrict();
+    if (latestLocal !== null) {
+      return latestLocal;
+    }
+    writeLocalStorageConfig(nativeConfig);
+    return nativeConfig;
   } catch {
-    return localConfig;
+    return loadServerConfigSync();
   }
 }
 
@@ -244,7 +261,8 @@ export function removeRecentServerUrl(urlToRemove: string): NativeServerConfig {
 export function setNativeOfflineModeChosen(offline: boolean): NativeServerConfig {
   const current = loadServerConfigSync();
   return saveServerConfig({
-    ...current,
+    apiBaseUrl: offline ? "" : current.apiBaseUrl,
+    recentServerUrls: current.recentServerUrls,
     offlineModeChosen: offline,
   });
 }

@@ -1,5 +1,16 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
+  clearBoundServerConfig,
+  flushServerConfigBackupForTest,
+  hydrateServerConfigFromNative,
+  loadServerConfigSync,
+  NATIVE_SERVER_CONFIG_SECURE_KEY,
+  normalizeServerUrlInput,
+  SERVER_CONFIG_STORAGE_KEY,
+  saveServerConfig,
+  setPersistedApiBaseUrl,
+} from "../persistence/serverConfigStore.js";
+import {
   __resetNativeRuntimeForTest,
   __resetPlatformBridgeForTest,
   __setNativeRuntimeOverrideForTest,
@@ -302,5 +313,317 @@ describe("v1.0-M0 PlatformBridge, runtime detection, shortcuts & adapters", () =
     expect(document.documentElement.dataset.platform).toBe("macos");
     expect(document.documentElement.dataset.native).toBe("true");
     cleanupShell();
+  });
+
+  it("[R2 P2-1] detects darwin as macos rather than misclassifying via 'darwin'.includes('win')", () => {
+    const makeWin = (protocol: string, hostname: string) =>
+      ({
+        location: { protocol, hostname },
+      }) as unknown as Window;
+
+    expect(
+      detectNativePlatform(makeWin("https:", "tauri.localhost"), {
+        platform: "darwin",
+        userAgent: "Darwin/24.0.0",
+      }),
+    ).toBe("macos");
+    expect(
+      detectNativePlatform(makeWin("https:", "tauri.localhost"), {
+        userAgentData: { platform: "darwin" },
+        platform: "",
+        userAgent: "",
+      } as Partial<Navigator>),
+    ).toBe("macos");
+  });
+
+  it("[R2 P0-1] reorders out-of-order Tauri v2 Channel messages by index (Done before large Chunk) with zero truncation", async () => {
+    const callbacks = new Map<number, (raw: unknown) => void>();
+    const unregistered: number[] = [];
+    let nextCbId = 10;
+
+    const winRec = window as unknown as Record<string, unknown>;
+    const prevInternals = winRec.__TAURI_INTERNALS__;
+    winRec.__TAURI_INTERNALS__ = {
+      transformCallback(cb: (raw: unknown) => void) {
+        const id = nextCbId++;
+        callbacks.set(id, cb);
+        return id;
+      },
+      unregisterCallback(id: number) {
+        unregistered.push(id);
+        callbacks.delete(id);
+      },
+      async invoke(cmd: string, args?: Record<string, unknown>) {
+        if (cmd === "native_http_stream_start") {
+          const ch = args?.onEvent as { id: number };
+          const deliver = callbacks.get(ch.id);
+          const bigPayload = new TextEncoder().encode("A".repeat(16_384));
+          queueMicrotask(() => {
+            // Index 0 (Meta) arrives first
+            deliver?.({
+              index: 0,
+              message: {
+                event: "meta",
+                data: { status: 200, headers: { "content-type": "text/event-stream" } },
+              },
+            });
+            // Index 2 (Done) and Index 3 (end: true) arrive BEFORE Index 1 (large Chunk)!
+            deliver?.({ index: 2, message: { event: "done" } });
+            deliver?.({ index: 3, end: true });
+            // Index 1 (large Chunk) arrives last
+            deliver?.({
+              index: 1,
+              message: { event: "chunk", data: { bytes: bigPayload } },
+            });
+          });
+        }
+        return undefined;
+      },
+    };
+
+    try {
+      const bridge = createTauriPlatformBridge({ platform: "macos", appVersion: "1.0.0" });
+      const events: string[] = [];
+      let totalBytes = 0;
+
+      await bridge.streamHttp(
+        {
+          url: "https://api.example.com/stream",
+          method: "POST",
+          headers: {},
+          body: "{}",
+        },
+        {
+          onMeta(meta) {
+            events.push(`meta:${meta.status}`);
+          },
+          onChunk(chunk) {
+            events.push(`chunk:${chunk.byteLength}`);
+            totalBytes += chunk.byteLength;
+          },
+          onDone() {
+            events.push("done");
+          },
+        },
+      );
+
+      expect(events).toEqual(["meta:200", "chunk:16384", "done"]);
+      expect(totalBytes).toBe(16_384);
+      expect(unregistered.length).toBe(1);
+    } finally {
+      if (prevInternals === undefined) {
+        delete winRec.__TAURI_INTERNALS__;
+      } else {
+        winRec.__TAURI_INTERNALS__ = prevInternals;
+      }
+    }
+  });
+
+  it("[R2 P0-2] listens for tauri://close-requested with Window target label, calls unregisterListener on cleanup, and never hangs on throwing handler", async () => {
+    const callbacks = new Map<number, (raw: unknown) => void>();
+    const invoked: Array<{ cmd: string; args?: Record<string, unknown> }> = [];
+    const unregisteredListeners: Array<{ event: string; eventId: number }> = [];
+    let nextCbId = 1;
+
+    const winRec = window as unknown as Record<string, unknown>;
+    const prevInternals = winRec.__TAURI_INTERNALS__;
+    const prevEventInternals = winRec.__TAURI_EVENT_PLUGIN_INTERNALS__;
+
+    winRec.__TAURI_INTERNALS__ = {
+      metadata: {
+        currentWindow: { label: "workspace-main" },
+      },
+      transformCallback(cb: (raw: unknown) => void) {
+        const id = nextCbId++;
+        callbacks.set(id, cb);
+        return id;
+      },
+      unregisterCallback(id: number) {
+        callbacks.delete(id);
+      },
+      async invoke(cmd: string, args?: Record<string, unknown>) {
+        invoked.push({ cmd, args });
+        if (cmd === "plugin:event|listen") {
+          return 42;
+        }
+        return undefined;
+      },
+    };
+    winRec.__TAURI_EVENT_PLUGIN_INTERNALS__ = {
+      unregisterListener(event: string, eventId: number) {
+        unregisteredListeners.push({ event, eventId });
+      },
+    };
+
+    try {
+      const bridge = createTauriPlatformBridge({ platform: "macos", appVersion: "1.0.0" });
+      const unsub = bridge.windowControls.onCloseRequested(async () => {
+        throw new Error("boom during close check");
+      });
+
+      await Promise.resolve();
+      const listenCall = invoked.find((entry) => entry.cmd === "plugin:event|listen");
+      expect(listenCall?.args).toMatchObject({
+        event: "tauri://close-requested",
+        target: { kind: "Window", label: "workspace-main" },
+      });
+
+      // Trigger the native event callback; throwing handler must still allow window destroy instead of deadlocking
+      const handlerId = listenCall?.args?.handler as number;
+      callbacks.get(handlerId)?.({ payload: null });
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      expect(invoked.some((entry) => entry.cmd === "plugin:window|destroy")).toBe(true);
+
+      // Unsubscribe invokes plugin:event|unlisten AND __TAURI_EVENT_PLUGIN_INTERNALS__.unregisterListener
+      unsub();
+      expect(unregisteredListeners).toEqual([{ event: "tauri://close-requested", eventId: 42 }]);
+      expect(
+        invoked.some(
+          (entry) =>
+            entry.cmd === "plugin:event|unlisten" &&
+            entry.args?.event === "tauri://close-requested" &&
+            entry.args?.eventId === 42,
+        ),
+      ).toBe(true);
+    } finally {
+      if (prevInternals === undefined) {
+        delete winRec.__TAURI_INTERNALS__;
+      } else {
+        winRec.__TAURI_INTERNALS__ = prevInternals;
+      }
+      if (prevEventInternals === undefined) {
+        delete winRec.__TAURI_EVENT_PLUGIN_INTERNALS__;
+      } else {
+        winRec.__TAURI_EVENT_PLUGIN_INTERNALS__ = prevEventInternals;
+      }
+    }
+  });
+
+  it("[R2 P1-2] aborts orphan native stream if aborted during native_http_stream_start with zero unhandledrejection", async () => {
+    const invoked: Array<{ cmd: string; args?: Record<string, unknown> }> = [];
+    let resolveStart!: () => void;
+
+    const bindings: TauriIpcBindings = {
+      async invoke<T = unknown>(cmd: string, args?: Record<string, unknown>): Promise<T> {
+        invoked.push({ cmd, args });
+        if (cmd === "native_http_stream_start") {
+          await new Promise<void>((resolve) => {
+            resolveStart = resolve;
+          });
+        }
+        return undefined as T;
+      },
+      createChannel() {
+        return {
+          id: 1,
+          toJSON: () => "__CHANNEL__:1",
+          cleanup: () => {},
+        };
+      },
+    };
+
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => {
+      unhandled.push(reason);
+    };
+    process.on("unhandledRejection", onUnhandled);
+
+    try {
+      const bridge = createTauriPlatformBridge({ platform: "macos", bindings });
+      const ac = new AbortController();
+      const streamPromise = bridge.streamHttp(
+        {
+          url: "https://api.example.com/slow-start",
+          method: "POST",
+          headers: {},
+          signal: ac.signal,
+        },
+        {
+          onChunk() {},
+        },
+      );
+
+      // Abort BEFORE native_http_stream_start resolves
+      ac.abort();
+      resolveStart();
+
+      await expect(streamPromise).rejects.toThrow();
+      await new Promise((resolve) => setTimeout(resolve, 10));
+
+      const abortCalls = invoked.filter((entry) => entry.cmd === "native_http_stream_abort");
+      expect(abortCalls.length).toBeGreaterThanOrEqual(2);
+      expect(unhandled).toEqual([]);
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
+    }
+  });
+
+  it("[R2 P1-11] normalizes host:port server inputs, enforces offlineModeChosen invariant, and prevents stale hydration from resurrecting cleared config", async () => {
+    window.localStorage.clear();
+    expect(normalizeServerUrlInput("localhost:8787")).toEqual({
+      ok: true,
+      value: "http://localhost:8787",
+    });
+    expect(normalizeServerUrlInput("127.0.0.1:8787/")).toEqual({
+      ok: true,
+      value: "http://127.0.0.1:8787",
+    });
+    expect(normalizeServerUrlInput("worker.example.com:8443")).toEqual({
+      ok: true,
+      value: "https://worker.example.com:8443",
+    });
+    expect(normalizeServerUrlInput("javascript:alert(1)").ok).toBe(false);
+
+    // Invariant: non-empty apiBaseUrl forces offlineModeChosen = false
+    const forced = saveServerConfig({
+      apiBaseUrl: "worker.example.com:8443",
+      recentServerUrls: [],
+      offlineModeChosen: true,
+    });
+    expect(forced.apiBaseUrl).toBe("https://worker.example.com:8443");
+    expect(forced.offlineModeChosen).toBe(false);
+
+    // Explicit clear in localStorage MUST NOT be resurrected by stale native secureStorage
+    __setNativeRuntimeOverrideForTest({ isNative: true, platform: "macos" });
+    let resolveDelayedGet!: (value: string | null) => void;
+    const delayedBindings: TauriIpcBindings = {
+      async invoke<T = unknown>(cmd: string): Promise<T> {
+        if (cmd === "native_secure_store_get") {
+          return (await new Promise<string | null>((resolve) => {
+            resolveDelayedGet = resolve;
+          })) as T;
+        }
+        return undefined as T;
+      },
+      createChannel() {
+        return { id: 1, toJSON: () => "__CHANNEL__:1", cleanup: () => {} };
+      },
+    };
+    __setPlatformBridgeForTest(
+      createTauriPlatformBridge({ platform: "macos", bindings: delayedBindings }),
+    );
+
+    // 1. Cleared localStorage entry (valid JSON with apiBaseUrl: "") -> hydrate returns cleared config without reading native backup
+    setPersistedApiBaseUrl("https://old.example.com");
+    await flushServerConfigBackupForTest();
+    clearBoundServerConfig();
+    const afterClearHydrate = await hydrateServerConfigFromNative();
+    expect(afterClearHydrate.apiBaseUrl).toBe("");
+
+    // 2. Concurrent write during in-flight hydrate (when localStorage was initially missing) -> newer write wins
+    window.localStorage.removeItem(SERVER_CONFIG_STORAGE_KEY);
+    const pendingHydrate = hydrateServerConfigFromNative();
+    setPersistedApiBaseUrl("https://newer.example.com");
+    resolveDelayedGet(
+      JSON.stringify({
+        apiBaseUrl: "https://stale.example.com",
+        recentServerUrls: ["https://stale.example.com"],
+        offlineModeChosen: false,
+      }),
+    );
+    const hydratedAfterRace = await pendingHydrate;
+    expect(hydratedAfterRace.apiBaseUrl).toBe("https://newer.example.com");
+    expect(loadServerConfigSync().apiBaseUrl).toBe("https://newer.example.com");
+    expect(NATIVE_SERVER_CONFIG_SECURE_KEY).toBeTruthy();
   });
 });

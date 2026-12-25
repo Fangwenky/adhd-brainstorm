@@ -50,6 +50,15 @@ interface TauriInternalsLike {
   readonly invoke?: <T = unknown>(cmd: string, args?: Record<string, unknown>) => Promise<T>;
   readonly transformCallback?: (callback?: (response: unknown) => void, once?: boolean) => number;
   readonly unregisterCallback?: (id: number) => void;
+  readonly metadata?: {
+    readonly currentWindow?: {
+      readonly label?: string;
+    };
+  };
+}
+
+interface TauriEventPluginInternalsLike {
+  readonly unregisterListener?: (event: string, eventId: number) => void;
 }
 
 const ZERO_SAFE_AREA_INSETS: PlatformSafeAreaInsets = {
@@ -79,12 +88,15 @@ function createAbortError(message = "The operation was aborted."): Error {
   return err;
 }
 
-function isSafeExternalUrl(rawUrl: string): boolean {
+function normalizeSafeExternalUrl(rawUrl: string): string | null {
   try {
     const parsed = new URL(rawUrl);
-    return parsed.protocol === "https:" || parsed.protocol === "http:";
+    if (parsed.protocol === "https:" || parsed.protocol === "http:") {
+      return parsed.href;
+    }
+    return null;
   } catch {
-    return false;
+    return null;
   }
 }
 
@@ -120,6 +132,16 @@ function getDefaultTauriInternals(): TauriInternalsLike | null {
   return rec.__TAURI_INTERNALS__ ?? rec.__TAURI__?.core ?? null;
 }
 
+function getDefaultTauriEventPluginInternals(): TauriEventPluginInternalsLike | null {
+  if (typeof window === "undefined") {
+    return null;
+  }
+  const rec = window as unknown as {
+    __TAURI_EVENT_PLUGIN_INTERNALS__?: TauriEventPluginInternalsLike;
+  };
+  return rec.__TAURI_EVENT_PLUGIN_INTERNALS__ ?? null;
+}
+
 function unwrapChannelMessage(raw: unknown): TauriHttpStreamEventPayload | null {
   if (!raw || typeof raw !== "object") {
     return null;
@@ -149,17 +171,66 @@ function createDefaultTauriIpcBindings(): TauriIpcBindings {
     createChannel(onMessage: (event: TauriHttpStreamEventPayload) => void): TauriChannelHandle {
       const internals = getDefaultTauriInternals();
       if (internals?.transformCallback) {
-        const id = internals.transformCallback((raw: unknown) => {
-          const parsed = unwrapChannelMessage(raw);
+        let nextMessageIndex = 0;
+        const pendingMessages = new Map<number, unknown>();
+        let closed = false;
+        let unregistered = false;
+        let channelId = 0;
+
+        const unregisterOnce = () => {
+          if (unregistered) {
+            return;
+          }
+          unregistered = true;
+          internals.unregisterCallback?.(channelId);
+        };
+
+        const deliverItem = (item: unknown) => {
+          if (closed) {
+            return;
+          }
+          if (item && typeof item === "object" && (item as Record<string, unknown>).end === true) {
+            closed = true;
+            pendingMessages.clear();
+            unregisterOnce();
+            return;
+          }
+          const parsed = unwrapChannelMessage(item);
           if (parsed) {
             onMessage(parsed);
           }
+        };
+
+        channelId = internals.transformCallback((raw: unknown) => {
+          if (closed) {
+            return;
+          }
+          if (raw && typeof raw === "object") {
+            const rec = raw as Record<string, unknown>;
+            if (typeof rec.index === "number" && Number.isInteger(rec.index) && rec.index >= 0) {
+              if (rec.index < nextMessageIndex) {
+                return;
+              }
+              pendingMessages.set(rec.index, raw);
+              while (!closed && pendingMessages.has(nextMessageIndex)) {
+                const nextItem = pendingMessages.get(nextMessageIndex);
+                pendingMessages.delete(nextMessageIndex);
+                nextMessageIndex += 1;
+                deliverItem(nextItem);
+              }
+              return;
+            }
+          }
+          deliverItem(raw);
         }, false);
+
         return {
-          id,
-          toJSON: () => `__CHANNEL__:${id}`,
+          id: channelId,
+          toJSON: () => `__CHANNEL__:${channelId}`,
           cleanup: () => {
-            internals.unregisterCallback?.(id);
+            closed = true;
+            pendingMessages.clear();
+            unregisterOnce();
           },
         };
       }
@@ -175,6 +246,11 @@ function createDefaultTauriIpcBindings(): TauriIpcBindings {
       if (!internals?.invoke || !internals.transformCallback) {
         return () => {};
       }
+      const rawLabel = internals.metadata?.currentWindow?.label;
+      const label =
+        typeof rawLabel === "string" && rawLabel.trim().length > 0 ? rawLabel.trim() : "main";
+      const target = { kind: "Window", label };
+
       const handlerId = internals.transformCallback((raw: unknown) => {
         if (raw && typeof raw === "object" && "payload" in (raw as Record<string, unknown>)) {
           handler((raw as { payload: unknown }).payload);
@@ -185,10 +261,16 @@ function createDefaultTauriIpcBindings(): TauriIpcBindings {
       try {
         const eventId = await internals.invoke<number>("plugin:event|listen", {
           event,
-          target: { kind: "Any" },
+          target,
           handler: handlerId,
         });
+        let unlistened = false;
         return () => {
+          if (unlistened) {
+            return;
+          }
+          unlistened = true;
+          getDefaultTauriEventPluginInternals()?.unregisterListener?.(event, eventId);
           void internals.invoke?.("plugin:event|unlisten", { event, eventId }).catch(() => {});
           internals.unregisterCallback?.(handlerId);
         };
@@ -230,8 +312,19 @@ export function createTauriPlatformBridge(
   let currentInsets: PlatformSafeAreaInsets = readDomSafeAreaInsets();
   let tauriCloseUnlisten: (() => void) | null = null;
   let tauriCloseListenerRequested = false;
+  let allowImmediateClose = false;
+
+  const destroyOrCloseWindow = async (): Promise<void> => {
+    allowImmediateClose = true;
+    await ipc
+      .invoke("plugin:window|destroy")
+      .catch(() => ipc.invoke("plugin:window|close").catch(() => {}));
+  };
 
   const dispatchCloseRequested = async (): Promise<boolean> => {
+    if (allowImmediateClose) {
+      return true;
+    }
     const snapshot = Array.from(closeHandlers);
     for (const handler of snapshot) {
       const allow = await handler();
@@ -249,10 +342,18 @@ export function createTauriPlatformBridge(
     tauriCloseListenerRequested = true;
     void ipc
       .listen("tauri://close-requested", () => {
+        if (allowImmediateClose) {
+          return;
+        }
         void (async () => {
-          const allowClose = await dispatchCloseRequested();
+          let allowClose = true;
+          try {
+            allowClose = await dispatchCloseRequested();
+          } catch {
+            allowClose = true;
+          }
           if (allowClose) {
-            await ipc.invoke("plugin:window|destroy").catch(() => {});
+            await destroyOrCloseWindow();
           }
         })();
       })
@@ -305,6 +406,7 @@ export function createTauriPlatformBridge(
 
     const requestId = generateStreamRequestId();
     let settled = false;
+    let completedNormally = false;
     let resolveDone!: () => void;
     let rejectDone!: (err: Error) => void;
 
@@ -312,10 +414,13 @@ export function createTauriPlatformBridge(
       resolveDone = resolve;
       rejectDone = reject;
     });
+    // Prevent unhandledrejection if finishError fires before `await completion` is reached.
+    completion.catch(() => {});
 
     const finishSuccess = () => {
       if (settled) return;
       settled = true;
+      completedNormally = true;
       callbacks.onDone?.();
       resolveDone();
     };
@@ -331,27 +436,32 @@ export function createTauriPlatformBridge(
       if (settled) {
         return;
       }
-      switch (payload.event) {
-        case "meta":
-          callbacks.onMeta?.({
-            status: payload.data.status,
-            headers: payload.data.headers ?? {},
-          });
-          break;
-        case "chunk": {
-          const rawBytes = payload.data.bytes;
-          const bytes = rawBytes instanceof Uint8Array ? rawBytes : new Uint8Array(rawBytes);
-          if (bytes.byteLength > 0) {
-            callbacks.onChunk(bytes);
+      try {
+        switch (payload.event) {
+          case "meta":
+            callbacks.onMeta?.({
+              status: payload.data.status,
+              headers: payload.data.headers ?? {},
+            });
+            break;
+          case "chunk": {
+            const rawBytes = payload.data.bytes;
+            const bytes = rawBytes instanceof Uint8Array ? rawBytes : new Uint8Array(rawBytes);
+            if (bytes.byteLength > 0) {
+              callbacks.onChunk(bytes);
+            }
+            break;
           }
-          break;
+          case "done":
+            finishSuccess();
+            break;
+          case "error":
+            finishError(new Error(payload.data.message || "Native HTTP stream failed"));
+            break;
         }
-        case "done":
-          finishSuccess();
-          break;
-        case "error":
-          finishError(new Error(payload.data.message || "Native HTTP stream failed"));
-          break;
+      } catch (cbErr) {
+        void ipc.invoke("native_http_stream_abort", { requestId }).catch(() => {});
+        finishError(cbErr instanceof Error ? cbErr : new Error(String(cbErr)));
       }
     });
 
@@ -371,6 +481,12 @@ export function createTauriPlatformBridge(
         body: req.body ?? null,
         onEvent: channel,
       });
+      if (req.signal?.aborted || (settled && !completedNormally)) {
+        void ipc.invoke("native_http_stream_abort", { requestId }).catch(() => {});
+        if (!settled) {
+          finishError(createAbortError());
+        }
+      }
       await completion;
     } catch (err) {
       if (!settled) {
@@ -415,9 +531,7 @@ export function createTauriPlatformBridge(
       },
       async close(): Promise<void> {
         // Destroy closes cleanly without re-triggering onCloseRequested loops.
-        await ipc
-          .invoke("plugin:window|destroy")
-          .catch(() => ipc.invoke("plugin:window|close").catch(() => {}));
+        await destroyOrCloseWindow();
       },
       async isMaximized(): Promise<boolean> {
         try {
@@ -470,14 +584,15 @@ export function createTauriPlatformBridge(
       await ipc.invoke("native_signal_first_frame_ready").catch(() => {});
     },
     async openExternalUrl(url: string): Promise<void> {
-      if (!isSafeExternalUrl(url)) {
+      const safeHref = normalizeSafeExternalUrl(url);
+      if (!safeHref) {
         return;
       }
       try {
-        await ipc.invoke("plugin:opener|open_url", { url });
+        await ipc.invoke("plugin:opener|open_url", { url: safeHref });
       } catch {
         if (typeof window !== "undefined" && typeof window.open === "function") {
-          window.open(url, "_blank", "noopener,noreferrer");
+          window.open(safeHref, "_blank", "noopener,noreferrer");
         }
       }
     },

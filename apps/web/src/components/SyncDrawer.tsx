@@ -311,7 +311,7 @@ export function SyncSettingsContent({
                 className="settings-inline-link"
                 onClick={() => onOpenNativeConnect?.(apiBaseUrl)}
               >
-                切换账号
+                {authStatus.authenticated ? "切换账号" : "登录"}
               </button>
             </div>
 

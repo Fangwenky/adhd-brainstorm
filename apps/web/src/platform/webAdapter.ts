@@ -14,12 +14,15 @@ const ZERO_SAFE_AREA_INSETS: PlatformSafeAreaInsets = {
   ime: 0,
 };
 
-function isSafeExternalUrl(rawUrl: string): boolean {
+function normalizeSafeExternalUrl(rawUrl: string): string | null {
   try {
     const parsed = new URL(rawUrl);
-    return parsed.protocol === "https:" || parsed.protocol === "http:";
+    if (parsed.protocol === "https:" || parsed.protocol === "http:") {
+      return parsed.href;
+    }
+    return null;
   } catch {
-    return false;
+    return null;
   }
 }
 
@@ -126,11 +129,12 @@ export function createWebPlatformBridge(fetchImpl?: typeof fetch): PlatformBridg
     },
     async signalFirstFrameReady(): Promise<void> {},
     async openExternalUrl(url: string): Promise<void> {
-      if (!isSafeExternalUrl(url)) {
+      const safeHref = normalizeSafeExternalUrl(url);
+      if (!safeHref) {
         return;
       }
       if (typeof window !== "undefined" && typeof window.open === "function") {
-        window.open(url, "_blank", "noopener,noreferrer");
+        window.open(safeHref, "_blank", "noopener,noreferrer");
       }
     },
   };

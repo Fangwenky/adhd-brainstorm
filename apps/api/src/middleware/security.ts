@@ -52,7 +52,14 @@ function normalizeOriginValue(raw: string): string | null {
       return null;
     }
     if (parsed.protocol === "http:" || parsed.protocol === "https:") {
-      if (parsed.origin && parsed.origin !== "null") {
+      if (
+        parsed.origin &&
+        parsed.origin !== "null" &&
+        parsed.pathname === "/" &&
+        parsed.search === "" &&
+        parsed.hash === "" &&
+        trimmed === parsed.origin
+      ) {
         return parsed.origin;
       }
       return null;
@@ -63,7 +70,8 @@ function normalizeOriginValue(raw: string): string | null {
         parsed.port === "" &&
         (parsed.pathname === "" || parsed.pathname === "/") &&
         parsed.search === "" &&
-        parsed.hash === ""
+        parsed.hash === "" &&
+        trimmed === "tauri://localhost"
       ) {
         return "tauri://localhost";
       }

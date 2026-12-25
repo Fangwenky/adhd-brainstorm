@@ -1,5 +1,7 @@
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use futures_util::StreamExt;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
@@ -10,6 +12,10 @@ use tokio::sync::oneshot;
 use url::Url;
 
 const MAX_REQUEST_ID_LEN: usize = 128;
+const CONNECT_TIMEOUT_SECS: u64 = 30;
+const STREAM_IDLE_TIMEOUT_SECS: u64 = 120;
+
+type ActiveStreamMap = HashMap<String, (u64, oneshot::Sender<()>)>;
 
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase", tag = "event", content = "data")]
@@ -29,7 +35,8 @@ pub enum HttpStreamEvent {
 
 pub struct HttpStreamState {
     client: reqwest::Client,
-    active: Arc<Mutex<HashMap<String, oneshot::Sender<()>>>>,
+    active: Arc<Mutex<ActiveStreamMap>>,
+    next_gen: AtomicU64,
 }
 
 impl Default for HttpStreamState {
@@ -41,25 +48,29 @@ impl Default for HttpStreamState {
 impl HttpStreamState {
     pub fn new() -> Self {
         let client = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(CONNECT_TIMEOUT_SECS))
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
         Self {
             client,
             active: Arc::new(Mutex::new(HashMap::new())),
+            next_gen: AtomicU64::new(1),
         }
     }
 
-    pub fn register(&self, request_id: String, cancel_tx: oneshot::Sender<()>) {
+    pub fn register(&self, request_id: String, cancel_tx: oneshot::Sender<()>) -> u64 {
+        let generation = self.next_gen.fetch_add(1, Ordering::Relaxed);
         if let Ok(mut guard) = self.active.lock() {
-            if let Some(previous) = guard.insert(request_id, cancel_tx) {
+            if let Some((_, previous)) = guard.insert(request_id, (generation, cancel_tx)) {
                 let _ = previous.send(());
             }
         }
+        generation
     }
 
     pub fn abort(&self, request_id: &str) -> bool {
         if let Ok(mut guard) = self.active.lock() {
-            if let Some(tx) = guard.remove(request_id) {
+            if let Some((_, tx)) = guard.remove(request_id) {
                 let _ = tx.send(());
                 return true;
             }
@@ -67,9 +78,14 @@ impl HttpStreamState {
         false
     }
 
-    pub fn remove(&self, request_id: &str) -> bool {
+    pub fn remove_if_gen(&self, request_id: &str, expected_gen: u64) -> bool {
         if let Ok(mut guard) = self.active.lock() {
-            return guard.remove(request_id).is_some();
+            if let Some((current_gen, _)) = guard.get(request_id) {
+                if *current_gen == expected_gen {
+                    guard.remove(request_id);
+                    return true;
+                }
+            }
         }
         false
     }
@@ -150,14 +166,19 @@ pub fn validate_and_build_headers(
 }
 
 struct ActiveStreamGuard {
-    active: Arc<Mutex<HashMap<String, oneshot::Sender<()>>>>,
+    active: Arc<Mutex<ActiveStreamMap>>,
     request_id: String,
+    generation: u64,
 }
 
 impl Drop for ActiveStreamGuard {
     fn drop(&mut self) {
         if let Ok(mut guard) = self.active.lock() {
-            guard.remove(&self.request_id);
+            if let Some((current_gen, _)) = guard.get(&self.request_id) {
+                if *current_gen == self.generation {
+                    guard.remove(&self.request_id);
+                }
+            }
         }
     }
 }
@@ -178,7 +199,7 @@ pub async fn native_http_stream_start(
     let header_map = validate_and_build_headers(&headers)?;
 
     let (cancel_tx, mut cancel_rx) = oneshot::channel::<()>();
-    state.register(request_id.clone(), cancel_tx);
+    let generation = state.register(request_id.clone(), cancel_tx);
 
     let client = state.client.clone();
     let active = Arc::clone(&state.active);
@@ -187,6 +208,7 @@ pub async fn native_http_stream_start(
         let _guard = ActiveStreamGuard {
             active,
             request_id,
+            generation,
         };
 
         let mut req_builder = client.request(http_method, parsed_url).headers(header_map);
@@ -219,12 +241,18 @@ pub async fn native_http_stream_start(
                 resp_headers.insert(name.as_str().to_ascii_lowercase(), val_str.to_string());
             }
         }
-        let _ = on_event.send(HttpStreamEvent::Meta {
-            status,
-            headers: resp_headers,
-        });
+        if on_event
+            .send(HttpStreamEvent::Meta {
+                status,
+                headers: resp_headers,
+            })
+            .is_err()
+        {
+            return;
+        }
 
         let mut stream = response.bytes_stream();
+        let idle_timeout = Duration::from_secs(STREAM_IDLE_TIMEOUT_SECS);
         loop {
             tokio::select! {
                 _ = &mut cancel_rx => {
@@ -233,20 +261,26 @@ pub async fn native_http_stream_start(
                     });
                     return;
                 }
-                next_item = stream.next() => match next_item {
-                    Some(Ok(chunk)) => {
+                timed = tokio::time::timeout(idle_timeout, stream.next()) => match timed {
+                    Ok(Some(Ok(chunk))) => {
                         if !chunk.is_empty() && on_event.send(HttpStreamEvent::Chunk { bytes: chunk.to_vec() }).is_err() {
                             return;
                         }
                     }
-                    Some(Err(err)) => {
+                    Ok(Some(Err(err))) => {
                         let _ = on_event.send(HttpStreamEvent::Error {
                             message: err.to_string(),
                         });
                         return;
                     }
-                    None => {
+                    Ok(None) => {
                         let _ = on_event.send(HttpStreamEvent::Done);
+                        return;
+                    }
+                    Err(_) => {
+                        let _ = on_event.send(HttpStreamEvent::Error {
+                            message: format!("Stream idle timeout after {STREAM_IDLE_TIMEOUT_SECS}s"),
+                        });
                         return;
                     }
                 }
@@ -319,7 +353,8 @@ mod tests {
         assert_eq!(state.active_count(), 0);
 
         let (tx, rx) = oneshot::channel::<()>();
-        state.register("req-1".to_string(), tx);
+        let gen1 = state.register("req-1".to_string(), tx);
+        assert!(gen1 >= 1);
         assert_eq!(state.active_count(), 1);
 
         assert!(state.abort("req-1"));
@@ -329,16 +364,60 @@ mod tests {
         // Second abort is a clean no-op
         assert!(!state.abort("req-1"));
 
-        // ActiveStreamGuard removes entry automatically on drop
+        // ActiveStreamGuard removes entry automatically on drop when generation matches
         let (tx2, _rx2) = oneshot::channel::<()>();
-        state.register("req-2".to_string(), tx2);
+        let gen2 = state.register("req-2".to_string(), tx2);
         assert_eq!(state.active_count(), 1);
         {
             let _guard = ActiveStreamGuard {
                 active: Arc::clone(&state.active),
                 request_id: "req-2".to_string(),
+                generation: gen2,
             };
         }
         assert_eq!(state.active_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn generation_guarded_cleanup_never_removes_reused_request_id() {
+        let state = HttpStreamState::new();
+
+        let (tx_old, rx_old) = oneshot::channel::<()>();
+        let gen_old = state.register("req-shared".to_string(), tx_old);
+        assert_eq!(state.active_count(), 1);
+
+        // Re-registering the same request_id cancels the old stream and installs a newer generation
+        let (tx_new, rx_new) = oneshot::channel::<()>();
+        let gen_new = state.register("req-shared".to_string(), tx_new);
+        assert!(gen_new > gen_old);
+        assert!(rx_old.await.is_ok());
+        assert_eq!(state.active_count(), 1);
+
+        // Stale cleanup for the older generation MUST NOT remove the newer stream's entry
+        assert!(!state.remove_if_gen("req-shared", gen_old));
+        {
+            let _stale_guard = ActiveStreamGuard {
+                active: Arc::clone(&state.active),
+                request_id: "req-shared".to_string(),
+                generation: gen_old,
+            };
+        }
+        assert_eq!(state.active_count(), 1);
+
+        // Newer stream remains abortable and cleanly removed afterwards
+        assert!(state.abort("req-shared"));
+        assert!(rx_new.await.is_ok());
+        assert_eq!(state.active_count(), 0);
+    }
+
+    #[test]
+    fn validates_request_ids_and_timeout_constants() {
+        assert!(validate_request_id("req-abc-123").is_ok());
+        assert!(validate_request_id("").is_err());
+        assert!(validate_request_id("   ").is_err());
+        assert!(validate_request_id(&"a".repeat(MAX_REQUEST_ID_LEN + 1)).is_err());
+        assert!(validate_request_id("req\nnewline").is_err());
+        assert_eq!(CONNECT_TIMEOUT_SECS, 30);
+        assert_eq!(STREAM_IDLE_TIMEOUT_SECS, 120);
     }
 }

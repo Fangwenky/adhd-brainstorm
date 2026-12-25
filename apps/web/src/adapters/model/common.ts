@@ -19,6 +19,9 @@ export const LOCAL_MODEL_UNREACHABLE_ERROR_MESSAGE =
 
 export const PROXY_UNREACHABLE_ERROR_MESSAGE = "云端代理连接失败，请检查网络或代理地址配置";
 
+export const NATIVE_PROXY_UNCONNECTED_ERROR_MESSAGE =
+  "未连接云端服务，无法使用 Worker 代理（请先连接云端或关闭「经由我的 Worker 代理」使用原生直连）";
+
 function stripTrailingDotsAndBrackets(hostname: string): string {
   let clean = hostname.trim().toLowerCase();
   if (clean.startsWith("[") && clean.endsWith("]")) {
@@ -373,6 +376,15 @@ function buildDirectFetchFailureChunk(
     };
   }
 
+  if (isNativeRuntime() && !explicitCors) {
+    return {
+      type: "error",
+      code: "NETWORK_ERROR",
+      message: sanitized || "原生网络请求失败，请检查网络或服务地址",
+      retryable: true,
+    };
+  }
+
   return {
     type: "error",
     code: explicitCors ? "CORS_BLOCKED" : "NETWORK_ERROR",
@@ -446,6 +458,9 @@ export function resolveProxyUrl(
   }
   if (typeof runtime.proxyUrl === "string" && runtime.proxyUrl.trim().length > 0) {
     return runtime.proxyUrl.trim();
+  }
+  if (isNativeRuntime()) {
+    return null;
   }
   return DEFAULT_WORKER_PROXY_PATH;
 }
@@ -566,6 +581,30 @@ function normalizeHeadersRecord(headers?: HeadersInit): Record<string, string> {
   return out;
 }
 
+function buildSafeResponseHeaders(
+  rawHeaders: Readonly<Record<string, string>> | undefined,
+): Headers {
+  const headers = new Headers();
+  if (!rawHeaders) {
+    return headers;
+  }
+  for (const [key, value] of Object.entries(rawHeaders)) {
+    if (typeof key !== "string" || typeof value !== "string") {
+      continue;
+    }
+    try {
+      headers.append(key, value);
+    } catch {
+      // Ignore invalid/malformed header names or values from upstream responses.
+    }
+  }
+  return headers;
+}
+
+function isNullBodyHttpStatus(status: number): boolean {
+  return status === 101 || status === 204 || status === 205 || status === 304;
+}
+
 /**
  * Adapts `PlatformBridge.streamHttp` (Rust `reqwest` + Tauri `Channel`) into a standard streaming
  * Web `Response` (`ReadableStream<Uint8Array>`) so native BYOK model calls bypass WebView CORS
@@ -623,6 +662,30 @@ export function executeNativeStreamHttpAsResponse(
       externalSignal?.removeEventListener("abort", forwardAbort);
     };
 
+    const closeStreamSafely = () => {
+      if (streamClosed) {
+        return;
+      }
+      streamClosed = true;
+      try {
+        streamController?.close();
+      } catch {
+        // Already closed
+      }
+    };
+
+    const errorStreamSafely = (error: Error) => {
+      if (streamClosed) {
+        return;
+      }
+      streamClosed = true;
+      try {
+        streamController?.error(error);
+      } catch {
+        // Already errored
+      }
+    };
+
     const method = (init.method ?? "POST").toUpperCase();
     const headers = normalizeHeadersRecord(init.headers);
     const body = typeof init.body === "string" ? init.body : undefined;
@@ -639,14 +702,29 @@ export function executeNativeStreamHttpAsResponse(
         {
           onMeta(meta) {
             if (responseResolved) return;
-            responseResolved = true;
             const status = meta.status >= 200 && meta.status <= 599 ? meta.status : 500;
-            resolveResponse(
-              new Response(stream, {
+            const nullBody = isNullBodyHttpStatus(status);
+            const safeHeaders = buildSafeResponseHeaders(meta.headers);
+            let response: Response;
+            try {
+              response = new Response(nullBody ? null : stream, {
                 status,
-                headers: new Headers(meta.headers),
-              }),
-            );
+                headers: safeHeaders,
+              });
+            } catch (err) {
+              cleanupExternalAbort();
+              const error = err instanceof Error ? err : new Error(String(err));
+              errorStreamSafely(error);
+              internalAbort.abort();
+              responseResolved = true;
+              rejectResponse(error);
+              return;
+            }
+            if (nullBody) {
+              closeStreamSafely();
+            }
+            responseResolved = true;
+            resolveResponse(response);
           },
           onChunk(chunk) {
             if (streamClosed) return;
@@ -663,33 +741,29 @@ export function executeNativeStreamHttpAsResponse(
           onDone() {
             cleanupExternalAbort();
             if (!responseResolved) {
-              responseResolved = true;
-              resolveResponse(new Response(stream, { status: 200 }));
-            }
-            if (!streamClosed) {
-              streamClosed = true;
               try {
-                streamController?.close();
-              } catch {
-                // Already closed
+                const response = new Response(stream, { status: 200 });
+                responseResolved = true;
+                resolveResponse(response);
+              } catch (err) {
+                const error = err instanceof Error ? err : new Error(String(err));
+                errorStreamSafely(error);
+                responseResolved = true;
+                rejectResponse(error);
+                return;
               }
             }
+            closeStreamSafely();
           },
           onError(error) {
             cleanupExternalAbort();
             if (!responseResolved) {
               responseResolved = true;
+              errorStreamSafely(error);
               rejectResponse(error);
               return;
             }
-            if (!streamClosed) {
-              streamClosed = true;
-              try {
-                streamController?.error(error);
-              } catch {
-                // Already errored
-              }
-            }
+            errorStreamSafely(error);
           },
         },
       )
@@ -698,14 +772,10 @@ export function executeNativeStreamHttpAsResponse(
         const error = err instanceof Error ? err : new Error(String(err));
         if (!responseResolved) {
           responseResolved = true;
+          errorStreamSafely(error);
           rejectResponse(error);
-        } else if (!streamClosed) {
-          streamClosed = true;
-          try {
-            streamController?.error(error);
-          } catch {
-            // Already errored
-          }
+        } else {
+          errorStreamSafely(error);
         }
       });
   });
@@ -730,7 +800,20 @@ export async function executeStreamingFetch(
     };
   }
 
+  const wantsProxy = runtime.profile.config.useProxy === true;
   const proxyUrl = resolveProxyUrl(runtime);
+  if (wantsProxy && proxyUrl === null) {
+    return {
+      ok: false,
+      usedProxy: true,
+      errorChunk: {
+        type: "error",
+        code: "NETWORK_ERROR",
+        message: NATIVE_PROXY_UNCONNECTED_ERROR_MESSAGE,
+        retryable: false,
+      },
+    };
+  }
   const useNativeDirectStream =
     proxyUrl === null && runtime.fetchImpl === undefined && isNativeRuntime();
 
@@ -783,6 +866,24 @@ export async function executeStreamingFetch(
       };
     }
 
+    // Native direct streaming (Rust reqwest) has no browser CORS restriction:
+    // NEVER violate `useProxy: false` by falling back to Worker proxy, and surface
+    // the real network/TLS error instead of misleading browser CORS guidance.
+    if (useNativeDirectStream) {
+      const rawMessage = err instanceof Error ? err.message : String(err);
+      const sanitized = sanitizeErrorMessage(rawMessage, secretsToRedact);
+      return {
+        ok: false,
+        usedProxy: false,
+        errorChunk: {
+          type: "error",
+          code: "NETWORK_ERROR",
+          message: sanitized || "原生网络请求失败，请检查网络或服务地址",
+          retryable: true,
+        },
+      };
+    }
+
     // Direct browser fetch failed with a non-abort network/CORS error.
     // If targetUrl is a remote public https:// endpoint and fallbackProxyUrl is available
     // while online, transparently retry ONCE via Worker `/api/proxy/stream`.
@@ -793,6 +894,7 @@ export async function executeStreamingFetch(
         : null;
     const isOnline = typeof navigator === "undefined" || navigator.onLine !== false;
     const canFallbackToProxy =
+      !isNativeRuntime() &&
       fallbackProxyUrl !== null &&
       isRemoteHttpsProxyEligible(targetUrl) &&
       isOnline &&

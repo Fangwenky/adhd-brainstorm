@@ -9660,7 +9660,7 @@ html[data-kb-open="true"] .unified-panel.is-mobile-sheet .brainstorm-chat__compo
 .native-connect {
   position: fixed;
   inset: 0;
-  z-index: var(--dialog-z);
+  z-index: calc(var(--dialog-z) + 2);
   display: flex;
   flex-direction: column;
   align-items: center;
@@ -9687,6 +9687,7 @@ html[data-kb-open="true"] .unified-panel.is-mobile-sheet .brainstorm-chat__compo
   align-items: center;
   justify-content: center;
   gap: 20px;
+  pointer-events: none;
 }
 
 .native-connect__brand {
@@ -9721,6 +9722,7 @@ html[data-kb-open="true"] .unified-panel.is-mobile-sheet .brainstorm-chat__compo
   border: 1px solid var(--line-3);
   box-shadow: var(--shadow-panel);
   color: var(--ink-1);
+  pointer-events: auto;
 }
 
 .native-connect__probe {
@@ -9798,6 +9800,53 @@ html[data-kb-open="true"] .unified-panel.is-mobile-sheet .brainstorm-chat__compo
   font: 400 11px / 16px var(--font-mono);
   color: var(--ink-4);
   text-align: center;
+}
+
+@media (max-width: 767px) {
+  .native-connect {
+    top: var(--vv-top, 0px);
+    left: 0;
+    right: 0;
+    bottom: auto;
+    align-items: stretch;
+    justify-content: flex-start;
+    height: var(--vvh, 100dvh);
+    max-height: var(--vvh, 100dvh);
+    overflow-y: auto;
+    padding: calc(20px + var(--sat)) 24px calc(20px + var(--sab));
+    touch-action: pan-y;
+    overscroll-behavior: contain;
+    box-sizing: border-box;
+  }
+
+  html[data-kb-open="true"] .native-connect {
+    padding-bottom: 20px;
+  }
+
+  .native-connect.native-connect--dialog {
+    background: var(--surface-canvas);
+  }
+
+  .native-connect.native-connect--dialog .auth-gate__backdrop {
+    display: none;
+  }
+
+  .native-connect__shell {
+    min-height: auto;
+    justify-content: flex-start;
+    margin-block: auto;
+    gap: 16px;
+  }
+
+  .native-connect__card {
+    width: 100%;
+    max-width: 100%;
+    border: none;
+    border-radius: 0;
+    box-shadow: none;
+    background: transparent;
+    padding: 8px 0;
+  }
 }
 
 .native-modal-scrim {

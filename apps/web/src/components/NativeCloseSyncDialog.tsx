@@ -4,6 +4,7 @@ export interface NativeCloseSyncDialogProps {
   readonly open: boolean;
   readonly pendingCount: number;
   readonly initialPendingCount: number;
+  readonly statusText?: string | null;
   readonly onCloseImmediately: () => void;
   readonly onWaitForSync: () => void;
 }
@@ -12,6 +13,7 @@ export function NativeCloseSyncDialog({
   open,
   pendingCount,
   initialPendingCount,
+  statusText = null,
   onCloseImmediately,
   onWaitForSync,
 }: NativeCloseSyncDialogProps) {
@@ -46,6 +48,11 @@ export function NativeCloseSyncDialog({
         <p className="native-modal-card__desc">
           完成后会自动关闭窗口。改动已经保存在这台设备上，现在关闭也不会丢失，下次打开会继续同步。
         </p>
+        {statusText ? (
+          <p className="native-modal-card__desc" role="status" data-close-sync-status="true">
+            {statusText}
+          </p>
+        ) : null}
         <div className="native-modal-card__actions">
           <button
             type="button"

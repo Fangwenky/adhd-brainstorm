@@ -426,6 +426,26 @@ function resolveDefaultProfileId(
   return firstReady?.id ?? null;
 }
 
+type MergeableSyncEntity = "workspaces" | "nodes" | "edges" | "workspace_links" | "chat_messages";
+
+async function enqueueActiveEntitiesForMerge<E extends MergeableSyncEntity>(
+  storage: StorageAdapter,
+  entity: E,
+  existingOutboxKeys: ReadonlySet<string>,
+): Promise<void> {
+  const records = await storage.listEntities(entity);
+  for (const rec of records) {
+    if (rec.deleted_at !== null) {
+      continue;
+    }
+    if (existingOutboxKeys.has(`${entity}:${rec.id}`)) {
+      continue;
+    }
+    // Preserve true entity timestamp (+1ms monotonic bump) for fair LWW merge and reset seq for new server.
+    await storage.putEntity(entity, { ...rec, seq: 0 }, { now: rec.updated_at });
+  }
+}
+
 export function useCloudAndModelRuntime({
   storage,
   fetchImpl,
@@ -797,6 +817,7 @@ export function useCloudAndModelRuntime({
       epoch: number,
       options?: {
         readonly clearSharedStorage?: boolean;
+        readonly resetSyncCursor?: boolean;
       },
     ): Promise<void> => {
       const prevCleanup = pendingCleanupRef.current;
@@ -805,6 +826,16 @@ export function useCloudAndModelRuntime({
           await prevCleanup.catch(() => {});
         }
         await clearCachedCloudSecretsAndVaultKey(epoch, options);
+        if (options?.resetSyncCursor && authEpochRef.current === epoch) {
+          await storage
+            .updateSyncMeta({
+              cursor: 0,
+              lastSyncAt: null,
+              lastPushAt: null,
+              lastPullAt: null,
+            })
+            .catch(() => {});
+        }
       })();
       pendingCleanupRef.current = cleanup;
       void cleanup.finally(() => {
@@ -814,7 +845,7 @@ export function useCloudAndModelRuntime({
       });
       return cleanup;
     },
-    [clearCachedCloudSecretsAndVaultKey],
+    [clearCachedCloudSecretsAndVaultKey, storage],
   );
 
   const reconcileUserSettingsFromStorage = useCallback(
@@ -975,7 +1006,8 @@ export function useCloudAndModelRuntime({
         readonly stopEngine?: boolean;
       }): void => {
         const prev = authStatusRef.current;
-        const shouldClearShared = options?.clearSharedStorage ?? !crossOrigin;
+        const shouldClearShared =
+          options?.clearSharedStorage ?? (!crossOrigin || isNativeRuntime());
         const alreadyRevoked =
           !prev.authenticated && prev.vaultSalt === null && masterKeyRef.current === null;
         if (alreadyRevoked && !shouldClearShared) {
@@ -1074,7 +1106,10 @@ export function useCloudAndModelRuntime({
         setSyncSnapshot(event.snapshot);
         setPendingOutboxCount(event.snapshot.pendingOutboxCount);
         if (event.type === "state_changed" && event.nextState === "auth_required") {
-          handleAuthRevoked({ clearSharedStorage: !crossOrigin, stopEngine: crossOrigin });
+          handleAuthRevoked({
+            clearSharedStorage: !crossOrigin || isNativeRuntime(),
+            stopEngine: crossOrigin,
+          });
         }
         if (
           (event.type === "pull_completed" && event.appliedCount > 0) ||
@@ -1311,7 +1346,7 @@ export function useCloudAndModelRuntime({
             clearCrossOriginAuthToken(normalizedUrl);
           }
           await scheduleCachedCloudSecretsCleanup(probeEpoch, {
-            clearSharedStorage: !crossOrigin,
+            clearSharedStorage: !crossOrigin || isNativeRuntime(),
           });
         } else {
           masterKeyRef.current = null;
@@ -1906,32 +1941,60 @@ export function useCloudAndModelRuntime({
       if (!isCurrentAuthContext(pending.epoch, pending.baseUrl)) {
         return;
       }
-      if (strategy === "cloud_only") {
-        await streamCoordinatorRef.current?.abortAllAndWait();
-        if (onBeforeClearLocalDataRef.current) {
-          await onBeforeClearLocalDataRef.current();
-        } else if (onFlushPendingPersistenceRef.current) {
-          await onFlushPendingPersistenceRef.current().catch(() => {});
+      try {
+        if (strategy === "merge") {
+          if (onFlushPendingPersistenceRef.current) {
+            await onFlushPendingPersistenceRef.current().catch(() => {});
+          }
+          await storage.updateSyncMeta({
+            cursor: 0,
+            lastSyncAt: null,
+            lastPushAt: null,
+            lastPullAt: null,
+          });
+          const existingOutbox = await storage.listOutbox();
+          const existingKeys = new Set<string>(existingOutbox.map((entry) => entry.key));
+          await enqueueActiveEntitiesForMerge(storage, "workspaces", existingKeys);
+          await enqueueActiveEntitiesForMerge(storage, "nodes", existingKeys);
+          await enqueueActiveEntitiesForMerge(storage, "edges", existingKeys);
+          await enqueueActiveEntitiesForMerge(storage, "workspace_links", existingKeys);
+          await enqueueActiveEntitiesForMerge(storage, "chat_messages", existingKeys);
+          await refreshProfilesAndOutbox();
+        } else {
+          await streamCoordinatorRef.current?.abortAllAndWait();
+          try {
+            if (onBeforeClearLocalDataRef.current) {
+              await onBeforeClearLocalDataRef.current();
+            } else if (onFlushPendingPersistenceRef.current) {
+              await onFlushPendingPersistenceRef.current().catch(() => {});
+            }
+            await storage.clearAllLocalData();
+            if (pending.derivedKey && pending.nextStatus.vaultSalt) {
+              await masterKeyStore.saveMasterKey(pending.derivedKey, pending.nextStatus.vaultSalt);
+              masterKeyRef.current = pending.derivedKey;
+              setMasterKeyReady(true);
+            }
+            await refreshProfilesAndOutbox();
+          } finally {
+            if (onLocalDataClearedRef.current) {
+              await onLocalDataClearedRef.current();
+            }
+          }
         }
-        await storage.clearAllLocalData();
-        if (pending.derivedKey && pending.nextStatus.vaultSalt) {
-          await masterKeyStore.saveMasterKey(pending.derivedKey, pending.nextStatus.vaultSalt);
-          masterKeyRef.current = pending.derivedKey;
-          setMasterKeyReady(true);
+        await runPostAuthSyncSteps(
+          pending.password,
+          pending.nextStatus,
+          pending.baseUrl,
+          pending.epoch,
+          pending.broadcastVaultRotation,
+          pending.derivedKey,
+        );
+      } catch (err) {
+        if (isCurrentAuthContext(pending.epoch, pending.baseUrl)) {
+          deferredSyncRef.current = pending;
         }
-        await refreshProfilesAndOutbox();
-        if (onLocalDataClearedRef.current) {
-          await onLocalDataClearedRef.current();
-        }
+        throw err;
       }
-      await runPostAuthSyncSteps(
-        pending.password,
-        pending.nextStatus,
-        pending.baseUrl,
-        pending.epoch,
-        pending.broadcastVaultRotation,
-        pending.derivedKey,
-      );
     },
     [isCurrentAuthContext, masterKeyStore, refreshProfilesAndOutbox, runPostAuthSyncSteps, storage],
   );
@@ -1942,74 +2005,110 @@ export function useCloudAndModelRuntime({
       username?: string,
       options?: { readonly baseUrl?: string; readonly deferSync?: boolean },
     ): Promise<AuthActionResult> => {
-      authEpochRef.current += 1;
-      const epoch = authEpochRef.current;
-      probeControllerRef.current?.abort();
-      probeControllerRef.current = null;
-      let currentBaseUrl = apiBaseUrlRef.current;
+      const previousBaseUrl = apiBaseUrlRef.current;
+      let targetBaseUrl = previousBaseUrl;
       if (options?.baseUrl !== undefined) {
         const normalized = normalizeServerUrlInput(options.baseUrl);
         if (!normalized.ok) {
           return { ok: false, error: normalized.error };
         }
-        currentBaseUrl = normalized.value;
-        if (currentBaseUrl !== apiBaseUrlRef.current) {
-          stopSyncEngine();
-          apiBaseUrlRef.current = currentBaseUrl;
-          skipNextAutoProbeForBaseUrlRef.current = currentBaseUrl;
-          setApiBaseUrlState(currentBaseUrl);
-        }
+        targetBaseUrl = normalized.value;
       }
+      const isSwitchingServer = targetBaseUrl !== previousBaseUrl;
+      const preEpoch = authEpochRef.current;
       const previousSalt = authStatusRef.current.vaultSalt;
 
       if (pendingCleanupRef.current) {
         await pendingCleanupRef.current;
-        if (!isCurrentAuthContext(epoch, currentBaseUrl)) {
+        if (
+          !isMountedRef.current ||
+          authEpochRef.current !== preEpoch ||
+          apiBaseUrlRef.current !== previousBaseUrl
+        ) {
           return { ok: false, error: "操作已被更新的认证状态取消" };
         }
       }
 
       const res = await setupOwnerPassword(
         password,
-        currentBaseUrl,
+        targetBaseUrl,
         fetchImpl,
         username !== undefined ? { username } : undefined,
       );
-      if (!isCurrentAuthContext(epoch, currentBaseUrl)) {
+      if (
+        !isMountedRef.current ||
+        authEpochRef.current !== preEpoch ||
+        apiBaseUrlRef.current !== previousBaseUrl
+      ) {
         return res;
       }
-      if (res.ok) {
-        if (isNativeRuntime() && currentBaseUrl.length > 0) {
-          const saved = setPersistedApiBaseUrl(currentBaseUrl);
-          if (saved.ok) {
-            setRecentServerUrls(saved.config.recentServerUrls);
-            setNativeOfflineMode(false);
-          }
-        }
-        const resolvedExpiry = res.expiresAt ?? Date.now() + THIRTY_DAYS_MS;
-        writeStoredSessionExpiresAt(resolvedExpiry);
-        setSessionExpiresAt(resolvedExpiry);
-        const nextStatus: CloudAuthStatus = {
-          reachable: true,
-          initialized: true,
-          authenticated: true,
-          hasEnvPassword: false,
-          hasUsername: res.hasUsername ?? Boolean(username && username.trim().length > 0),
-          username: res.username ?? (username?.trim() || null),
-          vaultSalt: res.vaultSalt ?? null,
-        };
-        await finalizePostAuthVaultAndSync(
-          password,
-          nextStatus,
-          currentBaseUrl,
-          epoch,
-          Boolean(nextStatus.vaultSalt && nextStatus.vaultSalt !== previousSalt),
-          options?.deferSync ? { deferSync: true } : undefined,
-        );
+      if (!res.ok) {
+        return res;
       }
+
+      authEpochRef.current += 1;
+      const epoch = authEpochRef.current;
+      probeControllerRef.current?.abort();
+      probeControllerRef.current = null;
+
+      if (isSwitchingServer) {
+        stopSyncEngine();
+        if (previousBaseUrl) {
+          clearCrossOriginAuthToken(previousBaseUrl);
+        }
+        await clearCachedCloudSecretsAndVaultKey(epoch);
+        if (!isMountedRef.current || authEpochRef.current !== epoch) {
+          return res;
+        }
+        await storage
+          .updateSyncMeta({
+            cursor: 0,
+            lastSyncAt: null,
+            lastPushAt: null,
+            lastPullAt: null,
+          })
+          .catch(() => {});
+        apiBaseUrlRef.current = targetBaseUrl;
+        skipNextAutoProbeForBaseUrlRef.current = targetBaseUrl;
+        setApiBaseUrlState(targetBaseUrl);
+      }
+
+      if (isNativeRuntime() && targetBaseUrl.length > 0) {
+        const saved = setPersistedApiBaseUrl(targetBaseUrl);
+        if (saved.ok) {
+          setRecentServerUrls(saved.config.recentServerUrls);
+          setNativeOfflineMode(false);
+        }
+      }
+      const resolvedExpiry = res.expiresAt ?? Date.now() + THIRTY_DAYS_MS;
+      writeStoredSessionExpiresAt(resolvedExpiry);
+      setSessionExpiresAt(resolvedExpiry);
+      const nextStatus: CloudAuthStatus = {
+        reachable: true,
+        initialized: true,
+        authenticated: true,
+        hasEnvPassword: false,
+        hasUsername: res.hasUsername ?? Boolean(username && username.trim().length > 0),
+        username: res.username ?? (username?.trim() || null),
+        vaultSalt: res.vaultSalt ?? null,
+      };
+      await finalizePostAuthVaultAndSync(
+        password,
+        nextStatus,
+        targetBaseUrl,
+        epoch,
+        Boolean(nextStatus.vaultSalt && nextStatus.vaultSalt !== previousSalt),
+        options?.deferSync ? { deferSync: true } : undefined,
+      );
       return res;
     },
-    [fetchImpl, finalizePostAuthVaultAndSync, isCurrentAuthContext, stopSyncEngine],
+    [
+      clearCachedCloudSecretsAndVaultKey,
+      fetchImpl,
+      finalizePostAuthVaultAndSync,
+      stopSyncEngine,
+      storage,
+    ],
   );
 
   const handleLogin = useCallback(
@@ -2018,75 +2117,120 @@ export function useCloudAndModelRuntime({
       username?: string,
       options?: { readonly baseUrl?: string; readonly deferSync?: boolean },
     ): Promise<AuthActionResult> => {
-      authEpochRef.current += 1;
-      const epoch = authEpochRef.current;
-      probeControllerRef.current?.abort();
-      probeControllerRef.current = null;
-      let currentBaseUrl = apiBaseUrlRef.current;
+      const previousBaseUrl = apiBaseUrlRef.current;
+      let targetBaseUrl = previousBaseUrl;
       if (options?.baseUrl !== undefined) {
         const normalized = normalizeServerUrlInput(options.baseUrl);
         if (!normalized.ok) {
           return { ok: false, error: normalized.error };
         }
-        currentBaseUrl = normalized.value;
-        if (currentBaseUrl !== apiBaseUrlRef.current) {
-          stopSyncEngine();
-          apiBaseUrlRef.current = currentBaseUrl;
-          skipNextAutoProbeForBaseUrlRef.current = currentBaseUrl;
-          setApiBaseUrlState(currentBaseUrl);
-        }
+        targetBaseUrl = normalized.value;
       }
+      const isSwitchingServer = targetBaseUrl !== previousBaseUrl;
+      const preEpoch = authEpochRef.current;
       const previousSalt = authStatusRef.current.vaultSalt;
 
       if (pendingCleanupRef.current) {
         await pendingCleanupRef.current;
-        if (!isCurrentAuthContext(epoch, currentBaseUrl)) {
+        if (
+          !isMountedRef.current ||
+          authEpochRef.current !== preEpoch ||
+          apiBaseUrlRef.current !== previousBaseUrl
+        ) {
           return { ok: false, error: "操作已被更新的认证状态取消" };
         }
       }
 
       const res = await loginOwnerPassword(
         password,
-        currentBaseUrl,
+        targetBaseUrl,
         fetchImpl,
         username !== undefined ? { username } : undefined,
       );
-      if (!isCurrentAuthContext(epoch, currentBaseUrl)) {
+      if (
+        !isMountedRef.current ||
+        authEpochRef.current !== preEpoch ||
+        apiBaseUrlRef.current !== previousBaseUrl
+      ) {
         return res;
       }
-      if (res.ok) {
-        if (isNativeRuntime() && currentBaseUrl.length > 0) {
-          const saved = setPersistedApiBaseUrl(currentBaseUrl);
-          if (saved.ok) {
-            setRecentServerUrls(saved.config.recentServerUrls);
-            setNativeOfflineMode(false);
-          }
-        }
-        const resolvedExpiry = res.expiresAt ?? Date.now() + THIRTY_DAYS_MS;
-        writeStoredSessionExpiresAt(resolvedExpiry);
-        setSessionExpiresAt(resolvedExpiry);
-        const prev = authStatusRef.current;
-        const nextStatus: CloudAuthStatus = {
-          ...prev,
-          reachable: true,
-          initialized: true,
-          authenticated: true,
-          hasUsername: res.hasUsername ?? prev.hasUsername,
-          username: res.username !== undefined ? res.username : prev.username,
-          vaultSalt: res.vaultSalt !== undefined ? res.vaultSalt : prev.vaultSalt,
-        };
-        await finalizePostAuthVaultAndSync(
-          password,
-          nextStatus,
-          currentBaseUrl,
-          epoch,
-          Boolean(nextStatus.vaultSalt && nextStatus.vaultSalt !== previousSalt),
-          options?.deferSync ? { deferSync: true } : undefined,
-        );
+      if (!res.ok) {
+        return res;
       }
+
+      authEpochRef.current += 1;
+      const epoch = authEpochRef.current;
+      probeControllerRef.current?.abort();
+      probeControllerRef.current = null;
+
+      if (isSwitchingServer) {
+        stopSyncEngine();
+        if (previousBaseUrl) {
+          clearCrossOriginAuthToken(previousBaseUrl);
+        }
+        await clearCachedCloudSecretsAndVaultKey(epoch);
+        if (!isMountedRef.current || authEpochRef.current !== epoch) {
+          return res;
+        }
+        await storage
+          .updateSyncMeta({
+            cursor: 0,
+            lastSyncAt: null,
+            lastPushAt: null,
+            lastPullAt: null,
+          })
+          .catch(() => {});
+        apiBaseUrlRef.current = targetBaseUrl;
+        skipNextAutoProbeForBaseUrlRef.current = targetBaseUrl;
+        setApiBaseUrlState(targetBaseUrl);
+      }
+
+      if (isNativeRuntime() && targetBaseUrl.length > 0) {
+        const saved = setPersistedApiBaseUrl(targetBaseUrl);
+        if (saved.ok) {
+          setRecentServerUrls(saved.config.recentServerUrls);
+          setNativeOfflineMode(false);
+        }
+      }
+      const resolvedExpiry = res.expiresAt ?? Date.now() + THIRTY_DAYS_MS;
+      writeStoredSessionExpiresAt(resolvedExpiry);
+      setSessionExpiresAt(resolvedExpiry);
+      const prev = isSwitchingServer ? OFFLINE_AUTH_STATUS : authStatusRef.current;
+      const nextStatus: CloudAuthStatus = {
+        ...prev,
+        reachable: true,
+        initialized: true,
+        authenticated: true,
+        hasEnvPassword: isSwitchingServer ? false : prev.hasEnvPassword,
+        hasUsername:
+          res.hasUsername ??
+          (isSwitchingServer ? Boolean(username && username.trim().length > 0) : prev.hasUsername),
+        username:
+          res.username !== undefined
+            ? res.username
+            : isSwitchingServer
+              ? username?.trim() || null
+              : prev.username,
+        vaultSalt:
+          res.vaultSalt !== undefined ? res.vaultSalt : isSwitchingServer ? null : prev.vaultSalt,
+      };
+      await finalizePostAuthVaultAndSync(
+        password,
+        nextStatus,
+        targetBaseUrl,
+        epoch,
+        Boolean(nextStatus.vaultSalt && nextStatus.vaultSalt !== previousSalt),
+        options?.deferSync ? { deferSync: true } : undefined,
+      );
       return res;
     },
-    [fetchImpl, finalizePostAuthVaultAndSync, isCurrentAuthContext, stopSyncEngine],
+    [
+      clearCachedCloudSecretsAndVaultKey,
+      fetchImpl,
+      finalizePostAuthVaultAndSync,
+      stopSyncEngine,
+      storage,
+    ],
   );
 
   const handleSetUsername = useCallback(
@@ -2496,14 +2640,23 @@ export function useCloudAndModelRuntime({
         }
       }
       if (validated.value !== apiBaseUrlRef.current) {
+        const previousBaseUrl = apiBaseUrlRef.current;
         authEpochRef.current += 1;
         const epoch = authEpochRef.current;
         deferredSyncRef.current = null;
         probeControllerRef.current?.abort();
         probeControllerRef.current = null;
         stopSyncEngine();
+        if (previousBaseUrl) {
+          clearCrossOriginAuthToken(previousBaseUrl);
+        }
+        writeStoredSessionExpiresAt(null);
+        setSessionExpiresAt(null);
         commitAuthStatus(OFFLINE_AUTH_STATUS);
-        void scheduleCachedCloudSecretsCleanup(epoch);
+        void scheduleCachedCloudSecretsCleanup(epoch, {
+          clearSharedStorage: true,
+          resetSyncCursor: true,
+        });
         apiBaseUrlRef.current = validated.value;
         setApiBaseUrlState(validated.value);
       }
@@ -2519,7 +2672,14 @@ export function useCloudAndModelRuntime({
     const next = setNativeOfflineModeChosen(true);
     setNativeOfflineMode(next.offlineModeChosen);
     setRecentServerUrls(next.recentServerUrls);
-  }, []);
+    if (apiBaseUrlRef.current !== next.apiBaseUrl) {
+      stopSyncEngine();
+      apiBaseUrlRef.current = next.apiBaseUrl;
+      setApiBaseUrlState(next.apiBaseUrl);
+      commitAuthStatus(OFFLINE_AUTH_STATUS);
+      setAuthProbeSettled(true);
+    }
+  }, [commitAuthStatus, stopSyncEngine]);
 
   const removeRecentServer = useCallback((url: string) => {
     const next = removeRecentServerUrl(url);
@@ -2528,8 +2688,22 @@ export function useCloudAndModelRuntime({
 
   const handleUnbindServer = useCallback(
     async (options?: { readonly clearLocalData?: boolean }): Promise<void> => {
+      const previousBaseUrl = apiBaseUrlRef.current;
       deferredSyncRef.current = null;
       await handleLogout({ clearLocalData: options?.clearLocalData });
+      if (previousBaseUrl) {
+        clearCrossOriginAuthToken(previousBaseUrl);
+      }
+      if (!options?.clearLocalData) {
+        await storage
+          .updateSyncMeta({
+            cursor: 0,
+            lastSyncAt: null,
+            lastPushAt: null,
+            lastPullAt: null,
+          })
+          .catch(() => {});
+      }
       if (isNativeRuntime()) {
         const next = clearBoundServerConfig();
         setRecentServerUrls(next.recentServerUrls);
@@ -2540,7 +2714,7 @@ export function useCloudAndModelRuntime({
       commitAuthStatus(OFFLINE_AUTH_STATUS);
       setAuthProbeSettled(true);
     },
-    [commitAuthStatus, handleLogout],
+    [commitAuthStatus, handleLogout, storage],
   );
 
   const handleReprobe = useCallback(
@@ -2630,7 +2804,7 @@ export function useCloudAndModelRuntime({
         apiKey: effectiveKey,
         useProxy: input.useProxy,
         proxyUrl: resolvedProxyUrl,
-        fallbackProxyUrl: resolvedProxyUrl,
+        fallbackProxyUrl: isNativeRuntime() ? null : resolvedProxyUrl,
         authToken,
         fetchImpl,
         signal: input.signal,

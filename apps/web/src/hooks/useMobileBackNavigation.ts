@@ -4,6 +4,7 @@ export const BACK_NAV_GUARD_KEY = "__abGuard" as const;
 
 export interface BackNavLayerState {
   /** Tier 1: Top overlays */
+  readonly nativeConnectDialogOpen?: boolean;
   readonly chatMentionOpen?: boolean;
   readonly chatContextPopoverOpen?: boolean;
   readonly mobileActionSheetOpen?: boolean;
@@ -31,6 +32,7 @@ export interface BackNavLayerState {
 }
 
 export type BackNavAction =
+  | "close_native_connect_dialog"
   | "close_chat_mention"
   | "close_chat_context_popover"
   | "close_mobile_action_sheet"
@@ -53,6 +55,7 @@ export type BackNavAction =
   | "exit_workspace";
 
 export interface BackNavHandlers {
+  readonly onCloseNativeConnectDialog?: () => void;
   readonly onCloseChatMention?: () => void;
   readonly onCloseChatContextPopover?: () => void;
   readonly onCloseMobileActionSheet?: () => void;
@@ -94,6 +97,7 @@ export function isBackNavGuardState(state: unknown): boolean {
  */
 export function countActiveBackLayers(state: BackNavLayerState): number {
   let count = 0;
+  if (state.nativeConnectDialogOpen) count += 1;
   if (state.chatMentionOpen) count += 1;
   if (state.chatContextPopoverOpen) count += 1;
   if (state.mobileActionSheetOpen) count += 1;
@@ -127,6 +131,7 @@ export function countActiveBackLayers(state: BackNavLayerState): number {
  * 6. Atlas root (depth 0) -> returns `null` (let OS exit/background naturally)
  */
 export function resolveTopBackLayer(state: BackNavLayerState): BackNavAction | null {
+  if (state.nativeConnectDialogOpen) return "close_native_connect_dialog";
   if (state.mobileActionSheetOpen) return "close_mobile_action_sheet";
   if (state.settingsOpen) return "close_settings";
   if (state.searchOpen) return "close_search";
@@ -163,6 +168,8 @@ export function simulateCloseTopLayer(
   action: BackNavAction,
 ): BackNavLayerState {
   switch (action) {
+    case "close_native_connect_dialog":
+      return { ...state, nativeConnectDialogOpen: false };
     case "close_chat_mention":
       return { ...state, chatMentionOpen: false };
     case "close_chat_context_popover":
@@ -258,6 +265,9 @@ function pushGuardSentinel(): void {
 
 function dispatchBackAction(action: BackNavAction, handlers: BackNavHandlers): void {
   switch (action) {
+    case "close_native_connect_dialog":
+      handlers.onCloseNativeConnectDialog?.();
+      return;
     case "close_chat_mention":
       handlers.onCloseChatMention?.();
       return;

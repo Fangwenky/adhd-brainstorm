@@ -422,6 +422,23 @@ describe("single-owner auth, CORS allowlist & security headers", () => {
     expect(disallowedRequest.status).toBe(403);
     expect(disallowedRequest.headers.get("access-control-allow-origin")).toBeNull();
     expect(disallowedRequest.headers.get("vary")).toContain("Origin");
+
+    // [R2 P2-8] Reject http/https origins containing path, query, hash, or trailing slash
+    for (const malformedOrigin of [
+      "http://tauri.localhost/path",
+      "http://tauri.localhost/",
+      "http://tauri.localhost?foo=1",
+      "http://tauri.localhost#frag",
+      "tauri://localhost/extra",
+    ]) {
+      const malformedRes = await app.request(
+        "https://worker.example/api/auth/status",
+        { headers: { origin: malformedOrigin } },
+        env,
+      );
+      expect(malformedRes.status).toBe(403);
+      expect(malformedRes.headers.get("access-control-allow-origin")).toBeNull();
+    }
   });
 
   it("atomically increments failed login attempts under concurrency without dropping increments", async () => {
