@@ -71,6 +71,8 @@ describe("Windows native platform shell (Stage 1 Lane B)", () => {
     document.documentElement.removeAttribute("data-native-platform");
     document.documentElement.removeAttribute("data-windows-maximized");
     delete (window as unknown as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__;
+    delete (window as unknown as { __TAURI_EVENT_PLUGIN_INTERNALS__?: unknown })
+      .__TAURI_EVENT_PLUGIN_INTERNALS__;
   });
 
   it("mounts data-native-platform, 3 monochrome caption controls, and slim top drag strip, and cleans up completely", async () => {
@@ -375,5 +377,124 @@ describe("Windows native platform shell (Stage 1 Lane B)", () => {
         expect(part.trim().startsWith('html[data-native-platform="windows"]')).toBe(true);
       }
     }
+
+    // [P1-2] Drag strip z-index must stay strictly below .hud/.hud--banner (z-index: 15)
+    const dragBlockMatch = stripped.match(/\.native-win-drag-region\s*\{([^}]*)\}/);
+    expect(dragBlockMatch).not.toBeNull();
+    const zMatch = dragBlockMatch?.[1]?.match(/z-index\s*:\s*(\d+)/);
+    expect(zMatch).not.toBeNull();
+    const dragZIndex = Number(zMatch?.[1]);
+    expect(dragZIndex).toBeGreaterThan(0);
+    expect(dragZIndex).toBeLessThan(15);
+  });
+
+  it("[P1-1] unlistens Tauri maximized event even when plugin:event|listen resolves after cleanup (React StrictMode)", async () => {
+    const { bridge } = createMockWindowsBridge();
+    let resolveListen!: (eventId: number) => void;
+    const listenPromise = new Promise<number>((resolve) => {
+      resolveListen = resolve;
+    });
+    const unlistenCalls: Array<Record<string, unknown> | undefined> = [];
+    const unregisterListenerCalls: Array<{ event: string; eventId: number }> = [];
+    const unregisterCallbackCalls: number[] = [];
+
+    (window as unknown as { __TAURI_INTERNALS__: unknown }).__TAURI_INTERNALS__ = {
+      metadata: { currentWindow: { label: "main" } },
+      transformCallback: () => 7,
+      unregisterCallback: (id: number) => {
+        unregisterCallbackCalls.push(id);
+      },
+      invoke: async (cmd: string, args?: Record<string, unknown>) => {
+        if (cmd === "plugin:event|listen") {
+          return listenPromise;
+        }
+        if (cmd === "plugin:event|unlisten") {
+          unlistenCalls.push(args);
+          return undefined;
+        }
+        return undefined;
+      },
+    };
+    (
+      window as unknown as { __TAURI_EVENT_PLUGIN_INTERNALS__: unknown }
+    ).__TAURI_EVENT_PLUGIN_INTERNALS__ = {
+      unregisterListener: (event: string, eventId: number) => {
+        unregisterListenerCalls.push({ event, eventId });
+      },
+    };
+
+    const cleanup = initWindowsPlatform(bridge);
+    // Unmount synchronously BEFORE plugin:event|listen resolves (StrictMode double-mount pattern)
+    cleanup();
+    expect(unregisterCallbackCalls).toEqual([7]);
+    expect(unlistenCalls).toHaveLength(0);
+
+    // Late resolution of listen must still cleanly unlisten the Rust backend listener
+    resolveListen(42);
+    await vi.waitFor(() => {
+      expect(unlistenCalls).toEqual([{ event: WINDOWS_MAXIMIZED_EVENT, eventId: 42 }]);
+    });
+    expect(unregisterListenerCalls).toEqual([{ event: WINDOWS_MAXIMIZED_EVENT, eventId: 42 }]);
+    expect(unregisterCallbackCalls).toEqual([7]);
+  });
+
+  it("[P2-1] Ctrl+Y bridge skips open modals, supports code KeyY, and ignores key repeat", () => {
+    const { bridge } = createMockWindowsBridge();
+    activeCleanup = initWindowsPlatform(bridge);
+
+    const bridgedEvents: KeyboardEvent[] = [];
+    const listener = (e: KeyboardEvent) => {
+      if (e.ctrlKey && e.shiftKey && e.key.toLowerCase() === "z") {
+        bridgedEvents.push(e);
+      }
+    };
+    window.addEventListener("keydown", listener);
+
+    // Non-Latin layout emitting code="KeyY" still bridges
+    const codeKeyYEvent = new KeyboardEvent("keydown", {
+      key: "н",
+      code: "KeyY",
+      ctrlKey: true,
+      bubbles: true,
+      cancelable: true,
+    });
+    window.dispatchEvent(codeKeyYEvent);
+    expect(codeKeyYEvent.defaultPrevented).toBe(true);
+    expect(bridgedEvents).toHaveLength(1);
+
+    // Key repeat is ignored to prevent runaway redo bursts
+    const repeatEvent = new KeyboardEvent("keydown", {
+      key: "y",
+      code: "KeyY",
+      ctrlKey: true,
+      repeat: true,
+      bubbles: true,
+      cancelable: true,
+    });
+    window.dispatchEvent(repeatEvent);
+    expect(repeatEvent.defaultPrevented).toBe(false);
+    expect(bridgedEvents).toHaveLength(1);
+
+    // Open modals (.settings-modal, .native-connect, .auth-gate) exempt Ctrl+Y
+    for (const modalClass of ["settings-modal", "native-connect", "auth-gate"]) {
+      const modal = document.createElement("div");
+      modal.className = modalClass;
+      document.body.appendChild(modal);
+
+      const modalEvent = new KeyboardEvent("keydown", {
+        key: "y",
+        code: "KeyY",
+        ctrlKey: true,
+        bubbles: true,
+        cancelable: true,
+      });
+      window.dispatchEvent(modalEvent);
+      expect(modalEvent.defaultPrevented).toBe(false);
+      expect(bridgedEvents).toHaveLength(1);
+
+      modal.remove();
+    }
+
+    window.removeEventListener("keydown", listener);
   });
 });

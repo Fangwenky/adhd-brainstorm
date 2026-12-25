@@ -117,6 +117,12 @@ function isEditableElement(node: EventTarget | Element | null): boolean {
   );
 }
 
+function hasBlockingModalOpen(doc: Document): boolean {
+  return Boolean(
+    doc.querySelector(".settings-modal, .native-connect, .auth-gate, .native-modal-scrim"),
+  );
+}
+
 function isWebViewZoomShortcut(event: KeyboardEvent): boolean {
   if (!event.ctrlKey || event.metaKey || event.altKey) {
     return false;
@@ -174,7 +180,8 @@ function subscribeTauriMaximizedEvent(onMaximized: (maximized: boolean) => void)
 
   let disposed = false;
   let eventId: number | null = null;
-  let unregistered = false;
+  let callbackUnregistered = false;
+  let eventUnlistened = false;
 
   const handlerId = internals.transformCallback((raw: unknown) => {
     if (disposed) {
@@ -189,18 +196,23 @@ function subscribeTauriMaximizedEvent(onMaximized: (maximized: boolean) => void)
     }
   }, false);
 
-  const cleanupListener = () => {
-    if (unregistered) {
+  const unregisterCallbackOnce = () => {
+    if (callbackUnregistered) {
       return;
     }
-    unregistered = true;
-    if (eventId !== null) {
-      getTauriEventPluginInternals()?.unregisterListener?.(WINDOWS_MAXIMIZED_EVENT, eventId);
-      void internals
-        .invoke?.("plugin:event|unlisten", { event: WINDOWS_MAXIMIZED_EVENT, eventId })
-        .catch(() => {});
-    }
+    callbackUnregistered = true;
     internals.unregisterCallback?.(handlerId);
+  };
+
+  const unlistenEventOnce = (id: number) => {
+    if (eventUnlistened) {
+      return;
+    }
+    eventUnlistened = true;
+    getTauriEventPluginInternals()?.unregisterListener?.(WINDOWS_MAXIMIZED_EVENT, id);
+    void internals
+      .invoke?.("plugin:event|unlisten", { event: WINDOWS_MAXIMIZED_EVENT, eventId: id })
+      .catch(() => {});
   };
 
   void internals
@@ -212,16 +224,20 @@ function subscribeTauriMaximizedEvent(onMaximized: (maximized: boolean) => void)
     .then((id) => {
       eventId = id;
       if (disposed) {
-        cleanupListener();
+        unlistenEventOnce(id);
+        unregisterCallbackOnce();
       }
     })
     .catch(() => {
-      cleanupListener();
+      unregisterCallbackOnce();
     });
 
   return () => {
     disposed = true;
-    cleanupListener();
+    unregisterCallbackOnce();
+    if (eventId !== null) {
+      unlistenEventOnce(eventId);
+    }
   };
 }
 
@@ -260,7 +276,7 @@ export function initWindowsPlatform(bridge: PlatformBridge): () => void {
   let dispatchingSyntheticRedo = false;
   let resizeSyncTimer: ReturnType<typeof setTimeout> | null = null;
 
-  // 1. Slim 32px top drag strip (z-index: 20 sits beneath left HUD, search bar, sync pill & right sidebar)
+  // 1. Slim 32px top drag strip (z-index: 10 sits above canvas and beneath all .hud/banners/panels)
   const dragRegion = doc.createElement("div");
   dragRegion.className = "native-win-drag-region";
   dragRegion.setAttribute("data-windows-drag-region", "true");
@@ -415,17 +431,22 @@ export function initWindowsPlatform(bridge: PlatformBridge): () => void {
       return;
     }
 
-    // Bridge Windows Ctrl+Y redo to existing Ctrl+Shift+Z redo shortcut outside editable inputs/CM6
+    // Bridge Windows Ctrl+Y redo to existing Ctrl+Shift+Z redo shortcut outside editable inputs/CM6 and modals
     if (
       !dispatchingSyntheticRedo &&
       !event.defaultPrevented &&
+      !event.repeat &&
       event.ctrlKey &&
       !event.metaKey &&
       !event.altKey &&
       !event.shiftKey &&
-      event.key.toLowerCase() === "y"
+      (event.key.toLowerCase() === "y" || event.code === "KeyY")
     ) {
-      if (isEditableElement(event.target) || isEditableElement(doc.activeElement)) {
+      if (
+        hasBlockingModalOpen(doc) ||
+        isEditableElement(event.target) ||
+        isEditableElement(doc.activeElement)
+      ) {
         return;
       }
       event.preventDefault();

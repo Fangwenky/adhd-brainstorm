@@ -9,7 +9,7 @@ html[data-native-platform="windows"] .native-win-drag-region {
   left: 0;
   right: calc(var(--caption-w, 46px) * 3);
   height: var(--caption-h, 32px);
-  z-index: 20;
+  z-index: 10;
   background: transparent;
   user-select: none;
   -webkit-user-select: none;

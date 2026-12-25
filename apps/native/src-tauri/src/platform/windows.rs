@@ -43,6 +43,8 @@ pub fn setup(app: &mut tauri::App) -> tauri::Result<()> {
     let _ = window.set_shadow(true);
 
     let initial_maximized = window.is_maximized().unwrap_or(false);
+    // Best-effort startup hint; if fired before the frontend listener attaches,
+    // initWindowsPlatform() authoritatively hydrates via syncMaximizedFromBridge().
     let _ = window.emit(WINDOWS_MAXIMIZED_EVENT, initial_maximized);
 
     let maximized_state = Arc::new(AtomicBool::new(initial_maximized));
