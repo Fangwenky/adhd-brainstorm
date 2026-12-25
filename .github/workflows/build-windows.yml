@@ -1,0 +1,86 @@
+name: Build Windows Native App
+
+on:
+  pull_request:
+    paths:
+      - "apps/native/**"
+      - "apps/web/src/platform/windows/**"
+      - ".github/workflows/build-windows.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  build-windows-nsis:
+    name: Build Windows NSIS Installer (.exe)
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Setup Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: apps/native/src-tauri
+
+      - name: Prepare frontendDist placeholder for compile-time context
+        shell: pwsh
+        run: New-Item -ItemType Directory -Force -Path apps/web/dist | Out-Null
+
+      - name: Run Windows Rust unit tests
+        run: cargo test --manifest-path apps/native/src-tauri/Cargo.toml
+
+      - name: Build Windows NSIS installer
+        run: pnpm --dir apps/native tauri build --config src-tauri/tauri.windows.conf.json --bundles nsis
+
+      - name: Verify NSIS setup executable
+        shell: pwsh
+        run: |
+          $nsisDir = "apps/native/src-tauri/target/release/bundle/nsis"
+          if (-not (Test-Path $nsisDir)) {
+            Write-Error "NSIS output directory not found: $nsisDir"
+            exit 1
+          }
+          $installers = Get-ChildItem -Path $nsisDir -Filter "*-setup.exe" -File
+          if (-not $installers -or $installers.Count -eq 0) {
+            Write-Error "No NSIS *-setup.exe artifact found in $nsisDir"
+            exit 1
+          }
+          foreach ($exe in $installers) {
+            if ($exe.Length -le 0) {
+              Write-Error "NSIS installer is empty: $($exe.FullName)"
+              exit 1
+            }
+            $sizeMb = [Math]::Round($exe.Length / 1MB, 2)
+            $sha256 = (Get-FileHash -Path $exe.FullName -Algorithm SHA256).Hash
+            Write-Host "Verified Windows NSIS installer: $($exe.Name) ($($exe.Length) bytes / $sizeMb MB) SHA256=$sha256"
+          }
+
+      - name: Upload Windows NSIS installer artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: adhd-brainstorm-windows-nsis
+          path: apps/native/src-tauri/target/release/bundle/nsis/*-setup.exe
+          retention-days: 14
+          if-no-files-found: error
