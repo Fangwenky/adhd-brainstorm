@@ -666,9 +666,9 @@ describe("v1.0-M0 Native Foundation: serverConfigStore, authClient, SW guard, BY
     // Cold start with empty apiBaseUrl shows NativeConnectGate and makes ZERO relative /api/* fetches!
     await waitFor(() => {
       expect(document.querySelector("[data-native-connect-gate]")).not.toBeNull();
+      expect(invoked.some((entry) => entry.cmd === "native_signal_first_frame_ready")).toBe(true);
     });
     expect(fetchCalls).toEqual([]);
-    expect(invoked.some((entry) => entry.cmd === "native_signal_first_frame_ready")).toBe(true);
 
     // Choose offline mode -> enters canvas smoothly with "仅本地" indicator
     fireEvent.click(screen.getByRole("button", { name: "先不连云端，本地离线使用" }));
