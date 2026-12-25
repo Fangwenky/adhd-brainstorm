@@ -64,6 +64,30 @@ function buildSampleGraph(): { nodes: SubtreeNodeLike[]; edges: SubtreeEdgeLike[
   return { nodes, edges };
 }
 
+function createMemoryStorage(): Storage {
+  const store = new Map<string, string>();
+  return {
+    get length() {
+      return store.size;
+    },
+    clear() {
+      store.clear();
+    },
+    key(index: number) {
+      return Array.from(store.keys())[index] ?? null;
+    },
+    getItem(key: string) {
+      return store.get(key) ?? null;
+    },
+    setItem(key: string, value: string) {
+      store.set(key, value);
+    },
+    removeItem(key: string) {
+      store.delete(key);
+    },
+  };
+}
+
 function createFailingStorage(mode: "get" | "set" | "both"): Storage {
   const store = new Map<string, string>();
   return {
@@ -173,6 +197,42 @@ describe("collapsedBranches localStorage persistence", () => {
     expect(all[`ws-${MAX_PERSISTED_COLLAPSED_WORKSPACES + 4}`]).toEqual([
       `n-${MAX_PERSISTED_COLLAPSED_WORKSPACES + 4}`,
     ]);
+  });
+
+  it("rejects prototype-pollution keys (__proto__/constructor/prototype) and avoids prototype lookups for inherited keys", () => {
+    window.localStorage.setItem(
+      COLLAPSED_BRANCHES_STORAGE_KEY,
+      '{"version":1,"byWorkspace":{"__proto__":["evil"],"constructor":["bad"],"prototype":["bad"],"ws-safe":["a","__proto__","constructor","prototype","b"]}}',
+    );
+
+    const loaded = loadAllCollapsedBranches();
+    expect(Object.getPrototypeOf(loaded)).toBeNull();
+    expect(Object.keys(loaded)).toEqual(["ws-safe"]);
+    expect(loaded["ws-safe"]).toEqual(["a", "b"]);
+    expect(({} as Record<string, unknown>).evil).toBeUndefined();
+
+    // Inherited Object.prototype keys return [] when absent and never crash
+    expect(loadCollapsedBranchesForWorkspace("toString")).toEqual([]);
+    expect(loadCollapsedBranchesForWorkspace("hasOwnProperty")).toEqual([]);
+    expect(loadCollapsedBranchesForWorkspace("__proto__")).toEqual([]);
+    expect(loadCollapsedBranchesForWorkspace("constructor")).toEqual([]);
+    expect(loadCollapsedBranchesForWorkspace("prototype")).toEqual([]);
+
+    // Attempting to save or remove forbidden prototype keys is a safe no-op
+    saveCollapsedBranchesForWorkspace("__proto__", ["a"]);
+    saveCollapsedBranchesForWorkspace("constructor", ["a"]);
+    saveCollapsedBranchesForWorkspace("prototype", ["a"]);
+    removeCollapsedBranchesForWorkspace("__proto__");
+    removeCollapsedBranchesForWorkspace("constructor");
+    removeCollapsedBranchesForWorkspace("prototype");
+    removeCollapsedBranchesForWorkspace("toString");
+    expect(loadCollapsedBranchesForWorkspace("ws-safe")).toEqual(["a", "b"]);
+
+    // Non-forbidden inherited key like "toString" can be stored/removed safely without touching Object.prototype
+    saveCollapsedBranchesForWorkspace("toString", ["a"]);
+    expect(loadCollapsedBranchesForWorkspace("toString")).toEqual(["a"]);
+    removeCollapsedBranchesForWorkspace("toString");
+    expect(loadCollapsedBranchesForWorkspace("toString")).toEqual([]);
   });
 });
 
@@ -399,5 +459,34 @@ describe("useSubtreeCollapse hook", () => {
     rerender({ currentNodes: nodesWithNewB2 });
     expect(result.current.collapsedNodeIds.size).toBe(0);
     expect(result.current.collapseState.hiddenNodeIds.has("b2")).toBe(false);
+  });
+
+  it("synchronously reloads collapsed IDs when the injected storage reference changes", () => {
+    const { nodes, edges } = buildSampleGraph();
+    const storageA = createMemoryStorage();
+    const storageB = createMemoryStorage();
+    saveCollapsedBranchesForWorkspace("ws-1", ["a"], storageA);
+    saveCollapsedBranchesForWorkspace("ws-1", ["b"], storageB);
+
+    const { result, rerender } = renderHook(
+      ({ currentStorage }: { currentStorage: Storage }) =>
+        useSubtreeCollapse({
+          workspaceId: "ws-1",
+          nodes,
+          edges,
+          storage: currentStorage,
+        }),
+      { initialProps: { currentStorage: storageA } },
+    );
+
+    expect(Array.from(result.current.collapsedNodeIds)).toEqual(["a"]);
+    expect(result.current.collapseState.hiddenNodeIds.has("a1")).toBe(true);
+    expect(result.current.collapseState.hiddenNodeIds.has("b1")).toBe(false);
+
+    // Swap storage reference for the same workspaceId -> synchronously switches to storageB's state
+    rerender({ currentStorage: storageB });
+    expect(Array.from(result.current.collapsedNodeIds)).toEqual(["b"]);
+    expect(result.current.collapseState.hiddenNodeIds.has("b1")).toBe(true);
+    expect(result.current.collapseState.hiddenNodeIds.has("a1")).toBe(false);
   });
 });

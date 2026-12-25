@@ -66,17 +66,15 @@ export const SubtreeCollapseToggle = memo(function SubtreeCollapseToggle({
       aria-label={ariaLabel}
       title={ariaLabel}
       onPointerDown={(e) => {
-        e.preventDefault();
         e.stopPropagation();
-        onBeforeInteract?.();
       }}
       onMouseDown={(e) => {
-        e.preventDefault();
         e.stopPropagation();
-        onBeforeInteract?.();
       }}
       onKeyDown={(e) => {
-        e.stopPropagation();
+        if (e.key === "Enter" || e.key === " ") {
+          e.stopPropagation();
+        }
       }}
       onDoubleClick={(e) => {
         e.stopPropagation();

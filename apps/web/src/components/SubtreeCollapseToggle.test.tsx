@@ -139,6 +139,7 @@ describe("SubtreeCollapseToggle", () => {
     fireEvent.click(btn);
     fireEvent.doubleClick(btn);
     fireEvent.keyDown(btn, { key: "Enter" });
+    fireEvent.keyDown(btn, { key: " " });
 
     expect(parentPointerDown).not.toHaveBeenCalled();
     expect(parentMouseDown).not.toHaveBeenCalled();
@@ -146,8 +147,20 @@ describe("SubtreeCollapseToggle", () => {
     expect(parentDoubleClick).not.toHaveBeenCalled();
     expect(parentKeyDown).not.toHaveBeenCalled();
 
-    expect(onBeforeInteract).toHaveBeenCalledTimes(3);
+    // onBeforeInteract converges to a single call on click (not repeated on pointerDown/mouseDown)
+    expect(onBeforeInteract).toHaveBeenCalledTimes(1);
     expect(onToggle).toHaveBeenCalledTimes(1);
     expect(onToggle).toHaveBeenCalledWith("node-guard");
+
+    // pointerDown must NOT preventDefault (preserves mobile blur/click semantics)
+    const pointerDownEvent = new MouseEvent("pointerdown", { bubbles: true, cancelable: true });
+    btn.dispatchEvent(pointerDownEvent);
+    expect(pointerDownEvent.defaultPrevented).toBe(false);
+
+    // Non-activation keys (Escape, Tab, shortcuts) MUST bubble to parent/canvas listeners
+    fireEvent.keyDown(btn, { key: "Escape" });
+    fireEvent.keyDown(btn, { key: "Tab" });
+    fireEvent.keyDown(btn, { key: ".", ctrlKey: true });
+    expect(parentKeyDown).toHaveBeenCalledTimes(3);
   });
 });

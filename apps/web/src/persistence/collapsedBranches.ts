@@ -3,9 +3,19 @@ export const COLLAPSED_BRANCHES_SCHEMA_VERSION = 1 as const;
 export const MAX_PERSISTED_COLLAPSED_WORKSPACES = 64;
 export const MAX_PERSISTED_COLLAPSED_IDS_PER_WORKSPACE = 2_000;
 
+const FORBIDDEN_OBJECT_KEYS: ReadonlySet<string> = new Set([
+  "__proto__",
+  "constructor",
+  "prototype",
+]);
+
 export interface PersistedCollapsedBranchesStore {
   readonly version: typeof COLLAPSED_BRANCHES_SCHEMA_VERSION;
   readonly byWorkspace: Readonly<Record<string, readonly string[]>>;
+}
+
+function createEmptyWorkspaceMap(): Record<string, string[]> {
+  return Object.create(null) as Record<string, string[]>;
 }
 
 function resolveStorage(storage?: Storage | null): Storage | null {
@@ -23,7 +33,7 @@ function resolveStorage(storage?: Storage | null): Storage | null {
 }
 
 function isValidNonEmptyId(value: unknown): value is string {
-  return typeof value === "string" && value.trim().length > 0;
+  return typeof value === "string" && value.trim().length > 0 && !FORBIDDEN_OBJECT_KEYS.has(value);
 }
 
 /**
@@ -51,11 +61,11 @@ export function sanitizeCollapsedBranchIds(raw: unknown): string[] {
 
 function normalizeStore(parsed: unknown): Record<string, string[]> {
   if (typeof parsed !== "object" || parsed === null) {
-    return {};
+    return createEmptyWorkspaceMap();
   }
   const record = parsed as Record<string, unknown>;
   if (record.version !== COLLAPSED_BRANCHES_SCHEMA_VERSION) {
-    return {};
+    return createEmptyWorkspaceMap();
   }
   const rawByWorkspace = record.byWorkspace;
   if (
@@ -63,16 +73,19 @@ function normalizeStore(parsed: unknown): Record<string, string[]> {
     rawByWorkspace === null ||
     Array.isArray(rawByWorkspace)
   ) {
-    return {};
+    return createEmptyWorkspaceMap();
   }
 
-  const sanitized: Record<string, string[]> = {};
-  const entries = Object.entries(rawByWorkspace as Record<string, unknown>);
-  for (const [workspaceId, rawIds] of entries) {
-    if (!isValidNonEmptyId(workspaceId)) {
+  const sanitized = createEmptyWorkspaceMap();
+  const rawMap = rawByWorkspace as Record<string, unknown>;
+  for (const workspaceId of Object.keys(rawMap)) {
+    if (!Object.hasOwn(rawMap, workspaceId)) {
       continue;
     }
-    const ids = sanitizeCollapsedBranchIds(rawIds);
+    if (!isValidNonEmptyId(workspaceId) || FORBIDDEN_OBJECT_KEYS.has(workspaceId)) {
+      continue;
+    }
+    const ids = sanitizeCollapsedBranchIds(rawMap[workspaceId]);
     if (ids.length > 0) {
       sanitized[workspaceId] = ids;
     }
@@ -86,8 +99,11 @@ function enforceWorkspaceCap(byWorkspace: Record<string, string[]>): Record<stri
     return byWorkspace;
   }
   const keptKeys = keys.slice(keys.length - MAX_PERSISTED_COLLAPSED_WORKSPACES);
-  const capped: Record<string, string[]> = {};
+  const capped = createEmptyWorkspaceMap();
   for (const key of keptKeys) {
+    if (!Object.hasOwn(byWorkspace, key)) {
+      continue;
+    }
     const ids = byWorkspace[key];
     if (ids && ids.length > 0) {
       capped[key] = ids;
@@ -119,22 +135,22 @@ function writeStore(byWorkspace: Record<string, string[]>, storage?: Storage | n
 
 /**
  * Loads all per-workspace collapsed branch IDs from device-local `localStorage`.
- * Returns an empty map on SSR, corrupted JSON, version mismatch, or storage errors.
+ * Returns a null-prototype empty map on SSR, corrupted JSON, version mismatch, or storage errors.
  */
 export function loadAllCollapsedBranches(storage?: Storage | null): Record<string, string[]> {
   const target = resolveStorage(storage);
   if (!target) {
-    return {};
+    return createEmptyWorkspaceMap();
   }
   try {
     const raw = target.getItem(COLLAPSED_BRANCHES_STORAGE_KEY);
     if (!raw) {
-      return {};
+      return createEmptyWorkspaceMap();
     }
     const parsed: unknown = JSON.parse(raw);
     return normalizeStore(parsed);
   } catch {
-    return {};
+    return createEmptyWorkspaceMap();
   }
 }
 
@@ -149,7 +165,7 @@ export function loadCollapsedBranchesForWorkspace(
     return [];
   }
   const all = loadAllCollapsedBranches(storage);
-  return all[workspaceId] ?? [];
+  return Object.hasOwn(all, workspaceId) ? (all[workspaceId] ?? []) : [];
 }
 
 /**
@@ -168,9 +184,13 @@ export function saveCollapsedBranchesForWorkspace(
   const current = loadAllCollapsedBranches(storage);
 
   // Re-insert the updated workspace at the end so `enforceWorkspaceCap` keeps recent entries.
-  const next: Record<string, string[]> = {};
-  for (const [key, value] of Object.entries(current)) {
-    if (key !== workspaceId) {
+  const next = createEmptyWorkspaceMap();
+  for (const key of Object.keys(current)) {
+    if (!Object.hasOwn(current, key) || key === workspaceId) {
+      continue;
+    }
+    const value = current[key];
+    if (value && value.length > 0) {
       next[key] = value;
     }
   }
@@ -192,12 +212,16 @@ export function removeCollapsedBranchesForWorkspace(
     return;
   }
   const current = loadAllCollapsedBranches(storage);
-  if (!(workspaceId in current)) {
+  if (!Object.hasOwn(current, workspaceId)) {
     return;
   }
-  const next: Record<string, string[]> = {};
-  for (const [key, value] of Object.entries(current)) {
-    if (key !== workspaceId) {
+  const next = createEmptyWorkspaceMap();
+  for (const key of Object.keys(current)) {
+    if (!Object.hasOwn(current, key) || key === workspaceId) {
+      continue;
+    }
+    const value = current[key];
+    if (value && value.length > 0) {
       next[key] = value;
     }
   }

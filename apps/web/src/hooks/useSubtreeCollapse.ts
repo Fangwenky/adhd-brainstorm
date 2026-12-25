@@ -62,6 +62,7 @@ export interface UseSubtreeCollapseResult {
 
 interface WorkspaceCollapseRecord {
   readonly workspaceId: string | null;
+  readonly storage: Storage | null | undefined;
   readonly ids: ReadonlySet<string>;
 }
 
@@ -98,15 +99,16 @@ export function useSubtreeCollapse(options: UseSubtreeCollapseOptions): UseSubtr
 
   const [record, setRecord] = useState<WorkspaceCollapseRecord>(() => ({
     workspaceId,
+    storage,
     ids: loadWorkspaceSet(workspaceId, storage),
   }));
 
-  // Synchronously swap state when `workspaceId` changes so the new workspace never renders
-  // a stale frame with the previous workspace's collapsed IDs.
+  // Synchronously swap state when `workspaceId` or `storage` changes so the new context never
+  // renders a stale frame with the previous workspace/storage's collapsed IDs.
   let activeRawIds = record.ids;
-  if (record.workspaceId !== workspaceId) {
+  if (record.workspaceId !== workspaceId || record.storage !== storage) {
     activeRawIds = loadWorkspaceSet(workspaceId, storage);
-    setRecord({ workspaceId, ids: activeRawIds });
+    setRecord({ workspaceId, storage, ids: activeRawIds });
   }
 
   const collapseState = useMemo(
@@ -147,7 +149,11 @@ export function useSubtreeCollapse(options: UseSubtreeCollapseOptions): UseSubtr
       return;
     }
 
-    setRecord((prev) => (prev.workspaceId === workspaceId ? { workspaceId, ids: nextIds } : prev));
+    setRecord((prev) =>
+      prev.workspaceId === workspaceId && prev.storage === storage
+        ? { workspaceId, storage, ids: nextIds }
+        : prev,
+    );
     saveCollapsedBranchesForWorkspace(workspaceId, nextIds, storage);
   }, [workspaceId, nodes, activeRawIds, collapseState.childCountByNodeId, storage]);
 
@@ -201,7 +207,7 @@ export function useSubtreeCollapse(options: UseSubtreeCollapseOptions): UseSubtr
 
     current.rawIds = nextIds;
     current.collapseState = nextState;
-    setRecord({ workspaceId: wsId, ids: nextIds });
+    setRecord({ workspaceId: wsId, storage: current.storage, ids: nextIds });
     saveCollapsedBranchesForWorkspace(wsId, nextIds, current.storage);
 
     if (collapsed) {
@@ -283,7 +289,7 @@ export function useSubtreeCollapse(options: UseSubtreeCollapseOptions): UseSubtr
 
     current.rawIds = nextIds;
     current.collapseState = nextState;
-    setRecord({ workspaceId: wsId, ids: nextIds });
+    setRecord({ workspaceId: wsId, storage: current.storage, ids: nextIds });
     saveCollapsedBranchesForWorkspace(wsId, nextIds, current.storage);
 
     current.onCollapseStateChange?.({
@@ -317,7 +323,7 @@ export function useSubtreeCollapse(options: UseSubtreeCollapseOptions): UseSubtr
 
     current.rawIds = emptyIds;
     current.collapseState = nextState;
-    setRecord({ workspaceId: wsId, ids: emptyIds });
+    setRecord({ workspaceId: wsId, storage: current.storage, ids: emptyIds });
     saveCollapsedBranchesForWorkspace(wsId, emptyIds, current.storage);
 
     if (expandedNodeIds.length > 0) {
@@ -339,7 +345,7 @@ export function useSubtreeCollapse(options: UseSubtreeCollapseOptions): UseSubtr
     const nextState = computeSubtreeCollapseState(current.nodes, current.edges, emptyIds);
     current.rawIds = emptyIds;
     current.collapseState = nextState;
-    setRecord({ workspaceId: current.workspaceId, ids: emptyIds });
+    setRecord({ workspaceId: current.workspaceId, storage: current.storage, ids: emptyIds });
   }, []);
 
   const isNodeCollapsed = useCallback(
