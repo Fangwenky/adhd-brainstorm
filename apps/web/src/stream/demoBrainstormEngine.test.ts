@@ -876,3 +876,231 @@ describe("demoBrainstormEngine — zero-key multi-turn pipeline integration", ()
     }
   });
 });
+
+describe("demoBrainstormEngine — v1.2-M2a Explore Mode & deterministic spatial rearrangement", () => {
+  it("[v1.2-M2a #9a] runs full Demo Explore lifecycle (ask_user -> submit/skip -> research -> live map with sources & table -> critic -> atomic undo/redo)", async () => {
+    const storage = new MemoryStorage();
+    const wsId = "ws-demo-explore";
+    const workspaces = new Map<string, WorkspaceGraphData>([[wsId, { nodes: [], edges: [] }]]);
+    const events: Array<{ type: string; [k: string]: unknown }> = [];
+    let tick = 200_000;
+    let seq = 0;
+
+    const controller = new BrainstormController({
+      storage,
+      demoAdapter: createDemoBrainstormAdapter({ chunkSize: 32, chunkDelayMs: 0 }),
+      getWorkspaceGraph: (id) => workspaces.get(id),
+      applyWorkspaceGraph: (id, next) => {
+        workspaces.set(id, { nodes: [...next.nodes], edges: [...next.edges] });
+      },
+      now: () => {
+        tick += 10;
+        return tick;
+      },
+      generateId: (prefix) => {
+        seq += 1;
+        return `${prefix}_dexp_${seq}`;
+      },
+    });
+    controller.subscribe((ev) => events.push(ev as unknown as { type: string }));
+
+    // 1. Start Explore Mode turn -> pauses on ask_user with 2 clarifying questions
+    const handle = controller.startTurn({
+      workspaceId: wsId,
+      mode: "explore",
+      userMessage: "深度调研本地优先协同架构",
+    });
+
+    await vi.waitFor(() => {
+      expect(controller.getPendingClarification(wsId)).not.toBeNull();
+    });
+    const pending = controller.getPendingClarification(wsId);
+    expect(pending?.questions).toHaveLength(2);
+    expect(events.some((e) => e.type === "clarify_requested")).toBe(true);
+
+    // 2. Submit user clarification answers -> resumes research -> live build with sources -> Critic -> converges!
+    expect(
+      controller.submitExploreClarification(wsId, {
+        skipped: false,
+        answers: [
+          { questionId: "q_focus", selectedValues: ["architecture"] },
+          { questionId: "q_format", selectedValues: ["table"] },
+        ],
+        submittedAt: tick + 5,
+      }),
+    ).toBe(true);
+
+    const result = await handle.done;
+    expect(result.status).toBe("completed");
+    expect(result.isDemo).toBe(true);
+    expect(result.mode).toBe("explore");
+    expect(result.explorePhase).toBe("converged");
+
+    // Verify 4-phase progress events (waiting_user_answer -> planning_and_executing -> critic_self_check -> converged)
+    const progressEvents = events.filter((e) => e.type === "explore_progress_updated");
+    const phases = progressEvents.map((e) => e.phase);
+    expect(phases).toContain("waiting_user_answer");
+    expect(phases).toContain("planning_and_executing");
+    expect(phases).toContain("critic_self_check");
+    expect(phases).toContain("converged");
+    expect(
+      progressEvents.some((e) => Array.isArray(e.searchQueries) && e.searchQueries.length > 0),
+    ).toBe(true);
+    expect(
+      progressEvents.some((e) => Array.isArray(e.sourceDomains) && e.sourceDomains.length > 0),
+    ).toBe(true);
+
+    // Verify live nodes, verified structured sources on key leaves, comparison table, and zero overlap
+    const activeNodes = (workspaces.get(wsId)?.nodes ?? []).filter((n) => n.deletedAt === null);
+    expect(activeNodes.length).toBeGreaterThanOrEqual(7);
+    expect(activeNodes.some((n) => n.kind === "table")).toBe(true);
+    const citedNodes = activeNodes.filter((n) => (n.aiMeta?.sources?.length ?? 0) > 0);
+    expect(citedNodes.length).toBeGreaterThanOrEqual(3);
+    for (const node of citedNodes) {
+      for (const src of node.aiMeta?.sources ?? []) {
+        expect(src.url.startsWith("https://")).toBe(true);
+      }
+    }
+    assertZeroOverlap(activeNodes);
+
+    // Single atomic undo removes ALL Demo Explore nodes & edges cleanly!
+    const undoRes = await controller.undoTurn(wsId);
+    expect(undoRes).not.toBeNull();
+    expect((workspaces.get(wsId)?.nodes ?? []).filter((n) => n.deletedAt === null)).toHaveLength(0);
+
+    // Redo restores all Demo Explore nodes with zero overlap!
+    const redoRes = await controller.redoTurn(wsId);
+    expect(redoRes).not.toBeNull();
+    const afterRedo = (workspaces.get(wsId)?.nodes ?? []).filter((n) => n.deletedAt === null);
+    expect(afterRedo).toHaveLength(activeNodes.length);
+    assertZeroOverlap(afterRedo);
+
+    // Also test "skip clarification" path on a fresh workspace!
+    const wsSkip = "ws-demo-explore-skip";
+    workspaces.set(wsSkip, { nodes: [], edges: [] });
+    const skipHandle = controller.startTurn({
+      workspaceId: wsSkip,
+      mode: "explore",
+      userMessage: "探索前端状态管理演进",
+    });
+    await vi.waitFor(() => {
+      expect(controller.getPendingClarification(wsSkip)).not.toBeNull();
+    });
+    expect(
+      controller.submitExploreClarification(wsSkip, {
+        skipped: true,
+        answers: [],
+        submittedAt: tick + 50,
+      }),
+    ).toBe(true);
+    const skipResult = await skipHandle.done;
+    expect(skipResult.status).toBe("completed");
+    expect(
+      (workspaces.get(wsSkip)?.nodes ?? []).filter((n) => n.deletedAt === null).length,
+    ).toBeGreaterThanOrEqual(7);
+  });
+
+  it("[v1.2-M2a #9b] executes Demo spatial rearrangement commands (set_branch_side, arrange_nodes, organize_layout density, move_subtree) with zero overlap, spatial_rearranged events & atomic undo", async () => {
+    const storage = new MemoryStorage();
+    const wsId = "ws-demo-spatial";
+    const workspaces = new Map<string, WorkspaceGraphData>([[wsId, { nodes: [], edges: [] }]]);
+    const pinnedSet = new Set<string>();
+    const spatialEvents: Array<{ toolName: string; movedNodeIds: readonly string[] }> = [];
+    let tick = 300_000;
+    let seq = 0;
+
+    const controller = new BrainstormController({
+      storage,
+      demoAdapter: createDemoBrainstormAdapter({ chunkSize: 40, chunkDelayMs: 0 }),
+      getWorkspaceGraph: (id) => workspaces.get(id),
+      applyWorkspaceGraph: (id, next) => {
+        workspaces.set(id, { nodes: [...next.nodes], edges: [...next.edges] });
+      },
+      getPinnedNodeIds: () => pinnedSet,
+      onApplyPinnedUpdates: (_ws, updates) => {
+        for (const [nid, pinned] of updates.entries()) {
+          if (pinned) pinnedSet.add(nid);
+          else pinnedSet.delete(nid);
+        }
+      },
+      now: () => {
+        tick += 10;
+        return tick;
+      },
+      generateId: (prefix) => {
+        seq += 1;
+        return `${prefix}_dsp_${seq}`;
+      },
+    });
+    controller.subscribe((ev) => {
+      if (ev.type === "spatial_rearranged") {
+        spatialEvents.push({ toolName: ev.toolName, movedNodeIds: ev.movedNodeIds });
+      }
+    });
+
+    // Seed initial Demo graph
+    const seedTurn = await controller.startTurn({
+      workspaceId: wsId,
+      userMessage: "高可用网关设计",
+    }).done;
+    expect(seedTurn.status).toBe("completed");
+
+    // 1. Demo "并排对比" -> solveArrangeNodes(two_column_compare)
+    const beforeArrange = new Map(
+      (workspaces.get(wsId)?.nodes ?? [])
+        .filter((n) => n.deletedAt === null)
+        .map((n) => [n.id, { x: n.x, y: n.y }]),
+    );
+    const arrangeTurn = await controller.startTurn({
+      workspaceId: wsId,
+      userMessage: "把核心模块并排对比",
+    }).done;
+    expect(arrangeTurn.status).toBe("completed");
+    expect(arrangeTurn.spatialRearranged).toBe(true);
+    expect(spatialEvents.some((e) => e.toolName === "arrange_nodes")).toBe(true);
+    assertZeroOverlap((workspaces.get(wsId)?.nodes ?? []).filter((n) => n.deletedAt === null));
+
+    // Single-step undo restores exact pre-arrange coords!
+    await controller.undoTurn(wsId);
+    for (const node of (workspaces.get(wsId)?.nodes ?? []).filter((n) => n.deletedAt === null)) {
+      const prev = beforeArrange.get(node.id);
+      if (prev) {
+        expect(node.x).toBe(prev.x);
+        expect(node.y).toBe(prev.y);
+      }
+    }
+
+    // 2. Demo "放到左侧" -> solveSetBranchSide
+    const sideTurn = await controller.startTurn({
+      workspaceId: wsId,
+      userMessage: "把第一个分支放到左侧",
+    }).done;
+    expect(sideTurn.status).toBe("completed");
+    expect(sideTurn.spatialRearranged).toBe(true);
+    expect(spatialEvents.some((e) => e.toolName === "set_branch_side")).toBe(true);
+    assertZeroOverlap((workspaces.get(wsId)?.nodes ?? []).filter((n) => n.deletedAt === null));
+
+    // 3. Demo "整理成宽松布局" -> solveOrganizeLayout(spacious)
+    const spaciousTurn = await controller.startTurn({
+      workspaceId: wsId,
+      userMessage: "帮我整理成宽松布局",
+    }).done;
+    expect(spaciousTurn.status).toBe("completed");
+    expect(spatialEvents.some((e) => e.toolName === "organize_layout")).toBe(true);
+    assertZeroOverlap((workspaces.get(wsId)?.nodes ?? []).filter((n) => n.deletedAt === null));
+
+    // 4. Demo "挪到左上独立成区" -> solveMoveSubtree + pinned + atomic undo restores pinned!
+    const preMovePinnedSize = pinnedSet.size;
+    const moveTurn = await controller.startTurn({
+      workspaceId: wsId,
+      userMessage: "把目标分支挪到左上独立成区",
+    }).done;
+    expect(moveTurn.status).toBe("completed");
+    expect(spatialEvents.some((e) => e.toolName === "move_subtree")).toBe(true);
+    expect(pinnedSet.size).toBeGreaterThan(preMovePinnedSize);
+    assertZeroOverlap((workspaces.get(wsId)?.nodes ?? []).filter((n) => n.deletedAt === null));
+
+    await controller.undoTurn(wsId);
+    expect(pinnedSet.size).toBe(preMovePinnedSize);
+  });
+});
