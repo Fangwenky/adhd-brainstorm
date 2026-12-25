@@ -247,6 +247,17 @@ export {
   validateAndNormalizeGraphOp,
   type WorkingMemoryHistoryTurn,
 } from "./model/index.js";
+export type {
+  NativePlatformKind,
+  PlatformBridge,
+  PlatformSafeAreaController,
+  PlatformSafeAreaInsets,
+  PlatformSecureStorage,
+  PlatformStreamHttpCallbacks,
+  PlatformStreamHttpMeta,
+  PlatformStreamHttpRequest,
+  PlatformWindowControls,
+} from "./platform/types.js";
 export {
   AI_META_BOUNDS,
   type AiBranchNode,
