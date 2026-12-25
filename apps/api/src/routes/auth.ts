@@ -257,16 +257,21 @@ function parseChangePasswordReencryptionInput(body: Record<string, unknown>):
       const vault = parsedSettings.research?.encryptedProviderVault;
       if (vault) {
         for (const [providerKey, envelope] of Object.entries(vault)) {
-          if (envelope.v === 2) {
-            if (envelope.salt !== newVaultSalt) {
-              return {
-                ok: false,
-                error:
-                  "Each reencrypted research encryptedProviderVault v2 envelope salt must match newVaultSalt",
-              };
-            }
-            v2VaultKeys.add(providerKey);
+          if (envelope.v !== 2) {
+            return {
+              ok: false,
+              error:
+                "Each reencrypted research encryptedProviderVault entry must be a valid v2 encrypted envelope",
+            };
           }
+          if (envelope.salt !== newVaultSalt) {
+            return {
+              ok: false,
+              error:
+                "Each reencrypted research encryptedProviderVault v2 envelope salt must match newVaultSalt",
+            };
+          }
+          v2VaultKeys.add(providerKey);
         }
       }
 
@@ -668,12 +673,12 @@ export function createAuthRoutes(now: () => number) {
     const loadActiveUserSettings = async () => {
       try {
         return await db
-          .prepare("SELECT id, settings_json FROM user_settings WHERE deleted_at IS NULL")
-          .all<{ id: string; settings_json: string }>();
+          .prepare("SELECT id, seq, settings_json FROM user_settings WHERE deleted_at IS NULL")
+          .all<{ id: string; seq: number; settings_json: string }>();
       } catch (err) {
         if (isMissingUserSettingsTableError(err)) {
           userSettingsTableAvailable = false;
-          return { results: [] as { id: string; settings_json: string }[] };
+          return { results: [] as { id: string; seq: number; settings_json: string }[] };
         }
         throw err;
       }
@@ -706,6 +711,7 @@ export function createAuthRoutes(now: () => number) {
     }
 
     const activeSettingsRows = activeSettingsResult.results ?? [];
+    const activeSettingsById = new Map(activeSettingsRows.map((row) => [row.id, row]));
     const activeSettingsIdSet = new Set(activeSettingsRows.map((row) => row.id));
     const activeV2SettingsKeysById = new Map<string, Set<string>>();
     for (const row of activeSettingsRows) {
@@ -846,6 +852,10 @@ export function createAuthRoutes(now: () => number) {
 
     const settingsUpdateIndices: number[] = [];
     for (const item of reencryption.settingsItems) {
+      const snapshot = activeSettingsById.get(item.id);
+      if (!snapshot) {
+        return c.json({ error: `Unknown or deleted user_settings: ${item.id}` }, 400);
+      }
       settingsUpdateIndices.push(statements.length);
       statements.push(
         db
@@ -855,9 +865,27 @@ export function createAuthRoutes(now: () => number) {
                  updated_at = MAX(updated_at + 1, ?),
                  client_rev = client_rev + 1,
                  seq = (SELECT last_seq + 1 FROM sync_state WHERE id = 1)
-             WHERE id = ? AND deleted_at IS NULL`,
+             WHERE id = ? AND deleted_at IS NULL AND seq = ? AND settings_json = ?`,
           )
-          .bind(item.settingsJson, nowMs, item.id),
+          .bind(item.settingsJson, nowMs, item.id, snapshot.seq, snapshot.settings_json),
+      );
+      // Optimistic lock atomic rollback guard: if a concurrent write altered or deleted this
+      // user_settings row between snapshot read and batch execution, the UPDATE matched 0 rows;
+      // setting meta.value = NULL triggers NOT NULL constraint rollback of the entire batch.
+      statements.push(
+        db
+          .prepare(
+            `UPDATE meta
+             SET value = CASE
+               WHEN NOT EXISTS (
+                 SELECT 1 FROM user_settings
+                 WHERE id = ? AND deleted_at IS NULL AND seq = (SELECT last_seq + 1 FROM sync_state WHERE id = 1)
+               ) THEN NULL
+               ELSE value
+             END
+             WHERE key = ?`,
+          )
+          .bind(item.id, META_KEY_VAULT_SALT),
       );
       statements.push(
         db
@@ -896,10 +924,18 @@ export function createAuthRoutes(now: () => number) {
                OR EXISTS (
                  SELECT 1
                  FROM user_settings,
-                      json_each(json_extract(user_settings.settings_json, '$.research.encryptedProviderVault')) AS rv
+                      json_each(
+                        CASE
+                          WHEN json_valid(user_settings.settings_json)
+                            AND json_type(user_settings.settings_json, '$.research.encryptedProviderVault') = 'object'
+                          THEN json_extract(user_settings.settings_json, '$.research.encryptedProviderVault')
+                          ELSE '{}'
+                        END
+                      ) AS rv
                  WHERE user_settings.deleted_at IS NULL
                    AND json_valid(user_settings.settings_json)
                    AND json_type(user_settings.settings_json, '$.research.encryptedProviderVault') = 'object'
+                   AND rv.type = 'object'
                    AND json_extract(rv.value, '$.v') = 2
                    AND json_extract(rv.value, '$.salt') IS NOT ?
                ) THEN NULL
@@ -965,7 +1001,18 @@ export function createAuthRoutes(now: () => number) {
     }
     let reencryptedSettingsCount = 0;
     for (const idx of settingsUpdateIndices) {
-      reencryptedSettingsCount += batchResults[idx]?.meta?.changes ?? 0;
+      const changes = batchResults[idx]?.meta?.changes ?? 0;
+      if (changes === 0) {
+        return c.json(
+          {
+            error:
+              "Concurrent user_settings update detected during password rotation; sync latest state and retry",
+            code: "PASSWORD_ROTATION_CONFLICT",
+          },
+          409,
+        );
+      }
+      reencryptedSettingsCount += changes;
     }
 
     const { token, expiresAt } = await issueSessionToken(db, c.env, nowMs, nextVersion);

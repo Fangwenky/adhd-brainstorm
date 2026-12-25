@@ -268,6 +268,26 @@ function saveLocalResearchPreferences(research: SyncedResearchSettings): void {
   }
 }
 
+function extractVaultConcreteProviderIdsFromJson(settingsJson: string): ConcreteSearchProviderId[] {
+  try {
+    const parsed: unknown = JSON.parse(settingsJson);
+    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+      return [];
+    }
+    const research = (parsed as Record<string, unknown>).research;
+    if (typeof research !== "object" || research === null || Array.isArray(research)) {
+      return [];
+    }
+    const vault = (research as Record<string, unknown>).encryptedProviderVault;
+    if (typeof vault !== "object" || vault === null || Array.isArray(vault)) {
+      return [];
+    }
+    return Object.keys(vault).filter(isConcreteSearchProviderId);
+  } catch {
+    return [];
+  }
+}
+
 function hasActiveV2ResearchVaultEntries(settingsJson: string): boolean {
   const parsed = parseSyncedUserSettingsJson(settingsJson);
   const vault = parsed?.research?.encryptedProviderVault;
@@ -378,7 +398,10 @@ function hasPersistedLocalPreferences(): boolean {
     return false;
   }
   try {
-    return window.localStorage.getItem(LOCAL_PREFERENCES_STORAGE_KEY) !== null;
+    return (
+      window.localStorage.getItem(LOCAL_PREFERENCES_STORAGE_KEY) !== null ||
+      window.localStorage.getItem(LOCAL_RESEARCH_PREFS_STORAGE_KEY) !== null
+    );
   } catch {
     return false;
   }
@@ -658,18 +681,7 @@ export function useCloudAndModelRuntime({
   );
   const [savedResearchKeyProviders, setSavedResearchKeyProviders] = useState<
     ReadonlySet<SearchProviderId>
-  >(() => {
-    const initial = new Set<SearchProviderId>();
-    const vault = readInitialSyncedSettings(null).research?.encryptedProviderVault;
-    if (vault) {
-      for (const key of Object.keys(vault)) {
-        if (isSearchProviderId(key)) {
-          initial.add(key);
-        }
-      }
-    }
-    return initial;
-  });
+  >(() => new Set());
   const researchApiKeysCacheRef = useRef<Partial<Record<ConcreteSearchProviderId, string>>>({});
   const [busyIds, setBusyIds] = useState<ReadonlySet<string>>(() => new Set());
   const [deferredHydrationIds, setDeferredHydrationIds] = useState<ReadonlySet<string>>(
@@ -880,11 +892,13 @@ export function useCloudAndModelRuntime({
 
   const refreshResearchKeyCache = useCallback(
     async (settingsOverride?: SyncedUserSettings) => {
+      const epoch = authEpochRef.current;
       const targetSettings = settingsOverride ?? syncedSettingsRef.current;
       const nextKeys: Partial<Record<ConcreteSearchProviderId, string>> = {};
       const nextProviders = new Set<SearchProviderId>();
       const vault = targetSettings.research?.encryptedProviderVault;
-      if (vault) {
+      const vaultDecryptable = authStatusRef.current.authenticated && masterKeyRef.current !== null;
+      if (vault && vaultDecryptable) {
         for (const key of Object.keys(vault)) {
           if (isSearchProviderId(key)) {
             nextProviders.add(key);
@@ -894,6 +908,9 @@ export function useCloudAndModelRuntime({
       for (const provider of CONCRETE_SEARCH_PROVIDER_IDS) {
         try {
           const secret = await storage.getLocalSecret(getResearchLocalSecretId(provider));
+          if (authEpochRef.current !== epoch) {
+            return researchApiKeysCacheRef.current;
+          }
           if (secret && secret.trim().length > 0) {
             nextKeys[provider] = secret.trim();
             nextProviders.add(provider);
@@ -901,6 +918,9 @@ export function useCloudAndModelRuntime({
         } catch {
           // Ignore individual storage read errors
         }
+      }
+      if (authEpochRef.current !== epoch) {
+        return researchApiKeysCacheRef.current;
       }
       researchApiKeysCacheRef.current = nextKeys;
       if (isMountedRef.current) {
@@ -1059,6 +1079,7 @@ export function useCloudAndModelRuntime({
       expectedAuthEpoch?: number,
       options?: {
         readonly clearSharedStorage?: boolean;
+        readonly clearAllResearchSecrets?: boolean;
       },
     ) => {
       const epoch = expectedAuthEpoch ?? authEpochRef.current;
@@ -1066,8 +1087,10 @@ export function useCloudAndModelRuntime({
         return;
       }
       masterKeyRef.current = null;
+      researchApiKeysCacheRef.current = {};
       if (isMountedRef.current) {
         setMasterKeyReady(false);
+        setSavedResearchKeyProviders(new Set());
       }
       if (options?.clearSharedStorage === false) {
         return;
@@ -1077,9 +1100,14 @@ export function useCloudAndModelRuntime({
         return;
       }
       try {
-        const rawProfiles = await storage.listEntities("provider_profiles", {
-          includeDeleted: true,
-        });
+        const [rawProfiles, rawUserSettings] = await Promise.all([
+          storage.listEntities("provider_profiles", {
+            includeDeleted: true,
+          }),
+          storage.listEntities("user_settings", {
+            includeDeleted: true,
+          }),
+        ]);
         if (authEpochRef.current !== epoch) {
           return;
         }
@@ -1091,18 +1119,51 @@ export function useCloudAndModelRuntime({
             }
           }
         }
-        const researchVault = syncedSettingsRef.current.research?.encryptedProviderVault;
-        if (researchVault) {
-          for (const providerKey of Object.keys(researchVault)) {
-            if (isConcreteSearchProviderId(providerKey)) {
-              await storage.deleteLocalSecret(getResearchLocalSecretId(providerKey));
-              if (authEpochRef.current !== epoch) {
-                return;
+        const providersToClear = new Set<ConcreteSearchProviderId>();
+        if (options?.clearAllResearchSecrets) {
+          for (const provider of CONCRETE_SEARCH_PROVIDER_IDS) {
+            providersToClear.add(provider);
+          }
+          if (typeof window !== "undefined") {
+            try {
+              window.localStorage.removeItem(LOCAL_RESEARCH_PREFS_STORAGE_KEY);
+            } catch {
+              // Ignore storage access errors
+            }
+          }
+          if (syncedSettingsRef.current.research !== undefined) {
+            const { research: _dropped, ...restSettings } = syncedSettingsRef.current;
+            syncedSettingsRef.current = restSettings;
+            if (isMountedRef.current) {
+              setSyncedSettings(restSettings);
+            }
+          }
+        } else {
+          const memVault = syncedSettingsRef.current.research?.encryptedProviderVault;
+          if (memVault) {
+            for (const providerKey of Object.keys(memVault)) {
+              if (isConcreteSearchProviderId(providerKey)) {
+                providersToClear.add(providerKey);
               }
             }
           }
+          for (const settingsRec of rawUserSettings) {
+            for (const providerKey of extractVaultConcreteProviderIdsFromJson(
+              settingsRec.settings_json,
+            )) {
+              providersToClear.add(providerKey);
+            }
+          }
         }
-        await refreshResearchKeyCache();
+        for (const providerKey of providersToClear) {
+          await storage.deleteLocalSecret(getResearchLocalSecretId(providerKey));
+          if (authEpochRef.current !== epoch) {
+            return;
+          }
+        }
+        if (authEpochRef.current === epoch) {
+          await refreshResearchKeyCache();
+        }
         if (isMountedRef.current && authEpochRef.current === epoch) {
           await refreshProfilesAndOutbox();
         }
@@ -1118,6 +1179,7 @@ export function useCloudAndModelRuntime({
       epoch: number,
       options?: {
         readonly clearSharedStorage?: boolean;
+        readonly clearAllResearchSecrets?: boolean;
         readonly resetSyncCursor?: boolean;
       },
     ): Promise<void> => {
@@ -1320,6 +1382,10 @@ export function useCloudAndModelRuntime({
         const alreadyRevoked =
           !prev.authenticated && prev.vaultSalt === null && masterKeyRef.current === null;
         if (alreadyRevoked && !shouldClearShared) {
+          researchApiKeysCacheRef.current = {};
+          if (isMountedRef.current) {
+            setSavedResearchKeyProviders(new Set());
+          }
           if (options?.stopEngine) {
             stopSyncEngine();
           }
@@ -1587,6 +1653,103 @@ export function useCloudAndModelRuntime({
     };
   }, [fetchImpl, getAuthToken, getProxyUrl, resolveProfileSecret, storage]);
 
+  const notifyLocalMutation = useCallback(async () => {
+    if (syncEngineRef.current) {
+      await syncEngineRef.current.notifyLocalMutation();
+    } else {
+      const count = await storage.countOutbox();
+      setPendingOutboxCount(count);
+    }
+  }, [storage]);
+
+  const promoteOfflineResearchKeysToCloudVault = useCallback(
+    async (masterKey: CryptoKey, vaultSalt: string, epoch: number) => {
+      const syncSnap = syncEngineRef.current?.getSnapshot() ?? null;
+      const initialSyncSucceeded =
+        syncSnap !== null &&
+        syncSnap.lastSyncAt !== null &&
+        syncSnap.state === "idle" &&
+        syncSnap.lastError === null;
+      if (!initialSyncSucceeded || !authStatusRef.current.authenticated) {
+        return;
+      }
+
+      const localKeys: Partial<Record<ConcreteSearchProviderId, string>> = {};
+      for (const provider of CONCRETE_SEARCH_PROVIDER_IDS) {
+        const secret = await storage.getLocalSecret(getResearchLocalSecretId(provider));
+        if (!isMountedRef.current || authEpochRef.current !== epoch) {
+          return;
+        }
+        if (secret && secret.trim().length > 0) {
+          localKeys[provider] = secret.trim();
+        }
+      }
+      const localProviderEntries = Object.entries(localKeys) as Array<
+        [ConcreteSearchProviderId, string]
+      >;
+      if (localProviderEntries.length === 0) {
+        return;
+      }
+
+      const existingRec = await storage.getEntity("user_settings", DEFAULT_USER_SETTINGS_ID);
+      if (!isMountedRef.current || authEpochRef.current !== epoch) {
+        return;
+      }
+      const baseSettings =
+        existingRec && existingRec.deleted_at === null
+          ? (parseSyncedUserSettingsJson(existingRec.settings_json) ?? syncedSettingsRef.current)
+          : syncedSettingsRef.current;
+      const baseResearch = normalizeSyncedResearchSettings(baseSettings.research);
+      const nextVault: Record<string, EncryptedSecretEnvelope> = {
+        ...(baseResearch.encryptedProviderVault ?? {}),
+      };
+
+      let changed = false;
+      for (const [provider, plaintext] of localProviderEntries) {
+        if (nextVault[provider]) {
+          continue;
+        }
+        const encryptedJson = await encryptSecretWithMasterKey(plaintext, masterKey, vaultSalt);
+        if (!isMountedRef.current || authEpochRef.current !== epoch) {
+          return;
+        }
+        nextVault[provider] = JSON.parse(encryptedJson) as EncryptedSecretEnvelope;
+        changed = true;
+      }
+      if (!changed) {
+        return;
+      }
+
+      const nextResearch: SyncedResearchSettings = {
+        defaultSearchProvider: baseResearch.defaultSearchProvider,
+        ...(baseResearch.defaultAgentMode !== undefined
+          ? { defaultAgentMode: baseResearch.defaultAgentMode }
+          : {}),
+        encryptedProviderVault: nextVault,
+      };
+      const nextSettings: SyncedUserSettings = {
+        ...baseSettings,
+        research: nextResearch,
+      };
+      syncedSettingsRef.current = nextSettings;
+      setSyncedSettings(nextSettings);
+      saveLocalResearchPreferences(nextResearch);
+      await storage.putEntity("user_settings", {
+        id: DEFAULT_USER_SETTINGS_ID,
+        settings_json: JSON.stringify(nextSettings),
+      });
+      if (!isMountedRef.current || authEpochRef.current !== epoch) {
+        return;
+      }
+      await refreshResearchKeyCache(nextSettings);
+      if (!isMountedRef.current || authEpochRef.current !== epoch) {
+        return;
+      }
+      await notifyLocalMutation();
+    },
+    [notifyLocalMutation, refreshResearchKeyCache, storage],
+  );
+
   // Silent cloud auth probe on mount / apiBaseUrl change
   const probeAndMaybeStartSync = useCallback(
     async (baseUrl: string, signal?: AbortSignal) => {
@@ -1667,6 +1830,18 @@ export function useCloudAndModelRuntime({
           promoteLocalIfAbsent: true,
           expectedAuthEpoch: probeEpoch,
         });
+        if (
+          masterKeyRef.current &&
+          nextStatus.vaultSalt &&
+          !signal?.aborted &&
+          isCurrentAuthContext(probeEpoch, normalizedUrl)
+        ) {
+          await promoteOfflineResearchKeysToCloudVault(
+            masterKeyRef.current,
+            nextStatus.vaultSalt,
+            probeEpoch,
+          );
+        }
       } else {
         stopSyncEngine();
         if (nextStatus.reachable) {
@@ -1690,6 +1865,7 @@ export function useCloudAndModelRuntime({
       fetchImpl,
       isCurrentAuthContext,
       masterKeyStore,
+      promoteOfflineResearchKeysToCloudVault,
       reconcileUserSettingsFromStorage,
       refreshProfilesAndOutbox,
       scheduleCachedCloudSecretsCleanup,
@@ -1791,15 +1967,6 @@ export function useCloudAndModelRuntime({
     };
   }, [fetchImpl, refreshProfilesAndOutbox, storage]);
 
-  const notifyLocalMutation = useCallback(async () => {
-    if (syncEngineRef.current) {
-      await syncEngineRef.current.notifyLocalMutation();
-    } else {
-      const count = await storage.countOutbox();
-      setPendingOutboxCount(count);
-    }
-  }, [storage]);
-
   const updateSyncedSettings = useCallback(
     async (patch: Partial<SyncedUserSettings>) => {
       const next: SyncedUserSettings = {
@@ -1832,78 +1999,6 @@ export function useCloudAndModelRuntime({
       }
     },
     [notifyLocalMutation, storage],
-  );
-
-  const promoteOfflineResearchKeysToCloudVault = useCallback(
-    async (masterKey: CryptoKey, vaultSalt: string, epoch: number) => {
-      const localKeys: Partial<Record<ConcreteSearchProviderId, string>> = {};
-      for (const provider of CONCRETE_SEARCH_PROVIDER_IDS) {
-        const secret = await storage.getLocalSecret(getResearchLocalSecretId(provider));
-        if (!isMountedRef.current || authEpochRef.current !== epoch) {
-          return;
-        }
-        if (secret && secret.trim().length > 0) {
-          localKeys[provider] = secret.trim();
-        }
-      }
-      const localProviderEntries = Object.entries(localKeys) as Array<
-        [ConcreteSearchProviderId, string]
-      >;
-      if (localProviderEntries.length === 0) {
-        return;
-      }
-
-      const existingRec = await storage.getEntity("user_settings", DEFAULT_USER_SETTINGS_ID);
-      if (!isMountedRef.current || authEpochRef.current !== epoch) {
-        return;
-      }
-      const baseSettings =
-        existingRec && existingRec.deleted_at === null
-          ? (parseSyncedUserSettingsJson(existingRec.settings_json) ?? syncedSettingsRef.current)
-          : syncedSettingsRef.current;
-      const baseResearch = normalizeSyncedResearchSettings(baseSettings.research);
-      const nextVault: Record<string, EncryptedSecretEnvelope> = {
-        ...(baseResearch.encryptedProviderVault ?? {}),
-      };
-
-      let changed = false;
-      for (const [provider, plaintext] of localProviderEntries) {
-        if (nextVault[provider]) {
-          continue;
-        }
-        const encryptedJson = await encryptSecretWithMasterKey(plaintext, masterKey, vaultSalt);
-        if (!isMountedRef.current || authEpochRef.current !== epoch) {
-          return;
-        }
-        nextVault[provider] = JSON.parse(encryptedJson) as EncryptedSecretEnvelope;
-        changed = true;
-      }
-      if (!changed) {
-        return;
-      }
-
-      const nextResearch: SyncedResearchSettings = {
-        defaultSearchProvider: baseResearch.defaultSearchProvider,
-        ...(baseResearch.defaultAgentMode !== undefined
-          ? { defaultAgentMode: baseResearch.defaultAgentMode }
-          : {}),
-        encryptedProviderVault: nextVault,
-      };
-      const nextSettings: SyncedUserSettings = {
-        ...baseSettings,
-        research: nextResearch,
-      };
-      syncedSettingsRef.current = nextSettings;
-      setSyncedSettings(nextSettings);
-      saveLocalResearchPreferences(nextResearch);
-      await storage.putEntity("user_settings", {
-        id: DEFAULT_USER_SETTINGS_ID,
-        settings_json: JSON.stringify(nextSettings),
-      });
-      await refreshResearchKeyCache(nextSettings);
-      await notifyLocalMutation();
-    },
-    [notifyLocalMutation, refreshResearchKeyCache, storage],
   );
 
   const saveProfile = useCallback(
@@ -2381,6 +2476,23 @@ export function useCloudAndModelRuntime({
               await onFlushPendingPersistenceRef.current().catch(() => {});
             }
             await storage.clearAllLocalData();
+            for (const provider of CONCRETE_SEARCH_PROVIDER_IDS) {
+              await storage.deleteLocalSecret(getResearchLocalSecretId(provider)).catch(() => {});
+            }
+            if (typeof window !== "undefined") {
+              try {
+                window.localStorage.removeItem(LOCAL_RESEARCH_PREFS_STORAGE_KEY);
+              } catch {
+                // Ignore storage access errors
+              }
+            }
+            researchApiKeysCacheRef.current = {};
+            if (isMountedRef.current) {
+              setSavedResearchKeyProviders(new Set());
+              const { research: _droppedResearch, ...restSettings } = syncedSettingsRef.current;
+              syncedSettingsRef.current = restSettings;
+              setSyncedSettings(restSettings);
+            }
             if (pending.derivedKey && pending.nextStatus.vaultSalt) {
               await masterKeyStore.saveMasterKey(pending.derivedKey, pending.nextStatus.vaultSalt);
               masterKeyRef.current = pending.derivedKey;
@@ -2469,7 +2581,10 @@ export function useCloudAndModelRuntime({
         if (previousBaseUrl) {
           clearCrossOriginAuthToken(previousBaseUrl);
         }
-        await clearCachedCloudSecretsAndVaultKey(epoch);
+        await clearCachedCloudSecretsAndVaultKey(epoch, {
+          clearSharedStorage: true,
+          clearAllResearchSecrets: true,
+        });
         if (!isMountedRef.current || authEpochRef.current !== epoch) {
           return res;
         }
@@ -2582,7 +2697,10 @@ export function useCloudAndModelRuntime({
         if (previousBaseUrl) {
           clearCrossOriginAuthToken(previousBaseUrl);
         }
-        await clearCachedCloudSecretsAndVaultKey(epoch);
+        await clearCachedCloudSecretsAndVaultKey(epoch, {
+          clearSharedStorage: true,
+          clearAllResearchSecrets: true,
+        });
         if (!isMountedRef.current || authEpochRef.current !== epoch) {
           return res;
         }
@@ -3123,6 +3241,7 @@ export function useCloudAndModelRuntime({
         commitAuthStatus(OFFLINE_AUTH_STATUS);
         void scheduleCachedCloudSecretsCleanup(epoch, {
           clearSharedStorage: true,
+          clearAllResearchSecrets: true,
           resetSyncCursor: true,
         });
         apiBaseUrlRef.current = validated.value;
@@ -3164,6 +3283,10 @@ export function useCloudAndModelRuntime({
         clearCrossOriginAuthToken(previousBaseUrl);
       }
       if (!options?.clearLocalData) {
+        await scheduleCachedCloudSecretsCleanup(authEpochRef.current, {
+          clearSharedStorage: true,
+          clearAllResearchSecrets: true,
+        });
         await storage
           .updateSyncMeta({
             cursor: 0,
@@ -3183,7 +3306,7 @@ export function useCloudAndModelRuntime({
       commitAuthStatus(OFFLINE_AUTH_STATUS);
       setAuthProbeSettled(true);
     },
-    [commitAuthStatus, handleLogout, storage],
+    [commitAuthStatus, handleLogout, scheduleCachedCloudSecretsCleanup, storage],
   );
 
   const handleReprobe = useCallback(
@@ -3330,6 +3453,7 @@ export function useCloudAndModelRuntime({
   const saveResearchSettings = useCallback(
     async (input: SaveResearchSettingsInput): Promise<ResearchSettingsSaveResult> => {
       try {
+        const saveEpoch = authEpochRef.current;
         const currentResearch = normalizeSyncedResearchSettings(syncedSettingsRef.current.research);
         const nextVault: Record<string, EncryptedSecretEnvelope> = {
           ...(currentResearch.encryptedProviderVault ?? {}),
@@ -3343,27 +3467,49 @@ export function useCloudAndModelRuntime({
         if (targetKeyProvider) {
           if (input.clearApiKey) {
             await storage.deleteLocalSecret(getResearchLocalSecretId(targetKeyProvider));
+            if (!isMountedRef.current || authEpochRef.current !== saveEpoch) {
+              return { ok: false, error: "认证状态已变更，保存已取消" };
+            }
             delete nextVault[targetKeyProvider];
           } else if (trimmedKey.length > 0) {
-            await storage.setLocalSecret(getResearchLocalSecretId(targetKeyProvider), trimmedKey);
+            const isAuthenticated = authStatusRef.current.authenticated;
             const currentVaultSalt = authStatusRef.current.vaultSalt;
-            if (masterKeyRef.current && currentVaultSalt) {
+            if (isAuthenticated) {
+              if (!masterKeyRef.current || !currentVaultSalt) {
+                return {
+                  ok: false,
+                  error: "云端保险库尚未解锁，请先重新登录或解锁后再保存搜索 API Key",
+                };
+              }
               const encryptedJson = await encryptSecretWithMasterKey(
                 trimmedKey,
                 masterKeyRef.current,
                 currentVaultSalt,
               );
+              if (!isMountedRef.current || authEpochRef.current !== saveEpoch) {
+                return { ok: false, error: "认证状态已变更，保存已取消" };
+              }
               nextVault[targetKeyProvider] = JSON.parse(encryptedJson) as EncryptedSecretEnvelope;
+            }
+            await storage.setLocalSecret(getResearchLocalSecretId(targetKeyProvider), trimmedKey);
+            if (!isMountedRef.current || authEpochRef.current !== saveEpoch) {
+              return { ok: false, error: "认证状态已变更，保存已取消" };
             }
           }
         }
 
+        if (!isMountedRef.current || authEpochRef.current !== saveEpoch) {
+          return { ok: false, error: "认证状态已变更，保存已取消" };
+        }
         const nextResearch: SyncedResearchSettings = {
           defaultSearchProvider: input.defaultSearchProvider,
           defaultAgentMode: input.defaultAgentMode ?? currentResearch.defaultAgentMode ?? "fast",
           ...(Object.keys(nextVault).length > 0 ? { encryptedProviderVault: nextVault } : {}),
         };
         await updateSyncedSettings({ research: nextResearch });
+        if (!isMountedRef.current || authEpochRef.current !== saveEpoch) {
+          return { ok: false, error: "认证状态已变更，保存已取消" };
+        }
         await refreshResearchKeyCache({
           ...syncedSettingsRef.current,
           research: nextResearch,

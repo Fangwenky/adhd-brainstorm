@@ -557,6 +557,13 @@ function normalizeUserSettingsRow(
       if (!parsed) {
         return { ok: false, error: "Invalid user_settings settings_json" };
       }
+      const vault = parsed.research?.encryptedProviderVault;
+      if (vault && Object.values(vault).some((env) => env.v !== 2)) {
+        return {
+          ok: false,
+          error: "User settings research encryptedProviderVault strictly requires v2 envelopes",
+        };
+      }
       settingsJson = JSON.stringify(parsed);
     }
   } else if ("settings" in rec && rec.settings !== undefined) {
@@ -566,6 +573,13 @@ function normalizeUserSettingsRow(
     const parsed = parseSyncedUserSettingsJson(JSON.stringify(rec.settings));
     if (parsed === null) {
       return { ok: false, error: "Invalid user_settings settings payload" };
+    }
+    const vault = parsed.research?.encryptedProviderVault;
+    if (vault && Object.values(vault).some((env) => env.v !== 2)) {
+      return {
+        ok: false,
+        error: "User settings research encryptedProviderVault strictly requires v2 envelopes",
+      };
     }
     settingsJson = JSON.stringify(parsed);
   } else if (op.deletedAt !== null) {

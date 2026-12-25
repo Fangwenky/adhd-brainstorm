@@ -96,7 +96,7 @@ export interface SettingsModalProps {
     input: TestResearchSearchInput,
   ) => Promise<ResearchSearchTestResult>;
 
-  // Tab 2: Sync & Security
+  // Tab 3: Sync & Security
   readonly authStatus: CloudAuthStatus;
   readonly syncSnapshot: SyncEngineSnapshot | null;
   readonly pendingOutboxCount: number;
@@ -118,7 +118,7 @@ export interface SettingsModalProps {
     newPassword: string,
   ) => Promise<AuthActionResult>;
 
-  // Tab 3: Canvas
+  // Tab 4: Canvas
   readonly defaultNewWorkspaceCardKind: CanvasNodeKind;
   readonly onChangeDefaultNewWorkspaceCardKind: (kind: CanvasNodeKind) => void;
   readonly onUpdateWorkspace: (workspaceId: string, patch: WorkspaceMetadataPatch) => void;
@@ -128,7 +128,7 @@ export interface SettingsModalProps {
   readonly onRedetectWheelDevice?: () => void;
   readonly isPureTouchDevice?: boolean;
 
-  // Tab 4: Appearance
+  // Tab 5: Appearance
   readonly theme: ThemeId;
   readonly onChangeTheme: (theme: ThemeId) => void;
   readonly fontScale?: FontScaleId;
@@ -139,7 +139,7 @@ export interface SettingsModalProps {
   readonly atlasFloatEnabled: boolean;
   readonly onToggleAtlasFloat: (enabled: boolean) => void;
 
-  // Tab 5: Data
+  // Tab 6: Data
   readonly onExportCurrentWorkspace: () => void;
   readonly onExportAtlas: () => void;
   readonly onExportCurrentWorkspaceJson: () => void;

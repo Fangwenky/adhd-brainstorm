@@ -2824,5 +2824,51 @@ describe("local-first incremental sync API (/api/sync/*)", () => {
       .prepare("SELECT settings_json FROM user_settings WHERE id = 'default'")
       .get() as { settings_json: string } | undefined;
     expect(storedAfterAccept?.settings_json).toContain(currentSalt);
+
+    // 3. [P2-2] Legacy v1 envelope inside user_settings.research.encryptedProviderVault -> MUST reject with 400
+    const v1SettingsJson = JSON.stringify({
+      theme: "paper",
+      enablePromptCache: true,
+      defaultNewWorkspaceCardKind: "note",
+      motionPreference: "system",
+      atlasFloatEnabled: true,
+      defaultProfileId: null,
+      fontScale: "standard",
+      research: {
+        defaultSearchProvider: "tavily",
+        defaultAgentMode: "explore",
+        encryptedProviderVault: {
+          tavily: {
+            v: 1,
+            salt: currentSalt,
+            iv: "MTIzNDU2Nzg5MDEy",
+            ct: "Y2lwaGVydGV4dC12MQ==",
+          },
+        },
+      },
+    });
+    const v1RejectRes = await app.request(
+      "https://worker.example/api/sync/push",
+      {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({
+          clientId: "client-v12-v1-reject",
+          ops: [
+            {
+              opId: "op-v12-v1-research-vault",
+              entity: "user_settings",
+              id: "default",
+              record: { settings_json: v1SettingsJson },
+              updatedAt: 52_000,
+              clientRev: 2,
+              deletedAt: null,
+            },
+          ],
+        }),
+      },
+      env,
+    );
+    expect(v1RejectRes.status).toBe(400);
   });
 });

@@ -634,6 +634,32 @@ describe("v1.2 Stage 0 zero-migration domain extensions & secret audit", () => {
       defaultSearchProvider: "serper",
       defaultAgentMode: "explore",
     });
+
+    // [P2-2] research.encryptedProviderVault strictly accepts ONLY v2 envelopes (rejects v1)
+    const v1VaultResearch = {
+      defaultSearchProvider: "tavily",
+      defaultAgentMode: "explore",
+      encryptedProviderVault: {
+        tavily: { ...VALID_ENVELOPE, v: 1 as const },
+      },
+    };
+    expect(isSyncedResearchSettings(v1VaultResearch)).toBe(false);
+    expect(
+      normalizeSyncedResearchSettings({
+        defaultSearchProvider: "tavily",
+        defaultAgentMode: "explore",
+        encryptedProviderVault: {
+          tavily: VALID_ENVELOPE,
+          brave: { ...VALID_ENVELOPE, v: 1 as const },
+        },
+      }),
+    ).toEqual({
+      defaultSearchProvider: "tavily",
+      defaultAgentMode: "explore",
+      encryptedProviderVault: {
+        tavily: VALID_ENVELOPE,
+      },
+    });
   });
 
   it("allows valid encryptedProviderVault envelopes in containsPlaintextSecretField while 100% blocking plaintext/malformed leaks", () => {

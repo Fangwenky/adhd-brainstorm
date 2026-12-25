@@ -19,6 +19,7 @@ import {
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { App } from "./App.js";
 import { MemoryStorage } from "./adapters/memoryStorage.js";
+import { BrainstormChatPanel } from "./components/BrainstormChatPanel.js";
 import { decryptSecretWithMasterKey, deriveMasterKey } from "./crypto/secretVault.js";
 import { useCloudAndModelRuntime } from "./hooks/useCloudAndModelRuntime.js";
 import {
@@ -804,5 +805,428 @@ describe("ADHD-Brainstorm v1.2 Stage 2b End-to-End Integration Suite", () => {
       currentSalt,
     );
     expect(decryptedPlaintext).toBe("tvly-e2ee-rotated-key");
+  });
+
+  it("7. [R2 P0-2] uses live updated research API key & provider mid-turn (after clarify suspension) instead of stale turn-start context", async () => {
+    const storage = new MemoryStorage({ clientId: "v12-r2-live-research-ctx" });
+    await seedWorkspace(storage, "ws-v12-live-ctx", "动态搜索Key测试", [], []);
+
+    const capturedTavilyKeys: string[] = [];
+    const mockFetch: typeof fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      if (url.includes("api.tavily.com/search")) {
+        const headers = new Headers(init?.headers);
+        const authHeader = headers.get("Authorization") ?? "";
+        const bearerKey = authHeader.replace(/^Bearer\s+/i, "").trim();
+        if (bearerKey) {
+          capturedTavilyKeys.push(bearerKey);
+        }
+        return new Response(
+          JSON.stringify({
+            results: [
+              {
+                title: "Live Key Doc",
+                url: "https://example.com/live-key",
+                content: "Verified with freshly updated key.",
+              },
+            ],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      return new Response("<html>offline</html>", {
+        status: 200,
+        headers: { "Content-Type": "text/html" },
+      });
+    }) as unknown as typeof fetch;
+
+    let capturedCtrl: BrainstormController | null = null;
+    render(
+      <App
+        storage={storage}
+        fetchImpl={mockFetch}
+        initialWorkspaceId="ws-v12-live-ctx"
+        onBrainstormControllerReady={(ctrl) => {
+          capturedCtrl = ctrl;
+        }}
+      />,
+    );
+    await waitFor(() => {
+      expect(document.querySelector(".spatial-root")?.getAttribute("data-view-mode")).toBe(
+        "workspace",
+      );
+      expect(capturedCtrl).toBeTruthy();
+    });
+
+    await openChatPanel();
+    // 1. Save OLD key first
+    fireEvent.click(
+      document.querySelector<HTMLButtonElement>(
+        '[data-research-status-chip="true"]',
+      ) as HTMLButtonElement,
+    );
+    const tavilyCard = await waitFor(() => {
+      const card = document.querySelector<HTMLButtonElement>('[data-search-provider="tavily"]');
+      expect(card).toBeTruthy();
+      return card as HTMLButtonElement;
+    });
+    fireEvent.click(tavilyCard);
+    fireEvent.change(
+      document.querySelector<HTMLInputElement>(".research-settings__key-input") as HTMLInputElement,
+      { target: { value: "tvly-old-stale-key" } },
+    );
+    fireEvent.click(screen.getByRole("button", { name: "保存配置" }));
+    await waitFor(() => {
+      expect(document.querySelector('[data-research-status="saved"]')).toBeTruthy();
+    });
+
+    // Capture a stale context snapshot before updating the key (simulating turn-start researchContextBase)
+    const ctrlInternals = capturedCtrl as unknown as {
+      researchRuntime?: {
+        getContext?: (wsId: string) => Record<string, unknown>;
+        webSearch?: (
+          args: { query: string },
+          ctx: Record<string, unknown>,
+        ) => Promise<{ ok: boolean }>;
+      };
+    };
+    const staleTurnStartCtx = ctrlInternals.researchRuntime?.getContext?.("ws-v12-live-ctx") ?? {};
+    expect((staleTurnStartCtx.apiKeys as Record<string, string>)?.tavily).toBe(
+      "tvly-old-stale-key",
+    );
+
+    // 2. Mid-turn (e.g. while clarify card is pending), user updates Tavily key to NEW key!
+    fireEvent.change(
+      document.querySelector<HTMLInputElement>(".research-settings__key-input") as HTMLInputElement,
+      { target: { value: "tvly-fresh-updated-key" } },
+    );
+    fireEvent.click(screen.getByRole("button", { name: "保存配置" }));
+    await waitFor(() => {
+      expect(document.querySelector('[data-research-status="saved"]')).toBeTruthy();
+    });
+
+    // 3. Invoke researchRuntime.webSearch with the STALE turn-start context + per-call httpFetch override
+    const res = await ctrlInternals.researchRuntime?.webSearch?.(
+      { query: "local-first architecture" },
+      { ...staleTurnStartCtx, httpFetch: mockFetch },
+    );
+    expect(res?.ok).toBe(true);
+    // Live updated key MUST win over staleTurnStartCtx.apiKeys!
+    expect(capturedTavilyKeys).toEqual(["tvly-fresh-updated-key"]);
+  });
+
+  it("8. [R2 P1-6, P1-7, P2-5 & P2-8] enforces waiting_user_answer steering block, new-chat/historical/workspace isolation, Critic skip, and oversized/binary file rejection", async () => {
+    const storage = new MemoryStorage({ clientId: "v12-r2-isolation-and-guards" });
+    await seedWorkspace(storage, "ws-r2-a", "探索画布 A", [], []);
+    await seedWorkspace(storage, "ws-r2-b", "探索画布 B", [], []);
+
+    render(<App storage={storage} fetchImpl={createOfflineFetch()} initialWorkspaceId="ws-r2-a" />);
+    await waitFor(() => {
+      expect(document.querySelector(".spatial-root")?.getAttribute("data-view-mode")).toBe(
+        "workspace",
+      );
+    });
+
+    const textarea = await openChatPanel();
+
+    // 1. Oversized / binary file rejection displays inline monochrome error
+    const fileInput = document.querySelector<HTMLInputElement>('[data-chat-file-input="true"]');
+    expect(fileInput).toBeTruthy();
+    const binaryFile = new File(
+      [new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x00, 0x01])],
+      "photo.png",
+      {
+        type: "image/png",
+      },
+    );
+    fireEvent.change(fileInput as HTMLInputElement, { target: { files: [binaryFile] } });
+    await waitFor(() => {
+      const errEl = document.querySelector<HTMLElement>('[data-chat-attach-error="true"]');
+      expect(errEl).toBeTruthy();
+    });
+    const oversizedText = "x".repeat(600 * 1024);
+    const hugeFile = new File([oversizedText], "huge.md", { type: "text/markdown" });
+    fireEvent.change(fileInput as HTMLInputElement, { target: { files: [hugeFile] } });
+    await waitFor(() => {
+      const errEl = document.querySelector<HTMLElement>('[data-chat-attach-error="true"]');
+      expect(errEl).toBeTruthy();
+    });
+
+    // 2. Switch to Explore mode and start a turn -> hits waiting_user_answer clarification card
+    fireEvent.click(
+      document.querySelector<HTMLButtonElement>(
+        '[data-agent-mode-option="explore"]',
+      ) as HTMLButtonElement,
+    );
+    fireEvent.change(textarea, { target: { value: "深度对比 CRDT 与 OT 协同架构" } });
+    fireEvent.click(
+      document.querySelector<HTMLButtonElement>('[data-chat-send-btn="true"]') as HTMLButtonElement,
+    );
+
+    await waitFor(
+      () => {
+        expect(document.querySelector('[data-explore-clarify="open"]')).toBeTruthy();
+      },
+      { timeout: 5_000 },
+    );
+
+    // P1-6: While waiting_user_answer, steering button MUST NOT render and pressing Enter preserves draft + shows notice
+    fireEvent.change(textarea, { target: { value: "挂起期误输入的纠偏文案" } });
+    expect(document.querySelector('[data-chat-steer-btn="true"]')).toBeNull();
+    fireEvent.keyDown(textarea, { key: "Enter" });
+    await waitFor(() => {
+      expect(document.querySelector('[data-chat-steering-notice="true"]')).toBeTruthy();
+    });
+    expect(textarea.value).toBe("挂起期误输入的纠偏文案");
+
+    // 3. Complete clarification & verify Critic / explore turn completes cleanly
+    fireEvent.click(
+      document.querySelector<HTMLButtonElement>(
+        ".explore-clarify-card__primary-btn",
+      ) as HTMLButtonElement,
+    );
+    await waitFor(
+      () => {
+        expect(document.querySelector('[data-explore-progress="done"]')).toBeTruthy();
+        expect(document.querySelector('[data-explore-clarify="collapsed"]')).toBeTruthy();
+      },
+      { timeout: 8_000 },
+    );
+
+    // 4. Click "新对话" -> clears live explore state & hides previous thread's resolved clarification from empty new thread!
+    const newChatBtn = document.querySelector<HTMLButtonElement>('[data-chat-new-btn="true"]');
+    expect(newChatBtn).toBeTruthy();
+    fireEvent.click(newChatBtn as HTMLButtonElement);
+    await waitFor(() => {
+      expect(document.querySelector('[data-explore-clarify="open"]')).toBeNull();
+      expect(document.querySelector('[data-explore-clarify="collapsed"]')).toBeNull();
+      expect(document.querySelector('[data-explore-progress="live"]')).toBeNull();
+      expect(document.querySelector('[data-explore-progress="done"]')).toBeNull();
+    });
+
+    // 5. Open "侧栏更多操作" -> "历史对话" -> switch to historical thread #1 ->
+    //    verifies historical thread view hides live explore state per P1-7 isolation!
+    const moreMenuBtn = document.querySelector<HTMLButtonElement>(
+      'button[aria-label="侧栏更多操作"]',
+    );
+    expect(moreMenuBtn).toBeTruthy();
+    fireEvent.click(moreMenuBtn as HTMLButtonElement);
+    const historySubmenuBtn = await waitFor(() => {
+      const btn = Array.from(
+        document.querySelectorAll<HTMLButtonElement>(".popover-menu__item"),
+      ).find((el) => el.textContent?.includes("历史对话"));
+      expect(btn).toBeTruthy();
+      return btn as HTMLButtonElement;
+    });
+    fireEvent.click(historySubmenuBtn);
+    const historyItems = await waitFor(() => {
+      const items = document.querySelectorAll<HTMLButtonElement>(".unified-panel__history-item");
+      expect(items.length).toBeGreaterThanOrEqual(2);
+      return items;
+    });
+    // Click historical thread #0 (previous explore turn)
+    fireEvent.click(historyItems[0] as HTMLButtonElement);
+    await waitFor(() => {
+      expect(document.querySelector('[data-explore-progress="live"]')).toBeNull();
+      expect(document.querySelector('[data-explore-clarify="open"]')).toBeNull();
+    });
+
+    // 6. Start a pending clarification on ws-r2-a, then navigate to Atlas -> enter ws-r2-b -> zero state leakage across workspaces!
+    const newChatBtn2 = document.querySelector<HTMLButtonElement>('[data-chat-new-btn="true"]');
+    expect(newChatBtn2).toBeTruthy();
+    fireEvent.click(newChatBtn2 as HTMLButtonElement);
+    const freshTextarea = await openChatPanel();
+    fireEvent.change(freshTextarea, { target: { value: "工作区 A 独立探索主题" } });
+    fireEvent.click(
+      document.querySelector<HTMLButtonElement>('[data-chat-send-btn="true"]') as HTMLButtonElement,
+    );
+    await waitFor(
+      () => {
+        expect(document.querySelector('[data-explore-clarify="open"]')).toBeTruthy();
+      },
+      { timeout: 5_000 },
+    );
+
+    // Exit to Atlas, wait for portal transition to settle to "atlas", then enter ws-r2-b
+    fireEvent.click(screen.getByRole("button", { name: "Atlas" }));
+    await waitFor(
+      () => {
+        expect(document.querySelector('[data-view-mode="atlas"]')).toBeTruthy();
+      },
+      { timeout: 4_000 },
+    );
+    const wsBCard = document.querySelector<HTMLElement>('[data-workspace-id="ws-r2-b"]');
+    expect(wsBCard).toBeTruthy();
+    fireEvent.click(wsBCard as HTMLElement);
+    await waitFor(
+      () => {
+        expect(document.querySelector(".spatial-root")?.getAttribute("data-view-mode")).toBe(
+          "workspace",
+        );
+        expect(document.querySelector(".hud--crumb")?.textContent).toContain("探索画布 B");
+      },
+      { timeout: 4_000 },
+    );
+
+    await openChatPanel();
+    // Workspace B MUST NOT show Workspace A's pending clarification or resolved clarifications!
+    expect(document.querySelector('[data-explore-clarify="open"]')).toBeNull();
+    expect(document.querySelector('[data-explore-clarify="collapsed"]')).toBeNull();
+    expect(document.querySelector('[data-explore-progress="live"]')).toBeNull();
+  });
+
+  it("9. [R2 P1-6 & P2-5] renders single Critic skip button when expanded, disables on click, preserves draft on rejected steering, and fixes fast-mode streaming placeholder", () => {
+    const onSkipExploreCritic = vi.fn();
+    const onEnqueueSteering = vi.fn(() => false);
+    const onDraftChange = vi.fn();
+
+    const { rerender } = render(
+      <BrainstormChatPanel
+        workspaceId="ws-critic-ui"
+        nodes={[]}
+        messages={[]}
+        streamingState={{
+          turnId: "turn-critic-1",
+          userMessageId: "u-1",
+          assistantMessageId: "a-1",
+          userContent: "探索主题",
+          userReferencedNodeIds: [],
+          chatText: "",
+          appliedOpsCount: 5,
+          totalOpsSeen: 5,
+          status: "streaming",
+          summary: null,
+        }}
+        selectedNode={null}
+        pinnedFocusNodeId={null}
+        onClearFocusNode={() => {}}
+        availableModels={[]}
+        selectedProfileId={null}
+        selectedModel={null}
+        onSelectModel={() => {}}
+        onOpenModelSettings={() => {}}
+        agentMode="explore"
+        searchProvider="auto"
+        savedSearchKeyProviders={[]}
+        exploreProgress={{
+          turnId: "turn-critic-1",
+          mode: "explore",
+          phase: "critic_self_check",
+          steps: [
+            { id: "orient", label: "思考探索框架", status: "done" },
+            { id: "research", label: "联网搜索与资料阅读", status: "done" },
+            { id: "build", label: "实时构建图谱节点", status: "done", metric: "+6 节点" },
+            { id: "critic", label: "空间排布优化与自检", status: "active" },
+          ],
+          searchQueries: [],
+          sourceDomains: [],
+          createdNodeCount: 6,
+          updatedNodeCount: 0,
+          searchCount: 1,
+          fetchedSourceCount: 2,
+          researchDegraded: false,
+        }}
+        onSkipExploreCritic={onSkipExploreCritic}
+        onEnqueueSteering={onEnqueueSteering}
+        draftText="请补充风险分析"
+        onDraftChange={onDraftChange}
+        referencedNodeIds={[]}
+        onReferencedNodeIdsChange={() => {}}
+        isMobile={false}
+        compactMobileMode={false}
+        canUndoMessage={() => false}
+        canRedoMessage={() => false}
+        onSendMessage={() => true}
+        onStopStreaming={() => {}}
+        onRetryTurn={() => {}}
+        onUndoMessage={() => {}}
+        onRedoMessage={() => {}}
+        onLocateNode={() => {}}
+        onLocateNodes={() => {}}
+        onOpenCard={() => {}}
+      />,
+    );
+
+    // P2-5: formatSearchChipLabels("auto") with empty savedSearchKeyProviders shows 缺 Key distinctly
+    const chip = document.querySelector<HTMLButtonElement>('[data-research-status-chip="true"]');
+    expect(chip?.textContent).toContain("自动联网 · 缺 Key");
+
+    // P2-5: Only ONE Critic skip button rendered when expanded, and clicking disables immediately!
+    const skipButtons = document.querySelectorAll<HTMLButtonElement>(
+      '[data-explore-skip-critic="true"]',
+    );
+    expect(skipButtons.length).toBe(1);
+    const skipBtn = skipButtons[0] as HTMLButtonElement;
+    expect(skipBtn.disabled).toBe(false);
+    fireEvent.click(skipBtn);
+    expect(onSkipExploreCritic).toHaveBeenCalledTimes(1);
+    expect(skipBtn.disabled).toBe(true);
+    // Second click must NOT invoke handler again
+    fireEvent.click(skipBtn);
+    expect(onSkipExploreCritic).toHaveBeenCalledTimes(1);
+
+    // P1-6: Clicking steer when onEnqueueSteering returns false shows monochrome inline notice & preserves draft (onDraftChange("") NOT called!)
+    const steerBtn = document.querySelector<HTMLButtonElement>('[data-chat-steer-btn="true"]');
+    expect(steerBtn).toBeTruthy();
+    fireEvent.click(steerBtn as HTMLButtonElement);
+    expect(onEnqueueSteering).toHaveBeenCalledWith("请补充风险分析");
+    expect(onDraftChange).not.toHaveBeenCalledWith("");
+    expect(document.querySelector('[data-chat-steering-notice="true"]')).toBeTruthy();
+
+    // P1-6: Fast-mode streaming placeholder must NOT say "探索进行中"
+    rerender(
+      <BrainstormChatPanel
+        workspaceId="ws-critic-ui"
+        nodes={[]}
+        messages={[]}
+        streamingState={{
+          turnId: "turn-fast-1",
+          userMessageId: "u-2",
+          assistantMessageId: "a-2",
+          userContent: "快速整理",
+          userReferencedNodeIds: [],
+          chatText: "",
+          appliedOpsCount: 0,
+          totalOpsSeen: 0,
+          status: "streaming",
+          summary: null,
+        }}
+        selectedNode={null}
+        pinnedFocusNodeId={null}
+        onClearFocusNode={() => {}}
+        availableModels={[]}
+        selectedProfileId={null}
+        selectedModel={null}
+        onSelectModel={() => {}}
+        onOpenModelSettings={() => {}}
+        agentMode="fast"
+        searchProvider="auto"
+        savedSearchKeyProviders={["tavily"]}
+        exploreProgress={null}
+        draftText=""
+        onDraftChange={onDraftChange}
+        referencedNodeIds={[]}
+        onReferencedNodeIdsChange={() => {}}
+        isMobile={false}
+        compactMobileMode={false}
+        canUndoMessage={() => false}
+        canRedoMessage={() => false}
+        onSendMessage={() => true}
+        onStopStreaming={() => {}}
+        onRetryTurn={() => {}}
+        onUndoMessage={() => {}}
+        onRedoMessage={() => {}}
+        onLocateNode={() => {}}
+        onLocateNodes={() => {}}
+        onOpenCard={() => {}}
+      />,
+    );
+    const fastInput = document.querySelector<HTMLTextAreaElement>('[data-brainstorm-input="true"]');
+    expect(fastInput?.placeholder).not.toContain("探索进行中");
+    const chipWithKey = document.querySelector<HTMLButtonElement>(
+      '[data-research-status-chip="true"]',
+    );
+    expect(chipWithKey?.textContent).toContain("自动联网");
+    expect(chipWithKey?.textContent).not.toContain("缺 Key");
   });
 });

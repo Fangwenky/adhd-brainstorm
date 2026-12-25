@@ -4,7 +4,6 @@ import type {
   SyncedResearchSettings,
 } from "@adhd-brainstorm/shared";
 import {
-  type CSSProperties,
   type FormEvent,
   type KeyboardEvent,
   memo,
@@ -138,40 +137,13 @@ type InlineStatusState =
   | { readonly phase: "saved" }
   | { readonly phase: "save_err"; readonly error: string };
 
-const CARD_SELECTED_STYLE: CSSProperties = {
-  background: "var(--surface-card)",
-  border: "1.5px solid var(--ink-1)",
-  color: "var(--ink-1)",
-  borderRadius: "var(--r-ctl)",
-};
-
-const CARD_IDLE_STYLE: CSSProperties = {
-  background: "var(--surface-canvas)",
-  border: "1px solid var(--line-3)",
-  color: "var(--ink-1)",
-  borderRadius: "var(--r-ctl)",
-};
-
-const BADGE_STYLE: CSSProperties = {
-  background: "var(--ink-1)",
-  color: "var(--on-ink)",
-  borderRadius: "var(--r-pill)",
-};
-
-const MUTED_STYLE: CSSProperties = {
-  color: "var(--ink-3)",
-};
-
-const SECONDARY_TEXT_STYLE: CSSProperties = {
-  color: "var(--ink-2)",
-};
-
 function normalizeProviderSet(
   settings: SyncedResearchSettings,
   savedKeyProviders?: ReadonlySet<SearchProviderId> | readonly SearchProviderId[],
+  masterKeyReady = false,
 ): ReadonlySet<string> {
   const set = new Set<string>();
-  if (settings.encryptedProviderVault) {
+  if (masterKeyReady && settings.encryptedProviderVault) {
     for (const key of Object.keys(settings.encryptedProviderVault)) {
       set.add(key);
     }
@@ -234,8 +206,8 @@ export const ResearchSettingsSection = memo(function ResearchSettingsSection({
   }, [settings.defaultSearchProvider]);
 
   const savedSet = useMemo(
-    () => normalizeProviderSet(settings, savedKeyProviders),
-    [settings, savedKeyProviders],
+    () => normalizeProviderSet(settings, savedKeyProviders, masterKeyReady),
+    [masterKeyReady, savedKeyProviders, settings],
   );
 
   const activeProviderMeta = useMemo(
@@ -385,7 +357,7 @@ export const ResearchSettingsSection = memo(function ResearchSettingsSection({
     >
       <div className="drawer__section-head">
         <span>搜索提供方</span>
-        <span className="research-settings__hint" style={MUTED_STYLE}>
+        <span className="research-settings__hint">
           探索模式按需联网调研，无步数或搜索次数硬上限
         </span>
       </div>
@@ -410,26 +382,19 @@ export const ResearchSettingsSection = memo(function ResearchSettingsSection({
                 .filter(Boolean)
                 .join(" ")}
               data-search-provider={provider.id}
-              style={isSelected ? CARD_SELECTED_STYLE : CARD_IDLE_STYLE}
               onClick={() => handleSelectProvider(provider.id)}
               onKeyDown={(e) => handleCardKeyDown(e, idx)}
             >
               <span className="research-settings__card-head">
                 <span className="research-settings__card-title">{provider.label}</span>
                 {provider.badge && (
-                  <span className="research-settings__badge" style={BADGE_STYLE}>
-                    {provider.badge}
-                  </span>
+                  <span className="research-settings__badge">{provider.badge}</span>
                 )}
                 {provider.supportsApiKey && hasKey && (
-                  <span className="research-settings__key-tag" style={MUTED_STYLE}>
-                    已配密钥
-                  </span>
+                  <span className="research-settings__key-tag">已配密钥</span>
                 )}
               </span>
-              <span className="research-settings__card-desc" style={MUTED_STYLE}>
-                {provider.description}
-              </span>
+              <span className="research-settings__card-desc">{provider.description}</span>
             </button>
           );
         })}
@@ -442,7 +407,7 @@ export const ResearchSettingsSection = memo(function ResearchSettingsSection({
               {activeProviderMeta.label} API Key
               {activeProviderMeta.keyOptional ? "（选填）" : ""}
             </label>
-            <span className="research-settings__vault-note" style={MUTED_STYLE}>
+            <span className="research-settings__vault-note">
               {masterKeyReady
                 ? "端到端加密存储 · 同步至云端"
                 : "仅保存在本机安全存储 · 登录后自动加密同步"}
@@ -498,7 +463,7 @@ export const ResearchSettingsSection = memo(function ResearchSettingsSection({
           </div>
 
           {clearSavedKey && (
-            <p className="research-settings__clear-hint" style={SECONDARY_TEXT_STYLE}>
+            <p className="research-settings__clear-hint">
               {activeProviderMeta.keyOptional
                 ? `将在点击「保存配置」后清除当前已保存的 ${activeProviderMeta.label} 密钥。`
                 : `将在点击「保存配置」后清除当前已保存的 ${activeProviderMeta.label} 密钥；如需测试搜索，请先保存配置或输入新密钥。`}
@@ -508,7 +473,7 @@ export const ResearchSettingsSection = memo(function ResearchSettingsSection({
       )}
 
       {selectedProvider === "off" && (
-        <p className="research-settings__off-note" style={MUTED_STYLE}>
+        <p className="research-settings__off-note">
           已关闭联网搜索：探索模式将仅基于当前画布节点、用户粘贴资料与模型内置知识进行发散与建图。
         </p>
       )}
@@ -536,7 +501,9 @@ export const ResearchSettingsSection = memo(function ResearchSettingsSection({
           aria-live="polite"
           data-research-status={status.phase}
         >
-          {status.phase === "testing" && <span style={SECONDARY_TEXT_STYLE}>● 正在测试搜索…</span>}
+          {status.phase === "testing" && (
+            <span className="research-settings__status-secondary">● 正在测试搜索…</span>
+          )}
           {status.phase === "test_ok" && (
             <span>
               ✓ 连接正常 · 返回 {status.resultCount} 条结果 · {status.latencyMs}ms
@@ -546,14 +513,14 @@ export const ResearchSettingsSection = memo(function ResearchSettingsSection({
           {status.phase === "test_err" && (
             <span>
               <strong>× 验证失败：</strong>
-              <span style={SECONDARY_TEXT_STYLE}>{status.error}</span>
+              <span className="research-settings__status-secondary">{status.error}</span>
             </span>
           )}
           {status.phase === "saved" && <span>✓ 已保存联网研究配置</span>}
           {status.phase === "save_err" && (
             <span>
               <strong>× 保存失败：</strong>
-              <span style={SECONDARY_TEXT_STYLE}>{status.error}</span>
+              <span className="research-settings__status-secondary">{status.error}</span>
             </span>
           )}
         </div>

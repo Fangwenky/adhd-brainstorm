@@ -9,6 +9,7 @@ import {
 import { act, renderHook, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { MemoryStorage } from "../adapters/memoryStorage.js";
+import { MasterKeyStore } from "../crypto/masterKeyStore.js";
 import {
   decryptSecretWithMasterKey,
   deriveMasterKey,
@@ -28,6 +29,7 @@ import {
 } from "../sync/authClient.js";
 import { TabSyncChannel } from "../sync/tabSyncChannel.js";
 import {
+  LOCAL_RESEARCH_PREFS_STORAGE_KEY,
   mergeEntitiesPreservingBusy,
   sameSyncedSettings,
   useCloudAndModelRuntime,
@@ -43,6 +45,7 @@ function jsonResponse(body: unknown, status = 200): Response {
 describe("useCloudAndModelRuntime v0.3 E2EE, user_settings sync & non-interrupting hydration guard", () => {
   afterEach(() => {
     window.localStorage.removeItem(LOCAL_PREFERENCES_STORAGE_KEY);
+    window.localStorage.removeItem(LOCAL_RESEARCH_PREFS_STORAGE_KEY);
     clearAllCrossOriginAuthTokens();
     vi.restoreAllMocks();
   });
@@ -1917,5 +1920,381 @@ describe("useCloudAndModelRuntime v0.3 E2EE, user_settings sync & non-interrupti
     });
 
     unmount();
+  });
+
+  it("[v1.2-M2b R2 P0-1 & P2-3] purges cold-start 401 disk-only research keys, zeroes in-memory cache on cross-origin 401, and hides undecryptable keys after logout", async () => {
+    const storage = new MemoryStorage({ clientId: "r2-p01-coldstart" });
+    const salt = generateVaultSaltBase64(32);
+    const masterKey = await deriveMasterKey("cold-start-pass-123", salt);
+    const encryptedTavily = JSON.parse(
+      await encryptSecretWithMasterKey("tvly-coldstart-secret", masterKey, salt),
+    ) as EncryptedSecretEnvelope;
+
+    // Seed persisted user_settings with cloud research vault AND local plaintext secret BEFORE mounting (cold start)
+    await storage.putEntity(
+      "user_settings",
+      {
+        id: DEFAULT_USER_SETTINGS_ID,
+        settings_json: JSON.stringify({
+          ...DEFAULT_SYNCED_USER_SETTINGS,
+          research: {
+            defaultSearchProvider: "tavily",
+            defaultAgentMode: "explore",
+            encryptedProviderVault: { tavily: encryptedTavily },
+          },
+        }),
+      },
+      { skipOutbox: true },
+    );
+    await storage.setLocalSecret("research:tavily", "tvly-coldstart-secret");
+
+    // Cold-start probe returns unauthenticated (e.g. expired cookie / 401)
+    const mockFetchSameOrigin: typeof fetch = async (input) => {
+      const url = String(input);
+      if (url.endsWith("/api/auth/status")) {
+        return jsonResponse({
+          initialized: true,
+          authenticated: false,
+          hasEnvPassword: false,
+          hasUsername: true,
+          username: null,
+          vaultSalt: null,
+        });
+      }
+      return jsonResponse({ error: "Unauthorized" }, 401);
+    };
+
+    const { result, unmount } = renderHook(() =>
+      useCloudAndModelRuntime({
+        storage,
+        fetchImpl: mockFetchSameOrigin,
+        syncConfig: { pollIntervalMs: 0, debounceMs: 60_000 },
+        tabSyncChannel: null,
+        onRemoteDataApplied: async () => {},
+        onStreamEvent: () => {},
+      }),
+    );
+
+    await waitFor(async () => {
+      expect(result.current.authProbeSettled).toBe(true);
+      expect(await storage.getLocalSecret("research:tavily")).toBeNull();
+    });
+    // Both in-memory cache and savedResearchKeyProviders MUST be empty (do NOT display "已配密钥" for undecryptable cloud ciphertext)
+    expect(result.current.getResearchClientContext().apiKeys).toEqual({});
+    expect(result.current.savedResearchKeyProviders.has("tavily")).toBe(false);
+    unmount();
+
+    // Part B: Cross-origin 401 (`clearSharedStorage: false`) STILL zeroes in-memory research key cache & savedResearchKeyProviders!
+    const crossOriginStorage = new MemoryStorage({ clientId: "r2-p01-cross-origin" });
+    await crossOriginStorage.setLocalSecret("research:brave", "BSA-cross-origin-key");
+    const crossBase = "https://cross-origin.example.com";
+    setCrossOriginAuthToken(crossBase, "stale-bearer-token");
+
+    const { result: crossRes, unmount: unmountCross } = renderHook(() =>
+      useCloudAndModelRuntime({
+        storage: crossOriginStorage,
+        fetchImpl: mockFetchSameOrigin,
+        syncConfig: { apiBaseUrl: crossBase, pollIntervalMs: 0, debounceMs: 60_000 },
+        tabSyncChannel: null,
+        onRemoteDataApplied: async () => {},
+        onStreamEvent: () => {},
+      }),
+    );
+
+    await waitFor(() => {
+      expect(crossRes.current.authProbeSettled).toBe(true);
+      expect(crossRes.current.getResearchClientContext().apiKeys).toEqual({});
+      expect(crossRes.current.savedResearchKeyProviders.size).toBe(0);
+    });
+    // Shared storage stays untouched for sibling tabs in cross-origin mode
+    expect(await crossOriginStorage.getLocalSecret("research:brave")).toBe("BSA-cross-origin-key");
+    unmountCross();
+  });
+
+  it("[v1.2-M2b R2 P0-1] isolates offline research keys & prefs on server switch, unbind, and cloud_only deferred sync", async () => {
+    const storage = new MemoryStorage({ clientId: "r2-p01-switch-server" });
+    const saltB = generateVaultSaltBase64(32);
+    const serverA = "https://server-a.example.com";
+    const serverB = "https://server-b.example.com";
+    const pushedSettings: string[] = [];
+
+    const mockFetch: typeof fetch = async (input, init) => {
+      const url = String(input);
+      if (url.endsWith("/api/auth/status")) {
+        return jsonResponse({
+          initialized: true,
+          authenticated: false,
+          hasEnvPassword: false,
+          hasUsername: false,
+          username: null,
+          vaultSalt: null,
+        });
+      }
+      if (url.endsWith("/api/auth/login")) {
+        return jsonResponse({
+          ok: true,
+          token: "bearer-server-b",
+          expiresAt: Date.now() + 86_400_000,
+          hasUsername: false,
+          username: null,
+          vaultSalt: saltB,
+        });
+      }
+      if (url.includes("/api/sync/pull")) {
+        return jsonResponse({
+          headSeq: 0,
+          nextCursor: 0,
+          hasMore: false,
+          changes: {
+            workspaces: [],
+            workspace_links: [],
+            nodes: [],
+            edges: [],
+            provider_profiles: [],
+            user_settings: [],
+          },
+        } satisfies SyncPullResponse);
+      }
+      if (url.endsWith("/api/sync/push")) {
+        const body = JSON.parse(String(init?.body ?? "{}")) as {
+          ops: Array<{ opId: string; entity: string; record: Record<string, unknown> }>;
+        };
+        for (const op of body.ops) {
+          if (op.entity === "user_settings" && typeof op.record.settings_json === "string") {
+            pushedSettings.push(op.record.settings_json);
+          }
+        }
+        return jsonResponse({
+          serverSeq: 1,
+          accepted: body.ops.map((op, i) => ({ opId: op.opId, seq: i + 1 })),
+          conflicts: [],
+        } satisfies SyncPushResponse);
+      }
+      return jsonResponse({ ok: true });
+    };
+
+    const { result, unmount } = renderHook(() =>
+      useCloudAndModelRuntime({
+        storage,
+        fetchImpl: mockFetch,
+        syncConfig: { apiBaseUrl: serverA, pollIntervalMs: 0, debounceMs: 5 },
+        tabSyncChannel: null,
+        onRemoteDataApplied: async () => {},
+        onStreamEvent: () => {},
+      }),
+    );
+
+    await waitFor(() => {
+      expect(result.current.authProbeSettled).toBe(true);
+    });
+
+    // Account A saves an offline Tavily key while unauthenticated on serverA
+    await act(async () => {
+      const saved = await result.current.saveResearchSettings({
+        defaultSearchProvider: "tavily",
+        defaultAgentMode: "explore",
+        keyProvider: "tavily",
+        apiKey: "tvly-account-a-offline-secret",
+      });
+      expect(saved.ok).toBe(true);
+    });
+    expect(await storage.getLocalSecret("research:tavily")).toBe("tvly-account-a-offline-secret");
+    expect(window.localStorage.getItem(LOCAL_RESEARCH_PREFS_STORAGE_KEY)).not.toBeNull();
+
+    // Switch directly to serverB via handleLogin({ baseUrl: serverB }) -> MUST purge Account A's offline key BEFORE login/promotion!
+    await act(async () => {
+      const loginRes = await result.current.handleLogin("server-b-password-123", undefined, {
+        baseUrl: serverB,
+      });
+      expect(loginRes.ok).toBe(true);
+    });
+
+    expect(await storage.getLocalSecret("research:tavily")).toBeNull();
+    expect(window.localStorage.getItem(LOCAL_RESEARCH_PREFS_STORAGE_KEY)).toBeNull();
+    // Account A's key MUST NOT have been promoted into Account B's cloud vault!
+    const storedOnB = await storage.getEntity("user_settings", DEFAULT_USER_SETTINGS_ID);
+    expect(storedOnB?.settings_json ?? "").not.toContain("encryptedProviderVault");
+    expect(pushedSettings.join("\n")).not.toContain("encryptedProviderVault");
+
+    // Save a new key on serverB, then unbind server -> MUST unconditionally clear all local research secrets & prefs!
+    await act(async () => {
+      const savedB = await result.current.saveResearchSettings({
+        defaultSearchProvider: "exa",
+        keyProvider: "exa",
+        apiKey: "exa-account-b-secret",
+      });
+      expect(savedB.ok).toBe(true);
+    });
+    expect(await storage.getLocalSecret("research:exa")).toBe("exa-account-b-secret");
+
+    await act(async () => {
+      await result.current.handleUnbindServer({ clearLocalData: false });
+    });
+    expect(await storage.getLocalSecret("research:exa")).toBeNull();
+    expect(window.localStorage.getItem(LOCAL_RESEARCH_PREFS_STORAGE_KEY)).toBeNull();
+    expect(result.current.getResearchClientContext().apiKeys).toEqual({});
+
+    // Test deferred cloud_only sync clears local research secrets, cache & prefs
+    await act(async () => {
+      await result.current.saveResearchSettings({
+        defaultSearchProvider: "serper",
+        keyProvider: "serper",
+        apiKey: "serper-local-trial-secret",
+      });
+    });
+    await act(async () => {
+      const deferredLogin = await result.current.handleLogin("server-b-password-123", undefined, {
+        baseUrl: serverB,
+        deferSync: true,
+      });
+      expect(deferredLogin.ok).toBe(true);
+    });
+    await act(async () => {
+      await result.current.completeDeferredCloudSync("cloud_only");
+    });
+    expect(await storage.getLocalSecret("research:serper")).toBeNull();
+    expect(window.localStorage.getItem(LOCAL_RESEARCH_PREFS_STORAGE_KEY)).toBeNull();
+    expect(result.current.getResearchClientContext().apiKeys).toEqual({});
+
+    unmount();
+  });
+
+  it("[v1.2-M2b R2 P1-1 & P1-2] fails closed when saving research key with locked vault, guards promotion on initialSyncSucceeded, and promotes on probeAndMaybeStartSync", async () => {
+    const salt = generateVaultSaltBase64(32);
+
+    // Part A: Authenticated with masterKey === null (vault locked / missing master key in IDB) -> fail-closed!
+    const lockedStorage = new MemoryStorage({ clientId: "r2-p11-locked" });
+    const mockLockedFetch: typeof fetch = async (input) => {
+      const url = String(input);
+      if (url.endsWith("/api/auth/status")) {
+        return jsonResponse({
+          initialized: true,
+          authenticated: true,
+          hasEnvPassword: false,
+          hasUsername: false,
+          username: null,
+          vaultSalt: salt,
+        });
+      }
+      if (url.includes("/api/sync/pull")) {
+        return jsonResponse({
+          headSeq: 0,
+          nextCursor: 0,
+          hasMore: false,
+          changes: {
+            workspaces: [],
+            workspace_links: [],
+            nodes: [],
+            edges: [],
+            provider_profiles: [],
+            user_settings: [],
+          },
+        } satisfies SyncPullResponse);
+      }
+      return jsonResponse({ serverSeq: 0, accepted: [], conflicts: [] });
+    };
+
+    const { result: lockedRes, unmount: unmountLocked } = renderHook(() =>
+      useCloudAndModelRuntime({
+        storage: lockedStorage,
+        fetchImpl: mockLockedFetch,
+        syncConfig: { pollIntervalMs: 0, debounceMs: 60_000 },
+        tabSyncChannel: null,
+        onRemoteDataApplied: async () => {},
+        onStreamEvent: () => {},
+      }),
+    );
+
+    await waitFor(() => {
+      expect(lockedRes.current.authStatus.authenticated).toBe(true);
+      expect(lockedRes.current.masterKeyReady).toBe(false);
+    });
+
+    await act(async () => {
+      const saveRes = await lockedRes.current.saveResearchSettings({
+        defaultSearchProvider: "tavily",
+        keyProvider: "tavily",
+        apiKey: "tvly-must-not-write-when-locked",
+      });
+      expect(saveRes.ok).toBe(false);
+      expect(saveRes.error).toContain("解锁");
+    });
+    // Must NOT have written plaintext to local_secrets when fail-closed!
+    expect(await lockedStorage.getLocalSecret("research:tavily")).toBeNull();
+    unmountLocked();
+
+    // Part B: P1-2 initialSyncSucceeded guard prevents promotion when initial sync fails!
+    const failSyncStorage = new MemoryStorage({ clientId: "r2-p12-fail-sync" });
+    await failSyncStorage.setLocalSecret("research:tavily", "tvly-offline-pending");
+    const mockFailSyncFetch: typeof fetch = async (input) => {
+      const url = String(input);
+      if (url.endsWith("/api/auth/status")) {
+        return jsonResponse({
+          initialized: true,
+          authenticated: false,
+          hasEnvPassword: false,
+          hasUsername: false,
+          username: null,
+          vaultSalt: null,
+        });
+      }
+      if (url.endsWith("/api/auth/login")) {
+        return jsonResponse({
+          ok: true,
+          expiresAt: Date.now() + 86_400_000,
+          hasUsername: false,
+          username: null,
+          vaultSalt: salt,
+        });
+      }
+      // Sync pull fails with 503 -> initialSyncSucceeded MUST be false!
+      return jsonResponse({ error: "Service unavailable" }, 503);
+    };
+
+    const { result: failSyncRes, unmount: unmountFailSync } = renderHook(() =>
+      useCloudAndModelRuntime({
+        storage: failSyncStorage,
+        fetchImpl: mockFailSyncFetch,
+        syncConfig: { pollIntervalMs: 0, debounceMs: 60_000 },
+        tabSyncChannel: null,
+        onRemoteDataApplied: async () => {},
+        onStreamEvent: () => {},
+      }),
+    );
+    await waitFor(() => expect(failSyncRes.current.authProbeSettled).toBe(true));
+
+    await act(async () => {
+      const loginRes = await failSyncRes.current.handleLogin("owner-pass-123");
+      expect(loginRes.ok).toBe(true);
+    });
+    // Because initial sync failed, user_settings MUST NOT be written with a promotion LWW overwrite!
+    expect(await failSyncStorage.getEntity("user_settings", DEFAULT_USER_SETTINGS_ID)).toBeNull();
+    unmountFailSync();
+
+    // Part C: P1-1 probeAndMaybeStartSync promotes offline key once initial sync succeeds with unlocked masterKey!
+    const probeStorage = new MemoryStorage({ clientId: "r2-p11-probe-promote" });
+    const masterKey = await deriveMasterKey("probe-pass-123", salt);
+    await new MasterKeyStore(probeStorage).saveMasterKey(masterKey, salt);
+    await probeStorage.setLocalSecret("research:tavily", "tvly-probe-offline-key");
+
+    const { result: probeRes, unmount: unmountProbe } = renderHook(() =>
+      useCloudAndModelRuntime({
+        storage: probeStorage,
+        fetchImpl: mockLockedFetch,
+        syncConfig: { pollIntervalMs: 0, debounceMs: 60_000 },
+        tabSyncChannel: null,
+        onRemoteDataApplied: async () => {},
+        onStreamEvent: () => {},
+      }),
+    );
+
+    await waitFor(async () => {
+      expect(probeRes.current.masterKeyReady).toBe(true);
+      const promotedRec = await probeStorage.getEntity("user_settings", DEFAULT_USER_SETTINGS_ID);
+      expect(promotedRec).not.toBeNull();
+      expect(promotedRec?.settings_json).toContain("encryptedProviderVault");
+      expect(promotedRec?.settings_json).toContain("tavily");
+    });
+    unmountProbe();
   });
 });
