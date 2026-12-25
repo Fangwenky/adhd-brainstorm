@@ -2730,4 +2730,99 @@ describe("local-first incremental sync API (/api/sync/*)", () => {
     );
     expect(providerTableBypassPush.status).toBe(400);
   });
+
+  it("[v1.2-M2b P1-4] enforces VAULT_SALT_MISMATCH on user_settings.research.encryptedProviderVault v2 envelopes while allowing matching salt", async () => {
+    const { app, env, authHeaders, handle } = await setupAuthedApi();
+    const vaultSaltRow = handle.sqlite
+      .prepare("SELECT value FROM meta WHERE key = 'auth_vault_salt'")
+      .get() as { value: string };
+    const currentSalt = vaultSaltRow.value;
+    const staleSalt = btoa("stale-research-vault-salt-32byte");
+
+    const buildSettingsJson = (salt: string) =>
+      JSON.stringify({
+        theme: "paper",
+        enablePromptCache: true,
+        defaultNewWorkspaceCardKind: "note",
+        motionPreference: "system",
+        atlasFloatEnabled: true,
+        defaultProfileId: null,
+        fontScale: "standard",
+        research: {
+          defaultSearchProvider: "tavily",
+          defaultAgentMode: "explore",
+          encryptedProviderVault: {
+            tavily: {
+              v: 2,
+              salt,
+              iv: "MTIzNDU2Nzg5MDEy",
+              ct: "Y2lwaGVydGV4dC10YXZpbHk=",
+            },
+          },
+        },
+      });
+
+    // 1. Stale-salt research vault envelope -> MUST reject with 409 VAULT_SALT_MISMATCH leaving D1 untouched
+    const staleRes = await app.request(
+      "https://worker.example/api/sync/push",
+      {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({
+          clientId: "client-v12-stale",
+          ops: [
+            {
+              opId: "op-v12-stale-research-vault",
+              entity: "user_settings",
+              id: "default",
+              record: { settings_json: buildSettingsJson(staleSalt) },
+              updatedAt: 50_000,
+              clientRev: 1,
+              deletedAt: null,
+            },
+          ],
+        }),
+      },
+      env,
+    );
+    expect(staleRes.status).toBe(409);
+    const staleBody = (await staleRes.json()) as { code?: string };
+    expect(staleBody.code).toBe("VAULT_SALT_MISMATCH");
+
+    const storedAfterReject = handle.sqlite
+      .prepare("SELECT settings_json FROM user_settings WHERE id = 'default'")
+      .get();
+    expect(storedAfterReject).toBeUndefined();
+
+    // 2. Matching current vault_salt -> MUST succeed (200) and persist
+    const okRes = await app.request(
+      "https://worker.example/api/sync/push",
+      {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({
+          clientId: "client-v12-ok",
+          ops: [
+            {
+              opId: "op-v12-valid-research-vault",
+              entity: "user_settings",
+              id: "default",
+              record: { settings_json: buildSettingsJson(currentSalt) },
+              updatedAt: 51_000,
+              clientRev: 1,
+              deletedAt: null,
+            },
+          ],
+        }),
+      },
+      env,
+    );
+    expect(okRes.status).toBe(200);
+    const okBody = (await okRes.json()) as SyncPushResponse;
+    expect(okBody.accepted).toHaveLength(1);
+    const storedAfterAccept = handle.sqlite
+      .prepare("SELECT settings_json FROM user_settings WHERE id = 'default'")
+      .get() as { settings_json: string } | undefined;
+    expect(storedAfterAccept?.settings_json).toContain(currentSalt);
+  });
 });

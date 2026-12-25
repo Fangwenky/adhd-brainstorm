@@ -1,7 +1,9 @@
 import {
   containsPlaintextSecretField,
+  DEFAULT_USER_SETTINGS_ID,
   type EncryptedSecretEnvelope,
   isEncryptedSecretJson,
+  parseSyncedUserSettingsJson,
 } from "@adhd-brainstorm/shared";
 import { Hono } from "hono";
 import {
@@ -47,6 +49,12 @@ interface ReencryptedSecretItem {
   readonly encryptedSecret: string;
 }
 
+interface ReencryptedSettingsItem {
+  readonly id: string;
+  readonly settingsJson: string;
+  readonly v2VaultKeys: ReadonlySet<string>;
+}
+
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
@@ -86,11 +94,32 @@ function parseEncryptedEnvelope(raw: string): EncryptedSecretEnvelope | null {
   }
 }
 
+function extractV2ResearchVaultProviderKeys(settingsJson: string): Set<string> {
+  const parsed = parseSyncedUserSettingsJson(settingsJson);
+  const vault = parsed?.research?.encryptedProviderVault;
+  const keys = new Set<string>();
+  if (!vault) {
+    return keys;
+  }
+  for (const [providerKey, envelope] of Object.entries(vault)) {
+    if (envelope.v === 2) {
+      keys.add(providerKey);
+    }
+  }
+  return keys;
+}
+
+function isMissingUserSettingsTableError(err: unknown): boolean {
+  const message = err instanceof Error ? err.message : String(err);
+  return /no such table:\s*user_settings/i.test(message);
+}
+
 function parseChangePasswordReencryptionInput(body: Record<string, unknown>):
   | {
       readonly ok: true;
       readonly newVaultSalt: string | null;
       readonly items: readonly ReencryptedSecretItem[];
+      readonly settingsItems: readonly ReencryptedSettingsItem[];
     }
   | { readonly ok: false; readonly error: string } {
   const hasNewVaultSalt = body.newVaultSalt !== undefined;
@@ -119,57 +148,137 @@ function parseChangePasswordReencryptionInput(body: Record<string, unknown>):
     };
   }
   const rawList = hasReencryptedSecrets ? body.reencryptedSecrets : body.reencryptedProfiles;
-  if (rawList === undefined) {
-    return { ok: true, newVaultSalt, items: [] };
-  }
-  if (!Array.isArray(rawList)) {
-    return { ok: false, error: "reencryptedSecrets must be an array" };
-  }
-  if (rawList.length > 0 && newVaultSalt === null) {
-    return {
-      ok: false,
-      error: "newVaultSalt is required when submitting reencryptedSecrets",
-    };
-  }
-
   const items: ReencryptedSecretItem[] = [];
-  const seenProfileIds = new Set<string>();
-
-  for (const rawItem of rawList) {
-    if (!isPlainRecord(rawItem) || containsPlaintextSecretField(rawItem)) {
-      return { ok: false, error: "Invalid reencrypted secret entry" };
+  if (rawList !== undefined) {
+    if (!Array.isArray(rawList)) {
+      return { ok: false, error: "reencryptedSecrets must be an array" };
     }
-    const rawId = rawItem.profileId !== undefined ? rawItem.profileId : rawItem.id;
-    if (typeof rawId !== "string" || rawId.trim().length === 0) {
-      return { ok: false, error: "Each reencrypted secret entry requires a non-empty profileId" };
-    }
-    if (seenProfileIds.has(rawId)) {
-      return { ok: false, error: `Duplicate profileId in reencryptedSecrets: ${rawId}` };
-    }
-    seenProfileIds.add(rawId);
-
-    const rawEncrypted = rawItem.encryptedSecret;
-    if (typeof rawEncrypted !== "string") {
-      return { ok: false, error: "encryptedSecret must be a valid v2 encrypted envelope JSON" };
-    }
-    const envelope = parseEncryptedEnvelope(rawEncrypted);
-    if (envelope?.v !== 2) {
+    if (rawList.length > 0 && newVaultSalt === null) {
       return {
         ok: false,
-        error: "Each reencrypted encryptedSecret must be a valid v2 encrypted envelope",
-      };
-    }
-    if (envelope.salt !== newVaultSalt) {
-      return {
-        ok: false,
-        error: "Each reencrypted encryptedSecret salt must match newVaultSalt",
+        error: "newVaultSalt is required when submitting reencryptedSecrets",
       };
     }
 
-    items.push({ profileId: rawId, encryptedSecret: rawEncrypted });
+    const seenProfileIds = new Set<string>();
+
+    for (const rawItem of rawList) {
+      if (!isPlainRecord(rawItem) || containsPlaintextSecretField(rawItem)) {
+        return { ok: false, error: "Invalid reencrypted secret entry" };
+      }
+      const rawId = rawItem.profileId !== undefined ? rawItem.profileId : rawItem.id;
+      if (typeof rawId !== "string" || rawId.trim().length === 0) {
+        return {
+          ok: false,
+          error: "Each reencrypted secret entry requires a non-empty profileId",
+        };
+      }
+      if (seenProfileIds.has(rawId)) {
+        return { ok: false, error: `Duplicate profileId in reencryptedSecrets: ${rawId}` };
+      }
+      seenProfileIds.add(rawId);
+
+      const rawEncrypted = rawItem.encryptedSecret;
+      if (typeof rawEncrypted !== "string") {
+        return {
+          ok: false,
+          error: "encryptedSecret must be a valid v2 encrypted envelope JSON",
+        };
+      }
+      const envelope = parseEncryptedEnvelope(rawEncrypted);
+      if (envelope?.v !== 2) {
+        return {
+          ok: false,
+          error: "Each reencrypted encryptedSecret must be a valid v2 encrypted envelope",
+        };
+      }
+      if (envelope.salt !== newVaultSalt) {
+        return {
+          ok: false,
+          error: "Each reencrypted encryptedSecret salt must match newVaultSalt",
+        };
+      }
+
+      items.push({ profileId: rawId, encryptedSecret: rawEncrypted });
+    }
   }
 
-  return { ok: true, newVaultSalt, items };
+  const settingsItems: ReencryptedSettingsItem[] = [];
+  const rawSettings = body.reencryptedSettings;
+  if (rawSettings !== undefined) {
+    const rawSettingsList = Array.isArray(rawSettings)
+      ? rawSettings
+      : isPlainRecord(rawSettings)
+        ? [rawSettings]
+        : null;
+    if (rawSettingsList === null) {
+      return { ok: false, error: "reencryptedSettings must be an object or array" };
+    }
+    if (rawSettingsList.length > 0 && newVaultSalt === null) {
+      return {
+        ok: false,
+        error: "newVaultSalt is required when submitting reencryptedSettings",
+      };
+    }
+
+    const seenSettingsIds = new Set<string>();
+    for (const rawEntry of rawSettingsList) {
+      if (!isPlainRecord(rawEntry) || containsPlaintextSecretField(rawEntry)) {
+        return { ok: false, error: "Invalid reencryptedSettings entry" };
+      }
+      const rawId =
+        rawEntry.id !== undefined
+          ? rawEntry.id
+          : Array.isArray(rawSettings)
+            ? undefined
+            : DEFAULT_USER_SETTINGS_ID;
+      if (typeof rawId !== "string" || rawId.trim().length === 0) {
+        return {
+          ok: false,
+          error: "Each reencryptedSettings entry requires a non-empty id",
+        };
+      }
+      if (seenSettingsIds.has(rawId)) {
+        return { ok: false, error: `Duplicate id in reencryptedSettings: ${rawId}` };
+      }
+      seenSettingsIds.add(rawId);
+
+      const rawJson =
+        rawEntry.settingsJson !== undefined ? rawEntry.settingsJson : rawEntry.settings_json;
+      const parsedSettings = parseSyncedUserSettingsJson(rawJson);
+      if (!parsedSettings) {
+        return {
+          ok: false,
+          error: "Each reencryptedSettings entry requires valid settingsJson",
+        };
+      }
+
+      const v2VaultKeys = new Set<string>();
+      const vault = parsedSettings.research?.encryptedProviderVault;
+      if (vault) {
+        for (const [providerKey, envelope] of Object.entries(vault)) {
+          if (envelope.v === 2) {
+            if (envelope.salt !== newVaultSalt) {
+              return {
+                ok: false,
+                error:
+                  "Each reencrypted research encryptedProviderVault v2 envelope salt must match newVaultSalt",
+              };
+            }
+            v2VaultKeys.add(providerKey);
+          }
+        }
+      }
+
+      settingsItems.push({
+        id: rawId,
+        settingsJson: JSON.stringify(parsedSettings),
+        v2VaultKeys,
+      });
+    }
+  }
+
+  return { ok: true, newVaultSalt, items, settingsItems };
 }
 
 export function createAuthRoutes(now: () => number) {
@@ -554,12 +663,27 @@ export function createAuthRoutes(now: () => number) {
     // Compute 100k PBKDF2 password hash BEFORE querying D1 state to minimize the TOCTOU window.
     const nextHash = await hashPassword(body.newPassword);
 
-    // Verify re-encrypted profile IDs and vault salt rotation against D1 BEFORE mutating anything.
-    const [currentVaultSalt, activeProfilesResult] = await Promise.all([
+    // Verify re-encrypted profile IDs, user_settings research vaults, and vault salt rotation against D1 BEFORE mutating anything.
+    let userSettingsTableAvailable = true;
+    const loadActiveUserSettings = async () => {
+      try {
+        return await db
+          .prepare("SELECT id, settings_json FROM user_settings WHERE deleted_at IS NULL")
+          .all<{ id: string; settings_json: string }>();
+      } catch (err) {
+        if (isMissingUserSettingsTableError(err)) {
+          userSettingsTableAvailable = false;
+          return { results: [] as { id: string; settings_json: string }[] };
+        }
+        throw err;
+      }
+    };
+    const [currentVaultSalt, activeProfilesResult, activeSettingsResult] = await Promise.all([
       getMetaValue(db, META_KEY_VAULT_SALT),
       db
         .prepare("SELECT id, encrypted_secret FROM provider_profiles WHERE deleted_at IS NULL")
         .all<{ id: string; encrypted_secret: string | null }>(),
+      loadActiveUserSettings(),
     ]);
     if (
       reencryption.newVaultSalt !== null &&
@@ -581,12 +705,30 @@ export function createAuthRoutes(now: () => number) {
       }
     }
 
+    const activeSettingsRows = activeSettingsResult.results ?? [];
+    const activeSettingsIdSet = new Set(activeSettingsRows.map((row) => row.id));
+    const activeV2SettingsKeysById = new Map<string, Set<string>>();
+    for (const row of activeSettingsRows) {
+      const v2Keys = extractV2ResearchVaultProviderKeys(row.settings_json);
+      if (v2Keys.size > 0) {
+        activeV2SettingsKeysById.set(row.id, v2Keys);
+      }
+    }
+
     const suppliedIdSet = new Set<string>();
     for (const item of reencryption.items) {
       if (!activeIdSet.has(item.profileId)) {
         return c.json({ error: `Unknown or deleted provider profile: ${item.profileId}` }, 400);
       }
       suppliedIdSet.add(item.profileId);
+    }
+
+    const suppliedSettingsById = new Map<string, ReencryptedSettingsItem>();
+    for (const item of reencryption.settingsItems) {
+      if (!activeSettingsIdSet.has(item.id)) {
+        return c.json({ error: `Unknown or deleted user_settings: ${item.id}` }, 400);
+      }
+      suppliedSettingsById.set(item.id, item);
     }
 
     if (activeV2Ids.size > 0) {
@@ -607,6 +749,39 @@ export function createAuthRoutes(now: () => number) {
             },
             400,
           );
+        }
+      }
+    }
+
+    if (activeV2SettingsKeysById.size > 0) {
+      if (reencryption.newVaultSalt === null) {
+        return c.json(
+          {
+            error:
+              "newVaultSalt and reencryptedSettings are required when v2 encrypted research vault entries exist",
+          },
+          400,
+        );
+      }
+      for (const [requiredSettingsId, requiredProviderKeys] of activeV2SettingsKeysById) {
+        const supplied = suppliedSettingsById.get(requiredSettingsId);
+        if (!supplied) {
+          return c.json(
+            {
+              error: `All active v2 encrypted research vault settings must be re-encrypted on password change (missing ${requiredSettingsId})`,
+            },
+            400,
+          );
+        }
+        for (const providerKey of requiredProviderKeys) {
+          if (!supplied.v2VaultKeys.has(providerKey)) {
+            return c.json(
+              {
+                error: `All active v2 encrypted research vault provider keys must be re-encrypted on password change (missing ${requiredSettingsId}.${providerKey})`,
+              },
+              400,
+            );
+          }
         }
       }
     }
@@ -669,29 +844,93 @@ export function createAuthRoutes(now: () => number) {
       );
     }
 
+    const settingsUpdateIndices: number[] = [];
+    for (const item of reencryption.settingsItems) {
+      settingsUpdateIndices.push(statements.length);
+      statements.push(
+        db
+          .prepare(
+            `UPDATE user_settings
+             SET settings_json = ?,
+                 updated_at = MAX(updated_at + 1, ?),
+                 client_rev = client_rev + 1,
+                 seq = (SELECT last_seq + 1 FROM sync_state WHERE id = 1)
+             WHERE id = ? AND deleted_at IS NULL`,
+          )
+          .bind(item.settingsJson, nowMs, item.id),
+      );
+      statements.push(
+        db
+          .prepare(
+            `UPDATE sync_state
+             SET last_seq = last_seq + 1
+             WHERE id = 1
+               AND EXISTS (
+                 SELECT 1 FROM user_settings
+                 WHERE id = ? AND deleted_at IS NULL AND seq = last_seq + 1
+               )`,
+          )
+          .bind(item.id),
+      );
+    }
+
     // Atomic SQL post-condition assertion inside the same transaction:
-    // If any active v2 provider_profile still has a mismatched salt (e.g. concurrent sync/push),
-    // setting meta.value = NULL triggers a NOT NULL constraint error and rolls back the entire batch.
-    statements.push(
-      db
-        .prepare(
-          `UPDATE meta
-           SET value = CASE
-             WHEN EXISTS (
-               SELECT 1
-               FROM provider_profiles
-               WHERE deleted_at IS NULL
-                 AND encrypted_secret IS NOT NULL
-                 AND json_valid(encrypted_secret)
-                 AND json_extract(encrypted_secret, '$.v') = 2
-                 AND json_extract(encrypted_secret, '$.salt') IS NOT ?
-             ) THEN NULL
-             ELSE value
-           END
-           WHERE key = ?`,
-        )
-        .bind(resolvedVaultSalt, META_KEY_VAULT_SALT),
-    );
+    // If any active v2 provider_profile OR user_settings.research.encryptedProviderVault still has
+    // a mismatched salt (e.g. concurrent sync/push), setting meta.value = NULL triggers a NOT NULL
+    // constraint error and rolls back the entire batch.
+    if (userSettingsTableAvailable) {
+      statements.push(
+        db
+          .prepare(
+            `UPDATE meta
+             SET value = CASE
+               WHEN EXISTS (
+                 SELECT 1
+                 FROM provider_profiles
+                 WHERE deleted_at IS NULL
+                   AND encrypted_secret IS NOT NULL
+                   AND json_valid(encrypted_secret)
+                   AND json_extract(encrypted_secret, '$.v') = 2
+                   AND json_extract(encrypted_secret, '$.salt') IS NOT ?
+               )
+               OR EXISTS (
+                 SELECT 1
+                 FROM user_settings,
+                      json_each(json_extract(user_settings.settings_json, '$.research.encryptedProviderVault')) AS rv
+                 WHERE user_settings.deleted_at IS NULL
+                   AND json_valid(user_settings.settings_json)
+                   AND json_type(user_settings.settings_json, '$.research.encryptedProviderVault') = 'object'
+                   AND json_extract(rv.value, '$.v') = 2
+                   AND json_extract(rv.value, '$.salt') IS NOT ?
+               ) THEN NULL
+               ELSE value
+             END
+             WHERE key = ?`,
+          )
+          .bind(resolvedVaultSalt, resolvedVaultSalt, META_KEY_VAULT_SALT),
+      );
+    } else {
+      statements.push(
+        db
+          .prepare(
+            `UPDATE meta
+             SET value = CASE
+               WHEN EXISTS (
+                 SELECT 1
+                 FROM provider_profiles
+                 WHERE deleted_at IS NULL
+                   AND encrypted_secret IS NOT NULL
+                   AND json_valid(encrypted_secret)
+                   AND json_extract(encrypted_secret, '$.v') = 2
+                   AND json_extract(encrypted_secret, '$.salt') IS NOT ?
+               ) THEN NULL
+               ELSE value
+             END
+             WHERE key = ?`,
+          )
+          .bind(resolvedVaultSalt, META_KEY_VAULT_SALT),
+      );
+    }
 
     const seqQueryIndex = statements.length;
     statements.push(db.prepare("SELECT last_seq FROM sync_state WHERE id = 1"));
@@ -724,6 +963,10 @@ export function createAuthRoutes(now: () => number) {
     for (const idx of profileUpdateIndices) {
       reencryptedCount += batchResults[idx]?.meta?.changes ?? 0;
     }
+    let reencryptedSettingsCount = 0;
+    for (const idx of settingsUpdateIndices) {
+      reencryptedSettingsCount += batchResults[idx]?.meta?.changes ?? 0;
+    }
 
     const { token, expiresAt } = await issueSessionToken(db, c.env, nowMs, nextVersion);
     if (isNativeTokenClient(body.client)) {
@@ -734,6 +977,7 @@ export function createAuthRoutes(now: () => number) {
           expiresAt,
           vaultSalt: resolvedVaultSalt,
           reencryptedCount,
+          ...(reencryptedSettingsCount > 0 ? { reencryptedSettingsCount } : {}),
           serverSeq,
         },
         200,
@@ -747,6 +991,7 @@ export function createAuthRoutes(now: () => number) {
         expiresAt,
         vaultSalt: resolvedVaultSalt,
         reencryptedCount,
+        ...(reencryptedSettingsCount > 0 ? { reencryptedSettingsCount } : {}),
         serverSeq,
       },
       200,

@@ -1,10 +1,15 @@
 import {
+  DEFAULT_SYNCED_RESEARCH_SETTINGS,
   DEFAULT_SYNCED_USER_SETTINGS,
   DEFAULT_USER_SETTINGS_ID,
+  type DefaultAgentMode,
   type EncryptedSecretEnvelope,
+  isDefaultAgentMode,
+  isSearchProviderId,
   normalizeSyncedResearchSettings,
   type ProviderProfile,
   parseSyncedUserSettingsJson,
+  type SearchProviderId,
   type SyncedResearchSettings,
   type SyncedUserSettings,
 } from "@adhd-brainstorm/shared";
@@ -12,6 +17,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   beginOpenRouterOAuth,
   DEFAULT_WORKER_PROXY_PATH,
+  executeNativeStreamHttpAsResponse,
   handleOpenRouterOAuthCallback,
   type ModelConnectionTestResult,
   type ModelTestAdapterKind,
@@ -29,6 +35,12 @@ import type { AvailableModelOption } from "../components/AiBranchCard.js";
 import { LOCAL_TRIAL_STORAGE_KEY } from "../components/AuthGateModal.js";
 import { CHAT_CHIP_USER_MSG_IDS_KEY } from "../components/BrainstormChatPanel.js";
 import type { SaveProviderProfileInput } from "../components/ModelDrawer.js";
+import type {
+  ResearchSearchTestResult,
+  ResearchSettingsSaveResult,
+  SaveResearchSettingsInput,
+  TestResearchSearchInput,
+} from "../components/ResearchSettingsSection.js";
 import {
   MasterKeyStore,
   migrateLegacyVaultSecretsWithPassphrase,
@@ -57,7 +69,12 @@ import {
   setNativeOfflineModeChosen,
   setPersistedApiBaseUrl,
 } from "../persistence/serverConfigStore.js";
-import { isNativeRuntime } from "../platform/index.js";
+import { getPlatformBridge, isNativeRuntime } from "../platform/index.js";
+import {
+  type ConcreteSearchProviderId,
+  type ResearchClientContext,
+  testResearchProviderConnection,
+} from "../research/researchClient.js";
 import { StreamCoordinator, type StreamCoordinatorEvent } from "../stream/streamCoordinator.js";
 import {
   type AuthActionResult,
@@ -189,7 +206,95 @@ const OFFLINE_AUTH_STATUS: CloudAuthStatus = {
 
 const SESSION_EXPIRES_STORAGE_KEY = "adhd_brainstorm_session_expires_v1";
 const DISMISSED_LEGACY_VAULT_STORAGE_KEY = "adhd_brainstorm_dismissed_legacy_vault_v1";
+export const LOCAL_RESEARCH_PREFS_STORAGE_KEY = "adhd_brainstorm_research_prefs_v1";
+export const RESEARCH_LOCAL_SECRET_PREFIX = "research:";
+const CONCRETE_SEARCH_PROVIDER_IDS: readonly ConcreteSearchProviderId[] = [
+  "tavily",
+  "brave",
+  "exa",
+  "serper",
+  "jina",
+];
 const THIRTY_DAYS_MS = 30 * 24 * 60 * 60 * 1000;
+
+function isConcreteSearchProviderId(value: string): value is ConcreteSearchProviderId {
+  return (CONCRETE_SEARCH_PROVIDER_IDS as readonly string[]).includes(value);
+}
+
+function getResearchLocalSecretId(provider: ConcreteSearchProviderId): string {
+  return `${RESEARCH_LOCAL_SECRET_PREFIX}${provider}`;
+}
+
+function loadLocalResearchPreferences(): {
+  readonly defaultSearchProvider: SearchProviderId;
+  readonly defaultAgentMode: DefaultAgentMode;
+} | null {
+  if (typeof window === "undefined") {
+    return null;
+  }
+  try {
+    const raw = window.localStorage.getItem(LOCAL_RESEARCH_PREFS_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed: unknown = JSON.parse(raw);
+    if (typeof parsed !== "object" || parsed === null) return null;
+    const rec = parsed as Record<string, unknown>;
+    return {
+      defaultSearchProvider: isSearchProviderId(rec.defaultSearchProvider)
+        ? rec.defaultSearchProvider
+        : DEFAULT_SYNCED_RESEARCH_SETTINGS.defaultSearchProvider,
+      defaultAgentMode: isDefaultAgentMode(rec.defaultAgentMode)
+        ? rec.defaultAgentMode
+        : (DEFAULT_SYNCED_RESEARCH_SETTINGS.defaultAgentMode ?? "fast"),
+    };
+  } catch {
+    return null;
+  }
+}
+
+function saveLocalResearchPreferences(research: SyncedResearchSettings): void {
+  if (typeof window === "undefined") {
+    return;
+  }
+  try {
+    window.localStorage.setItem(
+      LOCAL_RESEARCH_PREFS_STORAGE_KEY,
+      JSON.stringify({
+        defaultSearchProvider: research.defaultSearchProvider,
+        defaultAgentMode: research.defaultAgentMode ?? "fast",
+      }),
+    );
+  } catch {
+    // Ignore storage quota or privacy-mode errors.
+  }
+}
+
+function hasActiveV2ResearchVaultEntries(settingsJson: string): boolean {
+  const parsed = parseSyncedUserSettingsJson(settingsJson);
+  const vault = parsed?.research?.encryptedProviderVault;
+  if (!vault) {
+    return false;
+  }
+  return Object.values(vault).some((env) => env.v === 2);
+}
+
+function supportsModelNativeWebSearch(profile: ProviderProfile | null): boolean {
+  if (!profile) {
+    return false;
+  }
+  if (profile.adapterKind === "gemini") {
+    return true;
+  }
+  if (
+    profile.adapterKind === "openrouter_oauth" ||
+    profile.baseUrl.toLowerCase().includes("openrouter.ai")
+  ) {
+    return true;
+  }
+  if (profile.adapterKind === "anthropic") {
+    return true;
+  }
+  return false;
+}
 
 function readStoredSessionExpiresAt(): number | null {
   if (typeof window === "undefined") {
@@ -255,6 +360,7 @@ function writeDismissedLegacyVaultIds(ids: ReadonlySet<string>): void {
 
 function readInitialSyncedSettings(defaultProfileId: string | null = null): SyncedUserSettings {
   const local = loadLocalPreferences();
+  const localResearch = loadLocalResearchPreferences();
   return {
     theme: local.theme,
     enablePromptCache: local.enablePromptCache,
@@ -263,6 +369,7 @@ function readInitialSyncedSettings(defaultProfileId: string | null = null): Sync
     atlasFloatEnabled: local.atlasFloatEnabled,
     defaultProfileId,
     fontScale: local.fontScale,
+    ...(localResearch ? { research: localResearch } : {}),
   };
 }
 
@@ -549,6 +656,21 @@ export function useCloudAndModelRuntime({
   const [syncedSettings, setSyncedSettings] = useState<SyncedUserSettings>(() =>
     readInitialSyncedSettings(null),
   );
+  const [savedResearchKeyProviders, setSavedResearchKeyProviders] = useState<
+    ReadonlySet<SearchProviderId>
+  >(() => {
+    const initial = new Set<SearchProviderId>();
+    const vault = readInitialSyncedSettings(null).research?.encryptedProviderVault;
+    if (vault) {
+      for (const key of Object.keys(vault)) {
+        if (isSearchProviderId(key)) {
+          initial.add(key);
+        }
+      }
+    }
+    return initial;
+  });
+  const researchApiKeysCacheRef = useRef<Partial<Record<ConcreteSearchProviderId, string>>>({});
   const [busyIds, setBusyIds] = useState<ReadonlySet<string>>(() => new Set());
   const [deferredHydrationIds, setDeferredHydrationIds] = useState<ReadonlySet<string>>(
     () => new Set(),
@@ -756,6 +878,115 @@ export function useCloudAndModelRuntime({
     };
   }, []);
 
+  const refreshResearchKeyCache = useCallback(
+    async (settingsOverride?: SyncedUserSettings) => {
+      const targetSettings = settingsOverride ?? syncedSettingsRef.current;
+      const nextKeys: Partial<Record<ConcreteSearchProviderId, string>> = {};
+      const nextProviders = new Set<SearchProviderId>();
+      const vault = targetSettings.research?.encryptedProviderVault;
+      if (vault) {
+        for (const key of Object.keys(vault)) {
+          if (isSearchProviderId(key)) {
+            nextProviders.add(key);
+          }
+        }
+      }
+      for (const provider of CONCRETE_SEARCH_PROVIDER_IDS) {
+        try {
+          const secret = await storage.getLocalSecret(getResearchLocalSecretId(provider));
+          if (secret && secret.trim().length > 0) {
+            nextKeys[provider] = secret.trim();
+            nextProviders.add(provider);
+          }
+        } catch {
+          // Ignore individual storage read errors
+        }
+      }
+      researchApiKeysCacheRef.current = nextKeys;
+      if (isMountedRef.current) {
+        setSavedResearchKeyProviders(nextProviders);
+      }
+      return nextKeys;
+    },
+    [storage],
+  );
+
+  useEffect(() => {
+    void refreshResearchKeyCache();
+  }, [refreshResearchKeyCache]);
+
+  const autoDecryptV2ResearchVault = useCallback(
+    async (
+      masterKey: CryptoKey | null,
+      expectedAuthEpoch?: number,
+      expectedVaultSalt?: string | null,
+    ) => {
+      if (!masterKey) {
+        return;
+      }
+      const epoch = expectedAuthEpoch ?? authEpochRef.current;
+      const saltToEnforce =
+        expectedVaultSalt !== undefined
+          ? (expectedVaultSalt ?? undefined)
+          : (authStatusRef.current.vaultSalt ?? undefined);
+      const settingsRec = await storage.getEntity("user_settings", DEFAULT_USER_SETTINGS_ID);
+      if (
+        !isMountedRef.current ||
+        authEpochRef.current !== epoch ||
+        masterKeyRef.current !== masterKey
+      ) {
+        return;
+      }
+      if (!settingsRec || settingsRec.deleted_at !== null) {
+        return;
+      }
+      const parsed = parseSyncedUserSettingsJson(settingsRec.settings_json);
+      const vault = parsed?.research?.encryptedProviderVault;
+      if (!vault) {
+        return;
+      }
+      let decryptedAny = false;
+      for (const [providerKey, envelope] of Object.entries(vault)) {
+        if (!isConcreteSearchProviderId(providerKey) || envelope.v !== 2) {
+          continue;
+        }
+        try {
+          const plaintext = await decryptSecretWithMasterKey(
+            JSON.stringify(envelope),
+            masterKey,
+            saltToEnforce,
+          );
+          if (
+            !isMountedRef.current ||
+            authEpochRef.current !== epoch ||
+            masterKeyRef.current !== masterKey
+          ) {
+            return;
+          }
+          const secretId = getResearchLocalSecretId(providerKey);
+          const existingLocal = await storage.getLocalSecret(secretId);
+          if (
+            !isMountedRef.current ||
+            authEpochRef.current !== epoch ||
+            masterKeyRef.current !== masterKey
+          ) {
+            return;
+          }
+          if (existingLocal !== plaintext) {
+            await storage.setLocalSecret(secretId, plaintext);
+            decryptedAny = true;
+          }
+        } catch {
+          // Master key or vault salt mismatch for this research key; skip cleanly.
+        }
+      }
+      if (decryptedAny && isMountedRef.current && authEpochRef.current === epoch) {
+        await refreshResearchKeyCache(parsed);
+      }
+    },
+    [refreshResearchKeyCache, storage],
+  );
+
   const autoDecryptV2Profiles = useCallback(
     async (
       masterKey: CryptoKey | null,
@@ -815,11 +1046,12 @@ export function useCloudAndModelRuntime({
           // Master key or vault salt mismatch for this record; skip cleanly without throwing.
         }
       }
+      await autoDecryptV2ResearchVault(masterKey, epoch, saltToEnforce);
       if (decryptedAny && isMountedRef.current && authEpochRef.current === epoch) {
         await refreshProfilesAndOutbox();
       }
     },
-    [refreshProfilesAndOutbox, storage],
+    [autoDecryptV2ResearchVault, refreshProfilesAndOutbox, storage],
   );
 
   const clearCachedCloudSecretsAndVaultKey = useCallback(
@@ -859,6 +1091,18 @@ export function useCloudAndModelRuntime({
             }
           }
         }
+        const researchVault = syncedSettingsRef.current.research?.encryptedProviderVault;
+        if (researchVault) {
+          for (const providerKey of Object.keys(researchVault)) {
+            if (isConcreteSearchProviderId(providerKey)) {
+              await storage.deleteLocalSecret(getResearchLocalSecretId(providerKey));
+              if (authEpochRef.current !== epoch) {
+                return;
+              }
+            }
+          }
+        }
+        await refreshResearchKeyCache();
         if (isMountedRef.current && authEpochRef.current === epoch) {
           await refreshProfilesAndOutbox();
         }
@@ -866,7 +1110,7 @@ export function useCloudAndModelRuntime({
         // Best-effort cleanup on auth revocation/logout.
       }
     },
-    [masterKeyStore, refreshProfilesAndOutbox, storage],
+    [masterKeyStore, refreshProfilesAndOutbox, refreshResearchKeyCache, storage],
   );
 
   const scheduleCachedCloudSecretsCleanup = useCallback(
@@ -919,9 +1163,16 @@ export function useCloudAndModelRuntime({
         const parsed = parseSyncedUserSettingsJson(existing.settings_json);
         if (parsed) {
           mirrorSyncedSettingsToLocalPreferences(parsed);
+          if (parsed.research) {
+            saveLocalResearchPreferences(parsed.research);
+          }
           if (!sameSyncedSettings(syncedSettingsRef.current, parsed)) {
             syncedSettingsRef.current = parsed;
             setSyncedSettings(parsed);
+          }
+          await refreshResearchKeyCache(parsed);
+          if (!isMountedRef.current || authEpochRef.current !== epoch) {
+            return;
           }
           const [rawProfiles, secretIds] = await Promise.all([
             storage.listEntities("provider_profiles"),
@@ -995,7 +1246,7 @@ export function useCloudAndModelRuntime({
         }
       }
     },
-    [storage],
+    [refreshResearchKeyCache, storage],
   );
 
   const stopSyncEngine = useCallback(() => {
@@ -1567,6 +1818,9 @@ export function useCloudAndModelRuntime({
       if (hasLocalPreferencePatch) {
         mirrorSyncedSettingsToLocalPreferences(next);
       }
+      if (patch.research !== undefined) {
+        saveLocalResearchPreferences(normalizeSyncedResearchSettings(patch.research));
+      }
       onSyncedSettingsAppliedRef.current?.(next);
 
       if (authStatusRef.current.authenticated || syncEngineRef.current !== null) {
@@ -1578,6 +1832,78 @@ export function useCloudAndModelRuntime({
       }
     },
     [notifyLocalMutation, storage],
+  );
+
+  const promoteOfflineResearchKeysToCloudVault = useCallback(
+    async (masterKey: CryptoKey, vaultSalt: string, epoch: number) => {
+      const localKeys: Partial<Record<ConcreteSearchProviderId, string>> = {};
+      for (const provider of CONCRETE_SEARCH_PROVIDER_IDS) {
+        const secret = await storage.getLocalSecret(getResearchLocalSecretId(provider));
+        if (!isMountedRef.current || authEpochRef.current !== epoch) {
+          return;
+        }
+        if (secret && secret.trim().length > 0) {
+          localKeys[provider] = secret.trim();
+        }
+      }
+      const localProviderEntries = Object.entries(localKeys) as Array<
+        [ConcreteSearchProviderId, string]
+      >;
+      if (localProviderEntries.length === 0) {
+        return;
+      }
+
+      const existingRec = await storage.getEntity("user_settings", DEFAULT_USER_SETTINGS_ID);
+      if (!isMountedRef.current || authEpochRef.current !== epoch) {
+        return;
+      }
+      const baseSettings =
+        existingRec && existingRec.deleted_at === null
+          ? (parseSyncedUserSettingsJson(existingRec.settings_json) ?? syncedSettingsRef.current)
+          : syncedSettingsRef.current;
+      const baseResearch = normalizeSyncedResearchSettings(baseSettings.research);
+      const nextVault: Record<string, EncryptedSecretEnvelope> = {
+        ...(baseResearch.encryptedProviderVault ?? {}),
+      };
+
+      let changed = false;
+      for (const [provider, plaintext] of localProviderEntries) {
+        if (nextVault[provider]) {
+          continue;
+        }
+        const encryptedJson = await encryptSecretWithMasterKey(plaintext, masterKey, vaultSalt);
+        if (!isMountedRef.current || authEpochRef.current !== epoch) {
+          return;
+        }
+        nextVault[provider] = JSON.parse(encryptedJson) as EncryptedSecretEnvelope;
+        changed = true;
+      }
+      if (!changed) {
+        return;
+      }
+
+      const nextResearch: SyncedResearchSettings = {
+        defaultSearchProvider: baseResearch.defaultSearchProvider,
+        ...(baseResearch.defaultAgentMode !== undefined
+          ? { defaultAgentMode: baseResearch.defaultAgentMode }
+          : {}),
+        encryptedProviderVault: nextVault,
+      };
+      const nextSettings: SyncedUserSettings = {
+        ...baseSettings,
+        research: nextResearch,
+      };
+      syncedSettingsRef.current = nextSettings;
+      setSyncedSettings(nextSettings);
+      saveLocalResearchPreferences(nextResearch);
+      await storage.putEntity("user_settings", {
+        id: DEFAULT_USER_SETTINGS_ID,
+        settings_json: JSON.stringify(nextSettings),
+      });
+      await refreshResearchKeyCache(nextSettings);
+      await notifyLocalMutation();
+    },
+    [notifyLocalMutation, refreshResearchKeyCache, storage],
   );
 
   const saveProfile = useCallback(
@@ -1940,11 +2266,19 @@ export function useCloudAndModelRuntime({
         promoteLocalIfAbsent: true,
         expectedAuthEpoch: epoch,
       });
+      if (derivedKey && vaultSalt && isCurrentAuthContext(epoch, currentBaseUrl)) {
+        await autoDecryptV2ResearchVault(derivedKey, epoch, vaultSalt);
+        if (isCurrentAuthContext(epoch, currentBaseUrl)) {
+          await promoteOfflineResearchKeysToCloudVault(derivedKey, vaultSalt, epoch);
+        }
+      }
     },
     [
       autoDecryptV2Profiles,
+      autoDecryptV2ResearchVault,
       isCurrentAuthContext,
       notifyLocalMutation,
+      promoteOfflineResearchKeysToCloudVault,
       reconcileUserSettingsFromStorage,
       refreshProfilesAndOutbox,
       startSyncEngine,
@@ -2408,13 +2742,16 @@ export function useCloudAndModelRuntime({
                 window.localStorage.removeItem(DISMISSED_LEGACY_VAULT_STORAGE_KEY);
                 window.localStorage.removeItem(SESSION_EXPIRES_STORAGE_KEY);
                 window.localStorage.removeItem(CHAT_CHIP_USER_MSG_IDS_KEY);
+                window.localStorage.removeItem(LOCAL_RESEARCH_PREFS_STORAGE_KEY);
               } catch {
                 // Ignore storage access errors
               }
             }
+            researchApiKeysCacheRef.current = {};
             if (isMountedRef.current) {
               setDismissedLegacyVaultIds(new Set());
               setLegacyVaultProfileIds([]);
+              setSavedResearchKeyProviders(new Set());
               const resetSettings: SyncedUserSettings = { ...DEFAULT_SYNCED_USER_SETTINGS };
               syncedSettingsRef.current = resetSettings;
               setSyncedSettings(resetSettings);
@@ -2518,24 +2855,34 @@ export function useCloudAndModelRuntime({
       if (!isCurrentAuthContext(epoch, currentBaseUrl)) {
         return { ok: false, error: "操作已被更新的认证状态取消" };
       }
-      if (pendingOutboxBeforeRotation.some((entry) => entry.entity === "provider_profiles")) {
+      if (
+        pendingOutboxBeforeRotation.some(
+          (entry) => entry.entity === "provider_profiles" || entry.entity === "user_settings",
+        )
+      ) {
         return {
           ok: false,
-          error: "仍有未同步到云端的模型配置变更，请先完成同步后再修改密码",
+          error: "仍有未同步到云端的模型或联网研究配置变更，请先完成同步后再修改密码",
         };
       }
 
-      const rawProfiles = await storage.listEntities("provider_profiles");
+      const [rawProfiles, rawUserSettings] = await Promise.all([
+        storage.listEntities("provider_profiles"),
+        storage.listEntities("user_settings"),
+      ]);
       if (!isCurrentAuthContext(epoch, currentBaseUrl)) {
         return { ok: false, error: "操作已被更新的认证状态取消" };
       }
       const hasActiveV2Profiles = rawProfiles.some(
         (rec) => rec.deleted_at === null && getEncryptedSecretVersion(rec.encrypted_secret) === 2,
       );
+      const hasActiveV2ResearchVault = rawUserSettings.some(
+        (rec) => rec.deleted_at === null && hasActiveV2ResearchVaultEntries(rec.settings_json),
+      );
 
       let prepared: Awaited<ReturnType<typeof prepareAtomicPasswordChangeReencryption>> | null =
         null;
-      if (hasActiveV2Profiles || masterKeyRef.current !== null) {
+      if (hasActiveV2Profiles || hasActiveV2ResearchVault || masterKeyRef.current !== null) {
         try {
           prepared = await prepareAtomicPasswordChangeReencryption({
             currentMasterKey: masterKeyRef.current,
@@ -2544,6 +2891,7 @@ export function useCloudAndModelRuntime({
               : {}),
             newPassword,
             profiles: rawProfiles,
+            userSettings: rawUserSettings,
           });
         } catch (err) {
           return {
@@ -2551,7 +2899,7 @@ export function useCloudAndModelRuntime({
             error:
               err instanceof Error
                 ? err.message
-                : "无法解密现有云端模型密钥，已中止修改密码以防丢失密钥",
+                : "无法解密现有云端加密密钥，已中止修改密码以防丢失密钥",
           };
         }
       }
@@ -2568,6 +2916,9 @@ export function useCloudAndModelRuntime({
           ? {
               newVaultSalt: prepared.newVaultSalt,
               reencryptedSecrets: prepared.reencryptedSecrets,
+              ...(prepared.reencryptedSettings.length > 0
+                ? { reencryptedSettings: prepared.reencryptedSettings }
+                : {}),
             }
           : undefined,
       );
@@ -2588,10 +2939,13 @@ export function useCloudAndModelRuntime({
           }
         }
 
-        // Align local IDB provider_profiles directly with the newly re-encrypted v2 ciphertexts
-        // (skipOutbox: true) and remove any stale provider_profiles outbox entries so an old-salt
+        // Align local IDB provider_profiles & user_settings directly with the newly re-encrypted v2
+        // ciphertexts (skipOutbox: true) and remove any stale outbox entries so an old-salt
         // outbox op can NEVER push after vault rotation.
-        if (prepared && prepared.reencryptedSecrets.length > 0) {
+        if (
+          prepared &&
+          (prepared.reencryptedSecrets.length > 0 || prepared.reencryptedSettings.length > 0)
+        ) {
           const rotatedProfileIds = new Set<string>();
           for (const entry of prepared.reencryptedSecrets) {
             rotatedProfileIds.add(entry.profileId);
@@ -2615,13 +2969,45 @@ export function useCloudAndModelRuntime({
             }
           }
 
+          const rotatedSettingsIds = new Set<string>();
+          for (const entry of prepared.reencryptedSettings) {
+            rotatedSettingsIds.add(entry.id);
+            const existing = await storage.getEntity("user_settings", entry.id);
+            if (!isCurrentAuthContext(epoch, currentBaseUrl)) {
+              return res;
+            }
+            if (existing && existing.deleted_at === null) {
+              await storage.putEntity(
+                "user_settings",
+                {
+                  ...existing,
+                  settings_json: entry.settingsJson,
+                  ...(res.serverSeq !== undefined ? { seq: res.serverSeq } : {}),
+                },
+                {
+                  skipOutbox: true,
+                  now: existing.updated_at + 1,
+                },
+              );
+              if (entry.id === DEFAULT_USER_SETTINGS_ID) {
+                const parsedUpdated = parseSyncedUserSettingsJson(entry.settingsJson);
+                if (parsedUpdated) {
+                  syncedSettingsRef.current = parsedUpdated;
+                  setSyncedSettings(parsedUpdated);
+                }
+              }
+            }
+          }
+
           const outboxEntries = await storage.listOutbox();
           if (!isCurrentAuthContext(epoch, currentBaseUrl)) {
             return res;
           }
           const staleAcks: OutboxAck[] = outboxEntries
             .filter(
-              (entry) => entry.entity === "provider_profiles" && rotatedProfileIds.has(entry.id),
+              (entry) =>
+                (entry.entity === "provider_profiles" && rotatedProfileIds.has(entry.id)) ||
+                (entry.entity === "user_settings" && rotatedSettingsIds.has(entry.id)),
             )
             .map((entry) => ({
               opId: entry.opId,
@@ -2901,6 +3287,152 @@ export function useCloudAndModelRuntime({
     [dismissedLegacyVaultIds, legacyVaultProfileIds],
   );
 
+  const researchSettings = useMemo<SyncedResearchSettings>(
+    () => normalizeSyncedResearchSettings(syncedSettings.research),
+    [syncedSettings.research],
+  );
+
+  const buildResearchHttpFetch = useCallback((): typeof fetch | undefined => {
+    if (fetchImpl) {
+      return fetchImpl;
+    }
+    if (isNativeRuntime()) {
+      const bridge = getPlatformBridge();
+      return (input: RequestInfo | URL, init?: RequestInit) => {
+        const url =
+          typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        return executeNativeStreamHttpAsResponse(url, init ?? {}, bridge);
+      };
+    }
+    return undefined;
+  }, [fetchImpl]);
+
+  const getResearchClientContext = useCallback((): ResearchClientContext => {
+    const active = normalizeSyncedResearchSettings(syncedSettingsRef.current.research);
+    const httpFetch = buildResearchHttpFetch();
+    const authToken = getCrossOriginAuthToken(apiBaseUrlRef.current);
+    const selectedProfile =
+      defaultProfileIdRef.current !== null
+        ? (providerProfiles.find((p) => p.id === defaultProfileIdRef.current) ?? null)
+        : null;
+    return {
+      provider: active.defaultSearchProvider,
+      apiKeys: { ...researchApiKeysCacheRef.current },
+      hasNativeHttp: isNativeRuntime(),
+      apiBaseUrl: apiBaseUrlRef.current,
+      isAuthenticated: authStatusRef.current.authenticated,
+      authToken,
+      supportsProviderNativeWebSearch: supportsModelNativeWebSearch(selectedProfile),
+      ...(httpFetch ? { httpFetch } : {}),
+    };
+  }, [buildResearchHttpFetch, providerProfiles]);
+
+  const saveResearchSettings = useCallback(
+    async (input: SaveResearchSettingsInput): Promise<ResearchSettingsSaveResult> => {
+      try {
+        const currentResearch = normalizeSyncedResearchSettings(syncedSettingsRef.current.research);
+        const nextVault: Record<string, EncryptedSecretEnvelope> = {
+          ...(currentResearch.encryptedProviderVault ?? {}),
+        };
+        const targetKeyProvider =
+          input.keyProvider && isConcreteSearchProviderId(input.keyProvider)
+            ? input.keyProvider
+            : null;
+        const trimmedKey = input.apiKey?.trim() ?? "";
+
+        if (targetKeyProvider) {
+          if (input.clearApiKey) {
+            await storage.deleteLocalSecret(getResearchLocalSecretId(targetKeyProvider));
+            delete nextVault[targetKeyProvider];
+          } else if (trimmedKey.length > 0) {
+            await storage.setLocalSecret(getResearchLocalSecretId(targetKeyProvider), trimmedKey);
+            const currentVaultSalt = authStatusRef.current.vaultSalt;
+            if (masterKeyRef.current && currentVaultSalt) {
+              const encryptedJson = await encryptSecretWithMasterKey(
+                trimmedKey,
+                masterKeyRef.current,
+                currentVaultSalt,
+              );
+              nextVault[targetKeyProvider] = JSON.parse(encryptedJson) as EncryptedSecretEnvelope;
+            }
+          }
+        }
+
+        const nextResearch: SyncedResearchSettings = {
+          defaultSearchProvider: input.defaultSearchProvider,
+          defaultAgentMode: input.defaultAgentMode ?? currentResearch.defaultAgentMode ?? "fast",
+          ...(Object.keys(nextVault).length > 0 ? { encryptedProviderVault: nextVault } : {}),
+        };
+        await updateSyncedSettings({ research: nextResearch });
+        await refreshResearchKeyCache({
+          ...syncedSettingsRef.current,
+          research: nextResearch,
+        });
+        return { ok: true };
+      } catch (err) {
+        return {
+          ok: false,
+          error: err instanceof Error ? err.message : "保存联网研究配置失败",
+        };
+      }
+    },
+    [refreshResearchKeyCache, storage, updateSyncedSettings],
+  );
+
+  const updateDefaultAgentMode = useCallback(
+    async (mode: DefaultAgentMode): Promise<void> => {
+      const currentResearch = normalizeSyncedResearchSettings(syncedSettingsRef.current.research);
+      if (currentResearch.defaultAgentMode === mode) {
+        return;
+      }
+      const nextResearch: SyncedResearchSettings = {
+        ...currentResearch,
+        defaultAgentMode: mode,
+      };
+      await updateSyncedSettings({ research: nextResearch });
+    },
+    [updateSyncedSettings],
+  );
+
+  const testResearchSearch = useCallback(
+    async (input: TestResearchSearchInput): Promise<ResearchSearchTestResult> => {
+      const keys = await refreshResearchKeyCache();
+      const baseContext = getResearchClientContext();
+      const inlineKey = input.apiKey?.trim() ?? "";
+      const effectiveApiKey =
+        inlineKey.length > 0
+          ? inlineKey
+          : isConcreteSearchProviderId(input.provider)
+            ? (keys[input.provider] ?? null)
+            : null;
+      const mergedKeys: Partial<Record<ConcreteSearchProviderId, string>> = {
+        ...keys,
+        ...(inlineKey.length > 0 && isConcreteSearchProviderId(input.provider)
+          ? { [input.provider]: inlineKey }
+          : {}),
+      };
+      const result = await testResearchProviderConnection({
+        ...baseContext,
+        provider: input.provider,
+        apiKey: effectiveApiKey,
+        apiKeys: mergedKeys,
+      });
+      if (result.ok) {
+        return {
+          ok: true,
+          resultCount: result.resultCount,
+          latencyMs: result.latencyMs,
+          ...(result.useProviderNativeWebSearch ? { message: result.message } : {}),
+        };
+      }
+      return {
+        ok: false,
+        error: result.hint ? `${result.message}（${result.hint}）` : result.message,
+      };
+    },
+    [getResearchClientContext, refreshResearchKeyCache],
+  );
+
   return {
     apiBaseUrl,
     setApiBaseUrl,
@@ -2921,6 +3453,13 @@ export function useCloudAndModelRuntime({
     legacyVaultProfileIds: visibleLegacyVaultProfileIds,
     dismissLegacyVaultMigration,
     syncedSettings,
+    researchSettings,
+    savedResearchKeyProviders,
+    saveResearchSettings,
+    updateDefaultAgentMode,
+    testResearchSearch,
+    getResearchClientContext,
+    refreshResearchKeyCache,
     updateSyncedSettings,
     busyIds,
     getBusyIds: getCombinedBusyIds,
