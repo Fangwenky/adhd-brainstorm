@@ -9,6 +9,7 @@ import {
   createTimelineTaskNode,
 } from "../schema/domain.js";
 import {
+  AUTO_LAYOUT_MIN_GAP_PX,
   computeRectAxisGap,
   type LayoutPoint,
   type LayoutRect,
@@ -34,7 +35,7 @@ function makeNode(
     title: id,
     x: 0,
     y: 0,
-    width: 180,
+    width: 220,
     height: 38,
     createdAt: 1_000,
     updatedAt: 1_000,
@@ -62,6 +63,39 @@ function applyPositions(
     const p = positions.get(n.id);
     return p ? { ...n, x: p.x, y: p.y } : n;
   });
+}
+
+function assertAtomicUndoInvariant(
+  originalNodes: readonly CanvasNode[],
+  result: {
+    readonly positions: ReadonlyMap<string, LayoutPoint>;
+    readonly previousPositions: ReadonlyMap<string, LayoutPoint>;
+    readonly movedNodeIds: readonly string[];
+  },
+): void {
+  expect(result.positions.size).toBe(result.previousPositions.size);
+  expect(result.movedNodeIds).toHaveLength(result.positions.size);
+  const origById = new Map(originalNodes.map((n) => [n.id, n]));
+  for (const id of result.movedNodeIds) {
+    const nextPos = result.positions.get(id);
+    const prevPos = result.previousPositions.get(id);
+    const orig = origById.get(id);
+    expect(nextPos).toBeDefined();
+    expect(prevPos).toBeDefined();
+    expect(orig).toBeDefined();
+    if (!nextPos || !prevPos || !orig) continue;
+    expect(Number.isFinite(nextPos.x)).toBe(true);
+    expect(Number.isFinite(nextPos.y)).toBe(true);
+    // No stale no-op entries!
+    expect(nextPos.x !== orig.x || nextPos.y !== orig.y).toBe(true);
+    expect(prevPos).toEqual({ x: orig.x, y: orig.y });
+  }
+  const applied = applyPositions(originalNodes, result.positions);
+  const undone = applyPositions(applied, result.previousPositions);
+  for (let i = 0; i < originalNodes.length; i += 1) {
+    expect(undone[i]?.x).toBe(originalNodes[i]?.x);
+    expect(undone[i]?.y).toBe(originalNodes[i]?.y);
+  }
 }
 
 function assertZeroVisibleOverlap(
@@ -105,7 +139,7 @@ describe("spatialLayoutOps — deterministic zero-overlap spatial layout solvers
       const ref = makeNode("ref", {
         x: 0,
         y: 0,
-        width: 200,
+        width: 220,
         height: 40,
         isRoot: true,
         createdAt: 1,
@@ -120,25 +154,25 @@ describe("spatialLayoutOps — deterministic zero-overlap spatial layout solvers
         createdAt: 3,
       });
       const subHidden1 = makeNode("sub-h1", {
-        x: 720,
+        x: 820,
         y: 20,
-        width: 160,
+        width: 220,
         height: 36,
         parentId: "sub-v",
         createdAt: 4,
       });
       const subHidden2 = makeNode("sub-h2", {
-        x: 720,
+        x: 1080,
         y: 80,
-        width: 160,
+        width: 220,
         height: 36,
         parentId: "sub-h1",
         createdAt: 5,
       });
       const blocker = makeNode("blocker", {
-        x: -260,
+        x: -280,
         y: 0,
-        width: 180,
+        width: 220,
         height: 38,
         createdAt: 6,
       });
@@ -180,6 +214,7 @@ describe("spatialLayoutOps — deterministic zero-overlap spatial layout solvers
         expect(res.positions.has("ref")).toBe(false);
         expect(res.positions.has("blocker")).toBe(false);
         expect(res.pinnedUpdates?.get("sub-r")).toBe(true);
+        assertAtomicUndoInvariant(nodes, res);
 
         const nextRoot = res.positions.get("sub-r") as LayoutPoint;
         const dx = nextRoot.x - subRoot.x;
@@ -224,6 +259,176 @@ describe("spatialLayoutOps — deterministic zero-overlap spatial layout solvers
         pin: false,
       });
       expect(unpinnedRes.pinnedUpdates).toBeUndefined();
+    });
+
+    it("[P0-1 / P0-2] pre-overlapping subtree relaxation emits zero stale no-op positions and never double-translates hidden descendants", () => {
+      // Pre-overlapping subtree: sub-r and sub-v overlap initially; sub-v is collapsed with hidden child sub-h.
+      // Placing sub-r "below" ref moves sub-r near y=68; Step 2 relaxes sub-v below sub-r without
+      // double-translating sub-h and without leaving any stale Step 1 position if a node lands back on orig!
+      const ref = makeNode("ref", {
+        x: 0,
+        y: 0,
+        width: 220,
+        height: 40,
+        isRoot: true,
+        createdAt: 1,
+      });
+      const subRoot = makeNode("sub-r", { x: 0, y: 68, width: 220, height: 40, createdAt: 2 });
+      const subVis = makeNode("sub-v", {
+        x: 10,
+        y: 72,
+        width: 220,
+        height: 40,
+        parentId: "sub-r",
+        createdAt: 3,
+      });
+      const subRootHidden = makeNode("sub-rh", {
+        x: 260,
+        y: 68,
+        width: 220,
+        height: 40,
+        parentId: "sub-r",
+        createdAt: 4,
+      });
+      const subVisHidden = makeNode("sub-vh", {
+        x: 270,
+        y: 72,
+        width: 220,
+        height: 40,
+        parentId: "sub-v",
+        createdAt: 5,
+      });
+      // Also test the exact P0-1 return-to-origin case: sub-b starts at (0, 118), shifts up by -50 in Step 1 to (0, 68),
+      // then Step 2 pushes sub-b back down by +50 to (0, 118) === orig!
+      const subReturn = makeNode("sub-ret", {
+        x: 0,
+        y: 118,
+        width: 220,
+        height: 40,
+        parentId: "sub-r",
+        createdAt: 6,
+      });
+
+      const nodes = [ref, subRoot, subVis, subRootHidden, subVisHidden, subReturn];
+      const edges = [
+        makeBranch("e1", "sub-r", "sub-v"),
+        makeBranch("e2", "sub-r", "sub-rh"),
+        makeBranch("e3", "sub-v", "sub-vh"),
+        makeBranch("e4", "sub-r", "sub-ret"),
+      ];
+      const hiddenNodeIds = new Set(["sub-rh", "sub-vh"]);
+
+      const res = solveMoveSubtree({
+        nodes,
+        edges,
+        nodeId: "sub-r",
+        placement: "below",
+        referenceNodeId: "ref",
+        hiddenNodeIds,
+      });
+
+      assertAtomicUndoInvariant(nodes, res);
+      const updated = applyPositions(nodes, res.positions);
+      assertZeroVisibleOverlap(updated, {
+        minGap: LAYOUT_DENSITY_PRESETS.balanced.siblingGap,
+        hiddenNodeIds,
+      });
+
+      // Verify exact rigid follow for BOTH hidden children from their respective immediate visible parents (zero double translation!)
+      const finalR = updated.find((n) => n.id === "sub-r") as CanvasNode;
+      const finalV = updated.find((n) => n.id === "sub-v") as CanvasNode;
+      const finalRH = updated.find((n) => n.id === "sub-rh") as CanvasNode;
+      const finalVH = updated.find((n) => n.id === "sub-vh") as CanvasNode;
+      expect(finalRH.x - finalR.x).toBe(subRootHidden.x - subRoot.x);
+      expect(finalRH.y - finalR.y).toBe(subRootHidden.y - subRoot.y);
+      expect(finalVH.x - finalV.x).toBe(subVisHidden.x - subVis.x);
+      expect(finalVH.y - finalV.y).toBe(subVisHidden.y - subVis.y);
+    });
+
+    it("[P1-1 / P1-2 / P1-5 / P2-6] keeps stationary pinned/busy collapsed descendants stationary, rejects hidden root, guards NaN viewport, and handles fractional coords", () => {
+      const ref = makeNode("ref", {
+        x: 0,
+        y: 0,
+        width: 220,
+        height: 40,
+        isRoot: true,
+        createdAt: 1,
+      });
+      const subRoot = makeNode("sub-r", {
+        x: 300.4,
+        y: 10.6,
+        width: 220,
+        height: 38,
+        createdAt: 2,
+      });
+      const pinnedCollapsedMid = makeNode("pin-mid", {
+        x: 560,
+        y: 10,
+        width: 220,
+        height: 38,
+        parentId: "sub-r",
+        createdAt: 3,
+      });
+      const hiddenUnderPinned = makeNode("pin-mid-h", {
+        x: 820,
+        y: 10,
+        width: 220,
+        height: 38,
+        parentId: "pin-mid",
+        createdAt: 4,
+      });
+      const nodes = [ref, subRoot, pinnedCollapsedMid, hiddenUnderPinned];
+      const edges = [
+        makeBranch("e1", "sub-r", "pin-mid"),
+        makeBranch("e2", "pin-mid", "pin-mid-h"),
+      ];
+      const hiddenNodeIds = new Set(["pin-mid-h"]);
+
+      // [P1-2] Hidden nodeId returns empty result immediately
+      const hiddenTargetRes = solveMoveSubtree({
+        nodes,
+        edges,
+        nodeId: "pin-mid-h",
+        placement: "below",
+        hiddenNodeIds,
+      });
+      expect(hiddenTargetRes.movedNodeIds).toEqual([]);
+
+      // [P1-1] Stationary pinned collapsed mid-node's hidden descendant MUST NOT move!
+      const moveRes = solveMoveSubtree({
+        nodes,
+        edges,
+        nodeId: "sub-r",
+        placement: "below",
+        referenceNodeId: "ref",
+        pinnedNodeIds: new Set(["pin-mid"]),
+        hiddenNodeIds,
+      });
+      expect(moveRes.positions.has("sub-r")).toBe(true);
+      expect(moveRes.positions.has("pin-mid")).toBe(false);
+      expect(moveRes.positions.has("pin-mid-h")).toBe(false);
+      expect(moveRes.skippedPinnedIds).toContain("pin-mid");
+      assertAtomicUndoInvariant(nodes, moveRes);
+      assertZeroVisibleOverlap(applyPositions(nodes, moveRes.positions), {
+        minGap: LAYOUT_DENSITY_PRESETS.balanced.siblingGap,
+        hiddenNodeIds,
+      });
+
+      // [P1-5] NaN / invalid viewport never produces NaN coordinates
+      const nanVpRes = solveMoveSubtree({
+        nodes,
+        edges,
+        nodeId: "sub-r",
+        placement: "near_viewport_center",
+        viewport: { x: Number.NaN, y: Number.POSITIVE_INFINITY, width: 0, height: -50 },
+        pinnedNodeIds: new Set(["pin-mid"]),
+        hiddenNodeIds,
+      });
+      assertAtomicUndoInvariant(nodes, nanVpRes);
+      for (const pos of nanVpRes.positions.values()) {
+        expect(Number.isFinite(pos.x)).toBe(true);
+        expect(Number.isFinite(pos.y)).toBe(true);
+      }
     });
 
     it("enforces two-level pinned protection and absolute busyNodeIds immovability", () => {
@@ -280,47 +485,47 @@ describe("spatialLayoutOps — deterministic zero-overlap spatial layout solvers
       const root = makeNode("root", {
         x: 0,
         y: 0,
-        width: 200,
+        width: 220,
         height: 40,
         isRoot: true,
         createdAt: 1,
       });
       const b1 = makeNode("b1", {
-        x: 260,
+        x: 280,
         y: -40,
-        width: 160,
+        width: 220,
         height: 36,
         parentId: "root",
         createdAt: 2,
       });
       const b1Hidden = makeNode("b1-h", {
-        x: 470,
+        x: 540,
         y: -40,
-        width: 150,
+        width: 220,
         height: 36,
         parentId: "b1",
         createdAt: 3,
       });
       const b2 = makeNode("b2", {
-        x: 260,
+        x: 280,
         y: 40,
-        width: 160,
+        width: 220,
         height: 36,
         parentId: "root",
         createdAt: 4,
       });
       const b2Leaf = makeNode("b2-c", {
-        x: 470,
+        x: 540,
         y: 40,
-        width: 150,
+        width: 220,
         height: 36,
         parentId: "b2",
         createdAt: 5,
       });
       const b3 = makeNode("b3", {
-        x: -220,
+        x: -280,
         y: 0,
-        width: 160,
+        width: 220,
         height: 36,
         parentId: "root",
         createdAt: 6,
@@ -357,6 +562,19 @@ describe("spatialLayoutOps — deterministic zero-overlap spatial layout solvers
       expect(grandchildAttempt.movedNodeIds).toEqual([]);
       expect(grandchildAttempt.summary).toContain("level-1 branch");
 
+      // [P1-3] Target branch containing a visible busy descendant aborts early (no false success!)
+      const busyDescAttempt = solveSetBranchSide({
+        nodes,
+        edges,
+        nodeId: "b2",
+        side: "left",
+        busyNodeIds: new Set(["b2-c"]),
+        hiddenNodeIds,
+      });
+      expect(busyDescAttempt.movedNodeIds).toEqual([]);
+      expect(busyDescAttempt.skippedBusyIds).toEqual(["b2-c"]);
+      expect(busyDescAttempt.summary).toContain("busy");
+
       // Valid flip: move b1 from right -> left
       const res = solveSetBranchSide({
         nodes,
@@ -367,6 +585,7 @@ describe("spatialLayoutOps — deterministic zero-overlap spatial layout solvers
       });
       expect(res.movedNodeIds).toContain("b1");
       expect(res.movedNodeIds).toContain("b1-h");
+      assertAtomicUndoInvariant(nodes, res);
 
       const updated = applyPositions(nodes, res.positions);
       const sides = resolveNodeBranchSide(
@@ -385,7 +604,7 @@ describe("spatialLayoutOps — deterministic zero-overlap spatial layout solvers
       expect(nextH.y - nextB1.y).toBe(b1Hidden.y - b1.y);
 
       assertZeroVisibleOverlap(updated, {
-        minGap: LAYOUT_DENSITY_PRESETS.balanced.siblingGap,
+        minGap: AUTO_LAYOUT_MIN_GAP_PX,
         hiddenNodeIds,
       });
     });
@@ -394,23 +613,23 @@ describe("spatialLayoutOps — deterministic zero-overlap spatial layout solvers
       const root = makeNode("root", {
         x: 0,
         y: 0,
-        width: 200,
+        width: 220,
         height: 40,
         isRoot: true,
         createdAt: 1,
       });
       const b1 = makeNode("b1", {
-        x: 260,
+        x: 280,
         y: -40,
-        width: 160,
+        width: 220,
         height: 36,
         parentId: "root",
         createdAt: 2,
       });
       const b2 = makeNode("b2", {
-        x: 260,
+        x: 280,
         y: 60,
-        width: 160,
+        width: 220,
         height: 36,
         parentId: "root",
         createdAt: 3,
@@ -439,11 +658,12 @@ describe("spatialLayoutOps — deterministic zero-overlap spatial layout solvers
       expect(forced.movedNodeIds).toContain("b1");
       expect(forced.positions.has("b2")).toBe(false);
       expect(forced.skippedPinnedIds).toContain("b2");
+      assertAtomicUndoInvariant(nodes, forced);
 
       const updated = applyPositions(nodes, forced.positions);
       expect(resolveNodeBranchSide(updated, edges).get("b1")).toBe("left");
       assertZeroVisibleOverlap(updated, {
-        minGap: LAYOUT_DENSITY_PRESETS.balanced.siblingGap,
+        minGap: AUTO_LAYOUT_MIN_GAP_PX,
       });
     });
   });
@@ -451,11 +671,11 @@ describe("spatialLayoutOps — deterministic zero-overlap spatial layout solvers
   describe("solveArrangeNodes", () => {
     it("arranges mixed-size cards across all 5 geometric patterns with 0 overlap, obstacle avoidance, and hidden-descendant follow", () => {
       const obs = makeNode("obs", { x: 100, y: 100, width: 220, height: 50, createdAt: 1 });
-      const c1 = makeNode("c1", { x: 120, y: 110, width: 170, height: 38, createdAt: 2 });
+      const c1 = makeNode("c1", { x: 120, y: 110, width: 220, height: 38, createdAt: 2 });
       const c1Hidden = makeNode("c1-h", {
-        x: 340,
+        x: 380,
         y: 110,
-        width: 150,
+        width: 220,
         height: 36,
         parentId: "c1",
         createdAt: 3,
@@ -477,14 +697,14 @@ describe("spatialLayoutOps — deterministic zero-overlap spatial layout solvers
         title: "时间线",
         x: 140,
         y: 120,
-        width: 210,
+        width: 220,
         height: 40,
         createdAt: 5,
         updatedAt: 5,
         timeline: { items: [createTimelineTaskItem({ id: "i1", title: "M1" })] },
       });
-      const c4 = makeNode("c4", { x: 150, y: 125, width: 190, height: 56, createdAt: 6 });
-      const c5 = makeNode("c5", { x: 160, y: 130, width: 160, height: 38, createdAt: 7 });
+      const c4 = makeNode("c4", { x: 150, y: 125, width: 220, height: 56, createdAt: 6 });
+      const c5 = makeNode("c5", { x: 160, y: 130, width: 220, height: 38, createdAt: 7 });
 
       const nodes: CanvasNode[] = [obs, c1, c1Hidden, c2, c3, c4, c5];
       const edges = [makeBranch("e-c1", "c1", "c1-h")];
@@ -515,6 +735,8 @@ describe("spatialLayoutOps — deterministic zero-overlap spatial layout solvers
         for (const id of targets) {
           expect(res.positions.has(id)).toBe(true);
         }
+        assertAtomicUndoInvariant(nodes, res);
+
         // Hidden descendant of c1 MUST move rigidly by exact (dx, dy) of c1!
         const pC1 = res.positions.get("c1") as LayoutPoint;
         const pH = res.positions.get("c1-h") as LayoutPoint;
@@ -542,14 +764,12 @@ describe("spatialLayoutOps — deterministic zero-overlap spatial layout solvers
           expect(u1.y).toBeLessThan(u2.y);
           expect(u2.y).toBeLessThan(u3.y);
         } else if (pattern === "two_column_compare") {
-          // Row 0: c1 (left) & c2 (right); Row 1: c3 (left) & c4 (right)
           expect(u1.y).toBe(u2.y);
           expect(u3.y).toBe(u4.y);
           expect(u1.x).toBe(u3.x);
           expect(u2.x).toBe(u4.x);
           expect(u2.x).toBeGreaterThan(u1.x);
         } else if (pattern === "grid") {
-          // 3 columns: row 0 = (c1, c2, c3), row 1 = (c4, c5)
           expect(u1.y).toBe(u2.y);
           expect(u2.y).toBe(u3.y);
           expect(u4.y).toBeGreaterThan(u1.y);
@@ -558,10 +778,71 @@ describe("spatialLayoutOps — deterministic zero-overlap spatial layout solvers
       }
     });
 
+    it("[P1-4] handles cyclic hidden subgraphs and multi-parent hidden DAGs cleanly via downward BFS", () => {
+      const vStatic = makeNode("v-static", { x: 0, y: 0, width: 220, height: 40, createdAt: 1 });
+      const vMoved = makeNode("v-moved", { x: 0, y: 100, width: 220, height: 40, createdAt: 2 });
+      const h1 = makeNode("h1", {
+        x: 260,
+        y: 100,
+        width: 220,
+        height: 40,
+        parentId: "v-moved",
+        createdAt: 3,
+      });
+      const h2 = makeNode("h2", {
+        x: 520,
+        y: 100,
+        width: 220,
+        height: 40,
+        parentId: "h1",
+        createdAt: 4,
+      });
+      // Multi-parent hidden node: parentId points to vStatic, AND branch edge from vMoved!
+      const hShared = makeNode("h-shared", {
+        x: 260,
+        y: 160,
+        width: 220,
+        height: 40,
+        parentId: "v-static",
+        createdAt: 5,
+      });
+
+      const nodes = [vStatic, vMoved, h1, h2, hShared];
+      const edges = [
+        makeBranch("e1", "v-moved", "h1"),
+        makeBranch("e2", "h1", "h2"),
+        // Dirty cycle inside hidden subgraph: h2 -> h1
+        makeBranch("e-cycle", "h2", "h1"),
+        // Multi-parent DAG edge: vStatic -> hShared AND vMoved -> hShared
+        makeBranch("e-static-shared", "v-static", "h-shared"),
+        makeBranch("e-moved-shared", "v-moved", "h-shared"),
+      ];
+      const hiddenNodeIds = new Set(["h1", "h2", "h-shared"]);
+
+      const res = solveArrangeNodes({
+        nodes,
+        edges,
+        nodeIds: ["v-moved"],
+        pattern: "row",
+        anchor: "below_all",
+        hiddenNodeIds,
+      });
+
+      assertAtomicUndoInvariant(nodes, res);
+      const nextMoved = res.positions.get("v-moved") as LayoutPoint;
+      const dx = nextMoved.x - vMoved.x;
+      const dy = nextMoved.y - vMoved.y;
+      expect(dx !== 0 || dy !== 0).toBe(true);
+      // Both cyclic hidden nodes AND multi-parent shared hidden node shifted EXACTLY ONCE by (dx, dy)!
+      expect(res.positions.get("h1")).toEqual({ x: h1.x + dx, y: h1.y + dy });
+      expect(res.positions.get("h2")).toEqual({ x: h2.x + dx, y: h2.y + dy });
+      expect(res.positions.get("h-shared")).toEqual({ x: hShared.x + dx, y: hShared.y + dy });
+    });
+
     it("scales spacing monotonically across compact < balanced < spacious and protects pinned/busy targets", () => {
-      const n1 = makeNode("n1", { x: 0, y: 0, width: 160, height: 38 });
-      const n2 = makeNode("n2", { x: 20, y: 10, width: 160, height: 38 });
-      const n3 = makeNode("n3", { x: 40, y: 20, width: 160, height: 38 });
+      const n1 = makeNode("n1", { x: 0, y: 0, width: 220, height: 38 });
+      const n2 = makeNode("n2", { x: 20, y: 10, width: 220, height: 38 });
+      const n3 = makeNode("n3", { x: 40, y: 20, width: 220, height: 38 });
       const nodes = [n1, n2, n3];
 
       const compact = solveArrangeNodes({
@@ -611,7 +892,7 @@ describe("spatialLayoutOps — deterministic zero-overlap spatial layout solvers
   });
 
   describe("solveOrganizeLayout", () => {
-    it("supports by_group 2D packing, density presets, two-level pinned protection, busy immovability, and hidden-descendant follow", () => {
+    it("supports by_group 2D packing, density presets, two-level pinned protection, busy immovability, hidden-descendant follow, and atomic undo", () => {
       const g1r = makeNode("g1r", {
         x: 0,
         y: 0,
@@ -623,7 +904,7 @@ describe("spatialLayoutOps — deterministic zero-overlap spatial layout solvers
       const g1a = makeNode("g1a", {
         x: 10,
         y: 10,
-        width: 160,
+        width: 220,
         height: 36,
         parentId: "g1r",
         createdAt: 2,
@@ -631,15 +912,15 @@ describe("spatialLayoutOps — deterministic zero-overlap spatial layout solvers
       const g1b = makeNode("g1b", {
         x: 20,
         y: 20,
-        width: 160,
+        width: 220,
         height: 36,
         parentId: "g1r",
         createdAt: 3,
       });
       const g1aHidden = makeNode("g1a-h", {
-        x: 200,
+        x: 260,
         y: 10,
-        width: 150,
+        width: 220,
         height: 36,
         parentId: "g1a",
         createdAt: 4,
@@ -648,7 +929,7 @@ describe("spatialLayoutOps — deterministic zero-overlap spatial layout solvers
       const g2 = makeNode("g2", {
         x: 30,
         y: 30,
-        width: 200,
+        width: 220,
         height: 40,
         isRoot: true,
         createdAt: 5,
@@ -656,7 +937,7 @@ describe("spatialLayoutOps — deterministic zero-overlap spatial layout solvers
       const g3 = makeNode("g3", {
         x: 40,
         y: 40,
-        width: 200,
+        width: 220,
         height: 40,
         isRoot: true,
         createdAt: 6,
@@ -664,7 +945,7 @@ describe("spatialLayoutOps — deterministic zero-overlap spatial layout solvers
       const g4 = makeNode("g4", {
         x: 50,
         y: 50,
-        width: 200,
+        width: 220,
         height: 40,
         isRoot: true,
         createdAt: 7,
@@ -693,6 +974,7 @@ describe("spatialLayoutOps — deterministic zero-overlap spatial layout solvers
       expect(res.positions.has("g3")).toBe(false);
       expect(res.skippedPinnedIds).toEqual(["g2"]);
       expect(res.skippedBusyIds).toEqual(["g3"]);
+      assertAtomicUndoInvariant(nodes, res);
 
       // Hidden descendant rigidly followed g1a!
       const nextG1a = res.positions.get("g1a");
@@ -718,8 +1000,9 @@ describe("spatialLayoutOps — deterministic zero-overlap spatial layout solvers
       expect(forced.positions.has("g3")).toBe(false);
       expect(forced.skippedBusyIds).toEqual(["g3"]);
       expect(forced.skippedPinnedIds).toEqual([]);
+      assertAtomicUndoInvariant(nodes, forced);
       assertZeroVisibleOverlap(applyPositions(nodes, forced.positions), {
-        minGap: LAYOUT_DENSITY_PRESETS.balanced.siblingGap,
+        minGap: AUTO_LAYOUT_MIN_GAP_PX,
         hiddenNodeIds,
       });
     });

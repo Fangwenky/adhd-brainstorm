@@ -104,6 +104,13 @@ function finiteOr(value: number | undefined | null, fallback: number): number {
   return value !== undefined && value !== null && Number.isFinite(value) ? value : fallback;
 }
 
+function resolveDensityPreset(density: LayoutDensity | undefined): LayoutDensityPreset {
+  if (density !== undefined && Object.hasOwn(LAYOUT_DENSITY_PRESETS, density)) {
+    return LAYOUT_DENSITY_PRESETS[density];
+  }
+  return LAYOUT_DENSITY_PRESETS.balanced;
+}
+
 function compareNodesDeterministic(a: CanvasNode, b: CanvasNode): number {
   if (a.createdAt !== b.createdAt) {
     return a.createdAt - b.createdAt;
@@ -142,12 +149,12 @@ function resolveEffectiveRespectPinned(input: SpatialLayoutBaseInput): boolean {
 function buildActiveGraphIndex(
   nodes: readonly CanvasNode[],
   edges: readonly CanvasEdge[],
+  hiddenSet?: ReadonlySet<string>,
 ): {
   readonly activeNodes: readonly CanvasNode[];
   readonly activeById: ReadonlyMap<string, CanvasNode>;
   readonly activeEdges: readonly CanvasEdge[];
   readonly childrenByParent: ReadonlyMap<string, ReadonlySet<string>>;
-  readonly parentById: ReadonlyMap<string, string>;
   readonly implicitRootIds: ReadonlySet<string>;
 } {
   const activeNodes: CanvasNode[] = [];
@@ -171,7 +178,6 @@ function buildActiveGraphIndex(
   );
 
   const childrenByParent = new Map<string, Set<string>>();
-  const parentById = new Map<string, string>();
 
   const addTreeLink = (parentId: string, childId: string): void => {
     let set = childrenByParent.get(parentId);
@@ -180,9 +186,6 @@ function buildActiveGraphIndex(
       childrenByParent.set(parentId, set);
     }
     set.add(childId);
-    if (!parentById.has(childId)) {
-      parentById.set(childId, parentId);
-    }
   };
 
   for (const edge of activeEdges) {
@@ -196,7 +199,17 @@ function buildActiveGraphIndex(
     }
   }
 
-  const derived = deriveWorkspaceGroups({ nodes: activeNodes, edges: activeEdges });
+  // Derive implicit roots strictly from visible nodes/edges so collapsed leaves never inflate
+  // a collapsed parent's layout width beyond what autoLayout.ts computes.
+  const visibleNodes =
+    hiddenSet && hiddenSet.size > 0 ? activeNodes.filter((n) => !hiddenSet.has(n.id)) : activeNodes;
+  const visibleIds = new Set(visibleNodes.map((n) => n.id));
+  const visibleEdges =
+    hiddenSet && hiddenSet.size > 0
+      ? activeEdges.filter((e) => visibleIds.has(e.sourceNodeId) && visibleIds.has(e.targetNodeId))
+      : activeEdges;
+
+  const derived = deriveWorkspaceGroups({ nodes: visibleNodes, edges: visibleEdges });
   const implicitRootIds = new Set<string>();
   for (const group of derived.groups) {
     if (group.memberIds.length > 1) {
@@ -212,7 +225,6 @@ function buildActiveGraphIndex(
     activeById,
     activeEdges,
     childrenByParent,
-    parentById,
     implicitRootIds,
   };
 }
@@ -221,8 +233,9 @@ function collectAllBranchSubtreeIds(
   rootId: string,
   activeById: ReadonlyMap<string, CanvasNode>,
   childrenByParent: ReadonlyMap<string, ReadonlySet<string>>,
+  stopSet?: ReadonlySet<string>,
 ): string[] {
-  if (!activeById.has(rootId)) {
+  if (!activeById.has(rootId) || stopSet?.has(rootId)) {
     return [];
   }
   const visited = new Set<string>([rootId]);
@@ -236,6 +249,7 @@ function collectAllBranchSubtreeIds(
     const children = childrenByParent.get(cur);
     if (!children) continue;
     const sortedChildren = Array.from(children)
+      .filter((id) => !stopSet?.has(id))
       .map((id) => activeById.get(id))
       .filter((n): n is CanvasNode => n !== undefined)
       .sort(compareNodesDeterministic);
@@ -367,8 +381,8 @@ function resolveRigidBlockPlacement(options: {
     preferDirY,
     radial,
   } = options;
-  const startX = Math.round(desiredAnchor.x);
-  const startY = Math.round(desiredAnchor.y);
+  const startX = Math.round(finiteOr(desiredAnchor.x, 0));
+  const startY = Math.round(finiteOr(desiredAnchor.y, 0));
 
   if (
     obstacles.length === 0 ||
@@ -520,6 +534,20 @@ function resolveRigidBlockPlacement(options: {
   return { anchor: { x: startX, y: startY }, resolvedOverlaps: 0 };
 }
 
+function isFiniteViewport(
+  viewport: SpatialViewportBounds | null,
+): viewport is SpatialViewportBounds {
+  return (
+    viewport !== null &&
+    Number.isFinite(viewport.x) &&
+    Number.isFinite(viewport.y) &&
+    Number.isFinite(viewport.width) &&
+    Number.isFinite(viewport.height) &&
+    viewport.width > 0 &&
+    viewport.height > 0
+  );
+}
+
 function resolvePlacementAnchor(options: {
   readonly placement: SpatialPlacement | "below_all" | "right_of_all";
   readonly blockWidth: number;
@@ -547,13 +575,14 @@ function resolvePlacementAnchor(options: {
   } = options;
 
   if (placement === "near_viewport_center") {
-    const cx = viewport
-      ? viewport.x + viewport.width / 2
+    const validViewport = isFiniteViewport(viewport) ? viewport : null;
+    const cx = validViewport
+      ? validViewport.x + validViewport.width / 2
       : obstaclesBounds
         ? obstaclesBounds.x + obstaclesBounds.width / 2
         : 0;
-    const cy = viewport
-      ? viewport.y + viewport.height / 2
+    const cy = validViewport
+      ? validViewport.y + validViewport.height / 2
       : obstaclesBounds
         ? obstaclesBounds.y + obstaclesBounds.height / 2
         : 0;
@@ -681,12 +710,17 @@ function resolvePlacementAnchor(options: {
 }
 
 /**
- * Rigidly translates hidden (collapsed) descendants by the exact `(dx, dy)` delta of their nearest
- * moved visible tree ancestor so future subtree expansion never detaches or misaligns cards.
+ * Deterministically translates hidden (collapsed) descendants by the exact `(dx, dy)` delta of
+ * their moved visible collapsed ancestor via downward BFS along `childrenByParent`:
+ * - Only descends through nodes in `hiddenSet` (never penetrates intermediate visible nodes, so
+ *   stationary pinned/busy intermediate nodes never have their hidden descendants shifted, and
+ *   moved intermediate visible nodes carry their own hidden descendants with their own delta).
+ * - Global `visitedHidden` guarantees every hidden node is translated at most once, cleanly
+ *   handling cyclic dirty hidden subgraphs and multi-parent DAGs.
  */
 function appendRigidHiddenDescendants(options: {
   readonly activeById: ReadonlyMap<string, CanvasNode>;
-  readonly parentById: ReadonlyMap<string, string>;
+  readonly childrenByParent: ReadonlyMap<string, ReadonlySet<string>>;
   readonly hiddenSet: ReadonlySet<string>;
   readonly busySet: ReadonlySet<string>;
   readonly pinnedSet: ReadonlySet<string>;
@@ -699,7 +733,7 @@ function appendRigidHiddenDescendants(options: {
 }): void {
   const {
     activeById,
-    parentById,
+    childrenByParent,
     hiddenSet,
     busySet,
     pinnedSet,
@@ -715,64 +749,87 @@ function appendRigidHiddenDescendants(options: {
     return;
   }
 
-  const movedVisibleDelta = new Map<string, { readonly dx: number; readonly dy: number }>();
+  const movedVisibleEntries: Array<{
+    readonly node: CanvasNode;
+    readonly dx: number;
+    readonly dy: number;
+  }> = [];
+
   for (const [id, nextPos] of positions.entries()) {
     if (hiddenSet.has(id)) continue;
+    const node = activeById.get(id);
     const prevPos = previousPositions.get(id);
-    if (!prevPos) continue;
+    if (!node || !prevPos) continue;
     const dx = nextPos.x - prevPos.x;
     const dy = nextPos.y - prevPos.y;
     if (dx !== 0 || dy !== 0) {
-      movedVisibleDelta.set(id, { dx, dy });
+      movedVisibleEntries.push({ node, dx, dy });
     }
   }
-  if (movedVisibleDelta.size === 0) {
+  if (movedVisibleEntries.length === 0) {
     return;
   }
 
-  for (const hiddenId of hiddenSet) {
-    if (positions.has(hiddenId)) continue;
-    const hiddenNode = activeById.get(hiddenId);
-    if (!hiddenNode) continue;
+  movedVisibleEntries.sort((a, b) => compareNodesDeterministic(a.node, b.node));
 
-    // Walk up tree parents to find the nearest visible ancestor.
-    let curr = hiddenId;
-    const visited = new Set<string>([curr]);
-    let visibleAncestorId: string | null = null;
-    while (true) {
-      const parentId = parentById.get(curr);
-      if (!parentId || visited.has(parentId)) {
-        break;
+  const visitedHidden = new Set<string>();
+
+  for (const { node: visNode, dx, dy } of movedVisibleEntries) {
+    const directChildren = childrenByParent.get(visNode.id);
+    if (!directChildren || directChildren.size === 0) continue;
+
+    const queue: string[] = [];
+    const sortedDirectHidden = Array.from(directChildren)
+      .filter((cid) => hiddenSet.has(cid) && !visitedHidden.has(cid))
+      .map((cid) => activeById.get(cid))
+      .filter((n): n is CanvasNode => n !== undefined)
+      .sort(compareNodesDeterministic);
+
+    for (const child of sortedDirectHidden) {
+      visitedHidden.add(child.id);
+      queue.push(child.id);
+    }
+
+    let head = 0;
+    while (head < queue.length) {
+      const hiddenId = queue[head];
+      head += 1;
+      if (!hiddenId) break;
+      const hiddenNode = activeById.get(hiddenId);
+      if (!hiddenNode) continue;
+
+      if (busySet.has(hiddenId)) {
+        skippedBusyIds.add(hiddenId);
+        continue;
       }
-      visited.add(parentId);
-      if (!hiddenSet.has(parentId)) {
-        visibleAncestorId = parentId;
-        break;
+      if (respectPinned && pinnedSet.has(hiddenId)) {
+        skippedPinnedIds.add(hiddenId);
+        continue;
       }
-      curr = parentId;
-    }
 
-    if (!visibleAncestorId) continue;
-    const delta = movedVisibleDelta.get(visibleAncestorId);
-    if (!delta) continue;
+      if (!positions.has(hiddenId)) {
+        const origX = finiteOr(hiddenNode.x, 0);
+        const origY = finiteOr(hiddenNode.y, 0);
+        const nextX = Math.round(origX + dx);
+        const nextY = Math.round(origY + dy);
+        if (nextX !== origX || nextY !== origY) {
+          positions.set(hiddenId, { x: nextX, y: nextY });
+          previousPositions.set(hiddenId, { x: origX, y: origY });
+          movedNodeIds.push(hiddenId);
+        }
+      }
 
-    if (busySet.has(hiddenId)) {
-      skippedBusyIds.add(hiddenId);
-      continue;
-    }
-    if (respectPinned && pinnedSet.has(hiddenId)) {
-      skippedPinnedIds.add(hiddenId);
-      continue;
-    }
-
-    const origX = finiteOr(hiddenNode.x, 0);
-    const origY = finiteOr(hiddenNode.y, 0);
-    const nextX = Math.round(origX + delta.dx);
-    const nextY = Math.round(origY + delta.dy);
-    if (nextX !== origX || nextY !== origY) {
-      positions.set(hiddenId, { x: nextX, y: nextY });
-      previousPositions.set(hiddenId, { x: origX, y: origY });
-      movedNodeIds.push(hiddenId);
+      const subChildren = childrenByParent.get(hiddenId);
+      if (!subChildren || subChildren.size === 0) continue;
+      const sortedSubHidden = Array.from(subChildren)
+        .filter((cid) => hiddenSet.has(cid) && !visitedHidden.has(cid))
+        .map((cid) => activeById.get(cid))
+        .filter((n): n is CanvasNode => n !== undefined)
+        .sort(compareNodesDeterministic);
+      for (const sc of sortedSubHidden) {
+        visitedHidden.add(sc.id);
+        queue.push(sc.id);
+      }
     }
   }
 }
@@ -784,18 +841,19 @@ function appendRigidHiddenDescendants(options: {
  * resolution against all stationary visible nodes.
  */
 export function solveMoveSubtree(input: MoveSubtreeInput): SpatialLayoutOpResult {
+  const hiddenSet = input.hiddenNodeIds ?? new Set<string>();
   const { activeNodes, activeById, childrenByParent, implicitRootIds } = buildActiveGraphIndex(
     input.nodes,
     input.edges,
+    hiddenSet,
   );
   const rootNode = activeById.get(input.nodeId);
-  if (!rootNode) {
-    return createEmptyResult({ summary: `Node ${input.nodeId} not found.` });
+  if (!rootNode || hiddenSet.has(rootNode.id)) {
+    return createEmptyResult({ summary: `Node ${input.nodeId} not found or currently hidden.` });
   }
 
   const busySet = input.busyNodeIds ?? new Set<string>();
   const pinnedSet = input.pinnedNodeIds ?? new Set<string>();
-  const hiddenSet = input.hiddenNodeIds ?? new Set<string>();
   const respectPinned = resolveEffectiveRespectPinned(input);
 
   if (busySet.has(rootNode.id)) {
@@ -811,31 +869,36 @@ export function solveMoveSubtree(input: MoveSubtreeInput): SpatialLayoutOpResult
     });
   }
 
-  const rawSubtreeIds = collectAllBranchSubtreeIds(rootNode.id, activeById, childrenByParent);
-  const skippedBusyIds: string[] = [];
-  const skippedPinnedIds: string[] = [];
-  const movableIds: string[] = [];
+  // Collect ONLY visible nodes in the subtree first (hidden descendants follow their moved
+  // visible collapsed ancestor via `appendRigidHiddenDescendants` after convergence).
+  const rawVisibleSubtreeIds = collectAllBranchSubtreeIds(
+    rootNode.id,
+    activeById,
+    childrenByParent,
+    hiddenSet,
+  );
+  const skippedBusySet = new Set<string>();
+  const skippedPinnedSet = new Set<string>();
+  const visibleMovableIds: string[] = [];
 
-  for (const id of rawSubtreeIds) {
+  for (const id of rawVisibleSubtreeIds) {
     if (busySet.has(id)) {
-      skippedBusyIds.push(id);
+      skippedBusySet.add(id);
       continue;
     }
     if (respectPinned && pinnedSet.has(id)) {
-      skippedPinnedIds.push(id);
+      skippedPinnedSet.add(id);
       continue;
     }
-    movableIds.push(id);
+    visibleMovableIds.push(id);
   }
 
-  const movableSet = new Set<string>(movableIds);
-  const visibleMovableNodes = movableIds
-    .filter((id) => !hiddenSet.has(id))
+  const visibleMovableSet = new Set<string>(visibleMovableIds);
+  const visibleMovableNodes = visibleMovableIds
     .map((id) => activeById.get(id))
     .filter((n): n is CanvasNode => n !== undefined);
 
-  const visibleBasisNodes = visibleMovableNodes.length > 0 ? visibleMovableNodes : [rootNode];
-  const visibleBasisRects = visibleBasisNodes.map((n) =>
+  const visibleBasisRects = visibleMovableNodes.map((n) =>
     resolveNodeRect(n, input, implicitRootIds),
   );
   const blockBounds = computeBoundingRect(visibleBasisRects) ?? {
@@ -856,7 +919,7 @@ export function solveMoveSubtree(input: MoveSubtreeInput): SpatialLayoutOpResult
   const stationaryObstacles: LayoutRect[] = [];
   const stationaryRectById = new Map<string, LayoutRect>();
   for (const node of activeNodes) {
-    if (movableSet.has(node.id) || hiddenSet.has(node.id)) {
+    if (visibleMovableSet.has(node.id) || hiddenSet.has(node.id)) {
       continue;
     }
     const rect = resolveNodeRect(node, input, implicitRootIds);
@@ -864,7 +927,7 @@ export function solveMoveSubtree(input: MoveSubtreeInput): SpatialLayoutOpResult
     stationaryRectById.set(node.id, rect);
   }
 
-  const preset = LAYOUT_DENSITY_PRESETS[input.density ?? "balanced"];
+  const preset = resolveDensityPreset(input.density);
   const referenceRect =
     input.referenceNodeId !== undefined
       ? (stationaryRectById.get(input.referenceNodeId) ?? null)
@@ -895,59 +958,30 @@ export function solveMoveSubtree(input: MoveSubtreeInput): SpatialLayoutOpResult
     radial: placementTarget.radial,
   });
 
-  const dx = Math.round(resolved.anchor.x - blockBounds.x);
-  const dy = Math.round(resolved.anchor.y - blockBounds.y);
-
-  const positions = new Map<string, LayoutPoint>();
-  const previousPositions = new Map<string, LayoutPoint>();
-  const movedNodeIds: string[] = [];
-
-  // Apply the exact rigid translation (dx, dy) to ALL movable members — BOTH visible AND hidden descendants!
-  for (const id of movableIds) {
-    const node = activeById.get(id);
-    if (!node) continue;
-    const origX = finiteOr(node.x, 0);
-    const origY = finiteOr(node.y, 0);
-    const nextX = Math.round(origX + dx);
-    const nextY = Math.round(origY + dy);
-    if (nextX !== origX || nextY !== origY) {
-      positions.set(id, { x: nextX, y: nextY });
-      previousPositions.set(id, { x: origX, y: origY });
-      movedNodeIds.push(id);
-    }
-  }
-
-  // If the subtree itself had pre-existing internal overlaps among visible members, relax them
-  // cleanly while avoiding all stationary obstacles and keeping hidden descendants synced.
-  const visibleMovedRects: Array<{
-    readonly id: string;
-    x: number;
-    y: number;
-    readonly width: number;
-    readonly height: number;
-    readonly origX: number;
-    readonly origY: number;
-  }> = visibleBasisRects.map((r) => {
-    const id = r.id ?? rootNode.id;
-    const pos = positions.get(id);
+  // Step 1: Compute unified post-translation coordinates for all visible movable nodes using the
+  // exact same rounding formula verified by `resolveRigidBlockPlacement` (zero sub-pixel drift).
+  const visibleWorking = blockMembers.map((m, idx) => {
+    const baseRect = visibleBasisRects[idx] as LayoutRect;
     return {
-      id,
-      x: pos ? pos.x : r.x,
-      y: pos ? pos.y : r.y,
-      width: r.width,
-      height: r.height,
-      origX: r.x,
-      origY: r.y,
+      id: m.id,
+      x: Math.round(resolved.anchor.x + m.relX),
+      y: Math.round(resolved.anchor.y + m.relY),
+      width: m.width,
+      height: m.height,
+      origX: baseRect.x,
+      origY: baseRect.y,
     };
   });
 
+  // Step 2: If the subtree itself had pre-existing internal overlaps among visible members,
+  // relax visible members cleanly while avoiding all stationary obstacles.
   let extraInternalOverlaps = 0;
   let hadInternalOverlap = false;
-  for (let i = 0; i < visibleMovedRects.length; i += 1) {
-    const a = visibleMovedRects[i];
+  for (let i = 0; i < visibleWorking.length; i += 1) {
+    const a = visibleWorking[i];
     if (!a) continue;
-    for (let j = i + 1; j < visibleMovedRects.length; j += 1) {
-      const b = visibleMovedRects[j];
+    for (let j = i + 1; j < visibleWorking.length; j += 1) {
+      const b = visibleWorking[j];
       if (!b) continue;
       if (layoutRectsCollide(a, b, 0)) {
         hadInternalOverlap = true;
@@ -959,7 +993,7 @@ export function solveMoveSubtree(input: MoveSubtreeInput): SpatialLayoutOpResult
 
   if (hadInternalOverlap) {
     const placedSoFar: LayoutRect[] = [...stationaryObstacles];
-    for (const item of visibleMovedRects) {
+    for (const item of visibleWorking) {
       if (placedSoFar.some((obs) => layoutRectsCollide(item, obs, preset.siblingGap))) {
         const res = resolveRigidBlockPlacement({
           desiredAnchor: { x: item.x, y: item.y },
@@ -973,39 +1007,9 @@ export function solveMoveSubtree(input: MoveSubtreeInput): SpatialLayoutOpResult
           preferDirY: 1,
           radial: true,
         });
-        const extraDx = res.anchor.x - item.x;
-        const extraDy = res.anchor.y - item.y;
         item.x = res.anchor.x;
         item.y = res.anchor.y;
         extraInternalOverlaps += res.resolvedOverlaps;
-        if (item.x !== item.origX || item.y !== item.origY) {
-          if (!positions.has(item.id)) {
-            movedNodeIds.push(item.id);
-          }
-          positions.set(item.id, { x: item.x, y: item.y });
-          previousPositions.set(item.id, { x: item.origX, y: item.origY });
-        }
-        // Keep direct hidden descendants of this adjusted visible node synced.
-        if (extraDx !== 0 || extraDy !== 0) {
-          for (const descId of collectAllBranchSubtreeIds(item.id, activeById, childrenByParent)) {
-            if (descId === item.id || !hiddenSet.has(descId) || !movableSet.has(descId)) continue;
-            const curPos = positions.get(descId);
-            const descNode = activeById.get(descId);
-            if (!descNode) continue;
-            const baseX = curPos ? curPos.x : finiteOr(descNode.x, 0);
-            const baseY = curPos ? curPos.y : finiteOr(descNode.y, 0);
-            const nextX = Math.round(baseX + extraDx);
-            const nextY = Math.round(baseY + extraDy);
-            if (!positions.has(descId)) {
-              movedNodeIds.push(descId);
-              previousPositions.set(descId, {
-                x: finiteOr(descNode.x, 0),
-                y: finiteOr(descNode.y, 0),
-              });
-            }
-            positions.set(descId, { x: nextX, y: nextY });
-          }
-        }
       }
       placedSoFar.push({
         id: item.id,
@@ -1017,8 +1021,37 @@ export function solveMoveSubtree(input: MoveSubtreeInput): SpatialLayoutOpResult
     }
   }
 
+  // Emit final visible deltas ONCE after both Step 1 & Step 2 converge (if a node returned to
+  // its original coordinates during relaxation, it is cleanly omitted with zero stale entries).
+  const positions = new Map<string, LayoutPoint>();
+  const previousPositions = new Map<string, LayoutPoint>();
+  const movedNodeIds: string[] = [];
+
+  for (const item of visibleWorking) {
+    if (item.x !== item.origX || item.y !== item.origY) {
+      positions.set(item.id, { x: item.x, y: item.y });
+      previousPositions.set(item.id, { x: item.origX, y: item.origY });
+      movedNodeIds.push(item.id);
+    }
+  }
+
+  // Synchronize collapsed hidden descendants ONCE from converged visible node deltas via downward BFS.
+  appendRigidHiddenDescendants({
+    activeById,
+    childrenByParent,
+    hiddenSet,
+    busySet,
+    pinnedSet,
+    respectPinned,
+    positions,
+    previousPositions,
+    movedNodeIds,
+    skippedPinnedIds: skippedPinnedSet,
+    skippedBusyIds: skippedBusySet,
+  });
+
   const finalVisibleBounds = computeBoundingRect(
-    visibleMovedRects.map((r) => ({ x: r.x, y: r.y, width: r.width, height: r.height })),
+    visibleWorking.map((r) => ({ x: r.x, y: r.y, width: r.width, height: r.height })),
   );
   const zoneHighlights: SpatialZoneHighlight[] = finalVisibleBounds
     ? [
@@ -1029,7 +1062,7 @@ export function solveMoveSubtree(input: MoveSubtreeInput): SpatialLayoutOpResult
           y: finalVisibleBounds.y,
           width: finalVisibleBounds.width,
           height: finalVisibleBounds.height,
-          nodeIds: visibleMovedRects.map((r) => r.id),
+          nodeIds: visibleWorking.map((r) => r.id),
         },
       ]
     : [];
@@ -1041,8 +1074,8 @@ export function solveMoveSubtree(input: MoveSubtreeInput): SpatialLayoutOpResult
     positions,
     previousPositions,
     movedNodeIds,
-    skippedPinnedIds,
-    ...(skippedBusyIds.length > 0 ? { skippedBusyIds } : {}),
+    skippedPinnedIds: Array.from(skippedPinnedSet),
+    ...(skippedBusySet.size > 0 ? { skippedBusyIds: Array.from(skippedBusySet) } : {}),
     ...(pinnedUpdates !== undefined ? { pinnedUpdates } : {}),
     resolvedOverlaps: resolved.resolvedOverlaps + extraInternalOverlaps,
     zoneHighlights,
@@ -1057,9 +1090,12 @@ export function solveMoveSubtree(input: MoveSubtreeInput): SpatialLayoutOpResult
  * unnecessarily disturbing sibling branches, and rigidly carries any collapsed hidden descendants.
  */
 export function solveSetBranchSide(input: SetBranchSideInput): SpatialLayoutOpResult {
-  const { activeNodes, activeById, activeEdges, childrenByParent, parentById } =
-    buildActiveGraphIndex(input.nodes, input.edges);
   const hiddenSet = input.hiddenNodeIds ?? new Set<string>();
+  const { activeNodes, activeById, activeEdges, childrenByParent } = buildActiveGraphIndex(
+    input.nodes,
+    input.edges,
+    hiddenSet,
+  );
   const busySet = input.busyNodeIds ?? new Set<string>();
   const pinnedSet = input.pinnedNodeIds ?? new Set<string>();
   const respectPinned = resolveEffectiveRespectPinned(input);
@@ -1101,23 +1137,22 @@ export function solveSetBranchSide(input: SetBranchSideInput): SpatialLayoutOpRe
     });
   }
 
-  if (busySet.has(targetNode.id)) {
-    return createEmptyResult({
-      skippedBusyIds: [targetNode.id],
-      summary: `Cannot change branch side while node ${targetNode.id} is busy.`,
-    });
-  }
-
   const targetSubtreeIds = collectAllBranchSubtreeIds(targetNode.id, activeById, childrenByParent);
   const targetSubtreeSet = new Set<string>(targetSubtreeIds);
 
   const skippedPinnedSet = new Set<string>();
   const skippedBusySet = new Set<string>();
 
-  for (const id of targetSubtreeIds) {
-    if (busySet.has(id)) {
-      skippedBusySet.add(id);
-    }
+  // Symmetric busy guard: if the target branch itself or any visible descendant inside it is busy,
+  // abort flipping the branch and report all blocking busy node IDs.
+  const busyVisibleInTarget = targetSubtreeIds.filter(
+    (id) => !hiddenSet.has(id) && busySet.has(id),
+  );
+  if (busyVisibleInTarget.length > 0) {
+    return createEmptyResult({
+      skippedBusyIds: busyVisibleInTarget,
+      summary: `Cannot change branch side while target branch ${targetNode.id} contains busy node(s).`,
+    });
   }
 
   // Two-level pinned protection on the target branch:
@@ -1132,7 +1167,6 @@ export function solveSetBranchSide(input: SetBranchSideInput): SpatialLayoutOpRe
       }
       return createEmptyResult({
         skippedPinnedIds: Array.from(skippedPinnedSet),
-        ...(skippedBusySet.size > 0 ? { skippedBusyIds: Array.from(skippedBusySet) } : {}),
         summary: `Skipped pinned branch ${targetNode.id} (set forcePinned: true to move).`,
       });
     }
@@ -1174,7 +1208,7 @@ export function solveSetBranchSide(input: SetBranchSideInput): SpatialLayoutOpRe
   const previousPositions = new Map<string, LayoutPoint>(delta.previousPositions);
   const movedNodeIds = [...delta.movedNodeIds];
 
-  // Record any pinned sibling nodes in the organized group that were kept stationary.
+  // Record any pinned/busy sibling nodes in the organized group that were kept stationary.
   for (const memberId of group.memberIds) {
     if (
       effectivePinnedForOrganize.has(memberId) &&
@@ -1191,7 +1225,7 @@ export function solveSetBranchSide(input: SetBranchSideInput): SpatialLayoutOpRe
   // Rigidly carry collapsed hidden descendants of any moved visible node (especially the flipped branch!).
   appendRigidHiddenDescendants({
     activeById,
-    parentById,
+    childrenByParent,
     hiddenSet,
     busySet,
     pinnedSet: effectivePinnedForOrganize,
@@ -1221,13 +1255,14 @@ export function solveSetBranchSide(input: SetBranchSideInput): SpatialLayoutOpRe
  * stationary visible obstacles with zero overlap, and rigidly carries collapsed hidden descendants.
  */
 export function solveArrangeNodes(input: ArrangeNodesInput): SpatialLayoutOpResult {
-  const { activeNodes, activeById, parentById, implicitRootIds } = buildActiveGraphIndex(
+  const hiddenSet = input.hiddenNodeIds ?? new Set<string>();
+  const { activeNodes, activeById, childrenByParent, implicitRootIds } = buildActiveGraphIndex(
     input.nodes,
     input.edges,
+    hiddenSet,
   );
   const busySet = input.busyNodeIds ?? new Set<string>();
   const pinnedSet = input.pinnedNodeIds ?? new Set<string>();
-  const hiddenSet = input.hiddenNodeIds ?? new Set<string>();
   const respectPinned = resolveEffectiveRespectPinned(input);
 
   const seen = new Set<string>();
@@ -1261,7 +1296,7 @@ export function solveArrangeNodes(input: ArrangeNodesInput): SpatialLayoutOpResu
     });
   }
 
-  const preset = LAYOUT_DENSITY_PRESETS[input.gap ?? "balanced"];
+  const preset = resolveDensityPreset(input.gap);
   const gapX = preset.groupGap;
   const gapY = preset.subtreeGap;
 
@@ -1497,7 +1532,7 @@ export function solveArrangeNodes(input: ArrangeNodesInput): SpatialLayoutOpResu
   // Rigidly translate any collapsed hidden descendants whose visible ancestor was arranged.
   appendRigidHiddenDescendants({
     activeById,
-    parentById,
+    childrenByParent,
     hiddenSet,
     busySet,
     pinnedSet,
@@ -1540,15 +1575,18 @@ export function solveArrangeNodes(input: ArrangeNodesInput): SpatialLayoutOpResu
  * strict `busyNodeIds` immovability, and rigid hidden-descendant follow.
  */
 export function solveOrganizeLayout(input: OrganizeLayoutOpInput): SpatialLayoutOpResult {
-  const { activeNodes, activeById, activeEdges, parentById, implicitRootIds } =
-    buildActiveGraphIndex(input.nodes, input.edges);
   const hiddenSet = input.hiddenNodeIds ?? new Set<string>();
+  const { activeNodes, activeById, activeEdges, childrenByParent, implicitRootIds } =
+    buildActiveGraphIndex(input.nodes, input.edges, hiddenSet);
   const busySet = input.busyNodeIds ?? new Set<string>();
   const pinnedSet = input.pinnedNodeIds ?? new Set<string>();
   const respectPinned = resolveEffectiveRespectPinned(input);
   const scope = input.scope ?? "workspace";
   const mode: SpatialOrganizeMode = input.mode ?? "balanced";
-  const density: LayoutDensity = input.density ?? "balanced";
+  const density: LayoutDensity =
+    input.density !== undefined && Object.hasOwn(LAYOUT_DENSITY_PRESETS, input.density)
+      ? input.density
+      : "balanced";
 
   const visibleNodes = activeNodes.filter((n) => !hiddenSet.has(n.id));
   if (visibleNodes.length === 0) {
@@ -1607,7 +1645,7 @@ export function solveOrganizeLayout(input: OrganizeLayoutOpInput): SpatialLayout
 
   appendRigidHiddenDescendants({
     activeById,
-    parentById,
+    childrenByParent,
     hiddenSet,
     busySet,
     pinnedSet,

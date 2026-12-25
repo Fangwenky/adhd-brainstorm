@@ -37,7 +37,12 @@ const AUTO_LAYOUT_DENSITY_PRESETS: Readonly<
   >
 > = {
   compact: { columnGap: 40, siblingGap: 8, subtreeGap: 12, groupGap: 22 },
-  balanced: { columnGap: 48, siblingGap: 10, subtreeGap: 16, groupGap: 28 },
+  balanced: {
+    columnGap: AUTO_LAYOUT_BALANCED_COLUMN_GAP_PX,
+    siblingGap: AUTO_LAYOUT_MIN_GAP_PX,
+    subtreeGap: AUTO_LAYOUT_SUBTREE_GAP_PX,
+    groupGap: AUTO_LAYOUT_GROUP_GAP_PX,
+  },
   spacious: { columnGap: 64, siblingGap: 16, subtreeGap: 24, groupGap: 40 },
 };
 
@@ -1921,13 +1926,17 @@ export function organizeWorkspaceLayout(
     options.mode,
     options.layoutDirection,
   );
+  const densityKey: LayoutDensity | undefined =
+    options.density !== undefined && Object.hasOwn(AUTO_LAYOUT_DENSITY_PRESETS, options.density)
+      ? options.density
+      : undefined;
   const densityPreset =
-    options.density !== undefined ? AUTO_LAYOUT_DENSITY_PRESETS[options.density] : undefined;
+    densityKey !== undefined ? AUTO_LAYOUT_DENSITY_PRESETS[densityKey] : undefined;
   const preserveExistingSides =
     options.forceRebalance === true ? false : (options.preserveExistingSides ?? true);
   const defaultColumnGap =
-    densityPreset !== undefined
-      ? densityPreset.columnGap
+    densityKey === "compact" || densityKey === "spacious"
+      ? AUTO_LAYOUT_DENSITY_PRESETS[densityKey].columnGap
       : resolvedMode === "right"
         ? AUTO_LAYOUT_COLUMN_GAP_PX
         : AUTO_LAYOUT_BALANCED_COLUMN_GAP_PX;
@@ -2216,7 +2225,15 @@ export function organizeWorkspaceLayout(
       const onlyBranch = rootTree.children[0];
       if (onlyBranch) {
         const overrideSide = branchSideOverrides?.get(onlyBranch.id);
-        if (overrideSide === "left" && !subtreeContainsPinned(onlyBranch, immovable)) {
+        if (subtreeContainsPinned(onlyBranch, immovable)) {
+          const rootExistingCx = finiteOr(anchorNode.x, 0) + rootTree.width / 2;
+          const branchCx = finiteOr(onlyBranch.node.x, 0) + onlyBranch.width / 2;
+          if (branchCx < rootExistingCx) {
+            leftBranches.push(onlyBranch);
+          } else {
+            rightBranches.push(onlyBranch);
+          }
+        } else if (overrideSide === "left") {
           leftBranches.push(onlyBranch);
         } else {
           rightBranches.push(onlyBranch);
@@ -2325,7 +2342,9 @@ export function organizeWorkspaceLayout(
     const anchorIsImmovable = immovable.has(anchorNode.id);
     const hasImmovableMember = allTreeNodes.some((t) => immovable.has(t.id));
     const keepAnchorStationary =
-      (scope === "group" && targetGroups.length === 1) || anchorIsImmovable;
+      (scope === "group" && targetGroups.length === 1) ||
+      anchorIsImmovable ||
+      (resolvedMode === "by_group" && hasImmovableMember);
     const rootIdealX = keepAnchorStationary ? Math.round(finiteOr(anchorNode.x, 0)) : rootTargetX;
     const rootIdealY = keepAnchorStationary ? Math.round(finiteOr(anchorNode.y, 0)) : rootTargetY;
 
@@ -2497,7 +2516,7 @@ export function organizeWorkspaceLayout(
         let chosenShelf: PackingShelf | null = null;
         for (const shelf of shelves) {
           if (
-            shelf.rightX + groupGap + fg.localWidth <= shelfMaxWidth &&
+            Math.ceil(shelf.rightX + groupGap) + fg.localWidth <= shelfMaxWidth &&
             fg.localHeight <= shelf.height
           ) {
             chosenShelf = shelf;
@@ -2506,7 +2525,10 @@ export function organizeWorkspaceLayout(
         }
         if (!chosenShelf && shelves.length > 0) {
           const lastShelf = shelves[shelves.length - 1];
-          if (lastShelf && lastShelf.rightX + groupGap + fg.localWidth <= shelfMaxWidth) {
+          if (
+            lastShelf &&
+            Math.ceil(lastShelf.rightX + groupGap) + fg.localWidth <= shelfMaxWidth
+          ) {
             chosenShelf = lastShelf;
           }
         }
@@ -2514,15 +2536,15 @@ export function organizeWorkspaceLayout(
         let targetX: number;
         let targetY: number;
         if (chosenShelf) {
-          targetX = Math.round(chosenShelf.rightX + groupGap);
-          targetY = Math.round(chosenShelf.y);
+          targetX = Math.ceil(chosenShelf.rightX + groupGap);
+          targetY = Math.ceil(chosenShelf.y);
           chosenShelf.rightX = targetX + fg.localWidth;
           if (fg.localHeight > chosenShelf.height) {
             chosenShelf.height = fg.localHeight;
           }
         } else {
           const lastShelf = shelves[shelves.length - 1];
-          targetX = originX;
+          targetX = Math.ceil(originX);
           targetY = lastShelf ? Math.ceil(lastShelf.y + lastShelf.height + groupGap) : 0;
           shelves.push({
             y: targetY,
@@ -2531,8 +2553,8 @@ export function organizeWorkspaceLayout(
           });
         }
 
-        let shiftX = Math.round(targetX - fg.localMinX);
-        let shiftY = Math.round(targetY - fg.localMinY);
+        let shiftX = Math.ceil(targetX - fg.localMinX);
+        let shiftY = Math.ceil(targetY - fg.localMinY);
 
         // If anchored/pinned groups already occupy this region, shift the entire group rigidly
         // to preserve its internal tree contour geometry before committing.

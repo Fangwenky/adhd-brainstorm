@@ -96,6 +96,18 @@ const DEFAULT_OVERVIEW_MAX_CHARS = 1_600;
 const DEFAULT_PROMPT_SUMMARY_MAX_CHARS = 560;
 const MAX_OVERLAP_DIAGNOSTICS = 6;
 const CROWDING_GAP_THRESHOLD_PX = 6;
+const MIN_FREE_QUADRANT_WIDTH_PX = 140;
+const MIN_FREE_QUADRANT_HEIGHT_PX = 36;
+
+/**
+ * Preserves canonical workspace-level group labels (`G1`, `G2`, ...) across scoped snapshots
+ * without mutating or extending the frozen Stage 0 `SpatialGroupOverview` contract.
+ */
+const CANONICAL_GROUP_LABEL_MAP = new WeakMap<SpatialGroupOverview, string>();
+
+function getCanonicalGroupLabel(group: SpatialGroupOverview, fallbackIndex: number): string {
+  return CANONICAL_GROUP_LABEL_MAP.get(group) ?? `G${fallbackIndex + 1}`;
+}
 
 function finiteOr(value: number | undefined | null, fallback: number): number {
   return value !== undefined && value !== null && Number.isFinite(value) ? value : fallback;
@@ -114,9 +126,34 @@ function compareNodesDeterministic(a: CanvasNode, b: CanvasNode): number {
   return 0;
 }
 
+function stripControlAndBidiChars(text: string): string {
+  let out = "";
+  for (let i = 0; i < text.length; i += 1) {
+    const code = text.charCodeAt(i);
+    // Replace CR/LF/TAB with space.
+    if (code === 0x09 || code === 0x0a || code === 0x0d) {
+      out += " ";
+      continue;
+    }
+    // Strip C0 control chars (0x00..0x1f), DEL (0x7f), and BiDi override/isolate controls.
+    if (
+      code <= 0x1f ||
+      code === 0x7f ||
+      code === 0x061c ||
+      code === 0x200e ||
+      code === 0x200f ||
+      (code >= 0x202a && code <= 0x202e) ||
+      (code >= 0x2066 && code <= 0x2069)
+    ) {
+      continue;
+    }
+    out += text[i] ?? "";
+  }
+  return out;
+}
+
 function sanitizeSpatialText(text: string, maxChars: number): string {
-  const escaped = escapePromptControlTags(text)
-    .replace(/[\r\n\t]+/g, " ")
+  const escaped = escapePromptControlTags(stripControlAndBidiChars(text))
     .replace(/</g, "&lt;")
     .replace(/>/g, "&gt;")
     .replace(/"/g, "'")
@@ -219,10 +256,10 @@ function computeRelativePositionLabel(
 }
 
 function computeOpenRegions(
-  visibleRects: readonly LayoutRect[],
+  allWorkspaceVisibleRects: readonly LayoutRect[],
   viewport: SpatialViewportBounds | null,
 ): string[] {
-  if (visibleRects.length === 0) {
+  if (allWorkspaceVisibleRects.length === 0) {
     if (viewport) {
       const cx = Math.round(viewport.x + viewport.width / 2);
       const cy = Math.round(viewport.y + viewport.height / 2);
@@ -235,7 +272,7 @@ function computeOpenRegions(
   let minY = Infinity;
   let maxX = -Infinity;
   let maxY = -Infinity;
-  for (const r of visibleRects) {
+  for (const r of allWorkspaceVisibleRects) {
     minX = Math.min(minX, r.x);
     minY = Math.min(minY, r.y);
     maxX = Math.max(maxX, r.x + r.width);
@@ -245,7 +282,8 @@ function computeOpenRegions(
   const cy = (minY + maxY) / 2;
   const pad = 48;
 
-  // Check interior quadrants of the canvas bounding box first to identify genuinely empty quadrants.
+  // Check interior quadrants of the full workspace bounding box with a minimum usable card clearance
+  // (>= 140x36px) so tiny slivers are never advertised as open quadrants.
   const quadRects: ReadonlyArray<{
     readonly label: string;
     readonly rect: LayoutRect;
@@ -254,34 +292,40 @@ function computeOpenRegions(
   }> = [
     {
       label: "top-left",
-      rect: { x: minX, y: minY, width: Math.max(1, cx - minX), height: Math.max(1, cy - minY) },
+      rect: { x: minX, y: minY, width: Math.max(0, cx - minX), height: Math.max(0, cy - minY) },
       anchorX: Math.round(minX + (cx - minX) / 2),
       anchorY: Math.round(minY + (cy - minY) / 2),
     },
     {
       label: "top-right",
-      rect: { x: cx, y: minY, width: Math.max(1, maxX - cx), height: Math.max(1, cy - minY) },
+      rect: { x: cx, y: minY, width: Math.max(0, maxX - cx), height: Math.max(0, cy - minY) },
       anchorX: Math.round(cx + (maxX - cx) / 2),
       anchorY: Math.round(minY + (cy - minY) / 2),
     },
     {
       label: "bottom-left",
-      rect: { x: minX, y: cy, width: Math.max(1, cx - minX), height: Math.max(1, maxY - cy) },
+      rect: { x: minX, y: cy, width: Math.max(0, cx - minX), height: Math.max(0, maxY - cy) },
       anchorX: Math.round(minX + (cx - minX) / 2),
       anchorY: Math.round(cy + (maxY - cy) / 2),
     },
     {
       label: "bottom-right",
-      rect: { x: cx, y: cy, width: Math.max(1, maxX - cx), height: Math.max(1, maxY - cy) },
+      rect: { x: cx, y: cy, width: Math.max(0, maxX - cx), height: Math.max(0, maxY - cy) },
       anchorX: Math.round(cx + (maxX - cx) / 2),
       anchorY: Math.round(cy + (maxY - cy) / 2),
     },
   ];
 
   const regions: string[] = [];
-  if (visibleRects.length >= 2) {
+  if (allWorkspaceVisibleRects.length >= 2) {
     for (const q of quadRects) {
-      const occupied = visibleRects.some((r) => rectsIntersect(r, q.rect));
+      if (
+        q.rect.width < MIN_FREE_QUADRANT_WIDTH_PX ||
+        q.rect.height < MIN_FREE_QUADRANT_HEIGHT_PX
+      ) {
+        continue;
+      }
+      const occupied = allWorkspaceVisibleRects.some((r) => rectsIntersect(r, q.rect));
       if (!occupied) {
         regions.push(`${q.label} around (${q.anchorX},${q.anchorY})`);
       }
@@ -324,7 +368,10 @@ function buildSpatialOverviewText(
     return "";
   }
 
-  const maxChars = options?.maxChars ?? DEFAULT_OVERVIEW_MAX_CHARS;
+  const maxChars = Math.max(
+    180,
+    Math.floor(finiteOr(options?.maxChars, DEFAULT_OVERVIEW_MAX_CHARS)),
+  );
   const aliasOf = (id: string): string =>
     sanitizeSpatialText(options?.realIdToAlias?.[id] ?? id, 32);
 
@@ -350,130 +397,215 @@ function buildSpatialOverviewText(
   const header = `<spatial_layout ${attrs.join(" ")}>`;
   const footer = "</spatial_layout>";
 
-  const formatBody = (compactBranches: boolean): string[] => {
-    const lines: string[] = [header];
+  // 1. Always build & reserve budget for <diagnostics> first so diagnostics are never truncated away.
+  const diagLines: string[] = ["  <diagnostics>"];
+  const overlaps = snapshot.diagnostics.filter((d) => d.kind === "overlap");
+  const imbalances = snapshot.diagnostics.filter((d) => d.kind === "imbalance");
+  const others = snapshot.diagnostics.filter((d) => d.kind !== "overlap" && d.kind !== "imbalance");
 
+  for (const imb of imbalances.slice(0, 4)) {
+    diagLines.push(`    - IMBALANCE: ${sanitizeSpatialText(imb.message, 96)}`);
+  }
+  if (overlaps.length === 0) {
+    diagLines.push("    - OVERLAP: none");
+  } else {
+    for (const ov of overlaps.slice(0, 4)) {
+      diagLines.push(`    - OVERLAP: ${sanitizeSpatialText(ov.message, 96)}`);
+    }
+  }
+  for (const other of others.slice(0, 3)) {
+    diagLines.push(`    - ${other.kind.toUpperCase()}: ${sanitizeSpatialText(other.message, 96)}`);
+  }
+  if (snapshot.openRegions.length > 0) {
+    diagLines.push(
+      `    - FREE_QUADRANT: ${snapshot.openRegions
+        .slice(0, 2)
+        .map((r) => sanitizeSpatialText(r, 48))
+        .join("; ")}`,
+    );
+  }
+  diagLines.push("  </diagnostics>");
+  const diagnosticsBlock = diagLines.join("\n");
+
+  // 2. Build bounded <nodes> block (when scoped to nodes/subtree), capped so groups + diagnostics fit.
+  let nodesBlock = "";
+  if (options?.scopedNodeLines && options.scopedNodeLines.length > 0) {
+    const maxNodesBudget = Math.max(
+      120,
+      Math.floor((maxChars - header.length - diagnosticsBlock.length - footer.length) * 0.45),
+    );
+    const openNodeTag = "  <nodes>";
+    const nodeLines: string[] = [openNodeTag];
+    const closeNodeTag = "  </nodes>";
+    let used = openNodeTag.length + 1 + closeNodeTag.length;
+    let shown = 0;
+    for (const n of options.scopedNodeLines.slice(0, 16)) {
+      const tags: string[] = [n.side];
+      if (n.pinned) tags.push("PINNED");
+      if (n.hiddenCount > 0) tags.push(`COLLAPSED:+${n.hiddenCount}`);
+      const line = `    ${sanitizeSpatialText(n.alias, 24)} (${n.kind}) [${Math.round(n.x)},${Math.round(n.y)} ${Math.round(n.width)}x${Math.round(n.height)}] ${tags.join(",")}`;
+      const remaining = options.scopedNodeLines.length - (shown + 1);
+      const moreReserve = remaining > 0 ? 28 : 0;
+      if (shown > 0 && used + line.length + 1 + moreReserve > maxNodesBudget) {
+        break;
+      }
+      nodeLines.push(line);
+      used += line.length + 1;
+      shown += 1;
+    }
+    if (shown < options.scopedNodeLines.length) {
+      nodeLines.push(`    <!-- +${options.scopedNodeLines.length - shown} more nodes -->`);
+    }
+    nodeLines.push(closeNodeTag);
+    nodesBlock = nodeLines.join("\n");
+  }
+
+  const fixedParts = [header, ...(nodesBlock ? [nodesBlock] : []), diagnosticsBlock, footer];
+  const fixedChars = fixedParts.join("\n").length;
+  const groupBudget = Math.max(0, maxChars - fixedChars - 1);
+
+  const formatGroupBlock = (
+    g: SpatialGroupOverview,
+    idx: number,
+    compactBranches: boolean,
+    maxBranchesPerSide: number,
+  ): string => {
+    const gId = getCanonicalGroupLabel(g, idx);
+    const minX = Math.round(g.bbox.x);
+    const minY = Math.round(g.bbox.y);
+    const maxX = Math.round(g.bbox.x + g.bbox.width);
+    const maxY = Math.round(g.bbox.y + g.bbox.height);
+    const w = Math.round(g.bbox.width);
+    const h = Math.round(g.bbox.height);
+
+    const gAttrs: string[] = [
+      `id="${gId}"`,
+      `root="${sanitizeSpatialText(g.rootAlias, 32)}"`,
+      `bbox="[${minX},${minY}->${maxX},${maxY}] (${w}x${h}, r=${g.aspectRatio.toFixed(2)})"`,
+    ];
+    if (g.relativePosition) {
+      gAttrs.push(`pos="${sanitizeSpatialText(g.relativePosition, 32)}"`);
+    }
+    if (g.pinnedNodeIds.length > 0) {
+      const pinnedLabels = g.pinnedNodeIds.slice(0, 6).map(aliasOf).join(",");
+      gAttrs.push(`pinned="${pinnedLabels}"`);
+    }
+
+    const lines: string[] = [`  <group ${gAttrs.join(" ")}>`];
+
+    if (g.branches.length === 0) {
+      const kindLabel = options?.kindById?.get(g.rootNodeId) ?? "note";
+      const flags: string[] = [];
+      if (g.pinnedNodeIds.includes(g.rootNodeId)) flags.push("PINNED");
+      if (g.collapsedNodeIds.includes(g.rootNodeId)) {
+        const hidden = Math.max(0, g.nodeCount - g.visibleNodeCount);
+        flags.push(`COLLAPSED:+${hidden}`);
+      }
+      const flagSuffix = flags.length > 0 ? `, ${flags.join(",")}` : "";
+      const safeTitle = sanitizeSpatialText(g.title, 28);
+      lines.push(
+        `    STANDALONE: ${sanitizeSpatialText(g.rootAlias, 32)}(${kindLabel}, "${safeTitle}"${flagSuffix})`,
+      );
+    } else {
+      const leftBranches = g.branches.filter((b) => b.side === "left");
+      const rightBranches = g.branches.filter((b) => b.side === "right");
+      const centerBranches = g.branches.filter((b) => b.side === "center");
+
+      const formatBranchEntry = (b: SpatialBranchSummary): string => {
+        const parts: string[] = [`${b.nodeCount}n`];
+        if (b.pinned) parts.push("PINNED");
+        if (b.collapsed || b.hiddenCount > 0) parts.push(`COLLAPSED:+${b.hiddenCount}`);
+        if (!compactBranches) {
+          parts.push(`y:${Math.round(b.minY)}..${Math.round(b.maxY)}`);
+        }
+        return `${sanitizeSpatialText(b.alias, 24)}[${parts.join(",")}]`;
+      };
+
+      const formatSideList = (branchList: readonly SpatialBranchSummary[]): string => {
+        const shown = branchList.slice(0, maxBranchesPerSide);
+        const omitted = branchList.length - shown.length;
+        const text = shown.map(formatBranchEntry).join(", ");
+        return omitted > 0 ? `${text}, ...+${omitted} more` : text;
+      };
+
+      if (leftBranches.length > 0) {
+        lines.push(
+          `    LEFT(${g.leftBranchCount}b,${g.leftNodeCount}n): ${formatSideList(leftBranches)}`,
+        );
+      }
+      if (rightBranches.length > 0) {
+        lines.push(
+          `    RIGHT(${g.rightBranchCount}b,${g.rightNodeCount}n): ${formatSideList(rightBranches)}`,
+        );
+      }
+      if (centerBranches.length > 0) {
+        const centerNodes = centerBranches.reduce((sum, b) => sum + b.nodeCount, 0);
+        lines.push(
+          `    CENTER(${centerBranches.length}b,${centerNodes}n): ${formatSideList(centerBranches)}`,
+        );
+      }
+    }
+
+    lines.push("  </group>");
+    return lines.join("\n");
+  };
+
+  const renderGroupsWithinBudget = (
+    compactBranches: boolean,
+    maxBranchesPerSide: number,
+  ): { readonly blocks: string[]; readonly allFit: boolean } => {
+    const blocks: string[] = [];
+    let used = 0;
     for (let i = 0; i < snapshot.groups.length; i += 1) {
       const g = snapshot.groups[i];
       if (!g) continue;
-      const gId = `G${i + 1}`;
-      const minX = Math.round(g.bbox.x);
-      const minY = Math.round(g.bbox.y);
-      const maxX = Math.round(g.bbox.x + g.bbox.width);
-      const maxY = Math.round(g.bbox.y + g.bbox.height);
-      const w = Math.round(g.bbox.width);
-      const h = Math.round(g.bbox.height);
-
-      const gAttrs: string[] = [
-        `id="${gId}"`,
-        `root="${sanitizeSpatialText(g.rootAlias, 32)}"`,
-        `bbox="[${minX},${minY}->${maxX},${maxY}] (${w}x${h}, r=${g.aspectRatio.toFixed(2)})"`,
-      ];
-      if (g.relativePosition) {
-        gAttrs.push(`pos="${sanitizeSpatialText(g.relativePosition, 32)}"`);
-      }
-      if (g.pinnedNodeIds.length > 0) {
-        const pinnedLabels = g.pinnedNodeIds.slice(0, 6).map(aliasOf).join(",");
-        gAttrs.push(`pinned="${pinnedLabels}"`);
-      }
-
-      lines.push(`  <group ${gAttrs.join(" ")}>`);
-
-      if (g.branches.length === 0) {
-        const kindLabel = options?.kindById?.get(g.rootNodeId) ?? "note";
-        const flags: string[] = [];
-        if (g.pinnedNodeIds.includes(g.rootNodeId)) flags.push("PINNED");
-        if (g.collapsedNodeIds.includes(g.rootNodeId)) {
-          const hidden = Math.max(0, g.nodeCount - g.visibleNodeCount);
-          flags.push(`COLLAPSED:+${hidden}`);
-        }
-        const flagSuffix = flags.length > 0 ? `, ${flags.join(",")}` : "";
-        const safeTitle = sanitizeSpatialText(g.title, 28);
-        lines.push(
-          `    STANDALONE: ${sanitizeSpatialText(g.rootAlias, 32)}(${kindLabel}, "${safeTitle}"${flagSuffix})`,
-        );
+      const block = formatGroupBlock(g, i, compactBranches, maxBranchesPerSide);
+      const remainingAfter = snapshot.groups.length - (i + 1);
+      const moreComment = remainingAfter > 0 ? `  <!-- +${remainingAfter} more groups -->` : "";
+      const nextUsed = used + (blocks.length > 0 ? 1 : 0) + block.length;
+      const neededWithMore = nextUsed + (moreComment ? 1 + moreComment.length : 0);
+      if (neededWithMore <= groupBudget) {
+        blocks.push(block);
+        used = nextUsed;
       } else {
-        const leftBranches = g.branches.filter((b) => b.side === "left");
-        const rightBranches = g.branches.filter((b) => b.side !== "left");
-
-        const formatBranchEntry = (b: SpatialBranchSummary): string => {
-          const parts: string[] = [`${b.nodeCount}n`];
-          if (b.pinned) parts.push("PINNED");
-          if (b.collapsed || b.hiddenCount > 0) parts.push(`COLLAPSED:+${b.hiddenCount}`);
-          if (!compactBranches) {
-            parts.push(`y:${Math.round(b.minY)}..${Math.round(b.maxY)}`);
-          }
-          return `${sanitizeSpatialText(b.alias, 24)}[${parts.join(",")}]`;
-        };
-
-        if (leftBranches.length > 0) {
-          const entries = leftBranches.map(formatBranchEntry).join(", ");
-          lines.push(`    LEFT(${g.leftBranchCount}b,${g.leftNodeCount}n): ${entries}`);
+        const omittedCount = snapshot.groups.length - i;
+        const comment = `  <!-- +${omittedCount} more groups -->`;
+        if (used + (blocks.length > 0 ? 1 : 0) + comment.length <= groupBudget) {
+          blocks.push(comment);
         }
-        if (rightBranches.length > 0) {
-          const entries = rightBranches.map(formatBranchEntry).join(", ");
-          lines.push(`    RIGHT(${g.rightBranchCount}b,${g.rightNodeCount}n): ${entries}`);
-        }
-      }
-
-      lines.push("  </group>");
-    }
-
-    if (options?.scopedNodeLines && options.scopedNodeLines.length > 0) {
-      lines.push("  <nodes>");
-      for (const n of options.scopedNodeLines.slice(0, 16)) {
-        const tags: string[] = [n.side];
-        if (n.pinned) tags.push("PINNED");
-        if (n.hiddenCount > 0) tags.push(`COLLAPSED:+${n.hiddenCount}`);
-        lines.push(
-          `    ${sanitizeSpatialText(n.alias, 24)} (${n.kind}) [${Math.round(n.x)},${Math.round(n.y)} ${Math.round(n.width)}x${Math.round(n.height)}] ${tags.join(",")}`,
-        );
-      }
-      lines.push("  </nodes>");
-    }
-
-    lines.push("  <diagnostics>");
-    const overlaps = snapshot.diagnostics.filter((d) => d.kind === "overlap");
-    const imbalances = snapshot.diagnostics.filter((d) => d.kind === "imbalance");
-    const others = snapshot.diagnostics.filter(
-      (d) => d.kind !== "overlap" && d.kind !== "imbalance",
-    );
-
-    for (const imb of imbalances) {
-      lines.push(`    - IMBALANCE: ${sanitizeSpatialText(imb.message, 96)}`);
-    }
-    if (overlaps.length === 0) {
-      lines.push("    - OVERLAP: none");
-    } else {
-      for (const ov of overlaps.slice(0, 4)) {
-        lines.push(`    - OVERLAP: ${sanitizeSpatialText(ov.message, 96)}`);
+        return { blocks, allFit: false };
       }
     }
-    for (const other of others.slice(0, 3)) {
-      lines.push(`    - ${other.kind.toUpperCase()}: ${sanitizeSpatialText(other.message, 96)}`);
-    }
-    if (snapshot.openRegions.length > 0) {
-      lines.push(
-        `    - FREE_QUADRANT: ${snapshot.openRegions
-          .slice(0, 2)
-          .map((r) => sanitizeSpatialText(r, 48))
-          .join("; ")}`,
-      );
-    }
-    lines.push("  </diagnostics>");
-    lines.push(footer);
-    return lines;
+    return { blocks, allFit: true };
   };
 
-  let text = formatBody(false).join("\n");
-  if (text.length > maxChars) {
-    text = formatBody(true).join("\n");
+  // Progressively compact branch detail before dropping trailing groups so XML stays 100% valid
+  // and <diagnostics> is always preserved intact.
+  const tiers: ReadonlyArray<readonly [boolean, number]> = [
+    [false, Number.POSITIVE_INFINITY],
+    [true, Number.POSITIVE_INFINITY],
+    [true, 6],
+    [true, 3],
+    [true, 1],
+  ];
+
+  let chosenGroupBlocks: string[] = [];
+  for (const [compact, branchCap] of tiers) {
+    const attempt = renderGroupsWithinBudget(compact, branchCap);
+    chosenGroupBlocks = attempt.blocks;
+    if (attempt.allFit) {
+      break;
+    }
   }
-  if (text.length > maxChars) {
-    const budget = Math.max(footer.length + 12, maxChars - footer.length - 6);
-    text = `${clampUtf16Safe(text, budget).trimEnd()}\n…\n${footer}`;
-  }
-  return text;
+
+  const finalSections: string[] = [
+    header,
+    ...chosenGroupBlocks,
+    ...(nodesBlock ? [nodesBlock] : []),
+    diagnosticsBlock,
+    footer,
+  ];
+  return finalSections.join("\n");
 }
 
 /**
@@ -498,7 +630,18 @@ export function buildSpatialLayoutSnapshot(
   );
 
   const includeViewport = input.includeViewport !== false;
-  const effectiveViewport = includeViewport ? (input.viewport ?? null) : null;
+  const rawViewport = includeViewport ? (input.viewport ?? null) : null;
+  const effectiveViewport: SpatialViewportBounds | null = rawViewport
+    ? {
+        x: finiteOr(rawViewport.x, 0),
+        y: finiteOr(rawViewport.y, 0),
+        width: Math.max(1, finiteOr(rawViewport.width, 1)),
+        height: Math.max(1, finiteOr(rawViewport.height, 1)),
+        ...(rawViewport.zoom !== undefined && Number.isFinite(rawViewport.zoom)
+          ? { zoom: rawViewport.zoom }
+          : {}),
+      }
+    : null;
 
   if (activeNodes.length === 0) {
     const emptyBase = {
@@ -533,10 +676,16 @@ export function buildSpatialLayoutSnapshot(
     }
   }
 
-  const effectiveCollapsedIds = new Set<string>(collapseState.prunedCollapsedIds);
+  // Only visible nodes can be reported as active collapsed handles (never hidden nested collapsed nodes).
+  const effectiveCollapsedIds = new Set<string>();
+  for (const id of collapseState.prunedCollapsedIds) {
+    if (!effectiveHiddenIds.has(id)) {
+      effectiveCollapsedIds.add(id);
+    }
+  }
   const childrenByParent = buildBranchChildrenMap(activeNodes, activeEdges);
 
-  // Also detect parents whose direct children were explicitly passed in hiddenNodeIds.
+  // Also detect visible parents whose direct children were explicitly passed in hiddenNodeIds.
   if (input.hiddenNodeIds && input.hiddenNodeIds.size > 0) {
     for (const [parentId, children] of childrenByParent.entries()) {
       if (effectiveHiddenIds.has(parentId)) continue;
@@ -559,8 +708,14 @@ export function buildSpatialLayoutSnapshot(
   );
 
   const derived = deriveWorkspaceGroups({ nodes: activeNodes, edges: activeEdges });
+  const visibleDerived = deriveWorkspaceGroups({ nodes: visibleActiveNodes, edges: visibleEdges });
   const implicitRootIds = new Set<string>();
-  for (const group of derived.groups) {
+  const groupRootNodeIds = new Set<string>();
+  for (const group of visibleDerived.groups) {
+    groupRootNodeIds.add(group.anchorNodeId);
+    if (group.rootNodeId !== null) {
+      groupRootNodeIds.add(group.rootNodeId);
+    }
     if (group.memberIds.length > 1) {
       implicitRootIds.add(group.anchorNodeId);
       if (group.rootNodeId !== null) {
@@ -573,6 +728,7 @@ export function buildSpatialLayoutSnapshot(
     input.fontScaleFactor !== undefined ? { fontScaleFactor: input.fontScaleFactor } : undefined;
   const rectById = new Map<string, LayoutRect>();
   const kindById = new Map<string, string>();
+  const allVisibleRects: LayoutRect[] = [];
 
   for (const node of visibleActiveNodes) {
     const isRoot = node.isRoot || implicitRootIds.has(node.id);
@@ -581,13 +737,15 @@ export function buildSpatialLayoutSnapshot(
       input.nodeSizes,
       isRoot ? { ...sizeOpts, isRoot: true } : sizeOpts,
     );
-    rectById.set(node.id, {
+    const rect: LayoutRect = {
       id: node.id,
       x: finiteOr(node.x, 0),
       y: finiteOr(node.y, 0),
       width: size.width,
       height: size.height,
-    });
+    };
+    rectById.set(node.id, rect);
+    allVisibleRects.push(rect);
     kindById.set(node.id, normalizeVisibleNodeKind(node.kind));
   }
 
@@ -602,10 +760,10 @@ export function buildSpatialLayoutSnapshot(
   const viewportVisibleIds: string[] = [];
   if (effectiveViewport) {
     const vpRect: LayoutRect = {
-      x: finiteOr(effectiveViewport.x, 0),
-      y: finiteOr(effectiveViewport.y, 0),
-      width: Math.max(1, finiteOr(effectiveViewport.width, 1)),
-      height: Math.max(1, finiteOr(effectiveViewport.height, 1)),
+      x: effectiveViewport.x,
+      y: effectiveViewport.y,
+      width: effectiveViewport.width,
+      height: effectiveViewport.height,
     };
     for (const node of visibleActiveNodes) {
       const rect = rectById.get(node.id);
@@ -620,7 +778,7 @@ export function buildSpatialLayoutSnapshot(
   }
   const viewportVisibleSet = new Set<string>(viewportVisibleIds);
 
-  // Build full group overviews first so relative positions reference G1 consistently.
+  // Build full group overviews first and freeze canonical workspace labels (G1, G2, ...) for all scopes.
   const allGroups: SpatialGroupOverview[] = [];
   for (let gIdx = 0; gIdx < derived.groups.length; gIdx += 1) {
     const group = derived.groups[gIdx];
@@ -694,15 +852,18 @@ export function buildSpatialLayoutSnapshot(
         bMaxY = (bRect?.y ?? bbox.y) + (bRect?.height ?? 0);
       }
 
-      const branchPinned = subtreeIds.some((id) => pinnedSet.has(id));
+      // Only visible nodes contribute to visible branch counts, pinned status, and side balance;
+      // collapsed descendants remain explicitly reported via `hiddenCount` / `COLLAPSED:+N`.
+      const branchPinned = visibleSubtreeIds.some((id) => pinnedSet.has(id));
       const branchCollapsed = effectiveCollapsedIds.has(branchNode.id);
+      const visibleBranchCount = visibleSubtreeIds.length;
 
       branches.push({
         nodeId: branchNode.id,
         alias: aliasOf(branchNode.id),
         title: sanitizeSpatialText(branchNode.title || aliasOf(branchNode.id), 32),
         side,
-        nodeCount: subtreeIds.length,
+        nodeCount: visibleBranchCount,
         hiddenCount,
         pinned: branchPinned,
         collapsed: branchCollapsed,
@@ -712,22 +873,22 @@ export function buildSpatialLayoutSnapshot(
 
       if (side === "left") {
         leftBranchCount += 1;
-        leftNodeCount += subtreeIds.length;
-      } else {
+        leftNodeCount += visibleBranchCount;
+      } else if (side === "right") {
         rightBranchCount += 1;
-        rightNodeCount += subtreeIds.length;
+        rightNodeCount += visibleBranchCount;
       }
     }
 
-    const pinnedNodeIds = group.memberIds.filter((id) => pinnedSet.has(id));
-    const collapsedNodeIds = group.memberIds.filter((id) => effectiveCollapsedIds.has(id));
+    const pinnedNodeIds = visibleMembers.filter((id) => pinnedSet.has(id));
+    const collapsedNodeIds = visibleMembers.filter((id) => effectiveCollapsedIds.has(id));
     const firstGroup = allGroups[0];
     const relativePosition =
       firstGroup !== undefined
         ? computeRelativePositionLabel(bbox, firstGroup.bbox, "G1")
         : undefined;
 
-    allGroups.push({
+    const overview: SpatialGroupOverview = {
       groupKey: group.groupKey,
       rootNodeId,
       rootAlias: aliasOf(rootNodeId),
@@ -744,10 +905,13 @@ export function buildSpatialLayoutSnapshot(
       rightNodeCount,
       branches,
       ...(relativePosition !== undefined ? { relativePosition } : {}),
-    });
+    };
+    const canonicalLabel = `G${allGroups.length + 1}`;
+    CANONICAL_GROUP_LABEL_MAP.set(overview, canonicalLabel);
+    allGroups.push(overview);
   }
 
-  // Apply scope filtering when requested.
+  // Apply scope filtering while preserving canonical workspace group labels (G1/G2/...).
   const scope: InspectSpatialScope = input.scope ?? (input.groupKey ? "group" : "workspace");
   let scopedGroups = allGroups;
   let scopedNodeIds: Set<string> | null = null;
@@ -759,7 +923,7 @@ export function buildSpatialLayoutSnapshot(
       if (g.groupKey === query || g.rootNodeId === query || g.rootAlias === query) {
         return true;
       }
-      return `G${idx + 1}` === upper;
+      return getCanonicalGroupLabel(g, idx) === upper;
     });
     const matchedGroupKeys = new Set(scopedGroups.map((g) => g.groupKey));
     scopedNodeIds = new Set<string>();
@@ -816,7 +980,7 @@ export function buildSpatialLayoutSnapshot(
   // Compute spatial diagnostics (strictly on visible non-hidden nodes!).
   const diagnostics: SpatialDiagnostic[] = [];
 
-  // 1. Imbalance diagnostics per multi-branch group.
+  // 1. Imbalance diagnostics per multi-branch group (strictly based on visible L/R node counts).
   for (let i = 0; i < scopedGroups.length; i += 1) {
     const g = scopedGroups[i];
     if (!g || g.branches.length < 2) continue;
@@ -831,10 +995,11 @@ export function buildSpatialLayoutSnapshot(
       (minSide > 0 && maxSide / minSide >= 2 && maxSide - minSide >= 3);
     if (isImbalanced) {
       const ratioStr = minSide > 0 ? ` (${(maxSide / minSide).toFixed(1)}x)` : "";
+      const gLabel = getCanonicalGroupLabel(g, i);
       diagnostics.push({
         kind: "imbalance",
         severity: "warning",
-        message: `G${i + 1} ${heavyLabel}=${maxSide}n vs ${lightLabel}=${minSide}n${ratioStr}`,
+        message: `${gLabel} ${heavyLabel}=${maxSide}n vs ${lightLabel}=${minSide}n${ratioStr}`,
         nodeIds: g.branches.map((b) => b.nodeId),
         groupKey: g.groupKey,
       });
@@ -909,20 +1074,24 @@ export function buildSpatialLayoutSnapshot(
     });
   }
 
-  const openRegions = computeOpenRegions(scopedVisibleRects, effectiveViewport);
+  // Always check all workspace visible rects so scoped queries never advertise occupied canvas regions as open.
+  const openRegions = computeOpenRegions(allVisibleRects, effectiveViewport);
 
-  // Build compact per-node detail lines for targeted scopes (nodes / subtree / viewport).
+  // Build compact per-node detail lines for targeted scopes (nodes / subtree).
   let scopedNodeLines: ScopedNodeDetailLine[] | undefined;
   if (scope === "nodes" || scope === "subtree") {
     scopedNodeLines = scopedVisibleRects
       .filter((r): r is LayoutRect & { readonly id: string } => r.id !== undefined)
       .map((r) => {
+        const node = activeById.get(r.id);
         const subtreeIds = collectSubtreeIds(r.id, childrenByParent);
         const hiddenCount = subtreeIds.filter(
           (id) => id !== r.id && effectiveHiddenIds.has(id),
         ).length;
         const sideRaw = branchSideById.get(r.id);
-        const sideLabel = implicitRootIds.has(r.id) ? "C" : sideRaw === "left" ? "L" : "R";
+        const isCenterRoot =
+          node?.isRoot === true || implicitRootIds.has(r.id) || groupRootNodeIds.has(r.id);
+        const sideLabel = isCenterRoot ? "C" : sideRaw === "left" ? "L" : "R";
         return {
           alias: aliasOf(r.id),
           kind: kindById.get(r.id) ?? "note",
@@ -991,23 +1160,27 @@ export function formatSpatialSummaryForPrompt(
     return "";
   }
 
-  const maxChars = Math.max(120, Math.floor(options?.maxChars ?? DEFAULT_PROMPT_SUMMARY_MAX_CHARS));
+  const maxChars = Math.max(
+    120,
+    Math.floor(finiteOr(options?.maxChars, DEFAULT_PROMPT_SUMMARY_MAX_CHARS)),
+  );
   const openTag = "<spatial_summary>";
   const closeTag = "</spatial_summary>";
   const lines: string[] = [openTag];
 
   if (snapshot.viewport) {
     const vp = snapshot.viewport;
-    const cx = Math.round(vp.x + vp.width / 2);
-    const cy = Math.round(vp.y + vp.height / 2);
+    const cx = Math.round(finiteOr(vp.x, 0) + Math.max(1, finiteOr(vp.width, 1)) / 2);
+    const cy = Math.round(finiteOr(vp.y, 0) + Math.max(1, finiteOr(vp.height, 1)) / 2);
     lines.push(
-      `viewport: ${Math.round(vp.width)}x${Math.round(vp.height)} center=(${cx},${cy}) vis=${snapshot.visibleNodeIds.length}/${snapshot.totalNodeCount}`,
+      `viewport: ${Math.round(Math.max(1, finiteOr(vp.width, 1)))}x${Math.round(Math.max(1, finiteOr(vp.height, 1)))} center=(${cx},${cy}) vis=${snapshot.visibleNodeIds.length}/${snapshot.totalNodeCount}`,
     );
   }
 
   for (let i = 0; i < Math.min(snapshot.groups.length, 4); i += 1) {
     const g = snapshot.groups[i];
     if (!g) continue;
+    const gLabel = getCanonicalGroupLabel(g, i);
     const posPart = g.relativePosition ? ` ${sanitizeSpatialText(g.relativePosition, 24)}` : "";
     const sidePart =
       g.branches.length > 0 ? ` L:${g.leftNodeCount}n/R:${g.rightNodeCount}n` : " standalone";
@@ -1016,7 +1189,7 @@ export function formatSpatialSummaryForPrompt(
     if (g.collapsedNodeIds.length > 0) flags.push(`col:${g.collapsedNodeIds.length}`);
     const flagPart = flags.length > 0 ? ` [${flags.join(",")}]` : "";
     lines.push(
-      `G${i + 1}(${sanitizeSpatialText(g.rootAlias, 20)}, ${g.nodeCount}n${sidePart}${posPart})${flagPart}`,
+      `${gLabel}(${sanitizeSpatialText(g.rootAlias, 20)}, ${g.visibleNodeCount}n${sidePart}${posPart})${flagPart}`,
     );
   }
   if (snapshot.groups.length > 4) {
