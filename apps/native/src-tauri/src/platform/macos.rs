@@ -130,10 +130,9 @@ fn build_macos_menu(app: &App<Wry>) -> tauri::Result<Menu<Wry>> {
     let zoom_fit_item = MenuItemBuilder::with_id(MENU_ACTION_ZOOM_FIT, "适合窗口")
         .accelerator("CmdOrCtrl+0")
         .build(app)?;
-    let toggle_theme_item =
-        MenuItemBuilder::with_id(MENU_ACTION_TOGGLE_THEME, "主题：纸白 ⇄ 星图")
-            .accelerator("CmdOrCtrl+Shift+L")
-            .build(app)?;
+    let toggle_theme_item = MenuItemBuilder::with_id(MENU_ACTION_TOGGLE_THEME, "主题：纸白 ⇄ 星图")
+        .accelerator("CmdOrCtrl+Shift+L")
+        .build(app)?;
     let fullscreen_item = PredefinedMenuItem::fullscreen(app, Some("进入全屏幕"))?;
 
     let view_submenu = SubmenuBuilder::new(app, "视图")
