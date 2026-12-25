@@ -10997,6 +10997,7 @@ html[data-kb-open="true"] .unified-panel.is-mobile-sheet .brainstorm-chat__compo
   display: flex;
   flex-direction: column;
   gap: 5px;
+  min-width: 0;
 }
 
 .explore-progress__step-main {
@@ -11032,11 +11033,11 @@ html[data-kb-open="true"] .unified-panel.is-mobile-sheet .brainstorm-chat__compo
   flex-wrap: wrap;
   gap: 5px;
   padding-left: 18px;
+  min-width: 0;
 }
 
 .explore-progress__qtag {
-  display: inline-flex;
-  align-items: center;
+  display: inline-block;
   height: 20px;
   padding: 0 7px;
   border-radius: 5px;
@@ -11044,10 +11045,12 @@ html[data-kb-open="true"] .unified-panel.is-mobile-sheet .brainstorm-chat__compo
   border: 1px solid var(--line-2);
   color: var(--ink-2);
   font-size: 11px;
+  line-height: 18px;
   max-width: 100%;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+  vertical-align: middle;
 }
 
 .explore-progress__dtag {
@@ -11080,6 +11083,9 @@ html[data-kb-open="true"] .unified-panel.is-mobile-sheet .brainstorm-chat__compo
   font-size: 11px;
   color: var(--ink-3);
   line-height: 1.4;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 
 /* --- Canvas Live Explore Pill beside Breadcrumb (Designer §3.2) --- */

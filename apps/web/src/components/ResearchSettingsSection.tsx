@@ -110,10 +110,10 @@ export const RESEARCH_SEARCH_PROVIDERS: readonly SearchProviderMeta[] = [
   {
     id: "jina",
     label: "Jina Reader",
-    description: "将公开网页转为干净 Markdown 正文（留空可用免费额度）",
+    description: "网页正文抓取免 Key；Jina 搜索需填 Key",
     supportsApiKey: true,
     keyOptional: true,
-    keyPlaceholder: "jina_...（选填，留空使用免费额度）",
+    keyPlaceholder: "jina_...（Jina 搜索必填；仅网页抓取可留空）",
   },
   {
     id: "off",

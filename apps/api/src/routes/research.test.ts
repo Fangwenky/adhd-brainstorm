@@ -390,10 +390,38 @@ describe("Worker research proxy (/api/research/search & /api/research/fetch)", (
     expect(calls[4]?.headers.get("authorization")).toBeNull();
   });
 
-  it("rejects malicious or disallowed search providers and redacts BYOK keys from upstream errors", async () => {
-    const fetchMock = vi.fn<typeof fetch>(async () => {
-      return new Response("Invalid key tvly-super-secret-xyz for account", {
-        status: 401,
+  it("rejects malicious or disallowed search providers, redacts BYOK keys from upstream errors, and sanitizes upstream 401/403 into HTTP 502 UPSTREAM_AUTH_FAILED without raw JSON leak", async () => {
+    const fetchMock = vi.fn<typeof fetch>(async (input) => {
+      const url = String(input);
+      if (url.startsWith("https://s.jina.ai/")) {
+        return new Response(
+          JSON.stringify({
+            data: null,
+            code: 401,
+            name: "AuthenticationRequiredError",
+            status: 40103,
+            message: "Authentication is required to use this endpoint.",
+          }),
+          {
+            status: 401,
+            headers: { "content-type": "application/json" },
+          },
+        );
+      }
+      if (url.startsWith("https://api.search.brave.com/")) {
+        return new Response(
+          JSON.stringify({
+            error: "Forbidden",
+            detail: "Invalid subscription token brv-secret-999",
+          }),
+          {
+            status: 403,
+            headers: { "content-type": "application/json" },
+          },
+        );
+      }
+      return new Response("Upstream failure echoing tvly-super-secret-xyz for account", {
+        status: 500,
         headers: { "content-type": "text/plain" },
       });
     });
@@ -435,7 +463,7 @@ describe("Worker research proxy (/api/research/search & /api/research/fetch)", (
     expect(missingKeyRes.status).toBe(400);
     expect(fetchMock).not.toHaveBeenCalled();
 
-    // Upstream error echoing secret key is redacted
+    // Upstream 500 error echoing secret key is redacted
     const errorRes = await app.request(
       "https://worker.example/api/research/search",
       {
@@ -445,10 +473,61 @@ describe("Worker research proxy (/api/research/search & /api/research/fetch)", (
       },
       env,
     );
-    expect(errorRes.status).toBe(401);
+    expect(errorRes.status).toBe(502);
     const errBody = (await errorRes.json()) as { error: string };
     expect(errBody.error).not.toContain("tvly-super-secret-xyz");
     expect(errBody.error).toContain("[REDACTED]");
+
+    // Upstream 401 returns HTTP 502 (NEVER 401) with structured UPSTREAM_AUTH_FAILED & friendly Chinese message
+    const upstream401Res = await app.request(
+      "https://worker.example/api/research/search",
+      {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({ provider: "jina", query: "test" }),
+      },
+      env,
+    );
+    expect(upstream401Res.status).toBe(502);
+    assertSecurityHeaders(upstream401Res);
+    const upstream401Body = (await upstream401Res.json()) as {
+      ok: boolean;
+      code?: string;
+      error: string;
+      upstreamStatus?: number;
+    };
+    expect(upstream401Body.ok).toBe(false);
+    expect(upstream401Body.code).toBe("UPSTREAM_AUTH_FAILED");
+    expect(upstream401Body.upstreamStatus).toBe(401);
+    expect(upstream401Body.error).toBe("搜索引擎鉴权失败，请在「设置 → 联网研究」检查 API Key。");
+    expect(upstream401Body.error).not.toContain("AuthenticationRequiredError");
+    expect(upstream401Body.error).not.toContain("Authentication is required");
+    expect(upstream401Body.error).not.toContain("{");
+
+    // Upstream 403 returns HTTP 502 (NEVER 401 or 403) with structured UPSTREAM_AUTH_FAILED & zero leak
+    const upstream403Res = await app.request(
+      "https://worker.example/api/research/search",
+      {
+        method: "POST",
+        headers: { ...authHeaders, "x-search-api-key": "brv-secret-999" },
+        body: JSON.stringify({ provider: "brave", query: "test" }),
+      },
+      env,
+    );
+    expect(upstream403Res.status).toBe(502);
+    assertSecurityHeaders(upstream403Res);
+    const upstream403Body = (await upstream403Res.json()) as {
+      ok: boolean;
+      code?: string;
+      error: string;
+      upstreamStatus?: number;
+    };
+    expect(upstream403Body.ok).toBe(false);
+    expect(upstream403Body.code).toBe("UPSTREAM_AUTH_FAILED");
+    expect(upstream403Body.upstreamStatus).toBe(403);
+    expect(upstream403Body.error).toBe("搜索引擎鉴权失败，请在「设置 → 联网研究」检查 API Key。");
+    expect(upstream403Body.error).not.toContain("Forbidden");
+    expect(upstream403Body.error).not.toContain("brv-secret-999");
   });
 
   // ---------------------------------------------------------------------------

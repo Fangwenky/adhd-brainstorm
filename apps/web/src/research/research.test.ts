@@ -133,13 +133,14 @@ describe("researchClient — 3-tier adaptive routing & 5 provider adapters", () 
     expect(autoNative.provider).toBe("provider_native");
     expect(autoNative.useProviderNativeWebSearch).toBe(true);
 
-    // Auto without BYOK key and without provider_native falls back to keyless jina
-    const autoJina = resolveEffectiveSearchProvider({
+    // Auto without BYOK key and without provider_native stays "auto" (never falls back to auth-required s.jina.ai)
+    const autoNoKey = resolveEffectiveSearchProvider({
       provider: "auto",
       supportsProviderNativeWebSearch: false,
     });
-    expect(autoJina.provider).toBe("jina");
-    expect(autoJina.apiKey).toBeNull();
+    expect(autoNoKey.provider).toBe("auto");
+    expect(autoNoKey.apiKey).toBeNull();
+    expect(autoNoKey.useProviderNativeWebSearch).toBe(false);
   });
 
   it("handles off and provider_native modes cleanly without network calls", async () => {
@@ -281,7 +282,7 @@ describe("researchClient — 3-tier adaptive routing & 5 provider adapters", () 
 
     const jina = await executeWebSearch(
       { query: "agents" },
-      { hasNativeHttp: true, provider: "jina", httpFetch },
+      { hasNativeHttp: true, provider: "jina", apiKey: "jina-1", httpFetch },
     );
     expect(jina.ok).toBe(true);
     expect(jina.results[0]?.title).toBe("Jina Result");
@@ -815,12 +816,14 @@ describe("Round 1 security & resilience regressions (P0-2, P0-3, P0-4, P1-2..4, 
   });
 
   it("[P1-4 & P2-1..3] redacts boundary-straddling keys, cancels unsupported MIME bodies, handles NaN/0 timeouts, aborts before timeout, and skips non-CORS auto keys offline", async () => {
-    // Offline auto skips non-CORS exa/brave keys and falls back cleanly to keyless jina
+    // Offline auto skips non-CORS exa/brave keys and stays "auto" without calling s.jina.ai
     const offlineAuto = resolveEffectiveSearchProvider(
       { provider: "auto", apiKeys: { exa: "exa-key", brave: "brv-key" } },
       "web_direct",
     );
-    expect(offlineAuto.provider).toBe("jina");
+    expect(offlineAuto.provider).toBe("auto");
+    expect(offlineAuto.apiKey).toBeNull();
+    expect(offlineAuto.useProviderNativeWebSearch).toBe(false);
 
     // NaN / 0 / -5 timeoutMs never throws AbortSignal.timeout RangeError; boundary key redacted
     const secret = "tvly-secret-boundary-token";
@@ -871,6 +874,7 @@ describe("Round 1 security & resilience regressions (P0-2, P0-3, P0-4, P1-2..4, 
       {
         hasNativeHttp: true,
         provider: "jina",
+        apiKey: "jina-test",
         signal: controller.signal,
         httpFetch: abortedFetch,
       },
@@ -892,7 +896,13 @@ describe("Round 1 security & resilience regressions (P0-2, P0-3, P0-4, P1-2..4, 
     });
     const searchTimeoutRes = await executeWebSearch(
       { query: "slow" },
-      { hasNativeHttp: true, provider: "jina", timeoutMs: 25, httpFetch: nativeTimeoutFetch },
+      {
+        hasNativeHttp: true,
+        provider: "jina",
+        apiKey: "jina-test",
+        timeoutMs: 25,
+        httpFetch: nativeTimeoutFetch,
+      },
     );
     expect(searchTimeoutRes.ok).toBe(false);
     expect(searchTimeoutRes.code).toBe("TIMEOUT");
@@ -903,5 +913,114 @@ describe("Round 1 security & resilience regressions (P0-2, P0-3, P0-4, P1-2..4, 
     );
     expect(fetchTimeoutRes.ok).toBe(false);
     expect(fetchTimeoutRes.code).toBe("TIMEOUT");
+  });
+
+  it("[v1.2 hotfix] auto/jina without API key triggers 0 network requests with API_KEY_REQUIRED while preserving keyless r.jina.ai fetch and sanitizing Worker/direct 401/403 errors", async () => {
+    const neverCalledFetch = vi.fn<typeof fetch>(async () => {
+      throw new Error("Network should not be called without a search API key");
+    });
+
+    // 1. "auto" with no search API key (both web_direct and authenticated worker) -> 0 network requests
+    const autoOfflineRes = await executeWebSearch(
+      { query: "local-first sync" },
+      {
+        provider: "auto",
+        apiKeys: {},
+        supportsProviderNativeWebSearch: false,
+        hasNativeHttp: false,
+        isAuthenticated: false,
+        httpFetch: neverCalledFetch,
+      },
+    );
+    expect(autoOfflineRes.ok).toBe(false);
+    expect(autoOfflineRes.code).toBe("API_KEY_REQUIRED");
+    expect(autoOfflineRes.provider).toBe("auto");
+    expect(autoOfflineRes.transport).toBe("none");
+    expect(autoOfflineRes.error).toContain("未配置搜索 API Key");
+    expect(autoOfflineRes.error).toContain("设置 → 联网研究");
+
+    const autoWorkerRes = await executeWebSearch(
+      { query: "local-first sync" },
+      {
+        provider: "auto",
+        apiKeys: {},
+        supportsProviderNativeWebSearch: false,
+        hasNativeHttp: false,
+        isAuthenticated: true,
+        apiBaseUrl: "",
+        httpFetch: neverCalledFetch,
+      },
+    );
+    expect(autoWorkerRes.ok).toBe(false);
+    expect(autoWorkerRes.code).toBe("API_KEY_REQUIRED");
+    expect(autoWorkerRes.error).toContain("未配置搜索 API Key");
+
+    // 2. Explicit provider: "jina" without API key -> 0 network requests (never calls s.jina.ai)
+    const jinaNoKeyRes = await executeWebSearch(
+      { query: "local-first sync" },
+      {
+        provider: "jina",
+        hasNativeHttp: true,
+        httpFetch: neverCalledFetch,
+      },
+    );
+    expect(jinaNoKeyRes.ok).toBe(false);
+    expect(jinaNoKeyRes.code).toBe("API_KEY_REQUIRED");
+    expect(jinaNoKeyRes.error).toContain("r.jina.ai");
+    expect(neverCalledFetch).not.toHaveBeenCalled();
+
+    // 3. Worker 502 UPSTREAM_AUTH_FAILED preserves friendly Chinese message and never leaks raw JSON
+    const workerAuthFailFetch = vi.fn<typeof fetch>(async () => {
+      return new Response(
+        JSON.stringify({
+          ok: false,
+          code: "UPSTREAM_AUTH_FAILED",
+          error: "搜索引擎鉴权失败，请在「设置 → 联网研究」检查 API Key。",
+          upstreamStatus: 401,
+        }),
+        { status: 502, headers: { "content-type": "application/json" } },
+      );
+    });
+    const workerAuthErr = await executeWebSearch(
+      { query: "test" },
+      {
+        provider: "tavily",
+        apiKey: "tvly-bad-key",
+        isAuthenticated: true,
+        apiBaseUrl: "https://worker.example",
+        authToken: "owner-token",
+        httpFetch: workerAuthFailFetch,
+      },
+    );
+    expect(workerAuthErr.ok).toBe(false);
+    expect(workerAuthErr.code).toBe("UPSTREAM_AUTH_FAILED");
+    expect(workerAuthErr.error).toBe("搜索引擎鉴权失败，请在「设置 → 联网研究」检查 API Key。");
+
+    // 4. Direct tier upstream 401/403 with raw English JSON never leaks raw JSON into error
+    const direct401Fetch = vi.fn<typeof fetch>(async () => {
+      return new Response(
+        JSON.stringify({
+          data: null,
+          code: 401,
+          name: "AuthenticationRequiredError",
+          message: "Authentication is required to use this endpoint.",
+        }),
+        { status: 401, headers: { "content-type": "application/json" } },
+      );
+    });
+    const directAuthErr = await executeWebSearch(
+      { query: "test" },
+      {
+        provider: "jina",
+        apiKey: "jina-bad-key",
+        hasNativeHttp: true,
+        httpFetch: direct401Fetch,
+      },
+    );
+    expect(directAuthErr.ok).toBe(false);
+    expect(directAuthErr.code).toBe("UPSTREAM_AUTH_FAILED");
+    expect(directAuthErr.error).toBe("搜索引擎鉴权失败，请在「设置 → 联网研究」检查 API Key。");
+    expect(directAuthErr.error).not.toContain("AuthenticationRequiredError");
+    expect(directAuthErr.error).not.toContain("{");
   });
 });

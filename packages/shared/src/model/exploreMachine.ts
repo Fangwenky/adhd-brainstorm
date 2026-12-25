@@ -173,6 +173,10 @@ function finalizeProgressSteps(
   const base = ensureProgressSteps(steps, mode);
   return base.map((step) => {
     if (step.status === "active") {
+      if (step.id === "critic" && step.detail === "自检整理中…") {
+        const { detail: _staleDetail, ...rest } = step;
+        return { ...rest, status: terminalStatus };
+      }
       return { ...step, status: terminalStatus };
     }
     return step;
@@ -932,6 +936,7 @@ export function transitionExploreMachine(
         ...step,
         status: "done",
         metric: "已完成自检",
+        detail: "已完成结构与空间自检",
       }));
       return {
         ...state,
