@@ -14,9 +14,11 @@ import {
   isCanvasNodeKind,
   isChatMessageRole,
   isKeyPointsSource,
+  isNodeSourceCitation,
   isStreamUsageStats,
   isTableData,
   isValidSyncedUserSettings,
+  MAX_NODE_SOURCE_CITATIONS,
   parseSyncedUserSettingsJson,
   TABLE_BOUNDS,
   USER_SETTINGS_BOUNDS,
@@ -436,6 +438,15 @@ export function isValidAiMetaV02Fields(parsed: Record<string, unknown>): boolean
     typeof parsed.editedByUser !== "boolean"
   ) {
     return false;
+  }
+  if ("sources" in parsed && parsed.sources !== undefined) {
+    if (
+      !Array.isArray(parsed.sources) ||
+      parsed.sources.length > MAX_NODE_SOURCE_CITATIONS ||
+      !parsed.sources.every((source) => isNodeSourceCitation(source))
+    ) {
+      return false;
+    }
   }
   return true;
 }

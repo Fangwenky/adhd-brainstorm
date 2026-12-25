@@ -1,4 +1,9 @@
-import { containsPlaintextSecretField } from "../model/adapter.js";
+import {
+  containsPlaintextSecretField,
+  type EncryptedSecretEnvelope,
+  isEncryptedSecretEnvelope,
+  isForbiddenSecretKey,
+} from "../model/adapter.js";
 import { isThemeId, type ThemeId } from "../theme/tokens.js";
 
 export const MOTION_PREFERENCES = ["system", "full", "reduced"] as const;
@@ -23,6 +28,35 @@ export const USER_SETTINGS_BOUNDS = {
   maxProfileIdChars: 128,
 } as const;
 
+export const SEARCH_PROVIDER_IDS = [
+  "auto",
+  "provider_native",
+  "tavily",
+  "brave",
+  "exa",
+  "serper",
+  "jina",
+  "off",
+] as const;
+
+export type SearchProviderId = (typeof SEARCH_PROVIDER_IDS)[number];
+
+export const DEFAULT_AGENT_MODES = ["fast", "explore"] as const;
+
+export type DefaultAgentMode = (typeof DEFAULT_AGENT_MODES)[number];
+
+export interface SyncedResearchSettings {
+  readonly defaultSearchProvider: SearchProviderId;
+  readonly defaultAgentMode?: DefaultAgentMode;
+  /** E2EE secret envelopes encrypted via MasterKeyStore; key name strictly avoids forbidden secret keys. */
+  readonly encryptedProviderVault?: Readonly<Record<string, EncryptedSecretEnvelope>>;
+}
+
+export const DEFAULT_SYNCED_RESEARCH_SETTINGS: Readonly<SyncedResearchSettings> = {
+  defaultSearchProvider: "auto",
+  defaultAgentMode: "fast",
+};
+
 export interface SyncedUserSettings {
   theme: ThemeId;
   enablePromptCache: boolean;
@@ -31,6 +65,7 @@ export interface SyncedUserSettings {
   atlasFloatEnabled: boolean;
   defaultProfileId: string | null;
   fontScale: FontScaleId;
+  research?: SyncedResearchSettings;
 }
 
 export const DEFAULT_SYNCED_USER_SETTINGS: Readonly<SyncedUserSettings> = {
@@ -154,9 +189,28 @@ export interface StreamUsageStats {
 
 export type KeyPointsSource = "stream" | "fallback" | "manual";
 
+export const MAX_NODE_SOURCE_CITATIONS = 8;
+
+export const NODE_SOURCE_CITATION_BOUNDS = {
+  maxCount: MAX_NODE_SOURCE_CITATIONS,
+  maxUrlChars: 512,
+  maxTitleChars: 160,
+  maxSiteNameChars: 64,
+  maxSnippetChars: 240,
+} as const;
+
+export interface NodeSourceCitation {
+  readonly url: string;
+  readonly title: string;
+  readonly siteName?: string;
+  readonly snippet?: string;
+  readonly fetchedAt?: number;
+}
+
 export const AI_META_BOUNDS = {
   maxKeyPoints: 20,
   maxKeyPointChars: 500,
+  maxSources: MAX_NODE_SOURCE_CITATIONS,
 } as const;
 
 export type AiNodeStatus = "draft" | "queued" | "streaming" | "completed" | "aborted" | "error";
@@ -175,6 +229,8 @@ export interface AiNodeMeta {
   keyPointsSource?: KeyPointsSource;
   usage?: StreamUsageStats;
   editedByUser?: boolean;
+  /** Verified web research source citations persisted inside existing `nodes.ai_meta_json` (zero D1 migration). */
+  sources?: readonly NodeSourceCitation[];
 }
 
 /** Persistent 4-value node kind enum retained for 100% D1/sync backward compatibility. */
@@ -496,6 +552,9 @@ export function createAiBranchNode(
       ...(input.aiMeta?.editedByUser !== undefined
         ? { editedByUser: input.aiMeta.editedByUser }
         : {}),
+      ...(input.aiMeta?.sources !== undefined
+        ? { sources: sanitizeNodeSourceCitations(input.aiMeta.sources) }
+        : {}),
     },
     isRoot: input.isRoot ?? false,
     collapsed: input.collapsed ?? false,
@@ -540,6 +599,9 @@ export function createNoteNode(
             ? { keyPoints: [...input.aiMeta.keyPoints] }
             : {}),
           ...(input.aiMeta.usage !== undefined ? { usage: { ...input.aiMeta.usage } } : {}),
+          ...(input.aiMeta.sources !== undefined
+            ? { sources: sanitizeNodeSourceCitations(input.aiMeta.sources) }
+            : {}),
         }
       : undefined;
 
@@ -875,6 +937,163 @@ export function isStreamUsageStats(value: unknown): value is StreamUsageStats {
   );
 }
 
+function sanitizeCitationText(value: unknown, maxChars: number): string {
+  if (typeof value !== "string") {
+    return "";
+  }
+  let cleaned = "";
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code <= 0x1f || code === 0x7f) {
+      cleaned += " ";
+    } else {
+      cleaned += value[i];
+    }
+  }
+  const compact = cleaned.replace(/\s+/g, " ").trim();
+  if (compact.length <= maxChars) {
+    return compact;
+  }
+  // Avoid splitting a UTF-16 surrogate pair at the boundary.
+  let end = maxChars;
+  if (end > 0) {
+    const lastCode = compact.charCodeAt(end - 1);
+    if (lastCode >= 0xd800 && lastCode <= 0xdbff) {
+      end -= 1;
+    }
+  }
+  return compact.slice(0, end).trimEnd();
+}
+
+function parseAllowedCitationUrl(rawUrl: unknown): { href: string; hostname: string } | null {
+  if (typeof rawUrl !== "string") {
+    return null;
+  }
+  const trimmed = rawUrl.trim();
+  if (
+    trimmed.length === 0 ||
+    trimmed.length > NODE_SOURCE_CITATION_BOUNDS.maxUrlChars ||
+    hasControlCharacters(trimmed)
+  ) {
+    return null;
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    return null;
+  }
+  if (parsed.hostname.trim().length === 0) {
+    return null;
+  }
+  if (parsed.href.length > NODE_SOURCE_CITATION_BOUNDS.maxUrlChars) {
+    return null;
+  }
+  return { href: parsed.href, hostname: parsed.hostname };
+}
+
+export function isNodeSourceCitation(value: unknown): value is NodeSourceCitation {
+  if (!isPlainRecord(value)) {
+    return false;
+  }
+  for (const key of Object.keys(value)) {
+    if (FORBIDDEN_PROTOTYPE_KEYS.has(key)) {
+      return false;
+    }
+  }
+  const parsedUrl = parseAllowedCitationUrl(value.url);
+  if (parsedUrl === null) {
+    return false;
+  }
+  if (
+    typeof value.title !== "string" ||
+    value.title.trim().length === 0 ||
+    value.title.length > NODE_SOURCE_CITATION_BOUNDS.maxTitleChars ||
+    hasControlCharacters(value.title)
+  ) {
+    return false;
+  }
+  if (
+    value.siteName !== undefined &&
+    (typeof value.siteName !== "string" ||
+      value.siteName.length > NODE_SOURCE_CITATION_BOUNDS.maxSiteNameChars ||
+      hasControlCharacters(value.siteName))
+  ) {
+    return false;
+  }
+  if (
+    value.snippet !== undefined &&
+    (typeof value.snippet !== "string" ||
+      value.snippet.length > NODE_SOURCE_CITATION_BOUNDS.maxSnippetChars ||
+      hasControlCharacters(value.snippet))
+  ) {
+    return false;
+  }
+  if (value.fetchedAt !== undefined && !isNonNegativeFinite(value.fetchedAt)) {
+    return false;
+  }
+  return true;
+}
+
+/**
+ * Sanitizes and normalizes an untrusted list of web research citations:
+ * - Strictly allows only `http://` and `https://` URLs (`<= 512` chars, no control characters)
+ * - Rejects `javascript:`, `data:`, `file:`, empty, or malformed URLs
+ * - Truncates overlong `title` (`<= 160`), `siteName` (`<= 64`), and `snippet` (`<= 240`)
+ * - Deduplicates by normalized URL and caps total count at `MAX_NODE_SOURCE_CITATIONS` (8)
+ */
+export function sanitizeNodeSourceCitations(raw: unknown): NodeSourceCitation[] {
+  if (!Array.isArray(raw)) {
+    return [];
+  }
+  const result: NodeSourceCitation[] = [];
+  const seenUrls = new Set<string>();
+
+  for (const item of raw) {
+    if (result.length >= MAX_NODE_SOURCE_CITATIONS) {
+      break;
+    }
+    if (!isPlainRecord(item)) {
+      continue;
+    }
+    const parsedUrl = parseAllowedCitationUrl(item.url);
+    if (parsedUrl === null || seenUrls.has(parsedUrl.href)) {
+      continue;
+    }
+    seenUrls.add(parsedUrl.href);
+
+    const cleanSiteName = sanitizeCitationText(
+      item.siteName,
+      NODE_SOURCE_CITATION_BOUNDS.maxSiteNameChars,
+    );
+    const cleanTitle =
+      sanitizeCitationText(item.title, NODE_SOURCE_CITATION_BOUNDS.maxTitleChars) ||
+      cleanSiteName ||
+      sanitizeCitationText(parsedUrl.hostname, NODE_SOURCE_CITATION_BOUNDS.maxTitleChars);
+    if (cleanTitle.length === 0) {
+      continue;
+    }
+    const cleanSnippet = sanitizeCitationText(
+      item.snippet,
+      NODE_SOURCE_CITATION_BOUNDS.maxSnippetChars,
+    );
+    const validFetchedAt = isNonNegativeFinite(item.fetchedAt) ? item.fetchedAt : undefined;
+
+    result.push({
+      url: parsedUrl.href,
+      title: cleanTitle,
+      ...(cleanSiteName.length > 0 ? { siteName: cleanSiteName } : {}),
+      ...(cleanSnippet.length > 0 ? { snippet: cleanSnippet } : {}),
+      ...(validFetchedAt !== undefined ? { fetchedAt: validFetchedAt } : {}),
+    });
+  }
+
+  return result;
+}
+
 export function isAiNodeMeta(value: unknown): value is AiNodeMeta {
   if (!isPlainRecord(value)) {
     return false;
@@ -886,6 +1105,11 @@ export function isAiNodeMeta(value: unknown): value is AiNodeMeta {
       value.keyPoints.every(
         (point) => typeof point === "string" && point.length <= AI_META_BOUNDS.maxKeyPointChars,
       ));
+  const sourcesValid =
+    value.sources === undefined ||
+    (Array.isArray(value.sources) &&
+      value.sources.length <= MAX_NODE_SOURCE_CITATIONS &&
+      value.sources.every((source) => isNodeSourceCitation(source)));
   return (
     typeof value.providerId === "string" &&
     typeof value.model === "string" &&
@@ -900,7 +1124,8 @@ export function isAiNodeMeta(value: unknown): value is AiNodeMeta {
     keyPointsValid &&
     (value.keyPointsSource === undefined || isKeyPointsSource(value.keyPointsSource)) &&
     (value.usage === undefined || isStreamUsageStats(value.usage)) &&
-    (value.editedByUser === undefined || typeof value.editedByUser === "boolean")
+    (value.editedByUser === undefined || typeof value.editedByUser === "boolean") &&
+    sourcesValid
   );
 }
 
@@ -1122,6 +1347,20 @@ export function isCanvasNode(value: unknown): value is CanvasNode {
 
 const VALID_MOTION_PREFERENCES: ReadonlySet<string> = new Set<MotionPreference>(MOTION_PREFERENCES);
 const VALID_FONT_SCALE_IDS: ReadonlySet<string> = new Set<FontScaleId>(FONT_SCALE_IDS);
+const VALID_SEARCH_PROVIDER_IDS: ReadonlySet<string> = new Set<SearchProviderId>(
+  SEARCH_PROVIDER_IDS,
+);
+const VALID_DEFAULT_AGENT_MODES: ReadonlySet<string> = new Set<DefaultAgentMode>(
+  DEFAULT_AGENT_MODES,
+);
+
+const ALLOWED_RESEARCH_SETTINGS_KEYS: ReadonlySet<string> = new Set([
+  "defaultSearchProvider",
+  "defaultAgentMode",
+  "encryptedProviderVault",
+]);
+const MAX_RESEARCH_VAULT_ENTRIES = 16;
+const MAX_RESEARCH_VAULT_KEY_CHARS = 64;
 
 const REQUIRED_USER_SETTINGS_KEYS = [
   "theme",
@@ -1135,6 +1374,7 @@ const REQUIRED_USER_SETTINGS_KEYS = [
 const ALLOWED_USER_SETTINGS_KEYS: ReadonlySet<string> = new Set([
   ...REQUIRED_USER_SETTINGS_KEYS,
   "fontScale",
+  "research",
 ]);
 
 const FORBIDDEN_PROTOTYPE_KEYS: ReadonlySet<string> = new Set([
@@ -1154,6 +1394,144 @@ export function isMotionPreference(value: unknown): value is MotionPreference {
 
 export function isFontScaleId(value: unknown): value is FontScaleId {
   return typeof value === "string" && VALID_FONT_SCALE_IDS.has(value);
+}
+
+export function isSearchProviderId(value: unknown): value is SearchProviderId {
+  return typeof value === "string" && VALID_SEARCH_PROVIDER_IDS.has(value);
+}
+
+export function isDefaultAgentMode(value: unknown): value is DefaultAgentMode {
+  return typeof value === "string" && VALID_DEFAULT_AGENT_MODES.has(value);
+}
+
+function isSafeVaultProviderKey(key: string): boolean {
+  const trimmed = key.trim();
+  return (
+    trimmed.length > 0 &&
+    trimmed === key &&
+    key.length <= MAX_RESEARCH_VAULT_KEY_CHARS &&
+    !hasControlCharacters(key) &&
+    !FORBIDDEN_PROTOTYPE_KEYS.has(key) &&
+    !isForbiddenSecretKey(key)
+  );
+}
+
+export function isSyncedResearchSettings(value: unknown): value is SyncedResearchSettings {
+  if (!isPlainRecord(value)) {
+    return false;
+  }
+  if (containsPlaintextSecretField(value)) {
+    return false;
+  }
+  for (const key of Object.keys(value)) {
+    if (FORBIDDEN_PROTOTYPE_KEYS.has(key) || !ALLOWED_RESEARCH_SETTINGS_KEYS.has(key)) {
+      return false;
+    }
+  }
+  if (!isSearchProviderId(value.defaultSearchProvider)) {
+    return false;
+  }
+  if (
+    Object.hasOwn(value, "defaultAgentMode") &&
+    value.defaultAgentMode !== undefined &&
+    !isDefaultAgentMode(value.defaultAgentMode)
+  ) {
+    return false;
+  }
+  if (
+    Object.hasOwn(value, "encryptedProviderVault") &&
+    value.encryptedProviderVault !== undefined
+  ) {
+    if (!isPlainRecord(value.encryptedProviderVault)) {
+      return false;
+    }
+    const entries = Object.entries(value.encryptedProviderVault);
+    if (entries.length > MAX_RESEARCH_VAULT_ENTRIES) {
+      return false;
+    }
+    for (const [providerKey, envelope] of entries) {
+      if (!isSafeVaultProviderKey(providerKey) || !isEncryptedSecretEnvelope(envelope)) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+export function normalizeSyncedResearchSettings(value: unknown): SyncedResearchSettings {
+  if (!isPlainRecord(value)) {
+    return { ...DEFAULT_SYNCED_RESEARCH_SETTINGS };
+  }
+  const defaultSearchProvider: SearchProviderId = isSearchProviderId(value.defaultSearchProvider)
+    ? value.defaultSearchProvider
+    : DEFAULT_SYNCED_RESEARCH_SETTINGS.defaultSearchProvider;
+  const defaultAgentMode: DefaultAgentMode = isDefaultAgentMode(value.defaultAgentMode)
+    ? value.defaultAgentMode
+    : (DEFAULT_SYNCED_RESEARCH_SETTINGS.defaultAgentMode ?? "fast");
+
+  let normalizedVault: Record<string, EncryptedSecretEnvelope> | undefined;
+  if (isPlainRecord(value.encryptedProviderVault)) {
+    const entries = Object.entries(value.encryptedProviderVault);
+    const cleanVault: Record<string, EncryptedSecretEnvelope> = {};
+    let count = 0;
+    for (const [providerKey, envelope] of entries) {
+      if (count >= MAX_RESEARCH_VAULT_ENTRIES) {
+        break;
+      }
+      if (!isSafeVaultProviderKey(providerKey) || !isEncryptedSecretEnvelope(envelope)) {
+        continue;
+      }
+      cleanVault[providerKey] = {
+        v: envelope.v,
+        salt: envelope.salt,
+        iv: envelope.iv,
+        ct: envelope.ct,
+      };
+      count += 1;
+    }
+    if (count > 0) {
+      normalizedVault = cleanVault;
+    }
+  }
+
+  return {
+    defaultSearchProvider,
+    defaultAgentMode,
+    ...(normalizedVault !== undefined ? { encryptedProviderVault: normalizedVault } : {}),
+  };
+}
+
+export function normalizeSyncedUserSettings(value: unknown): SyncedUserSettings {
+  if (!isPlainRecord(value)) {
+    return { ...DEFAULT_SYNCED_USER_SETTINGS };
+  }
+  const normalized: SyncedUserSettings = {
+    theme: isThemeId(value.theme) ? value.theme : DEFAULT_SYNCED_USER_SETTINGS.theme,
+    enablePromptCache:
+      typeof value.enablePromptCache === "boolean"
+        ? value.enablePromptCache
+        : DEFAULT_SYNCED_USER_SETTINGS.enablePromptCache,
+    defaultNewWorkspaceCardKind: isCanvasNodeKind(value.defaultNewWorkspaceCardKind)
+      ? value.defaultNewWorkspaceCardKind
+      : DEFAULT_SYNCED_USER_SETTINGS.defaultNewWorkspaceCardKind,
+    motionPreference: isMotionPreference(value.motionPreference)
+      ? value.motionPreference
+      : DEFAULT_SYNCED_USER_SETTINGS.motionPreference,
+    atlasFloatEnabled:
+      typeof value.atlasFloatEnabled === "boolean"
+        ? value.atlasFloatEnabled
+        : DEFAULT_SYNCED_USER_SETTINGS.atlasFloatEnabled,
+    defaultProfileId: isSafeProfileIdOrNull(value.defaultProfileId)
+      ? value.defaultProfileId
+      : DEFAULT_SYNCED_USER_SETTINGS.defaultProfileId,
+    fontScale: isFontScaleId(value.fontScale)
+      ? value.fontScale
+      : DEFAULT_SYNCED_USER_SETTINGS.fontScale,
+  };
+  if (Object.hasOwn(value, "research") && value.research !== undefined) {
+    normalized.research = normalizeSyncedResearchSettings(value.research);
+  }
+  return normalized;
 }
 
 function hasControlCharacters(value: string): boolean {
@@ -1215,6 +1593,13 @@ export function isValidSyncedUserSettings(value: unknown): value is SyncedUserSe
   if (Object.hasOwn(value, "fontScale") && !isFontScaleId(value.fontScale)) {
     return false;
   }
+  if (
+    Object.hasOwn(value, "research") &&
+    value.research !== undefined &&
+    !isSyncedResearchSettings(value.research)
+  ) {
+    return false;
+  }
   return (
     isThemeId(value.theme) &&
     typeof value.enablePromptCache === "boolean" &&
@@ -1250,7 +1635,7 @@ export function parseSyncedUserSettingsJson(rawJson: unknown): SyncedUserSetting
     return null;
   }
   const rawFontScale: unknown = parsed.fontScale;
-  return {
+  const result: SyncedUserSettings = {
     theme: parsed.theme,
     enablePromptCache: parsed.enablePromptCache,
     defaultNewWorkspaceCardKind: parsed.defaultNewWorkspaceCardKind,
@@ -1259,6 +1644,10 @@ export function parseSyncedUserSettingsJson(rawJson: unknown): SyncedUserSetting
     defaultProfileId: parsed.defaultProfileId,
     fontScale: isFontScaleId(rawFontScale) ? rawFontScale : DEFAULT_SYNCED_USER_SETTINGS.fontScale,
   };
+  if (parsed.research !== undefined) {
+    result.research = normalizeSyncedResearchSettings(parsed.research);
+  }
+  return result;
 }
 
 export function isCanvasEdge(value: unknown): value is CanvasEdge {

@@ -9,9 +9,52 @@ export type LocalCliBinary = "claude" | "codex" | "agy" | "gemini";
 
 export type ProviderSyncScope = "cloud" | "local_only";
 
+export type ToolParameterSchemaType =
+  | "object"
+  | "string"
+  | "number"
+  | "integer"
+  | "boolean"
+  | "array";
+
+export interface ToolParameterSchema {
+  readonly type: ToolParameterSchemaType;
+  readonly description?: string;
+  readonly enum?: readonly string[];
+  readonly items?: ToolParameterSchema;
+  readonly properties?: Readonly<Record<string, ToolParameterSchema>>;
+  readonly required?: readonly string[];
+  readonly additionalProperties?: boolean;
+}
+
+export interface ToolDefinition {
+  readonly name: string;
+  readonly description: string;
+  /** Strictly uses the OpenAI / Anthropic / Gemini greatest-common-divisor JSON Schema subset. */
+  readonly parameters: ToolParameterSchema & { readonly type: "object" };
+}
+
+export interface ToolCallRequest {
+  readonly id: string;
+  readonly name: string;
+  readonly argumentsJson: string;
+  /** Parsed arguments populated once the tool call stream finishes. */
+  readonly arguments?: Readonly<Record<string, unknown>>;
+}
+
+export type ToolChoice = "auto" | "none" | "required" | { readonly name: string };
+
+export type StreamFinishReason = "stop" | "length" | "aborted" | "tool_calls";
+
 export interface ContextMessage {
-  role: "system" | "user" | "assistant";
+  role: "system" | "user" | "assistant" | "tool";
   content: string;
+  /** Optional for `role === "assistant"`: tool calls emitted by the model in this turn. */
+  toolCalls?: readonly ToolCallRequest[];
+  /** Required for `role === "tool"`: associates the tool output with `toolCall.id`. */
+  toolCallId?: string;
+  toolName?: string;
+  isError?: boolean;
 }
 
 export interface StreamRequest {
@@ -24,6 +67,12 @@ export interface StreamRequest {
   maxTokens?: number;
   /** Enables provider prompt caching pass-through (defaults to `true` when omitted). */
   enablePromptCache?: boolean;
+  /** Optional cross-provider tool definitions for native tool calling. */
+  readonly tools?: readonly ToolDefinition[];
+  /** Optional tool selection policy when `tools` is provided. */
+  readonly toolChoice?: ToolChoice;
+  /** Enables provider-native built-in web search (e.g. Gemini google_search / OpenRouter :online). */
+  readonly enableProviderWebSearch?: boolean;
   signal: AbortSignal;
 }
 
@@ -35,12 +84,16 @@ export type StreamErrorCode =
   | "ABORTED"
   | "CLI_NOT_FOUND"
   | "CLI_EXIT_NONZERO"
+  | "TOOLS_UNSUPPORTED"
   | "PROVIDER_ERROR";
 
 export type StreamChunk =
   | { type: "start"; model: string; startedAt: number }
   | { type: "delta"; text: string }
   | { type: "thinking"; text: string }
+  | { type: "tool_call_start"; id: string; name: string; index: number }
+  | { type: "tool_call_delta"; id: string; index: number; argumentsDelta: string }
+  | { type: "tool_call_done"; call: ToolCallRequest; index: number }
   | {
       type: "usage";
       inputTokens?: number;
@@ -48,7 +101,7 @@ export type StreamChunk =
       cacheReadInputTokens?: number;
       cacheCreationInputTokens?: number;
     }
-  | { type: "done"; finishReason: "stop" | "length" | "aborted" }
+  | { type: "done"; finishReason: StreamFinishReason }
   | { type: "error"; code: StreamErrorCode; message: string; retryable: boolean };
 
 export interface EncryptedSecretEnvelope {
@@ -113,6 +166,7 @@ export const STREAM_ERROR_CODES: readonly StreamErrorCode[] = [
   "ABORTED",
   "CLI_NOT_FOUND",
   "CLI_EXIT_NONZERO",
+  "TOOLS_UNSUPPORTED",
   "PROVIDER_ERROR",
 ] as const;
 
@@ -120,7 +174,12 @@ const VALID_ADAPTER_KINDS: ReadonlySet<string> = new Set<string>(ADAPTER_KINDS);
 const VALID_LOCAL_CLI_BINARIES: ReadonlySet<string> = new Set<string>(LOCAL_CLI_BINARIES);
 const VALID_SYNC_SCOPES: ReadonlySet<string> = new Set<string>(PROVIDER_SYNC_SCOPES);
 const VALID_STREAM_ERROR_CODES: ReadonlySet<string> = new Set<string>(STREAM_ERROR_CODES);
-const VALID_MESSAGE_ROLES: ReadonlySet<string> = new Set<string>(["system", "user", "assistant"]);
+const VALID_MESSAGE_ROLES: ReadonlySet<string> = new Set<string>([
+  "system",
+  "user",
+  "assistant",
+  "tool",
+]);
 
 const FORBIDDEN_NORMALIZED_SECRET_KEYS: ReadonlySet<string> = new Set<string>([
   "apikey",
@@ -349,6 +408,39 @@ export function containsPlaintextSecretField(
     return false;
   };
 
+  const inspectEncryptedProviderVault = (vault: unknown, vaultDepth: number): boolean => {
+    if (vault === undefined) {
+      return false;
+    }
+    // Fail-closed: `encryptedProviderVault` MUST be a plain object mapping provider keys to strict
+    // `EncryptedSecretEnvelope` objects — reject strings, arrays, null, or depth overflow.
+    if (vaultDepth > maxDepth || !isPlainRecord(vault)) {
+      return true;
+    }
+    if (seen.has(vault)) {
+      return false;
+    }
+    seen.add(vault);
+
+    const entries = Object.entries(vault);
+    if (entries.length > 0 && vaultDepth + 2 > maxDepth) {
+      return true;
+    }
+    for (const [providerKey, envelope] of entries) {
+      if (
+        !isNonEmptyString(providerKey) ||
+        FORBIDDEN_PROTOTYPE_KEYS.has(providerKey) ||
+        isForbiddenSecretKey(providerKey)
+      ) {
+        return true;
+      }
+      if (!isStrictEncryptedSecretEnvelopeShape(envelope)) {
+        return true;
+      }
+    }
+    return false;
+  };
+
   const inspect = (current: unknown, depth: number, canUseTableExemption: boolean): boolean => {
     if (current === null || current === undefined) {
       return false;
@@ -377,6 +469,12 @@ export function containsPlaintextSecretField(
     for (const [key, fieldValue] of Object.entries(current as Record<string, unknown>)) {
       if (isForbiddenSecretKey(key)) {
         return true;
+      }
+      if (normalizeKeyName(key) === "encryptedprovidervault") {
+        if (inspectEncryptedProviderVault(fieldValue, depth + 1)) {
+          return true;
+        }
+        continue;
       }
       if (key === "table" && canUseTableExemption) {
         if (inspectTableData(fieldValue, depth + 1)) {
@@ -434,15 +532,52 @@ export function isStreamErrorCode(value: unknown): value is StreamErrorCode {
   return typeof value === "string" && VALID_STREAM_ERROR_CODES.has(value);
 }
 
-export function isContextMessage(value: unknown): value is ContextMessage {
+export function isToolCallRequest(value: unknown): value is ToolCallRequest {
   if (!isPlainRecord(value)) {
     return false;
   }
   return (
-    typeof value.role === "string" &&
-    VALID_MESSAGE_ROLES.has(value.role) &&
-    typeof value.content === "string"
+    isNonEmptyString(value.id) &&
+    isNonEmptyString(value.name) &&
+    typeof value.argumentsJson === "string" &&
+    (value.arguments === undefined || isPlainRecord(value.arguments))
   );
+}
+
+export function isContextMessage(value: unknown): value is ContextMessage {
+  if (!isPlainRecord(value)) {
+    return false;
+  }
+  if (
+    typeof value.role !== "string" ||
+    !VALID_MESSAGE_ROLES.has(value.role) ||
+    typeof value.content !== "string"
+  ) {
+    return false;
+  }
+  if (value.role === "tool" && !isNonEmptyString(value.toolCallId)) {
+    return false;
+  }
+  if (
+    value.toolCalls !== undefined &&
+    (!Array.isArray(value.toolCalls) || !value.toolCalls.every((call) => isToolCallRequest(call)))
+  ) {
+    return false;
+  }
+  if (value.toolCallId !== undefined && !isNonEmptyString(value.toolCallId)) {
+    return false;
+  }
+  if (value.toolName !== undefined && !isNonEmptyString(value.toolName)) {
+    return false;
+  }
+  if (value.isError !== undefined && typeof value.isError !== "boolean") {
+    return false;
+  }
+  return true;
+}
+
+function isNonNegativeInteger(value: unknown): value is number {
+  return isFiniteNumber(value) && Number.isInteger(value) && value >= 0;
 }
 
 export function isStreamChunk(value: unknown): value is StreamChunk {
@@ -455,6 +590,20 @@ export function isStreamChunk(value: unknown): value is StreamChunk {
     case "delta":
     case "thinking":
       return typeof value.text === "string";
+    case "tool_call_start":
+      return (
+        isNonEmptyString(value.id) &&
+        isNonEmptyString(value.name) &&
+        isNonNegativeInteger(value.index)
+      );
+    case "tool_call_delta":
+      return (
+        typeof value.id === "string" &&
+        isNonNegativeInteger(value.index) &&
+        typeof value.argumentsDelta === "string"
+      );
+    case "tool_call_done":
+      return isToolCallRequest(value.call) && isNonNegativeInteger(value.index);
     case "usage":
       return (
         (value.inputTokens === undefined ||
@@ -470,7 +619,8 @@ export function isStreamChunk(value: unknown): value is StreamChunk {
       return (
         value.finishReason === "stop" ||
         value.finishReason === "length" ||
-        value.finishReason === "aborted"
+        value.finishReason === "aborted" ||
+        value.finishReason === "tool_calls"
       );
     case "error":
       return (
@@ -484,6 +634,7 @@ export function isStreamChunk(value: unknown): value is StreamChunk {
 }
 
 const STRICT_BASE64_PATTERN = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
+const ALLOWED_ENCRYPTED_ENVELOPE_KEYS: ReadonlySet<string> = new Set(["v", "salt", "iv", "ct"]);
 
 function isValidBase64String(value: unknown): value is string {
   return (
@@ -494,16 +645,16 @@ function isValidBase64String(value: unknown): value is string {
   );
 }
 
-export function isEncryptedSecretEnvelope(value: unknown): value is EncryptedSecretEnvelope {
+function isStrictEncryptedSecretEnvelopeShape(value: unknown): value is EncryptedSecretEnvelope {
   if (!isPlainRecord(value)) {
     return false;
   }
-  if (containsPlaintextSecretField(value)) {
-    return false;
-  }
-  const allowedKeys = new Set(["v", "salt", "iv", "ct"]);
   for (const key of Object.keys(value)) {
-    if (!allowedKeys.has(key)) {
+    if (
+      FORBIDDEN_PROTOTYPE_KEYS.has(key) ||
+      !ALLOWED_ENCRYPTED_ENVELOPE_KEYS.has(key) ||
+      isForbiddenSecretKey(key)
+    ) {
       return false;
     }
   }
@@ -513,6 +664,13 @@ export function isEncryptedSecretEnvelope(value: unknown): value is EncryptedSec
     isValidBase64String(value.iv) &&
     isValidBase64String(value.ct)
   );
+}
+
+export function isEncryptedSecretEnvelope(value: unknown): value is EncryptedSecretEnvelope {
+  if (!isStrictEncryptedSecretEnvelopeShape(value)) {
+    return false;
+  }
+  return !containsPlaintextSecretField(value);
 }
 
 export function isEncryptedSecretJson(value: unknown): value is string {
