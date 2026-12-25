@@ -1229,4 +1229,138 @@ describe("ADHD-Brainstorm v1.2 Stage 2b End-to-End Integration Suite", () => {
     expect(chipWithKey?.textContent).toContain("自动联网");
     expect(chipWithKey?.textContent).not.toContain("缺 Key");
   });
+
+  it("10. [R3 P1-1] keeps 28px collapsed clarification summary bar immediately visible during active streaming (before turn_completed) on submit & skip, and hides it after New Chat", async () => {
+    const storage = new MemoryStorage({ clientId: "v12-r3-clarify-live-bar" });
+    await seedWorkspace(storage, "ws-r3-clarify-live", "澄清折叠条流式可见测试", [], []);
+
+    let capturedCtrl: BrainstormController | null = null;
+    render(
+      <App
+        storage={storage}
+        fetchImpl={createOfflineFetch()}
+        initialWorkspaceId="ws-r3-clarify-live"
+        onBrainstormControllerReady={(ctrl) => {
+          capturedCtrl = ctrl;
+        }}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(document.querySelector(".spatial-root")?.getAttribute("data-view-mode")).toBe(
+        "workspace",
+      );
+      expect(capturedCtrl).toBeTruthy();
+    });
+
+    const ctrl = capturedCtrl as unknown as BrainstormController;
+    const completedTurnIds = new Set<string>();
+    const unsubscribe = ctrl.subscribe((event) => {
+      if (event.type === "turn_completed") {
+        completedTurnIds.add(event.turnId);
+      }
+    });
+
+    try {
+      const textarea = await openChatPanel();
+      fireEvent.click(
+        document.querySelector<HTMLButtonElement>(
+          '[data-agent-mode-option="explore"]',
+        ) as HTMLButtonElement,
+      );
+
+      // Case A: Submit clarification -> collapsed 28px bar MUST be immediately visible BEFORE turn_completed
+      fireEvent.change(textarea, { target: { value: "深度分析本地优先图谱交互架构" } });
+      fireEvent.click(
+        document.querySelector<HTMLButtonElement>(
+          '[data-chat-send-btn="true"]',
+        ) as HTMLButtonElement,
+      );
+
+      const clarifyCardSubmit = await waitFor(
+        () => {
+          const card = document.querySelector<HTMLElement>('[data-explore-clarify="open"]');
+          expect(card).toBeTruthy();
+          return card as HTMLElement;
+        },
+        { timeout: 5_000 },
+      );
+
+      const confirmBtn = clarifyCardSubmit.querySelector<HTMLButtonElement>(
+        ".explore-clarify-card__primary-btn",
+      );
+      expect(confirmBtn).toBeTruthy();
+      fireEvent.click(confirmBtn as HTMLButtonElement);
+
+      // Assert synchronously right after submit, while streaming is still in progress and before turn_completed
+      expect(ctrl.isStreaming("ws-r3-clarify-live")).toBe(true);
+      expect(completedTurnIds.size).toBe(0);
+      expect(document.querySelector('[data-explore-progress="done"]')).toBeNull();
+      expect(document.querySelector('[data-explore-clarify="open"]')).toBeNull();
+      const collapsedAfterSubmit = document.querySelector<HTMLElement>(
+        '[data-explore-clarify="collapsed"]',
+      );
+      expect(collapsedAfterSubmit).toBeTruthy();
+      expect(collapsedAfterSubmit?.getAttribute("data-explore-clarify-skipped")).toBe("false");
+      expect(collapsedAfterSubmit?.textContent).toContain("已确认");
+
+      // Click "新对话" -> summary bar is immediately hidden and stays hidden after abort settles
+      const newChatBtn1 = document.querySelector<HTMLButtonElement>('[data-chat-new-btn="true"]');
+      expect(newChatBtn1).toBeTruthy();
+      fireEvent.click(newChatBtn1 as HTMLButtonElement);
+      expect(document.querySelector('[data-explore-clarify="collapsed"]')).toBeNull();
+      await waitFor(
+        () => {
+          expect(ctrl.isStreaming("ws-r3-clarify-live")).toBe(false);
+        },
+        { timeout: 5_000 },
+      );
+      expect(document.querySelector('[data-explore-clarify="collapsed"]')).toBeNull();
+
+      // Case B: Skip clarification -> collapsed 28px bar MUST also be immediately visible BEFORE turn_completed
+      const completedCountBeforeSkip = completedTurnIds.size;
+      const freshTextarea = await openChatPanel();
+      fireEvent.change(freshTextarea, { target: { value: "调研 WebAssembly 离线计算生态" } });
+      fireEvent.click(
+        document.querySelector<HTMLButtonElement>(
+          '[data-chat-send-btn="true"]',
+        ) as HTMLButtonElement,
+      );
+
+      const skipBtn = await waitFor(
+        () => {
+          const btn = document.querySelector<HTMLButtonElement>(".explore-clarify-card__skip-btn");
+          expect(btn).toBeTruthy();
+          return btn as HTMLButtonElement;
+        },
+        { timeout: 5_000 },
+      );
+      fireEvent.click(skipBtn);
+
+      // Assert synchronously right after skip, while streaming is still in progress and before turn_completed
+      expect(ctrl.isStreaming("ws-r3-clarify-live")).toBe(true);
+      expect(completedTurnIds.size).toBe(completedCountBeforeSkip);
+      expect(document.querySelector('[data-explore-progress="done"]')).toBeNull();
+      expect(document.querySelector('[data-explore-clarify="open"]')).toBeNull();
+      const collapsedAfterSkip = document.querySelector<HTMLElement>(
+        '[data-explore-clarify="collapsed"][data-explore-clarify-skipped="true"]',
+      );
+      expect(collapsedAfterSkip).toBeTruthy();
+
+      // Click "新对话" -> summary bar is no longer visible
+      const newChatBtn2 = document.querySelector<HTMLButtonElement>('[data-chat-new-btn="true"]');
+      expect(newChatBtn2).toBeTruthy();
+      fireEvent.click(newChatBtn2 as HTMLButtonElement);
+      expect(document.querySelector('[data-explore-clarify="collapsed"]')).toBeNull();
+      await waitFor(
+        () => {
+          expect(ctrl.isStreaming("ws-r3-clarify-live")).toBe(false);
+        },
+        { timeout: 5_000 },
+      );
+      expect(document.querySelector('[data-explore-clarify="collapsed"]')).toBeNull();
+    } finally {
+      unsubscribe();
+    }
+  });
 });

@@ -4031,6 +4031,7 @@ export function SpatialApp({
     turnIdByChatMessageIdRef.current.clear();
     activeTurnUserMetaRef.current.clear();
     activeTurnIdByWsRef.current.clear();
+    activeTurnAssistantMsgIdByWsRef.current.clear();
     pendingNewChatCutoffByWsRef.current.clear();
     retryingFailedMessageIdByWsRef.current.clear();
     chatScrollTopRef.current.clear();
@@ -17059,6 +17060,7 @@ export function SpatialApp({
     turnIdByChatMessageIdRef.current.clear();
     activeTurnUserMetaRef.current.clear();
     activeTurnIdByWsRef.current.clear();
+    activeTurnAssistantMsgIdByWsRef.current.clear();
     pendingNewChatCutoffByWsRef.current.clear();
     retryingFailedMessageIdByWsRef.current.clear();
     chatScrollTopRef.current.clear();
@@ -18927,6 +18929,8 @@ export function SpatialApp({
           lastUserCanvasInteractionAtRef.current = Date.now();
           const el = cardElementsRef.current.get(drag.cardId);
           if (result.type === "card_drag_start" && !drag.startedPhysics) {
+            dismissSpatialZoneHighlightsEarly();
+            clearSpatialGlideNow();
             wsPhysicsRef.current.beginDrag(drag.cardId);
             drag.startedPhysics = true;
             el?.classList.add("is-dragging");
@@ -19223,12 +19227,14 @@ export function SpatialApp({
     clearGrowingStateForNode,
     clearHoveredEdgeOverlay,
     clearLongPressActionTarget,
+    clearSpatialGlideNow,
     clearTouchConnectMode,
     clearTouchLiftedVisual,
     clearTouchLongPressTimer,
     closeRightPanel,
     completeMagneticLink,
     disconnectEdge,
+    dismissSpatialZoneHighlightsEarly,
     enterWorkspace,
     exitEditingNode,
     getAtlasCardRects,
@@ -22714,10 +22720,13 @@ export function SpatialApp({
                     if (pendingNewChat && pendingNewChat.turnId === item.turnId) {
                       return false;
                     }
+                    if (activeLiveTurnId !== null && item.turnId === activeLiveTurnId) {
+                      return true;
+                    }
                     if (item.assistantMessageId) {
                       return visibleMsgIds.has(item.assistantMessageId);
                     }
-                    return activeLiveTurnId !== null && item.turnId === activeLiveTurnId;
+                    return false;
                   });
                 })(),
                 onSubmitClarification: handleSubmitExploreClarification,
