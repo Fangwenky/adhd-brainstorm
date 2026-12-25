@@ -5,6 +5,7 @@ export {
   SYNC_PROTOCOL_VERSION,
 } from "./constants.js";
 export {
+  AUTO_LAYOUT_BALANCED_COLUMN_GAP_PX,
   AUTO_LAYOUT_COLLAPSED_DEFAULT_WIDTHS,
   AUTO_LAYOUT_COLUMN_GAP_PX,
   AUTO_LAYOUT_CONSERVATIVE_HEIGHTS,
@@ -13,6 +14,8 @@ export {
   AUTO_LAYOUT_MAX_VERTICAL_TRAVEL_PX,
   AUTO_LAYOUT_MIN_GAP_PX,
   AUTO_LAYOUT_SUBTREE_GAP_PX,
+  type AutoLayoutDirection,
+  type AutoLayoutMode,
   computeRectAxisGap,
   type EstimateNodeSizeOptions,
   estimateNodeSize,
@@ -23,6 +26,7 @@ export {
   type LayoutSize,
   layoutRectsCollide,
   layoutReparentedSubtree,
+  type NodeBranchSide,
   type NodeSizeInput,
   type OrganizeWorkspaceLayoutOptions,
   organizeWorkspaceLayout,
@@ -31,6 +35,7 @@ export {
   type RelaxAfterNodeResizeOptions,
   relaxAfterNodeResize,
   resolveLayoutNodeSize,
+  resolveNodeBranchSide,
 } from "./graph/autoLayout.js";
 export {
   type BranchEdgeLike,

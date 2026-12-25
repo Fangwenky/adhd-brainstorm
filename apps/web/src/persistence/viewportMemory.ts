@@ -345,7 +345,9 @@ export function resolveColdStartRestoreTarget(
   if (sanitized.mode === "workspace" && sanitized.activeWorkspaceId !== null) {
     const availableSet = new Set<string>(availableWorkspaceIds);
     if (availableSet.has(sanitized.activeWorkspaceId)) {
-      const workspaceCam = sanitized.workspaceCameras[sanitized.activeWorkspaceId] ?? null;
+      const workspaceCam = Object.hasOwn(sanitized.workspaceCameras, sanitized.activeWorkspaceId)
+        ? (sanitized.workspaceCameras[sanitized.activeWorkspaceId] ?? null)
+        : null;
       return {
         mode: "workspace",
         workspaceId: sanitized.activeWorkspaceId,
