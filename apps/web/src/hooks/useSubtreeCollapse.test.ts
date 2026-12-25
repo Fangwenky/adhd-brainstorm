@@ -488,5 +488,52 @@ describe("useSubtreeCollapse hook", () => {
     expect(Array.from(result.current.collapsedNodeIds)).toEqual(["b"]);
     expect(result.current.collapseState.hiddenNodeIds.has("b1")).toBe(true);
     expect(result.current.collapseState.hiddenNodeIds.has("a1")).toBe(false);
+    expect(result.current.workspaceId).toBe("ws-1");
+  });
+
+  it("supports revealNodes overrideNodes/overrideEdges before React re-renders and silent setSubtreeCollapsed/removeCollapsedId", () => {
+    const { nodes, edges } = buildSampleGraph();
+    const onCollapseStateChange = vi.fn<(e: SubtreeCollapseChangeEvent) => void>();
+
+    const { result } = renderHook(() =>
+      useSubtreeCollapse({
+        workspaceId: "ws-1",
+        nodes,
+        edges,
+        onCollapseStateChange,
+      }),
+    );
+
+    act(() => {
+      result.current.setSubtreeCollapsed("a", true, { skipChangeEvent: true });
+    });
+    expect(result.current.isNodeCollapsed("a")).toBe(true);
+    expect(onCollapseStateChange).not.toHaveBeenCalled();
+
+    // Newly created child `a-new` not yet in React `nodes` prop: overrideNodes/overrideEdges reveals `a` cleanly with action="reveal"
+    const nextNodes = [...nodes, makeNode("a-new", "a")];
+    const nextEdges = [...edges, makeEdge("e-a-new", "a", "a-new")];
+    let revealed = false;
+    act(() => {
+      revealed = result.current.revealNodes(["a-new"], {
+        overrideNodes: nextNodes,
+        overrideEdges: nextEdges,
+      });
+    });
+    expect(revealed).toBe(true);
+    expect(result.current.isNodeCollapsed("a")).toBe(false);
+    expect(onCollapseStateChange).toHaveBeenCalledTimes(1);
+    expect(onCollapseStateChange.mock.calls[0]?.[0].action).toBe("reveal");
+
+    // removeCollapsedId cleans up persisted ID without emitting change event
+    act(() => {
+      result.current.setSubtreeCollapsed("b", true, { skipChangeEvent: true });
+    });
+    expect(loadCollapsedBranchesForWorkspace("ws-1")).toEqual(["b"]);
+    act(() => {
+      expect(result.current.removeCollapsedId("b")).toBe(true);
+    });
+    expect(loadCollapsedBranchesForWorkspace("ws-1")).toEqual([]);
+    expect(onCollapseStateChange).toHaveBeenCalledTimes(1);
   });
 });

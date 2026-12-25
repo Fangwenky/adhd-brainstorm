@@ -9623,38 +9623,6 @@ html[data-kb-open="true"] .unified-panel.is-mobile-sheet .brainstorm-chat__compo
   transition: none;
 }
 
-@media (prefers-reduced-motion: reduce) {
-  .world-container,
-  .card.is-expanded,
-  .card__pill,
-  .card__leaf-bar {
-    transition: none;
-  }
-
-  .unified-panel,
-  .unified-panel__content,
-  .unified-panel.is-mobile-sheet,
-  .left-sidebar.is-mobile-drawer,
-  .hud--dock,
-  .hud--sys,
-  .kind-glyph__ai-dot.is-streaming,
-  .note__stream-dot,
-  .note__keypoint-item,
-  .model-test__dot--breathing,
-  .brainstorm-chat__breath-dot,
-  .chat-steps__breath-dot,
-  .chat-msg.is-highlighted,
-  .chat-msg__cursor,
-  .chat-next-chip {
-    animation: none;
-    transition: none;
-  }
-
-  .card.is-growing {
-    animation: card-grow-fade-only 120ms ease-out 1 backwards;
-  }
-}
-
 /* ===== v1.0-M0 Native Connect Gate, Cloud Settings & Close Sync Dialog (Pure B&W Semantic Tokens) ===== */
 
 .native-connect {
@@ -10016,6 +9984,20 @@ html[data-kb-open="true"] .unified-panel.is-mobile-sheet .brainstorm-chat__compo
   right: -8px;
 }
 
+/* Narrow desktop hover bridge on expanded '-' so top/bottom card edge-connect hotspots stay unobstructed */
+.subtree-toggle--expanded::before {
+  width: 24px;
+  height: 20px;
+}
+
+.subtree-toggle--expanded.subtree-toggle--side-right::before {
+  left: -6px;
+}
+
+.subtree-toggle--expanded.subtree-toggle--side-left::before {
+  right: -6px;
+}
+
 /* Expanded branch: completely hidden at rest (zero visual noise), revealed on card hover/select/focus */
 .subtree-toggle--expanded {
   width: 18px;
@@ -10190,6 +10172,51 @@ html[data-kb-open="true"] .unified-panel.is-mobile-sheet .brainstorm-chat__compo
   font-variant-numeric: tabular-nums;
 }
 
+@media (min-width: 768px) and (max-width: 920px) {
+  .hud--dock {
+    gap: 4px;
+    max-width: calc(100vw - 156px);
+  }
+
+  .hud--dock.is-left-shifted {
+    left: 288px;
+    max-width: calc(100vw - 304px);
+  }
+
+  .hud--dock.is-right-panel-open {
+    max-width: calc(100vw - 364px);
+  }
+
+  .hud--dock.is-left-shifted.is-right-panel-open {
+    max-width: calc(100vw - 644px);
+  }
+
+  .hud--dock .hud__split-create {
+    gap: 2px;
+  }
+
+  .hud--dock .hud__pill {
+    padding-inline: 10px;
+  }
+
+  .hud--dock .hud__create-more {
+    width: 26px;
+    padding-inline: 0;
+  }
+
+  .hud--dock .hud__organize-btn {
+    width: 30px;
+    min-width: 30px;
+    padding-inline: 0;
+    justify-content: center;
+  }
+
+  .hud--dock .hud__organize-btn > span,
+  .hud--dock .hud__organize-btn .hud__organize-label {
+    display: none;
+  }
+}
+
 @media (max-width: 767px) {
   /* Hide hover-only '-' on touch devices; expand collapsed capsule touch hitbox to >= 36px */
   .subtree-toggle--expanded {
@@ -10202,7 +10229,7 @@ html[data-kb-open="true"] .unified-panel.is-mobile-sheet .brainstorm-chat__compo
   }
 
   .hud--dock {
-    max-width: calc(100vw - 84px);
+    max-width: calc(100vw - 156px);
     gap: 6px;
   }
 
@@ -10212,8 +10239,82 @@ html[data-kb-open="true"] .unified-panel.is-mobile-sheet .brainstorm-chat__compo
   }
 }
 
+@media (max-width: 400px) {
+  .hud--dock {
+    left: calc(8px + var(--sal));
+    gap: 4px;
+    max-width: calc(100vw - 144px);
+  }
+
+  .hud--dock .hud__split-create {
+    gap: 2px;
+  }
+
+  .hud--dock .hud__pill {
+    padding-inline: 10px;
+    font-size: 14px;
+  }
+
+  .hud--dock .hud__organize-btn {
+    width: var(--hit-min);
+    min-width: var(--hit-min);
+    padding-inline: 0;
+    justify-content: center;
+  }
+
+  .hud--dock .hud__organize-btn > span,
+  .hud--dock .hud__organize-btn .hud__organize-label {
+    display: none;
+  }
+
+  .hud--sys {
+    right: calc(8px + var(--sar));
+    gap: 4px;
+  }
+
+  .hud--sys .hud__chat-btn {
+    padding: 0 12px;
+    font-size: 14px;
+    gap: 4px;
+  }
+}
+
 .reduced-motion .subtree-toggle,
 [data-motion="reduced"] .subtree-toggle,
 [data-reduced-motion="true"] .subtree-toggle {
   transition: none;
+}
+
+/* ----- Reduced motion: instant bottom sheet, drawer, HUD & subtree toggle snaps (MUST remain at end of stylesheet) ----- */
+@media (prefers-reduced-motion: reduce) {
+  .world-container,
+  .card.is-expanded,
+  .card__pill,
+  .card__leaf-bar,
+  .subtree-toggle {
+    transition: none;
+  }
+
+  .unified-panel,
+  .unified-panel__content,
+  .unified-panel.is-mobile-sheet,
+  .left-sidebar.is-mobile-drawer,
+  .hud--dock,
+  .hud--sys,
+  .kind-glyph__ai-dot.is-streaming,
+  .note__stream-dot,
+  .note__keypoint-item,
+  .model-test__dot--breathing,
+  .brainstorm-chat__breath-dot,
+  .chat-steps__breath-dot,
+  .chat-msg.is-highlighted,
+  .chat-msg__cursor,
+  .chat-next-chip {
+    animation: none;
+    transition: none;
+  }
+
+  .card.is-growing {
+    animation: card-grow-fade-only 120ms ease-out 1 backwards;
+  }
 }

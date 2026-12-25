@@ -103,6 +103,35 @@ describe("SubtreeCollapseToggle", () => {
     expect(btn.textContent).toBe("+3");
   });
 
+  it("uses descendantCount consistently across expanded and collapsed states without jumping from childCount", () => {
+    const { rerender } = render(
+      <SubtreeCollapseToggle
+        nodeId="node-deep"
+        childCount={2}
+        descendantCount={5}
+        collapsed={false}
+        hiddenDescendantCount={0}
+        onToggle={vi.fn()}
+      />,
+    );
+
+    expect(screen.getByRole("button", { name: "收起 5 个子节点" })).toBeTruthy();
+
+    rerender(
+      <SubtreeCollapseToggle
+        nodeId="node-deep"
+        childCount={2}
+        descendantCount={5}
+        collapsed={true}
+        hiddenDescendantCount={5}
+        onToggle={vi.fn()}
+      />,
+    );
+
+    const collapsedBtn = screen.getByRole("button", { name: "展开 5 个隐藏子节点" });
+    expect(collapsedBtn.textContent).toBe("+5");
+  });
+
   it("strictly stops event propagation on pointer, mouse, click, double-click, and keydown to prevent card drag or edit", () => {
     const parentPointerDown = vi.fn();
     const parentMouseDown = vi.fn();

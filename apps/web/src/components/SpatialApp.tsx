@@ -633,6 +633,7 @@ export function findReadingCardId(
   cam: Readonly<CameraState>,
   viewportWidth: number,
   viewportHeight: number,
+  hiddenNodeIds?: ReadonlySet<string>,
 ): string | null {
   const safeZoom = sanitizeZoom(cam.zoom, 1);
   const centerX = viewportWidth / 2;
@@ -641,6 +642,9 @@ export function findReadingCardId(
   let bestDist = Infinity;
 
   for (const node of nodes) {
+    if (node.deletedAt !== null || hiddenNodeIds?.has(node.id)) {
+      continue;
+    }
     const pos = worldToScreen(cam, node.x, node.y);
     const w = node.width * safeZoom;
     const h = (heights.get(node.id) ?? node.height ?? 240) * safeZoom;
@@ -704,10 +708,21 @@ export function computeInitialWorkspaceCamera(
     return createCamera(visibleCenterX, visibleCenterY, DEFAULT_WS_ZOOM_MIN);
   }
   const bundle = content[wsId];
-  const activeNodes = bundle ? bundle.nodes.filter((n) => n.deletedAt === null) : [];
-  if (activeNodes.length === 0) {
+  const allActiveNodes = bundle ? bundle.nodes.filter((n) => n.deletedAt === null) : [];
+  if (allActiveNodes.length === 0) {
     return createCamera(visibleCenterX, visibleCenterY, DEFAULT_WS_ZOOM_MIN);
   }
+  const persistedCollapsed = loadCollapsedBranchesForWorkspace(wsId);
+  const hiddenNodeIds =
+    bundle && persistedCollapsed.length > 0
+      ? computeSubtreeCollapseState(bundle.nodes, bundle.edges, new Set(persistedCollapsed))
+          .hiddenNodeIds
+      : null;
+  const visibleActiveNodes =
+    hiddenNodeIds && hiddenNodeIds.size > 0
+      ? allActiveNodes.filter((n) => !hiddenNodeIds.has(n.id))
+      : allActiveNodes;
+  const activeNodes = visibleActiveNodes.length > 0 ? visibleActiveNodes : allActiveNodes;
 
   let minX = Infinity;
   let minY = Infinity;
@@ -1153,6 +1168,20 @@ type PendingUndoAction =
       readonly x: number;
       readonly y: number;
       readonly expiresAt: number;
+    }
+  | {
+      readonly type: "subtree_collapse";
+      readonly workspaceId: string;
+      readonly nodeId: string;
+      readonly prevCollapsed: boolean;
+      readonly nextCollapsed: boolean;
+      readonly previousPositions: Readonly<
+        Record<string, { readonly x: number; readonly y: number }>
+      >;
+      readonly nextPositions: Readonly<Record<string, { readonly x: number; readonly y: number }>>;
+      readonly x: number;
+      readonly y: number;
+      readonly expiresAt: number;
     };
 
 function remapUndoStackIds(
@@ -1251,6 +1280,23 @@ function remapUndoStackIds(
           ...entry,
           workspaceId: mapWs(entry.workspaceId),
           previousPositions: remappedPositions,
+        };
+      }
+      case "subtree_collapse": {
+        const remappedPrev: Record<string, { readonly x: number; readonly y: number }> = {};
+        for (const [nid, pos] of Object.entries(entry.previousPositions)) {
+          remappedPrev[mapNode(nid)] = pos;
+        }
+        const remappedNext: Record<string, { readonly x: number; readonly y: number }> = {};
+        for (const [nid, pos] of Object.entries(entry.nextPositions)) {
+          remappedNext[mapNode(nid)] = pos;
+        }
+        return {
+          ...entry,
+          workspaceId: mapWs(entry.workspaceId),
+          nodeId: mapNode(entry.nodeId),
+          previousPositions: remappedPrev,
+          nextPositions: remappedNext,
         };
       }
       case "workspace":
@@ -1762,12 +1808,16 @@ export function SpatialApp({
   const mobileSheetSnapRef = useRef<MobileSheetSnap>("half");
   mobileSheetSnapRef.current = mobileSheetSnap;
   const [panelMobileMenuOpen, setPanelMobileMenuOpen] = useState(false);
+  const panelMobileMenuOpenRef = useRef(false);
+  panelMobileMenuOpenRef.current = panelMobileMenuOpen;
   const [panelMobileMenuCloseSignal, setPanelMobileMenuCloseSignal] = useState(0);
   const [modelRowMenuOpen, setModelRowMenuOpen] = useState(false);
   const modelRowMenuOpenRef = useRef(false);
   modelRowMenuOpenRef.current = modelRowMenuOpen;
   const [modelRowMenuCloseSignal, setModelRowMenuCloseSignal] = useState(0);
   const [syncPopoverOpen, setSyncPopoverOpen] = useState(false);
+  const syncPopoverOpenRef = useRef(false);
+  syncPopoverOpenRef.current = syncPopoverOpen;
   const [syncPopoverCloseSignal, setSyncPopoverCloseSignal] = useState(0);
   const cleanupOrPromoteTransientNodeRef = useRef<((preferredWsId?: string | null) => void) | null>(
     null,
@@ -1916,7 +1966,13 @@ export function SpatialApp({
 
   const atlasCamRef = useRef<CameraState>(
     viewportMemory.initialMemory?.atlasCamera
-      ? viewportSnapshotToCameraState(viewportMemory.initialMemory.atlasCamera)
+      ? (() => {
+          const snap = viewportMemory.initialMemory.atlasCamera;
+          const cam = viewportSnapshotToCameraState(snap);
+          return snap.leftSidebarPinned
+            ? { ...cam, x: cam.x - LEFT_SIDEBAR_PIN_SHIFT_PX, vx: 0, vy: 0 }
+            : cam;
+        })()
       : createCamera(640, 420, 1),
   );
   const wsCamRef = useRef<CameraState>(initialWsCamera);
@@ -1956,6 +2012,10 @@ export function SpatialApp({
     ((text: string, warning?: boolean, autoDismissMs?: number) => void) | null
   >(null);
   const clearSubtreeCollapseAllRef = useRef<(() => void) | null>(null);
+  const removeCollapsedNodeIdRef = useRef<((nodeId: string) => boolean) | null>(null);
+  const syncVisibleNodeIdsRef = useRef<(() => void) | null>(null);
+  const isPendingCloudHydrationRef = useRef<boolean>(false);
+  const pendingColdStartViewportReconcileRef = useRef<boolean>(false);
   const revealNodesInWorkspaceRef = useRef<
     | ((
         wsId: string,
@@ -2262,6 +2322,7 @@ export function SpatialApp({
   const defaultNewWorkspaceCardKindRef = useRef(localPrefs.defaultNewWorkspaceCardKind);
   defaultNewWorkspaceCardKindRef.current = localPrefs.defaultNewWorkspaceCardKind;
   const undoStackRef = useRef<PendingUndoAction[]>([]);
+  const redoStackRef = useRef<PendingUndoAction[]>([]);
   const undoActionRef = useRef(undoAction);
   undoActionRef.current = undoAction;
   const thinkingByNodeIdRef = useRef(thinkingByNodeId);
@@ -2348,7 +2409,7 @@ export function SpatialApp({
 
   const scheduleCurrentCameraSave = useCallback(
     (targetMode?: "atlas" | "workspace", explicitWsId?: string | null) => {
-      if (clearingLocalDataRef.current) {
+      if (clearingLocalDataRef.current || authGateVisibleRef.current) {
         return;
       }
       const mode =
@@ -2454,6 +2515,7 @@ export function SpatialApp({
 
   const clearUndoStack = useCallback(() => {
     undoStackRef.current = [];
+    redoStackRef.current = [];
     hideUndoToast();
   }, [hideUndoToast]);
 
@@ -2474,6 +2536,7 @@ export function SpatialApp({
   const scheduleUndoAction = useCallback((nextUndo: PendingUndoAction) => {
     // Push onto the session-wide LIFO undo stack (capped at MAX_UNDO_STACK_DEPTH = 20).
     // Hiding the visual toast after UNDO_TOAST_HIDE_MS NEVER clears undoStackRef!
+    redoStackRef.current = [];
     const nextStack = [...undoStackRef.current, nextUndo];
     if (nextStack.length > MAX_UNDO_STACK_DEPTH) {
       nextStack.splice(0, nextStack.length - MAX_UNDO_STACK_DEPTH);
@@ -3216,15 +3279,21 @@ export function SpatialApp({
         .filter((w) => w.deletedAt === null)
         .map((w) => w.id);
       const currentWsId = activeWorkspaceIdRef.current;
+      const pendingCloudHydration = isPendingCloudHydrationRef.current;
       if (currentWsId && !mergedSnapshot[currentWsId]) {
+        if (pendingCloudHydration) {
+          pendingColdStartViewportReconcileRef.current = true;
+          return;
+        }
         const wasRestoredFromMemory =
-          mode === "initial" &&
           initialWorkspaceId === null &&
+          !viewportMemoryRef.current.isInitialRestoreHandled() &&
           viewportMemoryRef.current.initialMemory?.mode === "workspace" &&
           viewportMemoryRef.current.initialMemory.activeWorkspaceId === currentWsId;
         returnToAtlasImmediately();
         viewportMemoryRef.current.pruneWorkspaces(activeWorkspaceIdsList);
         viewportMemoryRef.current.markInitialRestoreHandled();
+        pendingColdStartViewportReconcileRef.current = false;
         if (wasRestoredFromMemory) {
           showCanvasBannerRef.current?.("上次打开的画布已不存在", false, 3000);
         }
@@ -3233,6 +3302,7 @@ export function SpatialApp({
 
       if (currentWsId && mergedSnapshot[currentWsId]) {
         const activeNodes = mergedSnapshot[currentWsId].nodes;
+        const activeEdges = mergedSnapshot[currentWsId].edges;
         if (
           selectedNodeIdRef.current &&
           !activeNodes.some((n) => n.id === selectedNodeIdRef.current)
@@ -3285,8 +3355,16 @@ export function SpatialApp({
         ) {
           cancelActiveEdgeLink();
         }
+        const persistedCollapsed = loadCollapsedBranchesForWorkspace(currentWsId);
+        const hydratedHiddenSet =
+          persistedCollapsed.length > 0
+            ? computeSubtreeCollapseState(activeNodes, activeEdges, new Set(persistedCollapsed))
+                .hiddenNodeIds
+            : hiddenNodeIdsRef.current;
         const { width, height } = viewportSizeRef.current;
-        if (mode === "initial") {
+        const needsInitialRestore =
+          mode === "initial" || !viewportMemoryRef.current.isInitialRestoreHandled();
+        if (needsInitialRestore) {
           const nowPinned = leftSidebarOpenRef.current && leftSidebarPinnedRef.current;
           const hasRestoredCam = viewportMemoryRef.current.hasRestoredWorkspaceCamera(currentWsId);
           if (hasRestoredCam) {
@@ -3306,9 +3384,8 @@ export function SpatialApp({
             }
             // Out-of-bounds viewport safety guard: if workspace is non-empty but EVERY visible node
             // falls completely outside the resized viewport, smoothly fit all back into view.
-            const hiddenSet = hiddenNodeIdsRef.current;
             const visibleActiveNodes = activeNodes.filter(
-              (n) => n.deletedAt === null && !hiddenSet.has(n.id),
+              (n) => n.deletedAt === null && !hydratedHiddenSet.has(n.id),
             );
             if (visibleActiveNodes.length > 0 && width > 0 && height > 0) {
               const cam = wsCamRef.current;
@@ -3331,7 +3408,7 @@ export function SpatialApp({
               if (!anyVisibleInViewport) {
                 const fit = computeBalancedTreeCamera({
                   nodes: visibleActiveNodes,
-                  hiddenNodeIds: hiddenSet,
+                  hiddenNodeIds: hydratedHiddenSet,
                   viewportWidth: width,
                   viewportHeight: height,
                   leftSidebarWidth: nowPinned ? LEFT_SIDEBAR_RESERVED_PX : 0,
@@ -3345,6 +3422,7 @@ export function SpatialApp({
                   fontScaleFactor,
                 });
                 if (reducedMotionRef.current) {
+                  cameraFlyRef.current = null;
                   wsCamRef.current = { x: fit.tx, y: fit.ty, zoom: fit.zoom, vx: 0, vy: 0 };
                 } else {
                   cameraFlyRef.current = {
@@ -3360,7 +3438,7 @@ export function SpatialApp({
               const cam = wsCamRef.current;
               worldRef.current.style.transform = `translate(${cam.x}px, ${cam.y}px) scale(${cam.zoom})`;
             }
-          } else {
+          } else if (mode === "initial") {
             wsCamRef.current = computeInitialWorkspaceCamera(
               currentWsId,
               mergedSnapshot,
@@ -3370,12 +3448,18 @@ export function SpatialApp({
             );
             wsLeftPinnedOffsetActiveRef.current = nowPinned;
           }
-          viewportMemoryRef.current.pruneWorkspaces(activeWorkspaceIdsList);
-          viewportMemoryRef.current.markInitialRestoreHandled();
+          if (pendingCloudHydration) {
+            pendingColdStartViewportReconcileRef.current = true;
+          } else {
+            viewportMemoryRef.current.pruneWorkspaces(activeWorkspaceIdsList);
+            pendingColdStartViewportReconcileRef.current = false;
+          }
+          if (!viewportMemoryRef.current.isInitialRestoreHandled()) {
+            viewportMemoryRef.current.markInitialRestoreHandled();
+          }
         }
-        const hiddenNow = hiddenNodeIdsRef.current;
         const nextVisible = computeVisibleNodeIds(
-          activeNodes.filter((n) => !hiddenNow.has(n.id)),
+          activeNodes.filter((n) => !hydratedHiddenSet.has(n.id)),
           cardHeightsRef.current,
           wsCamRef.current,
           width,
@@ -3383,9 +3467,16 @@ export function SpatialApp({
         );
         visibleNodeIdsRef.current = nextVisible;
         setVisibleNodeIds(nextVisible);
-      } else if (mode === "initial") {
-        viewportMemoryRef.current.pruneWorkspaces(activeWorkspaceIdsList);
-        viewportMemoryRef.current.markInitialRestoreHandled();
+      } else if (mode === "initial" || !viewportMemoryRef.current.isInitialRestoreHandled()) {
+        if (pendingCloudHydration) {
+          pendingColdStartViewportReconcileRef.current = true;
+        } else {
+          viewportMemoryRef.current.pruneWorkspaces(activeWorkspaceIdsList);
+          pendingColdStartViewportReconcileRef.current = false;
+        }
+        if (!viewportMemoryRef.current.isInitialRestoreHandled()) {
+          viewportMemoryRef.current.markInitialRestoreHandled();
+        }
       }
     },
     [cancelActiveEdgeLink, initialWorkspaceId, returnToAtlasImmediately],
@@ -3418,6 +3509,12 @@ export function SpatialApp({
       }
 
       if (hydrated.isEmpty) {
+        if (
+          !isPendingCloudHydrationRef.current &&
+          !viewportMemoryRef.current.isInitialRestoreHandled()
+        ) {
+          viewportMemoryRef.current.markInitialRestoreHandled();
+        }
         return;
       }
       applyHydratedStateSafely(hydrated, "reload");
@@ -3947,6 +4044,35 @@ export function SpatialApp({
     clearUndoStack,
   ]);
 
+  const handleSessionBoundaryReset = useCallback(() => {
+    pendingColdStartViewportReconcileRef.current = false;
+    viewportMemoryRef.current.clearAll();
+    clearSubtreeCollapseAllRef.current?.();
+    savedCamerasRef.current.clear();
+    savedCameraPinnedRef.current.clear();
+    const nowPinned = leftSidebarOpenRef.current && leftSidebarPinnedRef.current;
+    const atlasCam = atlasCamRef.current;
+    lastTrackedAtlasCamRef.current = {
+      x: atlasCam.x,
+      y: atlasCam.y,
+      zoom: atlasCam.zoom,
+      pinned: nowPinned,
+    };
+    const curWsId = activeWorkspaceIdRef.current;
+    if (curWsId) {
+      const wsCam = wsCamRef.current;
+      lastTrackedWsCamRef.current = {
+        wsId: curWsId,
+        x: wsCam.x,
+        y: wsCam.y,
+        zoom: wsCam.zoom,
+        pinned: nowPinned,
+      };
+    } else {
+      lastTrackedWsCamRef.current = null;
+    }
+  }, []);
+
   const handleLocalDataCleared = useCallback(() => {
     // P0-3: Explicitly reset all React UI & canvas state after logout-with-clear,
     // bypassing the `hydrated.isEmpty` early-return guard in `reloadStateFromStorage`.
@@ -3978,15 +4104,18 @@ export function SpatialApp({
     setWorkspaceContent({});
     setThinkingByNodeId({});
     setPanelSessionResetSeq((seq) => seq + 1);
-    viewportMemoryRef.current.clearAll();
-    clearSubtreeCollapseAllRef.current?.();
-    savedCamerasRef.current.clear();
-    savedCameraPinnedRef.current.clear();
-    lastTrackedAtlasCamRef.current = null;
-    lastTrackedWsCamRef.current = null;
+    cameraFlyRef.current = null;
+    const { width, height } = viewportSizeRef.current;
+    const isMobile = isMobileViewportRef.current || width < 768;
+    const resetAtlasZoom = isMobile ? MOBILE_ATLAS_INITIAL_ZOOM : 1;
+    atlasCamRef.current = createCamera(width / 2, height / 2, resetAtlasZoom);
+    atlasLeftPinnedOffsetActiveRef.current = false;
+    wsCamRef.current = createCamera(width / 2, height / 2, DEFAULT_WS_ZOOM_MIN);
+    wsLeftPinnedOffsetActiveRef.current = false;
     returnToAtlasImmediately();
+    handleSessionBoundaryReset();
     clearingLocalDataRef.current = false;
-  }, [returnToAtlasImmediately]);
+  }, [handleSessionBoundaryReset, returnToAtlasImmediately]);
 
   const cloudRuntime = useCloudAndModelRuntime({
     storage,
@@ -3997,6 +4126,7 @@ export function SpatialApp({
     onFlushPendingPersistence: flushPendingPersistence,
     onBeforeClearLocalData: handleBeforeClearLocalData,
     onLocalDataCleared: handleLocalDataCleared,
+    onSessionBoundaryReset: handleSessionBoundaryReset,
     onSyncedSettingsApplied: handleSyncedSettingsApplied,
     getBusyIds: getActiveBusyEntityIds,
     getEnablePromptCache: () => enablePromptCacheRef.current,
@@ -4043,7 +4173,9 @@ export function SpatialApp({
             .filter((w) => w.deletedAt === null)
             .map((w) => w.id);
           const currentWsId = activeWorkspaceIdRef.current;
-          if (currentWsId && !workspaceContentRef.current[currentWsId]) {
+          if (isPendingCloudHydrationRef.current) {
+            pendingColdStartViewportReconcileRef.current = true;
+          } else if (currentWsId && !workspaceContentRef.current[currentWsId]) {
             const wasRestoredFromMemory =
               initialWorkspaceId === null &&
               viewportMemoryRef.current.initialMemory?.mode === "workspace" &&
@@ -4784,6 +4916,11 @@ export function SpatialApp({
           new Map([[oldWsId, newWsId]]),
           nodeIdMap,
         );
+        redoStackRef.current = remapUndoStackIds(
+          redoStackRef.current,
+          new Map([[oldWsId, newWsId]]),
+          nodeIdMap,
+        );
 
         localMutationSeqRef.current += 1;
         workspacesRef.current = [...workspacesRef.current, restoredWs];
@@ -4924,6 +5061,75 @@ export function SpatialApp({
         for (const node of movedBack) {
           void persistNodeToStorage(node);
         }
+        return;
+      }
+
+      if (pending.type === "subtree_collapse") {
+        const wsId = pending.workspaceId;
+        const bundle = workspaceContentRef.current[wsId];
+        if (!bundle) continue;
+        if (
+          wsId === activeWorkspaceIdRef.current &&
+          subtreeCollapseRef.current.workspaceId === wsId
+        ) {
+          subtreeCollapseRef.current.setSubtreeCollapsed(pending.nodeId, pending.prevCollapsed, {
+            skipChangeEvent: true,
+          });
+          hiddenNodeIdsRef.current = subtreeCollapseRef.current.collapseState.hiddenNodeIds;
+          hiddenEdgeIdsRef.current = subtreeCollapseRef.current.collapseState.hiddenEdgeIds;
+        } else {
+          const persisted = new Set(loadCollapsedBranchesForWorkspace(wsId));
+          if (pending.prevCollapsed) {
+            persisted.add(pending.nodeId);
+          } else {
+            persisted.delete(pending.nodeId);
+          }
+          saveCollapsedBranchesForWorkspace(wsId, persisted);
+        }
+
+        const movedBack: CanvasNode[] = [];
+        const nextNodes = bundle.nodes.map((node) => {
+          const prevPos = pending.previousPositions[node.id];
+          if (!prevPos) return node;
+          if (!reducedMotionRef.current && wsId === activeWorkspaceIdRef.current) {
+            pendingBrainstormMovesRef.current.set(node.id, {
+              prevX: node.x,
+              prevY: node.y,
+              targetX: prevPos.x,
+              targetY: prevPos.y,
+            });
+          }
+          const restored: CanvasNode = {
+            ...node,
+            x: prevPos.x,
+            y: prevPos.y,
+            updatedAt: Math.max(nowMs, node.updatedAt + 1),
+          };
+          movedBack.push(restored);
+          return restored;
+        });
+
+        if (movedBack.length > 0) {
+          localMutationSeqRef.current += 1;
+          workspaceContentRef.current = {
+            ...workspaceContentRef.current,
+            [wsId]: { ...bundle, nodes: nextNodes },
+          };
+          setWorkspaceContent((prev) => {
+            const cur = prev[wsId];
+            if (!cur) return prev;
+            return { ...prev, [wsId]: { ...cur, nodes: nextNodes } };
+          });
+          for (const node of movedBack) {
+            void persistNodeToStorage(node, { skipOutbox: true });
+          }
+        }
+        const nextRedoStack = [...redoStackRef.current, pending];
+        if (nextRedoStack.length > MAX_UNDO_STACK_DEPTH) {
+          nextRedoStack.splice(0, nextRedoStack.length - MAX_UNDO_STACK_DEPTH);
+        }
+        redoStackRef.current = nextRedoStack;
+        syncVisibleNodeIdsRef.current?.();
         return;
       }
 
@@ -5290,6 +5496,11 @@ export function SpatialApp({
           new Map(),
           new Map([[oldNodeId, newNodeId]]),
         );
+        redoStackRef.current = remapUndoStackIds(
+          redoStackRef.current,
+          new Map(),
+          new Map([[oldNodeId, newNodeId]]),
+        );
         const wsPinned = pinnedNodeIdsRef.current.get(wsId);
         if (wsPinned?.has(oldNodeId)) {
           wsPinned.delete(oldNodeId);
@@ -5494,6 +5705,87 @@ export function SpatialApp({
     storage,
   ]);
 
+  const handleRedoAction = useCallback((): boolean => {
+    while (redoStackRef.current.length > 0) {
+      const pending = redoStackRef.current.pop();
+      if (!pending) return false;
+      if (pending.type !== "subtree_collapse") {
+        continue;
+      }
+      const wsId = pending.workspaceId;
+      const bundle = workspaceContentRef.current[wsId];
+      if (!bundle) {
+        continue;
+      }
+      const nowMs = Date.now();
+      if (
+        wsId === activeWorkspaceIdRef.current &&
+        subtreeCollapseRef.current.workspaceId === wsId
+      ) {
+        subtreeCollapseRef.current.setSubtreeCollapsed(pending.nodeId, pending.nextCollapsed, {
+          skipChangeEvent: true,
+        });
+        hiddenNodeIdsRef.current = subtreeCollapseRef.current.collapseState.hiddenNodeIds;
+        hiddenEdgeIdsRef.current = subtreeCollapseRef.current.collapseState.hiddenEdgeIds;
+      } else {
+        const persisted = new Set(loadCollapsedBranchesForWorkspace(wsId));
+        if (pending.nextCollapsed) {
+          persisted.add(pending.nodeId);
+        } else {
+          persisted.delete(pending.nodeId);
+        }
+        saveCollapsedBranchesForWorkspace(wsId, persisted);
+      }
+
+      const movedForward: CanvasNode[] = [];
+      const nextNodes = bundle.nodes.map((node) => {
+        const nextPos = pending.nextPositions[node.id];
+        if (!nextPos) return node;
+        if (!reducedMotionRef.current && wsId === activeWorkspaceIdRef.current) {
+          pendingBrainstormMovesRef.current.set(node.id, {
+            prevX: node.x,
+            prevY: node.y,
+            targetX: nextPos.x,
+            targetY: nextPos.y,
+          });
+        }
+        const redone: CanvasNode = {
+          ...node,
+          x: nextPos.x,
+          y: nextPos.y,
+          updatedAt: Math.max(nowMs, node.updatedAt + 1),
+        };
+        movedForward.push(redone);
+        return redone;
+      });
+
+      if (movedForward.length > 0) {
+        localMutationSeqRef.current += 1;
+        workspaceContentRef.current = {
+          ...workspaceContentRef.current,
+          [wsId]: { ...bundle, nodes: nextNodes },
+        };
+        setWorkspaceContent((prev) => {
+          const cur = prev[wsId];
+          if (!cur) return prev;
+          return { ...prev, [wsId]: { ...cur, nodes: nextNodes } };
+        });
+        for (const node of movedForward) {
+          void persistNodeToStorage(node, { skipOutbox: true });
+        }
+      }
+
+      const nextUndoStack = [...undoStackRef.current, pending];
+      if (nextUndoStack.length > MAX_UNDO_STACK_DEPTH) {
+        nextUndoStack.splice(0, nextUndoStack.length - MAX_UNDO_STACK_DEPTH);
+      }
+      undoStackRef.current = nextUndoStack;
+      syncVisibleNodeIdsRef.current?.();
+      return true;
+    }
+    return false;
+  }, [persistNodeToStorage]);
+
   const activeWorkspace = useMemo(
     () => workspaces.find((w) => w.id === activeWorkspaceId) ?? null,
     [workspaces, activeWorkspaceId],
@@ -5634,6 +5926,7 @@ export function SpatialApp({
       setVisibleNodeIds(next);
     }
   }, []);
+  syncVisibleNodeIdsRef.current = syncVisibleNodeIds;
 
   const resolveFullLodNodeHeight = useCallback((node: CanvasNode): number => {
     const fontScaleFactor = FONT_SCALE_FACTORS[fontScaleRef.current] ?? FONT_SCALE_FACTORS.standard;
@@ -5798,69 +6091,177 @@ export function SpatialApp({
       }
       hiddenEdgeIdsRef.current = nextHiddenEdges;
 
-      // Compact/expand sibling subtrees smoothly while respecting pinned nodes (skip mid-stream AI reveal).
-      const shouldReflow =
-        event.action === "collapse" ||
-        event.action === "expand" ||
-        event.action === "expand_all" ||
-        (event.action === "reveal" &&
-          !brainstormControllerRef.current?.isStreaming(event.workspaceId));
+      // P0-2: Never run subtree reflow while Brainstorm is streaming in this workspace —
+      // end-of-turn auto-layout owns layout coordination cleanly.
+      if (brainstormControllerRef.current?.isStreaming(event.workspaceId)) {
+        syncVisibleNodeIds();
+        return;
+      }
 
-      if (shouldReflow && bundle.nodes.length > 0) {
-        const nodeSizes = resolveFullLodNodeSizes(event.workspaceId);
-        const fontScaleFactor =
-          FONT_SCALE_FACTORS[fontScaleRef.current] ?? FONT_SCALE_FACTORS.standard;
-        const isMobile = isMobileViewportRef.current || viewportSizeRef.current.width < 768;
-        const delta = organizeWorkspaceLayout({
-          nodes: bundle.nodes,
-          edges: bundle.edges,
-          nodeSizes,
-          pinnedNodeIds: pinnedNodeIdsRef.current.get(event.workspaceId),
-          respectPinned: true,
-          preserveExistingSides: true,
-          layoutMode: isMobile ? "right" : "balanced",
-          hiddenNodeIds: event.hiddenNodeIds,
-          scope: "workspace",
-          fontScaleFactor,
-        });
-        if (delta.movedNodeIds.length > 0) {
-          const nowMs = Date.now();
-          const movedNodes: CanvasNode[] = [];
-          const nextNodes = bundle.nodes.map((node) => {
-            const targetPos = delta.positions.get(node.id);
-            if (!targetPos) return node;
-            if (!reducedMotionRef.current) {
-              pendingBrainstormMovesRef.current.set(node.id, {
-                prevX: node.x,
-                prevY: node.y,
-                targetX: targetPos.x,
-                targetY: targetPos.y,
-              });
+      const previousPositions: Record<string, { readonly x: number; readonly y: number }> = {};
+      const nextPositions: Record<string, { readonly x: number; readonly y: number }> = {};
+
+      if (bundle.nodes.length > 0) {
+        const visibleNodes = bundle.nodes.filter(
+          (n) => n.deletedAt === null && !event.hiddenNodeIds.has(n.id),
+        );
+        const visibleNodeById = new Map<string, CanvasNode>(visibleNodes.map((n) => [n.id, n]));
+        const visibleEdges = bundle.edges.filter(
+          (e) =>
+            e.deletedAt === null &&
+            visibleNodeById.has(e.sourceNodeId) &&
+            visibleNodeById.has(e.targetNodeId),
+        );
+        const derivedGroups = deriveWorkspaceGroups({ nodes: visibleNodes, edges: visibleEdges });
+        const candidateAnchorIds: string[] =
+          event.toggledNodeId !== null
+            ? [event.toggledNodeId]
+            : event.expandedNodeIds.length > 0
+              ? [...event.expandedNodeIds]
+              : [];
+        const seenGroupKeys = new Set<string>();
+        const targetGroupsWithAnchor: Array<{
+          readonly group: (typeof derivedGroups.groups)[number];
+          readonly anchorNodeId: string;
+        }> = [];
+        for (const candidateId of candidateAnchorIds) {
+          const groupKey = derivedGroups.groupKeyByNodeId.get(candidateId);
+          if (!groupKey || seenGroupKeys.has(groupKey)) {
+            continue;
+          }
+          const group = derivedGroups.groups.find((g) => g.groupKey === groupKey);
+          if (group) {
+            seenGroupKeys.add(groupKey);
+            targetGroupsWithAnchor.push({ group, anchorNodeId: candidateId });
+          }
+        }
+
+        if (targetGroupsWithAnchor.length > 0) {
+          const nodeSizes = resolveFullLodNodeSizes(event.workspaceId);
+          const fontScaleFactor =
+            FONT_SCALE_FACTORS[fontScaleRef.current] ?? FONT_SCALE_FACTORS.standard;
+          const isMobile = isMobileViewportRef.current || viewportSizeRef.current.width < 768;
+          const pinnedSet = pinnedNodeIdsRef.current.get(event.workspaceId);
+          const finalPosByNodeId = new Map<string, { readonly x: number; readonly y: number }>();
+
+          for (const { group, anchorNodeId } of targetGroupsWithAnchor) {
+            const targetRootId = group.rootNodeId ?? group.anchorNodeId;
+            const delta = organizeWorkspaceLayout({
+              nodes: bundle.nodes,
+              edges: bundle.edges,
+              nodeSizes,
+              pinnedNodeIds: pinnedSet,
+              respectPinned: true,
+              preserveExistingSides: true,
+              layoutMode: isMobile ? "right" : "balanced",
+              hiddenNodeIds: event.hiddenNodeIds,
+              scope: "group",
+              rootNodeId: targetRootId,
+              fontScaleFactor,
+            });
+
+            const anchorNodeBefore = visibleNodeById.get(anchorNodeId);
+            const anchorAfterRaw = anchorNodeBefore
+              ? (delta.positions.get(anchorNodeId) ?? {
+                  x: anchorNodeBefore.x,
+                  y: anchorNodeBefore.y,
+                })
+              : null;
+            const shiftX =
+              anchorNodeBefore && anchorAfterRaw ? anchorNodeBefore.x - anchorAfterRaw.x : 0;
+            const shiftY =
+              anchorNodeBefore && anchorAfterRaw ? anchorNodeBefore.y - anchorAfterRaw.y : 0;
+
+            for (const memberId of group.memberIds) {
+              const curNode = visibleNodeById.get(memberId);
+              if (!curNode) {
+                continue;
+              }
+              if (memberId === anchorNodeId) {
+                continue;
+              }
+              if (pinnedSet?.has(memberId)) {
+                continue;
+              }
+              const rawPos = delta.positions.get(memberId) ?? { x: curNode.x, y: curNode.y };
+              const anchoredX = Math.round(rawPos.x + shiftX);
+              const anchoredY = Math.round(rawPos.y + shiftY);
+              if (
+                Math.abs(anchoredX - curNode.x) >= 0.5 ||
+                Math.abs(anchoredY - curNode.y) >= 0.5
+              ) {
+                finalPosByNodeId.set(memberId, { x: anchoredX, y: anchoredY });
+              }
             }
-            const updated: CanvasNode = {
-              ...node,
-              x: targetPos.x,
-              y: targetPos.y,
-              updatedAt: Math.max(nowMs, node.updatedAt + 1),
+          }
+
+          if (finalPosByNodeId.size > 0) {
+            const nowMs = Date.now();
+            const movedNodes: CanvasNode[] = [];
+            const nextNodes = bundle.nodes.map((node) => {
+              const targetPos = finalPosByNodeId.get(node.id);
+              if (!targetPos) return node;
+              previousPositions[node.id] = { x: node.x, y: node.y };
+              nextPositions[node.id] = targetPos;
+              if (!reducedMotionRef.current) {
+                pendingBrainstormMovesRef.current.set(node.id, {
+                  prevX: node.x,
+                  prevY: node.y,
+                  targetX: targetPos.x,
+                  targetY: targetPos.y,
+                });
+              }
+              const updated: CanvasNode = {
+                ...node,
+                x: targetPos.x,
+                y: targetPos.y,
+                updatedAt: Math.max(nowMs, node.updatedAt + 1),
+              };
+              movedNodes.push(updated);
+              return updated;
+            });
+            localMutationSeqRef.current += 1;
+            workspaceContentRef.current = {
+              ...workspaceContentRef.current,
+              [event.workspaceId]: { ...bundle, nodes: nextNodes },
             };
-            movedNodes.push(updated);
-            return updated;
-          });
-          localMutationSeqRef.current += 1;
-          workspaceContentRef.current = {
-            ...workspaceContentRef.current,
-            [event.workspaceId]: { ...bundle, nodes: nextNodes },
-          };
-          setWorkspaceContent((prev) => {
-            const cur = prev[event.workspaceId];
-            if (!cur) return prev;
-            return { ...prev, [event.workspaceId]: { ...cur, nodes: nextNodes } };
-          });
-          for (const moved of movedNodes) {
-            void persistNodeToStorage(moved);
+            setWorkspaceContent((prev) => {
+              const cur = prev[event.workspaceId];
+              if (!cur) return prev;
+              return { ...prev, [event.workspaceId]: { ...cur, nodes: nextNodes } };
+            });
+            for (const moved of movedNodes) {
+              // P0-1: Local collapse-derived compaction coordinates MUST stay device-local (skipOutbox: true).
+              void persistNodeToStorage(moved, { skipOutbox: true });
+            }
           }
         }
       }
+
+      if (
+        (event.action === "collapse" || event.action === "expand") &&
+        event.toggledNodeId !== null
+      ) {
+        redoStackRef.current = [];
+        const nextEntry: PendingUndoAction = {
+          type: "subtree_collapse",
+          workspaceId: event.workspaceId,
+          nodeId: event.toggledNodeId,
+          prevCollapsed: event.action === "expand",
+          nextCollapsed: event.action === "collapse",
+          previousPositions,
+          nextPositions,
+          x: 0,
+          y: 0,
+          expiresAt: 0,
+        };
+        const nextStack = [...undoStackRef.current, nextEntry];
+        if (nextStack.length > MAX_UNDO_STACK_DEPTH) {
+          nextStack.splice(0, nextStack.length - MAX_UNDO_STACK_DEPTH);
+        }
+        undoStackRef.current = nextStack;
+      }
+
       syncVisibleNodeIds();
     },
     [persistNodeToStorage, resolveFullLodNodeSizes, syncVisibleNodeIds],
@@ -5878,6 +6279,7 @@ export function SpatialApp({
   hiddenNodeIdsRef.current = subtreeCollapse.collapseState.hiddenNodeIds;
   hiddenEdgeIdsRef.current = subtreeCollapse.collapseState.hiddenEdgeIds;
   clearSubtreeCollapseAllRef.current = subtreeCollapse.clearAll;
+  removeCollapsedNodeIdRef.current = subtreeCollapse.removeCollapsedId;
   toggleSubtreeRef.current = subtreeCollapse.toggleSubtree;
   getSubtreeChildCountRef.current = (nodeId: string) =>
     subtreeCollapse.collapseState.childCountByNodeId.get(nodeId) ?? 0;
@@ -5912,31 +6314,19 @@ export function SpatialApp({
         return false;
       }
 
-      if (wsId === activeWorkspaceIdRef.current) {
-        const currentCollapsed = subtreeCollapseRef.current.collapsedNodeIds;
-        if (currentCollapsed.size === 0) {
-          return false;
-        }
-        const ancestorsToReveal = collectAncestorIdsToReveal(
-          nodes,
-          edges,
+      if (
+        wsId === activeWorkspaceIdRef.current &&
+        subtreeCollapseRef.current.workspaceId === wsId
+      ) {
+        return subtreeCollapseRef.current.revealNodes(
           targetNodeIds,
-          currentCollapsed,
+          overrideNodes || overrideEdges
+            ? {
+                ...(overrideNodes ? { overrideNodes } : {}),
+                ...(overrideEdges ? { overrideEdges } : {}),
+              }
+            : undefined,
         );
-        if (ancestorsToReveal.length === 0) {
-          return false;
-        }
-        const revealedDirectly = subtreeCollapseRef.current.revealNodes(targetNodeIds);
-        if (revealedDirectly) {
-          return true;
-        }
-        let expandedAny = false;
-        for (const ancestorId of ancestorsToReveal) {
-          if (subtreeCollapseRef.current.setSubtreeCollapsed(ancestorId, false)) {
-            expandedAny = true;
-          }
-        }
-        return expandedAny;
       }
 
       const persisted = loadCollapsedBranchesForWorkspace(wsId);
@@ -5969,7 +6359,10 @@ export function SpatialApp({
         return false;
       }
       let changed = revealNodesInWorkspace(wsId, [nodeId]);
-      if (wsId === activeWorkspaceIdRef.current) {
+      if (
+        wsId === activeWorkspaceIdRef.current &&
+        subtreeCollapseRef.current.workspaceId === wsId
+      ) {
         if (subtreeCollapseRef.current.setSubtreeCollapsed(nodeId, false)) {
           changed = true;
         }
@@ -6293,8 +6686,12 @@ export function SpatialApp({
       for (const [id, size] of layoutSizes.entries()) {
         layoutHeights.set(id, size.height);
       }
+      const hiddenNow = hiddenNodeIdsRef.current;
+      const visibleAvoidanceNodes = bundle.nodes.filter(
+        (n) => n.deletedAt === null && !hiddenNow.has(n.id),
+      );
       const movedYById = computeDownwardOverlapAvoidance(
-        bundle.nodes,
+        visibleAvoidanceNodes,
         layoutHeights,
         AUTO_LAYOUT_MIN_GAP_PX,
         layoutSizes,
@@ -6711,6 +7108,7 @@ export function SpatialApp({
       }
       const nodeMap = new Map<string, string>(entries);
       undoStackRef.current = remapUndoStackIds(undoStackRef.current, new Map(), nodeMap);
+      redoStackRef.current = remapUndoStackIds(redoStackRef.current, new Map(), nodeMap);
       const wsPinned = pinnedNodeIdsRef.current.get(workspaceId);
       if (wsPinned && wsPinned.size > 0) {
         const nextPinned = new Set<string>();
@@ -7319,7 +7717,9 @@ export function SpatialApp({
     storage,
   ]);
 
-  // Sync active workspace nodes into Workspace PhysicsEngine & visible node set
+  // Sync active workspace visible nodes into Workspace PhysicsEngine & visible node set
+  const activeHiddenNodeIds = subtreeCollapse.collapseState.hiddenNodeIds;
+  const activeHiddenEdgeIds = subtreeCollapse.collapseState.hiddenEdgeIds;
   useEffect(() => {
     if (!activeWorkspaceId) {
       return;
@@ -7328,8 +7728,18 @@ export function SpatialApp({
     if (!bundle) {
       return;
     }
+    const visibleNodes = bundle.nodes.filter(
+      (node) => node.deletedAt === null && !activeHiddenNodeIds.has(node.id),
+    );
+    const visibleEdges = bundle.edges.filter(
+      (edge) =>
+        edge.deletedAt === null &&
+        !activeHiddenEdgeIds.has(edge.id) &&
+        !activeHiddenNodeIds.has(edge.sourceNodeId) &&
+        !activeHiddenNodeIds.has(edge.targetNodeId),
+    );
     wsPhysicsRef.current.loadGraph(
-      bundle.nodes.map((node) => ({
+      visibleNodes.map((node) => ({
         id: node.id,
         x: node.x,
         y: node.y,
@@ -7337,7 +7747,7 @@ export function SpatialApp({
         width: node.width,
         height: cardHeightsRef.current.get(node.id) ?? node.height ?? 210,
       })),
-      bundle.edges.map((edge) => ({
+      visibleEdges.map((edge) => ({
         sourceId: edge.sourceNodeId,
         targetId: edge.targetNodeId,
         weight: edge.kind === "branch" ? 1 : MOTION_TOKENS.network.weakWeight,
@@ -7374,7 +7784,13 @@ export function SpatialApp({
       pendingBrainstormMovesRef.current.clear();
     }
     syncVisibleNodeIds();
-  }, [activeWorkspaceId, workspaceContent, syncVisibleNodeIds]);
+  }, [
+    activeHiddenEdgeIds,
+    activeHiddenNodeIds,
+    activeWorkspaceId,
+    workspaceContent,
+    syncVisibleNodeIds,
+  ]);
 
   // ===== Workspace Entry & Exit Helpers =====
   const fitWorkspaceCamera = useCallback((wsId: string) => {
@@ -7447,6 +7863,7 @@ export function SpatialApp({
           wsCamRef.current,
           width,
           height,
+          hiddenNodeIdsRef.current,
         );
         syncFrozenCards();
       }
@@ -7661,6 +8078,7 @@ export function SpatialApp({
           wsCamRef.current,
           width,
           height,
+          hiddenNodeIdsRef.current,
         );
         syncFrozenCards();
       }
@@ -8043,7 +8461,15 @@ export function SpatialApp({
     if (viewportMemoryRef.current.hasRestoredAtlasCamera()) {
       const restoredAtlas = viewportMemoryRef.current.initialMemory?.atlasCamera;
       if (restoredAtlas) {
-        atlasCamRef.current = viewportSnapshotToCameraState(restoredAtlas);
+        const restoredCam = viewportSnapshotToCameraState(restoredAtlas);
+        const pinCompensation = restoredAtlas.leftSidebarPinned ? -LEFT_SIDEBAR_PIN_SHIFT_PX : 0;
+        atlasCamRef.current = {
+          ...restoredCam,
+          x: restoredCam.x + pinCompensation,
+          vx: 0,
+          vy: 0,
+        };
+        atlasLeftPinnedOffsetActiveRef.current = false;
         mobileAtlasCenteredRef.current = true;
       }
     } else if (isMobileViewportRef.current || viewportSizeRef.current.width < 768) {
@@ -8658,6 +9084,7 @@ export function SpatialApp({
             wsCamRef.current,
             width,
             height,
+            hiddenNodeIdsRef.current,
           );
           if (nextReadingId !== readingCardIdRef.current) {
             readingCardIdRef.current = nextReadingId;
@@ -10655,18 +11082,44 @@ export function SpatialApp({
         if (bundle && targetNode) {
           markNodePinned(wsId, drag.nodeId);
           const movedStamp = Date.now();
-          const movedNode: CanvasNode = {
-            ...targetNode,
-            x: committed.x,
-            y: committed.y,
-            updatedAt: movedStamp,
-          };
+          const dx = committed.x - targetNode.x;
+          const dy = committed.y - targetNode.y;
+          const collapsedHiddenIds =
+            subtreeCollapseRef.current.workspaceId === wsId &&
+            subtreeCollapseRef.current.isNodeCollapsed(drag.nodeId)
+              ? computeSubtreeCollapseState(bundle.nodes, bundle.edges, new Set([drag.nodeId]))
+                  .hiddenNodeIds
+              : null;
+          const movedNodesToPersist: CanvasNode[] = [];
+          const nextNodes = bundle.nodes.map((node) => {
+            if (node.id === drag.nodeId) {
+              const movedNode: CanvasNode = {
+                ...node,
+                x: committed.x,
+                y: committed.y,
+                updatedAt: movedStamp,
+              };
+              movedNodesToPersist.push(movedNode);
+              return movedNode;
+            }
+            if (collapsedHiddenIds?.has(node.id) && node.deletedAt === null) {
+              const shiftedChild: CanvasNode = {
+                ...node,
+                x: node.x + dx,
+                y: node.y + dy,
+                updatedAt: movedStamp,
+              };
+              movedNodesToPersist.push(shiftedChild);
+              return shiftedChild;
+            }
+            return node;
+          });
           localMutationSeqRef.current += 1;
           workspaceContentRef.current = {
             ...workspaceContentRef.current,
             [wsId]: {
               ...bundle,
-              nodes: bundle.nodes.map((node) => (node.id === drag.nodeId ? movedNode : node)),
+              nodes: nextNodes,
             },
           };
           setWorkspaceContent((prev) => {
@@ -10676,19 +11129,25 @@ export function SpatialApp({
               ...prev,
               [wsId]: {
                 ...cur,
-                nodes: cur.nodes.map((node) =>
-                  node.id === drag.nodeId
-                    ? { ...node, x: committed.x, y: committed.y, updatedAt: movedStamp }
-                    : node,
-                ),
+                nodes: cur.nodes.map((node) => {
+                  if (node.id === drag.nodeId) {
+                    return { ...node, x: committed.x, y: committed.y, updatedAt: movedStamp };
+                  }
+                  if (collapsedHiddenIds?.has(node.id) && node.deletedAt === null) {
+                    return { ...node, x: node.x + dx, y: node.y + dy, updatedAt: movedStamp };
+                  }
+                  return node;
+                }),
               },
             };
           });
-          if (transientNewNodeIdRef.current !== drag.nodeId) {
-            void persistNodeToStorage(
-              movedNode,
-              isNodeActivelyStreaming(movedNode) ? { skipOutbox: true } : undefined,
-            );
+          for (const moved of movedNodesToPersist) {
+            if (transientNewNodeIdRef.current !== moved.id) {
+              void persistNodeToStorage(
+                moved,
+                isNodeActivelyStreaming(moved) ? { skipOutbox: true } : undefined,
+              );
+            }
           }
         }
       } else if (!commit) {
@@ -10870,6 +11329,9 @@ export function SpatialApp({
       if (!targetNode) {
         return;
       }
+      if (wsId) {
+        revealNodesInWorkspaceRef.current?.(wsId, [nodeId]);
+      }
       if (suppressNextCardClickRef.current && suppressNextCardClickRef.current.nodeId !== nodeId) {
         suppressNextCardClickRef.current = null;
       }
@@ -10996,6 +11458,9 @@ export function SpatialApp({
       if (!targetNode) {
         return;
       }
+      if (wsId) {
+        revealNodesInWorkspaceRef.current?.(wsId, [nodeId]);
+      }
       if (suppressNextCardClickRef.current && suppressNextCardClickRef.current.nodeId !== nodeId) {
         suppressNextCardClickRef.current = null;
       }
@@ -11088,6 +11553,10 @@ export function SpatialApp({
 
   const handleLocatePanelCard = useCallback(
     (nodeId: string) => {
+      const wsId = activeWorkspaceIdRef.current;
+      if (wsId) {
+        revealNodesInWorkspaceRef.current?.(wsId, [nodeId]);
+      }
       if (isMobileViewportRef.current && mobileSheetSnapRef.current === "full") {
         mobileSheetSnapRef.current = "half";
         setMobileSheetSnap("half");
@@ -11886,10 +12355,13 @@ export function SpatialApp({
       const { width: viewportWidth, height: viewportHeight } = viewportSizeRef.current;
       const viewportCenter = screenToWorld(wsCamRef.current, viewportWidth / 2, viewportHeight / 2);
 
+      const visibleObstacleNodes = bundle.nodes.filter(
+        (n) => n.deletedAt === null && !hiddenNodeIdsRef.current.has(n.id),
+      );
       const positions = parent
         ? placeParentedBranches({
             parent,
-            existingNodes: bundle.nodes,
+            existingNodes: visibleObstacleNodes,
             count: prompts.length,
             measuredHeights: fullLodHeights,
             positionOverrides,
@@ -11897,7 +12369,7 @@ export function SpatialApp({
             cardHeight: CONSERVATIVE_CARD_HEIGHTS.ai_branch,
           })
         : placeIndependentCards({
-            existingNodes: bundle.nodes,
+            existingNodes: visibleObstacleNodes,
             count: prompts.length,
             cardKind: "note",
             measuredHeights: fullLodHeights,
@@ -12217,6 +12689,7 @@ export function SpatialApp({
           let timelineNodeToPersist: CanvasNode;
           const updatedAt = Date.now();
           if (existingTimeline && existingTimeline.kind === "timeline_task") {
+            revealNodesInWorkspaceRef.current?.(wsId, [existingTimeline.id]);
             const newItem = createTimelineTaskItem({
               id: generateStorageId("task"),
               title: taskTitle,
@@ -12258,8 +12731,11 @@ export function SpatialApp({
               };
             });
           } else {
+            const visibleObstacleNodes = bundle.nodes.filter(
+              (n) => n.deletedAt === null && !hiddenNodeIdsRef.current.has(n.id),
+            );
             const position = placeIndependentCard({
-              existingNodes: bundle.nodes,
+              existingNodes: visibleObstacleNodes,
               measuredHeights: resolveFullLodHeightMap(wsId),
               positionOverrides,
               cardKind: "timeline_task",
@@ -12766,14 +13242,19 @@ export function SpatialApp({
         }
       }
 
-      // P1-6: Global ⇧⌘Z / Ctrl+Shift+Z Brainstorm redo shortcut (strictly respecting editable focus exemption)
-      if (
-        (e.metaKey || e.ctrlKey) &&
-        e.shiftKey &&
+      // P0-1 & P1-6: Global ⇧⌘Z / Ctrl+Shift+Z / Ctrl+Y redo shortcut (strictly respecting editable focus exemption)
+      const isRedoShortcut =
+        !isEditableActiveElement &&
         !e.altKey &&
-        e.key.toLowerCase() === "z" &&
-        !isEditableActiveElement
-      ) {
+        (((e.metaKey || e.ctrlKey) && e.shiftKey && e.key.toLowerCase() === "z") ||
+          (e.ctrlKey && !e.metaKey && !e.shiftKey && e.key.toLowerCase() === "y"));
+      if (isRedoShortcut) {
+        if (redoStackRef.current.length > 0) {
+          if (handleRedoAction()) {
+            e.preventDefault();
+            return;
+          }
+        }
         const wsId = activeWorkspaceIdRef.current;
         if (
           wsId &&
@@ -12978,12 +13459,36 @@ export function SpatialApp({
             const nextX = targetNode.x + dx;
             const nextY = targetNode.y + dy;
             const movedStamp = Date.now();
-            const movedNode: CanvasNode = {
-              ...targetNode,
-              x: nextX,
-              y: nextY,
-              updatedAt: movedStamp,
-            };
+            const collapsedHiddenIds =
+              subtreeCollapseRef.current.workspaceId === wsId &&
+              subtreeCollapseRef.current.isNodeCollapsed(nodeId)
+                ? computeSubtreeCollapseState(bundle.nodes, bundle.edges, new Set([nodeId]))
+                    .hiddenNodeIds
+                : null;
+            const movedNodesToPersist: CanvasNode[] = [];
+            const nextNodes = bundle.nodes.map((n) => {
+              if (n.id === nodeId) {
+                const movedNode: CanvasNode = {
+                  ...n,
+                  x: nextX,
+                  y: nextY,
+                  updatedAt: movedStamp,
+                };
+                movedNodesToPersist.push(movedNode);
+                return movedNode;
+              }
+              if (collapsedHiddenIds?.has(n.id) && n.deletedAt === null) {
+                const shiftedChild: CanvasNode = {
+                  ...n,
+                  x: n.x + dx,
+                  y: n.y + dy,
+                  updatedAt: movedStamp,
+                };
+                movedNodesToPersist.push(shiftedChild);
+                return shiftedChild;
+              }
+              return n;
+            });
             const pNode = wsPhysicsRef.current.getNode(nodeId);
             if (pNode) {
               pNode.baseX = nextX;
@@ -13007,7 +13512,7 @@ export function SpatialApp({
               ...workspaceContentRef.current,
               [wsId]: {
                 ...bundle,
-                nodes: bundle.nodes.map((n) => (n.id === nodeId ? movedNode : n)),
+                nodes: nextNodes,
               },
             };
             setWorkspaceContent((prev) => {
@@ -13017,38 +13522,55 @@ export function SpatialApp({
                 ...prev,
                 [wsId]: {
                   ...cur,
-                  nodes: cur.nodes.map((n) => (n.id === nodeId ? movedNode : n)),
+                  nodes: cur.nodes.map((n) => {
+                    if (n.id === nodeId) {
+                      return { ...n, x: nextX, y: nextY, updatedAt: movedStamp };
+                    }
+                    if (collapsedHiddenIds?.has(n.id) && n.deletedAt === null) {
+                      return { ...n, x: n.x + dx, y: n.y + dy, updatedAt: movedStamp };
+                    }
+                    return n;
+                  }),
                 },
               };
             });
-            if (transientNewNodeIdRef.current !== nodeId) {
-              void persistNodeToStorage(
-                movedNode,
-                isNodeActivelyStreaming(movedNode) ? { skipOutbox: true } : undefined,
-              );
+            for (const moved of movedNodesToPersist) {
+              if (transientNewNodeIdRef.current !== moved.id) {
+                void persistNodeToStorage(
+                  moved,
+                  isNodeActivelyStreaming(moved) ? { skipOutbox: true } : undefined,
+                );
+              }
             }
             return;
           }
         }
       }
 
-      // v1.1 Subtree collapse/expand shortcut `.` for selected or expanded branch node
+      // v1.1 Subtree collapse/expand shortcut `.` or `⌘.` / `Ctrl+.` for selected or expanded branch node
       if (
-        !e.metaKey &&
-        !e.ctrlKey &&
-        !e.altKey &&
         e.key === "." &&
+        !e.altKey &&
+        !e.shiftKey &&
+        !isEditableActiveElement &&
         portalRef.current.getMode() === "workspace" &&
         canvasEditingNodeIdRef.current === null &&
         !panelInputFocusedRef.current &&
         edgeLinkRef.current === null &&
-        openCardMenuIdsRef.current.size === 0
+        openCardMenuIdsRef.current.size === 0 &&
+        !panelMobileMenuOpenRef.current &&
+        !syncPopoverOpenRef.current &&
+        longPressActionTargetRef.current === null &&
+        connectingFromRef.current === null &&
+        activeSelectionRef.current === null &&
+        rightPanelRef.current.detailEditing === "none"
       ) {
         const activeEl = document.activeElement instanceof Element ? document.activeElement : null;
         const targetEl = e.target instanceof Element ? e.target : null;
+        const editableSelector =
+          'input, textarea, [contenteditable]:not([contenteditable="false"]), .cm-editor';
         const inEditable = Boolean(
-          targetEl?.closest('input, textarea, [contenteditable="true"], .cm-editor') ||
-            activeEl?.closest('input, textarea, [contenteditable="true"], .cm-editor'),
+          targetEl?.closest(editableSelector) || activeEl?.closest(editableSelector),
         );
         const branchNodeId = selectedNodeIdRef.current ?? expandedNodeIdRef.current;
         if (
@@ -13202,6 +13724,7 @@ export function SpatialApp({
     handleCommitAtlasSummaryEdit,
     handleSelectionBarAction,
     handleToggleLeftSidebar,
+    handleRedoAction,
     handleToggleRightPanelForNode,
     handleToggleTheme,
     handleUndoAction,
@@ -13221,8 +13744,11 @@ export function SpatialApp({
     if (!bundle) return;
     const { width, height } = viewportSizeRef.current;
     const center = screenToWorld(wsCamRef.current, width / 2, height / 2);
+    const visibleObstacleNodes = bundle.nodes.filter(
+      (n) => n.deletedAt === null && !hiddenNodeIdsRef.current.has(n.id),
+    );
     const position = placeIndependentCard({
-      existingNodes: bundle.nodes,
+      existingNodes: visibleObstacleNodes,
       measuredHeights: resolveFullLodHeightMap(wsId),
       positionOverrides: collectActivePhysicsTargets(),
       cardKind: "note",
@@ -13286,8 +13812,11 @@ export function SpatialApp({
       leftOffset + (width - leftOffset) / 2,
       height / 2,
     );
+    const visibleObstacleNodes = bundle.nodes.filter(
+      (n) => n.deletedAt === null && !hiddenNodeIdsRef.current.has(n.id),
+    );
     const position = placeIndependentCard({
-      existingNodes: bundle.nodes,
+      existingNodes: visibleObstacleNodes,
       measuredHeights: resolveFullLodHeightMap(wsId),
       positionOverrides: collectActivePhysicsTargets(),
       cardKind: "table",
@@ -13350,8 +13879,11 @@ export function SpatialApp({
       leftOffset + (width - leftOffset) / 2,
       height / 2,
     );
+    const visibleObstacleNodes = bundle.nodes.filter(
+      (n) => n.deletedAt === null && !hiddenNodeIdsRef.current.has(n.id),
+    );
     const position = placeIndependentCard({
-      existingNodes: bundle.nodes,
+      existingNodes: visibleObstacleNodes,
       measuredHeights: resolveFullLodHeightMap(wsId),
       positionOverrides: collectActivePhysicsTargets(),
       cardKind: "timeline_task",
@@ -15377,6 +15909,7 @@ export function SpatialApp({
       const incidentEdges = bundle.edges.filter(
         (e) => e.deletedAt === null && (e.sourceNodeId === nodeId || e.targetNodeId === nodeId),
       );
+      removeCollapsedNodeIdRef.current?.(nodeId);
 
       workspaceContentRef.current = {
         ...workspaceContentRef.current,
@@ -15569,6 +16102,9 @@ export function SpatialApp({
       }
       undoStackRef.current = undoStackRef.current.filter(
         (entry) => !(entry.type === "brainstorm_turn" && entry.workspaceId === wsId),
+      );
+      redoStackRef.current = redoStackRef.current.filter(
+        (entry) => !(entry.type === "subtree_collapse" && entry.workspaceId === wsId),
       );
       const incidentLinks = workspaceLinksRef.current.filter(
         (l) =>
@@ -16007,21 +16543,36 @@ export function SpatialApp({
       workspaceContentRef.current = freshDemo.workspaceContent;
       thinkingByNodeIdRef.current = {};
       seededStreamWorkspacesRef.current.clear();
-      viewportMemoryRef.current.clearAll();
-      clearSubtreeCollapseAllRef.current?.();
-      savedCamerasRef.current.clear();
-      savedCameraPinnedRef.current.clear();
-      lastTrackedAtlasCamRef.current = null;
-      lastTrackedWsCamRef.current = null;
+      cameraFlyRef.current = null;
+      const { width, height } = viewportSizeRef.current;
+      const isMobile = isMobileViewportRef.current || width < 768;
+      const resetAtlasZoom = isMobile ? MOBILE_ATLAS_INITIAL_ZOOM : 1;
+      atlasCamRef.current = createCamera(width / 2, height / 2, resetAtlasZoom);
+      atlasLeftPinnedOffsetActiveRef.current = false;
       isFreshDemoSessionRef.current = activeProfileRef.current === null;
       if (
         activeWorkspaceIdRef.current &&
         !freshDemo.workspaceContent[activeWorkspaceIdRef.current]
       ) {
+        wsCamRef.current = createCamera(width / 2, height / 2, DEFAULT_WS_ZOOM_MIN);
+        wsLeftPinnedOffsetActiveRef.current = false;
         returnToAtlasImmediately();
       } else if (activeWorkspaceIdRef.current) {
+        const nowPinned = leftSidebarOpenRef.current && leftSidebarPinnedRef.current;
+        wsCamRef.current = computeInitialWorkspaceCamera(
+          activeWorkspaceIdRef.current,
+          freshDemo.workspaceContent,
+          width,
+          height,
+          nowPinned ? LEFT_SIDEBAR_RESERVED_PX : 0,
+        );
+        wsLeftPinnedOffsetActiveRef.current = nowPinned;
         syncVisibleNodeIds();
+      } else {
+        wsCamRef.current = createCamera(width / 2, height / 2, DEFAULT_WS_ZOOM_MIN);
+        wsLeftPinnedOffsetActiveRef.current = false;
       }
+      handleSessionBoundaryReset();
       await cloudRuntime.refreshProfilesAndOutbox();
     });
   }, [
@@ -16035,6 +16586,7 @@ export function SpatialApp({
     cloudRuntime,
     enqueuePersist,
     handleHoverGroup,
+    handleSessionBoundaryReset,
     returnToAtlasImmediately,
     storage,
     syncVisibleNodeIds,
@@ -16633,7 +17185,10 @@ export function SpatialApp({
       const bundle = workspaceContentRef.current[wsId];
       if (!bundle) return;
       const idSet = new Set(memberIds);
-      const members = bundle.nodes.filter((n) => n.deletedAt === null && idSet.has(n.id));
+      const hiddenNow = hiddenNodeIdsRef.current;
+      const members = bundle.nodes.filter(
+        (n) => n.deletedAt === null && idSet.has(n.id) && !hiddenNow.has(n.id),
+      );
       if (members.length === 0) return;
 
       let minX = Infinity;
@@ -16922,6 +17477,7 @@ export function SpatialApp({
     (targetNodeId: string) => {
       const wsId = activeWorkspaceIdRef.current;
       if (!wsId) return;
+      revealNodesInWorkspaceRef.current?.(wsId, [targetNodeId]);
       const node = workspaceContentRef.current[wsId]?.nodes.find((n) => n.id === targetNodeId);
       if (!node) return;
       const { width, height } = viewportSizeRef.current;
@@ -17326,18 +17882,44 @@ export function SpatialApp({
           if (bundle && targetNode) {
             markNodePinned(wsId, drag.cardId);
             const movedStamp = Date.now();
-            const movedNode: CanvasNode = {
-              ...targetNode,
-              x: committed.x,
-              y: committed.y,
-              updatedAt: movedStamp,
-            };
+            const dx = committed.x - targetNode.x;
+            const dy = committed.y - targetNode.y;
+            const collapsedHiddenIds =
+              subtreeCollapseRef.current.workspaceId === wsId &&
+              subtreeCollapseRef.current.isNodeCollapsed(drag.cardId)
+                ? computeSubtreeCollapseState(bundle.nodes, bundle.edges, new Set([drag.cardId]))
+                    .hiddenNodeIds
+                : null;
+            const movedNodesToPersist: CanvasNode[] = [];
+            const nextNodes = bundle.nodes.map((node) => {
+              if (node.id === drag.cardId) {
+                const movedNode: CanvasNode = {
+                  ...node,
+                  x: committed.x,
+                  y: committed.y,
+                  updatedAt: movedStamp,
+                };
+                movedNodesToPersist.push(movedNode);
+                return movedNode;
+              }
+              if (collapsedHiddenIds?.has(node.id) && node.deletedAt === null) {
+                const shiftedChild: CanvasNode = {
+                  ...node,
+                  x: node.x + dx,
+                  y: node.y + dy,
+                  updatedAt: movedStamp,
+                };
+                movedNodesToPersist.push(shiftedChild);
+                return shiftedChild;
+              }
+              return node;
+            });
             localMutationSeqRef.current += 1;
             workspaceContentRef.current = {
               ...workspaceContentRef.current,
               [wsId]: {
                 ...bundle,
-                nodes: bundle.nodes.map((node) => (node.id === drag.cardId ? movedNode : node)),
+                nodes: nextNodes,
               },
             };
             setWorkspaceContent((prev) => {
@@ -17347,19 +17929,25 @@ export function SpatialApp({
                 ...prev,
                 [wsId]: {
                   ...cur,
-                  nodes: cur.nodes.map((node) =>
-                    node.id === drag.cardId
-                      ? { ...node, x: committed.x, y: committed.y, updatedAt: movedStamp }
-                      : node,
-                  ),
+                  nodes: cur.nodes.map((node) => {
+                    if (node.id === drag.cardId) {
+                      return { ...node, x: committed.x, y: committed.y, updatedAt: movedStamp };
+                    }
+                    if (collapsedHiddenIds?.has(node.id) && node.deletedAt === null) {
+                      return { ...node, x: node.x + dx, y: node.y + dy, updatedAt: movedStamp };
+                    }
+                    return node;
+                  }),
                 },
               };
             });
-            if (transientNewNodeIdRef.current !== drag.cardId) {
-              void persistNodeToStorage(
-                movedNode,
-                isNodeActivelyStreaming(movedNode) ? { skipOutbox: true } : undefined,
-              );
+            for (const moved of movedNodesToPersist) {
+              if (transientNewNodeIdRef.current !== moved.id) {
+                void persistNodeToStorage(
+                  moved,
+                  isNodeActivelyStreaming(moved) ? { skipOutbox: true } : undefined,
+                );
+              }
             }
           }
         }
@@ -18417,7 +19005,8 @@ export function SpatialApp({
         padding: BRAINSTORM_SAFE_MARGIN_PX,
       };
     }
-    const leftSidebarWidth = leftSidebarOpenRef.current ? LEFT_SIDEBAR_RESERVED_PX : 0;
+    const leftSidebarWidth =
+      leftSidebarOpenRef.current && leftSidebarPinnedRef.current ? LEFT_SIDEBAR_RESERVED_PX : 0;
     const rightPanelWidth =
       panelOpen && width >= 768
         ? computeReadingPanelWidthPx(width, customRightPanelWidthPxRef.current) +
@@ -18457,6 +19046,7 @@ export function SpatialApp({
       }
 
       if (reducedMotionRef.current) {
+        cameraFlyRef.current = null;
         wsCamRef.current.x = target.tx;
         wsCamRef.current.y = target.ty;
         wsCamRef.current.zoom = target.zoom;
@@ -18531,12 +19121,29 @@ export function SpatialApp({
           Date.now() - lastUserCanvasInteractionAtRef.current < BRAINSTORM_FOLLOW_IDLE_MS);
 
       if (!userActiveRecently) {
-        flyCameraToFrameBrainstormNodes(wsId, affectedNodeIds);
         if (offscreenPillTimerRef.current !== null) {
           clearTimeout(offscreenPillTimerRef.current);
           offscreenPillTimerRef.current = null;
         }
         setOffscreenChangePill(null);
+        const bundle = workspaceContentRef.current[wsId];
+        const hiddenNow = hiddenNodeIdsRef.current;
+        const visibleActiveNodes = bundle
+          ? bundle.nodes.filter((n) => n.deletedAt === null && !hiddenNow.has(n.id))
+          : [];
+        const affectedSet = new Set(affectedNodeIds);
+        const affectedVisibleCount = visibleActiveNodes.filter((n) => affectedSet.has(n.id)).length;
+        const totalVisibleCount = visibleActiveNodes.length;
+        const isLargeScaleChange =
+          totalVisibleCount > 0 && affectedVisibleCount / totalVisibleCount >= 0.5;
+        if (isLargeScaleChange) {
+          flyCameraToFrameBrainstormNodes(wsId, affectedNodeIds);
+          return;
+        }
+        if (findOffscreenAffectedNodes(wsId, affectedNodeIds).length === 0) {
+          return;
+        }
+        flyCameraToFrameBrainstormNodes(wsId, affectedNodeIds);
         return;
       }
 
@@ -19219,6 +19826,7 @@ export function SpatialApp({
 
   const handleOrganizeWorkspaceLayout = useCallback(
     (options?: { readonly forceRebalance?: boolean; readonly fitViewport?: boolean }) => {
+      if (authGateVisibleRef.current) return;
       const wsId = activeWorkspaceIdRef.current;
       if (!wsId) return;
       const bundle = workspaceContentRef.current[wsId];
@@ -19280,6 +19888,7 @@ export function SpatialApp({
           return { ...prev, [wsId]: { ...cur, nodes: finalNodes } };
         });
 
+        redoStackRef.current = [];
         const nextStack: PendingUndoAction[] = [
           ...undoStackRef.current,
           {
@@ -19608,6 +20217,132 @@ export function SpatialApp({
     nativeMergeConfirm.open ||
     closeSyncDialog.open;
   authGateVisibleRef.current = authGateVisible;
+
+  const isPendingCloudHydration =
+    authGateVisible ||
+    !cloudRuntime.authProbeSettled ||
+    (cloudRuntime.authStatus.reachable &&
+      cloudRuntime.authStatus.authenticated &&
+      !cloudRuntime.initialCloudSyncSettled);
+  isPendingCloudHydrationRef.current = isPendingCloudHydration;
+
+  // P1-3 & P1-4: Once auth gate & initial cloud sync settle, reconcile any deferred cold-start
+  // workspace restore/pruning and guarantee `isInitialRestoreHandled()` transitions to true.
+  useEffect(() => {
+    if (isPendingCloudHydration) {
+      return;
+    }
+    if (
+      !pendingColdStartViewportReconcileRef.current &&
+      viewportMemoryRef.current.isInitialRestoreHandled()
+    ) {
+      return;
+    }
+    pendingColdStartViewportReconcileRef.current = false;
+    const activeWsIds = workspacesRef.current.filter((w) => w.deletedAt === null).map((w) => w.id);
+    const currentWsId = activeWorkspaceIdRef.current;
+    if (currentWsId && !workspaceContentRef.current[currentWsId]) {
+      const wasRestoredFromMemory =
+        initialWorkspaceId === null &&
+        !viewportMemoryRef.current.isInitialRestoreHandled() &&
+        viewportMemoryRef.current.initialMemory?.mode === "workspace" &&
+        viewportMemoryRef.current.initialMemory.activeWorkspaceId === currentWsId;
+      returnToAtlasImmediately();
+      viewportMemoryRef.current.pruneWorkspaces(activeWsIds);
+      viewportMemoryRef.current.markInitialRestoreHandled();
+      if (wasRestoredFromMemory) {
+        showCanvasBannerRef.current?.("上次打开的画布已不存在", false, 3000);
+      }
+      return;
+    }
+    if (
+      currentWsId &&
+      workspaceContentRef.current[currentWsId] &&
+      !viewportMemoryRef.current.isInitialRestoreHandled()
+    ) {
+      const bundle = workspaceContentRef.current[currentWsId];
+      const { width, height } = viewportSizeRef.current;
+      const nowPinned = leftSidebarOpenRef.current && leftSidebarPinnedRef.current;
+      const persistedCollapsed = loadCollapsedBranchesForWorkspace(currentWsId);
+      const hydratedHiddenSet =
+        persistedCollapsed.length > 0
+          ? computeSubtreeCollapseState(bundle.nodes, bundle.edges, new Set(persistedCollapsed))
+              .hiddenNodeIds
+          : hiddenNodeIdsRef.current;
+      if (viewportMemoryRef.current.hasRestoredWorkspaceCamera(currentWsId)) {
+        const restoredSnap = viewportMemoryRef.current.initialMemory?.workspaceCameras[currentWsId];
+        if (restoredSnap) {
+          const restoredCam = viewportSnapshotToCameraState(restoredSnap);
+          const wasPinned = restoredSnap.leftSidebarPinned ?? false;
+          const pinDeltaX =
+            nowPinned === wasPinned
+              ? 0
+              : nowPinned
+                ? LEFT_SIDEBAR_PIN_SHIFT_PX
+                : -LEFT_SIDEBAR_PIN_SHIFT_PX;
+          wsCamRef.current = { ...restoredCam, x: restoredCam.x + pinDeltaX, vx: 0, vy: 0 };
+          wsLeftPinnedOffsetActiveRef.current = nowPinned;
+        }
+        const visibleActiveNodes = bundle.nodes.filter(
+          (n) => n.deletedAt === null && !hydratedHiddenSet.has(n.id),
+        );
+        if (visibleActiveNodes.length > 0 && width > 0 && height > 0) {
+          const cam = wsCamRef.current;
+          const fontScaleFactor =
+            FONT_SCALE_FACTORS[fontScaleRef.current] ?? FONT_SCALE_FACTORS.standard;
+          let anyVisibleInViewport = false;
+          for (const n of visibleActiveNodes) {
+            const sz = estimateNodeSize(n, {
+              expanded: false,
+              fontScaleFactor,
+              isRoot: n.isRoot,
+            });
+            const tl = worldToScreen(cam, n.x, n.y);
+            const br = worldToScreen(cam, n.x + sz.width, n.y + sz.height);
+            if (br.x >= 0 && tl.x <= width && br.y >= 0 && tl.y <= height) {
+              anyVisibleInViewport = true;
+              break;
+            }
+          }
+          if (!anyVisibleInViewport) {
+            const fit = computeBalancedTreeCamera({
+              nodes: visibleActiveNodes,
+              hiddenNodeIds: hydratedHiddenSet,
+              viewportWidth: width,
+              viewportHeight: height,
+              leftSidebarWidth: nowPinned ? LEFT_SIDEBAR_RESERVED_PX : 0,
+              rightPanelWidth:
+                rightPanelRef.current.open && !isMobileViewportRef.current && width >= 768
+                  ? computeReadingPanelWidthPx(width, customRightPanelWidthPxRef.current) +
+                    RIGHT_PANEL_EDGE_GAP_PX
+                  : 0,
+              topInset: 52,
+              bottomInset: 44,
+              fontScaleFactor,
+            });
+            if (reducedMotionRef.current) {
+              cameraFlyRef.current = null;
+              wsCamRef.current = { x: fit.tx, y: fit.ty, zoom: fit.zoom, vx: 0, vy: 0 };
+            } else {
+              cameraFlyRef.current = {
+                board: "workspace",
+                tx: fit.tx,
+                ty: fit.ty,
+                tz: fit.zoom,
+              };
+            }
+          }
+        }
+        if (worldRef.current) {
+          const cam = wsCamRef.current;
+          worldRef.current.style.transform = `translate(${cam.x}px, ${cam.y}px) scale(${cam.zoom})`;
+        }
+      }
+      syncVisibleNodeIds();
+    }
+    viewportMemoryRef.current.pruneWorkspaces(activeWsIds);
+    viewportMemoryRef.current.markInitialRestoreHandled();
+  }, [initialWorkspaceId, isPendingCloudHydration, returnToAtlasImmediately, syncVisibleNodeIds]);
 
   // Initialize native shell hooks, signal first frame ready, and keep native window theme in sync.
   useEffect(() => {
@@ -19978,7 +20713,10 @@ export function SpatialApp({
       draftWorkspaceOpen: !isMobileViewport && draftWorkspace !== null,
       leftSidebarOpen: isMobileViewport ? leftSidebarOpen : leftSidebarOpen && !leftSidebarPinned,
       rightPanelOpen: rightPanelVisible,
-      inWorkspace: uiMode === "workspace" || uiMode === "entering",
+      inWorkspace:
+        (uiMode === "workspace" || uiMode === "entering") &&
+        activeWorkspaceId !== null &&
+        Boolean(workspaceContent[activeWorkspaceId]),
     },
     handlers: {
       onCloseNativeConnectDialog: () => setNativeConnectDialogOpen(false),
@@ -20490,6 +21228,8 @@ export function SpatialApp({
                   }
                   const subtreeChildCount =
                     subtreeCollapse.collapseState.childCountByNodeId.get(node.id) ?? 0;
+                  const subtreeDescendantCount =
+                    subtreeCollapse.collapseState.descendantCountByNodeId.get(node.id) ?? 0;
                   const subtreeCollapsed = subtreeCollapse.isNodeCollapsed(node.id);
                   const subtreeHiddenDescendantCount =
                     subtreeCollapse.collapseState.hiddenDescendantCountByNodeId.get(node.id) ?? 0;
@@ -20590,6 +21330,7 @@ export function SpatialApp({
                         onDeleteNode={handleDeleteNode}
                         quickDeleteHidden={edgeConnectActive}
                         subtreeChildCount={subtreeChildCount}
+                        subtreeDescendantCount={subtreeDescendantCount}
                         subtreeCollapsed={subtreeCollapsed}
                         subtreeHiddenDescendantCount={subtreeHiddenDescendantCount}
                         subtreeToggleSide={subtreeToggleSide}
@@ -20639,6 +21380,7 @@ export function SpatialApp({
                         onDeleteNode={handleDeleteNode}
                         quickDeleteHidden={edgeConnectActive}
                         subtreeChildCount={subtreeChildCount}
+                        subtreeDescendantCount={subtreeDescendantCount}
                         subtreeCollapsed={subtreeCollapsed}
                         subtreeHiddenDescendantCount={subtreeHiddenDescendantCount}
                         subtreeToggleSide={subtreeToggleSide}
@@ -20689,6 +21431,7 @@ export function SpatialApp({
                         onDeleteNode={handleDeleteNode}
                         quickDeleteHidden={edgeConnectActive}
                         subtreeChildCount={subtreeChildCount}
+                        subtreeDescendantCount={subtreeDescendantCount}
                         subtreeCollapsed={subtreeCollapsed}
                         subtreeHiddenDescendantCount={subtreeHiddenDescendantCount}
                         subtreeToggleSide={subtreeToggleSide}
@@ -21197,6 +21940,11 @@ export function SpatialApp({
         subtreeChildCount={
           panelNode ? (subtreeCollapse.collapseState.childCountByNodeId.get(panelNode.id) ?? 0) : 0
         }
+        subtreeDescendantCount={
+          panelNode
+            ? (subtreeCollapse.collapseState.descendantCountByNodeId.get(panelNode.id) ?? 0)
+            : 0
+        }
         subtreeCollapsed={panelNode ? subtreeCollapse.isNodeCollapsed(panelNode.id) : false}
         subtreeHiddenDescendantCount={
           panelNode
@@ -21251,7 +21999,7 @@ export function SpatialApp({
       {/* Bottom-left Minimalist Creation Dock (Shifts right when LeftGroupSidebar is open; fades out when mobile sheet is open) */}
       <div
         ref={dockWrapRef}
-        className={`hud hud--dock ${leftSidebarOpen && !isMobileViewport ? "is-left-shifted" : ""} ${isMobileViewport && rightPanelVisible ? "is-sheet-hidden" : ""}`.trim()}
+        className={`hud hud--dock ${leftSidebarOpen && !isMobileViewport ? "is-left-shifted" : ""} ${rightPanelVisible && !isMobileViewport ? "is-right-panel-open" : ""} ${isMobileViewport && rightPanelVisible ? "is-sheet-hidden" : ""}`.trim()}
         data-hud-dock
         inert={authGateVisible || (isMobileViewport && rightPanelVisible)}
         aria-hidden={authGateVisible || (isMobileViewport && rightPanelVisible) || undefined}
@@ -21338,7 +22086,7 @@ export function SpatialApp({
                 <rect x="10.75" y="10.25" width="3.5" height="3.5" rx="1" />
                 <path d="M5.25 8H8M8 8V4h2.75M8 8v4h2.75" />
               </svg>
-              <span>整理</span>
+              <span className="hud__organize-label">整理</span>
             </button>
           </>
         )}

@@ -69,6 +69,7 @@ export interface TimelineTaskCardProps {
   readonly onDeleteNode?: (nodeId: string) => void;
   readonly quickDeleteHidden?: boolean;
   readonly subtreeChildCount?: number;
+  readonly subtreeDescendantCount?: number;
   readonly subtreeCollapsed?: boolean;
   readonly subtreeHiddenDescendantCount?: number;
   readonly subtreeToggleSide?: SubtreeCollapseToggleSide;
@@ -130,6 +131,7 @@ export const TimelineTaskCard = memo(function TimelineTaskCard({
   onDeleteNode,
   quickDeleteHidden = false,
   subtreeChildCount = 0,
+  subtreeDescendantCount = 0,
   subtreeCollapsed = false,
   subtreeHiddenDescendantCount = 0,
   subtreeToggleSide = "right",
@@ -428,6 +430,7 @@ export const TimelineTaskCard = memo(function TimelineTaskCard({
         <SubtreeCollapseToggle
           nodeId={node.id}
           childCount={subtreeChildCount}
+          descendantCount={subtreeDescendantCount}
           collapsed={subtreeCollapsed}
           hiddenDescendantCount={subtreeHiddenDescendantCount}
           side={subtreeToggleSide}
@@ -848,8 +851,8 @@ export const TimelineTaskCard = memo(function TimelineTaskCard({
                     }}
                   >
                     {subtreeCollapsed
-                      ? `展开分支 · ${subtreeHiddenDescendantCount > 0 ? subtreeHiddenDescendantCount : subtreeChildCount}`
-                      : `收起分支 · ${subtreeChildCount}`}
+                      ? `展开分支 · ${subtreeDescendantCount > 0 ? subtreeDescendantCount : subtreeHiddenDescendantCount > 0 ? subtreeHiddenDescendantCount : subtreeChildCount}`
+                      : `收起分支 · ${subtreeDescendantCount > 0 ? subtreeDescendantCount : subtreeChildCount}`}
                   </button>
                 ) : null}
               </div>

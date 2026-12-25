@@ -6,17 +6,32 @@ import {
   type CanvasNode,
   createCanvasEdge,
   createNoteNode,
+  createSourceSelection,
   createWorkspace,
   estimateNodeSize,
   layoutRectsCollide,
   type ModelAdapter,
   type StreamChunk,
 } from "@adhd-brainstorm/shared";
-import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import {
+  act,
+  cleanup,
+  fireEvent,
+  render,
+  renderHook,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { App } from "./App.js";
 import { MemoryStorage } from "./adapters/memoryStorage.js";
 import { createDemoDataset } from "./data/demoDataset.js";
+import { useCloudAndModelRuntime } from "./hooks/useCloudAndModelRuntime.js";
+import {
+  loadCollapsedBranchesForWorkspace,
+  saveCollapsedBranchesForWorkspace,
+} from "./persistence/collapsedBranches.js";
 import {
   canvasEdgeToSyncInput,
   canvasNodeToSyncInput,
@@ -513,7 +528,7 @@ describe("ADHD-Brainstorm v1.1 Stage 2 End-to-End Integration Suite", () => {
           '[data-expanded-subtree-toggle="n-branch-a"]',
         );
         expect(btn).toBeTruthy();
-        expect(btn?.textContent).toContain("收起分支 · 2");
+        expect(btn?.textContent).toContain("收起分支 · 3");
         return btn as HTMLButtonElement;
       });
 
@@ -863,6 +878,7 @@ describe("ADHD-Brainstorm v1.1 Stage 2 End-to-End Integration Suite", () => {
       });
 
       // Turn 2: Simulate user panning far away (< 8s protection window) -> camera MUST NOT be hijacked!
+      const camBeforePan = parseWorldTransform(wsWorld);
       const wsLayer = document.querySelector<HTMLElement>(".workspace-layer") as HTMLElement;
       fireEvent.pointerDown(wsLayer, {
         button: 0,
@@ -883,11 +899,13 @@ describe("ADHD-Brainstorm v1.1 Stage 2 End-to-End Integration Suite", () => {
         pointerType: "mouse",
       });
 
-      // Allow RAF / transform sync then snapshot camera before Turn 2
-      await act(async () => {
-        await new Promise((r) => setTimeout(r, 30));
+      // Deterministically wait for world transform to reflect the pan delta before snapshot
+      const camBeforeTurn2 = await waitFor(() => {
+        const nextCam = parseWorldTransform(wsWorld);
+        expect(Math.abs(nextCam.x - camBeforePan.x)).toBeGreaterThan(2000);
+        expect(Math.abs(nextCam.y - camBeforePan.y)).toBeGreaterThan(2000);
+        return nextCam;
       });
-      const camBeforeTurn2 = parseWorldTransform(wsWorld);
 
       const turn2Chunks = [
         [
@@ -955,10 +973,23 @@ describe("ADHD-Brainstorm v1.1 Stage 2 End-to-End Integration Suite", () => {
           ".workspace-layer .world-container",
         ) as HTMLElement;
         const cam = parseWorldTransform(wsWorld);
-        // Camera must have auto-recovered away from -50,000 so nodes are visible inside viewport
-        expect(Math.abs(cam.x)).toBeLessThan(5000);
-        expect(Math.abs(cam.y)).toBeLessThan(5000);
+        // Camera must have auto-recovered away from -50,000 so visible nodes project inside [0..1440] x [0..900]
+        expect(Number.isFinite(cam.x)).toBe(true);
+        expect(Number.isFinite(cam.y)).toBe(true);
+        expect(Number.isFinite(cam.zoom)).toBe(true);
         expect(document.querySelector('[data-node-id="n-root"]')).toBeTruthy();
+        for (const n of nodes) {
+          const pos = readNodePosition(n.id);
+          const sz = estimateNodeSize(n, { expanded: false, isRoot: n.isRoot });
+          const leftPx = cam.x + pos.x * cam.zoom;
+          const topPx = cam.y + pos.y * cam.zoom;
+          const rightPx = cam.x + (pos.x + sz.width) * cam.zoom;
+          const bottomPx = cam.y + (pos.y + sz.height) * cam.zoom;
+          expect(leftPx).toBeGreaterThanOrEqual(0);
+          expect(topPx).toBeGreaterThanOrEqual(0);
+          expect(rightPx).toBeLessThanOrEqual(1440);
+          expect(bottomPx).toBeLessThanOrEqual(900);
+        }
       });
     }, 15_000);
 
@@ -1109,6 +1140,600 @@ describe("ADHD-Brainstorm v1.1 Stage 2 End-to-End Integration Suite", () => {
           document.querySelector<HTMLButtonElement>('[data-mobile-sheet-subtree-toggle="sm-right"]')
             ?.textContent,
         ).toContain("展开分支");
+      });
+    }, 15_000);
+  });
+
+  describe("6. Round 2 Hardening Regressions (P0-1, P0-2, P1-1, P1-2, P1-3, P1-6, P1-7, P1-9)", () => {
+    it("[P0-1] subtree collapse anchors clicked parent in its group, keeps outbox clean (skipOutbox), and supports symmetric ⌘Z undo + ⇧⌘Z / Ctrl+Y redo", async () => {
+      const wsId = "ws-r2-p0-1";
+      const storage = new MemoryStorage({ clientId: "r2-p0-1" });
+      const { nodes: treeNodes, edges: treeEdges } = buildNestedTreeFixture(wsId);
+      // Shift Group 1 far away from (0,0) and add a completely separate Group 2
+      const shiftedTreeNodes = treeNodes.map((n) => ({ ...n, x: n.x + 800, y: n.y + 600 }));
+      const group2Root = createNoteNode({
+        id: "g2-root",
+        workspaceId: wsId,
+        isRoot: true,
+        x: 2400,
+        y: 1800,
+        title: "独立第二组",
+        content: "不应被其他组折叠影响",
+        createdAt: 500,
+        updatedAt: 500,
+      });
+      await seedCustomTreeWorkspace(storage, wsId, [...shiftedTreeNodes, group2Root], treeEdges);
+      expect(await storage.countOutbox()).toBe(0);
+
+      render(<App initialWorkspaceId={wsId} storage={storage} fetchImpl={createOfflineFetch()} />);
+
+      await waitFor(() => {
+        expect(document.querySelector("[data-hud-dock]")?.hasAttribute("inert")).toBe(false);
+        expect(document.querySelector('[data-node-id="n-branch-a"]')).toBeTruthy();
+        expect(document.querySelector('[data-node-id="n-a1a"]')).toBeTruthy();
+        expect(document.querySelector('[data-node-id="n-branch-b"]')).toBeTruthy();
+      });
+
+      // Verify P2-3 unified descendant count on branchA expanded toggle (descendants: a1, a1a, a2 = 3)
+      const toggleBefore = document.querySelector<HTMLButtonElement>(
+        '[data-subtree-toggle="true"][data-subtree-node-id="n-branch-a"]',
+      ) as HTMLButtonElement;
+      expect(toggleBefore.getAttribute("aria-label")).toBe("收起 3 个子节点");
+
+      const branchABefore = readNodePosition("n-branch-a");
+      const rootBefore = readNodePosition("n-root");
+      const branchBBefore = readNodePosition("n-branch-b");
+
+      // Click collapse on n-branch-a
+      fireEvent.click(toggleBefore);
+
+      await waitFor(() => {
+        expect(document.querySelector('[data-node-id="n-a1"]')).toBeNull();
+        expect(document.querySelector('[data-node-id="n-a1a"]')).toBeNull();
+        expect(document.querySelector('[data-node-id="n-a2"]')).toBeNull();
+      });
+
+      // Clicked parent MUST remain strictly anchored in place (never jumping to (0,0)!)
+      const branchAAfterCollapse = readNodePosition("n-branch-a");
+      expect(branchAAfterCollapse.x).toBe(branchABefore.x);
+      expect(branchAAfterCollapse.y).toBe(branchABefore.y);
+      // Group 2 node stored in IDB MUST remain untouched at (2400, 1800)
+      const g2Stored = await storage.getEntity("nodes", "g2-root");
+      expect(g2Stored?.x).toBe(2400);
+      expect(g2Stored?.y).toBe(1800);
+      // Outbox MUST stay 0 (skipOutbox: true on local compaction!)
+      expect(await storage.countOutbox()).toBe(0);
+
+      const compactedRoot = readNodePosition("n-root");
+      const compactedBranchB = readNodePosition("n-branch-b");
+
+      // ⌘Z Undo restores expanded state AND exact pre-collapse coordinates, still with 0 outbox
+      fireEvent.keyDown(window, { key: "z", metaKey: true });
+      await waitFor(() => {
+        expect(document.querySelector('[data-node-id="n-a1"]')).toBeTruthy();
+        expect(document.querySelector('[data-node-id="n-a1a"]')).toBeTruthy();
+        expect(readNodePosition("n-root")).toEqual(rootBefore);
+        expect(readNodePosition("n-branch-b")).toEqual(branchBBefore);
+      });
+      expect(await storage.countOutbox()).toBe(0);
+
+      // ⇧⌘Z Redo symmetrically re-collapses AND restores compacted coordinates, still with 0 outbox
+      fireEvent.keyDown(window, { key: "z", metaKey: true, shiftKey: true });
+      await waitFor(() => {
+        expect(document.querySelector('[data-node-id="n-a1"]')).toBeNull();
+        expect(readNodePosition("n-root")).toEqual(compactedRoot);
+        expect(readNodePosition("n-branch-b")).toEqual(compactedBranchB);
+      });
+      expect(await storage.countOutbox()).toBe(0);
+
+      // Ctrl+Z undo + Ctrl+Y redo also work symmetrically
+      fireEvent.keyDown(window, { key: "z", ctrlKey: true });
+      await waitFor(() => {
+        expect(document.querySelector('[data-node-id="n-a1"]')).toBeTruthy();
+      });
+      fireEvent.keyDown(window, { key: "y", ctrlKey: true });
+      await waitFor(() => {
+        expect(document.querySelector('[data-node-id="n-a1"]')).toBeNull();
+      });
+      expect(await storage.countOutbox()).toBe(0);
+    }, 15_000);
+
+    it("[P0-2] mid-stream Brainstorm op_applied targeting a collapsed branch reveals ancestors via override graph without premature reflow", async () => {
+      const wsId = "ws-r2-p0-2";
+      const storage = new MemoryStorage({ clientId: "r2-p0-2" });
+      const { nodes, edges } = buildNestedTreeFixture(wsId);
+      await seedCustomTreeWorkspace(storage, wsId, nodes, edges);
+      saveCollapsedBranchesForWorkspace(wsId, ["n-branch-a"]);
+
+      let controller: BrainstormController | null = null;
+      render(
+        <App
+          initialWorkspaceId={wsId}
+          storage={storage}
+          fetchImpl={createOfflineFetch()}
+          onBrainstormControllerReady={(c) => {
+            controller = c;
+          }}
+        />,
+      );
+
+      await waitFor(() => {
+        expect(controller).not.toBeNull();
+        expect(document.querySelector('[data-node-id="n-branch-a"]')).toBeTruthy();
+        expect(document.querySelector('[data-node-id="n-a1"]')).toBeNull();
+      });
+
+      const branchBBefore = readNodePosition("n-branch-b");
+
+      let releaseStream!: () => void;
+      const streamGate = new Promise<void>((resolve) => {
+        releaseStream = resolve;
+      });
+      const pausedAdapter: ModelAdapter = {
+        kind: "openai_compat",
+        requiresDesktop: false,
+        async *stream(): AsyncIterable<StreamChunk> {
+          yield {
+            type: "delta",
+            text: `${BRAINSTORM_OPS_MARKER}\n{"op":"create_node","tempId":"new-a","kind":"note","parentId":"n-branch-a","title":"流式新子节点","content":"测试流式展开"}\n`,
+          };
+          await streamGate;
+          yield {
+            type: "delta",
+            text: `${BRAINSTORM_END_OPS_MARKER}\n${BRAINSTORM_CHAT_MARKER}\n已完成补充。`,
+          };
+          yield { type: "done", finishReason: "stop" };
+        },
+      };
+      (controller as unknown as { demoAdapter: ModelAdapter }).demoAdapter = pausedAdapter;
+
+      fireEvent.click(screen.getByRole("button", { name: "对话" }));
+      const panel = document.querySelector<HTMLElement>(
+        '[data-unified-panel="true"]',
+      ) as HTMLElement;
+      const chatInput = within(panel).getByLabelText(
+        "Brainstorm 对话输入框",
+      ) as HTMLTextAreaElement;
+      fireEvent.change(chatInput, { target: { value: "给节目定位加个子节点" } });
+      fireEvent.keyDown(chatInput, { key: "Enter" });
+
+      // Mid-stream: ancestor n-branch-a is revealed immediately, while unrelated branchB is NOT reflowed mid-stream
+      await waitFor(() => {
+        expect(loadCollapsedBranchesForWorkspace(wsId)).toEqual([]);
+        expect(document.querySelector('[data-node-id="n-a1"]')).toBeTruthy();
+      });
+      expect(readNodePosition("n-branch-b")).toEqual(branchBBefore);
+
+      releaseStream();
+      await waitFor(() => {
+        expect(controller?.isStreaming(wsId)).toBe(false);
+      });
+    }, 15_000);
+
+    it("[P1-1] resetting demo dataset clears viewport memory and RAF frames do not resurrect stale camera", async () => {
+      const storage = new MemoryStorage({ clientId: "r2-p1-1" });
+      const demo = createDemoDataset();
+      await seedDemoDatasetIntoStorage(storage, demo);
+
+      writeViewportMemory({
+        version: VIEWPORT_MEMORY_VERSION,
+        mode: "atlas",
+        activeWorkspaceId: null,
+        atlasCamera: { tx: 777, ty: 888, zoom: 1.25, updatedAt: Date.now() },
+        workspaceCameras: {},
+      });
+
+      render(<App storage={storage} fetchImpl={createOfflineFetch()} />);
+
+      await waitFor(() => {
+        expect(document.querySelector(".spatial-root")?.getAttribute("data-view-mode")).toBe(
+          "atlas",
+        );
+      });
+
+      // Open Settings -> 数据 tab -> 重置演示知识网络 -> 确认重置演示数据
+      await waitFor(() => {
+        expect(document.querySelector("[data-hud-sys]")?.hasAttribute("inert")).toBe(false);
+      });
+      fireEvent.click(screen.getByRole("button", { name: "设置" }));
+      const settingsDialog = await waitFor(() => {
+        const el = document.querySelector<HTMLElement>('[role="dialog"]');
+        expect(el).toBeTruthy();
+        return el as HTMLElement;
+      });
+      fireEvent.click(within(settingsDialog).getByRole("tab", { name: /数据/ }));
+      fireEvent.click(within(settingsDialog).getByRole("button", { name: /重置演示知识网络/ }));
+      fireEvent.click(
+        await within(settingsDialog).findByRole("button", { name: /确认重置演示数据/ }),
+      );
+
+      await waitFor(() => {
+        expect(readViewportMemory()).toBeNull();
+      });
+
+      // Advance several RAF frames and verify old camera (777, 888) is NEVER resurrected
+      await act(async () => {
+        for (let i = 0; i < 4; i += 1) {
+          await new Promise<void>((resolve) => {
+            window.requestAnimationFrame(() => resolve());
+          });
+        }
+      });
+      expect(readViewportMemory()).toBeNull();
+    }, 15_000);
+
+    it("[P1-2] default logout (clearLocalData: false), 401 session expiry, and server URL switch all trigger onSessionBoundaryReset", async () => {
+      const storage = new MemoryStorage({ clientId: "r2-p1-2" });
+      const onSessionBoundaryReset = vi.fn();
+      let authExpired = false;
+
+      const mockFetch = vi.fn(async (input: RequestInfo | URL) => {
+        const url = typeof input === "string" ? input : input.toString();
+        if (url.includes("/api/auth/status")) {
+          return new Response(
+            JSON.stringify({
+              initialized: true,
+              authenticated: !authExpired,
+              hasEnvPassword: false,
+              hasUsername: true,
+              username: "owner",
+              vaultSalt: "salt-1",
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        if (url.includes("/api/auth/logout")) {
+          return new Response(JSON.stringify({ ok: true }), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        if (url.includes("/api/sync/")) {
+          if (authExpired) {
+            return new Response(JSON.stringify({ error: "Unauthorized" }), {
+              status: 401,
+              headers: { "Content-Type": "application/json" },
+            });
+          }
+          return new Response(JSON.stringify({ cursor: 0, hasMore: false, ops: [], headSeq: 0 }), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        return new Response("{}", { status: 200, headers: { "Content-Type": "application/json" } });
+      }) as unknown as typeof fetch;
+
+      const { result } = renderHook(() =>
+        useCloudAndModelRuntime({
+          storage,
+          fetchImpl: mockFetch,
+          syncConfig: { apiBaseUrl: "https://sync-a.example.com" },
+          onRemoteDataApplied: async () => {},
+          onSessionBoundaryReset,
+          onStreamEvent: () => {},
+        }),
+      );
+
+      await waitFor(() => {
+        expect(result.current.authProbeSettled).toBe(true);
+        expect(result.current.authStatus.authenticated).toBe(true);
+      });
+
+      // 1. Default logout with clearLocalData: false
+      await act(async () => {
+        await result.current.handleLogout({ clearLocalData: false });
+      });
+      expect(onSessionBoundaryReset).toHaveBeenCalledTimes(1);
+
+      // 2. Switch server URL via setApiBaseUrl
+      act(() => {
+        result.current.setApiBaseUrl("https://sync-b.example.com");
+      });
+      expect(onSessionBoundaryReset).toHaveBeenCalledTimes(2);
+
+      // 3. Wait for sync engine on sync-b, then trigger 401 auth expiry
+      await waitFor(() => {
+        expect(result.current.authStatus.authenticated).toBe(true);
+      });
+      authExpired = true;
+      await act(async () => {
+        await result.current.handleSyncNow();
+      });
+      await waitFor(() => {
+        expect(onSessionBoundaryReset.mock.calls.length).toBeGreaterThanOrEqual(3);
+      });
+    }, 15_000);
+
+    it("[P1-3] cold start with empty IDB defers viewportMemory prune and fallback banner until initial cloud pull lands", async () => {
+      const cloudWsId = "ws-cloud-r2";
+      const storage = new MemoryStorage({ clientId: "r2-p1-3" });
+      writeViewportMemory({
+        version: VIEWPORT_MEMORY_VERSION,
+        mode: "workspace",
+        activeWorkspaceId: cloudWsId,
+        atlasCamera: null,
+        workspaceCameras: {
+          [cloudWsId]: { tx: 180, ty: 140, zoom: 1.0, updatedAt: Date.now() },
+        },
+      });
+
+      const cloudWs = createWorkspace({
+        id: cloudWsId,
+        title: "云端画布",
+        summary: "首轮拉取落地",
+        hub: true,
+        cardCount: 1,
+        x: 0,
+        y: 0,
+      });
+      const cloudNode = createNoteNode({
+        id: "cloud-node-1",
+        workspaceId: cloudWsId,
+        isRoot: true,
+        x: 0,
+        y: 0,
+        title: "云端根节点",
+        content: "",
+      });
+
+      let releasePull!: () => void;
+      const pullGate = new Promise<void>((resolve) => {
+        releasePull = resolve;
+      });
+      let pullRequested = false;
+
+      const cloudFetch = vi.fn(async (input: RequestInfo | URL) => {
+        const url = typeof input === "string" ? input : input.toString();
+        if (url.includes("/api/auth/status")) {
+          return new Response(
+            JSON.stringify({
+              initialized: true,
+              authenticated: true,
+              hasEnvPassword: false,
+              hasUsername: true,
+              username: "owner",
+              vaultSalt: null,
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        if (url.includes("/api/sync/pull")) {
+          pullRequested = true;
+          await pullGate;
+          return new Response(
+            JSON.stringify({
+              headSeq: 2,
+              nextCursor: 2,
+              hasMore: false,
+              changes: {
+                workspaces: [{ ...workspaceToSyncInput(cloudWs), seq: 1 }],
+                nodes: [{ ...canvasNodeToSyncInput(cloudNode), seq: 2 }],
+                edges: [],
+                workspace_links: [],
+                provider_profiles: [],
+                chat_messages: [],
+                user_settings: [],
+              },
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        if (url.includes("/api/sync/push")) {
+          return new Response(JSON.stringify({ accepted: [], conflicts: [], serverSeq: 2 }), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        return new Response("{}", { status: 200, headers: { "Content-Type": "application/json" } });
+      }) as unknown as typeof fetch;
+
+      render(<App storage={storage} fetchImpl={cloudFetch} />);
+
+      await waitFor(() => {
+        expect(pullRequested).toBe(true);
+      });
+
+      // Before initial cloud pull finishes: viewportMemory MUST NOT have pruned cloudWsId or shown "不存在" banner!
+      expect(readViewportMemory()?.workspaceCameras[cloudWsId]).toBeDefined();
+      expect(screen.queryByText("上次打开的画布已不存在")).toBeNull();
+
+      // Release initial cloud pull -> cloud workspace lands and renders cleanly!
+      releasePull();
+      await waitFor(() => {
+        expect(document.querySelector(".spatial-root")?.getAttribute("data-view-mode")).toBe(
+          "workspace",
+        );
+        expect(document.querySelector('[data-node-id="cloud-node-1"]')).toBeTruthy();
+      });
+      expect(screen.queryByText("上次打开的画布已不存在")).toBeNull();
+    }, 15_000);
+
+    it("[P1-6] cross-workspace search jump expands collapsed ancestors in the target workspace immediately", async () => {
+      const wsA = "ws-r2-src-a";
+      const wsB = "ws-r2-dst-b";
+      const storage = new MemoryStorage({ clientId: "r2-p1-6" });
+
+      const nodeA = createNoteNode({
+        id: "a-root",
+        workspaceId: wsA,
+        isRoot: true,
+        x: 0,
+        y: 0,
+        title: "来源画布节点",
+        content: "",
+      });
+      await seedCustomTreeWorkspace(storage, wsA, [nodeA], []);
+
+      const { nodes: bNodes, edges: bEdges } = buildNestedTreeFixture(wsB);
+      await seedCustomTreeWorkspace(storage, wsB, bNodes, bEdges);
+      saveCollapsedBranchesForWorkspace(wsB, ["n-branch-a"]);
+
+      render(<App initialWorkspaceId={wsA} storage={storage} fetchImpl={createOfflineFetch()} />);
+
+      await waitFor(() => {
+        expect(document.querySelector("[data-hud-dock]")?.hasAttribute("inert")).toBe(false);
+        expect(document.querySelector('[data-node-id="a-root"]')).toBeTruthy();
+      });
+
+      // Open search and jump to hidden descendant "高敏感职场人" (n-a1a) in wsB
+      fireEvent.keyDown(window, { key: "k", metaKey: true });
+      const searchInput = await waitFor(() => {
+        const el = screen.getByLabelText("搜索画布与卡片") as HTMLInputElement;
+        expect(el).toBeTruthy();
+        return el;
+      });
+      fireEvent.change(searchInput, { target: { value: "高敏感职场人" } });
+      const hitBtn = await waitFor(() => {
+        const btn = Array.from(
+          document.querySelectorAll<HTMLButtonElement>('[role="option"], .search__item'),
+        ).find((item) => item.textContent?.includes("高敏感职场人"));
+        expect(btn).toBeTruthy();
+        return btn as HTMLButtonElement;
+      });
+      fireEvent.click(hitBtn);
+
+      await waitFor(() => {
+        expect(loadCollapsedBranchesForWorkspace(wsB)).toEqual([]);
+        expect(document.querySelector('[data-node-id="n-a1a"]')).toBeTruthy();
+      });
+    }, 15_000);
+
+    it("[P1-7] anchor jump, opening card in right panel, and panel locate button all auto-reveal collapsed ancestors", async () => {
+      const wsId = "ws-r2-p1-7";
+      const storage = new MemoryStorage({ clientId: "r2-p1-7" });
+      const { nodes, edges } = buildNestedTreeFixture(wsId);
+      // Add a valid parent-child sourceSelection anchor from n-branch-a to its child n-a1
+      const branchAIdx = nodes.findIndex((n) => n.id === "n-branch-a");
+      const branchANode = nodes[branchAIdx];
+      if (branchANode && branchANode.kind === "note") {
+        nodes[branchAIdx] = {
+          ...branchANode,
+          content: "核心受众是目标听众群体",
+        };
+      }
+      const a1Idx = nodes.findIndex((n) => n.id === "n-a1");
+      const a1Node = nodes[a1Idx];
+      if (a1Node) {
+        nodes[a1Idx] = {
+          ...a1Node,
+          sourceSelection: createSourceSelection({
+            sourceNodeId: "n-branch-a",
+            quote: "目标听众",
+            startOffset: 5,
+            endOffset: 9,
+            anchorIndex: 1,
+          }),
+        };
+      }
+      await seedCustomTreeWorkspace(storage, wsId, nodes, edges);
+      saveCollapsedBranchesForWorkspace(wsId, ["n-branch-a"]);
+
+      render(<App initialWorkspaceId={wsId} storage={storage} fetchImpl={createOfflineFetch()} />);
+
+      await waitFor(() => {
+        expect(document.querySelector("[data-hud-dock]")?.hasAttribute("inert")).toBe(false);
+        expect(document.querySelector('[data-node-id="n-branch-a"]')).toBeTruthy();
+        expect(document.querySelector('[data-node-id="n-a1"]')).toBeNull();
+      });
+
+      // 1. Open n-branch-a in right panel and click the anchor badge -> triggers handleJumpToNode("n-a1") -> reveals n-branch-a & n-a1
+      openCardInSidebar(getCardEl("n-branch-a"));
+      const anchorBtn = await waitFor(() => {
+        const el = document.querySelector<HTMLElement>('.card__anchor[data-anchor-to="n-a1"]');
+        expect(el).toBeTruthy();
+        return el as HTMLElement;
+      });
+      fireEvent.click(anchorBtn);
+
+      await waitFor(() => {
+        expect(document.querySelector('[data-node-id="n-a1"]')).toBeTruthy();
+        expect(loadCollapsedBranchesForWorkspace(wsId)).toEqual([]);
+      });
+
+      // 2. Collapse n-a1 (hiding n-a1a), then open n-a1a via LeftGroupSidebar (calls openRightPanelForNode when panel is in card mode) -> auto-reveals n-a1!
+      const toggleA1 = document.querySelector<HTMLButtonElement>(
+        '[data-subtree-toggle="true"][data-subtree-node-id="n-a1"]',
+      ) as HTMLButtonElement;
+      fireEvent.click(toggleA1);
+      await waitFor(() => {
+        expect(document.querySelector('[data-node-id="n-a1a"]')).toBeNull();
+      });
+
+      fireEvent.click(screen.getByRole("button", { name: "侧边栏" }));
+      const sidebarItem = await waitFor(() => {
+        const btn = Array.from(document.querySelectorAll<HTMLButtonElement>("aside button")).find(
+          (b) => b.textContent?.includes("高敏感职场人"),
+        );
+        expect(btn).toBeTruthy();
+        return btn as HTMLButtonElement;
+      });
+      fireEvent.click(sidebarItem);
+
+      await waitFor(() => {
+        expect(document.querySelector('[data-node-id="n-a1a"]')).toBeTruthy();
+        expect(
+          document.querySelector('[data-unified-panel="true"]')?.getAttribute("data-panel-node-id"),
+        ).toBe("n-a1a");
+      });
+
+      // 3. Click panel Locate button (handleLocatePanelCard) keeps target revealed & centered
+      const locateBtn = document.querySelector<HTMLButtonElement>(
+        '[data-unified-panel="true"] button[aria-label="定位原卡片"]',
+      );
+      expect(locateBtn).toBeTruthy();
+      fireEvent.click(locateBtn as HTMLButtonElement);
+      expect(document.querySelector('[data-node-id="n-a1a"]')).toBeTruthy();
+    }, 15_000);
+
+    it("[P1-9] moving a collapsed parent translates hidden descendants by (dx, dy) and deleting a collapsed parent cleans up collapsedBranches", async () => {
+      const wsId = "ws-r2-p1-9";
+      const storage = new MemoryStorage({ clientId: "r2-p1-9" });
+      const { nodes, edges } = buildNestedTreeFixture(wsId);
+      await seedCustomTreeWorkspace(storage, wsId, nodes, edges);
+      saveCollapsedBranchesForWorkspace(wsId, ["n-branch-a"]);
+
+      render(<App initialWorkspaceId={wsId} storage={storage} fetchImpl={createOfflineFetch()} />);
+
+      await waitFor(() => {
+        expect(document.querySelector("[data-hud-dock]")?.hasAttribute("inert")).toBe(false);
+        expect(document.querySelector('[data-node-id="n-branch-a"]')).toBeTruthy();
+        expect(document.querySelector('[data-node-id="n-a1"]')).toBeNull();
+      });
+
+      const parentBefore = await storage.getEntity("nodes", "n-branch-a");
+      const childBefore = await storage.getEntity("nodes", "n-a1");
+      const grandBefore = await storage.getEntity("nodes", "n-a1a");
+      expect(parentBefore).toBeTruthy();
+      expect(childBefore).toBeTruthy();
+      expect(grandBefore).toBeTruthy();
+
+      // Select collapsed parent via mouse pointerDown + pointerUp on workspace layer so cardDragRef clears,
+      // then Shift+Arrow nudge (+40, +40) -> hidden descendants MUST translate in lockstep!
+      const wsLayer = document.querySelector<HTMLElement>(".workspace-layer") as HTMLElement;
+      const parentEl = getCardEl("n-branch-a");
+      fireEvent.pointerDown(parentEl, { button: 0, pointerId: 1, clientX: 280, clientY: -120 });
+      fireEvent.pointerUp(wsLayer, { button: 0, pointerId: 1, clientX: 280, clientY: -120 });
+      fireEvent.keyDown(window, { key: "ArrowRight", shiftKey: true });
+      fireEvent.keyDown(window, { key: "ArrowDown", shiftKey: true });
+
+      await waitFor(async () => {
+        const parentAfter = await storage.getEntity("nodes", "n-branch-a");
+        const childAfter = await storage.getEntity("nodes", "n-a1");
+        const grandAfter = await storage.getEntity("nodes", "n-a1a");
+        expect(parentAfter?.x).toBe((parentBefore?.x ?? 0) + 40);
+        expect(parentAfter?.y).toBe((parentBefore?.y ?? 0) + 40);
+        expect(childAfter?.x).toBe((childBefore?.x ?? 0) + 40);
+        expect(childAfter?.y).toBe((childBefore?.y ?? 0) + 40);
+        expect(grandAfter?.x).toBe((grandBefore?.x ?? 0) + 40);
+        expect(grandAfter?.y).toBe((grandBefore?.y ?? 0) + 40);
+      });
+
+      // Deleting collapsed parent immediately clears its ID from collapsedBranches
+      expect(loadCollapsedBranchesForWorkspace(wsId)).toContain("n-branch-a");
+      fireEvent.keyDown(window, { key: "Delete" });
+      await waitFor(() => {
+        expect(document.querySelector('[data-node-id="n-branch-a"]')).toBeNull();
+        expect(loadCollapsedBranchesForWorkspace(wsId)).not.toContain("n-branch-a");
       });
     }, 15_000);
   });

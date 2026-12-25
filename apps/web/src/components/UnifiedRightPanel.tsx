@@ -252,6 +252,7 @@ export interface UnifiedRightPanelProps {
   readonly onMobileSheetSnapChange?: (snap: MobileSheetSnap) => void;
   readonly onStartConnect?: (nodeId: string) => void;
   readonly subtreeChildCount?: number;
+  readonly subtreeDescendantCount?: number;
   readonly subtreeCollapsed?: boolean;
   readonly subtreeHiddenDescendantCount?: number;
   readonly onToggleSubtree?: (nodeId: string) => void;
@@ -513,6 +514,7 @@ export const UnifiedRightPanel = memo(function UnifiedRightPanel({
   onMobileSheetSnapChange,
   onStartConnect,
   subtreeChildCount = 0,
+  subtreeDescendantCount = 0,
   subtreeCollapsed = false,
   subtreeHiddenDescendantCount = 0,
   onToggleSubtree,
@@ -2902,8 +2904,8 @@ export const UnifiedRightPanel = memo(function UnifiedRightPanel({
                   </span>
                   <span className="unified-panel__mobile-subtree-count">
                     {subtreeCollapsed
-                      ? `${subtreeHiddenDescendantCount > 0 ? subtreeHiddenDescendantCount : subtreeChildCount} 个节点`
-                      : `${subtreeChildCount} 个节点`}
+                      ? `${subtreeDescendantCount > 0 ? subtreeDescendantCount : subtreeHiddenDescendantCount > 0 ? subtreeHiddenDescendantCount : subtreeChildCount} 个节点`
+                      : `${subtreeDescendantCount > 0 ? subtreeDescendantCount : subtreeChildCount} 个节点`}
                   </span>
                 </button>
               ) : null}
@@ -4253,8 +4255,8 @@ export const UnifiedRightPanel = memo(function UnifiedRightPanel({
                       <span>{subtreeCollapsed ? "展开分支" : "收起分支"}</span>
                       <span className="mobile-action-sheet__badge">
                         {subtreeCollapsed
-                          ? `${subtreeHiddenDescendantCount > 0 ? subtreeHiddenDescendantCount : subtreeChildCount} 个`
-                          : `${subtreeChildCount} 个`}
+                          ? `${subtreeDescendantCount > 0 ? subtreeDescendantCount : subtreeHiddenDescendantCount > 0 ? subtreeHiddenDescendantCount : subtreeChildCount} 个`
+                          : `${subtreeDescendantCount > 0 ? subtreeDescendantCount : subtreeChildCount} 个`}
                       </span>
                     </button>
                   ) : null}

@@ -5,6 +5,7 @@ export type SubtreeCollapseToggleSide = "left" | "right";
 export interface SubtreeCollapseToggleProps {
   readonly nodeId: string;
   readonly childCount: number;
+  readonly descendantCount?: number;
   readonly collapsed: boolean;
   readonly hiddenDescendantCount: number;
   readonly side?: SubtreeCollapseToggleSide;
@@ -28,6 +29,7 @@ export interface SubtreeCollapseToggleProps {
 export const SubtreeCollapseToggle = memo(function SubtreeCollapseToggle({
   nodeId,
   childCount,
+  descendantCount,
   collapsed,
   hiddenDescendantCount,
   side = "right",
@@ -39,9 +41,16 @@ export const SubtreeCollapseToggle = memo(function SubtreeCollapseToggle({
     return null;
   }
 
-  const badgeCount = hiddenDescendantCount > 0 ? hiddenDescendantCount : childCount;
-  const ariaLabel = collapsed ? `展开 ${badgeCount} 个隐藏子节点` : `收起 ${childCount} 个子节点`;
-  const displayLabel = collapsed ? `+${badgeCount}` : "−";
+  const totalDescendantCount =
+    descendantCount !== undefined && descendantCount > 0
+      ? descendantCount
+      : hiddenDescendantCount > 0
+        ? hiddenDescendantCount
+        : childCount;
+  const ariaLabel = collapsed
+    ? `展开 ${totalDescendantCount} 个隐藏子节点`
+    : `收起 ${totalDescendantCount} 个子节点`;
+  const displayLabel = collapsed ? `+${totalDescendantCount}` : "−";
 
   const classes = [
     "subtree-toggle",
