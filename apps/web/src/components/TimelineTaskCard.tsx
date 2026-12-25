@@ -2,6 +2,7 @@ import {
   composeMarkdownDoc,
   estimateNodeSize,
   parseMarkdownDoc,
+  sanitizeNodeSourceCitations,
   type TimelineTaskNode,
 } from "@adhd-brainstorm/shared";
 import {
@@ -19,6 +20,7 @@ import { isNonDraggableControlTarget } from "../canvas/interactionStateMachine.j
 import type { NodeTreeTier } from "../canvas/nodeExpandStateMachine.js";
 import { CardQuickDeleteButton } from "./CardQuickDeleteButton.js";
 import type { CardClickMeta } from "./NoteCard.js";
+import { SourceCitationList } from "./SourceCitationList.js";
 import { SubtreeCollapseToggle, type SubtreeCollapseToggleSide } from "./SubtreeCollapseToggle.js";
 import {
   UnifiedMarkdownEditor,
@@ -43,6 +45,7 @@ export interface TimelineTaskCardProps {
   readonly flashing?: boolean;
   readonly pulsing?: boolean;
   readonly growing?: boolean;
+  readonly spatialGliding?: boolean;
   readonly previewOutline?: boolean;
   readonly dragging: boolean;
   readonly onSelect: (nodeId: string) => void;
@@ -66,6 +69,7 @@ export interface TimelineTaskCardProps {
   readonly onDeleteTask?: (nodeId: string, taskId: string) => void;
   readonly onOpenReading?: (nodeId: string) => void;
   readonly onOpenInSidebar?: (nodeId: string) => void;
+  readonly onOpenExternalUrl?: (url: string) => void;
   readonly onDeleteNode?: (nodeId: string) => void;
   readonly quickDeleteHidden?: boolean;
   readonly subtreeChildCount?: number;
@@ -111,6 +115,7 @@ export const TimelineTaskCard = memo(function TimelineTaskCard({
   flashing = false,
   pulsing = false,
   growing = false,
+  spatialGliding = false,
   previewOutline = false,
   dragging,
   onSelect,
@@ -128,6 +133,7 @@ export const TimelineTaskCard = memo(function TimelineTaskCard({
   onDeleteTask,
   onOpenReading,
   onOpenInSidebar,
+  onOpenExternalUrl,
   onDeleteNode,
   quickDeleteHidden = false,
   subtreeChildCount = 0,
@@ -332,6 +338,10 @@ export const TimelineTaskCard = memo(function TimelineTaskCard({
     }
   };
 
+  const verifiedSources = useMemo(
+    () => sanitizeNodeSourceCitations(node.aiMeta?.sources ?? []),
+    [node.aiMeta?.sources],
+  );
   const isItemsTruncated = !editing && node.timeline.items.length > 8;
   const displayedItems = isItemsTruncated ? node.timeline.items.slice(0, 8) : node.timeline.items;
   const displayTitle = node.title || "未命名时间线";
@@ -362,6 +372,7 @@ export const TimelineTaskCard = memo(function TimelineTaskCard({
         flashing ? "is-flashing" : "",
         pulsing ? "is-pulsing" : "",
         growing ? "is-growing" : "",
+        spatialGliding ? "is-spatial-gliding" : "",
         previewOutline ? "is-preview-target" : "",
         dragging ? "is-dragging" : "",
         menuOpen ? "has-menu-open" : "",
@@ -456,7 +467,17 @@ export const TimelineTaskCard = memo(function TimelineTaskCard({
             <span className="card__kind-badge" data-node-kind-badge="true">
               {compactBadgeLabel}
             </span>
-            {hasDetailContent ? (
+            {verifiedSources.length > 0 ? (
+              <span
+                className="card__source-arrow"
+                data-node-source-arrow="true"
+                role="img"
+                title={`含 ${verifiedSources.length} 篇参考来源`}
+                aria-label="附参考来源"
+              >
+                ↗
+              </span>
+            ) : hasDetailContent ? (
               <span
                 className="card__detail-dot"
                 data-node-has-detail-dot="true"
@@ -832,6 +853,15 @@ export const TimelineTaskCard = memo(function TimelineTaskCard({
                 添加
               </button>
             </form>
+          ) : null}
+          {!editing && verifiedSources.length > 0 ? (
+            <SourceCitationList
+              sources={verifiedSources}
+              variant="compact"
+              className="card__expanded-sources"
+              onOpenUrl={onOpenExternalUrl ? (url) => onOpenExternalUrl(url) : undefined}
+              onViewAll={openSidebarHandler ? () => openSidebarHandler(node.id) : undefined}
+            />
           ) : null}
           {!editing && (openSidebarHandler || (subtreeChildCount > 0 && onToggleSubtree)) ? (
             <div

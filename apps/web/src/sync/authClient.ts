@@ -28,9 +28,15 @@ export interface ReencryptedSecretPayload {
   readonly encryptedSecret: string;
 }
 
+export interface ReencryptedUserSettingsPayload {
+  readonly id: string;
+  readonly settingsJson: string;
+}
+
 export interface ChangePasswordAuthOptions {
   readonly newVaultSalt?: string;
   readonly reencryptedSecrets?: readonly ReencryptedSecretPayload[];
+  readonly reencryptedSettings?: readonly ReencryptedUserSettingsPayload[];
 }
 
 export type ApiBaseUrlValidationResult =
@@ -589,6 +595,9 @@ export function changeOwnerPassword(
   }
   if (options?.reencryptedSecrets !== undefined) {
     payload.reencryptedSecrets = options.reencryptedSecrets;
+  }
+  if (options?.reencryptedSettings !== undefined && options.reencryptedSettings.length > 0) {
+    payload.reencryptedSettings = options.reencryptedSettings;
   }
   return postAuthJson("/api/auth/change-password", payload, apiBaseUrl, fetchImpl, {
     includeDesktopClientOnCrossOrigin: true,

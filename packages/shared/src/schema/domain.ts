@@ -1461,7 +1461,11 @@ export function isSyncedResearchSettings(value: unknown): value is SyncedResearc
       return false;
     }
     for (const [providerKey, envelope] of entries) {
-      if (!isSafeVaultProviderKey(providerKey) || !isEncryptedSecretEnvelope(envelope)) {
+      if (
+        !isSafeVaultProviderKey(providerKey) ||
+        !isEncryptedSecretEnvelope(envelope) ||
+        envelope.v !== 2
+      ) {
         return false;
       }
     }
@@ -1489,7 +1493,11 @@ export function normalizeSyncedResearchSettings(value: unknown): SyncedResearchS
       if (count >= MAX_RESEARCH_VAULT_ENTRIES) {
         break;
       }
-      if (!isSafeVaultProviderKey(providerKey) || !isEncryptedSecretEnvelope(envelope)) {
+      if (
+        !isSafeVaultProviderKey(providerKey) ||
+        !isEncryptedSecretEnvelope(envelope) ||
+        envelope.v !== 2
+      ) {
         continue;
       }
       cleanVault[providerKey] = {

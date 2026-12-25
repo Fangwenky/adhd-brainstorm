@@ -8433,4 +8433,181 @@ describe("BrainstormController — v1.2-M2a native Tool Calling, Explore mode, r
     // (leaving zero graph mutations -> undoEntry is null)!
     expect(res.undoEntry).toBeNull();
   });
+
+  it("[v1.2-M2b R2 P1-6 & P2-4] rejects enqueueSteeringMessage during waiting_user_answer/Demo/idle and resolves update_node tool_node_preview alias to real UUID", async () => {
+    const storage = new MemoryStorage();
+    const wsId = "ws-r2-p16-p24";
+    const existingNode = createNoteNode({
+      id: "real-uuid-node-1",
+      workspaceId: wsId,
+      title: "初始目标卡片",
+      content: "旧内容",
+      isRoot: true,
+      x: 0,
+      y: 0,
+    });
+    const workspaces = new Map<string, WorkspaceGraphData>([
+      [wsId, { nodes: [existingNode], edges: [] }],
+    ]);
+
+    const previewEvents: Array<{ toolName: string; nodeId?: string; cleared?: boolean }> = [];
+    let round = 0;
+    const adapter: ModelAdapter = {
+      kind: "openai_compat",
+      requiresDesktop: false,
+      async *stream(req: StreamRequest): AsyncIterable<StreamChunk> {
+        round += 1;
+        yield { type: "start", model: req.model, startedAt: Date.now() };
+        if (round === 1) {
+          const askArgs = {
+            questions: [
+              {
+                id: "q1",
+                question: "选择方向",
+                options: [{ label: "架构", value: "arch", recommended: true }],
+              },
+            ],
+          };
+          yield {
+            type: "tool_call_done",
+            index: 0,
+            call: {
+              id: "call_ask_1",
+              name: "ask_user",
+              argumentsJson: JSON.stringify(askArgs),
+              arguments: askArgs,
+            },
+          };
+          yield { type: "done", finishReason: "tool_calls" };
+          return;
+        }
+        if (round === 2) {
+          // Stream update_node using alias "N1" instead of raw UUID!
+          yield { type: "tool_call_start", index: 0, id: "call_upd_1", name: "update_node" };
+          yield {
+            type: "tool_call_delta",
+            index: 0,
+            id: "call_upd_1",
+            argumentsDelta: '{"nodeId":"N1","title":"更新后标题"',
+          };
+          yield {
+            type: "tool_call_delta",
+            index: 0,
+            id: "call_upd_1",
+            argumentsDelta: ',"content":"新正文"}',
+          };
+          yield {
+            type: "tool_call_done",
+            index: 0,
+            call: {
+              id: "call_upd_1",
+              name: "update_node",
+              argumentsJson: '{"nodeId":"N1","title":"更新后标题","content":"新正文"}',
+              arguments: { nodeId: "N1", title: "更新后标题", content: "新正文" },
+            },
+          };
+          yield { type: "done", finishReason: "tool_calls" };
+          return;
+        }
+        yield { type: "delta", text: "更新完成。" };
+        yield { type: "done", finishReason: "stop" };
+      },
+    };
+
+    const controller = new BrainstormController({
+      storage,
+      adapters: new Map([["openai_compat", adapter]]),
+      getWorkspaceGraph: (id) => workspaces.get(id),
+      applyWorkspaceGraph: (id, next) => {
+        workspaces.set(id, { nodes: [...next.nodes], edges: [...next.edges] });
+      },
+    });
+    controller.subscribe((ev) => {
+      if (ev.type === "tool_node_preview") {
+        previewEvents.push({
+          toolName: ev.toolName,
+          ...(ev.nodeId !== undefined ? { nodeId: ev.nodeId } : {}),
+          ...(ev.cleared !== undefined ? { cleared: ev.cleared } : {}),
+        });
+      }
+    });
+
+    // Idle state: enqueueSteeringMessage MUST return null
+    expect(controller.enqueueSteeringMessage(wsId, "空闲期纠偏")).toBeNull();
+
+    let clarifyTurnId = "";
+    const clarifyPromise = new Promise<void>((resolve) => {
+      const unsub = controller.subscribe((ev) => {
+        if (ev.type === "clarify_requested") {
+          clarifyTurnId = ev.turnId;
+          unsub();
+          resolve();
+        }
+      });
+    });
+
+    const handle = controller.startTurn({
+      workspaceId: wsId,
+      mode: "explore",
+      userMessage: "请更新目标卡片",
+      profile: makeProfile(),
+    });
+
+    await clarifyPromise;
+    // During waiting_user_answer phase: enqueueSteeringMessage MUST return null!
+    expect(controller.enqueueSteeringMessage(wsId, "澄清挂起期纠偏")).toBeNull();
+
+    expect(
+      controller.submitExploreClarification(
+        wsId,
+        { skipped: true, answers: [], submittedAt: Date.now() },
+        clarifyTurnId,
+      ),
+    ).toBe(true);
+
+    const doneRes = await handle.done;
+    expect(doneRes.status).toBe("completed");
+    // Terminal state: enqueueSteeringMessage MUST return null
+    expect(controller.enqueueSteeringMessage(wsId, "完成后纠偏")).toBeNull();
+
+    // P2-4: tool_node_preview for update_node MUST emit resolved real UUID ("real-uuid-node-1"), NOT alias "N1"!
+    const updatePreviews = previewEvents.filter((e) => e.toolName === "update_node" && !e.cleared);
+    expect(updatePreviews.length).toBeGreaterThan(0);
+    expect(updatePreviews.every((e) => e.nodeId === "real-uuid-node-1")).toBe(true);
+
+    // P1-6: Demo mode turns MUST also reject enqueueSteeringMessage!
+    const demoWs = "ws-r2-p16-demo";
+    workspaces.set(demoWs, { nodes: [], edges: [] });
+    let demoSteerResult: unknown = "unset";
+    const demoCtrl = new BrainstormController({
+      storage,
+      getWorkspaceGraph: (id) => workspaces.get(id),
+      applyWorkspaceGraph: (id, next) => {
+        workspaces.set(id, { nodes: [...next.nodes], edges: [...next.edges] });
+      },
+    });
+    const demoClarifyReady = new Promise<string>((resolve) => {
+      const unsub = demoCtrl.subscribe((ev) => {
+        if (ev.type === "clarify_requested") {
+          unsub();
+          resolve(ev.turnId);
+        }
+      });
+    });
+    const demoHandle = demoCtrl.startTurn({
+      workspaceId: demoWs,
+      mode: "explore",
+      userMessage: "Demo 模式测试纠偏拦截",
+      profile: null,
+    });
+    const demoTurnId = await demoClarifyReady;
+    demoCtrl.submitExploreClarification(
+      demoWs,
+      { skipped: true, answers: [], submittedAt: Date.now() },
+      demoTurnId,
+    );
+    demoSteerResult = demoCtrl.enqueueSteeringMessage(demoWs, "Demo 不应支持热纠偏");
+    await demoHandle.done;
+    expect(demoSteerResult).toBeNull();
+  });
 });

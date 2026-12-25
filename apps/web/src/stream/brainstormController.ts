@@ -488,6 +488,7 @@ interface ActiveTurnState {
   readonly protectedIds: Set<string>;
   exploreState: ExploreMachineState;
   ndjsonMode: boolean;
+  isDemo: boolean;
   criticSkipped: boolean;
   criticAbortController: AbortController | null;
   discarded: boolean;
@@ -1407,7 +1408,18 @@ export class BrainstormController {
     options?: { readonly immediate?: boolean },
   ): UserSteeringMessage | null {
     const active = this.activeTurns.get(workspaceId);
-    if (!active || active.discarded || active.controller.signal.aborted || active.ndjsonMode) {
+    if (
+      !active ||
+      active.discarded ||
+      active.controller.signal.aborted ||
+      active.ndjsonMode ||
+      active.isDemo ||
+      this.pendingClarifications.has(workspaceId)
+    ) {
+      return null;
+    }
+    const phase = active.exploreState.phase;
+    if (phase === "idle" || phase === "waiting_user_answer" || isExploreTerminalPhase(phase)) {
       return null;
     }
     const trimmed = text.trim();
@@ -1420,11 +1432,16 @@ export class BrainstormController {
       createdAt: this.now(),
       ...(options?.immediate ? { immediate: true } : {}),
     };
-    active.exploreState = transitionExploreMachine(
+    const prevQueueLen = active.exploreState.pendingSteeringQueue.length;
+    const nextExploreState = transitionExploreMachine(
       active.exploreState,
       { type: "steering_enqueued", message },
       this.exploreFuseConfig,
     );
+    if (nextExploreState.pendingSteeringQueue.length <= prevQueueLen) {
+      return null;
+    }
+    active.exploreState = nextExploreState;
     return message;
   }
 
@@ -1700,6 +1717,7 @@ export class BrainstormController {
       protectedIds: new Set<string>([userMessageId, assistantMessageId]),
       exploreState: createExploreMachineState(mode),
       ndjsonMode: false,
+      isDemo: !(input.profile && input.profile.deletedAt === null),
       criticSkipped: false,
       criticAbortController: null,
       discarded: false,
@@ -2036,6 +2054,7 @@ export class BrainstormController {
       );
 
       const { adapter, profile, model, isDemo } = await this.resolveAdapterAndProfile(input);
+      active.isDemo = isDemo;
 
       // P2-8: Short-circuit immediately if already aborted/discarded before loading history or streaming.
       if (controller.signal.aborted || active.discarded) {
@@ -4375,9 +4394,31 @@ export class BrainstormController {
                             ? extractPartialStringField(slot.argsBuffer, "parentId")
                             : undefined;
                         const trimmedTitle = partialTitle?.trim() ?? "";
+                        const rawPartialNodeId =
+                          slot.name === "update_node"
+                            ? (extractPartialStringField(slot.argsBuffer, "nodeId") ?? undefined)
+                            : undefined;
+                        let resolvedPartialNodeId: string | undefined;
+                        if (rawPartialNodeId !== undefined) {
+                          const activeNodeById = new Map(
+                            currentState.nodes
+                              .filter((n) => n.deletedAt === null)
+                              .map((n) => [n.id, n] as const),
+                          );
+                          resolvedPartialNodeId =
+                            resolveActiveNodeReference(
+                              rawPartialNodeId,
+                              turnAliasToRealId,
+                              executor.getTempIdMap(),
+                              activeNodeById,
+                            ) ?? undefined;
+                        }
                         if (
-                          trimmedTitle.length > 0 &&
-                          (trimmedTitle !== slot.lastTitle || partialParentId !== slot.lastParentId)
+                          (trimmedTitle.length > 0 ||
+                            (slot.name === "update_node" && resolvedPartialNodeId !== undefined)) &&
+                          (trimmedTitle !== slot.lastTitle ||
+                            partialParentId !== slot.lastParentId ||
+                            resolvedPartialNodeId !== slot.lastNodeId)
                         ) {
                           slot.lastTitle = trimmedTitle;
                           slot.lastParentId = partialParentId;
@@ -4385,12 +4426,8 @@ export class BrainstormController {
                             slot.name === "create_node"
                               ? (extractPartialStringField(slot.argsBuffer, "tempId") ?? undefined)
                               : undefined;
-                          const partialNodeId =
-                            slot.name === "update_node"
-                              ? (extractPartialStringField(slot.argsBuffer, "nodeId") ?? undefined)
-                              : undefined;
                           slot.lastTempId = partialTempId;
-                          slot.lastNodeId = partialNodeId;
+                          slot.lastNodeId = resolvedPartialNodeId;
                           slot.emittedPreview = true;
                           emitIfNotDiscarded({
                             type: "tool_node_preview",
@@ -4403,7 +4440,9 @@ export class BrainstormController {
                               ? { parentId: partialParentId }
                               : {}),
                             ...(partialTempId !== undefined ? { tempId: partialTempId } : {}),
-                            ...(partialNodeId !== undefined ? { nodeId: partialNodeId } : {}),
+                            ...(resolvedPartialNodeId !== undefined
+                              ? { nodeId: resolvedPartialNodeId }
+                              : {}),
                           });
                         }
                         const reachedHeavyBodyField =

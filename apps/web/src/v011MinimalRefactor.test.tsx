@@ -563,12 +563,12 @@ describe("v0.1.1 Minimalist Interaction Refactor (Spec §7 Acceptance Suite)", (
     );
     expect(tlMenuItems).toEqual(["删除"]);
 
-    // Unified Settings modal exposes all 5 tabs: 模型, 同步与安全, 画布, 外观, 数据
+    // Unified Settings modal exposes all 6 tabs: 模型, 联网研究, 同步与安全, 画布, 外观, 数据
     fireEvent.click(screen.getByRole("button", { name: "设置" }));
     const settingsTabs = Array.from(
       document.querySelectorAll('[role="dialog"][aria-label="设置"] [role="tab"]'),
     ).map((el) => el.textContent?.trim());
-    expect(settingsTabs).toEqual(["模型", "同步与安全", "画布", "外观", "数据"]);
+    expect(settingsTabs).toEqual(["模型", "联网研究", "同步与安全", "画布", "外观", "数据"]);
   });
 });
 

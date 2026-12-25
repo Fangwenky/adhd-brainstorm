@@ -1,3 +1,8 @@
+import {
+  type EncryptedSecretEnvelope,
+  parseSyncedUserSettingsJson,
+  type SyncedUserSettings,
+} from "@adhd-brainstorm/shared";
 import type { StorageAdapter, VaultKeyRecord } from "../adapters/storage.js";
 import {
   decryptSecret,
@@ -28,6 +33,19 @@ export interface UpgradedSecretEntry {
 export interface ReencryptedSecretEntry {
   readonly profileId: string;
   readonly encryptedSecret: string;
+}
+
+export interface EncryptedUserSettingsLike {
+  readonly id: string;
+  readonly settingsJson?: string | null;
+  readonly settings_json?: string | null;
+  readonly deletedAt?: number | null;
+  readonly deleted_at?: number | null;
+}
+
+export interface ReencryptedUserSettingsEntry {
+  readonly id: string;
+  readonly settingsJson: string;
 }
 
 function getProfileEncryptedSecret(profile: EncryptedProfileLike): string | null {
@@ -265,9 +283,30 @@ export async function migrateLegacyVaultSecretsWithPassphrase(options: {
   return { migrated, failedProfileIds };
 }
 
+function getUserSettingsJson(record: EncryptedUserSettingsLike): string | null {
+  if ("settingsJson" in record && typeof record.settingsJson === "string") {
+    return record.settingsJson;
+  }
+  if ("settings_json" in record && typeof record.settings_json === "string") {
+    return record.settings_json;
+  }
+  return null;
+}
+
+function isUserSettingsDeleted(record: EncryptedUserSettingsLike): boolean {
+  const deletedAt =
+    "deletedAt" in record && record.deletedAt !== undefined
+      ? record.deletedAt
+      : "deleted_at" in record && record.deleted_at !== undefined
+        ? record.deleted_at
+        : null;
+  return deletedAt !== null;
+}
+
 /**
  * Prepares an atomic password-change re-encryption payload:
- * 1. Decrypts EVERY active `v: 2` profile with `currentMasterKey` (fail-closed if ANY fails).
+ * 1. Decrypts EVERY active `v: 2` profile and `user_settings.research.encryptedProviderVault`
+ *    envelope with `currentMasterKey` (fail-closed if ANY fails).
  * 2. Generates a fresh 32-byte Base64 `newVaultSalt` (unless provided).
  * 3. Derives a fresh non-extractable `nextMasterKey` from `(newPassword, newVaultSalt)`.
  * 4. Re-encrypts every decrypted secret as a `v: 2` envelope bound to `newVaultSalt`.
@@ -277,11 +316,13 @@ export async function prepareAtomicPasswordChangeReencryption(options: {
   readonly currentVaultSalt?: string;
   readonly newPassword: string;
   readonly profiles: readonly EncryptedProfileLike[];
+  readonly userSettings?: readonly EncryptedUserSettingsLike[];
   readonly newVaultSalt?: string;
 }): Promise<{
   readonly newVaultSalt: string;
   readonly nextMasterKey: CryptoKey;
   readonly reencryptedSecrets: ReencryptedSecretEntry[];
+  readonly reencryptedSettings: ReencryptedUserSettingsEntry[];
 }> {
   const activeV2Profiles: Array<{ readonly id: string; readonly encryptedSecret: string }> = [];
   for (const profile of options.profiles) {
@@ -294,10 +335,42 @@ export async function prepareAtomicPasswordChangeReencryption(options: {
     }
   }
 
-  if (activeV2Profiles.length > 0 && !options.currentMasterKey) {
+  const activeV2Settings: Array<{
+    readonly id: string;
+    readonly parsed: SyncedUserSettings;
+    readonly v2Entries: ReadonlyArray<{
+      readonly providerKey: string;
+      readonly envelopeJson: string;
+    }>;
+  }> = [];
+  for (const settingsRecord of options.userSettings ?? []) {
+    if (isUserSettingsDeleted(settingsRecord)) {
+      continue;
+    }
+    const rawJson = getUserSettingsJson(settingsRecord);
+    if (!rawJson) {
+      continue;
+    }
+    const parsed = parseSyncedUserSettingsJson(rawJson);
+    const vault = parsed?.research?.encryptedProviderVault;
+    if (!parsed || !vault) {
+      continue;
+    }
+    const v2Entries: Array<{ readonly providerKey: string; readonly envelopeJson: string }> = [];
+    for (const [providerKey, envelope] of Object.entries(vault)) {
+      if (envelope.v === 2) {
+        v2Entries.push({ providerKey, envelopeJson: JSON.stringify(envelope) });
+      }
+    }
+    if (v2Entries.length > 0) {
+      activeV2Settings.push({ id: settingsRecord.id, parsed, v2Entries });
+    }
+  }
+
+  if ((activeV2Profiles.length > 0 || activeV2Settings.length > 0) && !options.currentMasterKey) {
     throw new SecretVaultError(
       "INVALID_KEY",
-      "Cannot re-encrypt v2 provider secrets without an active master key.",
+      "Cannot re-encrypt v2 provider or research secrets without an active master key.",
     );
   }
 
@@ -310,6 +383,27 @@ export async function prepareAtomicPasswordChangeReencryption(options: {
       options.currentVaultSalt,
     );
     decryptedPairs.push({ profileId: item.id, plaintext });
+  }
+
+  const decryptedSettings: Array<{
+    readonly id: string;
+    readonly parsed: SyncedUserSettings;
+    readonly decryptedVault: ReadonlyArray<{
+      readonly providerKey: string;
+      readonly plaintext: string;
+    }>;
+  }> = [];
+  for (const item of activeV2Settings) {
+    const decryptedVault: Array<{ readonly providerKey: string; readonly plaintext: string }> = [];
+    for (const entry of item.v2Entries) {
+      const plaintext = await decryptSecretWithMasterKey(
+        entry.envelopeJson,
+        options.currentMasterKey as CryptoKey,
+        options.currentVaultSalt,
+      );
+      decryptedVault.push({ providerKey: entry.providerKey, plaintext });
+    }
+    decryptedSettings.push({ id: item.id, parsed: item.parsed, decryptedVault });
   }
 
   let newVaultSalt = options.newVaultSalt ?? generateVaultSaltBase64();
@@ -336,9 +430,39 @@ export async function prepareAtomicPasswordChangeReencryption(options: {
     reencryptedSecrets.push({ profileId: pair.profileId, encryptedSecret });
   }
 
+  const reencryptedSettings: ReencryptedUserSettingsEntry[] = [];
+  for (const item of decryptedSettings) {
+    const nextVault: Record<string, EncryptedSecretEnvelope> = {
+      ...(item.parsed.research?.encryptedProviderVault ?? {}),
+    };
+    for (const entry of item.decryptedVault) {
+      const encryptedJson = await encryptSecretWithMasterKey(
+        entry.plaintext,
+        nextMasterKey,
+        newVaultSalt,
+      );
+      nextVault[entry.providerKey] = JSON.parse(encryptedJson) as EncryptedSecretEnvelope;
+    }
+    const nextSettings: SyncedUserSettings = {
+      ...item.parsed,
+      research: {
+        defaultSearchProvider: item.parsed.research?.defaultSearchProvider ?? "auto",
+        ...(item.parsed.research?.defaultAgentMode !== undefined
+          ? { defaultAgentMode: item.parsed.research.defaultAgentMode }
+          : {}),
+        encryptedProviderVault: nextVault,
+      },
+    };
+    reencryptedSettings.push({
+      id: item.id,
+      settingsJson: JSON.stringify(nextSettings),
+    });
+  }
+
   return {
     newVaultSalt,
     nextMasterKey,
     reencryptedSecrets,
+    reencryptedSettings,
   };
 }

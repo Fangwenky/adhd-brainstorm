@@ -4,16 +4,7 @@ import type {
   ExploreClarifyQuestion,
   ExploreClarifySubmission,
 } from "@adhd-brainstorm/shared";
-import {
-  type CSSProperties,
-  type KeyboardEvent,
-  memo,
-  useEffect,
-  useId,
-  useMemo,
-  useRef,
-  useState,
-} from "react";
+import { type KeyboardEvent, memo, useEffect, useId, useMemo, useRef, useState } from "react";
 
 export interface ExploreClarifyCardProps {
   readonly requestId?: string;
@@ -144,55 +135,6 @@ function formatCollapsedSummary(
   }
   return parts.length > 0 ? `已确认：${parts.join(" · ")}` : "已确认 · 按默认方向开始探索";
 }
-
-const CARD_STYLE: CSSProperties = {
-  background: "var(--surface-canvas)",
-  border: "1px solid var(--line-4)",
-  borderRadius: "10px",
-  color: "var(--ink-1)",
-};
-
-const COLLAPSED_BAR_STYLE: CSSProperties = {
-  minHeight: "28px",
-  background: "var(--surface-canvas)",
-  border: "1px solid var(--line-2)",
-  borderRadius: "7px",
-  color: "var(--ink-2)",
-};
-
-const CHIP_UNSELECTED_STYLE: CSSProperties = {
-  background: "var(--surface-card)",
-  border: "1px solid var(--line-3)",
-  color: "var(--ink-2)",
-  borderRadius: "var(--r-pill)",
-};
-
-const CHIP_SELECTED_STYLE: CSSProperties = {
-  background: "var(--ink-1)",
-  border: "1px solid var(--ink-1)",
-  color: "var(--on-ink)",
-  borderRadius: "var(--r-pill)",
-};
-
-const PRIMARY_BTN_STYLE: CSSProperties = {
-  background: "var(--ink-1)",
-  color: "var(--on-ink)",
-  border: "1px solid var(--ink-1)",
-  borderRadius: "7px",
-};
-
-const GHOST_BTN_STYLE: CSSProperties = {
-  background: "transparent",
-  color: "var(--ink-3)",
-  border: "0",
-};
-
-const INPUT_STYLE: CSSProperties = {
-  background: "var(--surface-card)",
-  border: "1px solid var(--line-2)",
-  color: "var(--ink-1)",
-  borderRadius: "7px",
-};
 
 /**
  * Pure monochrome Explore Mode clarification card (Designer spec §2).
@@ -380,7 +322,6 @@ export const ExploreClarifyCard = memo(function ExploreClarifyCard({
         data-explore-clarify="collapsed"
         data-explore-clarify-skipped={effectiveSubmission.skipped ? "true" : "false"}
         aria-label="已确认探索方向"
-        style={COLLAPSED_BAR_STYLE}
       >
         <div className="explore-clarify-card__summary-row">
           <span className="explore-clarify-card__summary-text">
@@ -397,7 +338,6 @@ export const ExploreClarifyCard = memo(function ExploreClarifyCard({
               className="explore-clarify-card__toggle-review"
               aria-expanded={reviewExpanded}
               onClick={() => setReviewExpanded((prev) => !prev)}
-              style={GHOST_BTN_STYLE}
             >
               {reviewExpanded ? "收起" : "展开"}
             </button>
@@ -438,7 +378,6 @@ export const ExploreClarifyCard = memo(function ExploreClarifyCard({
       className={["explore-clarify-card", className ?? ""].filter(Boolean).join(" ")}
       data-explore-clarify="open"
       aria-label={`开始前确认 ${visibleQuestions.length} 个方向`}
-      style={CARD_STYLE}
     >
       <header className="explore-clarify-card__head">
         <span className="explore-clarify-card__title-wrap">
@@ -449,18 +388,11 @@ export const ExploreClarifyCard = memo(function ExploreClarifyCard({
             开始前确认 {visibleQuestions.length} 个方向
           </span>
         </span>
-        <span
-          className="explore-clarify-card__badge"
-          style={{ background: "var(--tint-1)", color: "var(--ink-3)" }}
-        >
-          探索模式
-        </span>
+        <span className="explore-clarify-card__badge">探索模式</span>
       </header>
 
       {summary && summary.trim().length > 0 && (
-        <p className="explore-clarify-card__subtitle" style={{ color: "var(--ink-2)" }}>
-          {summary.trim()}
-        </p>
+        <p className="explore-clarify-card__subtitle">{summary.trim()}</p>
       )}
 
       <div className="explore-clarify-card__questions">
@@ -472,20 +404,9 @@ export const ExploreClarifyCard = memo(function ExploreClarifyCard({
             <div key={q.id} className="explore-clarify-card__question" data-question-id={q.id}>
               <div className="explore-clarify-card__prompt" id={groupLabelId}>
                 <span>{q.question}</span>
-                {isMulti && (
-                  <span
-                    className="explore-clarify-card__multi-tag"
-                    style={{ color: "var(--ink-3)" }}
-                  >
-                    多选
-                  </span>
-                )}
+                {isMulti && <span className="explore-clarify-card__multi-tag">多选</span>}
               </div>
-              <fieldset
-                className="explore-clarify-card__chips"
-                aria-labelledby={groupLabelId}
-                style={{ border: 0, margin: 0, padding: 0 }}
-              >
+              <fieldset className="explore-clarify-card__chips" aria-labelledby={groupLabelId}>
                 {q.options.map((opt, optIdx) => {
                   const selected = selectedValues.includes(opt.value);
                   return (
@@ -506,7 +427,6 @@ export const ExploreClarifyCard = memo(function ExploreClarifyCard({
                         .join(" ")}
                       data-option-value={opt.value}
                       data-recommended={opt.recommended ? "true" : "false"}
-                      style={selected ? CHIP_SELECTED_STYLE : CHIP_UNSELECTED_STYLE}
                       onClick={() => toggleOption(q, opt.value)}
                       onKeyDown={(e) => handleChipKeyDown(e, q, optIdx)}
                     >
@@ -533,7 +453,6 @@ export const ExploreClarifyCard = memo(function ExploreClarifyCard({
           placeholder="还有其他限定或偏好？（选填）"
           value={customNote}
           disabled={isLocked}
-          style={INPUT_STYLE}
           onChange={(e) => setCustomNote(e.target.value)}
           onKeyDown={(e) => {
             if (isImeComposingEvent(e)) {
@@ -547,15 +466,11 @@ export const ExploreClarifyCard = memo(function ExploreClarifyCard({
         />
       </div>
 
-      <footer
-        className="explore-clarify-card__actions"
-        style={{ borderTop: "1px solid var(--line-2)" }}
-      >
+      <footer className="explore-clarify-card__actions">
         <button
           type="button"
           className="explore-clarify-card__primary-btn"
           disabled={isLocked}
-          style={PRIMARY_BTN_STYLE}
           onClick={handleConfirm}
         >
           {submitting ? "准备探索…" : "开始探索"}
@@ -564,7 +479,6 @@ export const ExploreClarifyCard = memo(function ExploreClarifyCard({
           type="button"
           className="explore-clarify-card__skip-btn"
           disabled={isLocked}
-          style={GHOST_BTN_STYLE}
           onClick={handleSkip}
         >
           跳过，直接探索

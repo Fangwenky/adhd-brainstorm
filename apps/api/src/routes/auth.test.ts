@@ -1154,4 +1154,360 @@ describe("single-owner auth, CORS allowlist & security headers", () => {
     expect(webBody.ok).toBe(true);
     expect("token" in webBody).toBe(false);
   });
+
+  it("[v1.2-M2b P1-4] atomically re-encrypts user_settings.research.encryptedProviderVault on change-password and blocks stale-salt or missing reencryptedSettings", async () => {
+    const { app, env, handle } = setupTestEnv();
+
+    const setupRes = await app.request(
+      "https://worker.example/api/auth/setup",
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ password: "initial-research-pass", client: "desktop" }),
+      },
+      env,
+    );
+    expect(setupRes.status).toBe(201);
+    const setupBody = (await setupRes.json()) as { token: string; vaultSalt: string };
+    const initialSalt = setupBody.vaultSalt;
+    const token = setupBody.token;
+
+    const buildSettingsJson = (salt: string, ct: string) =>
+      JSON.stringify({
+        theme: "paper",
+        enablePromptCache: true,
+        defaultNewWorkspaceCardKind: "note",
+        motionPreference: "system",
+        atlasFloatEnabled: true,
+        defaultProfileId: null,
+        fontScale: "standard",
+        research: {
+          defaultSearchProvider: "tavily",
+          defaultAgentMode: "explore",
+          encryptedProviderVault: {
+            tavily: {
+              v: 2,
+              salt,
+              iv: "MTIzNDU2Nzg5MDEy",
+              ct,
+            },
+          },
+        },
+      });
+
+    // Seed active user_settings row with v2 research encryptedProviderVault
+    handle.sqlite
+      .prepare(
+        `INSERT INTO user_settings (
+          id, settings_json, created_at, updated_at, deleted_at, client_rev, client_id, seq
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        "default",
+        buildSettingsJson(initialSalt, "Y2lwaGVydGV4dC1pbml0aWFs"),
+        1000,
+        1000,
+        null,
+        1,
+        "client-a",
+        1,
+      );
+    handle.sqlite.exec("UPDATE sync_state SET last_seq = 1 WHERE id = 1");
+
+    const nextSalt = btoa("rotated-research-vault-salt-32b!");
+
+    // 1. Omitting reencryptedSettings when active v2 research vault exists MUST fail closed (400)
+    const missingRes = await app.request(
+      "https://worker.example/api/auth/change-password",
+      {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          currentPassword: "initial-research-pass",
+          newPassword: "rotated-research-pass",
+          newVaultSalt: nextSalt,
+          client: "desktop",
+        }),
+      },
+      env,
+    );
+    expect(missingRes.status).toBe(400);
+
+    // 2. Submitting reencryptedSettings with mismatched salt MUST fail (400)
+    const wrongSaltRes = await app.request(
+      "https://worker.example/api/auth/change-password",
+      {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          currentPassword: "initial-research-pass",
+          newPassword: "rotated-research-pass",
+          newVaultSalt: nextSalt,
+          reencryptedSettings: [
+            {
+              id: "default",
+              settingsJson: buildSettingsJson(initialSalt, "Y2lwaGVydGV4dC1zdGFsZQ=="),
+            },
+          ],
+          client: "desktop",
+        }),
+      },
+      env,
+    );
+    expect(wrongSaltRes.status).toBe(400);
+
+    // 3. Valid reencryptedSettings atomically rotates vaultSalt and user_settings in D1
+    const rotatedJson = buildSettingsJson(nextSalt, "Y2lwaGVydGV4dC1yb3RhdGVk");
+    const okRes = await app.request(
+      "https://worker.example/api/auth/change-password",
+      {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          currentPassword: "initial-research-pass",
+          newPassword: "rotated-research-pass",
+          newVaultSalt: nextSalt,
+          reencryptedSettings: [{ id: "default", settingsJson: rotatedJson }],
+          client: "desktop",
+        }),
+      },
+      env,
+    );
+    expect(okRes.status).toBe(200);
+    const okBody = (await okRes.json()) as {
+      ok: boolean;
+      vaultSalt: string;
+      reencryptedSettingsCount?: number;
+      serverSeq: number;
+    };
+    expect(okBody.ok).toBe(true);
+    expect(okBody.vaultSalt).toBe(nextSalt);
+    expect(okBody.reencryptedSettingsCount).toBe(1);
+    expect(okBody.serverSeq).toBe(2);
+
+    const updatedSettingsRow = handle.sqlite
+      .prepare("SELECT settings_json, seq FROM user_settings WHERE id = 'default'")
+      .get() as { settings_json: string; seq: number };
+    expect(updatedSettingsRow.settings_json).toContain(nextSalt);
+    expect(updatedSettingsRow.settings_json).toContain("Y2lwaGVydGV4dC1yb3RhdGVk");
+    expect(updatedSettingsRow.seq).toBe(2);
+  });
+
+  it("[v1.2-M2b R2 P1-3 & P2-2] returns 409 PASSWORD_ROTATION_CONFLICT on concurrent user_settings mutation, tolerates non-object vault JSON, and rejects v1 envelopes", async () => {
+    const { app, env, handle } = setupTestEnv();
+
+    const setupRes = await app.request(
+      "https://worker.example/api/auth/setup",
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ password: "initial-r2-pass-123", client: "desktop" }),
+      },
+      env,
+    );
+    expect(setupRes.status).toBe(201);
+    const { token, vaultSalt: initialSalt } = (await setupRes.json()) as {
+      token: string;
+      vaultSalt: string;
+    };
+
+    const buildSettings = (salt: string, theme: "paper" | "star", ct: string) =>
+      JSON.stringify({
+        theme,
+        enablePromptCache: true,
+        defaultNewWorkspaceCardKind: "note",
+        motionPreference: "system",
+        atlasFloatEnabled: true,
+        defaultProfileId: null,
+        fontScale: "standard",
+        research: {
+          defaultSearchProvider: "tavily",
+          defaultAgentMode: "explore",
+          encryptedProviderVault: {
+            tavily: {
+              v: 2,
+              salt,
+              iv: "MTIzNDU2Nzg5MDEy",
+              ct,
+            },
+          },
+        },
+      });
+
+    handle.sqlite
+      .prepare(
+        `INSERT INTO user_settings (
+          id, settings_json, created_at, updated_at, deleted_at, client_rev, client_id, seq
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        "default",
+        buildSettings(initialSalt, "paper", "Y2lwaGVydGV4dC1pbml0aWFs"),
+        1000,
+        1000,
+        null,
+        1,
+        "client-a",
+        1,
+      );
+    handle.sqlite.exec("UPDATE sync_state SET last_seq = 1 WHERE id = 1");
+
+    const nextSalt = btoa("rotated-r2-optimistic-salt-32by!");
+
+    // 1. P2-2: Submitting a v1 envelope inside reencryptedSettings.research.encryptedProviderVault -> 400
+    const v1SettingsJson = JSON.stringify({
+      theme: "paper",
+      enablePromptCache: true,
+      defaultNewWorkspaceCardKind: "note",
+      motionPreference: "system",
+      atlasFloatEnabled: true,
+      defaultProfileId: null,
+      fontScale: "standard",
+      research: {
+        defaultSearchProvider: "tavily",
+        defaultAgentMode: "explore",
+        encryptedProviderVault: {
+          tavily: {
+            v: 1,
+            salt: nextSalt,
+            iv: "MTIzNDU2Nzg5MDEy",
+            ct: "Y2lwaGVydGV4dC12MQ==",
+          },
+        },
+      },
+    });
+    const v1Res = await app.request(
+      "https://worker.example/api/auth/change-password",
+      {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          currentPassword: "initial-r2-pass-123",
+          newPassword: "rotated-r2-pass-456",
+          newVaultSalt: nextSalt,
+          reencryptedSettings: [{ id: "default", settingsJson: v1SettingsJson }],
+          client: "desktop",
+        }),
+      },
+      env,
+    );
+    expect(v1Res.status).toBe(400);
+
+    // 2. P1-3: Concurrent user_settings mutation (e.g. theme updated from paper -> star & seq bumped 1 -> 2)
+    // right before db.batch() executes -> optimistic lock MUST roll back the entire batch and return 409 PASSWORD_ROTATION_CONFLICT!
+    const originalBatch = env.DB.batch.bind(env.DB);
+    let injectedRace = false;
+    const racingDb = Object.create(env.DB) as D1Database;
+    racingDb.batch = async <T = unknown>(statements: D1PreparedStatement[]) => {
+      if (!injectedRace) {
+        injectedRace = true;
+        handle.sqlite
+          .prepare(
+            "UPDATE user_settings SET settings_json = ?, seq = 2, updated_at = 2000 WHERE id = 'default'",
+          )
+          .run(buildSettings(initialSalt, "star", "Y2lwaGVydGV4dC1pbml0aWFs"));
+        handle.sqlite.exec("UPDATE sync_state SET last_seq = 2 WHERE id = 1");
+      }
+      return originalBatch<T>(statements);
+    };
+
+    const conflictRes = await app.request(
+      "https://worker.example/api/auth/change-password",
+      {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          currentPassword: "initial-r2-pass-123",
+          newPassword: "rotated-r2-pass-456",
+          newVaultSalt: nextSalt,
+          reencryptedSettings: [
+            {
+              id: "default",
+              settingsJson: buildSettings(nextSalt, "paper", "Y2lwaGVydGV4dC1yb3RhdGVk"),
+            },
+          ],
+          client: "desktop",
+        }),
+      },
+      { ...env, DB: racingDb },
+    );
+    expect(conflictRes.status).toBe(409);
+    const conflictBody = (await conflictRes.json()) as { code?: string };
+    expect(conflictBody.code).toBe("PASSWORD_ROTATION_CONFLICT");
+
+    // Verify full atomic rollback: auth_vault_salt unchanged and concurrent theme="star" preserved!
+    const saltAfterConflict = handle.sqlite
+      .prepare("SELECT value FROM meta WHERE key = 'auth_vault_salt'")
+      .get() as { value: string };
+    expect(saltAfterConflict.value).toBe(initialSalt);
+    const settingsAfterConflict = handle.sqlite
+      .prepare("SELECT settings_json, seq FROM user_settings WHERE id = 'default'")
+      .get() as { settings_json: string; seq: number };
+    expect(settingsAfterConflict.settings_json).toContain('"theme":"star"');
+    expect(settingsAfterConflict.seq).toBe(2);
+
+    // 3. P1-3: Non-object JSON value in encryptedProviderVault (e.g. corrupt/legacy row) does NOT crash json_each SQL check
+    handle.sqlite
+      .prepare(
+        `INSERT INTO user_settings (
+          id, settings_json, created_at, updated_at, deleted_at, client_rev, client_id, seq
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        "corrupt-non-object",
+        JSON.stringify({
+          research: {
+            encryptedProviderVault: {
+              corrupt: "not-a-json-object",
+            },
+          },
+        }),
+        1000,
+        1000,
+        null,
+        1,
+        "client-legacy",
+        2,
+      );
+
+    const retryOkRes = await app.request(
+      "https://worker.example/api/auth/change-password",
+      {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          currentPassword: "initial-r2-pass-123",
+          newPassword: "rotated-r2-pass-456",
+          newVaultSalt: nextSalt,
+          reencryptedSettings: [
+            {
+              id: "default",
+              settingsJson: buildSettings(nextSalt, "star", "Y2lwaGVydGV4dC1yb3RhdGVk"),
+            },
+          ],
+          client: "desktop",
+        }),
+      },
+      env,
+    );
+    expect(retryOkRes.status).toBe(200);
+  });
 });

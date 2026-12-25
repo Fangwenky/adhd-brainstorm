@@ -193,6 +193,15 @@
   --ime: 0px;
   --connect-card-w: 400px;
   --quit-wait-max: 10000ms;
+
+  /* v1.2 Explore Agent, Clarify Card, Citation & Spatial Rearrangement tokens (zero colors) */
+  --mode-pill-h: 26px;
+  --clarify-radius: 10px;
+  --clarify-chip-h: 26px;
+  --explore-expand-w: 320px;
+  --spatial-tween-ms: 360ms;
+  --spatial-zone-hold-ms: 1800ms;
+  --spatial-zone-fade-ms: 500ms;
 }
 
 [data-theme="paper"] {

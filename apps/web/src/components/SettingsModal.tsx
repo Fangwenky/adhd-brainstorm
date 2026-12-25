@@ -1,9 +1,12 @@
 import {
   type CanvasNodeKind,
+  DEFAULT_SYNCED_RESEARCH_SETTINGS,
   FONT_SCALE_FACTORS,
   type FontScaleId,
   normalizeVisibleNodeKind,
   type ProviderProfile,
+  type SearchProviderId,
+  type SyncedResearchSettings,
   type ThemeId,
   type Workspace,
 } from "@adhd-brainstorm/shared";
@@ -24,9 +27,16 @@ import {
   type SaveProviderProfileInput,
   type TestProviderProfileInput,
 } from "./ModelDrawer.js";
+import {
+  type ResearchSearchTestResult,
+  type ResearchSettingsSaveResult,
+  ResearchSettingsSection,
+  type SaveResearchSettingsInput,
+  type TestResearchSearchInput,
+} from "./ResearchSettingsSection.js";
 import { SyncSettingsContent } from "./SyncDrawer.js";
 
-export type SettingsTabId = "models" | "sync" | "canvas" | "appearance" | "data";
+export type SettingsTabId = "models" | "research" | "sync" | "canvas" | "appearance" | "data";
 
 export interface WorkspaceMetadataPatch {
   readonly title?: string;
@@ -37,6 +47,7 @@ export interface WorkspaceMetadataPatch {
 export interface SettingsModalProps {
   readonly open: boolean;
   readonly activeTab: SettingsTabId;
+  readonly initialTab?: SettingsTabId | "model";
   readonly isMobileViewport?: boolean;
   readonly onSelectTab: (tab: SettingsTabId) => void;
   readonly onClose: () => void;
@@ -75,7 +86,17 @@ export interface SettingsModalProps {
   readonly onMobileRowMenuOpenChange?: (open: boolean) => void;
   readonly mobileRowMenuCloseSignal?: number;
 
-  // Tab 2: Sync & Security
+  // Tab 2: Web Research
+  readonly researchSettings?: SyncedResearchSettings;
+  readonly savedResearchKeyProviders?: ReadonlySet<SearchProviderId> | readonly SearchProviderId[];
+  readonly onSaveResearchSettings?: (
+    input: SaveResearchSettingsInput,
+  ) => Promise<ResearchSettingsSaveResult> | ResearchSettingsSaveResult;
+  readonly onTestResearchSearch?: (
+    input: TestResearchSearchInput,
+  ) => Promise<ResearchSearchTestResult>;
+
+  // Tab 3: Sync & Security
   readonly authStatus: CloudAuthStatus;
   readonly syncSnapshot: SyncEngineSnapshot | null;
   readonly pendingOutboxCount: number;
@@ -97,7 +118,7 @@ export interface SettingsModalProps {
     newPassword: string,
   ) => Promise<AuthActionResult>;
 
-  // Tab 3: Canvas
+  // Tab 4: Canvas
   readonly defaultNewWorkspaceCardKind: CanvasNodeKind;
   readonly onChangeDefaultNewWorkspaceCardKind: (kind: CanvasNodeKind) => void;
   readonly onUpdateWorkspace: (workspaceId: string, patch: WorkspaceMetadataPatch) => void;
@@ -107,7 +128,7 @@ export interface SettingsModalProps {
   readonly onRedetectWheelDevice?: () => void;
   readonly isPureTouchDevice?: boolean;
 
-  // Tab 4: Appearance
+  // Tab 5: Appearance
   readonly theme: ThemeId;
   readonly onChangeTheme: (theme: ThemeId) => void;
   readonly fontScale?: FontScaleId;
@@ -118,7 +139,7 @@ export interface SettingsModalProps {
   readonly atlasFloatEnabled: boolean;
   readonly onToggleAtlasFloat: (enabled: boolean) => void;
 
-  // Tab 5: Data
+  // Tab 6: Data
   readonly onExportCurrentWorkspace: () => void;
   readonly onExportAtlas: () => void;
   readonly onExportCurrentWorkspaceJson: () => void;
@@ -127,8 +148,13 @@ export interface SettingsModalProps {
   readonly onResetDemoDataset: () => Promise<void>;
 }
 
-const SETTINGS_TABS: readonly { readonly id: SettingsTabId; readonly label: string }[] = [
+const SETTINGS_TABS: readonly {
+  readonly id: SettingsTabId;
+  readonly label: string;
+  readonly mobileLabel?: string;
+}[] = [
   { id: "models", label: "模型" },
+  { id: "research", label: "联网研究", mobileLabel: "联网" },
   { id: "sync", label: "同步与安全" },
   { id: "canvas", label: "画布" },
   { id: "appearance", label: "外观" },
@@ -272,6 +298,7 @@ const WorkspaceEditRow = memo(function WorkspaceEditRow({
 export const SettingsModal = memo(function SettingsModal({
   open,
   activeTab,
+  initialTab,
   isMobileViewport: isMobileViewportProp,
   onSelectTab,
   onClose,
@@ -295,6 +322,10 @@ export const SettingsModal = memo(function SettingsModal({
   onConnectOpenRouter,
   onMobileRowMenuOpenChange,
   mobileRowMenuCloseSignal = 0,
+  researchSettings = DEFAULT_SYNCED_RESEARCH_SETTINGS,
+  savedResearchKeyProviders,
+  onSaveResearchSettings,
+  onTestResearchSearch,
   authStatus,
   syncSnapshot,
   pendingOutboxCount,
@@ -335,6 +366,17 @@ export const SettingsModal = memo(function SettingsModal({
   const detectedMobile = useIsMobileViewport();
   const isMobile = isMobileViewportProp ?? detectedMobile;
   const tabButtonRefs = useRef<Partial<Record<SettingsTabId, HTMLButtonElement | null>>>({});
+  const wasOpenRef = useRef(false);
+
+  useEffect(() => {
+    if (open && !wasOpenRef.current && initialTab !== undefined) {
+      const normalizedTab: SettingsTabId = initialTab === "model" ? "models" : initialTab;
+      if (normalizedTab !== activeTab) {
+        onSelectTab(normalizedTab);
+      }
+    }
+    wasOpenRef.current = open;
+  }, [activeTab, initialTab, onSelectTab, open]);
 
   useEffect(() => {
     if (!open || !isMobile) {
@@ -439,7 +481,7 @@ export const SettingsModal = memo(function SettingsModal({
                     }
                   }}
                 >
-                  {tab.label}
+                  {isMobile ? (tab.mobileLabel ?? tab.label) : tab.label}
                 </button>
               );
             })}
@@ -490,6 +532,19 @@ export const SettingsModal = memo(function SettingsModal({
                 onConnectOpenRouter={onConnectOpenRouter}
                 onMobileRowMenuOpenChange={onMobileRowMenuOpenChange}
                 mobileRowMenuCloseSignal={mobileRowMenuCloseSignal}
+              />
+            ) : null}
+
+            {activeTab === "research" ? (
+              <ResearchSettingsSection
+                settings={researchSettings}
+                savedKeyProviders={savedResearchKeyProviders}
+                masterKeyReady={masterKeyReady}
+                onSave={
+                  onSaveResearchSettings ??
+                  (async () => ({ ok: false, error: "当前环境不支持保存联网研究配置" }))
+                }
+                onTestSearch={onTestResearchSearch}
               />
             ) : null}
 

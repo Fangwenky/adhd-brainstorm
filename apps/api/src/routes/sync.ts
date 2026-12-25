@@ -512,6 +512,21 @@ function parseV2EnvelopeSalt(encryptedSecret: string | null): string | null {
   return null;
 }
 
+function extractV2ResearchVaultSalts(settingsJson: string): string[] {
+  const parsed = parseSyncedUserSettingsJson(settingsJson);
+  const vault = parsed?.research?.encryptedProviderVault;
+  if (!vault) {
+    return [];
+  }
+  const salts: string[] = [];
+  for (const envelope of Object.values(vault)) {
+    if (envelope.v === 2 && typeof envelope.salt === "string") {
+      salts.push(envelope.salt);
+    }
+  }
+  return salts;
+}
+
 function isAtomicConstraintConflict(err: unknown): boolean {
   const message = err instanceof Error ? err.message : String(err);
   return /NOT NULL constraint failed|UNIQUE constraint failed|PRIMARY KEY constraint failed|SQLITE_CONSTRAINT/i.test(
@@ -542,6 +557,13 @@ function normalizeUserSettingsRow(
       if (!parsed) {
         return { ok: false, error: "Invalid user_settings settings_json" };
       }
+      const vault = parsed.research?.encryptedProviderVault;
+      if (vault && Object.values(vault).some((env) => env.v !== 2)) {
+        return {
+          ok: false,
+          error: "User settings research encryptedProviderVault strictly requires v2 envelopes",
+        };
+      }
       settingsJson = JSON.stringify(parsed);
     }
   } else if ("settings" in rec && rec.settings !== undefined) {
@@ -551,6 +573,13 @@ function normalizeUserSettingsRow(
     const parsed = parseSyncedUserSettingsJson(JSON.stringify(rec.settings));
     if (parsed === null) {
       return { ok: false, error: "Invalid user_settings settings payload" };
+    }
+    const vault = parsed.research?.encryptedProviderVault;
+    if (vault && Object.values(vault).some((env) => env.v !== 2)) {
+      return {
+        ok: false,
+        error: "User settings research encryptedProviderVault strictly requires v2 envelopes",
+      };
     }
     settingsJson = JSON.stringify(parsed);
   } else if (op.deletedAt !== null) {
@@ -1185,7 +1214,7 @@ export function createSyncRoutes(now: () => number) {
     const batchSeen = new Set<string>();
     let currentAuthVaultSaltLoaded = false;
     let currentAuthVaultSalt: string | null = null;
-    let hasV2ProviderProfileWrite = false;
+    let hasV2VaultWrite = false;
     const loadCurrentAuthVaultSalt = async (): Promise<string | null> => {
       if (!currentAuthVaultSaltLoaded) {
         currentAuthVaultSalt = await getMetaValue(db, META_KEY_VAULT_SALT);
@@ -1296,10 +1325,10 @@ export function createSyncRoutes(now: () => number) {
         }
       }
 
-      // Fail-closed: non-tombstone v2 provider_profiles that would actually win LWW or create
-      // a new row MUST match current `meta.auth_vault_salt` so stale old-salt ciphertexts can
-      // NEVER overwrite rotated-salt ciphertexts.
-      let isActiveV2ProfileOp = false;
+      // Fail-closed: non-tombstone v2 provider_profiles and user_settings.research.encryptedProviderVault
+      // that would actually win LWW or create a new row MUST match current `meta.auth_vault_salt` so
+      // stale old-salt ciphertexts can NEVER overwrite rotated-salt ciphertexts.
+      let isActiveV2VaultOp = false;
       if (op.entity === "provider_profiles") {
         const profileRow = normalized.row as SyncProviderProfileRecord;
         if (profileRow.deleted_at === null) {
@@ -1317,7 +1346,27 @@ export function createSyncRoutes(now: () => number) {
                 409,
               );
             }
-            isActiveV2ProfileOp = true;
+            isActiveV2VaultOp = true;
+          }
+        }
+      } else if (op.entity === "user_settings") {
+        const settingsRow = normalized.row as SyncUserSettingsRecord;
+        if (settingsRow.deleted_at === null) {
+          const v2Salts = extractV2ResearchVaultSalts(settingsRow.settings_json);
+          if (v2Salts.length > 0) {
+            const activeVaultSalt = await loadCurrentAuthVaultSalt();
+            if (!activeVaultSalt || v2Salts.some((salt) => salt !== activeVaultSalt)) {
+              return c.json(
+                {
+                  error:
+                    "User settings research encryptedProviderVault v2 salt does not match current auth_vault_salt; sync latest state and re-encrypt",
+                  code: "VAULT_SALT_MISMATCH",
+                  opId: op.opId,
+                },
+                409,
+              );
+            }
+            isActiveV2VaultOp = true;
           }
         }
       }
@@ -1353,8 +1402,8 @@ export function createSyncRoutes(now: () => number) {
 
       currentRows.set(entityKey, normalized.row);
       pendingWinnerOpByEntity.set(entityKey, op.opId);
-      if (isActiveV2ProfileOp) {
-        hasV2ProviderProfileWrite = true;
+      if (isActiveV2VaultOp) {
+        hasV2VaultWrite = true;
       }
       pendingWrites.push({ op, row: normalized.row });
     }
@@ -1422,7 +1471,7 @@ export function createSyncRoutes(now: () => number) {
       batchWriteMeta.push({ op: write.op, upsertIdx, insertSeenIdx, seqIdx });
     }
 
-    if (hasV2ProviderProfileWrite && currentAuthVaultSalt !== null) {
+    if (hasV2VaultWrite && currentAuthVaultSalt !== null) {
       // Atomic TOCTOU guard: if auth_vault_salt rotated concurrently before this batch committed,
       // setting meta.value = NULL violates TEXT NOT NULL and rolls back the entire push batch.
       statements.push(
@@ -1443,7 +1492,7 @@ export function createSyncRoutes(now: () => number) {
     try {
       batchResults = await db.batch(statements);
     } catch (err) {
-      if (hasV2ProviderProfileWrite && isAtomicConstraintConflict(err)) {
+      if (hasV2VaultWrite && isAtomicConstraintConflict(err)) {
         return c.json(
           {
             error:

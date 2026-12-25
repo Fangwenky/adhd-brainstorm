@@ -789,7 +789,7 @@ describe("v0.5-M2 Mobile < 768px Full Responsive UI & Desktop Regression Suite",
     expect(modal).not.toBeNull();
     expect(modal.classList.contains("is-mobile-fullscreen")).toBe(true);
     expect(document.querySelector('[data-settings-mobile-back="true"]')).not.toBeNull();
-    expect(modal.querySelectorAll('[role="tab"]').length).toBe(5);
+    expect(modal.querySelectorAll('[role="tab"]').length).toBe(6);
     expect(document.querySelector('[data-model-form-test-btn="true"]')).not.toBeNull();
     expect(document.querySelector('[data-settings-mobile-save-bar="true"]')).not.toBeNull();
     expect(screen.getByRole("button", { name: "保存" })).toBeTruthy();

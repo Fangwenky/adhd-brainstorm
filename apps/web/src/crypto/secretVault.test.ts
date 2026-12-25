@@ -443,4 +443,65 @@ describe("v2 non-extractable CryptoKey E2EE, MasterKeyStore & legacy migration",
       warnSpy.mockRestore();
     }
   });
+
+  it("[v1.2-M2b P1-4] re-encrypts user_settings.research.encryptedProviderVault v2 envelopes atomically on password change", async () => {
+    const salt1 = generateVaultSaltBase64(32);
+    const key1 = await deriveMasterKey("old-research-pass", salt1);
+    const tavilyEnc = JSON.parse(
+      await encryptSecretWithMasterKey("tvly-secret-12345", key1, salt1),
+    );
+    const exaEnc = JSON.parse(await encryptSecretWithMasterKey("exa-secret-67890", key1, salt1));
+    const settingsJson = JSON.stringify({
+      theme: "star",
+      enablePromptCache: true,
+      defaultNewWorkspaceCardKind: "note",
+      motionPreference: "system",
+      atlasFloatEnabled: true,
+      defaultProfileId: null,
+      fontScale: "standard",
+      research: {
+        defaultSearchProvider: "tavily",
+        defaultAgentMode: "explore",
+        encryptedProviderVault: {
+          tavily: tavilyEnc,
+          exa: exaEnc,
+        },
+      },
+    });
+
+    const rotated = await prepareAtomicPasswordChangeReencryption({
+      currentMasterKey: key1,
+      currentVaultSalt: salt1,
+      newPassword: "new-research-pass",
+      profiles: [],
+      userSettings: [{ id: "default", settings_json: settingsJson, deleted_at: null }],
+    });
+
+    expect(rotated.newVaultSalt).not.toBe(salt1);
+    expect(rotated.reencryptedSettings).toHaveLength(1);
+    const updated = JSON.parse(rotated.reencryptedSettings[0]?.settingsJson ?? "{}") as {
+      research?: { encryptedProviderVault?: Record<string, { v: number; salt: string }> };
+    };
+    const nextTavily = updated.research?.encryptedProviderVault?.tavily;
+    const nextExa = updated.research?.encryptedProviderVault?.exa;
+    expect(nextTavily?.v).toBe(2);
+    expect(nextTavily?.salt).toBe(rotated.newVaultSalt);
+    expect(nextExa?.v).toBe(2);
+    expect(nextExa?.salt).toBe(rotated.newVaultSalt);
+
+    expect(
+      await decryptSecretWithMasterKey(
+        JSON.stringify(nextTavily),
+        rotated.nextMasterKey,
+        rotated.newVaultSalt,
+      ),
+    ).toBe("tvly-secret-12345");
+    expect(
+      await decryptSecretWithMasterKey(
+        JSON.stringify(nextExa),
+        rotated.nextMasterKey,
+        rotated.newVaultSalt,
+      ),
+    ).toBe("exa-secret-67890");
+  });
 });

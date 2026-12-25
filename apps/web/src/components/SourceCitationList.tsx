@@ -1,5 +1,5 @@
 import { type NodeSourceCitation, sanitizeNodeSourceCitations } from "@adhd-brainstorm/shared";
-import { type CSSProperties, memo, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useEffect, useMemo, useRef, useState } from "react";
 
 export type SourceCitationListVariant = "compact" | "detailed";
 
@@ -41,34 +41,6 @@ function formatFetchedTimestamp(fetchedAt: number | undefined): string | null {
   const dd = String(date.getUTCDate()).padStart(2, "0");
   return `${yyyy}-${mm}-${dd}`;
 }
-
-const SECTION_STYLE: CSSProperties = {
-  borderTop: "1px solid var(--line-2)",
-  color: "var(--ink-1)",
-};
-
-const HEAD_STYLE: CSSProperties = {
-  color: "var(--ink-3)",
-};
-
-const LINK_STYLE: CSSProperties = {
-  color: "var(--ink-1)",
-  textDecoration: "none",
-};
-
-const MUTED_STYLE: CSSProperties = {
-  color: "var(--ink-3)",
-};
-
-const SNIPPET_STYLE: CSSProperties = {
-  color: "var(--ink-2)",
-};
-
-const GHOST_BUTTON_STYLE: CSSProperties = {
-  background: "transparent",
-  border: "0",
-  color: "var(--ink-3)",
-};
 
 /**
  * Pure monochrome structured web source citation list (Designer spec §3.3).
@@ -127,11 +99,10 @@ export const SourceCitationList = memo(function SourceCitationList({
       data-source-citation-count={String(safeSources.length)}
       data-no-drag="true"
       aria-label={`${heading}，共 ${safeSources.length} 条`}
-      style={SECTION_STYLE}
       onPointerDown={stopCardGesture}
       onDoubleClick={stopCardGesture}
     >
-      <div className="source-citation-list__head" style={HEAD_STYLE}>
+      <div className="source-citation-list__head">
         <span className="source-citation-list__heading">
           {heading} · {safeSources.length}
         </span>
@@ -150,7 +121,6 @@ export const SourceCitationList = memo(function SourceCitationList({
                   target="_blank"
                   rel="noopener noreferrer"
                   className="source-citation-list__link"
-                  style={LINK_STYLE}
                   title={`${citation.title} (${domain})`}
                   data-no-drag="true"
                   onClick={(e) => {
@@ -161,11 +131,9 @@ export const SourceCitationList = memo(function SourceCitationList({
                     }
                   }}
                 >
-                  <span className="source-citation-list__index" style={MUTED_STYLE}>
-                    [{index + 1}]
-                  </span>
+                  <span className="source-citation-list__index">[{index + 1}]</span>
                   <span className="source-citation-list__title">{citation.title}</span>
-                  <span className="source-citation-list__domain" style={MUTED_STYLE}>
+                  <span className="source-citation-list__domain">
                     {domain}
                     <span className="source-citation-list__arrow" aria-hidden="true">
                       {" "}
@@ -179,7 +147,6 @@ export const SourceCitationList = memo(function SourceCitationList({
                     className="source-citation-list__remove"
                     aria-label={`移除来源 ${citation.title}`}
                     title="移除来源"
-                    style={GHOST_BUTTON_STYLE}
                     onClick={(e) => {
                       e.stopPropagation();
                       onRemoveSource(citation.url);
@@ -191,15 +158,11 @@ export const SourceCitationList = memo(function SourceCitationList({
               </div>
 
               {variant === "detailed" && citation.snippet && (
-                <p className="source-citation-list__snippet" style={SNIPPET_STYLE}>
-                  {citation.snippet}
-                </p>
+                <p className="source-citation-list__snippet">{citation.snippet}</p>
               )}
 
               {variant === "detailed" && fetchedLabel && (
-                <div className="source-citation-list__meta" style={MUTED_STYLE}>
-                  抓取于 {fetchedLabel}
-                </div>
+                <div className="source-citation-list__meta">抓取于 {fetchedLabel}</div>
               )}
             </li>
           );
@@ -211,7 +174,6 @@ export const SourceCitationList = memo(function SourceCitationList({
           type="button"
           className="source-citation-list__more"
           aria-expanded={!onViewAll ? expandedAll : false}
-          style={GHOST_BUTTON_STYLE}
           onClick={(e) => {
             e.stopPropagation();
             if (onViewAll) {

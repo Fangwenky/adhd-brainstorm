@@ -1,4 +1,5 @@
 import {
+  type AgentExecutionMode,
   type BrainstormAppliedSummary,
   type BrainstormDiffEntry,
   type BrainstormRemainingTarget,
@@ -9,13 +10,25 @@ import {
   type CanvasEdge,
   type CanvasNode,
   type ChatMessage,
+  type ExploreClarifyQuestion,
+  type ExploreClarifySubmission,
+  type ExploreConvergenceSummary,
+  type ExplorePhase,
+  type ExploreProgressSourceDomain,
+  type ExploreProgressStatus,
+  type ExploreProgressStep,
   type GraphOpSkipReason,
+  type SearchProviderId,
   serializeWorkspaceGraphForAi,
+  validatePublicResearchUrl,
 } from "@adhd-brainstorm/shared";
 import {
   Fragment,
   type MutableRefObject,
   memo,
+  type ChangeEvent as ReactChangeEvent,
+  type ClipboardEvent as ReactClipboardEvent,
+  type DragEvent as ReactDragEvent,
   type KeyboardEvent as ReactKeyboardEvent,
   type ReactNode,
   type PointerEvent as ReactPointerEvent,
@@ -27,8 +40,15 @@ import {
   useState,
 } from "react";
 import { createPortal } from "react-dom";
+import {
+  type AttachedSourceItem,
+  buildLongTextAttachment,
+  extractUrlsFromText,
+  ingestMarkdownOrTextBlob,
+} from "../research/sourceIngest.js";
 import type { AvailableModelOption } from "./AiBranchCard.js";
 import { CardKindGlyph } from "./CardKindGlyph.js";
+import { ExploreClarifyCard } from "./ExploreClarifyCard.js";
 import { SafeMarkdown } from "./SafeMarkdown.js";
 
 export interface BrainstormLiveStepState {
@@ -79,6 +99,40 @@ export interface BrainstormChatJumpRequest {
   readonly seq: number;
 }
 
+export interface ExploreClarifyCardItem {
+  readonly turnId: string;
+  readonly toolCallId: string;
+  readonly assistantMessageId?: string;
+  readonly summary?: string;
+  readonly questions: readonly ExploreClarifyQuestion[];
+  readonly submission: ExploreClarifySubmission | null;
+  readonly summaryLine?: string | null;
+}
+
+export interface ExploreLiveProgressState {
+  readonly turnId: string;
+  readonly mode: AgentExecutionMode;
+  readonly phase: ExplorePhase;
+  readonly steps: readonly ExploreProgressStep[];
+  readonly searchQueries: readonly string[];
+  readonly sourceDomains: readonly ExploreProgressSourceDomain[];
+  readonly createdNodeCount: number;
+  readonly updatedNodeCount: number;
+  readonly searchCount: number;
+  readonly fetchedSourceCount: number;
+  readonly researchDegraded: boolean;
+  readonly researchDegradedDetail?: string;
+  readonly clarifySummary?: string | null;
+  readonly convergenceSummary?: ExploreConvergenceSummary | null;
+}
+
+export interface ExploreSteeringChipItem {
+  readonly id: string;
+  readonly turnId: string;
+  readonly text: string;
+  readonly createdAt: number;
+}
+
 export interface BrainstormChatPanelProps {
   readonly workspaceId: string;
   readonly nodes: readonly CanvasNode[];
@@ -98,6 +152,28 @@ export interface BrainstormChatPanelProps {
   readonly selectedModel: string | null;
   readonly onSelectModel: (profileId: string, model: string) => void;
   readonly onOpenModelSettings: () => void;
+  /** v1.2 Explore Mode & Research Controls */
+  readonly agentMode?: AgentExecutionMode;
+  readonly onChangeAgentMode?: (mode: AgentExecutionMode) => void;
+  readonly searchProvider?: SearchProviderId;
+  readonly savedSearchKeyProviders?: ReadonlySet<SearchProviderId> | readonly SearchProviderId[];
+  readonly onOpenResearchSettings?: () => void;
+  readonly pendingClarification?: ExploreClarifyCardItem | null;
+  readonly resolvedClarifications?: readonly ExploreClarifyCardItem[];
+  readonly onSubmitClarification?: (submission: ExploreClarifySubmission, turnId: string) => void;
+  readonly onSkipClarification?: (submission: ExploreClarifySubmission, turnId: string) => void;
+  readonly exploreProgress?: ExploreLiveProgressState | null;
+  readonly completedExploreProgressByMessageId?: Readonly<Record<string, ExploreLiveProgressState>>;
+  readonly onSkipExploreCritic?: () => void;
+  readonly steeringChips?: readonly ExploreSteeringChipItem[];
+  readonly onEnqueueSteering?: (text: string) => boolean;
+  readonly attachedSources?: readonly AttachedSourceItem[];
+  readonly onAttachedSourcesChange?: (
+    updater:
+      | readonly AttachedSourceItem[]
+      | ((prev: readonly AttachedSourceItem[]) => readonly AttachedSourceItem[]),
+  ) => void;
+  readonly onOpenExternalUrl?: (url: string) => void;
   readonly draftText: string;
   readonly onDraftChange: (text: string) => void;
   readonly referencedNodeIds: readonly string[];
@@ -113,7 +189,11 @@ export interface BrainstormChatPanelProps {
   readonly getUndoDisabledTitle?: (chatMessageId: string) => string | undefined;
   readonly canRedoMessage: (chatMessageId: string) => boolean;
   readonly getRedoDisabledTitle?: (chatMessageId: string) => string | undefined;
-  readonly onSendMessage: (text: string, referencedNodeIds: readonly string[]) => boolean;
+  readonly onSendMessage: (
+    text: string,
+    referencedNodeIds: readonly string[],
+    attachedSources?: readonly AttachedSourceItem[],
+  ) => boolean;
   readonly onExecuteNextAction?: (
     action: BrainstormSuggestedAction,
     sourceSummary: BrainstormAppliedSummary,
@@ -741,6 +821,102 @@ function renderUserContentWithMentions(
   );
 }
 
+function mapExploreStatusToStepGlyph(status: ExploreProgressStatus): BrainstormStepStatus {
+  switch (status) {
+    case "active":
+      return "running";
+    case "done":
+      return "done";
+    case "degraded":
+    case "aborted":
+      return "partial";
+    default:
+      return "pending";
+  }
+}
+
+function formatSearchChipLabels(
+  provider: SearchProviderId,
+  savedKeyProviders?: ReadonlySet<SearchProviderId> | readonly SearchProviderId[],
+): {
+  readonly enabled: boolean;
+  readonly full: string;
+  readonly short: string;
+} {
+  const savedSet =
+    savedKeyProviders === undefined
+      ? null
+      : savedKeyProviders instanceof Set
+        ? savedKeyProviders
+        : new Set<SearchProviderId>(savedKeyProviders);
+  const hasAnyDedicatedKey =
+    savedSet !== null &&
+    (savedSet.has("tavily") ||
+      savedSet.has("brave") ||
+      savedSet.has("exa") ||
+      savedSet.has("serper"));
+
+  switch (provider) {
+    case "off":
+      return { enabled: false, full: "仅模型", short: "仅模型" };
+    case "tavily":
+      return savedSet !== null && !savedSet.has("tavily")
+        ? { enabled: false, full: "Tavily · 缺 Key", short: "缺 Key" }
+        : { enabled: true, full: "Tavily 联网", short: "联网" };
+    case "brave":
+      return savedSet !== null && !savedSet.has("brave")
+        ? { enabled: false, full: "Brave · 缺 Key", short: "缺 Key" }
+        : { enabled: true, full: "Brave 联网", short: "联网" };
+    case "exa":
+      return savedSet !== null && !savedSet.has("exa")
+        ? { enabled: false, full: "Exa · 缺 Key", short: "缺 Key" }
+        : { enabled: true, full: "Exa 联网", short: "联网" };
+    case "serper":
+      return savedSet !== null && !savedSet.has("serper")
+        ? { enabled: false, full: "Serper · 缺 Key", short: "缺 Key" }
+        : { enabled: true, full: "Serper 联网", short: "联网" };
+    case "jina":
+      return { enabled: true, full: "Jina 联网", short: "联网" };
+    case "provider_native":
+      return { enabled: true, full: "模型联网", short: "联网" };
+    default:
+      if (savedSet !== null && !hasAnyDedicatedKey) {
+        return { enabled: false, full: "自动联网 · 缺 Key", short: "缺 Key" };
+      }
+      return { enabled: true, full: "自动联网", short: "联网" };
+  }
+}
+
+function formatExploreActivePhaseTitle(
+  progress: ExploreLiveProgressState,
+  isLive: boolean,
+): string {
+  if (!isLive) {
+    if (progress.phase === "aborted") {
+      return `已停止 · 已保留 ${progress.createdNodeCount} 个节点`;
+    }
+    return `探索 ${progress.steps.length || 4} 阶段`;
+  }
+  switch (progress.phase) {
+    case "clarifying":
+      return "正在思考探索框架";
+    case "waiting_user_answer":
+      return "等待确认探索方向";
+    case "critic_self_check":
+      return "正在优化空间排布与自检";
+    case "planning_and_executing":
+      return progress.searchCount > 0 || progress.fetchedSourceCount > 0
+        ? "正在联网调研并建图"
+        : "正在实时构建图谱节点";
+    case "converged":
+      return `探索 ${progress.steps.length || 4} 阶段`;
+    case "aborted":
+      return `已停止 · 已保留 ${progress.createdNodeCount} 个节点`;
+    default:
+      return "正在准备探索…";
+  }
+}
+
 export const BrainstormChatPanel = memo(function BrainstormChatPanel({
   workspaceId,
   nodes,
@@ -760,6 +936,23 @@ export const BrainstormChatPanel = memo(function BrainstormChatPanel({
   selectedModel,
   onSelectModel,
   onOpenModelSettings,
+  agentMode = "fast",
+  onChangeAgentMode,
+  searchProvider = "auto",
+  savedSearchKeyProviders,
+  onOpenResearchSettings,
+  pendingClarification = null,
+  resolvedClarifications = [],
+  onSubmitClarification,
+  onSkipClarification,
+  exploreProgress = null,
+  completedExploreProgressByMessageId,
+  onSkipExploreCritic,
+  steeringChips = [],
+  onEnqueueSteering,
+  attachedSources,
+  onAttachedSourcesChange,
+  onOpenExternalUrl,
   draftText,
   onDraftChange,
   referencedNodeIds,
@@ -797,6 +990,7 @@ export const BrainstormChatPanel = memo(function BrainstormChatPanel({
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const inputBoxRef = useRef<HTMLDivElement | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
   const contextRowRef = useRef<HTMLDivElement | null>(null);
   const contextPopoverRef = useRef<HTMLDivElement | null>(null);
   const mentionMenuRef = useRef<HTMLDivElement | null>(null);
@@ -823,6 +1017,20 @@ export const BrainstormChatPanel = memo(function BrainstormChatPanel({
   const [stepCardExpandedOverrides, setStepCardExpandedOverrides] = useState<
     Readonly<Record<string, boolean>>
   >({});
+  const [exploreProgressExpandedOverrides, setExploreProgressExpandedOverrides] = useState<
+    Readonly<Record<string, boolean>>
+  >({});
+  const [localAttachedSources, setLocalAttachedSources] = useState<readonly AttachedSourceItem[]>(
+    [],
+  );
+  const [attachError, setAttachError] = useState<string | null>(null);
+  const [steeringNotice, setSteeringNotice] = useState<string | null>(null);
+  const [criticSkipClickedTurnId, setCriticSkipClickedTurnId] = useState<string | null>(null);
+  const workspaceIdRef = useRef<string>(workspaceId);
+  workspaceIdRef.current = workspaceId;
+  const ingestGenerationRef = useRef<number>(0);
+  const isMountedRef = useRef<boolean>(true);
+  const [composerDragOver, setComposerDragOver] = useState(false);
   const [highlightedMessageId, setHighlightedMessageId] = useState<string | null>(null);
   const [modelMenuOpen, setModelMenuOpen] = useState(false);
   const [composerFocused, setComposerFocused] = useState(false);
@@ -841,6 +1049,14 @@ export const BrainstormChatPanel = memo(function BrainstormChatPanel({
     readonly width: number;
     readonly maxHeight: number;
   } | null>(null);
+
+  const isStreaming = streamingState?.status === "streaming";
+  const streamingStatus = streamingState?.status ?? null;
+  const isWaitingClarification = Boolean(
+    !isViewingHistoricalThread &&
+      ((pendingClarification && pendingClarification.submission === null) ||
+        (exploreProgress && exploreProgress.phase === "waiting_user_answer")),
+  );
 
   const activeNodes = useMemo(() => nodes.filter((n) => n.deletedAt === null), [nodes]);
   const activeEdges = useMemo(() => edges.filter((e) => e.deletedAt === null), [edges]);
@@ -913,12 +1129,180 @@ export const BrainstormChatPanel = memo(function BrainstormChatPanel({
     }
   }, []);
 
+  const currentAttachedSources = attachedSources ?? localAttachedSources;
+  const updateAttachedSources = useCallback(
+    (
+      updater:
+        | readonly AttachedSourceItem[]
+        | ((prev: readonly AttachedSourceItem[]) => readonly AttachedSourceItem[]),
+    ) => {
+      if (onAttachedSourcesChange) {
+        onAttachedSourcesChange(updater);
+      } else {
+        setLocalAttachedSources((prev) =>
+          typeof updater === "function" ? updater(prev) : updater,
+        );
+      }
+    },
+    [onAttachedSourcesChange],
+  );
+
+  const appendAttachedSources = useCallback(
+    (incoming: readonly AttachedSourceItem[]) => {
+      if (incoming.length === 0) return;
+      updateAttachedSources((prev) => {
+        const seen = new Set(prev.map((item) => item.id));
+        const next = [...prev];
+        for (const item of incoming) {
+          if (!seen.has(item.id)) {
+            seen.add(item.id);
+            next.push(item);
+          }
+        }
+        return next;
+      });
+      setAttachError(null);
+    },
+    [updateAttachedSources],
+  );
+
+  const removeAttachedSource = useCallback(
+    (id: string) => {
+      updateAttachedSources((prev) => prev.filter((item) => item.id !== id));
+    },
+    [updateAttachedSources],
+  );
+
+  const handleIngestFiles = useCallback(
+    async (files: FileList | readonly File[] | null | undefined) => {
+      if (!files || files.length === 0 || inert || isStreaming) return;
+      const targetWsId = workspaceIdRef.current;
+      const gen = ingestGenerationRef.current;
+      const added: AttachedSourceItem[] = [];
+      let lastError: string | null = null;
+      for (const file of Array.from(files)) {
+        const res = await ingestMarkdownOrTextBlob(file);
+        if (
+          !isMountedRef.current ||
+          workspaceIdRef.current !== targetWsId ||
+          ingestGenerationRef.current !== gen
+        ) {
+          return;
+        }
+        if (res.ok) {
+          added.push(res.attachment);
+        } else {
+          lastError = res.error;
+        }
+      }
+      if (
+        !isMountedRef.current ||
+        workspaceIdRef.current !== targetWsId ||
+        ingestGenerationRef.current !== gen
+      ) {
+        return;
+      }
+      if (added.length > 0) {
+        appendAttachedSources(added);
+      }
+      if (lastError) {
+        setAttachError(lastError);
+      }
+    },
+    [appendAttachedSources, inert, isStreaming],
+  );
+
+  const handleFileInputChange = useCallback(
+    (e: ReactChangeEvent<HTMLInputElement>) => {
+      const files = e.currentTarget.files;
+      if (!inert && !isStreaming) {
+        void handleIngestFiles(files);
+      }
+      e.currentTarget.value = "";
+    },
+    [handleIngestFiles, inert, isStreaming],
+  );
+
+  const handleComposerPaste = useCallback(
+    (e: ReactClipboardEvent<HTMLTextAreaElement>) => {
+      if (inert || isStreaming || composingRef.current) {
+        return;
+      }
+      const pastedText = e.clipboardData?.getData("text/plain") ?? "";
+      if (pastedText.length === 0) {
+        return;
+      }
+      const longTextAttachment = buildLongTextAttachment(pastedText);
+      if (longTextAttachment) {
+        e.preventDefault();
+        appendAttachedSources([longTextAttachment]);
+        return;
+      }
+      const urls = extractUrlsFromText(pastedText);
+      if (urls.length > 0) {
+        const urlAttachments: AttachedSourceItem[] = urls.map((u) => ({
+          id: u.id,
+          kind: "url",
+          title: u.hostname,
+          label: u.label,
+          content: u.url,
+          url: u.url,
+          charCount: u.url.length,
+          truncated: false,
+        }));
+        appendAttachedSources(urlAttachments);
+      }
+    },
+    [appendAttachedSources, inert, isStreaming],
+  );
+
+  const handleComposerDragOver = useCallback(
+    (e: ReactDragEvent<HTMLDivElement>) => {
+      if (inert || isStreaming || composingRef.current) {
+        setComposerDragOver(false);
+        return;
+      }
+      if (e.dataTransfer?.types?.includes("Files")) {
+        e.preventDefault();
+        setComposerDragOver(true);
+      }
+    },
+    [inert, isStreaming],
+  );
+
+  const handleComposerDragLeave = useCallback((e: ReactDragEvent<HTMLDivElement>) => {
+    if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+      setComposerDragOver(false);
+    }
+  }, []);
+
+  const handleComposerDrop = useCallback(
+    (e: ReactDragEvent<HTMLDivElement>) => {
+      setComposerDragOver(false);
+      if (inert || isStreaming || composingRef.current) {
+        return;
+      }
+      if (e.dataTransfer?.files && e.dataTransfer.files.length > 0) {
+        e.preventDefault();
+        void handleIngestFiles(e.dataTransfer.files);
+      }
+    },
+    [handleIngestFiles, inert, isStreaming],
+  );
+
   useEffect(() => {
     void workspaceId;
+    ingestGenerationRef.current += 1;
+    setLocalAttachedSources([]);
     setMentionTrigger(null);
     setContextPopoverOpen(false);
     setModelMenuOpen(false);
     setStepCardExpandedOverrides({});
+    setExploreProgressExpandedOverrides({});
+    setAttachError(null);
+    setSteeringNotice(null);
+    setCriticSkipClickedTurnId(null);
+    setComposerDragOver(false);
     clearChipDispatchLockTimer();
     chipDispatchLockRef.current = false;
     if (highlightTimerRef.current !== null) {
@@ -930,7 +1314,10 @@ export const BrainstormChatPanel = memo(function BrainstormChatPanel({
   }, [clearChipDispatchLockTimer, onPreviewTargetNodes, workspaceId]);
 
   useEffect(() => {
+    isMountedRef.current = true;
     return () => {
+      isMountedRef.current = false;
+      ingestGenerationRef.current += 1;
       onPreviewTargetNodes?.([]);
       clearChipDispatchLockTimer();
       chipDispatchLockRef.current = false;
@@ -1413,9 +1800,6 @@ export const BrainstormChatPanel = memo(function BrainstormChatPanel({
     el.style.height = `${nextH}px`;
   }, [compactMobileMode, draftText, isMobile]);
 
-  const isStreaming = streamingState?.status === "streaming";
-  const streamingStatus = streamingState?.status ?? null;
-
   // Release rapid-click chip dispatch lock and clear hover preview when streaming state settles
   useEffect(() => {
     void streamingStatus;
@@ -1426,8 +1810,16 @@ export const BrainstormChatPanel = memo(function BrainstormChatPanel({
     } else {
       clearChipDispatchLockTimer();
       chipDispatchLockRef.current = false;
+      setSteeringNotice(null);
+      setCriticSkipClickedTurnId(null);
     }
   }, [clearChipDispatchLockTimer, isStreaming, onPreviewTargetNodes, streamingStatus]);
+
+  useEffect(() => {
+    if (criticSkipClickedTurnId !== null && exploreProgress?.turnId !== criticSkipClickedTurnId) {
+      setCriticSkipClickedTurnId(null);
+    }
+  }, [criticSkipClickedTurnId, exploreProgress?.turnId]);
 
   // Also release chip dispatch lock whenever messages update (e.g. fast completion or new turn appended)
   useEffect(() => {
@@ -1586,9 +1978,38 @@ export const BrainstormChatPanel = memo(function BrainstormChatPanel({
   ]);
 
   const handleSubmit = useCallback(() => {
-    if (inert || isStreaming) return;
+    if (inert) return;
     const trimmed = draftText.trim();
-    if (trimmed.length === 0) return;
+
+    // Mid-run live steering while streaming (v1.2 Explore Mode)
+    if (isStreaming) {
+      if (isWaitingClarification) {
+        setSteeringNotice("请先确认或跳过上方澄清卡片，再继续输入");
+        return;
+      }
+      if (trimmed.length === 0 || !onEnqueueSteering) {
+        return;
+      }
+      const enqueued = onEnqueueSteering(trimmed);
+      if (enqueued) {
+        setSteeringNotice(null);
+        onDraftChange("");
+        setMentionTrigger(null);
+        stickyBottomRef.current = true;
+      } else {
+        setSteeringNotice("当前阶段暂不支持中途纠偏，原输入已保留");
+      }
+      return;
+    }
+
+    const hasAttachments = currentAttachedSources.length > 0;
+    if (trimmed.length === 0 && !hasAttachments) return;
+    const effectiveMessage =
+      trimmed.length > 0
+        ? trimmed
+        : currentAttachedSources.length === 1 && currentAttachedSources[0]?.url
+          ? `请分析并拆解网页资料：${currentAttachedSources[0].url}`
+          : "请分析并拆解已附资料";
 
     // Collect referenced node IDs via span-masked working copy across all 3 passes so longer tokens
     // like "@AI 架构" mask their matched span with "\0" and NEVER also match shorter prefixes like "@AI".
@@ -1597,7 +2018,7 @@ export const BrainstormChatPanel = memo(function BrainstormChatPanel({
     const tracked = trackedMentionsByWsRef.current.get(workspaceId) ?? [];
     const trackedTokenSet = new Set<string>();
     const trackedIdSet = new Set<string>(tracked.map((entry) => entry.id));
-    let workingText = trimmed;
+    let workingText = effectiveMessage;
     const maskSpan = (src: string, start: number, len: number): string =>
       `${src.slice(0, start)}${"\0".repeat(len)}${src.slice(start + len)}`;
 
@@ -1656,16 +2077,25 @@ export const BrainstormChatPanel = memo(function BrainstormChatPanel({
     matchedRefs.sort((a, b) => a.index - b.index);
     const finalRefs = matchedRefs.map((entry) => entry.id);
 
-    const accepted = onSendMessage(trimmed, finalRefs);
+    const sourcesSnapshot = hasAttachments ? [...currentAttachedSources] : undefined;
+    const accepted = sourcesSnapshot
+      ? onSendMessage(effectiveMessage, finalRefs, sourcesSnapshot)
+      : onSendMessage(effectiveMessage, finalRefs);
     if (!accepted) {
       return;
     }
 
     trackedMentionsByWsRef.current.delete(workspaceId);
+    ingestGenerationRef.current += 1;
     setMentionTrigger(null);
+    setAttachError(null);
+    setSteeringNotice(null);
     stickyBottomRef.current = true;
     onDraftChange("");
     onReferencedNodeIdsChange([]);
+    if (hasAttachments) {
+      updateAttachedSources([]);
+    }
 
     // Designer §6: on mobile, keep keyboard focus on input for rapid continuous brainstorming
     if (isMobile) {
@@ -1675,22 +2105,27 @@ export const BrainstormChatPanel = memo(function BrainstormChatPanel({
     }
   }, [
     activeNodes,
+    currentAttachedSources,
     draftText,
     inert,
     isMobile,
     isStreaming,
+    isWaitingClarification,
     nodeById,
     nodeIdRemap,
     onDraftChange,
+    onEnqueueSteering,
     onReferencedNodeIdsChange,
     onSendMessage,
     referencedNodeIds,
+    updateAttachedSources,
     workspaceId,
   ]);
 
   const handleInputChange = useCallback(
     (nextValue: string, selectionStart: number | null) => {
       onDraftChange(nextValue);
+      setSteeringNotice(null);
       const tracked = trackedMentionsByWsRef.current.get(workspaceId);
       if (tracked && tracked.length > 0) {
         const surviving = tracked.filter((entry) => nextValue.includes(entry.token));
@@ -1756,6 +2191,14 @@ export const BrainstormChatPanel = memo(function BrainstormChatPanel({
         }
       }
 
+      // Shift+Tab toggles 快速 ↔ 探索 when composer textarea is focused (Designer §1.1)
+      if (!mentionMenuVisible && e.key === "Tab" && e.shiftKey && onChangeAgentMode) {
+        e.preventDefault();
+        e.stopPropagation();
+        onChangeAgentMode(agentMode === "explore" ? "fast" : "explore");
+        return;
+      }
+
       if (e.key === "Enter" && !e.shiftKey) {
         // Plain Enter OR Cmd/Ctrl+Enter sends; Shift+Enter inserts newline
         e.preventDefault();
@@ -1765,7 +2208,15 @@ export const BrainstormChatPanel = memo(function BrainstormChatPanel({
         }
       }
     },
-    [handleSubmit, insertMentionCandidate, mentionActiveIdx, mentionCandidates, mentionMenuVisible],
+    [
+      agentMode,
+      handleSubmit,
+      insertMentionCandidate,
+      mentionActiveIdx,
+      mentionCandidates,
+      mentionMenuVisible,
+      onChangeAgentMode,
+    ],
   );
 
   const handleChipClick = useCallback(
@@ -2110,6 +2561,195 @@ export const BrainstormChatPanel = memo(function BrainstormChatPanel({
       );
     },
     [onStopStreaming, stepCardExpandedOverrides],
+  );
+
+  const renderExploreProgressCard = useCallback(
+    (keyId: string, progress: ExploreLiveProgressState, isLive: boolean) => {
+      const override = exploreProgressExpandedOverrides[keyId];
+      // Default collapsed on completed turns; live turns start compact & expandable (Designer §3.1)
+      const isExpanded = override !== undefined ? override : false;
+      const totalSteps = Math.max(progress.steps.length, 4);
+      const activeIdx = progress.steps.findIndex((s) => s.status === "active");
+      const doneCount = progress.steps.filter(
+        (s) => s.status === "done" || s.status === "degraded",
+      ).length;
+      const stageNumber =
+        activeIdx >= 0 ? activeIdx + 1 : Math.min(totalSteps, Math.max(1, doneCount));
+      const headline = formatExploreActivePhaseTitle(progress, isLive);
+      const sourceCount = Math.max(progress.fetchedSourceCount, progress.sourceDomains.length);
+      const statsParts: string[] = [];
+      if (sourceCount > 0) {
+        statsParts.push(`${sourceCount} 篇来源`);
+      }
+      if (progress.createdNodeCount > 0) {
+        statsParts.push(`+${progress.createdNodeCount} 节点`);
+      }
+      const statsLabel = statsParts.join(" · ");
+      const isCriticActive =
+        isLive &&
+        (progress.phase === "critic_self_check" ||
+          progress.steps.some((s) => s.id === "critic" && s.status === "active"));
+      const hasActiveCriticRow =
+        isExpanded &&
+        isLive &&
+        progress.steps.some((s) => s.id === "critic" && s.status === "active");
+      const isCriticSkipPending = criticSkipClickedTurnId === progress.turnId;
+      const handleClickSkipCritic = () => {
+        if (isCriticSkipPending || !onSkipExploreCritic) return;
+        setCriticSkipClickedTurnId(progress.turnId);
+        onSkipExploreCritic();
+      };
+
+      return (
+        <section
+          className={`explore-progress ${isLive ? "is-live" : "is-done"} ${isExpanded ? "is-expanded" : "is-collapsed"}`.trim()}
+          data-explore-progress={isLive ? "live" : "done"}
+          data-explore-phase={progress.phase}
+          data-explore-expanded={isExpanded ? "true" : "false"}
+          aria-label="探索进度"
+        >
+          <div className="explore-progress__head">
+            <div className="explore-progress__head-left">
+              <StepStatusGlyph
+                status={
+                  isLive
+                    ? "running"
+                    : progress.phase === "aborted" || progress.researchDegraded
+                      ? "partial"
+                      : "done"
+                }
+              />
+              <span className="explore-progress__title">{headline}</span>
+              {isLive ? (
+                <span className="explore-progress__stage-count">
+                  {stageNumber} / {totalSteps}
+                </span>
+              ) : null}
+            </div>
+            <div className="explore-progress__head-right">
+              {statsLabel ? <span className="explore-progress__stats">{statsLabel}</span> : null}
+              {isCriticActive && !hasActiveCriticRow && onSkipExploreCritic ? (
+                <button
+                  type="button"
+                  className="explore-progress__skip-critic"
+                  data-explore-skip-critic="true"
+                  disabled={isCriticSkipPending}
+                  onClick={handleClickSkipCritic}
+                >
+                  {isCriticSkipPending ? "已跳过" : "跳过自检"}
+                </button>
+              ) : null}
+              <button
+                type="button"
+                className="explore-progress__toggle"
+                data-explore-progress-toggle={keyId}
+                aria-expanded={isExpanded}
+                onClick={() =>
+                  setExploreProgressExpandedOverrides((prev) => ({
+                    ...prev,
+                    [keyId]: !isExpanded,
+                  }))
+                }
+              >
+                {isExpanded ? "收起" : "展开"}
+              </button>
+            </div>
+          </div>
+
+          {isExpanded ? (
+            <ul className="explore-progress__steps" data-explore-progress-steps="true">
+              {progress.steps.map((step) => {
+                const stepQueries =
+                  step.id === "research" ? (step.queries ?? progress.searchQueries) : [];
+                const stepDomains =
+                  step.id === "research" ? (step.domains ?? progress.sourceDomains) : [];
+                const safeDomains = stepDomains.filter((d) => validatePublicResearchUrl(d.url).ok);
+                const isCriticRowActive =
+                  isLive && step.id === "critic" && step.status === "active";
+                return (
+                  <li
+                    key={`${keyId}-${step.id}`}
+                    className={`explore-progress__step is-${step.status}`}
+                    data-explore-step={step.id}
+                    data-explore-step-status={step.status}
+                  >
+                    <div className="explore-progress__step-main">
+                      <StepStatusGlyph status={mapExploreStatusToStepGlyph(step.status)} />
+                      <span className="explore-progress__step-label">{step.label}</span>
+                      {step.metric ? (
+                        <span className="explore-progress__step-metric">{step.metric}</span>
+                      ) : step.status === "pending" ? (
+                        <span className="explore-progress__step-metric is-muted">待执行</span>
+                      ) : null}
+                      {isCriticRowActive && onSkipExploreCritic ? (
+                        <button
+                          type="button"
+                          className="explore-progress__skip-critic"
+                          data-explore-skip-critic="true"
+                          data-explore-skip-critic-row="true"
+                          disabled={isCriticSkipPending}
+                          onClick={handleClickSkipCritic}
+                        >
+                          {isCriticSkipPending ? "已跳过" : "跳过自检"}
+                        </button>
+                      ) : null}
+                    </div>
+
+                    {step.id === "research" &&
+                    (stepQueries.length > 0 || safeDomains.length > 0) ? (
+                      <div className="explore-progress__tags">
+                        {stepQueries.map((query) => (
+                          <span
+                            key={`${keyId}-q-${query}`}
+                            className="explore-progress__qtag"
+                            data-explore-query-chip="true"
+                          >
+                            ⌕ {query}
+                          </span>
+                        ))}
+                        {safeDomains.map((dom) => (
+                          <a
+                            key={`${keyId}-d-${dom.url}`}
+                            href={dom.url}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="explore-progress__dtag"
+                            data-explore-domain-chip="true"
+                            title={dom.title ? `${dom.title} (${dom.domain})` : dom.domain}
+                            onClick={(e) => {
+                              if (onOpenExternalUrl) {
+                                e.preventDefault();
+                                onOpenExternalUrl(dom.url);
+                              }
+                            }}
+                          >
+                            {dom.domain} ↗
+                          </a>
+                        ))}
+                      </div>
+                    ) : null}
+
+                    {step.id === "research" && progress.researchDegraded ? (
+                      <div className="explore-progress__degraded" data-explore-degraded="true">
+                        {progress.researchDegradedDetail || "联网受限，已切换模型内置知识继续探索"}
+                      </div>
+                    ) : step.detail ? (
+                      <div className="explore-progress__detail">{step.detail}</div>
+                    ) : null}
+                  </li>
+                );
+              })}
+            </ul>
+          ) : null}
+        </section>
+      );
+    },
+    [
+      criticSkipClickedTurnId,
+      exploreProgressExpandedOverrides,
+      onOpenExternalUrl,
+      onSkipExploreCritic,
+    ],
   );
 
   const renderReceiptCard = useCallback(
@@ -2692,129 +3332,186 @@ export const BrainstormChatPanel = memo(function BrainstormChatPanel({
                 : [];
             let primaryClaimed = false;
 
+            const boundClarifications = resolvedClarifications.filter(
+              (item) => item.assistantMessageId === msg.id,
+            );
+
             return (
-              <div
-                key={msg.id}
-                className={`chat-msg chat-msg--ai ${isHighlighted ? "is-highlighted" : ""}`.trim()}
-                data-chat-msg-id={msg.id}
-                data-chat-msg-highlighted={isHighlighted ? "true" : undefined}
-              >
-                {hasFactSummary && factParts ? (
-                  <div className="chat-msg__fact-block">
-                    <p className="chat-msg__fact" data-chat-fact-summary="true">
-                      {factParts.prefix ? (
-                        <strong className="chat-msg__fact-prefix">{factParts.prefix}</strong>
-                      ) : null}
-                      <span>{factParts.rest}</span>
-                    </p>
-                    {honestSupplement ? (
-                      <p className="chat-msg__supplement" data-chat-honest-supplement="true">
-                        {honestSupplement}
+              <Fragment key={msg.id}>
+                {boundClarifications.map((item) => (
+                  <div
+                    key={`clarify-resolved-${item.turnId}-${item.toolCallId}`}
+                    className="chat-msg chat-msg--ai chat-msg--clarify"
+                    data-chat-clarify-turn={item.turnId}
+                  >
+                    <ExploreClarifyCard
+                      key={`${item.turnId}:${item.toolCallId}`}
+                      requestId={`${item.turnId}:${item.toolCallId}`}
+                      questions={item.questions}
+                      summary={item.summary}
+                      submission={item.submission}
+                      summaryLine={item.summaryLine}
+                      onSubmit={(sub) => onSubmitClarification?.(sub, item.turnId)}
+                      onSkip={(sub) => onSkipClarification?.(sub, item.turnId)}
+                    />
+                  </div>
+                ))}
+                <div
+                  className={`chat-msg chat-msg--ai ${isHighlighted ? "is-highlighted" : ""}`.trim()}
+                  data-chat-msg-id={msg.id}
+                  data-chat-msg-highlighted={isHighlighted ? "true" : undefined}
+                >
+                  {hasFactSummary && factParts ? (
+                    <div className="chat-msg__fact-block">
+                      <p className="chat-msg__fact" data-chat-fact-summary="true">
+                        {factParts.prefix ? (
+                          <strong className="chat-msg__fact-prefix">{factParts.prefix}</strong>
+                        ) : null}
+                        <span>{factParts.rest}</span>
                       </p>
-                    ) : null}
-                  </div>
-                ) : msg.content.trim().length > 0 ? (
-                  <div className="chat-msg__ai-text">
-                    <SafeMarkdown content={msg.content} />
-                  </div>
-                ) : null}
+                      {honestSupplement ? (
+                        <p className="chat-msg__supplement" data-chat-honest-supplement="true">
+                          {honestSupplement}
+                        </p>
+                      ) : null}
+                    </div>
+                  ) : msg.content.trim().length > 0 ? (
+                    <div className="chat-msg__ai-text">
+                      <SafeMarkdown content={msg.content} />
+                    </div>
+                  ) : null}
 
-                {showStepCard && summary
-                  ? renderStepCard({
-                      keyId: msg.id,
-                      mode: "completed",
-                      steps: stepSummaries,
-                      stepsPlanned: Math.max(summary.stepsPlanned ?? 0, stepSummaries.length),
-                      ...(summary.stepsCompleted !== undefined
-                        ? { stepsCompleted: summary.stepsCompleted }
-                        : {}),
-                      defaultExpanded: isLatestAssistant && !isStreaming,
-                    })
-                  : null}
+                  {completedExploreProgressByMessageId?.[msg.id]
+                    ? renderExploreProgressCard(
+                        `done-explore-${msg.id}`,
+                        completedExploreProgressByMessageId[msg.id] as ExploreLiveProgressState,
+                        false,
+                      )
+                    : showStepCard && summary
+                      ? renderStepCard({
+                          keyId: msg.id,
+                          mode: "completed",
+                          steps: stepSummaries,
+                          stepsPlanned: Math.max(summary.stepsPlanned ?? 0, stepSummaries.length),
+                          ...(summary.stepsCompleted !== undefined
+                            ? { stepsCompleted: summary.stepsCompleted }
+                            : {}),
+                          defaultExpanded: isLatestAssistant && !isStreaming,
+                        })
+                      : null}
 
-                {showReceipt
-                  ? renderReceiptCard(
-                      msg.id,
-                      turnNum,
-                      summary,
-                      Boolean(failedInfo?.partialCompleted),
-                    )
-                  : null}
+                  {showReceipt
+                    ? renderReceiptCard(
+                        msg.id,
+                        turnNum,
+                        summary,
+                        Boolean(failedInfo?.partialCompleted),
+                      )
+                    : null}
 
-                {suggestedActions.length > 0 && summary ? (
-                  <div className="chat-next-actions" data-chat-next-actions="true">
-                    {suggestedActions.map((action) => {
-                      const isPrimary = action.primary && !primaryClaimed;
-                      if (isPrimary) {
-                        primaryClaimed = true;
-                      }
-                      const resolvedTargets = (action.targetNodeIds ?? [])
-                        .map((id) => resolveCurrentNodeId(id, nodeIdRemap))
-                        .filter((id) => nodeById.has(id));
-                      return (
-                        <button
-                          key={`${msg.id}-next-${action.kind}-${action.label}`}
-                          type="button"
-                          className={`chat-next-chip ${isPrimary ? "chat-next-chip--primary" : "chat-next-chip--secondary"}`}
-                          data-chat-next-chip={action.kind}
-                          data-chat-next-primary={isPrimary ? "true" : "false"}
-                          disabled={isStreaming}
-                          onMouseEnter={() => {
-                            if (resolvedTargets.length > 0) {
-                              onPreviewTargetNodes?.(resolvedTargets);
-                            }
-                          }}
-                          onMouseLeave={() => onPreviewTargetNodes?.([])}
-                          onFocus={() => {
-                            if (resolvedTargets.length > 0) {
-                              onPreviewTargetNodes?.(resolvedTargets);
-                            }
-                          }}
-                          onBlur={() => onPreviewTargetNodes?.([])}
-                          onClick={() => handleNextActionChipClick(action, summary, msg.id)}
-                        >
-                          <span className="chat-next-chip__label">{action.label}</span>
-                        </button>
-                      );
-                    })}
-                  </div>
-                ) : null}
+                  {suggestedActions.length > 0 && summary ? (
+                    <div className="chat-next-actions" data-chat-next-actions="true">
+                      {suggestedActions.map((action) => {
+                        const isPrimary = action.primary && !primaryClaimed;
+                        if (isPrimary) {
+                          primaryClaimed = true;
+                        }
+                        const resolvedTargets = (action.targetNodeIds ?? [])
+                          .map((id) => resolveCurrentNodeId(id, nodeIdRemap))
+                          .filter((id) => nodeById.has(id));
+                        return (
+                          <button
+                            key={`${msg.id}-next-${action.kind}-${action.label}`}
+                            type="button"
+                            className={`chat-next-chip ${isPrimary ? "chat-next-chip--primary" : "chat-next-chip--secondary"}`}
+                            data-chat-next-chip={action.kind}
+                            data-chat-next-primary={isPrimary ? "true" : "false"}
+                            disabled={isStreaming}
+                            onMouseEnter={() => {
+                              if (resolvedTargets.length > 0) {
+                                onPreviewTargetNodes?.(resolvedTargets);
+                              }
+                            }}
+                            onMouseLeave={() => onPreviewTargetNodes?.([])}
+                            onFocus={() => {
+                              if (resolvedTargets.length > 0) {
+                                onPreviewTargetNodes?.(resolvedTargets);
+                              }
+                            }}
+                            onBlur={() => onPreviewTargetNodes?.([])}
+                            onClick={() => handleNextActionChipClick(action, summary, msg.id)}
+                          >
+                            <span className="chat-next-chip__label">{action.label}</span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  ) : null}
 
-                {failedInfo && !suggestedActions.some((a) => a.kind === "retry_failed") ? (
-                  <div className="chat-msg__error-row" data-chat-error-row={msg.id}>
-                    <span>
-                      {failedInfo.errorMessage?.trim()
-                        ? `生成中断 · ${
-                            failedInfo.errorMessage.trim().length > 48
-                              ? `${failedInfo.errorMessage.trim().slice(0, 47)}…`
-                              : failedInfo.errorMessage.trim()
-                          }`
-                        : "生成中断"}
-                    </span>
-                    <span aria-hidden="true">·</span>
-                    <button
-                      type="button"
-                      className="chat-msg__retry-btn"
-                      data-chat-retry-btn={msg.id}
-                      disabled={isStreaming}
-                      onClick={() =>
-                        onRetryTurn(
-                          failedInfo.userContent,
-                          failedInfo.referencedNodeIds,
-                          failedInfo.assistantMessageId,
-                        )
-                      }
-                    >
-                      重试
-                    </button>
-                  </div>
-                ) : null}
-              </div>
+                  {failedInfo && !suggestedActions.some((a) => a.kind === "retry_failed") ? (
+                    <div className="chat-msg__error-row" data-chat-error-row={msg.id}>
+                      <span>
+                        {failedInfo.errorMessage?.trim()
+                          ? `生成中断 · ${
+                              failedInfo.errorMessage.trim().length > 48
+                                ? `${failedInfo.errorMessage.trim().slice(0, 47)}…`
+                                : failedInfo.errorMessage.trim()
+                            }`
+                          : "生成中断"}
+                      </span>
+                      <span aria-hidden="true">·</span>
+                      <button
+                        type="button"
+                        className="chat-msg__retry-btn"
+                        data-chat-retry-btn={msg.id}
+                        disabled={isStreaming}
+                        onClick={() =>
+                          onRetryTurn(
+                            failedInfo.userContent,
+                            failedInfo.referencedNodeIds,
+                            failedInfo.assistantMessageId,
+                          )
+                        }
+                      >
+                        重试
+                      </button>
+                    </div>
+                  ) : null}
+                </div>
+              </Fragment>
             );
           })}
 
-          {/* Live in-flight turn: single in-place step card ONLY (raw unverified model draft hidden during streaming) */}
-          {streamingState && streamingState.status === "streaming" ? (
+          {/* Unbound resolved clarifications (e.g. standalone panel usage without assistantMessageId) */}
+          {!isViewingHistoricalThread
+            ? resolvedClarifications
+                .filter(
+                  (item) =>
+                    !item.assistantMessageId &&
+                    (!streamingState || item.turnId !== streamingState.turnId),
+                )
+                .map((item) => (
+                  <div
+                    key={`clarify-resolved-${item.turnId}-${item.toolCallId}`}
+                    className="chat-msg chat-msg--ai chat-msg--clarify"
+                    data-chat-clarify-turn={item.turnId}
+                  >
+                    <ExploreClarifyCard
+                      key={`${item.turnId}:${item.toolCallId}`}
+                      requestId={`${item.turnId}:${item.toolCallId}`}
+                      questions={item.questions}
+                      summary={item.summary}
+                      submission={item.submission}
+                      summaryLine={item.summaryLine}
+                      onSubmit={(sub) => onSubmitClarification?.(sub, item.turnId)}
+                      onSkip={(sub) => onSkipClarification?.(sub, item.turnId)}
+                    />
+                  </div>
+                ))
+            : null}
+
+          {/* Live in-flight turn */}
+          {!isViewingHistoricalThread && streamingState && streamingState.status === "streaming" ? (
             <>
               {!messages.some((m) => m.id === streamingState.userMessageId) ? (
                 <div
@@ -2838,26 +3535,110 @@ export const BrainstormChatPanel = memo(function BrainstormChatPanel({
                 </div>
               ) : null}
 
-              <div
-                className="chat-msg chat-msg--ai is-streaming"
-                data-chat-streaming="true"
-                data-chat-msg-id={streamingState.assistantMessageId}
-              >
-                {renderStepCard({
-                  keyId: `live-${streamingState.turnId}`,
-                  mode: "streaming",
-                  steps: streamingState.steps ?? [],
-                  stepsPlanned: Math.max(
-                    streamingState.stepsPlanned ?? 0,
-                    streamingState.steps?.length ?? 0,
-                  ),
-                  ...(streamingState.currentStep !== undefined
-                    ? { currentStep: streamingState.currentStep }
-                    : {}),
-                  defaultExpanded: true,
-                })}
-              </div>
+              {resolvedClarifications
+                .filter(
+                  (item) =>
+                    item.turnId === streamingState.turnId &&
+                    (!item.assistantMessageId ||
+                      !messages.some((m) => m.id === item.assistantMessageId)),
+                )
+                .map((item) => (
+                  <div
+                    key={`clarify-resolved-live-${item.turnId}-${item.toolCallId}`}
+                    className="chat-msg chat-msg--ai chat-msg--clarify"
+                    data-chat-clarify-turn={item.turnId}
+                  >
+                    <ExploreClarifyCard
+                      key={`${item.turnId}:${item.toolCallId}`}
+                      requestId={`${item.turnId}:${item.toolCallId}`}
+                      questions={item.questions}
+                      summary={item.summary}
+                      submission={item.submission}
+                      summaryLine={item.summaryLine}
+                      onSubmit={(sub) => onSubmitClarification?.(sub, item.turnId)}
+                      onSkip={(sub) => onSkipClarification?.(sub, item.turnId)}
+                    />
+                  </div>
+                ))}
+
+              {pendingClarification && pendingClarification.submission === null ? (
+                <div
+                  className="chat-msg chat-msg--ai chat-msg--clarify"
+                  data-chat-clarify-pending="true"
+                  data-chat-clarify-turn={pendingClarification.turnId}
+                >
+                  <ExploreClarifyCard
+                    key={`${pendingClarification.turnId}:${pendingClarification.toolCallId}`}
+                    requestId={`${pendingClarification.turnId}:${pendingClarification.toolCallId}`}
+                    questions={pendingClarification.questions}
+                    summary={pendingClarification.summary}
+                    submission={pendingClarification.submission}
+                    summaryLine={pendingClarification.summaryLine}
+                    onSubmit={(sub) => onSubmitClarification?.(sub, pendingClarification.turnId)}
+                    onSkip={(sub) => onSkipClarification?.(sub, pendingClarification.turnId)}
+                  />
+                </div>
+              ) : null}
+
+              {steeringChips
+                .filter((chip) => chip.turnId === streamingState.turnId)
+                .map((chip) => (
+                  <div
+                    key={chip.id}
+                    className="chat-msg chat-msg--steering"
+                    data-chat-steering-chip="true"
+                  >
+                    <span className="chat-steering-pill">已补充纠偏 · {chip.text}</span>
+                  </div>
+                ))}
+
+              {!pendingClarification || pendingClarification.submission !== null ? (
+                <div
+                  className="chat-msg chat-msg--ai is-streaming"
+                  data-chat-streaming="true"
+                  data-chat-msg-id={streamingState.assistantMessageId}
+                >
+                  {exploreProgress && exploreProgress.mode === "explore"
+                    ? renderExploreProgressCard(
+                        `live-explore-${streamingState.turnId}`,
+                        exploreProgress,
+                        true,
+                      )
+                    : renderStepCard({
+                        keyId: `live-${streamingState.turnId}`,
+                        mode: "streaming",
+                        steps: streamingState.steps ?? [],
+                        stepsPlanned: Math.max(
+                          streamingState.stepsPlanned ?? 0,
+                          streamingState.steps?.length ?? 0,
+                        ),
+                        ...(streamingState.currentStep !== undefined
+                          ? { currentStep: streamingState.currentStep }
+                          : {}),
+                        defaultExpanded: true,
+                      })}
+                </div>
+              ) : null}
             </>
+          ) : !isViewingHistoricalThread &&
+            pendingClarification &&
+            pendingClarification.submission === null ? (
+            <div
+              className="chat-msg chat-msg--ai chat-msg--clarify"
+              data-chat-clarify-pending="true"
+              data-chat-clarify-turn={pendingClarification.turnId}
+            >
+              <ExploreClarifyCard
+                key={`${pendingClarification.turnId}:${pendingClarification.toolCallId}`}
+                requestId={`${pendingClarification.turnId}:${pendingClarification.toolCallId}`}
+                questions={pendingClarification.questions}
+                summary={pendingClarification.summary}
+                submission={pendingClarification.submission}
+                summaryLine={pendingClarification.summaryLine}
+                onSubmit={(sub) => onSubmitClarification?.(sub, pendingClarification.turnId)}
+                onSkip={(sub) => onSkipClarification?.(sub, pendingClarification.turnId)}
+              />
+            </div>
           ) : null}
         </div>
       )}
@@ -3009,16 +3790,105 @@ export const BrainstormChatPanel = memo(function BrainstormChatPanel({
           </div>
         ) : null}
 
-        {/* Composer Input Box */}
-        <div ref={inputBoxRef} className="brainstorm-chat__input-box">
+        {/* Composer Input Box (v1.2 two-row monochrome composer: attachments + textarea + mode/research/actions toolbar) */}
+        {/* biome-ignore lint/a11y/noStaticElementInteractions: file drop zone wrapping interactive composer textarea and file attach button */}
+        <div
+          ref={inputBoxRef}
+          className={`brainstorm-chat__input-box brainstorm-chat__input-box--v12 ${composerDragOver ? "is-drag-over" : ""}`.trim()}
+          data-composer-mode={agentMode}
+          onDragOver={handleComposerDragOver}
+          onDragLeave={handleComposerDragLeave}
+          onDrop={handleComposerDrop}
+        >
+          {currentAttachedSources.length > 0 ? (
+            <div className="brainstorm-chat__attachments" data-chat-attachments="true">
+              {currentAttachedSources.map((src) => (
+                <span
+                  key={src.id}
+                  className="brainstorm-chat__attachment-pill"
+                  data-attached-source-kind={src.kind}
+                  data-attached-source-id={src.id}
+                  title={src.url ?? src.title}
+                >
+                  <span className="brainstorm-chat__attachment-label">{src.label}</span>
+                  <button
+                    type="button"
+                    className="brainstorm-chat__attachment-remove"
+                    aria-label={`移除资料 ${src.label}`}
+                    data-remove-attachment={src.id}
+                    onClick={() => removeAttachedSource(src.id)}
+                  >
+                    ×
+                  </button>
+                </span>
+              ))}
+            </div>
+          ) : null}
+
+          {attachError ? (
+            <div
+              className="brainstorm-chat__attach-error"
+              role="status"
+              data-chat-attach-error="true"
+            >
+              <span>{attachError}</span>
+              <button
+                type="button"
+                className="brainstorm-chat__attach-error-close"
+                aria-label="关闭提示"
+                onClick={() => setAttachError(null)}
+              >
+                ×
+              </button>
+            </div>
+          ) : null}
+
+          {steeringNotice ? (
+            <div
+              className="brainstorm-chat__attach-error"
+              role="status"
+              data-chat-steering-notice="true"
+            >
+              <span>{steeringNotice}</span>
+              <button
+                type="button"
+                className="brainstorm-chat__attach-error-close"
+                aria-label="关闭提示"
+                onClick={() => setSteeringNotice(null)}
+              >
+                ×
+              </button>
+            </div>
+          ) : null}
+
           <textarea
             ref={textareaRef}
-            className="brainstorm-chat__textarea"
+            className="brainstorm-chat__textarea brainstorm-chat__textarea--v12"
             aria-label="Brainstorm 对话输入框"
             data-brainstorm-input="true"
             rows={1}
             enterKeyHint={isMobile ? "send" : undefined}
-            placeholder={isMobile ? "继续说…" : "输入想法、拆解目标，或输入 @ 引用画布节点…"}
+            placeholder={
+              isWaitingClarification
+                ? isMobile
+                  ? "请先确认或跳过上方澄清…"
+                  : "请先确认或跳过上方澄清卡片，再继续输入…"
+                : isStreaming
+                  ? exploreProgress?.mode === "explore"
+                    ? isMobile
+                      ? "随时补充纠偏…"
+                      : "探索进行中，可随时输入补充纠偏…"
+                    : isMobile
+                      ? "正在生成…"
+                      : "正在生成中…"
+                  : agentMode === "explore"
+                    ? isMobile
+                      ? "输入想深度探索的主题…"
+                      : "输入想深度探索的主题，我会先反问再调研建图…"
+                    : isMobile
+                      ? "继续说…"
+                      : "输入想法、拆解目标，或输入 @ 引用画布节点…"
+            }
             value={draftText}
             onFocus={() => {
               setComposerFocused(true);
@@ -3035,6 +3905,7 @@ export const BrainstormChatPanel = memo(function BrainstormChatPanel({
               composingRef.current = false;
               lastCompositionEndAtRef.current = performance.now();
             }}
+            onPaste={handleComposerPaste}
             onChange={(e) => handleInputChange(e.target.value, e.target.selectionStart)}
             onClick={(e) => {
               const target = e.currentTarget;
@@ -3072,39 +3943,127 @@ export const BrainstormChatPanel = memo(function BrainstormChatPanel({
             onKeyDown={handleKeyDown}
           />
 
-          {isStreaming ? (
-            <button
-              type="button"
-              className="brainstorm-chat__stop-btn"
-              data-chat-stop-btn="true"
-              aria-label="停止"
-              title="停止生成"
-              onClick={onStopStreaming}
-            >
-              <span className="brainstorm-chat__stop-square" aria-hidden="true" />
-            </button>
-          ) : (
-            <button
-              type="button"
-              className={`brainstorm-chat__send-btn ${draftText.trim().length > 0 ? "is-ready" : ""}`.trim()}
-              data-chat-send-btn="true"
-              aria-label="发送"
-              title="发送"
-              disabled={draftText.trim().length === 0}
-              onClick={handleSubmit}
-            >
-              <svg viewBox="0 0 16 16" width="15" height="15" aria-hidden="true">
-                <path
-                  d="M8 12.5V3.5M4.2 7.2L8 3.4l3.8 3.8"
-                  fill="none"
-                  stroke="currentColor"
-                  strokeWidth="1.7"
-                  strokeLinecap="round"
-                  strokeLinejoin="round"
-                />
-              </svg>
-            </button>
-          )}
+          <input
+            ref={fileInputRef}
+            type="file"
+            accept=".md,.markdown,.txt,text/markdown,text/plain"
+            className="sr-only"
+            aria-label="导入 Markdown 或文本文件"
+            data-chat-file-input="true"
+            onChange={handleFileInputChange}
+          />
+
+          <div className="brainstorm-chat__toolbar" data-chat-composer-toolbar="true">
+            <div className="brainstorm-chat__toolbar-left">
+              <fieldset
+                className="brainstorm-chat__mode-pill unstyled-fieldset"
+                aria-label="对话模式"
+                data-agent-mode-switch="true"
+              >
+                <button
+                  type="button"
+                  className={`brainstorm-chat__mode-btn ${agentMode === "fast" ? "is-active" : ""}`.trim()}
+                  data-agent-mode-option="fast"
+                  aria-pressed={agentMode === "fast"}
+                  onClick={() => onChangeAgentMode?.("fast")}
+                >
+                  快速
+                </button>
+                <button
+                  type="button"
+                  className={`brainstorm-chat__mode-btn brainstorm-chat__mode-btn--explore ${agentMode === "explore" ? "is-active" : ""}`.trim()}
+                  data-agent-mode-option="explore"
+                  aria-pressed={agentMode === "explore"}
+                  onClick={() => onChangeAgentMode?.("explore")}
+                >
+                  探索
+                </button>
+              </fieldset>
+
+              {(() => {
+                const chipInfo = formatSearchChipLabels(searchProvider, savedSearchKeyProviders);
+                return (
+                  <button
+                    type="button"
+                    className={`brainstorm-chat__research-chip ${chipInfo.enabled ? "is-enabled" : "is-off"}`.trim()}
+                    data-research-status-chip="true"
+                    data-research-provider={searchProvider}
+                    title="打开联网研究设置"
+                    onClick={() => onOpenResearchSettings?.()}
+                  >
+                    <span
+                      className={`brainstorm-chat__research-dot ${chipInfo.enabled ? "is-solid" : "is-hollow"}`.trim()}
+                      aria-hidden="true"
+                    />
+                    <span className="brainstorm-chat__research-label-full">{chipInfo.full}</span>
+                    <span className="brainstorm-chat__research-label-short">{chipInfo.short}</span>
+                  </button>
+                );
+              })()}
+
+              <button
+                type="button"
+                className="brainstorm-chat__attach-btn"
+                data-chat-attach-btn="true"
+                aria-label="添加 Markdown 或文本资料"
+                title="导入 .md / .txt 资料"
+                disabled={isStreaming}
+                onClick={() => fileInputRef.current?.click()}
+              >
+                + 资料
+              </button>
+            </div>
+
+            <div className="brainstorm-chat__toolbar-right">
+              {isStreaming ? (
+                <>
+                  {!isWaitingClarification && onEnqueueSteering && draftText.trim().length > 0 ? (
+                    <button
+                      type="button"
+                      className="brainstorm-chat__steer-btn"
+                      data-chat-steer-btn="true"
+                      aria-label="发送纠偏"
+                      title="补充纠偏"
+                      onClick={handleSubmit}
+                    >
+                      纠偏
+                    </button>
+                  ) : null}
+                  <button
+                    type="button"
+                    className="brainstorm-chat__stop-btn"
+                    data-chat-stop-btn="true"
+                    aria-label="停止"
+                    title="停止生成"
+                    onClick={onStopStreaming}
+                  >
+                    <span className="brainstorm-chat__stop-square" aria-hidden="true" />
+                  </button>
+                </>
+              ) : (
+                <button
+                  type="button"
+                  className={`brainstorm-chat__send-btn ${draftText.trim().length > 0 || currentAttachedSources.length > 0 ? "is-ready" : ""}`.trim()}
+                  data-chat-send-btn="true"
+                  aria-label="发送"
+                  title="发送"
+                  disabled={draftText.trim().length === 0 && currentAttachedSources.length === 0}
+                  onClick={handleSubmit}
+                >
+                  <svg viewBox="0 0 16 16" width="15" height="15" aria-hidden="true">
+                    <path
+                      d="M8 12.5V3.5M4.2 7.2L8 3.4l3.8 3.8"
+                      fill="none"
+                      stroke="currentColor"
+                      strokeWidth="1.7"
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                    />
+                  </svg>
+                </button>
+              )}
+            </div>
+          </div>
         </div>
 
         {/* Desktop-only Keyboard Hint Row: reveals when composer is focused and empty */}
@@ -3114,7 +4073,7 @@ export const BrainstormChatPanel = memo(function BrainstormChatPanel({
             data-chat-hints-visible={composerFocused && draftText.length === 0 ? "true" : "false"}
             aria-hidden="true"
           >
-            <span>↵ 发送 · ⇧↵ 换行 · @ 引用节点</span>
+            <span>↵ 发送 · ⇧Tab 切探索 · @ 引用节点</span>
             <span>⌘Z 撤回上一轮</span>
           </div>
         ) : null}
