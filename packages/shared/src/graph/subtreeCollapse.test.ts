@@ -64,6 +64,12 @@ describe("subtreeCollapse pure graph engine", () => {
     expect(state.childCountByNodeId.get("a1i")).toBe(0);
     expect(state.childCountByNodeId.get("b")).toBe(1);
     expect(state.childCountByNodeId.get("b1")).toBe(0);
+    expect(state.descendantCountByNodeId.get("root")).toBe(6);
+    expect(state.descendantCountByNodeId.get("a")).toBe(3);
+    expect(state.descendantCountByNodeId.get("a1")).toBe(1);
+    expect(state.descendantCountByNodeId.get("a1i")).toBe(0);
+    expect(state.descendantCountByNodeId.get("b")).toBe(1);
+    expect(state.descendantCountByNodeId.get("b1")).toBe(0);
     expect(state.hiddenDescendantCountByNodeId.get("a")).toBe(3);
     expect(state.hiddenDescendantCountByNodeId.has("b")).toBe(false);
     expect(Array.from(state.prunedCollapsedIds)).toEqual(["a"]);
@@ -157,6 +163,8 @@ describe("subtreeCollapse pure graph engine", () => {
     expect(Array.from(afterExpandingA.hiddenNodeIds).sort()).toEqual(["c", "d"]);
     expect(afterExpandingA.hiddenNodeIds.has("a2")).toBe(false);
     expect(afterExpandingA.hiddenNodeIds.has("b")).toBe(false);
+    expect(afterExpandingA.descendantCountByNodeId.get("a")).toBe(4);
+    expect(afterExpandingA.descendantCountByNodeId.get("b")).toBe(2);
     expect(afterExpandingA.hiddenDescendantCountByNodeId.get("b")).toBe(2);
   });
 

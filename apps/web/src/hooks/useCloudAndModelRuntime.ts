@@ -102,6 +102,7 @@ export interface UseCloudAndModelRuntimeOptions {
   readonly onFlushPendingPersistence?: () => Promise<void>;
   readonly onBeforeClearLocalData?: () => Promise<void>;
   readonly onLocalDataCleared?: () => Promise<void> | void;
+  readonly onSessionBoundaryReset?: () => void;
   readonly onSyncedSettingsApplied?: (settings: SyncedUserSettings) => void;
   readonly getBusyIds?: () => ReadonlySet<string>;
   readonly getEnablePromptCache?: () => boolean;
@@ -456,6 +457,7 @@ export function useCloudAndModelRuntime({
   onFlushPendingPersistence,
   onBeforeClearLocalData,
   onLocalDataCleared,
+  onSessionBoundaryReset,
   onSyncedSettingsApplied,
   getBusyIds,
   getEnablePromptCache,
@@ -480,6 +482,7 @@ export function useCloudAndModelRuntime({
     readDismissedLegacyVaultIds(),
   );
   const [syncSnapshot, setSyncSnapshot] = useState<SyncEngineSnapshot | null>(null);
+  const [initialCloudSyncSettled, setInitialCloudSyncSettled] = useState<boolean>(false);
   const [pendingOutboxCount, setPendingOutboxCount] = useState<number>(0);
 
   const [providerProfiles, setProviderProfiles] = useState<ProviderProfile[]>([]);
@@ -525,6 +528,8 @@ export function useCloudAndModelRuntime({
   onBeforeClearLocalDataRef.current = onBeforeClearLocalData;
   const onLocalDataClearedRef = useRef(onLocalDataCleared);
   onLocalDataClearedRef.current = onLocalDataCleared;
+  const onSessionBoundaryResetRef = useRef(onSessionBoundaryReset);
+  onSessionBoundaryResetRef.current = onSessionBoundaryReset;
   const onSyncedSettingsAppliedRef = useRef(onSyncedSettingsApplied);
   onSyncedSettingsAppliedRef.current = onSyncedSettingsApplied;
   const getBusyIdsRef = useRef(getBusyIds);
@@ -952,6 +957,7 @@ export function useCloudAndModelRuntime({
     }
     syncEngineBaseUrlRef.current = null;
     setSyncSnapshot(null);
+    setInitialCloudSyncSettled(false);
   }, []);
 
   const startSyncEngine = useCallback(
@@ -1032,6 +1038,7 @@ export function useCloudAndModelRuntime({
           username: null,
           vaultSalt: null,
         });
+        onSessionBoundaryResetRef.current?.();
         void scheduleCachedCloudSecretsCleanup(nextEpoch, {
           clearSharedStorage: shouldClearShared,
         });
@@ -1098,7 +1105,9 @@ export function useCloudAndModelRuntime({
       });
       syncEngineRef.current = engine;
       syncEngineBaseUrlRef.current = normalizedUrl;
+      setInitialCloudSyncSettled(false);
       setSyncSnapshot(engine.getSnapshot());
+      let pendingRemoteApply: Promise<void> = Promise.resolve();
       syncUnsubRef.current = engine.subscribe((event) => {
         if (syncEngineRef.current !== engine) {
           return;
@@ -1116,9 +1125,20 @@ export function useCloudAndModelRuntime({
           event.type === "full_resync_completed" ||
           (event.type === "push_completed" && event.conflictCount > 0)
         ) {
-          void triggerRemoteDataAppliedGuarded().catch((err: unknown) => {
-            console.error("[useCloudAndModelRuntime] Failed to apply remote state:", err);
-          });
+          const applyTask = triggerRemoteDataAppliedGuarded()
+            .catch((err: unknown) => {
+              console.error("[useCloudAndModelRuntime] Failed to apply remote state:", err);
+            })
+            .finally(() => {
+              if (
+                (event.type === "pull_completed" || event.type === "full_resync_completed") &&
+                syncEngineRef.current === engine &&
+                isMountedRef.current
+              ) {
+                setInitialCloudSyncSettled(true);
+              }
+            });
+          pendingRemoteApply = pendingRemoteApply.then(() => applyTask);
           void (async () => {
             await autoDecryptV2Profiles(masterKeyRef.current);
             await refreshProfilesAndOutbox();
@@ -1126,6 +1146,10 @@ export function useCloudAndModelRuntime({
           })().catch((err: unknown) => {
             console.error("[useCloudAndModelRuntime] Failed to refresh profiles/settings:", err);
           });
+        } else if (event.type === "pull_completed" && event.appliedCount === 0) {
+          if (syncEngineRef.current === engine && isMountedRef.current) {
+            setInitialCloudSyncSettled(true);
+          }
         }
       });
       await engine.start();
@@ -1141,6 +1165,7 @@ export function useCloudAndModelRuntime({
       setPendingOutboxCount(engine.getSnapshot().pendingOutboxCount);
       if (options?.triggerImmediateSync) {
         await engine.syncNow();
+        await pendingRemoteApply;
         if (isEngineContextStale() || syncEngineRef.current !== engine) {
           if (syncEngineRef.current === engine) {
             stopSyncEngine();
@@ -1149,6 +1174,7 @@ export function useCloudAndModelRuntime({
         }
         setSyncSnapshot(engine.getSnapshot());
         setPendingOutboxCount(engine.getSnapshot().pendingOutboxCount);
+        setInitialCloudSyncSettled(true);
       }
     },
     [
@@ -2053,6 +2079,7 @@ export function useCloudAndModelRuntime({
 
       if (isSwitchingServer) {
         stopSyncEngine();
+        onSessionBoundaryResetRef.current?.();
         if (previousBaseUrl) {
           clearCrossOriginAuthToken(previousBaseUrl);
         }
@@ -2165,6 +2192,7 @@ export function useCloudAndModelRuntime({
 
       if (isSwitchingServer) {
         stopSyncEngine();
+        onSessionBoundaryResetRef.current?.();
         if (previousBaseUrl) {
           clearCrossOriginAuthToken(previousBaseUrl);
         }
@@ -2294,6 +2322,7 @@ export function useCloudAndModelRuntime({
       writeStoredSessionExpiresAt(null);
       setSessionExpiresAt(null);
       clearCrossOriginAuthToken(currentBaseUrl);
+      onSessionBoundaryResetRef.current?.();
 
       if (options?.clearLocalData) {
         // P1-5: Chain the entire clearLocalData wipe onto pendingCleanupRef BEFORE calling
@@ -2647,6 +2676,7 @@ export function useCloudAndModelRuntime({
         probeControllerRef.current?.abort();
         probeControllerRef.current = null;
         stopSyncEngine();
+        onSessionBoundaryResetRef.current?.();
         if (previousBaseUrl) {
           clearCrossOriginAuthToken(previousBaseUrl);
         }
@@ -2674,6 +2704,7 @@ export function useCloudAndModelRuntime({
     setRecentServerUrls(next.recentServerUrls);
     if (apiBaseUrlRef.current !== next.apiBaseUrl) {
       stopSyncEngine();
+      onSessionBoundaryResetRef.current?.();
       apiBaseUrlRef.current = next.apiBaseUrl;
       setApiBaseUrlState(next.apiBaseUrl);
       commitAuthStatus(OFFLINE_AUTH_STATUS);
@@ -2849,6 +2880,7 @@ export function useCloudAndModelRuntime({
     getAuthToken,
     resolveProfileSecret,
     syncSnapshot,
+    initialCloudSyncSettled,
     pendingOutboxCount,
     providerProfiles,
     localSecretProfileIds,

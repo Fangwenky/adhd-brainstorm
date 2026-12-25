@@ -26,6 +26,8 @@ export interface SubtreeCollapseState {
   readonly hiddenEdgeIds: ReadonlySet<string>;
   /** Direct active tree child count for every active node (0 for leaves). */
   readonly childCountByNodeId: ReadonlyMap<string, number>;
+  /** Total unique active strict descendant count beneath every active node (0 for leaves). */
+  readonly descendantCountByNodeId: ReadonlyMap<string, number>;
   /**
    * Total unique active descendant count hidden beneath each collapsed node in
    * `prunedCollapsedIds` (including descendants inside nested collapsed sub-branches).
@@ -213,18 +215,27 @@ export function computeSubtreeCollapseState(
   }
 
   const hiddenNodeIds = new Set<string>();
+  const descendantCountByNodeId = new Map<string, number>();
   const hiddenDescendantCountByNodeId = new Map<string, number>();
 
-  for (const collapsedId of prunedCollapsedIds) {
-    const descendants = collectStrictDescendants(collapsedId, index.childrenByParentId);
+  for (const nodeId of index.activeNodeOrder) {
+    if ((index.childCountByNodeId.get(nodeId) ?? 0) === 0) {
+      descendantCountByNodeId.set(nodeId, 0);
+      continue;
+    }
+    const descendants = collectStrictDescendants(nodeId, index.childrenByParentId);
+    descendantCountByNodeId.set(nodeId, descendants.size);
+    if (!prunedCollapsedIds.has(nodeId)) {
+      continue;
+    }
     if (descendants.size > 0) {
-      hiddenDescendantCountByNodeId.set(collapsedId, descendants.size);
+      hiddenDescendantCountByNodeId.set(nodeId, descendants.size);
     }
 
-    // If `collapsedId` is already hidden by an ancestor (or earlier cycle member),
+    // If `nodeId` is already hidden by an ancestor (or earlier cycle member),
     // all of its descendants are already in `hiddenNodeIds` by reachability transitivity,
     // and skipping avoids hiding every node in a dirty cycle.
-    if (hiddenNodeIds.has(collapsedId)) {
+    if (hiddenNodeIds.has(nodeId)) {
       continue;
     }
 
@@ -249,6 +260,7 @@ export function computeSubtreeCollapseState(
     hiddenNodeIds,
     hiddenEdgeIds,
     childCountByNodeId: index.childCountByNodeId,
+    descendantCountByNodeId,
     hiddenDescendantCountByNodeId,
     prunedCollapsedIds,
   };

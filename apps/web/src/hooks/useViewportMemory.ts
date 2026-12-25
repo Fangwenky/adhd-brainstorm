@@ -210,7 +210,9 @@ export function useViewportMemory(options: UseViewportMemoryOptions = {}): UseVi
         if (typeof wsId !== "string" || wsId.trim().length === 0) {
           return;
         }
-        const prevSnapshot = stateRef.current.workspaceCameras[wsId];
+        const prevSnapshot = Object.hasOwn(stateRef.current.workspaceCameras, wsId)
+          ? stateRef.current.workspaceCameras[wsId]
+          : undefined;
         if (isCameraWithinEpsilon(prevSnapshot, snapshot)) {
           return;
         }

@@ -49,13 +49,29 @@ export interface UseSubtreeCollapseOptions {
   readonly storage?: Storage | null;
 }
 
+export interface RevealNodesOptions {
+  readonly overrideNodes?: readonly SubtreeNodeLike[];
+  readonly overrideEdges?: readonly SubtreeEdgeLike[];
+}
+
+export interface SetSubtreeCollapsedOptions {
+  readonly skipChangeEvent?: boolean;
+}
+
 export interface UseSubtreeCollapseResult {
+  /** Currently synchronized workspace ID owned by this hook instance. */
+  readonly workspaceId: string | null;
   readonly collapsedNodeIds: ReadonlySet<string>;
   readonly collapseState: SubtreeCollapseState;
   readonly isNodeCollapsed: (nodeId: string) => boolean;
   readonly toggleSubtree: (nodeId: string) => boolean;
-  readonly setSubtreeCollapsed: (nodeId: string, collapsed: boolean) => boolean;
-  readonly revealNodes: (nodeIds: readonly string[]) => boolean;
+  readonly setSubtreeCollapsed: (
+    nodeId: string,
+    collapsed: boolean,
+    options?: SetSubtreeCollapsedOptions,
+  ) => boolean;
+  readonly revealNodes: (nodeIds: readonly string[], options?: RevealNodesOptions) => boolean;
+  readonly removeCollapsedId: (nodeId: string) => boolean;
   readonly expandAllInWorkspace: () => void;
   readonly clearAll: () => void;
 }
@@ -179,71 +195,76 @@ export function useSubtreeCollapse(options: UseSubtreeCollapseOptions): UseSubtr
     storage,
   };
 
-  const setSubtreeCollapsed = useCallback((nodeId: string, collapsed: boolean): boolean => {
-    const current = latestRef.current;
-    const wsId = current.workspaceId;
-    if (!wsId) {
-      return false;
-    }
-
-    const prevState = computeSubtreeCollapseState(current.nodes, current.edges, current.rawIds);
-    const baseIds = new Set<string>(prevState.prunedCollapsedIds);
-
-    if (collapsed) {
-      const childCount = prevState.childCountByNodeId.get(nodeId) ?? 0;
-      if (childCount <= 0 || baseIds.has(nodeId)) {
+  const setSubtreeCollapsed = useCallback(
+    (nodeId: string, collapsed: boolean, options?: SetSubtreeCollapsedOptions): boolean => {
+      const current = latestRef.current;
+      const wsId = current.workspaceId;
+      if (!wsId) {
         return false;
       }
-      baseIds.add(nodeId);
-    } else {
-      if (!baseIds.has(nodeId)) {
-        return false;
+
+      const prevState = computeSubtreeCollapseState(current.nodes, current.edges, current.rawIds);
+      const baseIds = new Set<string>(prevState.prunedCollapsedIds);
+
+      if (collapsed) {
+        const childCount = prevState.childCountByNodeId.get(nodeId) ?? 0;
+        if (childCount <= 0 || baseIds.has(nodeId)) {
+          return false;
+        }
+        baseIds.add(nodeId);
+      } else {
+        if (!baseIds.has(nodeId)) {
+          return false;
+        }
+        baseIds.delete(nodeId);
       }
-      baseIds.delete(nodeId);
-    }
 
-    const nextState = computeSubtreeCollapseState(current.nodes, current.edges, baseIds);
-    const nextIds = new Set<string>(nextState.prunedCollapsedIds);
+      const nextState = computeSubtreeCollapseState(current.nodes, current.edges, baseIds);
+      const nextIds = new Set<string>(nextState.prunedCollapsedIds);
 
-    current.rawIds = nextIds;
-    current.collapseState = nextState;
-    setRecord({ workspaceId: wsId, storage: current.storage, ids: nextIds });
-    saveCollapsedBranchesForWorkspace(wsId, nextIds, current.storage);
+      current.rawIds = nextIds;
+      current.collapseState = nextState;
+      setRecord({ workspaceId: wsId, storage: current.storage, ids: nextIds });
+      saveCollapsedBranchesForWorkspace(wsId, nextIds, current.storage);
 
-    if (collapsed) {
-      const newlyHiddenNodeIds = computeNewlyHidden(
-        prevState.hiddenNodeIds,
-        nextState.hiddenNodeIds,
-      );
-      if (newlyHiddenNodeIds.size > 0) {
-        current.onNodesHidden?.({
+      if (collapsed) {
+        const newlyHiddenNodeIds = computeNewlyHidden(
+          prevState.hiddenNodeIds,
+          nextState.hiddenNodeIds,
+        );
+        if (newlyHiddenNodeIds.size > 0) {
+          current.onNodesHidden?.({
+            workspaceId: wsId,
+            collapsedNodeId: nodeId,
+            newlyHiddenNodeIds,
+            hiddenNodeIds: nextState.hiddenNodeIds,
+          });
+        }
+        if (!options?.skipChangeEvent) {
+          current.onCollapseStateChange?.({
+            workspaceId: wsId,
+            action: "collapse",
+            toggledNodeId: nodeId,
+            expandedNodeIds: [],
+            hiddenNodeIds: nextState.hiddenNodeIds,
+            newlyHiddenNodeIds,
+          });
+        }
+      } else if (!options?.skipChangeEvent) {
+        current.onCollapseStateChange?.({
           workspaceId: wsId,
-          collapsedNodeId: nodeId,
-          newlyHiddenNodeIds,
+          action: "expand",
+          toggledNodeId: nodeId,
+          expandedNodeIds: [nodeId],
           hiddenNodeIds: nextState.hiddenNodeIds,
+          newlyHiddenNodeIds: EMPTY_STRING_SET,
         });
       }
-      current.onCollapseStateChange?.({
-        workspaceId: wsId,
-        action: "collapse",
-        toggledNodeId: nodeId,
-        expandedNodeIds: [],
-        hiddenNodeIds: nextState.hiddenNodeIds,
-        newlyHiddenNodeIds,
-      });
-    } else {
-      current.onCollapseStateChange?.({
-        workspaceId: wsId,
-        action: "expand",
-        toggledNodeId: nodeId,
-        expandedNodeIds: [nodeId],
-        hiddenNodeIds: nextState.hiddenNodeIds,
-        newlyHiddenNodeIds: EMPTY_STRING_SET,
-      });
-    }
 
-    return true;
-  }, []);
+      return true;
+    },
+    [],
+  );
 
   const toggleSubtree = useCallback(
     (nodeId: string): boolean => {
@@ -257,50 +278,71 @@ export function useSubtreeCollapse(options: UseSubtreeCollapseOptions): UseSubtr
     [setSubtreeCollapsed],
   );
 
-  const revealNodes = useCallback((nodeIds: readonly string[]): boolean => {
+  const revealNodes = useCallback(
+    (nodeIds: readonly string[], options?: RevealNodesOptions): boolean => {
+      const current = latestRef.current;
+      const wsId = current.workspaceId;
+      if (!wsId || nodeIds.length === 0) {
+        return false;
+      }
+
+      const effectiveNodes = options?.overrideNodes ?? current.nodes;
+      const effectiveEdges = options?.overrideEdges ?? current.edges;
+      const prevState = computeSubtreeCollapseState(effectiveNodes, effectiveEdges, current.rawIds);
+      const baseIds = new Set<string>(prevState.prunedCollapsedIds);
+      if (baseIds.size === 0) {
+        return false;
+      }
+
+      const ancestorsToExpand = collectAncestorIdsToReveal(
+        effectiveNodes,
+        effectiveEdges,
+        nodeIds,
+        baseIds,
+      );
+      if (ancestorsToExpand.length === 0) {
+        return false;
+      }
+
+      for (const ancestorId of ancestorsToExpand) {
+        baseIds.delete(ancestorId);
+      }
+
+      const nextState = computeSubtreeCollapseState(effectiveNodes, effectiveEdges, baseIds);
+      const nextIds = new Set<string>(nextState.prunedCollapsedIds);
+
+      current.rawIds = nextIds;
+      current.collapseState = nextState;
+      setRecord({ workspaceId: wsId, storage: current.storage, ids: nextIds });
+      saveCollapsedBranchesForWorkspace(wsId, nextIds, current.storage);
+
+      current.onCollapseStateChange?.({
+        workspaceId: wsId,
+        action: "reveal",
+        toggledNodeId: null,
+        expandedNodeIds: ancestorsToExpand,
+        hiddenNodeIds: nextState.hiddenNodeIds,
+        newlyHiddenNodeIds: EMPTY_STRING_SET,
+      });
+
+      return true;
+    },
+    [],
+  );
+
+  const removeCollapsedId = useCallback((nodeId: string): boolean => {
     const current = latestRef.current;
     const wsId = current.workspaceId;
-    if (!wsId || nodeIds.length === 0) {
+    if (!wsId || !current.rawIds.has(nodeId)) {
       return false;
     }
-
-    const prevState = computeSubtreeCollapseState(current.nodes, current.edges, current.rawIds);
-    const baseIds = new Set<string>(prevState.prunedCollapsedIds);
-    if (baseIds.size === 0) {
-      return false;
-    }
-
-    const ancestorsToExpand = collectAncestorIdsToReveal(
-      current.nodes,
-      current.edges,
-      nodeIds,
-      baseIds,
-    );
-    if (ancestorsToExpand.length === 0) {
-      return false;
-    }
-
-    for (const ancestorId of ancestorsToExpand) {
-      baseIds.delete(ancestorId);
-    }
-
-    const nextState = computeSubtreeCollapseState(current.nodes, current.edges, baseIds);
-    const nextIds = new Set<string>(nextState.prunedCollapsedIds);
-
+    const nextIds = new Set<string>(current.rawIds);
+    nextIds.delete(nodeId);
+    const nextState = computeSubtreeCollapseState(current.nodes, current.edges, nextIds);
     current.rawIds = nextIds;
     current.collapseState = nextState;
     setRecord({ workspaceId: wsId, storage: current.storage, ids: nextIds });
     saveCollapsedBranchesForWorkspace(wsId, nextIds, current.storage);
-
-    current.onCollapseStateChange?.({
-      workspaceId: wsId,
-      action: "reveal",
-      toggledNodeId: null,
-      expandedNodeIds: ancestorsToExpand,
-      hiddenNodeIds: nextState.hiddenNodeIds,
-      newlyHiddenNodeIds: EMPTY_STRING_SET,
-    });
-
     return true;
   }, []);
 
@@ -354,12 +396,14 @@ export function useSubtreeCollapse(options: UseSubtreeCollapseOptions): UseSubtr
   );
 
   return {
+    workspaceId,
     collapsedNodeIds: collapseState.prunedCollapsedIds,
     collapseState,
     isNodeCollapsed,
     toggleSubtree,
     setSubtreeCollapsed,
     revealNodes,
+    removeCollapsedId,
     expandAllInWorkspace,
     clearAll,
   };
