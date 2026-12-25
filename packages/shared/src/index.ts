@@ -99,6 +99,15 @@ export {
   type WorkspaceGroupKind,
 } from "./graph/groups.js";
 export {
+  collectAncestorIdsToReveal,
+  collectTreeAncestorIds,
+  computeSubtreeCollapseState,
+  pruneStaleCollapsedIds,
+  type SubtreeCollapseState,
+  type SubtreeEdgeLike,
+  type SubtreeNodeLike,
+} from "./graph/subtreeCollapse.js";
+export {
   clampUtf16Safe,
   ensureValidTableData,
   fitTableDataToByteCap,
