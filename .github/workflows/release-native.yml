@@ -105,6 +105,11 @@ jobs:
             else
               unset APPLE_SIGNING_IDENTITY
             fi
+            for v in APPLE_CERTIFICATE_PASSWORD APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID; do
+              if [ -z "${!v:-}" ]; then
+                unset "$v"
+              fi
+            done
           else
             echo "APPLE_CERTIFICATE not configured: using Ad-hoc signing (APPLE_SIGNING_IDENTITY='-')."
             export APPLE_SIGNING_IDENTITY="-"
@@ -235,7 +240,7 @@ jobs:
             Write-Error "NSIS output directory not found: $nsisDir"
             exit 1
           }
-          $installers = Get-ChildItem -Path $nsisDir -Filter "*-setup.exe" -File | Sort-Object Name
+          $installers = @(Get-ChildItem -Path $nsisDir -Filter "*-setup.exe" -File | Sort-Object Name)
           if (-not $installers -or $installers.Count -eq 0) {
             Write-Error "No NSIS *-setup.exe artifact found in $nsisDir"
             exit 1
@@ -394,6 +399,7 @@ jobs:
             echo "Using persistent release keystore from GitHub Secrets."
             KEYSTORE_PATH="$RUNNER_TEMP/release-keystore.jks"
             printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$KEYSTORE_PATH"
+            chmod 600 "$KEYSTORE_PATH"
             SIGN_STORE_PASS="$ANDROID_KEYSTORE_PASSWORD"
             SIGN_KEY_ALIAS="$ANDROID_KEY_ALIAS"
             SIGN_KEY_PASS="${ANDROID_KEY_PASSWORD:-$ANDROID_KEYSTORE_PASSWORD}"
@@ -562,7 +568,12 @@ jobs:
           fi
 
           # Validate per-artifact checksums produced by each build job
-          for sum_file in *.sha256; do
+          SHA_FILES=(*.sha256)
+          if [ "${#SHA_FILES[@]}" -ne 3 ]; then
+            echo "ERROR: Expected exactly 3 .sha256 checksum files, found ${#SHA_FILES[@]} (${SHA_FILES[*]:-none})" >&2
+            exit 1
+          fi
+          for sum_file in "${SHA_FILES[@]}"; do
             sha256sum -c "$sum_file"
           done
 
@@ -651,7 +662,12 @@ jobs:
           fi
 
           if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
-            echo "Existing release $RELEASE_TAG found; uploading assets with --clobber and updating draft notes."
+            is_draft="$(gh release view "$RELEASE_TAG" --json isDraft --jq '.isDraft')"
+            if [ "$is_draft" != "true" ]; then
+              echo "ERROR: Release $RELEASE_TAG already exists and is published (isDraft=$is_draft). Refusing to overwrite assets or revert it to draft." >&2
+              exit 1
+            fi
+            echo "Existing draft release $RELEASE_TAG found; uploading assets with --clobber and updating draft notes."
             gh release upload "$RELEASE_TAG" "${ASSETS[@]}" --clobber
             gh release edit "$RELEASE_TAG" \
               --draft \
