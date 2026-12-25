@@ -1,5 +1,7 @@
 import {
+  DEFAULT_SYNCED_USER_SETTINGS,
   DEFAULT_USER_SETTINGS_ID,
+  type EncryptedSecretEnvelope,
   type SyncedUserSettings,
   type SyncPullResponse,
   type SyncPushResponse,
@@ -25,7 +27,11 @@ import {
   setCrossOriginAuthToken,
 } from "../sync/authClient.js";
 import { TabSyncChannel } from "../sync/tabSyncChannel.js";
-import { mergeEntitiesPreservingBusy, useCloudAndModelRuntime } from "./useCloudAndModelRuntime.js";
+import {
+  mergeEntitiesPreservingBusy,
+  sameSyncedSettings,
+  useCloudAndModelRuntime,
+} from "./useCloudAndModelRuntime.js";
 
 function jsonResponse(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), {
@@ -1686,6 +1692,229 @@ describe("useCloudAndModelRuntime v0.3 E2EE, user_settings sync & non-interrupti
     expect(interceptedUpgradePut).toBe(true);
     expect(setLocalSecretSpy).not.toHaveBeenCalledWith("prof-legacy-v1", "sk-legacy-v1-secret");
     expect(await storage.getLocalSecret("prof-legacy-v1")).toBeNull();
+
+    unmount();
+  });
+
+  it("[v1.2 R2 P1-3] deep-compares research settings in sameSyncedSettings and applies research-only cloud pull updates", async () => {
+    const envA: EncryptedSecretEnvelope = {
+      v: 2,
+      salt: "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=",
+      iv: "aXYxMmJ5dGVz",
+      ct: "Y2lwaGVydGV4dEE=",
+    };
+    const envB: EncryptedSecretEnvelope = {
+      v: 2,
+      salt: "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=",
+      iv: "aXYxMmJ5dGVz",
+      ct: "Y2lwaGVydGV4dEI=",
+    };
+
+    const baseResearch = {
+      defaultSearchProvider: "tavily" as const,
+      defaultAgentMode: "fast" as const,
+      encryptedProviderVault: {
+        tavily: envA,
+        serper: envB,
+      },
+    };
+    const base: SyncedUserSettings = {
+      ...DEFAULT_SYNCED_USER_SETTINGS,
+      research: baseResearch,
+    };
+
+    // Normalized equivalence: omitted defaultAgentMode === "fast", empty vault === omitted, key order invariant
+    expect(
+      sameSyncedSettings({ ...DEFAULT_SYNCED_USER_SETTINGS }, { ...DEFAULT_SYNCED_USER_SETTINGS }),
+    ).toBe(true);
+    expect(
+      sameSyncedSettings(base, {
+        ...DEFAULT_SYNCED_USER_SETTINGS,
+        research: {
+          defaultSearchProvider: "tavily",
+          encryptedProviderVault: {
+            serper: { ...envB },
+            tavily: { ...envA },
+          },
+        },
+      }),
+    ).toBe(true);
+    expect(
+      sameSyncedSettings(
+        {
+          ...DEFAULT_SYNCED_USER_SETTINGS,
+          research: { defaultSearchProvider: "auto" },
+        },
+        {
+          ...DEFAULT_SYNCED_USER_SETTINGS,
+          research: {
+            defaultSearchProvider: "auto",
+            defaultAgentMode: "fast",
+            encryptedProviderVault: {},
+          },
+        },
+      ),
+    ).toBe(true);
+
+    // Every research mutation MUST return false so cloud updates are never silently skipped
+    expect(sameSyncedSettings({ ...DEFAULT_SYNCED_USER_SETTINGS }, base)).toBe(false);
+    expect(
+      sameSyncedSettings(base, {
+        ...base,
+        research: { ...baseResearch, defaultSearchProvider: "brave" },
+      }),
+    ).toBe(false);
+    expect(
+      sameSyncedSettings(base, {
+        ...base,
+        research: { ...baseResearch, defaultAgentMode: "explore" },
+      }),
+    ).toBe(false);
+    expect(
+      sameSyncedSettings(base, {
+        ...base,
+        research: {
+          ...baseResearch,
+          encryptedProviderVault: {
+            tavily: { ...envA, ct: "Y2lwaGVydGV4dEM=" },
+            serper: envB,
+          },
+        },
+      }),
+    ).toBe(false);
+    expect(
+      sameSyncedSettings(base, {
+        ...base,
+        research: {
+          ...baseResearch,
+          encryptedProviderVault: {
+            tavily: envA,
+          },
+        },
+      }),
+    ).toBe(false);
+
+    // End-to-end hook check: remote sync pulls a research-only update while all non-research fields stay identical
+    const storage = new MemoryStorage({ clientId: "research-sync-client" });
+    const salt = generateVaultSaltBase64(32);
+    let remoteSettings: SyncedUserSettings = {
+      ...DEFAULT_SYNCED_USER_SETTINGS,
+      research: {
+        defaultSearchProvider: "auto",
+        defaultAgentMode: "fast",
+      },
+    };
+    let pullSeq = 1;
+
+    const mockFetch: typeof fetch = async (input) => {
+      const url = String(input);
+      if (url.endsWith("/api/auth/status")) {
+        return jsonResponse({
+          initialized: true,
+          authenticated: true,
+          hasEnvPassword: false,
+          hasUsername: true,
+          username: "owner_research",
+          vaultSalt: salt,
+        });
+      }
+      if (url.includes("/api/sync/pull")) {
+        const parsedUrl = new URL(url, "https://app.test");
+        const cursor = Number(parsedUrl.searchParams.get("cursor") ?? "0");
+        if (cursor >= pullSeq) {
+          return jsonResponse({
+            headSeq: pullSeq,
+            nextCursor: pullSeq,
+            hasMore: false,
+            changes: {
+              workspaces: [],
+              workspace_links: [],
+              nodes: [],
+              edges: [],
+              provider_profiles: [],
+              user_settings: [],
+            },
+          } satisfies SyncPullResponse);
+        }
+        return jsonResponse({
+          headSeq: pullSeq,
+          nextCursor: pullSeq,
+          hasMore: false,
+          changes: {
+            workspaces: [],
+            workspace_links: [],
+            nodes: [],
+            edges: [],
+            provider_profiles: [],
+            user_settings: [
+              {
+                id: DEFAULT_USER_SETTINGS_ID,
+                settings_json: JSON.stringify(remoteSettings),
+                created_at: 1_000,
+                updated_at: 1_000 + pullSeq * 1_000,
+                deleted_at: null,
+                client_rev: pullSeq,
+                client_id: "remote-device",
+                seq: pullSeq,
+              },
+            ],
+          },
+        } satisfies SyncPullResponse);
+      }
+      if (url.includes("/api/sync/push")) {
+        return jsonResponse({
+          serverSeq: pullSeq,
+          accepted: [],
+          conflicts: [],
+        } satisfies SyncPushResponse);
+      }
+      return jsonResponse({ error: "Not found" }, 404);
+    };
+
+    const { result, unmount } = renderHook(() =>
+      useCloudAndModelRuntime({
+        storage,
+        fetchImpl: mockFetch,
+        syncConfig: { pollIntervalMs: 0, debounceMs: 60_000 },
+        tabSyncChannel: null,
+        onRemoteDataApplied: async () => {},
+        onStreamEvent: () => {},
+      }),
+    );
+
+    await waitFor(() => {
+      expect(result.current.syncedSettings.research).toEqual({
+        defaultSearchProvider: "auto",
+        defaultAgentMode: "fast",
+      });
+    });
+
+    // Advance remote cloud settings changing ONLY `research` (provider + mode + encryptedProviderVault)
+    remoteSettings = {
+      ...DEFAULT_SYNCED_USER_SETTINGS,
+      research: {
+        defaultSearchProvider: "serper",
+        defaultAgentMode: "explore",
+        encryptedProviderVault: {
+          serper: envB,
+        },
+      },
+    };
+    pullSeq = 2;
+
+    await act(async () => {
+      await result.current.handleSyncNow();
+    });
+
+    await waitFor(() => {
+      expect(result.current.syncedSettings.research).toEqual({
+        defaultSearchProvider: "serper",
+        defaultAgentMode: "explore",
+        encryptedProviderVault: {
+          serper: envB,
+        },
+      });
+    });
 
     unmount();
   });

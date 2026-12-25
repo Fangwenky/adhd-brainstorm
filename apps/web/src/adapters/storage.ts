@@ -21,6 +21,7 @@ import {
   isTableData,
   isValidChatMessageSyncPayload,
   isValidUserSettingsSyncPayload,
+  type NodeSourceCitation,
   nextMonotonicTimestamp,
   type ProviderProfile,
   parseSyncedUserSettingsJson,
@@ -40,6 +41,7 @@ import {
   type SyncProviderProfileRecord,
   type SyncUserSettingsRecord,
   type SyncWorkspaceRecord,
+  sanitizeNodeSourceCitations,
   summarizeTableData,
   type TableData,
   type TimelineTask,
@@ -941,6 +943,7 @@ export interface StoredAiNodeMeta extends AiNodeMeta {
   retryable?: boolean;
   thinking?: string;
   usage?: StreamUsageStats;
+  sources?: readonly NodeSourceCitation[];
 }
 
 export function parseStoredAiNodeMeta(aiMetaJson: string | null): StoredAiNodeMeta {
@@ -1007,6 +1010,12 @@ export function parseStoredAiNodeMeta(aiMetaJson: string | null): StoredAiNodeMe
       ? parsed.keyPointsSource
       : undefined;
 
+    const sanitizedSources = Array.isArray(parsed.sources)
+      ? sanitizeNodeSourceCitations(parsed.sources)
+      : undefined;
+    const sources =
+      sanitizedSources !== undefined && sanitizedSources.length > 0 ? sanitizedSources : undefined;
+
     return {
       providerId: typeof parsed.providerId === "string" ? parsed.providerId : "",
       model: typeof parsed.model === "string" ? parsed.model : "",
@@ -1021,6 +1030,7 @@ export function parseStoredAiNodeMeta(aiMetaJson: string | null): StoredAiNodeMe
       ...(keyPointsSource !== undefined ? { keyPointsSource } : {}),
       ...(usage ? { usage } : {}),
       ...(typeof parsed.editedByUser === "boolean" ? { editedByUser: parsed.editedByUser } : {}),
+      ...(sources !== undefined ? { sources } : {}),
     };
   } catch {
     return defaults;
@@ -1155,6 +1165,9 @@ export function syncNodeRecordToCanvasNode(record: SyncNodeRecord): CanvasNode {
       ...(meta.keyPointsSource !== undefined ? { keyPointsSource: meta.keyPointsSource } : {}),
       ...(meta.usage !== undefined ? { usage: meta.usage } : {}),
       ...(meta.editedByUser !== undefined ? { editedByUser: meta.editedByUser } : {}),
+      ...(meta.sources !== undefined && meta.sources.length > 0
+        ? { sources: [...meta.sources] }
+        : {}),
     };
   };
 

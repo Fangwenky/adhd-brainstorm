@@ -2697,7 +2697,11 @@ export class BrainstormController {
                   errorMessage = redactPlaintextSecrets(chunk.message);
                   break;
                 } else if (chunk.type === "done") {
-                  stepFinishReason = controller.signal.aborted ? "aborted" : chunk.finishReason;
+                  stepFinishReason = controller.signal.aborted
+                    ? "aborted"
+                    : chunk.finishReason === "tool_calls"
+                      ? "stop"
+                      : chunk.finishReason;
                   if (stepFinishReason === "aborted") {
                     stepStatus = "aborted";
                   }

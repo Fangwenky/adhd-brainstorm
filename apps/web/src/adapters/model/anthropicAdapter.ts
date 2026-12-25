@@ -100,11 +100,12 @@ export class AnthropicAdapter implements ModelAdapter {
           systemParts.push(msg.content);
         }
       } else {
+        const anthropicRole: "user" | "assistant" = msg.role === "assistant" ? "assistant" : "user";
         const previousTurn = mergedMessages[mergedMessages.length - 1];
-        if (previousTurn && previousTurn.role === msg.role) {
+        if (previousTurn && previousTurn.role === anthropicRole) {
           previousTurn.content = `${previousTurn.content}\n\n${msg.content}`;
         } else {
-          mergedMessages.push({ role: msg.role, content: msg.content });
+          mergedMessages.push({ role: anthropicRole, content: msg.content });
         }
       }
     }

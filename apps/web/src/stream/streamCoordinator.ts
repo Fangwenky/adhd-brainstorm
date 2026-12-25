@@ -1366,7 +1366,7 @@ export class StreamCoordinator {
             break;
           }
           case "done":
-            finishReason = chunk.finishReason;
+            finishReason = chunk.finishReason === "tool_calls" ? "stop" : chunk.finishReason;
             break;
           case "error":
             errorCode = chunk.code;
