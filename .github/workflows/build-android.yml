@@ -1,0 +1,191 @@
+name: Build Android APK
+
+on:
+  pull_request:
+    paths:
+      - "apps/native/**"
+      - "apps/web/src/platform/android/**"
+      - ".github/workflows/build-android.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  build-android-apk:
+    name: Android aarch64 APK (Tauri v2)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Setup Rust stable with aarch64-linux-android target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: apps/native/src-tauri
+          key: android-aarch64
+
+      - name: Setup Gradle cache
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Configure Android SDK and NDK environment
+        run: |
+          set -euo pipefail
+          SDK_DIR="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          if [ ! -d "$SDK_DIR" ]; then
+            echo "Android SDK directory not found at $SDK_DIR" >&2
+            exit 1
+          fi
+
+          NDK_DIR="${ANDROID_NDK_HOME:-${ANDROID_NDK_LATEST_HOME:-}}"
+          if [ -z "$NDK_DIR" ] || [ ! -d "$NDK_DIR" ]; then
+            if [ -d "$SDK_DIR/ndk" ]; then
+              NDK_DIR="$(ls -d "$SDK_DIR/ndk/"* 2>/dev/null | sort -V | tail -n 1 || true)"
+            fi
+          fi
+          if [ -z "$NDK_DIR" ] || [ ! -d "$NDK_DIR" ]; then
+            yes | "$SDK_DIR/cmdline-tools/latest/bin/sdkmanager" "ndk;27.2.12479018"
+            NDK_DIR="$SDK_DIR/ndk/27.2.12479018"
+          fi
+
+          echo "ANDROID_HOME=$SDK_DIR" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK_DIR" >> "$GITHUB_ENV"
+          echo "NDK_HOME=$NDK_DIR" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_HOME=$NDK_DIR" >> "$GITHUB_ENV"
+          echo "Resolved ANDROID_HOME=$SDK_DIR"
+          echo "Resolved NDK_HOME=$NDK_DIR"
+
+      - name: Install workspace and native CLI dependencies
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm --dir apps/native install
+
+      - name: Build web frontend bundle
+        run: pnpm --filter @adhd-brainstorm/web build
+
+      - name: Initialize Tauri Android project
+        run: pnpm --dir apps/native tauri android init --ci
+
+      - name: Apply deterministic Android native patches
+        run: node apps/native/android-patches/apply-android-patches.mjs
+
+      - name: Configure Android APK signing keystore
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          GEN_DIR="apps/native/src-tauri/gen/android"
+          KEYSTORE_PROPS="$GEN_DIR/keystore.properties"
+
+          if [ -n "$ANDROID_KEYSTORE_BASE64" ] && [ -n "$ANDROID_KEYSTORE_PASSWORD" ] && [ -n "$ANDROID_KEY_ALIAS" ]; then
+            echo "Using persistent release keystore from GitHub Secrets."
+            KEYSTORE_PATH="$RUNNER_TEMP/release-keystore.jks"
+            printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$KEYSTORE_PATH"
+            KEY_PASS="${ANDROID_KEY_PASSWORD:-$ANDROID_KEYSTORE_PASSWORD}"
+            {
+              echo "storeFile=$KEYSTORE_PATH"
+              echo "storePassword=$ANDROID_KEYSTORE_PASSWORD"
+              echo "keyAlias=$ANDROID_KEY_ALIAS"
+              echo "keyPassword=$KEY_PASS"
+            } > "$KEYSTORE_PROPS"
+          else
+            echo "GitHub release keystore secrets not configured; generating ephemeral self-signed PR test keystore."
+            KEYSTORE_PATH="$RUNNER_TEMP/pr-ephemeral-keystore.jks"
+            EPHEMERAL_PASS="adhd-pr-ephemeral-signing-key"
+            keytool -genkeypair \
+              -v \
+              -keystore "$KEYSTORE_PATH" \
+              -storetype PKCS12 \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 30 \
+              -alias adhd-pr-debug \
+              -storepass "$EPHEMERAL_PASS" \
+              -keypass "$EPHEMERAL_PASS" \
+              -dname "CN=ADHD-Brainstorm CI, OU=Android, O=ADHD-Brainstorm, L=Local, S=Local, C=US"
+            {
+              echo "storeFile=$KEYSTORE_PATH"
+              echo "storePassword=$EPHEMERAL_PASS"
+              echo "keyAlias=adhd-pr-debug"
+              echo "keyPassword=$EPHEMERAL_PASS"
+            } > "$KEYSTORE_PROPS"
+          fi
+
+      - name: Build Android aarch64 APK
+        run: pnpm --dir apps/native tauri android build --apk --target aarch64
+
+      - name: Verify APK output and collect artifact metadata
+        run: |
+          set -euo pipefail
+          APK_OUT_DIR="apps/native/src-tauri/gen/android/app/build/outputs/apk"
+          echo "APK files produced under $APK_OUT_DIR:"
+          find "$APK_OUT_DIR" -type f -name '*.apk' -ls
+
+          APK_FILE="$(find "$APK_OUT_DIR" -type f -name '*release*.apk' ! -name '*unsigned*' | sort | head -n 1 || true)"
+          if [ -z "$APK_FILE" ]; then
+            APK_FILE="$(find "$APK_OUT_DIR" -type f -name '*.apk' | sort | head -n 1 || true)"
+          fi
+          if [ -z "$APK_FILE" ] || [ ! -s "$APK_FILE" ]; then
+            echo "ERROR: Expected non-empty .apk file was not produced!" >&2
+            exit 1
+          fi
+
+          STAGE_DIR="$RUNNER_TEMP/apk-artifacts"
+          mkdir -p "$STAGE_DIR"
+          STAGED_APK="$STAGE_DIR/adhd-brainstorm-android-aarch64.apk"
+          cp "$APK_FILE" "$STAGED_APK"
+
+          APK_BYTES="$(stat -c%s "$STAGED_APK")"
+          APK_HUMAN="$(ls -lh "$STAGED_APK" | awk '{print $5}')"
+          APK_SHA256="$(sha256sum "$STAGED_APK" | awk '{print $1}')"
+
+          echo "Verified APK: $APK_FILE -> $STAGED_APK ($APK_BYTES bytes / $APK_HUMAN)"
+          echo "SHA-256: $APK_SHA256"
+
+          APKSIGNER="$(find "$ANDROID_HOME/build-tools" -type f -name apksigner 2>/dev/null | sort -V | tail -n 1 || true)"
+          if [ -n "$APKSIGNER" ]; then
+            "$APKSIGNER" verify --print-certs "$STAGED_APK"
+          fi
+
+          {
+            echo "### Android aarch64 APK Artifact"
+            echo "- Source: \`$APK_FILE\`"
+            echo "- Size: **${APK_HUMAN}** (${APK_BYTES} bytes)"
+            echo "- SHA-256: \`${APK_SHA256}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload Android aarch64 APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: adhd-brainstorm-android-aarch64-apk
+          path: ${{ runner.temp }}/apk-artifacts/adhd-brainstorm-android-aarch64.apk
+          retention-days: 14
+          if-no-files-found: error
