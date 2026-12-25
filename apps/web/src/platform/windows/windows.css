@@ -1,1 +1,107 @@
-/* Stage 1 Lane B (Windows) isolated stylesheet slot. */
+/* Stage 1 Lane B (Windows) isolated native shell styles.
+ * Strictly scoped to html[data-native-platform="windows"] so Web, macOS, and Android are untouched.
+ * Zero hardcoded color values: all colors reference semantic tokens from themes/tokens.css.
+ */
+
+html[data-native-platform="windows"] .native-win-drag-region {
+  position: fixed;
+  top: 0;
+  left: 0;
+  right: calc(var(--caption-w, 46px) * 3);
+  height: var(--caption-h, 32px);
+  z-index: 20;
+  background: transparent;
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-app-region: drag;
+}
+
+html[data-native-platform="windows"] .native-win-caption {
+  position: fixed;
+  top: 0;
+  right: 0;
+  height: var(--caption-h, 32px);
+  z-index: 80;
+  display: inline-flex;
+  align-items: stretch;
+  background: transparent;
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-app-region: no-drag;
+}
+
+html[data-native-platform="windows"] .native-win-caption__btn {
+  width: var(--caption-w, 46px);
+  height: var(--caption-h, 32px);
+  border: 0;
+  margin: 0;
+  padding: 0;
+  background: transparent;
+  color: var(--ink-2);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: default;
+  appearance: none;
+  -webkit-app-region: no-drag;
+  transition:
+    background-color 110ms ease,
+    color 110ms ease;
+}
+
+html[data-native-platform="windows"] .native-win-caption__btn:hover {
+  background: var(--tint-2);
+  color: var(--ink-1);
+}
+
+html[data-native-platform="windows"] .native-win-caption__btn:active {
+  background: var(--line-3);
+  color: var(--ink-1);
+}
+
+/* Monochrome inverted hover on close button: dark fill + light cross in Paper; light fill + dark cross in Star */
+html[data-native-platform="windows"] .native-win-caption__btn--close:hover {
+  background: var(--ink-1);
+  color: var(--on-ink);
+}
+
+html[data-native-platform="windows"] .native-win-caption__btn--close:active {
+  background: var(--ink-2);
+  color: var(--on-ink);
+}
+
+html[data-native-platform="windows"] .native-win-caption__btn:focus-visible {
+  outline: 2px solid var(--ink-1);
+  outline-offset: -2px;
+}
+
+html[data-native-platform="windows"] .native-win-caption__icon {
+  display: block;
+  width: 10px;
+  height: 10px;
+  pointer-events: none;
+}
+
+/* Reserve 40px top clearance (32px caption buttons + 8px gap) for right sidebar & top-right HUD */
+html[data-native-platform="windows"] .unified-panel:not(.is-mobile-sheet) {
+  top: var(--panel-top-win, 40px);
+}
+
+html[data-native-platform="windows"] .right-inspector {
+  top: var(--panel-top-win, 40px);
+}
+
+html[data-native-platform="windows"] .hud--sync:not(.is-mobile-compact) {
+  top: var(--panel-top-win, 40px);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html[data-native-platform="windows"] .native-win-caption__btn {
+    transition: none;
+  }
+}
+
+html[data-native-platform="windows"][data-motion="reduced"] .native-win-caption__btn,
+html[data-native-platform="windows"][data-reduced-motion="true"] .native-win-caption__btn {
+  transition: none;
+}
