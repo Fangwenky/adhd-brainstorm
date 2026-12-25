@@ -3,6 +3,7 @@ import { Hono } from "hono";
 import { securityAndCorsMiddleware } from "./middleware/security.js";
 import { createAuthRoutes } from "./routes/auth.js";
 import { createProxyRoutes } from "./routes/proxy.js";
+import { createResearchRoutes } from "./routes/research.js";
 import { createSyncRoutes } from "./routes/sync.js";
 import type { AppEnv, AppRuntimeOptions, Bindings } from "./types.js";
 
@@ -25,6 +26,12 @@ export function createApp(options: AppRuntimeOptions = {}) {
   app.route("/api/auth", createAuthRoutes(now));
   app.route("/api/sync", createSyncRoutes(now));
   app.route("/api/proxy", createProxyRoutes(now, fetchImpl));
+  app.route(
+    "/api/research",
+    createResearchRoutes(now, fetchImpl, {
+      enableDohPrecheck: options.fetchImpl === undefined,
+    }),
+  );
 
   app.all("/api/*", (c) => {
     return c.json({ error: "Not Found" }, 404);
