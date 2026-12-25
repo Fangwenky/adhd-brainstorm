@@ -1,4 +1,10 @@
-import type { AdapterRuntimeContext, StreamChunk, StreamErrorCode } from "@adhd-brainstorm/shared";
+import type {
+  AdapterRuntimeContext,
+  PlatformBridge,
+  StreamChunk,
+  StreamErrorCode,
+} from "@adhd-brainstorm/shared";
+import { getPlatformBridge, isNativeRuntime } from "../../platform/index.js";
 
 export const DEFAULT_WORKER_PROXY_PATH = "/api/proxy/stream";
 
@@ -149,6 +155,9 @@ export function shouldDefaultUseProxyForUrl(
   rawBaseUrl: string,
   cloudProxyAvailable: boolean,
 ): boolean {
+  if (isNativeRuntime()) {
+    return false;
+  }
   if (!cloudProxyAvailable) {
     return false;
   }
@@ -532,6 +541,176 @@ export type StreamingFetchResult =
       readonly usedProxy?: boolean;
     };
 
+function normalizeHeadersRecord(headers?: HeadersInit): Record<string, string> {
+  const out: Record<string, string> = {};
+  if (!headers) {
+    return out;
+  }
+  if (headers instanceof Headers) {
+    headers.forEach((value, key) => {
+      out[key] = value;
+    });
+    return out;
+  }
+  if (Array.isArray(headers)) {
+    for (const [key, value] of headers) {
+      out[key] = value;
+    }
+    return out;
+  }
+  for (const [key, value] of Object.entries(headers)) {
+    if (typeof value === "string") {
+      out[key] = value;
+    }
+  }
+  return out;
+}
+
+/**
+ * Adapts `PlatformBridge.streamHttp` (Rust `reqwest` + Tauri `Channel`) into a standard streaming
+ * Web `Response` (`ReadableStream<Uint8Array>`) so native BYOK model calls bypass WebView CORS
+ * while keeping incremental SSE streaming and `AbortController` cancellation intact.
+ */
+export function executeNativeStreamHttpAsResponse(
+  url: string,
+  init: RequestInit,
+  bridge: PlatformBridge = getPlatformBridge(),
+): Promise<Response> {
+  return new Promise<Response>((resolveResponse, rejectResponse) => {
+    const internalAbort = new AbortController();
+    const externalSignal = init.signal;
+
+    const forwardAbort = () => {
+      internalAbort.abort(externalSignal?.reason);
+    };
+    if (externalSignal) {
+      if (externalSignal.aborted) {
+        internalAbort.abort(externalSignal.reason);
+      } else {
+        externalSignal.addEventListener("abort", forwardAbort, { once: true });
+      }
+    }
+
+    let responseResolved = false;
+    let streamClosed = false;
+    let streamController: ReadableStreamDefaultController<Uint8Array> | null = null;
+    const earlyChunks: Uint8Array[] = [];
+
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        streamController = controller;
+        while (earlyChunks.length > 0) {
+          const next = earlyChunks.shift();
+          if (next) {
+            controller.enqueue(next);
+          }
+        }
+        if (streamClosed) {
+          try {
+            controller.close();
+          } catch {
+            // Already closed
+          }
+        }
+      },
+      cancel() {
+        streamClosed = true;
+        internalAbort.abort();
+      },
+    });
+
+    const cleanupExternalAbort = () => {
+      externalSignal?.removeEventListener("abort", forwardAbort);
+    };
+
+    const method = (init.method ?? "POST").toUpperCase();
+    const headers = normalizeHeadersRecord(init.headers);
+    const body = typeof init.body === "string" ? init.body : undefined;
+
+    void bridge
+      .streamHttp(
+        {
+          url,
+          method,
+          headers,
+          ...(body !== undefined ? { body } : {}),
+          signal: internalAbort.signal,
+        },
+        {
+          onMeta(meta) {
+            if (responseResolved) return;
+            responseResolved = true;
+            const status = meta.status >= 200 && meta.status <= 599 ? meta.status : 500;
+            resolveResponse(
+              new Response(stream, {
+                status,
+                headers: new Headers(meta.headers),
+              }),
+            );
+          },
+          onChunk(chunk) {
+            if (streamClosed) return;
+            if (streamController) {
+              try {
+                streamController.enqueue(chunk);
+              } catch {
+                // Stream already closed/errored
+              }
+            } else {
+              earlyChunks.push(chunk);
+            }
+          },
+          onDone() {
+            cleanupExternalAbort();
+            if (!responseResolved) {
+              responseResolved = true;
+              resolveResponse(new Response(stream, { status: 200 }));
+            }
+            if (!streamClosed) {
+              streamClosed = true;
+              try {
+                streamController?.close();
+              } catch {
+                // Already closed
+              }
+            }
+          },
+          onError(error) {
+            cleanupExternalAbort();
+            if (!responseResolved) {
+              responseResolved = true;
+              rejectResponse(error);
+              return;
+            }
+            if (!streamClosed) {
+              streamClosed = true;
+              try {
+                streamController?.error(error);
+              } catch {
+                // Already errored
+              }
+            }
+          },
+        },
+      )
+      .catch((err: unknown) => {
+        cleanupExternalAbort();
+        const error = err instanceof Error ? err : new Error(String(err));
+        if (!responseResolved) {
+          responseResolved = true;
+          rejectResponse(error);
+        } else if (!streamClosed) {
+          streamClosed = true;
+          try {
+            streamController?.error(error);
+          } catch {
+            // Already errored
+          }
+        }
+      });
+  });
+}
+
 export async function executeStreamingFetch(
   options: AdapterFetchOptions,
 ): Promise<StreamingFetchResult> {
@@ -552,6 +731,8 @@ export async function executeStreamingFetch(
   }
 
   const proxyUrl = resolveProxyUrl(runtime);
+  const useNativeDirectStream =
+    proxyUrl === null && runtime.fetchImpl === undefined && isNativeRuntime();
 
   let response: Response;
   let usedProxy = proxyUrl !== null;
@@ -561,6 +742,13 @@ export async function executeStreamingFetch(
   try {
     if (proxyUrl) {
       response = await fetchViaWorkerProxy(proxyUrl, options, fetchImpl);
+    } else if (useNativeDirectStream) {
+      response = await executeNativeStreamHttpAsResponse(targetUrl, {
+        method: "POST",
+        headers,
+        body: JSON.stringify(body),
+        signal,
+      });
     } else {
       response = await fetchImpl(targetUrl, {
         method: "POST",

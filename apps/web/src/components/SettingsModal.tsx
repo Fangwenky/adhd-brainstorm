@@ -14,6 +14,7 @@ import type { CanvasWheelMode, DetectedWheelSource } from "../canvas/wheelInputC
 import type { LegacyVaultMigrationResult } from "../hooks/useCloudAndModelRuntime.js";
 import { useIsMobileViewport } from "../hooks/useIsMobileViewport.js";
 import type { MotionPreference } from "../persistence/localPreferences.js";
+import { getShortcutLabel } from "../platform/shortcuts.js";
 import type { AuthActionResult, CloudAuthStatus } from "../sync/authClient.js";
 import type { SyncEngineSnapshot } from "../sync/syncEngine.js";
 import { CARD_KIND_META, CardKindGlyph, ORDERED_CARD_KINDS } from "./CardKindGlyph.js";
@@ -79,6 +80,7 @@ export interface SettingsModalProps {
   readonly syncSnapshot: SyncEngineSnapshot | null;
   readonly pendingOutboxCount: number;
   readonly apiBaseUrl: string;
+  readonly sessionExpiresAt?: number | null;
   readonly onChangeApiBaseUrl: (nextUrl: string) => {
     readonly ok: boolean;
     readonly error?: string;
@@ -86,6 +88,8 @@ export interface SettingsModalProps {
   };
   readonly onReprobe: (overrideBaseUrl?: string) => Promise<CloudAuthStatus>;
   readonly onOpenAuthGate?: () => void;
+  readonly onOpenNativeConnect?: (prefillUrl?: string) => void;
+  readonly onUnbindServer?: (options?: { readonly clearLocalData?: boolean }) => Promise<void>;
   readonly onSetUsername: (username: string, currentPassword?: string) => Promise<AuthActionResult>;
   readonly onLogout: (options?: { readonly clearLocalData?: boolean }) => Promise<void>;
   readonly onChangePassword: (
@@ -295,9 +299,12 @@ export const SettingsModal = memo(function SettingsModal({
   syncSnapshot,
   pendingOutboxCount,
   apiBaseUrl,
+  sessionExpiresAt = null,
   onChangeApiBaseUrl,
   onReprobe,
   onOpenAuthGate,
+  onOpenNativeConnect,
+  onUnbindServer,
   onSetUsername,
   onLogout,
   onChangePassword,
@@ -403,7 +410,9 @@ export const SettingsModal = memo(function SettingsModal({
               </button>
             ) : null}
             <h2 className="settings-modal__title">设置</h2>
-            {!isMobile ? <kbd className="settings-modal__kbd">⌘,</kbd> : null}
+            {!isMobile ? (
+              <kbd className="settings-modal__kbd">{getShortcutLabel("settings")}</kbd>
+            ) : null}
           </div>
           <div
             className="settings-modal__tabs"
@@ -491,9 +500,12 @@ export const SettingsModal = memo(function SettingsModal({
                 syncSnapshot={syncSnapshot}
                 pendingOutboxCount={pendingOutboxCount}
                 apiBaseUrl={apiBaseUrl}
+                sessionExpiresAt={sessionExpiresAt}
                 onChangeApiBaseUrl={onChangeApiBaseUrl}
                 onReprobe={onReprobe}
                 onOpenAuthGate={onOpenAuthGate}
+                onOpenNativeConnect={onOpenNativeConnect}
+                onUnbindServer={onUnbindServer}
                 onSetUsername={onSetUsername}
                 onLogout={onLogout}
                 onChangePassword={onChangePassword}
