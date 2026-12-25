@@ -38,6 +38,28 @@ export function buildToolCallingSystemPrompt(_context?: ExplorePromptContext): s
   return "";
 }
 
+function escapePromptAttributeValue(value: string): string {
+  let cleaned = "";
+  let prevWasControl = false;
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code <= 0x1f || code === 0x7f) {
+      if (!prevWasControl) {
+        cleaned += " ";
+        prevWasControl = true;
+      }
+    } else {
+      cleaned += value[i];
+      prevWasControl = false;
+    }
+  }
+  return cleaned
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
 /**
  * Stage 0 contract stub (implemented by Stage 1 Lane D).
  * Safely fences untrusted external web content inside `<external_web_content>` tags.
@@ -47,9 +69,8 @@ export function wrapExternalWebContentForPrompt(
   sourceUrl: string,
   title?: string,
 ): string {
-  const safeSource = escapePromptControlTags(sourceUrl).replace(/"/g, "&quot;");
-  const safeTitle =
-    title !== undefined ? ` title="${escapePromptControlTags(title).replace(/"/g, "&quot;")}"` : "";
+  const safeSource = escapePromptAttributeValue(sourceUrl);
+  const safeTitle = title !== undefined ? ` title="${escapePromptAttributeValue(title)}"` : "";
   const safeBody = escapePromptControlTags(content);
   return `<external_web_content source="${safeSource}"${safeTitle}>\n${safeBody}\n</external_web_content>`;
 }

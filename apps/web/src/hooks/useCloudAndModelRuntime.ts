@@ -1,8 +1,11 @@
 import {
   DEFAULT_SYNCED_USER_SETTINGS,
   DEFAULT_USER_SETTINGS_ID,
+  type EncryptedSecretEnvelope,
+  normalizeSyncedResearchSettings,
   type ProviderProfile,
   parseSyncedUserSettingsJson,
+  type SyncedResearchSettings,
   type SyncedUserSettings,
 } from "@adhd-brainstorm/shared";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -285,7 +288,55 @@ function mirrorSyncedSettingsToLocalPreferences(settings: SyncedUserSettings): v
   });
 }
 
-function sameSyncedSettings(a: SyncedUserSettings, b: SyncedUserSettings): boolean {
+function sameEncryptedSecretEnvelope(
+  a: EncryptedSecretEnvelope,
+  b: EncryptedSecretEnvelope,
+): boolean {
+  return a.v === b.v && a.salt === b.salt && a.iv === b.iv && a.ct === b.ct;
+}
+
+function sameSyncedResearchSettings(
+  a: SyncedResearchSettings | undefined,
+  b: SyncedResearchSettings | undefined,
+): boolean {
+  if (a === b) {
+    return true;
+  }
+  if (a === undefined || b === undefined) {
+    return false;
+  }
+  const normA = normalizeSyncedResearchSettings(a);
+  const normB = normalizeSyncedResearchSettings(b);
+  if (
+    normA.defaultSearchProvider !== normB.defaultSearchProvider ||
+    normA.defaultAgentMode !== normB.defaultAgentMode
+  ) {
+    return false;
+  }
+  const vaultA = normA.encryptedProviderVault;
+  const vaultB = normB.encryptedProviderVault;
+  if (vaultA === vaultB) {
+    return true;
+  }
+  if (vaultA === undefined || vaultB === undefined) {
+    return false;
+  }
+  const keysA = Object.keys(vaultA);
+  const keysB = Object.keys(vaultB);
+  if (keysA.length !== keysB.length) {
+    return false;
+  }
+  for (const key of keysA) {
+    const envA = vaultA[key];
+    const envB = vaultB[key];
+    if (!envA || !envB || !sameEncryptedSecretEnvelope(envA, envB)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+export function sameSyncedSettings(a: SyncedUserSettings, b: SyncedUserSettings): boolean {
   return (
     a.theme === b.theme &&
     a.enablePromptCache === b.enablePromptCache &&
@@ -293,7 +344,8 @@ function sameSyncedSettings(a: SyncedUserSettings, b: SyncedUserSettings): boole
     a.motionPreference === b.motionPreference &&
     a.atlasFloatEnabled === b.atlasFloatEnabled &&
     a.defaultProfileId === b.defaultProfileId &&
-    a.fontScale === b.fontScale
+    a.fontScale === b.fontScale &&
+    sameSyncedResearchSettings(a.research, b.research)
   );
 }
 

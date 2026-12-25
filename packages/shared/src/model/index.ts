@@ -128,6 +128,9 @@ export {
   type SpatialOrganizeMode,
   type SpatialPlacement,
   type SpatialZoneHighlight,
+  type TableParameter,
+  type TableToolCellEntry,
+  type TableToolRowParameter,
   type UpdateNodeToolArgs,
   type UserSteeringMessage,
   validateToolDefinitionCrossProviderCompatibility,
@@ -186,6 +189,11 @@ export {
   wrapExternalWebContentForPrompt,
 } from "./explorePrompt.js";
 export { escapePromptControlTags } from "./promptTags.js";
+export {
+  MAX_PUBLIC_RESEARCH_URL_CHARS,
+  type PublicResearchUrlValidationResult,
+  validatePublicResearchUrl,
+} from "./researchUrl.js";
 export {
   createStructuredOutputParser,
   DEFAULT_FALLBACK_KEY_POINTS,

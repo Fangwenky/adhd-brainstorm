@@ -566,6 +566,17 @@ export function createAiBranchNode(
   };
 }
 
+function cloneSanitizedAiMeta(aiMeta: AiNodeMeta): AiNodeMeta {
+  return {
+    ...aiMeta,
+    ...(aiMeta.keyPoints !== undefined ? { keyPoints: [...aiMeta.keyPoints] } : {}),
+    ...(aiMeta.usage !== undefined ? { usage: { ...aiMeta.usage } } : {}),
+    ...(aiMeta.sources !== undefined
+      ? { sources: sanitizeNodeSourceCitations(aiMeta.sources) }
+      : {}),
+  };
+}
+
 export function createNoteNode(
   input: Pick<NoteNode, "id" | "workspaceId"> &
     Partial<Omit<NoteNode, "id" | "workspaceId" | "kind">>,
@@ -592,18 +603,7 @@ export function createNoteNode(
   }
 
   const aiMeta: AiNodeMeta | undefined =
-    input.aiMeta !== undefined
-      ? {
-          ...input.aiMeta,
-          ...(input.aiMeta.keyPoints !== undefined
-            ? { keyPoints: [...input.aiMeta.keyPoints] }
-            : {}),
-          ...(input.aiMeta.usage !== undefined ? { usage: { ...input.aiMeta.usage } } : {}),
-          ...(input.aiMeta.sources !== undefined
-            ? { sources: sanitizeNodeSourceCitations(input.aiMeta.sources) }
-            : {}),
-        }
-      : undefined;
+    input.aiMeta !== undefined ? cloneSanitizedAiMeta(input.aiMeta) : undefined;
 
   return {
     id: input.id,
@@ -700,7 +700,7 @@ export function createTableNode(
     deletedAt: input.deletedAt ?? null,
     ...(input.prompt !== undefined ? { prompt: input.prompt } : {}),
     ...(input.sourceSelection !== undefined ? { sourceSelection: input.sourceSelection } : {}),
-    ...(input.aiMeta !== undefined ? { aiMeta: input.aiMeta } : {}),
+    ...(input.aiMeta !== undefined ? { aiMeta: cloneSanitizedAiMeta(input.aiMeta) } : {}),
     ...(input.timeline !== undefined ? { timeline: input.timeline } : {}),
   };
 }
@@ -798,7 +798,7 @@ export function createTimelineTaskNode(
     deletedAt: input.deletedAt ?? null,
     ...(input.prompt !== undefined ? { prompt: input.prompt } : {}),
     ...(input.sourceSelection !== undefined ? { sourceSelection: input.sourceSelection } : {}),
-    ...(input.aiMeta !== undefined ? { aiMeta: input.aiMeta } : {}),
+    ...(input.aiMeta !== undefined ? { aiMeta: cloneSanitizedAiMeta(input.aiMeta) } : {}),
     ...(input.table !== undefined ? { table: input.table } : {}),
   };
 }
@@ -965,6 +965,14 @@ function sanitizeCitationText(value: unknown, maxChars: number): string {
   return compact.slice(0, end).trimEnd();
 }
 
+const ALLOWED_NODE_SOURCE_CITATION_KEYS: ReadonlySet<string> = new Set([
+  "url",
+  "title",
+  "siteName",
+  "snippet",
+  "fetchedAt",
+]);
+
 function parseAllowedCitationUrl(rawUrl: unknown): { href: string; hostname: string } | null {
   if (typeof rawUrl !== "string") {
     return null;
@@ -986,6 +994,9 @@ function parseAllowedCitationUrl(rawUrl: unknown): { href: string; hostname: str
   if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
     return null;
   }
+  if (parsed.username.length > 0 || parsed.password.length > 0) {
+    return null;
+  }
   if (parsed.hostname.trim().length === 0) {
     return null;
   }
@@ -1000,7 +1011,7 @@ export function isNodeSourceCitation(value: unknown): value is NodeSourceCitatio
     return false;
   }
   for (const key of Object.keys(value)) {
-    if (FORBIDDEN_PROTOTYPE_KEYS.has(key)) {
+    if (FORBIDDEN_PROTOTYPE_KEYS.has(key) || !ALLOWED_NODE_SOURCE_CITATION_KEYS.has(key)) {
       return false;
     }
   }

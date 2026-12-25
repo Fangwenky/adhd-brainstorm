@@ -40,6 +40,8 @@ export interface ToolCallRequest {
   readonly argumentsJson: string;
   /** Parsed arguments populated once the tool call stream finishes. */
   readonly arguments?: Readonly<Record<string, unknown>>;
+  /** Opaque thought signature required by Gemini 2.5+/3.x when replaying assistant tool calls. */
+  readonly thoughtSignature?: string;
 }
 
 export type ToolChoice = "auto" | "none" | "required" | { readonly name: string };
@@ -540,7 +542,8 @@ export function isToolCallRequest(value: unknown): value is ToolCallRequest {
     isNonEmptyString(value.id) &&
     isNonEmptyString(value.name) &&
     typeof value.argumentsJson === "string" &&
-    (value.arguments === undefined || isPlainRecord(value.arguments))
+    (value.arguments === undefined || isPlainRecord(value.arguments)) &&
+    (value.thoughtSignature === undefined || typeof value.thoughtSignature === "string")
   );
 }
 

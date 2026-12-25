@@ -2,7 +2,7 @@ import type { LayoutPoint, NodeBranchSide } from "../graph/autoLayout.js";
 import type {
   CanvasEdgeKind,
   NodeSourceCitation,
-  TableData,
+  TableColumn,
   UserVisibleNodeKind,
 } from "../schema/domain.js";
 import type { ToolDefinition, ToolParameterSchema, ToolParameterSchemaType } from "./adapter.js";
@@ -179,6 +179,22 @@ export interface InspectBranchArgs {
   readonly maxDepth?: number;
 }
 
+export interface TableToolCellEntry {
+  readonly columnId: string;
+  readonly value: string;
+}
+
+export interface TableToolRowParameter {
+  readonly id: string;
+  readonly cells: readonly TableToolCellEntry[];
+}
+
+export interface TableParameter {
+  readonly columns: readonly TableColumn[];
+  readonly rows: readonly TableToolRowParameter[];
+  readonly caption?: string;
+}
+
 export interface CreateNodeToolArgs {
   readonly tempId?: string;
   readonly kind?: UserVisibleNodeKind;
@@ -187,7 +203,7 @@ export interface CreateNodeToolArgs {
   readonly keyPoints?: readonly string[];
   readonly parentId?: string | null;
   readonly isRoot?: boolean;
-  readonly table?: TableData;
+  readonly table?: TableParameter;
   readonly timelineItems?: readonly CreateNodeTimelineItemInput[];
   readonly sources?: readonly NodeSourceCitation[];
 }
@@ -198,7 +214,7 @@ export interface UpdateNodeToolArgs {
   readonly title?: string;
   readonly content?: string;
   readonly keyPoints?: readonly string[];
-  readonly table?: TableData;
+  readonly table?: TableParameter;
   readonly timelineItems?: readonly CreateNodeTimelineItemInput[];
   readonly sources?: readonly NodeSourceCitation[];
 }
@@ -268,6 +284,7 @@ export interface OrganizeLayoutToolArgs {
   readonly density?: LayoutDensity;
   readonly forceRebalance?: boolean;
   readonly respectPinned?: boolean;
+  readonly forcePinned?: boolean;
 }
 
 export interface WebSearchArgs {
@@ -393,27 +410,41 @@ const TABLE_PARAMETER_SCHEMA: ToolParameterSchema = {
           width: { type: "number", description: "Optional preferred column width in px." },
         },
         required: ["id", "label"],
+        additionalProperties: false,
       },
     },
     rows: {
       type: "array",
-      description: "Table rows keyed by column id.",
+      description: "Ordered table rows with explicit columnId/value cell entries.",
       items: {
         type: "object",
         properties: {
           id: { type: "string", description: "Stable row identifier (e.g. row-1)." },
           cells: {
-            type: "object",
-            description: "Mapping from column id to cell text.",
-            additionalProperties: true,
+            type: "array",
+            description: "Cell entries pairing each declared columnId with its cell text.",
+            items: {
+              type: "object",
+              properties: {
+                columnId: {
+                  type: "string",
+                  description: "Declared column id from columns[].id.",
+                },
+                value: { type: "string", description: "Cell display text." },
+              },
+              required: ["columnId", "value"],
+              additionalProperties: false,
+            },
           },
         },
         required: ["id", "cells"],
+        additionalProperties: false,
       },
     },
     caption: { type: "string", description: "Optional concise table caption." },
   },
   required: ["columns", "rows"],
+  additionalProperties: false,
 };
 
 const TIMELINE_ITEMS_PARAMETER_SCHEMA: ToolParameterSchema = {
@@ -869,7 +900,13 @@ export const AGENT_TOOL_DEFINITIONS: readonly ToolDefinition[] = [
         },
         respectPinned: {
           type: "boolean",
-          description: "When true (default), preserves pinned node positions.",
+          description:
+            "When true (default), preserves pinned node positions unless forcePinned is true.",
+        },
+        forcePinned: {
+          type: "boolean",
+          description:
+            "Allow repositioning pinned nodes during layout organization (defaults to false).",
         },
       },
       additionalProperties: false,
@@ -1054,6 +1091,7 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
  * - Valid identifier name and non-empty description
  * - Root `parameters.type === "object"`
  * - Zero `$ref`, `$defs`, `oneOf`, `anyOf`, `allOf`, `not`, or conditional schema keywords
+ * - Every `object` schema declares non-empty `properties` (required by Gemini v1beta)
  * - Every `array` schema declares valid `items`
  * - Every `required` entry is declared in `properties`
  *
@@ -1153,14 +1191,14 @@ export function validateToolDefinitionCrossProviderCompatibility(
       }
 
       const declaredProps = new Set<string>();
-      if (schema.properties !== undefined) {
-        if (!isPlainObject(schema.properties)) {
-          violations.push(`${path}.properties: must be a plain object.`);
-        } else {
-          for (const [propName, propSchema] of Object.entries(schema.properties)) {
-            declaredProps.add(propName);
-            validateSchemaNode(propSchema, `${path}.properties.${propName}`, depth + 1);
-          }
+      if (!isPlainObject(schema.properties) || Object.keys(schema.properties).length === 0) {
+        violations.push(
+          `${path}.properties: object schema must declare non-empty properties for cross-provider (Gemini v1beta) compatibility.`,
+        );
+      } else {
+        for (const [propName, propSchema] of Object.entries(schema.properties)) {
+          declaredProps.add(propName);
+          validateSchemaNode(propSchema, `${path}.properties.${propName}`, depth + 1);
         }
       }
 
