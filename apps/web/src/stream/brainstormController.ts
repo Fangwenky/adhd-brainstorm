@@ -45,6 +45,7 @@ import {
   type ExplorePhase,
   type ExploreProgressSourceDomain,
   type ExploreProgressStep,
+  escapePromptControlTags,
   estimateNodeSize,
   executeInspectBranchTool,
   executeReadNodesTool,
@@ -59,6 +60,7 @@ import {
   getToolsForMode,
   type HarnessStepOutcome,
   type HarnessStopReason,
+  isExploreTerminalPhase,
   isInteractiveAgentTool,
   isMutatingAgentTool,
   isReadOnlyAgentTool,
@@ -106,6 +108,7 @@ import {
   type UserSteeringMessage,
   type UserVisibleNodeKind,
   undoBrainstormTurn,
+  validatePublicResearchUrl,
   type WebSearchArgs,
 } from "@adhd-brainstorm/shared";
 import { createDefaultWebModelAdapters } from "../adapters/model/index.js";
@@ -394,6 +397,7 @@ export type BrainstormControllerEvent =
       readonly parentId?: string | null;
       readonly tempId?: string;
       readonly nodeId?: string;
+      readonly cleared?: boolean;
     }
   | {
       readonly type: "clarify_requested";
@@ -483,10 +487,26 @@ interface ActiveTurnState {
   readonly controller: AbortController;
   readonly protectedIds: Set<string>;
   exploreState: ExploreMachineState;
+  ndjsonMode: boolean;
   criticSkipped: boolean;
   criticAbortController: AbortController | null;
   discarded: boolean;
   done?: Promise<BrainstormTurnResult>;
+}
+
+const MAX_TOOL_CALLING_SUPPORT_CACHE_ENTRIES = 256;
+
+function normalizeCapabilityBaseUrl(baseUrl: string | undefined): string {
+  return (baseUrl ?? "").trim().replace(/\/+$/, "").toLowerCase();
+}
+
+function buildToolCallingCapabilityKey(
+  profileId: string,
+  model: string,
+  adapterKind: AdapterKind,
+  baseUrl: string,
+): string {
+  return `${profileId}::${adapterKind}::${normalizeCapabilityBaseUrl(baseUrl)}::${model}`;
 }
 
 const UTF8_ENCODER = new TextEncoder();
@@ -1299,17 +1319,64 @@ export class BrainstormController {
     return this.activeTurns.has(workspaceId);
   }
 
-  getToolCallingSupport(profileId: string, model: string): "tools" | "ndjson" | undefined {
-    return this.toolCallingSupportByKey.get(`${profileId}::${model}`);
+  private setToolCallingSupport(key: string, value: "tools" | "ndjson"): void {
+    if (this.toolCallingSupportByKey.has(key)) {
+      this.toolCallingSupportByKey.delete(key);
+    }
+    this.toolCallingSupportByKey.set(key, value);
+    while (this.toolCallingSupportByKey.size > MAX_TOOL_CALLING_SUPPORT_CACHE_ENTRIES) {
+      const oldestKey = this.toolCallingSupportByKey.keys().next().value;
+      if (oldestKey === undefined) {
+        break;
+      }
+      this.toolCallingSupportByKey.delete(oldestKey);
+    }
+  }
+
+  private readToolCallingSupport(key: string): "tools" | "ndjson" | undefined {
+    const val = this.toolCallingSupportByKey.get(key);
+    if (val !== undefined) {
+      this.toolCallingSupportByKey.delete(key);
+      this.toolCallingSupportByKey.set(key, val);
+    }
+    return val;
+  }
+
+  getToolCallingSupport(
+    profileId: string,
+    model: string,
+    options?: { readonly adapterKind?: AdapterKind; readonly baseUrl?: string },
+  ): "tools" | "ndjson" | undefined {
+    if (options?.adapterKind !== undefined) {
+      return this.toolCallingSupportByKey.get(
+        buildToolCallingCapabilityKey(profileId, model, options.adapterKind, options.baseUrl ?? ""),
+      );
+    }
+    const prefix = `${profileId}::`;
+    const suffix = `::${model}`;
+    let latestMatch: "tools" | "ndjson" | undefined;
+    for (const [key, val] of this.toolCallingSupportByKey.entries()) {
+      if (key.startsWith(prefix) && key.endsWith(suffix)) {
+        latestMatch = val;
+      }
+    }
+    return latestMatch;
   }
 
   getPendingClarification(workspaceId: string): PendingClarificationInfo | null {
     return this.pendingClarifications.get(workspaceId)?.info ?? null;
   }
 
-  submitExploreClarification(workspaceId: string, submission: ExploreClarifySubmission): boolean {
+  submitExploreClarification(
+    workspaceId: string,
+    submission: ExploreClarifySubmission,
+    turnId?: string,
+  ): boolean {
     const pending = this.pendingClarifications.get(workspaceId);
     if (!pending) {
+      return false;
+    }
+    if (turnId !== undefined && pending.info.turnId !== turnId) {
       return false;
     }
     this.pendingClarifications.delete(workspaceId);
@@ -1317,14 +1384,17 @@ export class BrainstormController {
     return true;
   }
 
-  cancelExploreClarification(workspaceId: string): boolean {
+  cancelExploreClarification(workspaceId: string, turnId?: string): boolean {
     const pending = this.pendingClarifications.get(workspaceId);
     if (!pending) {
       return false;
     }
+    if (turnId !== undefined && pending.info.turnId !== turnId) {
+      return false;
+    }
     this.pendingClarifications.delete(workspaceId);
     const active = this.activeTurns.get(workspaceId);
-    if (active && !active.controller.signal.aborted) {
+    if (active && active.turnId === pending.info.turnId && !active.controller.signal.aborted) {
       active.controller.abort();
     }
     pending.resolve({ cancelled: true });
@@ -1337,7 +1407,7 @@ export class BrainstormController {
     options?: { readonly immediate?: boolean },
   ): UserSteeringMessage | null {
     const active = this.activeTurns.get(workspaceId);
-    if (!active || active.discarded || active.controller.signal.aborted) {
+    if (!active || active.discarded || active.controller.signal.aborted || active.ndjsonMode) {
       return null;
     }
     const trimmed = text.trim();
@@ -1629,6 +1699,7 @@ export class BrainstormController {
       controller: abortController,
       protectedIds: new Set<string>([userMessageId, assistantMessageId]),
       exploreState: createExploreMachineState(mode),
+      ndjsonMode: false,
       criticSkipped: false,
       criticAbortController: null,
       discarded: false,
@@ -2220,10 +2291,65 @@ export class BrainstormController {
         }
       };
 
+      // P1-1: Monotonic turn-scoped alias table shared by executor, read-only tools, spatial tools,
+      // and spatial snapshot builder so N1..Nk NEVER renumber mid-turn after creates/deletes/organizes.
+      const turnAliasToRealId: Record<string, string> = {};
+      const turnRealIdToAlias: Record<string, string> = {};
+      let nextTurnAliasNum = 1;
+
+      const seedTurnAliasesFromSnapshot = (aliasMap: Readonly<Record<string, string>>): void => {
+        for (const key of Object.keys(turnAliasToRealId)) {
+          delete turnAliasToRealId[key];
+        }
+        for (const key of Object.keys(turnRealIdToAlias)) {
+          delete turnRealIdToAlias[key];
+        }
+        nextTurnAliasNum = 1;
+        for (const [alias, realId] of Object.entries(aliasMap)) {
+          turnAliasToRealId[alias] = realId;
+          turnRealIdToAlias[realId] = alias;
+          const match = /^N(\d+)$/.exec(alias);
+          if (match?.[1]) {
+            const parsedNum = Number.parseInt(match[1], 10);
+            if (Number.isFinite(parsedNum) && parsedNum >= nextTurnAliasNum) {
+              nextTurnAliasNum = parsedNum + 1;
+            }
+          }
+        }
+      };
+
+      const ensureTurnAliasesForNodes = (nodes: readonly CanvasNode[]): void => {
+        const unaliased: CanvasNode[] = [];
+        for (const node of nodes) {
+          if (node.deletedAt === null && !Object.hasOwn(turnRealIdToAlias, node.id)) {
+            unaliased.push(node);
+          }
+        }
+        if (unaliased.length === 0) {
+          return;
+        }
+        unaliased.sort((a, b) => {
+          const aCreated = Number.isFinite(a.createdAt) ? a.createdAt : Number.MAX_SAFE_INTEGER;
+          const bCreated = Number.isFinite(b.createdAt) ? b.createdAt : Number.MAX_SAFE_INTEGER;
+          if (aCreated !== bCreated) {
+            return aCreated - bCreated;
+          }
+          return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
+        });
+        for (const node of unaliased) {
+          const alias = `N${nextTurnAliasNum}`;
+          nextTurnAliasNum += 1;
+          turnAliasToRealId[alias] = node.id;
+          turnRealIdToAlias[node.id] = alias;
+        }
+      };
+
+      seedTurnAliasesFromSnapshot(initialSnapshot.aliasToRealId);
+
       const executor = createBrainstormTurnExecutor(targetWorkspaceId, {
         turnId,
         chatMessageId: assistantMessageId,
-        aliasToRealId: initialSnapshot.aliasToRealId,
+        aliasToRealId: turnAliasToRealId,
         busyIds: liveBusyIds,
         now: this.now,
         generateId: (prefix) => this.generateId(prefix),
@@ -2257,11 +2383,15 @@ export class BrainstormController {
         if (!latestGraph) {
           return;
         }
-        // P0-2: Permanently record any active live node whose updatedAt moved ahead of AI's last
-        // written timestamp (or turn-start baseline), even if the user has already blurred it!
+        // P0-2 & P2-7: Record initial updatedAt for nodes manually created mid-turn and permanently
+        // track any active live node whose updatedAt moved ahead of AI's last written timestamp
+        // (or baseline), even if the user has already blurred it!
         for (const liveNode of latestGraph.nodes) {
           if (liveNode.deletedAt !== null) {
             continue;
+          }
+          if (!aiWrittenNodeUpdatedAt.has(liveNode.id) && !initialNodeUpdatedAt.has(liveNode.id)) {
+            initialNodeUpdatedAt.set(liveNode.id, liveNode.updatedAt);
           }
           const baselineUpdatedAt =
             aiWrittenNodeUpdatedAt.get(liveNode.id) ??
@@ -2290,6 +2420,7 @@ export class BrainstormController {
           nodes: mergedNodes,
           edges: mergedEdges,
         };
+        ensureTurnAliasesForNodes(currentState.nodes);
       };
 
       // Per-step counters updated by applyParsedOp
@@ -2394,6 +2525,7 @@ export class BrainstormController {
       const applySpatialLayoutResult = (
         toolName: "move_subtree" | "set_branch_side" | "arrange_nodes" | "organize_layout",
         spatialResult: SpatialLayoutOpResult,
+        options?: { readonly hasValidTargets?: boolean },
       ): void => {
         if (active.discarded) {
           return;
@@ -2401,8 +2533,17 @@ export class BrainstormController {
         const hasMoves = spatialResult.positions.size > 0;
         const hasPinUpdates =
           spatialResult.pinnedUpdates !== undefined && spatialResult.pinnedUpdates.size > 0;
+        const blockedWithoutEffect =
+          !hasMoves &&
+          !hasPinUpdates &&
+          (spatialResult.skippedPinnedIds.length > 0 ||
+            (spatialResult.skippedBusyIds?.length ?? 0) > 0);
 
-        if (hasMoves || hasPinUpdates) {
+        if (
+          hasMoves ||
+          hasPinUpdates ||
+          ((options?.hasValidTargets ?? true) && !blockedWithoutEffect)
+        ) {
           customSpatialLayoutAppliedInTurn = true;
         }
 
@@ -2869,6 +3010,9 @@ export class BrainstormController {
           nodes: nextNodes,
           edges: nextEdges,
         };
+        if (step.createdNodeIds.length > 0) {
+          ensureTurnAliasesForNodes(currentState.nodes);
+        }
 
         if (active.discarded) {
           return { ...step, state: currentState };
@@ -2987,7 +3131,12 @@ export class BrainstormController {
           };
 
           const mode: AgentExecutionMode = active.mode;
-          const capabilityKey = `${profile.id}::${model}`;
+          const capabilityKey = buildToolCallingCapabilityKey(
+            profile.id,
+            model,
+            profile.adapterKind,
+            profile.baseUrl,
+          );
           const researchContextBase = this.researchRuntime?.getContext?.(targetWorkspaceId);
           const webSearchEnabled =
             input.webSearchEnabled ??
@@ -3014,6 +3163,7 @@ export class BrainstormController {
             readonly includeViewport?: boolean;
             readonly realIdToAlias?: Readonly<Record<string, string>>;
           }) => {
+            ensureTurnAliasesForNodes(currentState.nodes);
             const fontScaleFactor = this.getFontScaleFactor?.();
             const nodeSizes = buildEffectiveNodeSizes(currentState.nodes, currentState.edges);
             const workspaceTitle = this.getWorkspaceTitle?.(targetWorkspaceId);
@@ -3030,7 +3180,7 @@ export class BrainstormController {
               ...(collapsedNodeIds !== undefined ? { collapsedNodeIds } : {}),
               selectedNodeId: input.selectedNodeId ?? null,
               viewport,
-              ...(opts?.realIdToAlias !== undefined ? { realIdToAlias: opts.realIdToAlias } : {}),
+              realIdToAlias: opts?.realIdToAlias ?? turnRealIdToAlias,
               ...(opts?.scope !== undefined ? { scope: opts.scope } : {}),
               ...(opts?.groupKey !== undefined ? { groupKey: opts.groupKey } : {}),
               ...(opts?.targetIds !== undefined ? { targetIds: opts.targetIds } : {}),
@@ -3051,10 +3201,7 @@ export class BrainstormController {
           } => {
             syncCurrentStateFromLiveGraph();
             refreshLiveBusyIds();
-            const snap = serializeWorkspaceGraphForAi(currentState.nodes, currentState.edges, {
-              referencedNodeIds,
-              selectedNodeId: input.selectedNodeId ?? null,
-            });
+            ensureTurnAliasesForNodes(currentState.nodes);
             const tempIdMap = executor.getTempIdMap();
             const activeNodeById = new Map<string, CanvasNode>();
             for (const n of currentState.nodes) {
@@ -3085,11 +3232,12 @@ export class BrainstormController {
             };
 
             let spatialRes: SpatialLayoutOpResult;
+            let hasValidTargets = true;
             if (toolName === "move_subtree") {
               const rawNodeId = typeof args.nodeId === "string" ? args.nodeId : "";
               const resolvedNodeId = resolveActiveNodeReference(
                 rawNodeId,
-                snap.aliasToRealId,
+                turnAliasToRealId,
                 tempIdMap,
                 activeNodeById,
               );
@@ -3112,7 +3260,7 @@ export class BrainstormController {
                 rawRef !== undefined
                   ? (resolveActiveNodeReference(
                       rawRef,
-                      snap.aliasToRealId,
+                      turnAliasToRealId,
                       tempIdMap,
                       activeNodeById,
                     ) ?? undefined)
@@ -3128,7 +3276,7 @@ export class BrainstormController {
               const rawNodeId = typeof args.nodeId === "string" ? args.nodeId : "";
               const resolvedNodeId = resolveActiveNodeReference(
                 rawNodeId,
-                snap.aliasToRealId,
+                turnAliasToRealId,
                 tempIdMap,
                 activeNodeById,
               );
@@ -3156,7 +3304,7 @@ export class BrainstormController {
               for (const rawId of rawIds) {
                 const resolved = resolveActiveNodeReference(
                   rawId,
-                  snap.aliasToRealId,
+                  turnAliasToRealId,
                   tempIdMap,
                   activeNodeById,
                 );
@@ -3164,6 +3312,7 @@ export class BrainstormController {
                   resolvedIds.push(resolved);
                 }
               }
+              hasValidTargets = resolvedIds.length > 0;
               const pattern = (
                 typeof args.pattern === "string" ? args.pattern : "row"
               ) as SpatialArrangePattern;
@@ -3175,7 +3324,7 @@ export class BrainstormController {
                 rawRef !== undefined
                   ? (resolveActiveNodeReference(
                       rawRef,
-                      snap.aliasToRealId,
+                      turnAliasToRealId,
                       tempIdMap,
                       activeNodeById,
                     ) ?? undefined)
@@ -3205,7 +3354,7 @@ export class BrainstormController {
                 rawRootId !== undefined
                   ? (resolveActiveNodeReference(
                       rawRootId,
-                      snap.aliasToRealId,
+                      turnAliasToRealId,
                       tempIdMap,
                       activeNodeById,
                     ) ?? undefined)
@@ -3219,8 +3368,7 @@ export class BrainstormController {
               const forceRebalance =
                 typeof args.forceRebalance === "boolean" ? args.forceRebalance : undefined;
 
-              // Record layoutRequest on executor so appliedSummary.layoutRequest stays populated.
-              executor.updateAliasMap(snap.aliasToRealId, { resetTempIds: false });
+              // Record layoutRequest on executor without overwriting the turn-monotonic alias map!
               const orgOp: GraphOp = {
                 op: "organize_layout",
                 scope,
@@ -3230,6 +3378,7 @@ export class BrainstormController {
               if (orgStep.applied) {
                 appliedOps.push(orgOp);
               }
+              hasValidTargets = activeNodeById.size > 0;
 
               spatialRes = solveOrganizeLayout({
                 ...baseInput,
@@ -3241,7 +3390,7 @@ export class BrainstormController {
               });
             }
 
-            applySpatialLayoutResult(toolName, spatialRes);
+            applySpatialLayoutResult(toolName, spatialRes, { hasValidTargets });
             const movedCount = spatialRes.movedNodeIds.length;
             const pinUpdatesObj =
               spatialRes.pinnedUpdates && spatialRes.pinnedUpdates.size > 0
@@ -3394,257 +3543,353 @@ export class BrainstormController {
             call: ToolCallRequest,
             parsedArgs: Readonly<Record<string, unknown>>,
             roundSignal: AbortSignal,
+            inCriticPass: boolean,
           ): Promise<ReadOnlyToolOutcome> => {
-            syncCurrentStateFromLiveGraph();
-            const snap = serializeWorkspaceGraphForAi(currentState.nodes, currentState.edges, {
-              referencedNodeIds,
-              selectedNodeId: input.selectedNodeId ?? null,
-            });
-            const tempIdMap = executor.getTempIdMap();
-            const mergedAliasToReal: Record<string, string> = {
-              ...snap.aliasToRealId,
-              ...tempIdMap,
-            };
-            const activeNodeById = new Map<string, CanvasNode>();
-            for (const n of currentState.nodes) {
-              if (n.deletedAt === null) {
-                activeNodeById.set(n.id, n);
+            try {
+              syncCurrentStateFromLiveGraph();
+              ensureTurnAliasesForNodes(currentState.nodes);
+              const tempIdMap = executor.getTempIdMap();
+              const mergedAliasToReal: Record<string, string> = {
+                ...turnAliasToRealId,
+                ...tempIdMap,
+              };
+              const activeNodeById = new Map<string, CanvasNode>();
+              for (const n of currentState.nodes) {
+                if (n.deletedAt === null) {
+                  activeNodeById.set(n.id, n);
+                }
               }
-            }
 
-            if (call.name === "read_nodes") {
-              const nodeIds = Array.isArray(parsedArgs.nodeIds)
-                ? parsedArgs.nodeIds.filter((x): x is string => typeof x === "string")
-                : [];
-              const result = executeReadNodesTool({
-                nodes: currentState.nodes,
-                edges: currentState.edges,
-                nodeIds,
-                aliasToRealId: mergedAliasToReal,
-                realIdToAlias: snap.realIdToAlias,
-                ...(typeof parsedArgs.includeContent === "boolean"
-                  ? { includeContent: parsedArgs.includeContent }
-                  : {}),
-                ...(typeof parsedArgs.maxCharsPerNode === "number"
-                  ? { maxCharsPerNode: parsedArgs.maxCharsPerNode }
-                  : {}),
-              });
-              return {
-                message: {
-                  role: "tool",
-                  toolCallId: call.id,
-                  toolName: call.name,
-                  content: JSON.stringify(result),
-                },
-                madeProgress: result.nodes.length > 0,
-                searchCount: 0,
-                fetchedSources: 0,
-                queries: [],
-                domains: [],
-              };
-            }
-
-            if (call.name === "search_workspace") {
-              const query = typeof parsedArgs.query === "string" ? parsedArgs.query : "";
-              const kinds = Array.isArray(parsedArgs.kinds)
-                ? parsedArgs.kinds.filter(
-                    (k): k is UserVisibleNodeKind =>
-                      k === "note" || k === "table" || k === "timeline_task",
-                  )
-                : undefined;
-              const result = executeSearchWorkspaceTool({
-                nodes: currentState.nodes,
-                query,
-                ...(kinds && kinds.length > 0 ? { kinds } : {}),
-                ...(typeof parsedArgs.limit === "number" ? { limit: parsedArgs.limit } : {}),
-                realIdToAlias: snap.realIdToAlias,
-              });
-              return {
-                message: {
-                  role: "tool",
-                  toolCallId: call.id,
-                  toolName: call.name,
-                  content: JSON.stringify(result),
-                },
-                madeProgress: query.trim().length > 0,
-                searchCount: 0,
-                fetchedSources: 0,
-                queries: [],
-                domains: [],
-              };
-            }
-
-            if (call.name === "inspect_branch") {
-              const rootNodeId =
-                typeof parsedArgs.rootNodeId === "string" ? parsedArgs.rootNodeId : "";
-              const collapsedIds = this.getCollapsedNodeIds?.(targetWorkspaceId);
-              const result = executeInspectBranchTool({
-                nodes: currentState.nodes,
-                edges: currentState.edges,
-                rootNodeId,
-                ...(typeof parsedArgs.maxDepth === "number"
-                  ? { maxDepth: parsedArgs.maxDepth }
-                  : {}),
-                aliasToRealId: mergedAliasToReal,
-                realIdToAlias: snap.realIdToAlias,
-                pinnedNodeIds: getEffectiveLivePinnedSet(),
-                ...(collapsedIds !== undefined ? { collapsedNodeIds: collapsedIds } : {}),
-              });
-              return {
-                message: {
-                  role: "tool",
-                  toolCallId: call.id,
-                  toolName: call.name,
-                  content: JSON.stringify(result),
-                },
-                madeProgress: result.found,
-                searchCount: 0,
-                fetchedSources: 0,
-                queries: [],
-                domains: [],
-              };
-            }
-
-            if (call.name === "inspect_spatial_layout") {
-              const scope =
-                parsedArgs.scope === "workspace" ||
-                parsedArgs.scope === "viewport" ||
-                parsedArgs.scope === "group" ||
-                parsedArgs.scope === "subtree" ||
-                parsedArgs.scope === "nodes"
-                  ? parsedArgs.scope
-                  : undefined;
-              const groupKey =
-                typeof parsedArgs.groupKey === "string" ? parsedArgs.groupKey : undefined;
-              const rawTargetIds = Array.isArray(parsedArgs.targetIds)
-                ? parsedArgs.targetIds.filter((x): x is string => typeof x === "string")
-                : undefined;
-              const resolvedTargetIds = rawTargetIds
-                ?.map((id) =>
-                  resolveActiveNodeReference(id, snap.aliasToRealId, tempIdMap, activeNodeById),
-                )
-                .filter((id): id is string => id !== null);
-              const includeViewport =
-                typeof parsedArgs.includeViewport === "boolean"
-                  ? parsedArgs.includeViewport
-                  : undefined;
-              const spatialSnap = buildSpatialSnapshotForCurrentState({
-                ...(scope !== undefined ? { scope } : {}),
-                ...(groupKey !== undefined ? { groupKey } : {}),
-                ...(resolvedTargetIds !== undefined ? { targetIds: resolvedTargetIds } : {}),
-                ...(includeViewport !== undefined ? { includeViewport } : {}),
-                realIdToAlias: snap.realIdToAlias,
-              });
-              const overview = formatSpatialLayoutOverview(spatialSnap);
-              return {
-                message: {
-                  role: "tool",
-                  toolCallId: call.id,
-                  toolName: call.name,
-                  content: overview || '<spatial_layout nodes="0" />',
-                },
-                madeProgress: true,
-                searchCount: 0,
-                fetchedSources: 0,
-                queries: [],
-                domains: [],
-              };
-            }
-
-            if (call.name === "web_search") {
-              const query = typeof parsedArgs.query === "string" ? parsedArgs.query.trim() : "";
-              const searchArgs: WebSearchArgs = {
-                query,
-                ...(typeof parsedArgs.maxResults === "number"
-                  ? { maxResults: parsedArgs.maxResults }
-                  : {}),
-                ...(parsedArgs.recency === "day" ||
-                parsedArgs.recency === "week" ||
-                parsedArgs.recency === "month" ||
-                parsedArgs.recency === "year" ||
-                parsedArgs.recency === "any"
-                  ? { recency: parsedArgs.recency }
-                  : {}),
-              };
-              const ctx: ResearchClientContext = {
-                ...(researchContextBase ?? {}),
-                ...(this.fetchImpl ? { httpFetch: this.fetchImpl } : {}),
-                now: this.now,
-                signal: roundSignal,
-              };
-              const searchResp = this.researchRuntime?.webSearch
-                ? await this.researchRuntime.webSearch(searchArgs, ctx)
-                : isDemo && !this.researchRuntime
-                  ? buildDemoWebSearchResponse(searchArgs, this.now())
-                  : await executeWebSearch(searchArgs, ctx);
-
-              if (!searchResp.ok) {
-                const detail =
-                  searchResp.error ?? searchResp.hint ?? "联网受限，已切换模型内置知识继续探索";
+              if (call.name === "read_nodes") {
+                const nodeIds = Array.isArray(parsedArgs.nodeIds)
+                  ? parsedArgs.nodeIds.filter((x): x is string => typeof x === "string")
+                  : [];
+                const result = executeReadNodesTool({
+                  nodes: currentState.nodes,
+                  edges: currentState.edges,
+                  nodeIds,
+                  aliasToRealId: mergedAliasToReal,
+                  realIdToAlias: turnRealIdToAlias,
+                  ...(typeof parsedArgs.includeContent === "boolean"
+                    ? { includeContent: parsedArgs.includeContent }
+                    : {}),
+                  ...(typeof parsedArgs.maxCharsPerNode === "number"
+                    ? { maxCharsPerNode: parsedArgs.maxCharsPerNode }
+                    : {}),
+                });
                 return {
                   message: {
                     role: "tool",
                     toolCallId: call.id,
                     toolName: call.name,
-                    content: JSON.stringify({
-                      ok: false,
-                      code: searchResp.code,
-                      error: searchResp.error,
-                      hint: searchResp.hint,
-                      degraded: true,
-                    }),
-                    isError: true,
+                    content: JSON.stringify(result),
                   },
-                  madeProgress: false,
+                  madeProgress: result.nodes.length > 0,
                   searchCount: 0,
                   fetchedSources: 0,
-                  queries: query ? [query] : [],
+                  queries: [],
                   domains: [],
-                  researchDegradedDetail: detail,
                 };
               }
 
-              const formatted = formatSearchResultsForPrompt(searchArgs.query, searchResp.results);
-              const domains = extractDomainsFromSearchResults(searchResp.results);
+              if (call.name === "search_workspace") {
+                const query = typeof parsedArgs.query === "string" ? parsedArgs.query : "";
+                const kinds = Array.isArray(parsedArgs.kinds)
+                  ? parsedArgs.kinds.filter(
+                      (k): k is UserVisibleNodeKind =>
+                        k === "note" || k === "table" || k === "timeline_task",
+                    )
+                  : undefined;
+                const result = executeSearchWorkspaceTool({
+                  nodes: currentState.nodes,
+                  query,
+                  ...(kinds && kinds.length > 0 ? { kinds } : {}),
+                  ...(typeof parsedArgs.limit === "number" ? { limit: parsedArgs.limit } : {}),
+                  realIdToAlias: turnRealIdToAlias,
+                });
+                return {
+                  message: {
+                    role: "tool",
+                    toolCallId: call.id,
+                    toolName: call.name,
+                    content: JSON.stringify(result),
+                  },
+                  madeProgress: query.trim().length > 0,
+                  searchCount: 0,
+                  fetchedSources: 0,
+                  queries: [],
+                  domains: [],
+                };
+              }
+
+              if (call.name === "inspect_branch") {
+                const rootNodeId =
+                  typeof parsedArgs.rootNodeId === "string" ? parsedArgs.rootNodeId : "";
+                const collapsedIds = this.getCollapsedNodeIds?.(targetWorkspaceId);
+                const result = executeInspectBranchTool({
+                  nodes: currentState.nodes,
+                  edges: currentState.edges,
+                  rootNodeId,
+                  ...(typeof parsedArgs.maxDepth === "number"
+                    ? { maxDepth: parsedArgs.maxDepth }
+                    : {}),
+                  aliasToRealId: mergedAliasToReal,
+                  realIdToAlias: turnRealIdToAlias,
+                  pinnedNodeIds: getEffectiveLivePinnedSet(),
+                  ...(collapsedIds !== undefined ? { collapsedNodeIds: collapsedIds } : {}),
+                });
+                return {
+                  message: {
+                    role: "tool",
+                    toolCallId: call.id,
+                    toolName: call.name,
+                    content: JSON.stringify(result),
+                  },
+                  madeProgress: result.found,
+                  searchCount: 0,
+                  fetchedSources: 0,
+                  queries: [],
+                  domains: [],
+                };
+              }
+
+              if (call.name === "inspect_spatial_layout") {
+                const scope =
+                  parsedArgs.scope === "workspace" ||
+                  parsedArgs.scope === "viewport" ||
+                  parsedArgs.scope === "group" ||
+                  parsedArgs.scope === "subtree" ||
+                  parsedArgs.scope === "nodes"
+                    ? parsedArgs.scope
+                    : undefined;
+                const groupKey =
+                  typeof parsedArgs.groupKey === "string" ? parsedArgs.groupKey : undefined;
+                const rawTargetIds = Array.isArray(parsedArgs.targetIds)
+                  ? parsedArgs.targetIds.filter((x): x is string => typeof x === "string")
+                  : undefined;
+                const resolvedTargetIds = rawTargetIds
+                  ?.map((id) =>
+                    resolveActiveNodeReference(id, turnAliasToRealId, tempIdMap, activeNodeById),
+                  )
+                  .filter((id): id is string => id !== null);
+                const includeViewport =
+                  typeof parsedArgs.includeViewport === "boolean"
+                    ? parsedArgs.includeViewport
+                    : undefined;
+                const spatialSnap = buildSpatialSnapshotForCurrentState({
+                  ...(scope !== undefined ? { scope } : {}),
+                  ...(groupKey !== undefined ? { groupKey } : {}),
+                  ...(resolvedTargetIds !== undefined ? { targetIds: resolvedTargetIds } : {}),
+                  ...(includeViewport !== undefined ? { includeViewport } : {}),
+                  realIdToAlias: turnRealIdToAlias,
+                });
+                const overview = formatSpatialLayoutOverview(spatialSnap);
+                return {
+                  message: {
+                    role: "tool",
+                    toolCallId: call.id,
+                    toolName: call.name,
+                    content: overview || '<spatial_layout nodes="0" />',
+                  },
+                  madeProgress: true,
+                  searchCount: 0,
+                  fetchedSources: 0,
+                  queries: [],
+                  domains: [],
+                };
+              }
+
+              if (call.name === "web_search") {
+                const query = typeof parsedArgs.query === "string" ? parsedArgs.query.trim() : "";
+                const searchArgs: WebSearchArgs = {
+                  query,
+                  ...(typeof parsedArgs.maxResults === "number"
+                    ? { maxResults: parsedArgs.maxResults }
+                    : {}),
+                  ...(parsedArgs.recency === "day" ||
+                  parsedArgs.recency === "week" ||
+                  parsedArgs.recency === "month" ||
+                  parsedArgs.recency === "year" ||
+                  parsedArgs.recency === "any"
+                    ? { recency: parsedArgs.recency }
+                    : {}),
+                };
+                const ctx: ResearchClientContext = {
+                  ...(researchContextBase ?? {}),
+                  ...(this.fetchImpl ? { httpFetch: this.fetchImpl } : {}),
+                  now: this.now,
+                  signal: roundSignal,
+                };
+                const searchResp = this.researchRuntime?.webSearch
+                  ? await this.researchRuntime.webSearch(searchArgs, ctx)
+                  : isDemo && !this.researchRuntime
+                    ? buildDemoWebSearchResponse(searchArgs, this.now())
+                    : await executeWebSearch(searchArgs, ctx);
+
+                if (!searchResp.ok) {
+                  const safeError =
+                    typeof searchResp.error === "string"
+                      ? escapePromptControlTags(redactPlaintextSecrets(searchResp.error))
+                      : undefined;
+                  const safeHint =
+                    typeof searchResp.hint === "string"
+                      ? escapePromptControlTags(redactPlaintextSecrets(searchResp.hint))
+                      : undefined;
+                  const detail = safeError ?? safeHint ?? "联网受限，已切换模型内置知识继续探索";
+                  return {
+                    message: {
+                      role: "tool",
+                      toolCallId: call.id,
+                      toolName: call.name,
+                      content: JSON.stringify({
+                        ok: false,
+                        ...(searchResp.code !== undefined ? { code: searchResp.code } : {}),
+                        ...(safeError !== undefined ? { error: safeError } : {}),
+                        ...(safeHint !== undefined ? { hint: safeHint } : {}),
+                        degraded: true,
+                      }),
+                      isError: true,
+                    },
+                    madeProgress: false,
+                    searchCount: 0,
+                    fetchedSources: 0,
+                    queries: query ? [query] : [],
+                    domains: [],
+                    researchDegradedDetail: detail,
+                  };
+                }
+
+                const formatted = formatSearchResultsForPrompt(
+                  searchArgs.query,
+                  searchResp.results,
+                );
+                const domains = extractDomainsFromSearchResults(searchResp.results);
+                return {
+                  message: {
+                    role: "tool",
+                    toolCallId: call.id,
+                    toolName: call.name,
+                    content: formatted,
+                  },
+                  madeProgress:
+                    searchResp.results.length > 0 || searchResp.useProviderNativeWebSearch === true,
+                  searchCount: 1,
+                  fetchedSources: 0,
+                  queries: query ? [query] : [],
+                  domains,
+                };
+              }
+
+              if (call.name === "fetch_url") {
+                const url = typeof parsedArgs.url === "string" ? parsedArgs.url.trim() : "";
+                const fetchArgs: FetchUrlArgs = {
+                  url,
+                  ...(typeof parsedArgs.maxChars === "number"
+                    ? { maxChars: parsedArgs.maxChars }
+                    : {}),
+                };
+                const ctx: ResearchClientContext = {
+                  ...(researchContextBase ?? {}),
+                  ...(this.fetchImpl ? { httpFetch: this.fetchImpl } : {}),
+                  now: this.now,
+                  signal: roundSignal,
+                };
+                const fetchResp = this.researchRuntime?.fetchUrl
+                  ? await this.researchRuntime.fetchUrl(fetchArgs, ctx)
+                  : isDemo && !this.researchRuntime
+                    ? buildDemoFetchUrlResponse(fetchArgs, this.now())
+                    : await executeFetchUrl(fetchArgs, ctx);
+
+                if (!fetchResp.ok) {
+                  const safeError =
+                    typeof fetchResp.error === "string"
+                      ? escapePromptControlTags(redactPlaintextSecrets(fetchResp.error))
+                      : undefined;
+                  const safeHint =
+                    typeof fetchResp.hint === "string"
+                      ? escapePromptControlTags(redactPlaintextSecrets(fetchResp.hint))
+                      : undefined;
+                  const detail =
+                    safeError ?? safeHint ?? "部分网页读取受限，已基于已有资料继续探索";
+                  const formattedError = formatFetchResultForPrompt({
+                    ...fetchResp,
+                    ...(safeError !== undefined ? { error: safeError } : {}),
+                    ...(safeHint !== undefined ? { hint: safeHint } : {}),
+                  });
+                  return {
+                    message: {
+                      role: "tool",
+                      toolCallId: call.id,
+                      toolName: call.name,
+                      content: formattedError,
+                      isError: true,
+                    },
+                    madeProgress: false,
+                    searchCount: 0,
+                    fetchedSources: 0,
+                    queries: [],
+                    domains: [],
+                    researchDegradedDetail: detail,
+                  };
+                }
+
+                const formatted = formatFetchResultForPrompt(fetchResp);
+                const candidateUrl = fetchResp.finalUrl || fetchResp.url;
+                const urlCheck = validatePublicResearchUrl(candidateUrl);
+                const domainEntry: ExploreProgressSourceDomain[] = [];
+                if (urlCheck.ok) {
+                  const domain = (fetchResp.siteName.trim() || urlCheck.hostname).replace(
+                    /^www\./i,
+                    "",
+                  );
+                  if (domain.length > 0) {
+                    domainEntry.push({
+                      domain,
+                      url: urlCheck.url,
+                      ...(fetchResp.title.trim().length > 0
+                        ? { title: fetchResp.title.trim() }
+                        : {}),
+                    });
+                  }
+                }
+                return {
+                  message: {
+                    role: "tool",
+                    toolCallId: call.id,
+                    toolName: call.name,
+                    content: formatted,
+                  },
+                  madeProgress: true,
+                  searchCount: 0,
+                  fetchedSources: 1,
+                  queries: [],
+                  domains: domainEntry,
+                };
+              }
+
               return {
                 message: {
                   role: "tool",
                   toolCallId: call.id,
                   toolName: call.name,
-                  content: formatted,
+                  content: JSON.stringify({
+                    ok: false,
+                    error: `Unknown read-only tool: ${call.name}`,
+                  }),
+                  isError: true,
                 },
-                madeProgress:
-                  searchResp.results.length > 0 || searchResp.useProviderNativeWebSearch === true,
-                searchCount: 1,
+                madeProgress: false,
+                searchCount: 0,
                 fetchedSources: 0,
-                queries: query ? [query] : [],
-                domains,
+                queries: [],
+                domains: [],
               };
-            }
-
-            if (call.name === "fetch_url") {
-              const url = typeof parsedArgs.url === "string" ? parsedArgs.url.trim() : "";
-              const fetchArgs: FetchUrlArgs = {
-                url,
-                ...(typeof parsedArgs.maxChars === "number"
-                  ? { maxChars: parsedArgs.maxChars }
-                  : {}),
-              };
-              const ctx: ResearchClientContext = {
-                ...(researchContextBase ?? {}),
-                ...(this.fetchImpl ? { httpFetch: this.fetchImpl } : {}),
-                now: this.now,
-                signal: roundSignal,
-              };
-              const fetchResp = this.researchRuntime?.fetchUrl
-                ? await this.researchRuntime.fetchUrl(fetchArgs, ctx)
-                : isDemo && !this.researchRuntime
-                  ? buildDemoFetchUrlResponse(fetchArgs, this.now())
-                  : await executeFetchUrl(fetchArgs, ctx);
-
-              if (!fetchResp.ok) {
-                const detail =
-                  fetchResp.error ?? fetchResp.hint ?? "部分网页读取受限，已基于已有资料继续探索";
+            } catch (err) {
+              if (
+                controller.signal.aborted ||
+                active.discarded ||
+                (inCriticPass && active.criticSkipped)
+              ) {
                 return {
                   message: {
                     role: "tool",
@@ -3652,11 +3897,8 @@ export class BrainstormController {
                     toolName: call.name,
                     content: JSON.stringify({
                       ok: false,
-                      code: fetchResp.code,
-                      url: fetchArgs.url,
-                      error: fetchResp.error,
-                      hint: fetchResp.hint,
-                      degraded: true,
+                      aborted: true,
+                      error: "Read-only tool execution aborted",
                     }),
                     isError: true,
                   },
@@ -3665,53 +3907,36 @@ export class BrainstormController {
                   fetchedSources: 0,
                   queries: [],
                   domains: [],
-                  researchDegradedDetail: detail,
                 };
               }
-
-              const formatted = formatFetchResultForPrompt(fetchResp);
-              const domainEntry: ExploreProgressSourceDomain[] =
-                fetchResp.siteName || fetchResp.finalUrl
-                  ? [
-                      {
-                        domain: (fetchResp.siteName || "").replace(/^www\./i, "") || "web",
-                        url: fetchResp.finalUrl || fetchResp.url,
-                        ...(fetchResp.title ? { title: fetchResp.title } : {}),
-                      },
-                    ]
-                  : [];
+              const rawMsg = err instanceof Error ? err.message : String(err);
+              const safeMsg =
+                clampUtf16Safe(escapePromptControlTags(redactPlaintextSecrets(rawMsg)), 300) ||
+                "Read-only tool execution failed";
+              const query =
+                call.name === "web_search" && typeof parsedArgs.query === "string"
+                  ? parsedArgs.query.trim()
+                  : "";
               return {
                 message: {
                   role: "tool",
                   toolCallId: call.id,
                   toolName: call.name,
-                  content: formatted,
+                  content: JSON.stringify({
+                    ok: false,
+                    error: safeMsg,
+                    degraded: true,
+                  }),
+                  isError: true,
                 },
-                madeProgress: true,
+                madeProgress: false,
                 searchCount: 0,
-                fetchedSources: 1,
-                queries: [],
-                domains: domainEntry,
+                fetchedSources: 0,
+                queries: query ? [query] : [],
+                domains: [],
+                researchDegradedDetail: safeMsg,
               };
             }
-
-            return {
-              message: {
-                role: "tool",
-                toolCallId: call.id,
-                toolName: call.name,
-                content: JSON.stringify({
-                  ok: false,
-                  error: `Unknown read-only tool: ${call.name}`,
-                }),
-                isError: true,
-              },
-              madeProgress: false,
-              searchCount: 0,
-              fetchedSources: 0,
-              queries: [],
-              domains: [],
-            };
           };
 
           const waitForUserClarification = (
@@ -3797,12 +4022,16 @@ export class BrainstormController {
             return fallback.length <= 24 ? fallback : `${clampUtf16Safe(fallback, 23).trimEnd()}…`;
           };
 
-          // Try Native Tool Calling Loop first unless cached as `"ndjson"` for this `profileId::model`.
+          // Try Native Tool Calling Loop first unless cached as `"ndjson"` for this capability key.
           // If an adapter returns `TOOLS_UNSUPPORTED` before any mutation, caches `"ndjson"` and
           // seamlessly retries once via the existing NDJSON channel with zero user error!
           // If a fast-mode adapter ignores `tools` and emits pure NDJSON text (zero `tool_call_*` chunks),
           // Round 1 seamlessly hands off to the existing multi-step NDJSON harness with 0 regression!
-          let shouldRunNdjsonLoop = this.toolCallingSupportByKey.get(capabilityKey) === "ndjson";
+          let shouldRunNdjsonLoop = this.readToolCallingSupport(capabilityKey) === "ndjson";
+          if (shouldRunNdjsonLoop) {
+            active.ndjsonMode = true;
+          }
+          let step1StartedEmitted = false;
           let preCompletedNdjsonStep1: {
             readonly stepParserSnap: ReturnType<
               ReturnType<typeof createBrainstormStreamParser>["getSnapshot"]
@@ -3849,7 +4078,8 @@ export class BrainstormController {
                 selectedNodeId: input.selectedNodeId ?? null,
               },
             );
-            executor.updateAliasMap(firstSnapshot.aliasToRealId, { resetTempIds: false });
+            seedTurnAliasesFromSnapshot(firstSnapshot.aliasToRealId);
+            executor.updateAliasMap(turnAliasToRealId, { resetTempIds: false });
 
             const currentBatchTitles = currentBatchTargetIds.map(
               (id) =>
@@ -3883,6 +4113,7 @@ export class BrainstormController {
               goal: firstPlanEntry.goal,
               targetNodeIds: currentBatchTargetIds,
             });
+            step1StartedEmitted = true;
 
             let initialStepObservation: string | null = null;
             if (
@@ -3997,7 +4228,7 @@ export class BrainstormController {
                 const criticAc = new AbortController();
                 active.criticAbortController = criticAc;
                 const onMainAbort = () => criticAc.abort();
-                if (controller.signal.aborted) {
+                if (controller.signal.aborted || active.criticSkipped) {
                   criticAc.abort();
                 } else {
                   controller.signal.addEventListener("abort", onMainAbort, { once: true });
@@ -4010,102 +4241,134 @@ export class BrainstormController {
                 active.criticAbortController = null;
               }
 
-              const roundRequest: StreamRequest = {
-                requestId: toolRound === 1 ? turnId : `${turnId}-t${toolRound}`,
-                nodeId: assistantMessageId,
-                profileId: profile.id,
-                model,
-                messages: conversationMessages.map((m) => ({ ...m })),
-                tools,
-                toolChoice: "auto",
-                ...(enableProviderWebSearch ? { enableProviderWebSearch: true } : {}),
-                ...(input.temperature !== undefined ? { temperature: input.temperature } : {}),
-                ...(resolvedMaxTokens !== undefined ? { maxTokens: resolvedMaxTokens } : {}),
-                enablePromptCache: this.getEnablePromptCache?.() ?? true,
-                signal: roundSignal,
-              };
+              // P1-3: Keep criticAbortController & its signal cleanup active across the ENTIRE round
+              // (both streaming AND concurrent pendingReadOnlyCalls) so skipExploreCritic cancels in-flight research!
+              try {
+                const roundRequest: StreamRequest = {
+                  requestId: toolRound === 1 ? turnId : `${turnId}-t${toolRound}`,
+                  nodeId: assistantMessageId,
+                  profileId: profile.id,
+                  model,
+                  messages: conversationMessages.map((m) => ({ ...m })),
+                  tools,
+                  toolChoice: "auto",
+                  ...(enableProviderWebSearch ? { enableProviderWebSearch: true } : {}),
+                  ...(input.temperature !== undefined ? { temperature: input.temperature } : {}),
+                  ...(resolvedMaxTokens !== undefined ? { maxTokens: resolvedMaxTokens } : {}),
+                  enablePromptCache: this.getEnablePromptCache?.() ?? true,
+                  signal: roundSignal,
+                };
 
-              const roundNdjsonParser =
-                toolRound === 1 && !nativeToolSessionActive ? createBrainstormStreamParser() : null;
-              let roundStreamStarted = false;
-              let roundStatus: "completed" | "aborted" | "error" = "completed";
-              let roundFinishReason: "stop" | "length" | "aborted" | "tool_calls" | undefined;
-              let roundErrorCode: StreamErrorCode | undefined;
-              let roundErrorMessage: string | undefined;
-              let roundAssistantText = "";
-              let sawToolCallThisRound = false;
+                const roundNdjsonParser =
+                  toolRound === 1 && !nativeToolSessionActive
+                    ? createBrainstormStreamParser()
+                    : null;
+                let roundStreamStarted = false;
+                let roundStatus: "completed" | "aborted" | "error" = "completed";
+                let roundFinishReason: "stop" | "length" | "aborted" | "tool_calls" | undefined;
+                let roundErrorCode: StreamErrorCode | undefined;
+                let roundErrorMessage: string | undefined;
+                let roundAssistantText = "";
+                let sawToolCallThisRound = false;
 
-              const roundToolCalls: ToolCallRequest[] = [];
-              const toolResultsByCallId = new Map<string, ContextMessage>();
-              const pendingReadOnlyCalls: Array<{
-                readonly call: ToolCallRequest;
-                readonly parsedArgs: Readonly<Record<string, unknown>>;
-              }> = [];
-              const pendingAskUserCalls: Array<{
-                readonly call: ToolCallRequest;
-                readonly parsedArgs: Readonly<Record<string, unknown>>;
-              }> = [];
+                const roundToolCalls: ToolCallRequest[] = [];
+                const toolResultsByCallId = new Map<string, ContextMessage>();
+                const pendingReadOnlyCalls: Array<{
+                  readonly call: ToolCallRequest;
+                  readonly parsedArgs: Readonly<Record<string, unknown>>;
+                }> = [];
+                const pendingAskUserCalls: Array<{
+                  readonly call: ToolCallRequest;
+                  readonly parsedArgs: Readonly<Record<string, unknown>>;
+                }> = [];
 
-              let roundCreatedNodes = 0;
-              let roundUpdatedNodes = 0;
-              let roundMutatingProgress = false;
+                let roundCreatedNodes = 0;
+                let roundUpdatedNodes = 0;
+                let roundMutatingProgress = false;
+                let roundHadMutatingToolCall = false;
 
-              // Live preview state per in-flight tool call (throttled/deduplicated by title/parentId)
-              const streamingCallState = new Map<
-                number,
-                {
+                // Live preview state strictly for create_node / update_node tool calls
+                interface StreamingPreviewSlot {
                   readonly id: string;
-                  readonly name: string;
+                  readonly name: "create_node" | "update_node";
                   argsBuffer: string;
                   lastTitle: string;
                   lastParentId: string | null | undefined;
+                  lastTempId: string | undefined;
+                  lastNodeId: string | undefined;
+                  emittedPreview: boolean;
+                  previewFrozen: boolean;
                 }
-              >();
-
-              try {
-                for await (const chunk of adapter.stream(roundRequest, runtime)) {
-                  if (controller.signal.aborted || active.discarded) {
-                    roundStatus = "aborted";
-                    roundFinishReason = "aborted";
-                    break;
+                const streamingCallState = new Map<number, StreamingPreviewSlot>();
+                const emitClearPreview = (slot: StreamingPreviewSlot): void => {
+                  if (!slot.emittedPreview) {
+                    return;
                   }
-                  if (inCriticPass && active.criticSkipped) {
-                    roundStatus = "completed";
-                    roundFinishReason = "stop";
-                    break;
-                  }
+                  emitIfNotDiscarded({
+                    type: "tool_node_preview",
+                    workspaceId: targetWorkspaceId,
+                    turnId,
+                    toolCallId: slot.id,
+                    toolName: slot.name,
+                    title: slot.lastTitle,
+                    ...(slot.lastParentId !== undefined && slot.lastParentId !== null
+                      ? { parentId: slot.lastParentId }
+                      : {}),
+                    ...(slot.lastTempId !== undefined ? { tempId: slot.lastTempId } : {}),
+                    ...(slot.lastNodeId !== undefined ? { nodeId: slot.lastNodeId } : {}),
+                    cleared: true,
+                  });
+                };
 
-                  if (
-                    chunk.type === "start" ||
-                    chunk.type === "delta" ||
-                    chunk.type === "thinking" ||
-                    chunk.type === "tool_call_start" ||
-                    chunk.type === "tool_call_delta" ||
-                    chunk.type === "tool_call_done" ||
-                    chunk.type === "usage" ||
-                    chunk.type === "done"
-                  ) {
-                    roundStreamStarted = true;
-                  }
+                try {
+                  for await (const chunk of adapter.stream(roundRequest, runtime)) {
+                    if (controller.signal.aborted || active.discarded) {
+                      roundStatus = "aborted";
+                      roundFinishReason = "aborted";
+                      break;
+                    }
+                    if (inCriticPass && active.criticSkipped) {
+                      roundStatus = "completed";
+                      roundFinishReason = "stop";
+                      break;
+                    }
 
-                  if (chunk.type === "tool_call_start") {
-                    sawToolCallThisRound = true;
-                    nativeToolSessionActive = true;
-                    this.toolCallingSupportByKey.set(capabilityKey, "tools");
-                    streamingCallState.set(chunk.index, {
-                      id: chunk.id,
-                      name: chunk.name,
-                      argsBuffer: "",
-                      lastTitle: "",
-                      lastParentId: undefined,
-                    });
-                  } else if (chunk.type === "tool_call_delta") {
-                    sawToolCallThisRound = true;
-                    nativeToolSessionActive = true;
-                    const slot = streamingCallState.get(chunk.index);
-                    if (slot) {
-                      slot.argsBuffer += chunk.argumentsDelta;
-                      if (slot.name === "create_node" || slot.name === "update_node") {
+                    if (
+                      chunk.type === "start" ||
+                      chunk.type === "delta" ||
+                      chunk.type === "thinking" ||
+                      chunk.type === "tool_call_start" ||
+                      chunk.type === "tool_call_delta" ||
+                      chunk.type === "tool_call_done" ||
+                      chunk.type === "usage" ||
+                      chunk.type === "done"
+                    ) {
+                      roundStreamStarted = true;
+                    }
+
+                    if (chunk.type === "tool_call_start") {
+                      sawToolCallThisRound = true;
+                      nativeToolSessionActive = true;
+                      this.setToolCallingSupport(capabilityKey, "tools");
+                      if (chunk.name === "create_node" || chunk.name === "update_node") {
+                        streamingCallState.set(chunk.index, {
+                          id: chunk.id,
+                          name: chunk.name,
+                          argsBuffer: "",
+                          lastTitle: "",
+                          lastParentId: undefined,
+                          lastTempId: undefined,
+                          lastNodeId: undefined,
+                          emittedPreview: false,
+                          previewFrozen: false,
+                        });
+                      }
+                    } else if (chunk.type === "tool_call_delta") {
+                      sawToolCallThisRound = true;
+                      nativeToolSessionActive = true;
+                      const slot = streamingCallState.get(chunk.index);
+                      if (slot && !slot.previewFrozen) {
+                        slot.argsBuffer += chunk.argumentsDelta;
                         const partialTitle = extractPartialStringField(slot.argsBuffer, "title");
                         const partialParentId =
                           slot.name === "create_node"
@@ -4126,6 +4389,9 @@ export class BrainstormController {
                             slot.name === "update_node"
                               ? (extractPartialStringField(slot.argsBuffer, "nodeId") ?? undefined)
                               : undefined;
+                          slot.lastTempId = partialTempId;
+                          slot.lastNodeId = partialNodeId;
+                          slot.emittedPreview = true;
                           emitIfNotDiscarded({
                             type: "tool_node_preview",
                             workspaceId: targetWorkspaceId,
@@ -4140,549 +4406,689 @@ export class BrainstormController {
                             ...(partialNodeId !== undefined ? { nodeId: partialNodeId } : {}),
                           });
                         }
+                        const reachedHeavyBodyField =
+                          slot.emittedPreview &&
+                          (slot.argsBuffer.includes('"content"') ||
+                            slot.argsBuffer.includes('"table"') ||
+                            slot.argsBuffer.includes('"sources"') ||
+                            slot.argsBuffer.includes('"timelineItems"'));
+                        if (reachedHeavyBodyField || slot.argsBuffer.length > 8_192) {
+                          slot.previewFrozen = true;
+                          slot.argsBuffer = "";
+                        }
                       }
-                    }
-                  } else if (chunk.type === "tool_call_done") {
-                    sawToolCallThisRound = true;
-                    nativeToolSessionActive = true;
-                    this.toolCallingSupportByKey.set(capabilityKey, "tools");
-                    const call = chunk.call;
-                    roundToolCalls.push(call);
-                    streamingCallState.delete(chunk.index);
+                    } else if (chunk.type === "tool_call_done") {
+                      sawToolCallThisRound = true;
+                      nativeToolSessionActive = true;
+                      this.setToolCallingSupport(capabilityKey, "tools");
+                      const call = chunk.call;
+                      roundToolCalls.push(call);
+                      const previewSlot = streamingCallState.get(chunk.index);
+                      streamingCallState.delete(chunk.index);
 
-                    const parsed =
-                      call.arguments !== undefined
-                        ? { ok: true as const, value: call.arguments }
-                        : safeParseToolArguments(call.argumentsJson);
+                      const parsed =
+                        call.arguments !== undefined
+                          ? { ok: true as const, value: call.arguments }
+                          : safeParseToolArguments(call.argumentsJson);
 
-                    if (!parsed.ok) {
-                      toolResultsByCallId.set(call.id, {
-                        role: "tool",
-                        toolCallId: call.id,
-                        toolName: call.name,
-                        content: JSON.stringify({
-                          ok: false,
-                          error: `Invalid tool arguments: ${parsed.error}`,
-                        }),
-                        isError: true,
-                      });
-                    } else if (isMutatingAgentTool(call.name)) {
-                      // LIVE EMERGENCE: Execute & commit mutating tool call IMMEDIATELY inside stream!
-                      const mutOutcome = executeMutatingToolCall(call, parsed.value);
-                      toolResultsByCallId.set(call.id, mutOutcome.message);
-                      roundCreatedNodes += mutOutcome.createdNodes;
-                      roundUpdatedNodes += mutOutcome.updatedNodes;
-                      if (mutOutcome.madeProgress) {
-                        roundMutatingProgress = true;
+                      if (!parsed.ok) {
+                        if (previewSlot) {
+                          emitClearPreview(previewSlot);
+                        }
+                        toolResultsByCallId.set(call.id, {
+                          role: "tool",
+                          toolCallId: call.id,
+                          toolName: call.name,
+                          content: JSON.stringify({
+                            ok: false,
+                            error: `Invalid tool arguments: ${parsed.error}`,
+                          }),
+                          isError: true,
+                        });
+                      } else if (isMutatingAgentTool(call.name)) {
+                        roundHadMutatingToolCall = true;
+                        // LIVE EMERGENCE: Execute & commit mutating tool call IMMEDIATELY inside stream!
+                        const mutOutcome = executeMutatingToolCall(call, parsed.value);
+                        if (mutOutcome.message.isError && previewSlot) {
+                          emitClearPreview(previewSlot);
+                        }
+                        toolResultsByCallId.set(call.id, mutOutcome.message);
+                        roundCreatedNodes += mutOutcome.createdNodes;
+                        roundUpdatedNodes += mutOutcome.updatedNodes;
+                        if (mutOutcome.madeProgress) {
+                          roundMutatingProgress = true;
+                        }
+                      } else if (isReadOnlyAgentTool(call.name)) {
+                        pendingReadOnlyCalls.push({ call, parsedArgs: parsed.value });
+                      } else if (isInteractiveAgentTool(call.name)) {
+                        pendingAskUserCalls.push({ call, parsedArgs: parsed.value });
+                      } else {
+                        if (previewSlot) {
+                          emitClearPreview(previewSlot);
+                        }
+                        toolResultsByCallId.set(call.id, {
+                          role: "tool",
+                          toolCallId: call.id,
+                          toolName: call.name,
+                          content: JSON.stringify({
+                            ok: false,
+                            error: `Unsupported tool: ${call.name}`,
+                          }),
+                          isError: true,
+                        });
                       }
-                    } else if (isReadOnlyAgentTool(call.name)) {
-                      pendingReadOnlyCalls.push({ call, parsedArgs: parsed.value });
-                    } else if (isInteractiveAgentTool(call.name)) {
-                      pendingAskUserCalls.push({ call, parsedArgs: parsed.value });
-                    } else {
-                      toolResultsByCallId.set(call.id, {
-                        role: "tool",
-                        toolCallId: call.id,
-                        toolName: call.name,
-                        content: JSON.stringify({
-                          ok: false,
-                          error: `Unsupported tool: ${call.name}`,
-                        }),
-                        isError: true,
-                      });
-                    }
-                  } else if (chunk.type === "delta" && chunk.text.length > 0) {
-                    roundAssistantText += chunk.text;
-                    if (roundNdjsonParser && !sawToolCallThisRound) {
-                      const parsed = roundNdjsonParser.push(chunk.text);
-                      if (parsed.chatDelta.length > 0) {
+                    } else if (chunk.type === "delta" && chunk.text.length > 0) {
+                      roundAssistantText += chunk.text;
+                      if (roundNdjsonParser && !sawToolCallThisRound) {
+                        const parsed = roundNdjsonParser.push(chunk.text);
+                        if (parsed.chatDelta.length > 0) {
+                          emitIfNotDiscarded({
+                            type: "chat_delta",
+                            workspaceId: targetWorkspaceId,
+                            turnId,
+                            assistantMessageId,
+                            delta: parsed.chatDelta,
+                            chatText: parsed.chatText,
+                          });
+                        }
+                        for (const op of parsed.newOps) {
+                          if (controller.signal.aborted || active.discarded) {
+                            roundStatus = "aborted";
+                            roundFinishReason = "aborted";
+                            break;
+                          }
+                          applyParsedOp(op);
+                        }
+                        if (roundStatus === "aborted") {
+                          break;
+                        }
+                      } else {
                         emitIfNotDiscarded({
                           type: "chat_delta",
                           workspaceId: targetWorkspaceId,
                           turnId,
                           assistantMessageId,
-                          delta: parsed.chatDelta,
-                          chatText: parsed.chatText,
+                          delta: chunk.text,
+                          chatText: roundAssistantText,
                         });
                       }
-                      for (const op of parsed.newOps) {
-                        if (controller.signal.aborted || active.discarded) {
-                          roundStatus = "aborted";
-                          roundFinishReason = "aborted";
-                          break;
-                        }
-                        applyParsedOp(op);
+                    } else if (chunk.type === "error") {
+                      roundErrorCode = chunk.code;
+                      roundErrorMessage = redactPlaintextSecrets(chunk.message);
+                      roundStatus = chunk.code === "ABORTED" ? "aborted" : "error";
+                      roundFinishReason = roundStatus === "aborted" ? "aborted" : undefined;
+                      break;
+                    } else if (chunk.type === "done") {
+                      roundFinishReason = controller.signal.aborted
+                        ? "aborted"
+                        : chunk.finishReason;
+                      if (roundFinishReason === "aborted") {
+                        roundStatus = "aborted";
                       }
-                      if (roundStatus === "aborted") {
-                        break;
-                      }
-                    } else {
+                      break;
+                    }
+                  }
+                } catch (err) {
+                  if (inCriticPass && active.criticSkipped && !controller.signal.aborted) {
+                    roundStatus = "completed";
+                    roundFinishReason = "stop";
+                  } else if (controller.signal.aborted || active.discarded) {
+                    roundStatus = "aborted";
+                    roundFinishReason = "aborted";
+                  } else {
+                    roundStatus = "error";
+                    roundFinishReason = undefined;
+                    roundErrorCode = "PROVIDER_ERROR";
+                    roundErrorMessage = redactPlaintextSecrets(
+                      err instanceof Error ? err.message : String(err),
+                    );
+                  }
+                }
+
+                // Clear any dangling live node previews that never completed (abort/error/skip/EOF)
+                if (streamingCallState.size > 0) {
+                  for (const leftoverSlot of streamingCallState.values()) {
+                    emitClearPreview(leftoverSlot);
+                  }
+                  streamingCallState.clear();
+                }
+
+                // Silent auto-downgrade on TOOLS_UNSUPPORTED before any mutation:
+                // cache capabilityKey -> "ndjson" and retry once cleanly on NDJSON channel!
+                if (
+                  roundStatus === "error" &&
+                  roundErrorCode === "TOOLS_UNSUPPORTED" &&
+                  !nativeToolSessionActive &&
+                  appliedOps.length === 0 &&
+                  !customSpatialLayoutAppliedInTurn
+                ) {
+                  this.setToolCallingSupport(capabilityKey, "ndjson");
+                  active.ndjsonMode = true;
+                  shouldRunNdjsonLoop = true;
+                  break;
+                }
+
+                // If Critic pass was skipped mid-stream by user, converge cleanly with status = "completed"!
+                if (
+                  inCriticPass &&
+                  active.criticSkipped &&
+                  !controller.signal.aborted &&
+                  !active.discarded
+                ) {
+                  active.exploreState = transitionExploreMachine(
+                    active.exploreState,
+                    { type: "converged" },
+                    this.exploreFuseConfig,
+                  );
+                  emitExploreProgress();
+                  finishReason = "stop";
+                  terminalStatus = "completed";
+                  break;
+                }
+
+                // Fast-mode backward compatibility: if Round 1 emitted zero native tool calls,
+                // flush NDJSON parser and hand off directly to the existing multi-step NDJSON harness!
+                if (
+                  toolRound === 1 &&
+                  !nativeToolSessionActive &&
+                  !sawToolCallThisRound &&
+                  mode === "fast"
+                ) {
+                  if (roundStatus === "completed" && !active.discarded && roundNdjsonParser) {
+                    const finalParsed = roundNdjsonParser.finish();
+                    if (finalParsed.chatDelta.length > 0) {
                       emitIfNotDiscarded({
                         type: "chat_delta",
                         workspaceId: targetWorkspaceId,
                         turnId,
                         assistantMessageId,
-                        delta: chunk.text,
-                        chatText: roundAssistantText,
+                        delta: finalParsed.chatDelta,
+                        chatText: finalParsed.chatText,
                       });
                     }
-                  } else if (chunk.type === "error") {
-                    roundErrorCode = chunk.code;
-                    roundErrorMessage = redactPlaintextSecrets(chunk.message);
-                    roundStatus = chunk.code === "ABORTED" ? "aborted" : "error";
-                    roundFinishReason = roundStatus === "aborted" ? "aborted" : undefined;
-                    break;
-                  } else if (chunk.type === "done") {
-                    roundFinishReason = controller.signal.aborted ? "aborted" : chunk.finishReason;
-                    if (roundFinishReason === "aborted") {
-                      roundStatus = "aborted";
-                    }
-                    break;
-                  }
-                }
-              } catch (err) {
-                if (inCriticPass && active.criticSkipped && !controller.signal.aborted) {
-                  roundStatus = "completed";
-                  roundFinishReason = "stop";
-                } else if (controller.signal.aborted || active.discarded) {
-                  roundStatus = "aborted";
-                  roundFinishReason = "aborted";
-                } else {
-                  roundStatus = "error";
-                  roundFinishReason = undefined;
-                  roundErrorCode = "PROVIDER_ERROR";
-                  roundErrorMessage = redactPlaintextSecrets(
-                    err instanceof Error ? err.message : String(err),
-                  );
-                }
-              } finally {
-                cleanupCriticSignal?.();
-                active.criticAbortController = null;
-              }
-
-              // Silent auto-downgrade on TOOLS_UNSUPPORTED before any mutation:
-              // cache `profileId::model -> "ndjson"` and retry once cleanly on NDJSON channel!
-              if (
-                roundStatus === "error" &&
-                roundErrorCode === "TOOLS_UNSUPPORTED" &&
-                !nativeToolSessionActive &&
-                appliedOps.length === 0 &&
-                !customSpatialLayoutAppliedInTurn
-              ) {
-                this.toolCallingSupportByKey.set(capabilityKey, "ndjson");
-                shouldRunNdjsonLoop = true;
-                break;
-              }
-
-              // If Critic pass was skipped mid-stream by user, converge cleanly with status = "completed"!
-              if (
-                inCriticPass &&
-                active.criticSkipped &&
-                !controller.signal.aborted &&
-                !active.discarded
-              ) {
-                active.exploreState = transitionExploreMachine(
-                  active.exploreState,
-                  { type: "converged" },
-                  this.exploreFuseConfig,
-                );
-                emitExploreProgress();
-                finishReason = "stop";
-                terminalStatus = "completed";
-                break;
-              }
-
-              // Fast-mode backward compatibility: if Round 1 emitted zero native tool calls,
-              // flush NDJSON parser and hand off directly to the existing multi-step NDJSON harness!
-              if (
-                toolRound === 1 &&
-                !nativeToolSessionActive &&
-                !sawToolCallThisRound &&
-                mode === "fast"
-              ) {
-                if (roundStatus === "completed" && !active.discarded && roundNdjsonParser) {
-                  const finalParsed = roundNdjsonParser.finish();
-                  if (finalParsed.chatDelta.length > 0) {
-                    emitIfNotDiscarded({
-                      type: "chat_delta",
-                      workspaceId: targetWorkspaceId,
-                      turnId,
-                      assistantMessageId,
-                      delta: finalParsed.chatDelta,
-                      chatText: finalParsed.chatText,
-                    });
-                  }
-                  for (const op of finalParsed.newOps) {
-                    if (controller.signal.aborted || active.discarded) {
-                      roundStatus = "aborted";
-                      roundFinishReason = "aborted";
-                      break;
-                    }
-                    applyParsedOp(op);
-                  }
-                }
-                if (roundStatus === "error") {
-                  errorCode = roundErrorCode;
-                  errorMessage = roundErrorMessage;
-                }
-                const normalizedFinish: "stop" | "length" | "aborted" =
-                  roundFinishReason === "length"
-                    ? "length"
-                    : roundFinishReason === "aborted"
-                      ? "aborted"
-                      : "stop";
-                preCompletedNdjsonStep1 = {
-                  stepParserSnap: roundNdjsonParser
-                    ? roundNdjsonParser.getSnapshot()
-                    : createBrainstormStreamParser().getSnapshot(),
-                  stepFinishReason: normalizedFinish,
-                  stepStatus: roundStatus,
-                  stepStreamStarted: roundStreamStarted,
-                  stepPlanEntry: firstPlanEntry,
-                  currentBatchTargetIds,
-                  preStepHubNodeIds,
-                };
-                shouldRunNdjsonLoop = true;
-                break;
-              }
-
-              // Handle error / abort in native tool session (or explore mode)
-              if (roundStatus === "error") {
-                terminalStatus = "error";
-                finishReason = undefined;
-                finalStopReason = "error";
-                errorCode = roundErrorCode;
-                errorMessage = roundErrorMessage;
-                break;
-              }
-              if (roundStatus === "aborted" || controller.signal.aborted || active.discarded) {
-                terminalStatus = "aborted";
-                finishReason = "aborted";
-                finalStopReason = "aborted";
-                if (mode === "explore") {
-                  active.exploreState = transitionExploreMachine(
-                    active.exploreState,
-                    { type: "abort" },
-                    this.exploreFuseConfig,
-                  );
-                  emitExploreProgress();
-                }
-                break;
-              }
-
-              // Flush NDJSON parser if an explore-mode model emitted NDJSON text without tool calls
-              if (!sawToolCallThisRound && roundNdjsonParser && !active.discarded) {
-                const finalParsed = roundNdjsonParser.finish();
-                for (const op of finalParsed.newOps) {
-                  if (controller.signal.aborted || active.discarded) {
-                    break;
-                  }
-                  const res = applyParsedOp(op);
-                  if (res?.applied) {
-                    roundCreatedNodes += res.createdNodeIds.length;
-                    roundUpdatedNodes += res.updatedNodeIds.length;
-                    if (res.createdNodeIds.length > 0 || res.updatedNodeIds.length > 0) {
-                      roundMutatingProgress = true;
+                    for (const op of finalParsed.newOps) {
+                      if (controller.signal.aborted || active.discarded) {
+                        roundStatus = "aborted";
+                        roundFinishReason = "aborted";
+                        break;
+                      }
+                      applyParsedOp(op);
                     }
                   }
-                }
-                const snapText = roundNdjsonParser.getSnapshot().chatText.trim();
-                if (snapText.length > 0) {
-                  latestNonEmptyRawChatText = snapText;
-                }
-              } else if (roundAssistantText.trim().length > 0) {
-                latestNonEmptyRawChatText = roundAssistantText.trim();
-              }
-
-              if (roundFinishReason === "length") {
-                anyTruncated = true;
-              }
-
-              // No tool calls in this round -> check Critic or converge!
-              if (roundToolCalls.length === 0) {
-                if (roundCreatedNodes > 0 || roundUpdatedNodes > 0) {
-                  active.exploreState = transitionExploreMachine(
-                    active.exploreState,
-                    {
-                      type: "tool_round_completed",
-                      createdNodes: roundCreatedNodes,
-                      updatedNodes: roundUpdatedNodes,
-                      madeProgress: roundMutatingProgress,
-                    },
-                    this.exploreFuseConfig,
-                  );
-                }
-
-                if (inCriticPass) {
-                  active.exploreState = transitionExploreMachine(
-                    active.exploreState,
-                    { type: "critic_finished" },
-                    this.exploreFuseConfig,
-                  );
-                  emitExploreProgress();
-                  finishReason = roundFinishReason === "length" ? "length" : "stop";
+                  if (roundStatus === "error") {
+                    errorCode = roundErrorCode;
+                    errorMessage = roundErrorMessage;
+                  }
+                  const normalizedFinish: "stop" | "length" | "aborted" =
+                    roundFinishReason === "length"
+                      ? "length"
+                      : roundFinishReason === "aborted"
+                        ? "aborted"
+                        : "stop";
+                  preCompletedNdjsonStep1 = {
+                    stepParserSnap: roundNdjsonParser
+                      ? roundNdjsonParser.getSnapshot()
+                      : createBrainstormStreamParser().getSnapshot(),
+                    stepFinishReason: normalizedFinish,
+                    stepStatus: roundStatus,
+                    stepStreamStarted: roundStreamStarted,
+                    stepPlanEntry: firstPlanEntry,
+                    currentBatchTargetIds,
+                    preStepHubNodeIds,
+                  };
+                  active.ndjsonMode = true;
+                  shouldRunNdjsonLoop = true;
                   break;
                 }
 
-                if (
-                  mode === "explore" &&
-                  !active.criticSkipped &&
-                  shouldTriggerExploreCritic(active.exploreState, this.exploreFuseConfig)
-                ) {
-                  active.exploreState = transitionExploreMachine(
-                    active.exploreState,
-                    { type: "execution_finished" },
-                    this.exploreFuseConfig,
-                  );
-                  emitExploreProgress();
-                  if (roundAssistantText.trim().length > 0) {
-                    conversationMessages.push({
-                      role: "assistant",
-                      content: roundAssistantText,
-                    });
-                  }
-                  conversationMessages.push({
-                    role: "user",
-                    content:
-                      "[CRITIC_SELF_CHECK] 请进行 1 轮轻量自检：核对已确认的探索方向是否遗漏维度、检查重复节点、按需补充 1-2 条高价值跨分支 cross_link 连线，并在存在空间失衡或拥挤时微调排布（尊重 pinned 节点）。若已整洁完备，直接输出简短总结收敛。",
-                  });
-                  continue;
-                }
-
-                if (mode === "explore") {
-                  active.exploreState = transitionExploreMachine(
-                    active.exploreState,
-                    { type: active.criticSkipped ? "converged" : "execution_finished" },
-                    this.exploreFuseConfig,
-                  );
-                  emitExploreProgress();
-                }
-                finishReason = roundFinishReason === "length" ? "length" : "stop";
-                break;
-              }
-
-              // Execute all queued read-only tool calls concurrently with strict cap <= 4!
-              let roundSearchCount = 0;
-              let roundFetchedSources = 0;
-              let roundReadOnlyProgress = false;
-              const roundQueries: string[] = [];
-              const roundDomains: ExploreProgressSourceDomain[] = [];
-              let roundResearchDegradedDetail: string | undefined;
-
-              if (pendingReadOnlyCalls.length > 0) {
-                const readOnlyOutcomes = await runWithConcurrencyLimit(
-                  pendingReadOnlyCalls,
-                  4,
-                  (item) => executeReadOnlyToolCall(item.call, item.parsedArgs, roundSignal),
-                );
-                for (let i = 0; i < pendingReadOnlyCalls.length; i += 1) {
-                  const item = pendingReadOnlyCalls[i];
-                  const outcome = readOnlyOutcomes[i];
-                  if (!item || !outcome) {
-                    continue;
-                  }
-                  toolResultsByCallId.set(item.call.id, outcome.message);
-                  roundSearchCount += outcome.searchCount;
-                  roundFetchedSources += outcome.fetchedSources;
-                  if (outcome.madeProgress) {
-                    roundReadOnlyProgress = true;
-                  }
-                  for (const q of outcome.queries) {
-                    roundQueries.push(q);
-                  }
-                  for (const d of outcome.domains) {
-                    roundDomains.push(d);
-                  }
-                  if (outcome.researchDegradedDetail) {
-                    roundResearchDegradedDetail = outcome.researchDegradedDetail;
-                  }
-                }
-              }
-
-              if (controller.signal.aborted || active.discarded) {
-                terminalStatus = "aborted";
-                finishReason = "aborted";
-                finalStopReason = "aborted";
-                if (mode === "explore") {
-                  active.exploreState = transitionExploreMachine(
-                    active.exploreState,
-                    { type: "abort" },
-                    this.exploreFuseConfig,
-                  );
-                  emitExploreProgress();
-                }
-                break;
-              }
-
-              // Handle `ask_user` interactive suspension (Explore mode only, at most once per run)
-              let clarificationJustCompleted = false;
-              for (const askItem of pendingAskUserCalls) {
-                const parsedAsk = parseAskUserToolArgs(askItem.parsedArgs);
-                if (
-                  mode === "explore" &&
-                  !active.exploreState.clarificationTriggered &&
-                  parsedAsk !== null
-                ) {
-                  active.exploreState = transitionExploreMachine(
-                    active.exploreState,
-                    {
-                      type: "ask_user_requested",
-                      questions: parsedAsk.questions,
-                      ...(parsedAsk.summary !== undefined ? { summary: parsedAsk.summary } : {}),
-                    },
-                    this.exploreFuseConfig,
-                  );
-                  emitExploreProgress();
-
-                  const resolution = await waitForUserClarification(
-                    askItem.call.id,
-                    parsedAsk.questions,
-                    parsedAsk.summary,
-                  );
-                  if (resolution.cancelled || controller.signal.aborted || active.discarded) {
-                    terminalStatus = "aborted";
-                    finishReason = "aborted";
-                    finalStopReason = "aborted";
+                // Handle error / abort in native tool session (or explore mode)
+                if (roundStatus === "error") {
+                  terminalStatus = "error";
+                  finishReason = undefined;
+                  finalStopReason = "error";
+                  errorCode = roundErrorCode;
+                  errorMessage = roundErrorMessage;
+                  if (mode === "explore" && !isExploreTerminalPhase(active.exploreState.phase)) {
                     active.exploreState = transitionExploreMachine(
                       active.exploreState,
                       { type: "abort" },
                       this.exploreFuseConfig,
                     );
                     emitExploreProgress();
+                  }
+                  break;
+                }
+                if (roundStatus === "aborted" || controller.signal.aborted || active.discarded) {
+                  terminalStatus = "aborted";
+                  finishReason = "aborted";
+                  finalStopReason = "aborted";
+                  if (mode === "explore" && !isExploreTerminalPhase(active.exploreState.phase)) {
+                    active.exploreState = transitionExploreMachine(
+                      active.exploreState,
+                      { type: "abort" },
+                      this.exploreFuseConfig,
+                    );
+                    emitExploreProgress();
+                  }
+                  break;
+                }
+
+                // Flush NDJSON parser if an explore-mode model emitted NDJSON text without tool calls
+                if (!sawToolCallThisRound && roundNdjsonParser && !active.discarded) {
+                  const finalParsed = roundNdjsonParser.finish();
+                  for (const op of finalParsed.newOps) {
+                    if (controller.signal.aborted || active.discarded) {
+                      break;
+                    }
+                    const res = applyParsedOp(op);
+                    if (res?.applied) {
+                      roundCreatedNodes += res.createdNodeIds.length;
+                      roundUpdatedNodes += res.updatedNodeIds.length;
+                      if (res.createdNodeIds.length > 0 || res.updatedNodeIds.length > 0) {
+                        roundMutatingProgress = true;
+                      }
+                    }
+                  }
+                  const snapText = roundNdjsonParser.getSnapshot().chatText.trim();
+                  if (snapText.length > 0) {
+                    latestNonEmptyRawChatText = snapText;
+                  }
+                } else if (roundAssistantText.trim().length > 0) {
+                  latestNonEmptyRawChatText = roundAssistantText.trim();
+                }
+
+                if (roundFinishReason === "length") {
+                  anyTruncated = true;
+                }
+
+                // No tool calls in this round -> drain steering, check Critic, or converge!
+                if (roundToolCalls.length === 0) {
+                  if (roundCreatedNodes > 0 || roundUpdatedNodes > 0) {
+                    active.exploreState = transitionExploreMachine(
+                      active.exploreState,
+                      {
+                        type: "tool_round_completed",
+                        createdNodes: roundCreatedNodes,
+                        updatedNodes: roundUpdatedNodes,
+                        madeProgress: roundMutatingProgress,
+                      },
+                      this.exploreFuseConfig,
+                    );
+                  }
+
+                  // P1-4: Consume pending live steering messages on zero-tool wrap-up round!
+                  if (!controller.signal.aborted && !active.discarded) {
+                    const drainedOnWrapUp = drainExploreSteeringQueue(active.exploreState);
+                    if (drainedOnWrapUp.formattedPromptBlock !== null) {
+                      active.exploreState = drainedOnWrapUp.nextState;
+                      if (roundAssistantText.trim().length > 0) {
+                        conversationMessages.push({
+                          role: "assistant",
+                          content: roundAssistantText,
+                        });
+                      }
+                      conversationMessages.push({
+                        role: "user",
+                        content: drainedOnWrapUp.formattedPromptBlock,
+                      });
+                      continue;
+                    }
+                  }
+
+                  if (inCriticPass) {
+                    active.exploreState = transitionExploreMachine(
+                      active.exploreState,
+                      { type: "critic_finished" },
+                      this.exploreFuseConfig,
+                    );
+                    emitExploreProgress();
+                    finishReason = roundFinishReason === "length" ? "length" : "stop";
                     break;
                   }
 
-                  active.exploreState = transitionExploreMachine(
-                    active.exploreState,
-                    {
-                      type: "user_answer_submitted",
-                      submission: resolution.submission,
-                    },
-                    this.exploreFuseConfig,
-                  );
-                  emitExploreProgress();
-                  toolResultsByCallId.set(
-                    askItem.call.id,
-                    createExploreClarifyToolMessage(
-                      askItem.call.id,
-                      parsedAsk.questions,
-                      resolution.submission,
-                    ),
-                  );
-                  clarificationJustCompleted = true;
-                } else {
-                  toolResultsByCallId.set(askItem.call.id, {
-                    role: "tool",
-                    toolCallId: askItem.call.id,
-                    toolName: "ask_user",
-                    content: JSON.stringify({
-                      status: "unavailable",
-                      instruction:
-                        "Clarification is already completed or unavailable in this mode. Proceed directly with researching and building the map.",
-                    }),
-                  });
+                  if (
+                    mode === "explore" &&
+                    !active.criticSkipped &&
+                    shouldTriggerExploreCritic(active.exploreState, this.exploreFuseConfig)
+                  ) {
+                    active.exploreState = transitionExploreMachine(
+                      active.exploreState,
+                      { type: "execution_finished" },
+                      this.exploreFuseConfig,
+                    );
+                    emitExploreProgress();
+                    if (roundAssistantText.trim().length > 0) {
+                      conversationMessages.push({
+                        role: "assistant",
+                        content: roundAssistantText,
+                      });
+                    }
+                    conversationMessages.push({
+                      role: "user",
+                      content:
+                        "[CRITIC_SELF_CHECK] 请进行 1 轮轻量自检：核对已确认的探索方向是否遗漏维度、检查重复节点、按需补充 1-2 条高价值跨分支 cross_link 连线，并在存在空间失衡或拥挤时微调排布（尊重 pinned 节点）。若已整洁完备，直接输出简短总结收敛。",
+                    });
+                    continue;
+                  }
+
+                  if (mode === "explore") {
+                    active.exploreState = transitionExploreMachine(
+                      active.exploreState,
+                      { type: active.criticSkipped ? "converged" : "execution_finished" },
+                      this.exploreFuseConfig,
+                    );
+                    emitExploreProgress();
+                  }
+                  finishReason = roundFinishReason === "length" ? "length" : "stop";
+                  break;
                 }
-              }
 
-              if (terminalStatus === "aborted" || controller.signal.aborted || active.discarded) {
-                break;
-              }
+                // Execute all queued read-only tool calls concurrently with strict cap <= 4!
+                let roundSearchCount = 0;
+                let roundFetchedSources = 0;
+                let roundReadOnlyProgress = false;
+                const roundQueries: string[] = [];
+                const roundDomains: ExploreProgressSourceDomain[] = [];
+                let roundResearchDegradedDetail: string | undefined;
 
-              // Preserve full ToolCallRequest (including Gemini thoughtSignature!) on assistant turn
-              // and emit role: "tool" results in exact original toolCallId order.
-              conversationMessages.push({
-                role: "assistant",
-                content: roundAssistantText,
-                toolCalls: roundToolCalls,
-              });
-              for (const call of roundToolCalls) {
-                const msg = toolResultsByCallId.get(call.id) ?? {
-                  role: "tool" as const,
-                  toolCallId: call.id,
-                  toolName: call.name,
-                  content: JSON.stringify({ ok: false, error: "Missing tool result" }),
-                  isError: true,
-                };
-                conversationMessages.push(msg);
-              }
-
-              // Drain pending mid-run steering messages cleanly at the tool boundary!
-              const drainedSteering = drainExploreSteeringQueue(active.exploreState);
-              if (drainedSteering.formattedPromptBlock !== null) {
-                active.exploreState = drainedSteering.nextState;
-                conversationMessages.push({
-                  role: "user",
-                  content: drainedSteering.formattedPromptBlock,
-                });
-              }
-
-              // Record canonical tool signatures for duplicate-loop safety (skip interactive ask_user)
-              for (const call of roundToolCalls) {
-                if (!isInteractiveAgentTool(call.name)) {
-                  active.exploreState = recordExploreToolSignature(
-                    active.exploreState,
-                    call.name,
-                    call.argumentsJson,
-                    this.exploreFuseConfig,
+                if (pendingReadOnlyCalls.length > 0) {
+                  const readOnlyOutcomes = await runWithConcurrencyLimit(
+                    pendingReadOnlyCalls,
+                    4,
+                    (item) =>
+                      executeReadOnlyToolCall(
+                        item.call,
+                        item.parsedArgs,
+                        roundSignal,
+                        inCriticPass,
+                      ),
                   );
-                  if (active.exploreState.fuseTrippedReason !== null) {
-                    break;
+                  for (let i = 0; i < pendingReadOnlyCalls.length; i += 1) {
+                    const item = pendingReadOnlyCalls[i];
+                    const outcome = readOnlyOutcomes[i];
+                    if (!item || !outcome) {
+                      continue;
+                    }
+                    toolResultsByCallId.set(item.call.id, outcome.message);
+                    roundSearchCount += outcome.searchCount;
+                    roundFetchedSources += outcome.fetchedSources;
+                    if (outcome.madeProgress) {
+                      roundReadOnlyProgress = true;
+                    }
+                    for (const q of outcome.queries) {
+                      roundQueries.push(q);
+                    }
+                    for (const d of outcome.domains) {
+                      roundDomains.push(d);
+                    }
+                    if (outcome.researchDegradedDetail) {
+                      roundResearchDegradedDetail = outcome.researchDegradedDetail;
+                    }
                   }
                 }
-              }
 
-              if (active.exploreState.fuseTrippedReason !== null) {
-                finalStopReason = "stalled";
-                if (mode === "explore") {
-                  emitExploreProgress();
+                if (controller.signal.aborted || active.discarded) {
+                  terminalStatus = "aborted";
+                  finishReason = "aborted";
+                  finalStopReason = "aborted";
+                  if (mode === "explore" && !isExploreTerminalPhase(active.exploreState.phase)) {
+                    active.exploreState = transitionExploreMachine(
+                      active.exploreState,
+                      { type: "abort" },
+                      this.exploreFuseConfig,
+                    );
+                    emitExploreProgress();
+                  }
+                  break;
                 }
-                break;
-              }
 
-              const roundMadeProgress =
-                roundMutatingProgress || roundReadOnlyProgress || clarificationJustCompleted;
-              if (!clarificationJustCompleted || roundMutatingProgress || roundReadOnlyProgress) {
-                active.exploreState = transitionExploreMachine(
-                  active.exploreState,
-                  {
-                    type: "tool_round_completed",
-                    createdNodes: roundCreatedNodes,
-                    updatedNodes: roundUpdatedNodes,
-                    searchCount: roundSearchCount,
-                    fetchedSources: roundFetchedSources,
-                    madeProgress: roundMadeProgress,
-                    ...(roundQueries.length > 0 ? { queries: roundQueries } : {}),
-                    ...(roundDomains.length > 0 ? { domains: roundDomains } : {}),
-                    ...(roundResearchDegradedDetail !== undefined
-                      ? { researchDegradedDetail: roundResearchDegradedDetail }
-                      : {}),
-                  },
-                  this.exploreFuseConfig,
-                );
-                if (mode === "explore") {
-                  emitExploreProgress();
-                }
-              }
-
-              if (active.exploreState.fuseTrippedReason !== null) {
-                finalStopReason = "stalled";
-                break;
-              }
-
-              // Keep Critic self-check lightweight: at most 1 tool execution round inside Critic
-              if (inCriticPass) {
-                criticToolRoundsUsed += 1;
-                if (criticToolRoundsUsed >= 1) {
+                // P1-3: If Critic was skipped while read-only calls were in-flight, converge immediately!
+                if (inCriticPass && active.criticSkipped) {
                   active.exploreState = transitionExploreMachine(
                     active.exploreState,
-                    { type: "critic_finished" },
+                    { type: "converged" },
                     this.exploreFuseConfig,
                   );
                   emitExploreProgress();
                   finishReason = "stop";
+                  terminalStatus = "completed";
                   break;
                 }
+
+                // P0-2: Handle `ask_user` interactive suspension (Explore mode only, strictly clarifying
+                // phase, forbidden in Critic, at most once per run, only suspend when state machine
+                // transitions to `waiting_user_answer`!)
+                let clarificationJustCompleted = false;
+                for (const askItem of pendingAskUserCalls) {
+                  const parsedAsk = parseAskUserToolArgs(askItem.parsedArgs);
+                  let suspendedAndAnswered = false;
+                  let unavailableReason = "Clarification is unavailable in this mode or phase.";
+
+                  if (parsedAsk === null) {
+                    unavailableReason =
+                      "Invalid ask_user arguments (requires 1-3 valid questions with options).";
+                  } else if (mode !== "explore") {
+                    unavailableReason = "ask_user is only available in explore mode.";
+                  } else if (inCriticPass) {
+                    unavailableReason = "ask_user is forbidden during the critic self-check phase.";
+                  } else if (active.exploreState.clarificationTriggered) {
+                    unavailableReason = "ask_user has already been used once in this explore run.";
+                  } else if (active.exploreState.phase !== "clarifying") {
+                    unavailableReason = `ask_user is only allowed during clarifying phase (current phase: ${active.exploreState.phase}).`;
+                  } else {
+                    const nextExploreState = transitionExploreMachine(
+                      active.exploreState,
+                      {
+                        type: "ask_user_requested",
+                        questions: parsedAsk.questions,
+                        ...(parsedAsk.summary !== undefined ? { summary: parsedAsk.summary } : {}),
+                      },
+                      this.exploreFuseConfig,
+                    );
+                    if (nextExploreState.phase === "waiting_user_answer") {
+                      active.exploreState = nextExploreState;
+                      emitExploreProgress();
+                      suspendedAndAnswered = true;
+
+                      const resolution = await waitForUserClarification(
+                        askItem.call.id,
+                        nextExploreState.pendingClarifyQuestions,
+                        parsedAsk.summary,
+                      );
+                      if (resolution.cancelled || controller.signal.aborted || active.discarded) {
+                        terminalStatus = "aborted";
+                        finishReason = "aborted";
+                        finalStopReason = "aborted";
+                        active.exploreState = transitionExploreMachine(
+                          active.exploreState,
+                          { type: "abort" },
+                          this.exploreFuseConfig,
+                        );
+                        emitExploreProgress();
+                        break;
+                      }
+
+                      active.exploreState = transitionExploreMachine(
+                        active.exploreState,
+                        {
+                          type: "user_answer_submitted",
+                          submission: resolution.submission,
+                        },
+                        this.exploreFuseConfig,
+                      );
+                      emitExploreProgress();
+                      toolResultsByCallId.set(
+                        askItem.call.id,
+                        createExploreClarifyToolMessage(
+                          askItem.call.id,
+                          parsedAsk.questions,
+                          resolution.submission,
+                        ),
+                      );
+                      clarificationJustCompleted = true;
+                    } else {
+                      unavailableReason =
+                        "Clarification state transition rejected by explore state machine.";
+                    }
+                  }
+
+                  if (!suspendedAndAnswered) {
+                    toolResultsByCallId.set(askItem.call.id, {
+                      role: "tool",
+                      toolCallId: askItem.call.id,
+                      toolName: "ask_user",
+                      content: JSON.stringify({
+                        status: "unavailable",
+                        reason: unavailableReason,
+                        instruction:
+                          "Clarification is already completed or unavailable in this mode. Proceed directly with researching and building the map.",
+                      }),
+                    });
+                  }
+                }
+
+                if (terminalStatus === "aborted" || controller.signal.aborted || active.discarded) {
+                  break;
+                }
+
+                // Preserve full ToolCallRequest (including Gemini thoughtSignature!) on assistant turn
+                // and emit role: "tool" results in exact original toolCallId order.
+                conversationMessages.push({
+                  role: "assistant",
+                  content: roundAssistantText,
+                  toolCalls: roundToolCalls,
+                });
+                for (const call of roundToolCalls) {
+                  const msg = toolResultsByCallId.get(call.id) ?? {
+                    role: "tool" as const,
+                    toolCallId: call.id,
+                    toolName: call.name,
+                    content: JSON.stringify({ ok: false, error: "Missing tool result" }),
+                    isError: true,
+                  };
+                  conversationMessages.push(msg);
+                }
+
+                // Drain pending mid-run steering messages cleanly at the tool boundary!
+                const drainedSteering = drainExploreSteeringQueue(active.exploreState);
+                if (drainedSteering.formattedPromptBlock !== null) {
+                  active.exploreState = drainedSteering.nextState;
+                  conversationMessages.push({
+                    role: "user",
+                    content: drainedSteering.formattedPromptBlock,
+                  });
+                }
+
+                // Record canonical tool signatures for duplicate-loop safety (skip interactive ask_user)
+                for (const call of roundToolCalls) {
+                  if (!isInteractiveAgentTool(call.name)) {
+                    active.exploreState = recordExploreToolSignature(
+                      active.exploreState,
+                      call.name,
+                      call.argumentsJson,
+                      this.exploreFuseConfig,
+                    );
+                    if (active.exploreState.fuseTrippedReason !== null) {
+                      break;
+                    }
+                  }
+                }
+
+                if (active.exploreState.fuseTrippedReason !== null) {
+                  finalStopReason = "stalled";
+                  if (mode === "explore") {
+                    emitExploreProgress();
+                  }
+                  break;
+                }
+
+                const roundMadeProgress =
+                  roundMutatingProgress || roundReadOnlyProgress || clarificationJustCompleted;
+                if (!clarificationJustCompleted || roundMutatingProgress || roundReadOnlyProgress) {
+                  active.exploreState = transitionExploreMachine(
+                    active.exploreState,
+                    {
+                      type: "tool_round_completed",
+                      createdNodes: roundCreatedNodes,
+                      updatedNodes: roundUpdatedNodes,
+                      searchCount: roundSearchCount,
+                      fetchedSources: roundFetchedSources,
+                      madeProgress: roundMadeProgress,
+                      ...(roundQueries.length > 0 ? { queries: roundQueries } : {}),
+                      ...(roundDomains.length > 0 ? { domains: roundDomains } : {}),
+                      ...(roundResearchDegradedDetail !== undefined
+                        ? { researchDegradedDetail: roundResearchDegradedDetail }
+                        : {}),
+                    },
+                    this.exploreFuseConfig,
+                  );
+                  if (mode === "explore") {
+                    emitExploreProgress();
+                  }
+                }
+
+                if (active.exploreState.fuseTrippedReason !== null) {
+                  finalStopReason = "stalled";
+                  break;
+                }
+
+                // P2-1: Allow at most 1 read-only inspection round + 1 fix/summary round inside Critic (hard cap 2 rounds)
+                if (inCriticPass) {
+                  criticToolRoundsUsed += 1;
+                  if (criticToolRoundsUsed >= 2 || roundHadMutatingToolCall) {
+                    active.exploreState = transitionExploreMachine(
+                      active.exploreState,
+                      { type: "critic_finished" },
+                      this.exploreFuseConfig,
+                    );
+                    emitExploreProgress();
+                    finishReason = "stop";
+                    break;
+                  }
+                }
+              } finally {
+                cleanupCriticSignal?.();
+                active.criticAbortController = null;
               }
+            }
+
+            // P2-3: Emit step_completed & record completedStepSummaries for native tool runs
+            if (!shouldRunNdjsonLoop) {
+              const nativeFinishReason: "stop" | "length" | "aborted" =
+                terminalStatus === "aborted" || terminalStatus === "error"
+                  ? "aborted"
+                  : finishReason === "length"
+                    ? "length"
+                    : "stop";
+              const nativeStepSummary = buildStepSummaryRecord({
+                step: 1,
+                id: firstPlanEntry.id,
+                goal: firstPlanEntry.goal,
+                targetNodeIds: currentBatchTargetIds,
+                outcome: {
+                  createdNodes: activeStepCreatedNodes,
+                  updatedNodes: activeStepUpdatedNodes,
+                  createdEdges: activeStepCreatedEdges,
+                  deletedNodes: activeStepDeletedNodes,
+                  deletedEdges: activeStepDeletedEdges,
+                  skippedOps: activeStepSkippedEntries.length,
+                  finishReason: nativeFinishReason,
+                },
+                ...(terminalStatus === "aborted" ? { aborted: true } : {}),
+                ...(terminalStatus === "error" ? { errorText: errorMessage ?? "执行出错" } : {}),
+              });
+              completedStepSummaries.push(nativeStepSummary);
+              planSteps[0] = {
+                ...firstPlanEntry,
+                status:
+                  nativeStepSummary.status ?? (terminalStatus === "completed" ? "done" : "partial"),
+              };
+              emitIfNotDiscarded({
+                type: "step_completed",
+                workspaceId: targetWorkspaceId,
+                turnId,
+                summary: nativeStepSummary,
+              });
             }
           }
 
@@ -5152,22 +5558,24 @@ export class BrainstormController {
               planSteps.push(stepPlanEntry);
             }
 
-            emitIfNotDiscarded({
-              type: "turn_plan_updated",
-              workspaceId: targetWorkspaceId,
-              turnId,
-              stepsPlanned: planSteps.length,
-              steps: planSteps.map((s) => ({ ...s })),
-            });
-            emitIfNotDiscarded({
-              type: "step_started",
-              workspaceId: targetWorkspaceId,
-              turnId,
-              step: stepIndex,
-              totalSteps: planSteps.length,
-              goal: stepPlanEntry.goal,
-              targetNodeIds: currentBatchTargetIds,
-            });
+            if (!(stepIndex === 1 && step1StartedEmitted)) {
+              emitIfNotDiscarded({
+                type: "turn_plan_updated",
+                workspaceId: targetWorkspaceId,
+                turnId,
+                stepsPlanned: planSteps.length,
+                steps: planSteps.map((s) => ({ ...s })),
+              });
+              emitIfNotDiscarded({
+                type: "step_started",
+                workspaceId: targetWorkspaceId,
+                turnId,
+                step: stepIndex,
+                totalSteps: planSteps.length,
+                goal: stepPlanEntry.goal,
+                targetNodeIds: currentBatchTargetIds,
+              });
+            }
 
             // On Step 1 of a multi-step plan OR explicit target-batch turn (including 1–3 target single-batch chips),
             // provide the initial batch focus directive so the model focuses cleanly on the exact target nodes.
@@ -5219,6 +5627,13 @@ export class BrainstormController {
                 ? { stepObservation: effectiveStepObservation }
                 : {}),
             });
+            if (input.attachedSources && input.attachedSources.length > 0) {
+              const formattedSources = formatAttachedSourcesForPrompt(input.attachedSources);
+              const trailingMsg = messages[messages.length - 1];
+              if (formattedSources.length > 0 && trailingMsg && trailingMsg.role === "user") {
+                trailingMsg.content = `${trailingMsg.content}\n\n${formattedSources}`;
+              }
+            }
 
             const streamRequest: StreamRequest = {
               requestId: stepIndex === 1 ? turnId : `${turnId}-s${stepIndex}`,
@@ -5357,6 +5772,20 @@ export class BrainstormController {
             for (const entry of stepParserSkipped) {
               activeStepSkippedEntries.push(entry);
               allParserSkippedEntries.push(entry);
+            }
+
+            if (mode === "explore" && (activeStepCreatedNodes > 0 || activeStepUpdatedNodes > 0)) {
+              active.exploreState = transitionExploreMachine(
+                active.exploreState,
+                {
+                  type: "tool_round_completed",
+                  createdNodes: activeStepCreatedNodes,
+                  updatedNodes: activeStepUpdatedNodes,
+                  madeProgress: true,
+                },
+                this.exploreFuseConfig,
+              );
+              emitExploreProgress();
             }
 
             if (stepStatus === "error") {
@@ -5740,6 +6169,17 @@ export class BrainstormController {
             });
 
             nextBatchTargetIds = [...effectiveDecisionTargetIds];
+          }
+
+          // P1-5: Ensure exploreState ALWAYS advances to a terminal phase & emits final progress
+          // on NDJSON fallback completion / abort / error or native loop error exits!
+          if (mode === "explore" && !isExploreTerminalPhase(active.exploreState.phase)) {
+            active.exploreState = transitionExploreMachine(
+              active.exploreState,
+              { type: terminalStatus === "completed" ? "converged" : "abort" },
+              this.exploreFuseConfig,
+            );
+            emitExploreProgress();
           }
         }
       }
@@ -6269,6 +6709,14 @@ export class BrainstormController {
               manuallyDeletedEdgeIds.add(createdEid);
             }
           }
+          if (fullUndoEntry.previousPinned !== undefined) {
+            for (const pinnedNid of Object.keys(fullUndoEntry.previousPinned)) {
+              const liveNode = liveNodeById.get(pinnedNid);
+              if (!liveNode || liveNode.deletedAt !== null) {
+                manuallyDeletedNodeIds.add(pinnedNid);
+              }
+            }
+          }
         }
 
         const sanitizedUndoEntry: BrainstormTurnUndoEntry =
@@ -6317,8 +6765,37 @@ export class BrainstormController {
                     nextAfterEdges[id] = snap;
                   }
                 }
+                let nextPreviousPinned: Record<string, boolean> | undefined;
+                if (fullUndoEntry.previousPinned !== undefined) {
+                  const filtered: Record<string, boolean> = {};
+                  for (const [id, val] of Object.entries(fullUndoEntry.previousPinned)) {
+                    if (!manuallyDeletedNodeIds.has(id)) {
+                      filtered[id] = val;
+                    }
+                  }
+                  if (Object.keys(filtered).length > 0) {
+                    nextPreviousPinned = filtered;
+                  }
+                }
+                let nextAfterPinned: Record<string, boolean> | undefined;
+                if (fullUndoEntry.afterPinned !== undefined) {
+                  const filtered: Record<string, boolean> = {};
+                  for (const [id, val] of Object.entries(fullUndoEntry.afterPinned)) {
+                    if (!manuallyDeletedNodeIds.has(id)) {
+                      filtered[id] = val;
+                    }
+                  }
+                  if (Object.keys(filtered).length > 0) {
+                    nextAfterPinned = filtered;
+                  }
+                }
+                const {
+                  previousPinned: _droppedPrevPinned,
+                  afterPinned: _droppedAfterPinned,
+                  ...restFullUndoEntry
+                } = fullUndoEntry;
                 return {
-                  ...fullUndoEntry,
+                  ...restFullUndoEntry,
                   createdNodeIds: nextCreatedNodeIds,
                   createdEdgeIds: nextCreatedEdgeIds,
                   createdNodesSnapshot: nextCreatedNodesSnapshot,
@@ -6327,6 +6804,10 @@ export class BrainstormController {
                   afterNodes: nextAfterNodes,
                   previousEdges: nextPreviousEdges,
                   afterEdges: nextAfterEdges,
+                  ...(nextPreviousPinned !== undefined
+                    ? { previousPinned: nextPreviousPinned }
+                    : {}),
+                  ...(nextAfterPinned !== undefined ? { afterPinned: nextAfterPinned } : {}),
                 };
               })();
 

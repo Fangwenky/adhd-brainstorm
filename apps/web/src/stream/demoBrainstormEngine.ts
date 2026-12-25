@@ -1209,23 +1209,27 @@ function buildDemoExploreRoundPlan(req: StreamRequest): DemoToolRoundPlan | null
   // Round 3: Incrementally grow a balanced multi-level knowledge map with verified structured sources
   if (!hasCreatedNodes) {
     const clarify = parseClarifyFocusFromMessages(req.messages);
-    const searchCitations = parseUrlsFromSearchToolMessages(req.messages);
-    const fallbackCitations: NodeSourceCitation[] = [
-      {
-        url: "https://docs.example.org/guides/architecture",
-        title: `${topic} · 架构权衡与工程实践`,
-        siteName: "docs.example.org",
-        snippet: `总结「${topic}」核心设计边界与生产落地最佳实践。`,
-      },
-      {
-        url: "https://research.example.dev/benchmarks/matrix",
-        title: `${topic} · 主流方案基准评测`,
-        siteName: "research.example.dev",
-        snippet: "对比主流技术路线在延迟、一致性与维护成本上的真实表现。",
-      },
-    ];
-    const citeA = searchCitations[0] ?? fallbackCitations[0];
-    const citeB = searchCitations[1] ?? fallbackCitations[1] ?? citeA;
+    const searchCitations = hasWebSearchTool ? parseUrlsFromSearchToolMessages(req.messages) : [];
+    const fallbackCitations: NodeSourceCitation[] = hasWebSearchTool
+      ? [
+          {
+            url: "https://docs.example.org/guides/architecture",
+            title: `${topic} · 架构权衡与工程实践`,
+            siteName: "docs.example.org",
+            snippet: `总结「${topic}」核心设计边界与生产落地最佳实践。`,
+          },
+          {
+            url: "https://research.example.dev/benchmarks/matrix",
+            title: `${topic} · 主流方案基准评测`,
+            siteName: "research.example.dev",
+            snippet: "对比主流技术路线在延迟、一致性与维护成本上的真实表现。",
+          },
+        ]
+      : [];
+    const citeA = hasWebSearchTool ? (searchCitations[0] ?? fallbackCitations[0]) : undefined;
+    const citeB = hasWebSearchTool
+      ? (searchCitations[1] ?? fallbackCitations[1] ?? citeA)
+      : undefined;
     const rootFocusTitle = clarify.skipped ? topic : `${topic}`;
 
     return {
@@ -1447,6 +1451,11 @@ export class DemoBrainstormModelAdapter implements ModelAdapter {
           index: idx,
           argumentsDelta: argChars.slice(cursor, cursor + step).join(""),
         };
+      }
+
+      if (signal.aborted) {
+        yield { type: "done", finishReason: "aborted" };
+        return;
       }
 
       const call: ToolCallRequest = {

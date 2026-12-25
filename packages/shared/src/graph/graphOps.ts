@@ -363,7 +363,7 @@ const BRACKET_PAIRS: ReadonlyArray<readonly [string, string]> = [
   ["【", "】"],
 ];
 
-function normalizeNodeIdAlias(raw: string): string {
+export function normalizeNodeIdAlias(raw: string): string {
   let s = raw.trim();
   // 1. Strip optional leading list prefixes (`- `, `* `) and leading `@` / `#`.
   let changed = true;
@@ -1183,7 +1183,19 @@ export function createBrainstormTurnExecutor(
         let validatedTableUpdate: TableData | undefined;
         if (op.table !== undefined) {
           if (existing.kind !== "table") {
-            if (op.title === undefined && op.content === undefined && op.keyPoints === undefined) {
+            const hasValidSources =
+              op.sources !== undefined && sanitizeNodeSourceCitations(op.sources).length > 0;
+            const hasValidTimelineItems =
+              existing.kind === "timeline_task" &&
+              op.timelineItems !== undefined &&
+              op.timelineItems.some((item) => item.title.trim().length > 0);
+            if (
+              op.title === undefined &&
+              op.content === undefined &&
+              op.keyPoints === undefined &&
+              !hasValidSources &&
+              !hasValidTimelineItems
+            ) {
               return makeSkipped(
                 state,
                 op,
@@ -2977,6 +2989,13 @@ export function undoBrainstormTurn(
       const mappedId = Object.hasOwn(restoredNodeIdMap, oldId)
         ? (restoredNodeIdMap[oldId] ?? oldId)
         : oldId;
+      const isActive = activeNodeIds.has(mappedId);
+      if (prevPinned && !isActive) {
+        continue;
+      }
+      if (!isActive && !deletedCreatedNodeIds.has(oldId)) {
+        continue;
+      }
       undoPinnedUpdates[mappedId] = prevPinned;
       redoPreviousPinned[mappedId] = prevPinned;
       if (entry.afterPinned && Object.hasOwn(entry.afterPinned, oldId)) {
@@ -3423,6 +3442,13 @@ export function redoBrainstormTurn(
       const mappedId = Object.hasOwn(redoNodeIdMap, oldId)
         ? (redoNodeIdMap[oldId] ?? oldId)
         : oldId;
+      const isActive = activeNodeIds.has(mappedId);
+      if (afterPinned && !isActive) {
+        continue;
+      }
+      if (!isActive && !deletedNowNodeIds.has(oldId)) {
+        continue;
+      }
       redoPinnedUpdates[mappedId] = afterPinned;
       nextAfterPinned[mappedId] = afterPinned;
       if (redoEntry.previousPinned && Object.hasOwn(redoEntry.previousPinned, oldId)) {

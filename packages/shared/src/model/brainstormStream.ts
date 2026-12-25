@@ -460,7 +460,7 @@ function normalizeTablePayloadForValidation(raw: unknown): unknown {
       return null;
     }
     if (Array.isArray(row.cells)) {
-      const cellsRecord: Record<string, string> = {};
+      const cellsRecord = Object.create(null) as Record<string, string>;
       for (const entry of row.cells) {
         if (
           !isPlainRecord(entry) ||

@@ -1103,4 +1103,134 @@ describe("demoBrainstormEngine — v1.2-M2a Explore Mode & deterministic spatial
     await controller.undoTurn(wsId);
     expect(pinnedSet.size).toBe(preMovePinnedSize);
   });
+
+  it("[v1.2-M2a R2 P2-6] omits fallback external citation URLs when webSearchEnabled=false, cleans up on suspended cancel, and stops emitToolRound before tool_call_done on abort", async () => {
+    const storage = new MemoryStorage();
+    const wsNoSearch = "ws-demo-no-search";
+    const wsCancel = "ws-demo-cancel-clarify";
+    const workspaces = new Map<string, WorkspaceGraphData>([
+      [wsNoSearch, { nodes: [], edges: [] }],
+      [wsCancel, { nodes: [], edges: [] }],
+    ]);
+    const events: Array<{ type: string; [k: string]: unknown }> = [];
+    let tick = 400_000;
+    let seq = 0;
+
+    const controller = new BrainstormController({
+      storage,
+      demoAdapter: createDemoBrainstormAdapter({ chunkSize: 32, chunkDelayMs: 0 }),
+      getWorkspaceGraph: (id) => workspaces.get(id),
+      applyWorkspaceGraph: (id, next) => {
+        workspaces.set(id, { nodes: [...next.nodes], edges: [...next.edges] });
+      },
+      now: () => {
+        tick += 10;
+        return tick;
+      },
+      generateId: (prefix) => {
+        seq += 1;
+        return `${prefix}_p26_${seq}`;
+      },
+    });
+    controller.subscribe((ev) => events.push(ev as unknown as { type: string }));
+
+    // 1. Explore mode with webSearchEnabled=false -> ZERO searchQueries & ZERO external URLs on nodes!
+    const noSearchHandle = controller.startTurn({
+      workspaceId: wsNoSearch,
+      mode: "explore",
+      webSearchEnabled: false,
+      userMessage: "离线探索分布式事务设计",
+    });
+    await vi.waitFor(() => {
+      expect(controller.getPendingClarification(wsNoSearch)).not.toBeNull();
+    });
+    expect(
+      controller.submitExploreClarification(wsNoSearch, {
+        skipped: true,
+        answers: [],
+        submittedAt: tick + 5,
+      }),
+    ).toBe(true);
+    const noSearchRes = await noSearchHandle.done;
+    expect(noSearchRes.status).toBe("completed");
+    const activeNoSearchNodes = (workspaces.get(wsNoSearch)?.nodes ?? []).filter(
+      (n) => n.deletedAt === null,
+    );
+    expect(activeNoSearchNodes.length).toBeGreaterThanOrEqual(7);
+    for (const node of activeNoSearchNodes) {
+      expect(node.aiMeta?.sources ?? []).toEqual([]);
+    }
+    const noSearchProgress = events.filter(
+      (e) => e.type === "explore_progress_updated" && e.workspaceId === wsNoSearch,
+    );
+    expect(
+      noSearchProgress.every((e) => Array.isArray(e.searchQueries) && e.searchQueries.length === 0),
+    ).toBe(true);
+
+    // 2. Cancel during Demo Explore ask_user suspension -> cleanly aborts and clears locks
+    const cancelHandle = controller.startTurn({
+      workspaceId: wsCancel,
+      mode: "explore",
+      userMessage: "测试挂起期取消",
+    });
+    await vi.waitFor(() => {
+      expect(controller.getPendingClarification(wsCancel)).not.toBeNull();
+    });
+    expect(controller.cancelExploreClarification(wsCancel)).toBe(true);
+    const cancelRes = await cancelHandle.done;
+    expect(cancelRes.status).toBe("aborted");
+    expect(cancelRes.explorePhase).toBe("aborted");
+    expect(controller.getPendingClarification(wsCancel)).toBeNull();
+    expect(controller.isStreaming(wsCancel)).toBe(false);
+    expect(controller.getProtectedSyncIds(wsCancel).size).toBe(0);
+
+    // 3. Direct adapter emitToolRound abort on last tool_call_delta never yields tool_call_done
+    const adapter = createDemoBrainstormAdapter({ chunkSize: 100_000, chunkDelayMs: 0 });
+    const ac = new AbortController();
+    const emittedTypes: string[] = [];
+    let finalFinishReason: string | undefined;
+    for await (const chunk of adapter.stream(
+      {
+        requestId: "req-abort-tool-done",
+        nodeId: "msg-1",
+        profileId: "demo",
+        model: DEMO_BRAINSTORM_MODEL_ID,
+        messages: [{ role: "user", content: "测试中止工具调用" }],
+        tools: [
+          {
+            name: "ask_user",
+            description: "ask",
+            parameters: { type: "object", properties: {} },
+          },
+        ],
+        signal: ac.signal,
+      },
+      {
+        profile: {
+          id: "demo",
+          name: "Demo",
+          adapterKind: "openai_compat",
+          baseUrl: "",
+          defaultModel: DEMO_BRAINSTORM_MODEL_ID,
+          config: {},
+          encryptedSecret: null,
+          syncScope: "local_only",
+          createdAt: 0,
+          updatedAt: 0,
+          deletedAt: null,
+        },
+      },
+    )) {
+      emittedTypes.push(chunk.type);
+      if (chunk.type === "tool_call_delta") {
+        ac.abort();
+      }
+      if (chunk.type === "done") {
+        finalFinishReason = chunk.finishReason;
+      }
+    }
+    expect(emittedTypes).toContain("tool_call_delta");
+    expect(emittedTypes).not.toContain("tool_call_done");
+    expect(finalFinishReason).toBe("aborted");
+  });
 });

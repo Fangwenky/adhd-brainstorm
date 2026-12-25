@@ -78,6 +78,7 @@ export {
   type GraphOpSkippedEntry,
   type GraphOpSkipReason,
   type GraphOpsState,
+  normalizeNodeIdAlias,
   type RedoBrainstormTurnOptions,
   type RedoBrainstormTurnResult,
   type RemapBrainstormTurnUndoEntryOptions,

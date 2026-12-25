@@ -12,6 +12,7 @@ import {
 import { isValidTableJson } from "../sync/protocol.js";
 import { wouldCreateCycle } from "./context.js";
 import {
+  type BrainstormTurnUndoEntry,
   createBrainstormTurnExecutor,
   executeGraphOps,
   type GraphOp,
@@ -2020,5 +2021,141 @@ describe("Pure-function Graph Ops executor & tombstone-safe atomic undo/redo", (
     expect(finalized.summary.entries).toHaveLength(1);
     expect(finalized.state.nodes.find((n) => n.title === "子机制 A1")?.parentId).toBe("uuid-child");
     expect(finalized.undoEntry.previousNodes).toEqual({});
+  });
+
+  it("[v1.2-M2a R2 P2-5] preserves valid sources/timelineItems on non-table update_node with table payload and never emits pinnedUpdates=true for deleted/inactive nodes on undo/redo", () => {
+    const noteNode = createNoteNode({
+      id: "n-note",
+      workspaceId: "ws-p25",
+      title: "普通笔记",
+      content: "正文",
+      createdAt: 1_000,
+      updatedAt: 1_000,
+    });
+    const timelineNode = createTimelineTaskNode({
+      id: "n-tl",
+      workspaceId: "ws-p25",
+      title: "路线图",
+      timeline: { lane: "路线图", items: [] },
+      createdAt: 1_010,
+      updatedAt: 1_010,
+    });
+    const dummyTable = createTableData({
+      columns: [{ id: "col-1", label: "列" }],
+      rows: [{ id: "row-1", cells: { "col-1": "值" } }],
+    });
+
+    const gens = makeDeterministicGenerators(2_000);
+    const executor = createBrainstormTurnExecutor("ws-p25", gens);
+    const state0: GraphOpsState = {
+      workspaceId: "ws-p25",
+      nodes: [noteNode, timelineNode],
+      edges: [],
+    };
+
+    // 1. Non-table note with table + valid sources -> applies sources cleanly instead of skipping!
+    const r1 = executor.apply(state0, {
+      op: "update_node",
+      nodeId: "n-note",
+      table: dummyTable,
+      sources: [{ url: "https://example.org/spec", title: "Spec Doc" }],
+    });
+    expect(r1.applied).toBe(true);
+    expect(r1.updatedNodeIds).toEqual(["n-note"]);
+    expect(r1.state.nodes.find((n) => n.id === "n-note")?.aiMeta?.sources?.[0]?.url).toBe(
+      "https://example.org/spec",
+    );
+
+    // 2. Non-table timeline_task with table + valid timelineItems -> applies timelineItems cleanly!
+    const r2 = executor.apply(r1.state, {
+      op: "update_node",
+      nodeId: "n-tl",
+      table: dummyTable,
+      timelineItems: [{ title: "里程碑 M1", status: "todo", priority: "high" }],
+    });
+    expect(r2.applied).toBe(true);
+    expect(r2.updatedNodeIds).toEqual(["n-tl"]);
+    const updatedTl = r2.state.nodes.find((n) => n.id === "n-tl");
+    expect(updatedTl?.kind === "timeline_task" && updatedTl.timeline.items).toHaveLength(1);
+
+    // 3. Non-table note with ONLY table (no other valid fields) -> still skipped as invalid_op
+    const r3 = executor.apply(r2.state, {
+      op: "update_node",
+      nodeId: "n-note",
+      table: dummyTable,
+    });
+    expect(r3.applied).toBe(false);
+    expect(r3.skipped?.reason).toBe("invalid_op");
+
+    // 4. undoBrainstormTurn / redoBrainstormTurn never emit pinnedUpdates[id]=true for inactive/deleted nodes
+    const activeNode = createNoteNode({
+      id: "n-alive",
+      workspaceId: "ws-p25",
+      title: "存活节点",
+      x: 100,
+      y: 100,
+      createdAt: 1_000,
+      updatedAt: 2_000,
+    });
+    const deadNode = createNoteNode({
+      id: "n-dead",
+      workspaceId: "ws-p25",
+      title: "已删除节点",
+      x: 200,
+      y: 200,
+      createdAt: 1_000,
+      updatedAt: 3_000,
+      deletedAt: 3_000,
+    });
+    const undoEntry: BrainstormTurnUndoEntry = {
+      turnId: "t-pin",
+      workspaceId: "ws-p25",
+      appliedAt: 2_000,
+      createdNodeIds: [],
+      createdEdgeIds: [],
+      createdNodesSnapshot: {},
+      createdEdgesSnapshot: {},
+      previousNodes: {
+        "n-alive": { ...activeNode, x: 0, y: 0, updatedAt: 1_000 },
+      },
+      afterNodes: {
+        "n-alive": activeNode,
+      },
+      previousEdges: {},
+      afterEdges: {},
+      deletedNodes: [],
+      deletedEdges: [],
+      previousPinned: {
+        "n-alive": true,
+        "n-dead": true,
+        "n-missing": true,
+      },
+      afterPinned: {
+        "n-alive": false,
+        "n-dead": false,
+        "n-missing": false,
+      },
+    };
+    const undoRes = undoBrainstormTurn(
+      { workspaceId: "ws-p25", nodes: [activeNode, deadNode], edges: [] },
+      undoEntry,
+      { now: () => 4_000, generateId: gens.generateId },
+    );
+    expect(undoRes.pinnedUpdates).toEqual({ "n-alive": true });
+    expect(undoRes.pinnedUpdates?.["n-dead"]).toBeUndefined();
+    expect(undoRes.pinnedUpdates?.["n-missing"]).toBeUndefined();
+
+    // Redo with dead node having afterPinned=true also omits inactive node!
+    const redoEntryWithDead: BrainstormTurnUndoEntry = {
+      ...undoRes.redoEntry,
+      previousPinned: { "n-alive": true, "n-dead": false },
+      afterPinned: { "n-alive": false, "n-dead": true },
+    };
+    const redoRes = redoBrainstormTurn(undoRes.state, redoEntryWithDead, {
+      now: () => 5_000,
+      generateId: gens.generateId,
+    });
+    expect(redoRes.pinnedUpdates).toEqual({ "n-alive": false });
+    expect(redoRes.pinnedUpdates?.["n-dead"]).toBeUndefined();
   });
 });

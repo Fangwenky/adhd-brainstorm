@@ -1,10 +1,12 @@
 import {
   type CanvasNode,
+  clampUtf16Safe,
   type ExploreClarifyOption,
   type ExploreClarifyQuestion,
   type ExploreProgressSourceDomain,
   type FetchUrlArgs,
   type GraphOp,
+  normalizeNodeIdAlias,
   type ResearchSearchResultItem,
   validateAndNormalizeGraphOp,
   validatePublicResearchUrl,
@@ -45,7 +47,11 @@ export async function runWithConcurrencyLimit<T, R>(
   if (items.length === 0) {
     return [];
   }
-  const limit = Math.max(1, Math.min(items.length, Math.floor(maxConcurrency)));
+  const safeConcurrency =
+    typeof maxConcurrency === "number" && Number.isFinite(maxConcurrency) && maxConcurrency >= 1
+      ? Math.floor(maxConcurrency)
+      : 1;
+  const limit = Math.max(1, Math.min(items.length, safeConcurrency));
   const results = new Array<R>(items.length);
   let nextIndex = 0;
 
@@ -109,22 +115,27 @@ export function parseAskUserToolArgs(
     const id = typeof rawQuestion.id === "string" ? rawQuestion.id.trim() : "";
     const questionText =
       typeof rawQuestion.question === "string" ? rawQuestion.question.trim() : "";
-    if (id.length === 0 || questionText.length === 0 || seenIds.has(id)) {
+    if (id.length === 0 || FORBIDDEN_IDS.has(id) || questionText.length === 0 || seenIds.has(id)) {
       continue;
     }
     if (!Array.isArray(rawQuestion.options)) {
       continue;
     }
     const options: ExploreClarifyOption[] = [];
+    const seenValues = new Set<string>();
     for (const rawOpt of rawQuestion.options) {
+      if (options.length >= 6) {
+        break;
+      }
       if (!isPlainRecord(rawOpt)) {
         continue;
       }
       const label = typeof rawOpt.label === "string" ? rawOpt.label.trim() : "";
       const value = typeof rawOpt.value === "string" ? rawOpt.value.trim() : "";
-      if (label.length === 0 || value.length === 0) {
+      if (label.length === 0 || value.length === 0 || seenValues.has(value)) {
         continue;
       }
+      seenValues.add(value);
       options.push({
         label,
         value,
@@ -162,19 +173,9 @@ export function parseAskUserToolArgs(
   };
 }
 
-function stripBracketAlias(raw: string): string {
-  const trimmed = raw.trim();
-  if (trimmed.startsWith("[") && trimmed.endsWith("]") && trimmed.length > 2) {
-    const inner = trimmed.slice(1, -1).trim();
-    const pipeIdx = inner.indexOf("|");
-    return pipeIdx > 0 ? inner.slice(0, pipeIdx).trim() : inner;
-  }
-  return trimmed;
-}
-
 /**
  * Resolves a node identifier (alias `N1`, same-turn `tempId`, real node ID, or unique title)
- * against the active canvas nodes.
+ * against the active non-deleted canvas nodes.
  */
 export function resolveActiveNodeReference(
   rawId: string,
@@ -186,26 +187,30 @@ export function resolveActiveNodeReference(
   if (trimmed.length === 0 || FORBIDDEN_IDS.has(trimmed)) {
     return null;
   }
+  const isActiveNode = (id: string): boolean => {
+    const node = activeNodeById.get(id);
+    return node !== undefined && node.deletedAt === null;
+  };
   const candidates = [trimmed];
-  const stripped = stripBracketAlias(trimmed);
-  if (stripped.length > 0 && stripped !== trimmed && !FORBIDDEN_IDS.has(stripped)) {
-    candidates.push(stripped);
+  const normalized = normalizeNodeIdAlias(trimmed);
+  if (normalized.length > 0 && normalized !== trimmed && !FORBIDDEN_IDS.has(normalized)) {
+    candidates.push(normalized);
   }
 
   for (const key of candidates) {
     if (Object.hasOwn(tempIdMap, key)) {
       const real = tempIdMap[key];
-      if (real && activeNodeById.has(real)) {
+      if (real && isActiveNode(real)) {
         return real;
       }
     }
     if (Object.hasOwn(aliasToRealId, key)) {
       const real = aliasToRealId[key];
-      if (real && activeNodeById.has(real)) {
+      if (real && isActiveNode(real)) {
         return real;
       }
     }
-    if (activeNodeById.has(key)) {
+    if (isActiveNode(key)) {
       return key;
     }
   }
@@ -214,6 +219,9 @@ export function resolveActiveNodeReference(
   const normalizedTarget = trimmed.replace(/\s+/g, " ").trim();
   let uniqueMatch: string | null = null;
   for (const node of activeNodeById.values()) {
+    if (node.deletedAt !== null) {
+      continue;
+    }
     if (node.title.replace(/\s+/g, " ").trim() === normalizedTarget) {
       if (uniqueMatch !== null) {
         return null;
@@ -258,7 +266,7 @@ export function buildDemoWebSearchResponse(
   nowMs: number,
 ): ResearchSearchResponse {
   const query = args.query.trim() || "knowledge mapping";
-  const slug = encodeURIComponent(query.slice(0, 48).replace(/\s+/g, "-").toLowerCase());
+  const slug = encodeURIComponent(clampUtf16Safe(query, 48).replace(/\s+/g, "-").toLowerCase());
   const maxResults =
     typeof args.maxResults === "number" && Number.isFinite(args.maxResults)
       ? Math.max(1, Math.min(8, Math.floor(args.maxResults)))
