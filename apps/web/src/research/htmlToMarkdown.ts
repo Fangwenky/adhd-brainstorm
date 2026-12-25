@@ -48,7 +48,7 @@ function clampUtf16Safe(value: string, maxChars: number): string {
 }
 
 /**
- * Decodes common named, decimal (`&#123;`), and hex (`&#x1a;`) HTML entities.
+ * Decodes common named, decimal numeric, and hexadecimal numeric HTML entities.
  */
 export function decodeHtmlEntities(input: string): string {
   return input.replace(/&(?:#(\d+)|#x([0-9a-f]+)|([a-z]+));/gi, (match, dec, hex, name) => {
