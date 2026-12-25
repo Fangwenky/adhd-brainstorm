@@ -2,6 +2,8 @@ import { fitTableDataToByteCap } from "../graph/tableClamp.js";
 import {
   AI_META_BOUNDS,
   isTableData,
+  type NodeSourceCitation,
+  sanitizeNodeSourceCitations,
   type TableColumn,
   type TableData,
   type TableRow,
@@ -58,6 +60,7 @@ export type GraphOp =
       edgeLabel?: string;
       table?: TableData;
       timelineItems?: CreateNodeTimelineItemInput[];
+      sources?: readonly NodeSourceCitation[];
     }
   | {
       op: "update_node";
@@ -67,6 +70,8 @@ export type GraphOp =
       content?: string;
       keyPoints?: string[];
       table?: TableData;
+      timelineItems?: CreateNodeTimelineItemInput[];
+      sources?: readonly NodeSourceCitation[];
     }
   | { op: "delete_node"; nodeId: string; cascade?: boolean }
   | { op: "reparent_node"; nodeId: string; newParentId: string | null; edgeLabel?: string }
@@ -427,8 +432,67 @@ function normalizeKeyPoints(raw: unknown): string[] | null {
   return out;
 }
 
+const FORBIDDEN_TABLE_CELL_KEYS: ReadonlySet<string> = new Set([
+  "__proto__",
+  "constructor",
+  "prototype",
+]);
+
+function normalizeTablePayloadForValidation(raw: unknown): unknown {
+  if (!isPlainRecord(raw) || !Array.isArray(raw.columns) || !Array.isArray(raw.rows)) {
+    return raw;
+  }
+
+  let hasArrayCells = false;
+  for (const row of raw.rows) {
+    if (isPlainRecord(row) && Array.isArray(row.cells)) {
+      hasArrayCells = true;
+      break;
+    }
+  }
+  if (!hasArrayCells) {
+    return raw;
+  }
+
+  const normalizedRows: unknown[] = [];
+  for (const row of raw.rows) {
+    if (!isPlainRecord(row)) {
+      return null;
+    }
+    if (Array.isArray(row.cells)) {
+      const cellsRecord: Record<string, string> = {};
+      for (const entry of row.cells) {
+        if (
+          !isPlainRecord(entry) ||
+          typeof entry.columnId !== "string" ||
+          typeof entry.value !== "string"
+        ) {
+          return null;
+        }
+        const colId = entry.columnId.trim();
+        if (colId.length === 0 || FORBIDDEN_TABLE_CELL_KEYS.has(colId)) {
+          continue;
+        }
+        cellsRecord[colId] = entry.value;
+      }
+      normalizedRows.push({
+        ...row,
+        cells: cellsRecord,
+      });
+    } else {
+      normalizedRows.push(row);
+    }
+  }
+
+  return {
+    ...raw,
+    rows: normalizedRows,
+  };
+}
+
 /**
- * Normalizes and validates an AI-supplied `TableData` payload:
+ * Normalizes and validates an AI-supplied `TableData` payload (accepting both legacy
+ * `Record<string, string>` row cells and v1.2 structured `Array<{ columnId, value }>` cells):
  * 1. Rejects non-TableData or 0-column tables.
  * 2. Deterministically remaps column IDs to `col-1..col-k` (and remaps row cell keys) so
  *    LLM-invented IDs such as `"token"` or `"secret"` never trigger secret-key detectors.
@@ -436,12 +500,13 @@ function normalizeKeyPoints(raw: unknown): string[] | null {
  *    verifies `isTableData(result) && isValidTableJson(JSON.stringify(result))`.
  */
 export function sanitizeAiTableData(raw: unknown): TableData | null {
-  if (!isTableData(raw) || raw.columns.length === 0) {
+  const normalizedInput = normalizeTablePayloadForValidation(raw);
+  if (!isTableData(normalizedInput) || normalizedInput.columns.length === 0) {
     return null;
   }
 
   const colIdMap = new Map<string, string>();
-  const normalizedColumns: TableColumn[] = raw.columns.map((col, idx) => {
+  const normalizedColumns: TableColumn[] = normalizedInput.columns.map((col, idx) => {
     const nextId = `col-${idx + 1}`;
     colIdMap.set(col.id, nextId);
     return {
@@ -452,7 +517,7 @@ export function sanitizeAiTableData(raw: unknown): TableData | null {
     };
   });
 
-  const normalizedRows: TableRow[] = raw.rows.map((row) => {
+  const normalizedRows: TableRow[] = normalizedInput.rows.map((row) => {
     const nextCells: Record<string, string> = {};
     for (const [oldColId, cellVal] of Object.entries(row.cells)) {
       const mappedId = colIdMap.get(oldColId);
@@ -469,7 +534,7 @@ export function sanitizeAiTableData(raw: unknown): TableData | null {
   const normalizedTable: TableData = {
     columns: normalizedColumns,
     rows: normalizedRows,
-    ...(raw.caption !== undefined ? { caption: raw.caption } : {}),
+    ...(normalizedInput.caption !== undefined ? { caption: normalizedInput.caption } : {}),
   };
 
   const fitted = fitTableDataToByteCap(normalizedTable);
@@ -638,6 +703,12 @@ function normalizeTolerantRawOp(raw: Record<string, unknown>): Record<string, un
     if (normalized.table === null) {
       delete normalized.table;
     }
+    if (normalized.sources === null) {
+      delete normalized.sources;
+    }
+    if (normalized.timelineItems === null) {
+      delete normalized.timelineItems;
+    }
   }
 
   return normalized;
@@ -706,6 +777,16 @@ export function validateAndNormalizeGraphOp(
         }
         timelineItems = normalized;
       }
+      let sources: NodeSourceCitation[] | undefined;
+      if (raw.sources !== undefined) {
+        if (!Array.isArray(raw.sources)) {
+          return { ok: false, detail: "create_node 'sources' must be an array" };
+        }
+        const cleanedSources = sanitizeNodeSourceCitations(raw.sources);
+        if (cleanedSources.length > 0) {
+          sources = cleanedSources;
+        }
+      }
       const edgeLabel = normalizeEdgeLabel(raw.edgeLabel, maxEdgeLabelChars);
       return {
         ok: true,
@@ -723,6 +804,7 @@ export function validateAndNormalizeGraphOp(
           ...(edgeLabel !== undefined ? { edgeLabel } : {}),
           ...(sanitizedTable !== undefined ? { table: sanitizedTable } : {}),
           ...(timelineItems !== undefined ? { timelineItems } : {}),
+          ...(sources !== undefined ? { sources } : {}),
         },
       };
     }
@@ -763,15 +845,36 @@ export function validateAndNormalizeGraphOp(
         }
         sanitizedTable = fitted;
       }
+      let timelineItems: CreateNodeTimelineItemInput[] | undefined;
+      if (raw.timelineItems !== undefined) {
+        const normalized = normalizeTimelineItems(raw.timelineItems);
+        if (normalized === null) {
+          return { ok: false, detail: "update_node 'timelineItems' invalid" };
+        }
+        timelineItems = normalized;
+      }
+      let sources: NodeSourceCitation[] | undefined;
+      if (raw.sources !== undefined) {
+        if (!Array.isArray(raw.sources)) {
+          return { ok: false, detail: "update_node 'sources' must be an array" };
+        }
+        const cleanedSources = sanitizeNodeSourceCitations(raw.sources);
+        if (cleanedSources.length > 0) {
+          sources = cleanedSources;
+        }
+      }
       if (
         raw.title === undefined &&
         raw.content === undefined &&
         keyPoints === undefined &&
-        sanitizedTable === undefined
+        sanitizedTable === undefined &&
+        timelineItems === undefined &&
+        sources === undefined
       ) {
         return {
           ok: false,
-          detail: "update_node requires at least one of title, content, keyPoints, or table",
+          detail:
+            "update_node requires at least one of title, content, keyPoints, table, timelineItems, or sources",
         };
       }
       return {
@@ -784,6 +887,8 @@ export function validateAndNormalizeGraphOp(
           ...(raw.content !== undefined ? { content: raw.content } : {}),
           ...(keyPoints !== undefined ? { keyPoints } : {}),
           ...(sanitizedTable !== undefined ? { table: sanitizedTable } : {}),
+          ...(timelineItems !== undefined ? { timelineItems } : {}),
+          ...(sources !== undefined ? { sources } : {}),
         },
       };
     }

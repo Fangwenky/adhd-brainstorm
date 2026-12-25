@@ -19,7 +19,10 @@ import {
   createTimelineTaskNode,
   deriveSummary,
   isNoteLikeKind,
+  MAX_NODE_SOURCE_CITATIONS,
+  type NodeSourceCitation,
   normalizeVisibleNodeKind,
+  sanitizeNodeSourceCitations,
   summarizeTableData,
   summarizeTimelineTasks,
   type TableData,
@@ -177,6 +180,10 @@ export interface BrainstormTurnUndoEntry {
   readonly deletedNodes: readonly CanvasNode[];
   /** Pre-turn snapshots of pre-existing edges soft-deleted during this turn. */
   readonly deletedEdges: readonly CanvasEdge[];
+  /** Pre-turn pinned states for nodes whose pinned state changed in this turn. */
+  readonly previousPinned?: Readonly<Record<string, boolean>>;
+  /** Post-turn pinned states for nodes whose pinned state changed in this turn. */
+  readonly afterPinned?: Readonly<Record<string, boolean>>;
 }
 
 export interface RemapBrainstormTurnUndoEntryOptions {
@@ -254,6 +261,8 @@ export interface UndoBrainstormTurnResult {
   readonly restoredEdgeIdMap: Readonly<Record<string, string>>;
   readonly skippedModifiedNodeIds: readonly string[];
   readonly partial: boolean;
+  /** Pinned-state updates restored by this undo operation (keyed by active node ID). */
+  readonly pinnedUpdates?: Readonly<Record<string, boolean>>;
   /** Ready-to-use redo token incorporating fresh restored UUID mappings. */
   readonly redoEntry: BrainstormTurnUndoEntry;
 }
@@ -272,6 +281,8 @@ export interface RedoBrainstormTurnResult {
   readonly redoEdgeIdMap: Readonly<Record<string, string>>;
   readonly skippedModifiedNodeIds: readonly string[];
   readonly partial: boolean;
+  /** Pinned-state updates re-applied by this redo operation (keyed by active/remapped node ID). */
+  readonly pinnedUpdates?: Readonly<Record<string, boolean>>;
   /** Fresh undo entry allowing repeated undo -> redo -> undo chains cleanly. */
   readonly undoEntry: BrainstormTurnUndoEntry;
 }
@@ -431,6 +442,42 @@ function areStringArraysEqual(
     }
   }
   return true;
+}
+
+function mergeNodeSources(
+  existing: readonly NodeSourceCitation[] | undefined,
+  incoming: readonly NodeSourceCitation[],
+  mode: "replace" | "append",
+): NodeSourceCitation[] {
+  const sanitizedIncoming = sanitizeNodeSourceCitations(incoming);
+  if (mode === "replace" || !existing || existing.length === 0) {
+    return sanitizedIncoming.slice(0, MAX_NODE_SOURCE_CITATIONS);
+  }
+  const base = sanitizeNodeSourceCitations(existing);
+  const seen = new Set(base.map((s) => s.url));
+  const merged: NodeSourceCitation[] = [...base];
+  for (const citation of sanitizedIncoming) {
+    if (merged.length >= MAX_NODE_SOURCE_CITATIONS) {
+      break;
+    }
+    if (!seen.has(citation.url)) {
+      seen.add(citation.url);
+      merged.push(citation);
+    }
+  }
+  return merged;
+}
+
+function areSourcesEqual(
+  a: readonly NodeSourceCitation[] | undefined,
+  b: readonly NodeSourceCitation[] | undefined,
+): boolean {
+  const arrA = a ?? [];
+  const arrB = b ?? [];
+  if (arrA.length !== arrB.length) {
+    return false;
+  }
+  return JSON.stringify(arrA) === JSON.stringify(arrB);
 }
 
 function isTableDataEqual(a: TableData | undefined, b: TableData | undefined): boolean {
@@ -824,6 +871,25 @@ export function createBrainstormTurnExecutor(
             }
           }
 
+          let sourcesChanged = false;
+          if (op.sources !== undefined && op.sources.length > 0) {
+            const mergedSources = mergeNodeSources(nextAiMeta?.sources, op.sources, "append");
+            if (
+              mergedSources.length > 0 &&
+              !areSourcesEqual(dupNode.aiMeta?.sources, mergedSources)
+            ) {
+              sourcesChanged = true;
+              nextAiMeta = {
+                providerId: nextAiMeta?.providerId ?? defaultProviderId,
+                model: nextAiMeta?.model ?? defaultModel,
+                status: nextAiMeta?.status ?? "completed",
+                timestampLabel: nextAiMeta?.timestampLabel ?? "",
+                ...(nextAiMeta ?? {}),
+                sources: mergedSources,
+              };
+            }
+          }
+
           const tableChanged =
             dupNode.kind === "table" &&
             validatedDupTable !== undefined &&
@@ -862,7 +928,13 @@ export function createBrainstormTurnExecutor(
 
           // P1-5: Zero-delta idempotent no-op — do NOT mutate dupNode, bump updatedAt,
           // increment updatedNodesCount, or emit a fake update diff entry!
-          if (!contentChanged && !keyPointsChanged && !tableChanged && !timelineChanged) {
+          if (
+            !contentChanged &&
+            !keyPointsChanged &&
+            !sourcesChanged &&
+            !tableChanged &&
+            !timelineChanged
+          ) {
             return {
               state,
               applied: true,
@@ -924,6 +996,19 @@ export function createBrainstormTurnExecutor(
         const kind = op.kind ?? "note";
         let newNode: CanvasNode;
 
+        const sanitizedSources =
+          op.sources && op.sources.length > 0 ? sanitizeNodeSourceCitations(op.sources) : [];
+        const baseSourcesAiMeta: AiNodeMeta | undefined =
+          sanitizedSources.length > 0
+            ? {
+                providerId: defaultProviderId,
+                model: defaultModel,
+                status: "completed",
+                timestampLabel: "",
+                sources: sanitizedSources,
+              }
+            : undefined;
+
         if (kind === "table") {
           let resolvedTable: TableData | undefined;
           if (op.table !== undefined) {
@@ -955,6 +1040,7 @@ export function createBrainstormTurnExecutor(
             content: op.content ?? "",
             ...(resolvedTable !== undefined ? { table: resolvedTable } : {}),
             isRoot: op.isRoot ?? false,
+            ...(baseSourcesAiMeta !== undefined ? { aiMeta: baseSourcesAiMeta } : {}),
             createdAt: ts,
             updatedAt: ts,
           });
@@ -969,6 +1055,7 @@ export function createBrainstormTurnExecutor(
             title: op.title,
             content: op.content ?? "",
             isRoot: op.isRoot ?? false,
+            ...(baseSourcesAiMeta !== undefined ? { aiMeta: baseSourcesAiMeta } : {}),
             timeline: {
               lane: op.title,
               items,
@@ -978,16 +1065,22 @@ export function createBrainstormTurnExecutor(
           });
         } else {
           const hasKeyPoints = op.keyPoints !== undefined && op.keyPoints.length > 0;
-          const aiMeta: AiNodeMeta | undefined = hasKeyPoints
-            ? {
-                providerId: defaultProviderId,
-                model: defaultModel,
-                status: "completed",
-                timestampLabel: "",
-                keyPoints: mergeKeyPoints(undefined, op.keyPoints ?? [], "replace"),
-                keyPointsSource: "stream",
-              }
-            : undefined;
+          const aiMeta: AiNodeMeta | undefined =
+            hasKeyPoints || sanitizedSources.length > 0
+              ? {
+                  providerId: defaultProviderId,
+                  model: defaultModel,
+                  status: "completed",
+                  timestampLabel: "",
+                  ...(hasKeyPoints
+                    ? {
+                        keyPoints: mergeKeyPoints(undefined, op.keyPoints ?? [], "replace"),
+                        keyPointsSource: "stream" as const,
+                      }
+                    : {}),
+                  ...(sanitizedSources.length > 0 ? { sources: sanitizedSources } : {}),
+                }
+              : undefined;
           newNode = createNoteNode({
             id: newNodeId,
             workspaceId: state.workspaceId || workspaceId,
@@ -1152,6 +1245,25 @@ export function createBrainstormTurnExecutor(
           }
         }
 
+        let sourcesChanged = false;
+        if (op.sources !== undefined) {
+          const mergedSources = mergeNodeSources(nextAiMeta?.sources, op.sources, mode);
+          if (
+            mergedSources.length > 0 &&
+            !areSourcesEqual(existing.aiMeta?.sources, mergedSources)
+          ) {
+            sourcesChanged = true;
+            nextAiMeta = {
+              providerId: nextAiMeta?.providerId ?? defaultProviderId,
+              model: nextAiMeta?.model ?? defaultModel,
+              status: nextAiMeta?.status ?? "completed",
+              timestampLabel: nextAiMeta?.timestampLabel ?? "",
+              ...(nextAiMeta ?? {}),
+              sources: mergedSources,
+            };
+          }
+        }
+
         const tableChanged =
           existing.kind === "table" &&
           validatedTableUpdate !== undefined &&
@@ -1160,9 +1272,47 @@ export function createBrainstormTurnExecutor(
           ? structuredClone(validatedTableUpdate)
           : existing.table;
 
+        let nextTimeline: TimelineTask | undefined;
+        let timelineChanged = false;
+        if (existing.kind === "timeline_task") {
+          const timelineNode = existing as TimelineTaskNode;
+          if (op.timelineItems && op.timelineItems.length > 0) {
+            const incomingItems = buildTimelineItemsFromOp(op.timelineItems, generateId);
+            if (mode === "replace") {
+              nextTimeline = { ...timelineNode.timeline, items: incomingItems };
+              timelineChanged =
+                JSON.stringify(timelineNode.timeline.items) !== JSON.stringify(incomingItems);
+            } else {
+              const existingItems = timelineNode.timeline.items;
+              const seenTitles = new Set(existingItems.map((it) => it.title.trim().toLowerCase()));
+              const appended: TimelineTaskItem[] = [...existingItems];
+              for (const item of incomingItems) {
+                const key = item.title.trim().toLowerCase();
+                if (!seenTitles.has(key)) {
+                  seenTitles.add(key);
+                  appended.push(item);
+                }
+              }
+              timelineChanged = appended.length !== existingItems.length;
+              nextTimeline = timelineChanged
+                ? { ...timelineNode.timeline, items: appended }
+                : timelineNode.timeline;
+            }
+          } else {
+            nextTimeline = timelineNode.timeline;
+          }
+        }
+
         // P1-5: Zero-delta idempotent no-op — do NOT mutate existing, bump updatedAt,
         // increment updatedNodesCount, or emit a fake update diff entry!
-        if (!titleChanged && !contentChanged && !keyPointsChanged && !tableChanged) {
+        if (
+          !titleChanged &&
+          !contentChanged &&
+          !keyPointsChanged &&
+          !sourcesChanged &&
+          !tableChanged &&
+          !timelineChanged
+        ) {
           return {
             state,
             applied: true,
@@ -1180,9 +1330,11 @@ export function createBrainstormTurnExecutor(
         const nextSummary =
           baseExisting.kind === "table" && nextTable
             ? summarizeTableData(nextTable)
-            : isNoteLikeKind(baseExisting.kind)
-              ? deriveSummary(nextContent || nextTitle)
-              : baseExisting.summary;
+            : baseExisting.kind === "timeline_task" && nextTimeline
+              ? summarizeTimelineTasks(nextTimeline.items)
+              : isNoteLikeKind(baseExisting.kind)
+                ? deriveSummary(nextContent || nextTitle)
+                : baseExisting.summary;
 
         const updated: CanvasNode = {
           ...baseExisting,
@@ -1191,6 +1343,7 @@ export function createBrainstormTurnExecutor(
           summary: nextSummary,
           ...(nextAiMeta !== undefined ? { aiMeta: nextAiMeta } : {}),
           ...(nextTable !== undefined ? { table: nextTable } : {}),
+          ...(nextTimeline !== undefined ? { timeline: nextTimeline } : {}),
           updatedAt: nextMonotonicTimestamp(now(), baseExisting.updatedAt),
         } as CanvasNode;
 
@@ -2310,6 +2463,22 @@ export function remapBrainstormTurnUndoEntry(
     return out;
   };
 
+  const remapPinnedRecord = (
+    record: Readonly<Record<string, boolean>> | undefined,
+  ): Record<string, boolean> | undefined => {
+    if (!record) {
+      return undefined;
+    }
+    const out: Record<string, boolean> = {};
+    for (const [key, pinned] of Object.entries(record)) {
+      out[mapNodeId(key)] = pinned;
+    }
+    return out;
+  };
+
+  const remappedPrevPinned = remapPinnedRecord(entry.previousPinned);
+  const remappedAfterPinned = remapPinnedRecord(entry.afterPinned);
+
   return {
     ...entry,
     createdNodeIds,
@@ -2324,6 +2493,8 @@ export function remapBrainstormTurnUndoEntry(
     deletedEdges: entry.deletedEdges.map((e) =>
       remapEdgeIds(e, nodeIdMap, edgeIdMap, postActiveEdgeById),
     ),
+    ...(remappedPrevPinned !== undefined ? { previousPinned: remappedPrevPinned } : {}),
+    ...(remappedAfterPinned !== undefined ? { afterPinned: remappedAfterPinned } : {}),
   };
 }
 
@@ -2795,6 +2966,29 @@ export function undoBrainstormTurn(
     }
   }
 
+  const undoPinnedUpdates: Record<string, boolean> = {};
+  const redoPreviousPinned: Record<string, boolean> = {};
+  const redoAfterPinned: Record<string, boolean> = {};
+  if (entry.previousPinned) {
+    for (const [oldId, prevPinned] of Object.entries(entry.previousPinned)) {
+      if (skippedNodeSet.has(oldId)) {
+        continue;
+      }
+      const mappedId = Object.hasOwn(restoredNodeIdMap, oldId)
+        ? (restoredNodeIdMap[oldId] ?? oldId)
+        : oldId;
+      undoPinnedUpdates[mappedId] = prevPinned;
+      redoPreviousPinned[mappedId] = prevPinned;
+      if (entry.afterPinned && Object.hasOwn(entry.afterPinned, oldId)) {
+        const afterVal = entry.afterPinned[oldId];
+        if (afterVal !== undefined) {
+          redoAfterPinned[mappedId] = afterVal;
+        }
+      }
+    }
+  }
+  const hasPinnedUpdates = Object.keys(undoPinnedUpdates).length > 0;
+
   const redoEntry: BrainstormTurnUndoEntry = {
     turnId: entry.turnId,
     ...(entry.chatMessageId !== undefined ? { chatMessageId: entry.chatMessageId } : {}),
@@ -2810,6 +3004,9 @@ export function undoBrainstormTurn(
     afterEdges: redoAfterEdges,
     deletedNodes: restoredDeletedNodes,
     deletedEdges: restoredDeletedEdges,
+    ...(hasPinnedUpdates
+      ? { previousPinned: redoPreviousPinned, afterPinned: redoAfterPinned }
+      : {}),
   };
 
   return {
@@ -2822,6 +3019,7 @@ export function undoBrainstormTurn(
     restoredEdgeIdMap,
     skippedModifiedNodeIds,
     partial: skippedModifiedNodeIds.length > 0,
+    ...(hasPinnedUpdates ? { pinnedUpdates: undoPinnedUpdates } : {}),
     redoEntry,
   };
 }
@@ -3214,6 +3412,29 @@ export function redoBrainstormTurn(
     nextCreatedEdgesSnapshot[recreatedEdge.id] = cloneEdge(recreatedEdge);
   }
 
+  const redoPinnedUpdates: Record<string, boolean> = {};
+  const nextPreviousPinned: Record<string, boolean> = {};
+  const nextAfterPinned: Record<string, boolean> = {};
+  if (redoEntry.afterPinned) {
+    for (const [oldId, afterPinned] of Object.entries(redoEntry.afterPinned)) {
+      if (skippedNodeSet.has(oldId)) {
+        continue;
+      }
+      const mappedId = Object.hasOwn(redoNodeIdMap, oldId)
+        ? (redoNodeIdMap[oldId] ?? oldId)
+        : oldId;
+      redoPinnedUpdates[mappedId] = afterPinned;
+      nextAfterPinned[mappedId] = afterPinned;
+      if (redoEntry.previousPinned && Object.hasOwn(redoEntry.previousPinned, oldId)) {
+        const prevVal = redoEntry.previousPinned[oldId];
+        if (prevVal !== undefined) {
+          nextPreviousPinned[mappedId] = prevVal;
+        }
+      }
+    }
+  }
+  const hasRedoPinnedUpdates = Object.keys(redoPinnedUpdates).length > 0;
+
   const nextUndoEntry: BrainstormTurnUndoEntry = {
     turnId: redoEntry.turnId,
     ...(redoEntry.chatMessageId !== undefined ? { chatMessageId: redoEntry.chatMessageId } : {}),
@@ -3229,6 +3450,9 @@ export function redoBrainstormTurn(
     afterEdges: nextAfterEdges,
     deletedNodes: nextDeletedNodes,
     deletedEdges: nextDeletedEdges,
+    ...(hasRedoPinnedUpdates
+      ? { previousPinned: nextPreviousPinned, afterPinned: nextAfterPinned }
+      : {}),
   };
 
   return {
@@ -3241,6 +3465,7 @@ export function redoBrainstormTurn(
     redoEdgeIdMap,
     skippedModifiedNodeIds,
     partial: skippedModifiedNodeIds.length > 0,
+    ...(hasRedoPinnedUpdates ? { pinnedUpdates: redoPinnedUpdates } : {}),
     undoEntry: nextUndoEntry,
   };
 }
