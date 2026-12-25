@@ -1,1 +1,76 @@
-/* Stage 1 Lane A (macOS) isolated stylesheet slot. */
+/* Stage 1 Lane A (macOS) isolated stylesheet slot.
+ * Strictly scoped under html[data-native-platform="macos"] with zero hardcoded colors
+ * so Web, Windows, and Android layouts remain 100% unaffected.
+ */
+
+html[data-native-platform="macos"] .native-macos-drag-strip {
+  position: fixed;
+  top: 0;
+  left: var(--titlebar-inset-left, 80px);
+  right: 0;
+  height: var(--titlebar-h, 44px);
+  z-index: 20;
+  background: transparent;
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-app-region: drag;
+  transition: left 160ms ease-out;
+}
+
+/* Top-left HUD (sidebar toggle, SearchBar, breadcrumb) avoids traffic lights and aligns vertically (y=26) */
+html[data-native-platform="macos"] .hud--top-left {
+  left: var(--titlebar-inset-left, 80px);
+  top: 11px;
+  min-height: var(--bar-h, 30px);
+  transition: left 160ms ease-out;
+}
+
+/* Top-right sync indicator centers inside the 44px band and stays above the drag strip */
+html[data-native-platform="macos"] .hud--sync {
+  top: 12px;
+  z-index: 25;
+}
+
+html[data-native-platform="macos"] .hud--offscreen-pill {
+  top: 11px;
+}
+
+html[data-native-platform="macos"] .hud--banner {
+  top: var(--panel-top-mac, 52px);
+  z-index: 26;
+}
+
+/* Left & right sidebars clear the 44px titlebar band + 8px breathing gap (52px) */
+html[data-native-platform="macos"] .left-sidebar {
+  top: var(--panel-top-mac, 52px);
+}
+
+html[data-native-platform="macos"] .unified-panel:not(.is-mobile-sheet) {
+  top: var(--panel-top-mac, 52px);
+}
+
+/* Modals, settings, and native connect screens keep top clearance below traffic lights */
+html[data-native-platform="macos"] .settings-scrim,
+html[data-native-platform="macos"] .native-modal-scrim,
+html[data-native-platform="macos"] .native-connect {
+  padding-top: max(var(--panel-top-mac, 52px), 16px);
+}
+
+html[data-native-platform="macos"] .settings-modal {
+  max-height: calc(100vh - var(--panel-top-mac, 52px) - 24px);
+}
+
+/* Respect reduced motion for fullscreen inset transitions */
+html[data-native-platform="macos"] .reduced-motion .native-macos-drag-strip,
+html[data-native-platform="macos"] .reduced-motion .hud--top-left,
+html[data-native-platform="macos"][data-reduced-motion="true"] .native-macos-drag-strip,
+html[data-native-platform="macos"][data-reduced-motion="true"] .hud--top-left {
+  transition: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html[data-native-platform="macos"] .native-macos-drag-strip,
+  html[data-native-platform="macos"] .hud--top-left {
+    transition: none;
+  }
+}

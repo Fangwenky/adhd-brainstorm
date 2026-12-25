@@ -1,0 +1,86 @@
+name: Build macOS DMG
+
+on:
+  pull_request:
+    paths:
+      - "apps/native/**"
+      - "apps/web/src/platform/macos/**"
+      - ".github/workflows/build-macos.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  build-macos-dmg:
+    name: Build & Verify macOS DMG
+    runs-on: macos-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Setup Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: apps/native/src-tauri
+
+      - name: Build web frontend
+        run: pnpm --filter @adhd-brainstorm/web build
+
+      - name: Check macOS Rust formatting & unit tests
+        run: |
+          rustfmt --check apps/native/src-tauri/src/platform/macos.rs
+          cargo test --manifest-path apps/native/src-tauri/Cargo.toml
+
+      - name: Build macOS DMG bundle (Ad-hoc signed)
+        env:
+          APPLE_SIGNING_IDENTITY: "-"
+        run: pnpm --dir apps/native tauri build --config src-tauri/tauri.macos.conf.json --bundles dmg
+
+      - name: Verify DMG artifact exists and is non-empty
+        run: |
+          set -euo pipefail
+          DMG_FILES=(apps/native/src-tauri/target/release/bundle/dmg/*.dmg)
+          if [ ! -e "${DMG_FILES[0]}" ]; then
+            echo "ERROR: No .dmg artifact found under apps/native/src-tauri/target/release/bundle/dmg/"
+            exit 1
+          fi
+          for dmg in "${DMG_FILES[@]}"; do
+            size_bytes=$(stat -f%z "$dmg")
+            echo "Verified DMG: $dmg (${size_bytes} bytes)"
+            ls -lh "$dmg"
+            if [ "$size_bytes" -le 0 ]; then
+              echo "ERROR: DMG artifact is empty: $dmg"
+              exit 1
+            fi
+          done
+
+      - name: Upload macOS DMG artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: adhd-brainstorm-macos-dmg
+          path: apps/native/src-tauri/target/release/bundle/dmg/*.dmg
+          retention-days: 14
+          if-no-files-found: error
