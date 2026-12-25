@@ -261,8 +261,14 @@ mod tests {
 
     #[test]
     fn quit_menu_event_routes_to_safe_close_sync_guard() {
-        assert_eq!(classify_menu_event(MENU_ACTION_QUIT), MenuDispatchTarget::QuitApp);
-        assert_eq!(classify_menu_event("unknown-action"), MenuDispatchTarget::Ignore);
+        assert_eq!(
+            classify_menu_event(MENU_ACTION_QUIT),
+            MenuDispatchTarget::QuitApp
+        );
+        assert_eq!(
+            classify_menu_event("unknown-action"),
+            MenuDispatchTarget::Ignore
+        );
     }
 
     #[test]
