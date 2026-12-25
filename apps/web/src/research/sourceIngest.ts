@@ -6,10 +6,23 @@ import {
 
 export const LONG_TEXT_ATTACHMENT_THRESHOLD_CHARS = 1_500;
 export const MAX_EXTRACTED_URLS = 8;
+export const MAX_INGEST_FILE_BYTES = 2 * 1024 * 1024; // 2 MiB pre-read gate
 export const MAX_INGEST_FILE_CHARS = 100_000;
 export const DEFAULT_MAX_PROMPT_SOURCE_CHARS = 24_000;
+export const MAX_ATTACHMENT_TITLE_CHARS = 128;
+
+const BINARY_PROBE_BYTES = 8_192;
+const MAX_STRING_SCAN_WINDOW_CHARS = 256 * 1024;
 
 export const ALLOWED_INGEST_FILE_EXTENSIONS = [".md", ".markdown", ".txt"] as const;
+
+const ALLOWED_INGEST_BLOB_MIMES: ReadonlySet<string> = new Set([
+  "",
+  "text/plain",
+  "text/markdown",
+  "text/x-markdown",
+  "application/octet-stream",
+]);
 
 export type IngestedSourceKind = "url" | "long_text" | "file";
 
@@ -43,6 +56,12 @@ export interface IngestFileInput {
   readonly text: string;
 }
 
+export interface IngestBlobOptions {
+  readonly name?: string;
+  readonly maxBytes?: number;
+  readonly maxChars?: number;
+}
+
 export type IngestFileResult =
   | { readonly ok: true; readonly attachment: AttachedSourceItem }
   | { readonly ok: false; readonly error: string };
@@ -51,8 +70,10 @@ export interface FormatAttachedSourcesOptions {
   readonly maxCharsPerSource?: number;
 }
 
-const URL_CANDIDATE_REGEX = /\bhttps?:\/\/[^\s<>"{}|\\^`\u3000-\u303F\uFF00-\uFFEF]+/gi;
-const TRAILING_PUNCTUATION_REGEX = /[.,;:!?'"，。；：！？、】）》」』]+$/;
+// Stop URL matching on whitespace, ASCII delimiters, CJK punctuation, and curly quotes / ellipsis.
+const URL_CANDIDATE_REGEX =
+  /\bhttps?:\/\/[^\s<>"{}|\\^`\u2018-\u201F\u2026\u3000-\u303F\uFF00-\uFFEF]+/gi;
+const TRAILING_PUNCTUATION_REGEX = /[.,;:!?'"\u2018-\u201F\u2026，。；：！？、】）》」』]+$/;
 
 function clampUtf16Safe(value: string, maxChars: number): string {
   if (value.length <= maxChars) {
@@ -67,6 +88,18 @@ function clampUtf16Safe(value: string, maxChars: number): string {
     end -= 1;
   }
   return value.slice(0, end);
+}
+
+function normalizePositiveInt(
+  raw: number | undefined,
+  fallback: number,
+  min: number,
+  max: number,
+): number {
+  if (typeof raw !== "number" || !Number.isFinite(raw)) {
+    return fallback;
+  }
+  return Math.min(max, Math.max(min, Math.floor(raw)));
 }
 
 function stableShortHash(input: string): string {
@@ -105,6 +138,94 @@ function stripTrailingPunctuationPreservingBalancedParens(raw: string): string {
     break;
   }
   return candidate;
+}
+
+function hasBinaryMagicHeader(bytes: Uint8Array): boolean {
+  if (bytes.byteLength >= 4) {
+    // PNG: 89 50 4E 47
+    if (bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47) {
+      return true;
+    }
+    // PDF: %PDF
+    if (bytes[0] === 0x25 && bytes[1] === 0x50 && bytes[2] === 0x44 && bytes[3] === 0x46) {
+      return true;
+    }
+    // ZIP/DOCX/JAR: PK\x03\x04
+    if (bytes[0] === 0x50 && bytes[1] === 0x4b && bytes[2] === 0x03 && bytes[3] === 0x04) {
+      return true;
+    }
+    // ELF: \x7FELF
+    if (bytes[0] === 0x7f && bytes[1] === 0x45 && bytes[2] === 0x4c && bytes[3] === 0x46) {
+      return true;
+    }
+    // GIF8
+    if (bytes[0] === 0x47 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x38) {
+      return true;
+    }
+  }
+  if (bytes.byteLength >= 3) {
+    // JPEG: FF D8 FF
+    if (bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function looksLikeBinaryBytes(sample: Uint8Array): boolean {
+  if (sample.byteLength === 0) {
+    return false;
+  }
+  if (hasBinaryMagicHeader(sample)) {
+    return true;
+  }
+  const inspectLen = Math.min(sample.byteLength, BINARY_PROBE_BYTES);
+  let nulCount = 0;
+  let controlCount = 0;
+  for (let i = 0; i < inspectLen; i += 1) {
+    const b = sample[i] ?? 0;
+    if (b === 0) {
+      nulCount += 1;
+      controlCount += 1;
+    } else if (b < 0x09 || (b > 0x0d && b < 0x20) || b === 0x7f) {
+      controlCount += 1;
+    }
+  }
+  if (nulCount >= 2) {
+    return true;
+  }
+  if (inspectLen >= 32 && controlCount / inspectLen > 0.1) {
+    return true;
+  }
+  return false;
+}
+
+function looksLikeBinaryString(text: string): boolean {
+  const inspectLen = Math.min(text.length, BINARY_PROBE_BYTES);
+  if (inspectLen === 0) {
+    return false;
+  }
+  if (text.startsWith("%PDF-") || text.startsWith("\x7fELF") || text.startsWith("PK\x03\x04")) {
+    return true;
+  }
+  let nulCount = 0;
+  let controlCount = 0;
+  for (let i = 0; i < inspectLen; i += 1) {
+    const code = text.charCodeAt(i);
+    if (code === 0) {
+      nulCount += 1;
+      controlCount += 1;
+    } else if (code < 0x09 || (code > 0x0d && code < 0x20) || code === 0x7f) {
+      controlCount += 1;
+    }
+  }
+  if (nulCount >= 2) {
+    return true;
+  }
+  if (inspectLen >= 32 && controlCount / inspectLen > 0.1) {
+    return true;
+  }
+  return false;
 }
 
 function sanitizeControlCharsKeepingWhitespace(raw: string): string {
@@ -163,16 +284,27 @@ export function extractUrlsFromText(
   text: string,
   maxUrls: number = MAX_EXTRACTED_URLS,
 ): readonly ExtractedUrlCapsule[] {
-  if (typeof text !== "string" || text.trim().length === 0 || maxUrls <= 0) {
+  if (typeof text !== "string" || text.trim().length === 0) {
+    return [];
+  }
+  const safeMaxUrls =
+    typeof maxUrls === "number" && Number.isFinite(maxUrls)
+      ? Math.min(32, Math.max(0, Math.floor(maxUrls)))
+      : MAX_EXTRACTED_URLS;
+  if (safeMaxUrls <= 0) {
     return [];
   }
 
+  // Bound scan window before running global regex so multi-megabyte pastes stay fast.
+  const scanSlice =
+    text.length > MAX_STRING_SCAN_WINDOW_CHARS ? text.slice(0, MAX_STRING_SCAN_WINDOW_CHARS) : text;
+
   const seenUrls = new Set<string>();
   const capsules: ExtractedUrlCapsule[] = [];
-  const matches = text.match(URL_CANDIDATE_REGEX) ?? [];
+  const matches = scanSlice.match(URL_CANDIDATE_REGEX) ?? [];
 
   for (const rawMatch of matches) {
-    if (capsules.length >= maxUrls) {
+    if (capsules.length >= safeMaxUrls) {
       break;
     }
     const candidate = stripTrailingPunctuationPreservingBalancedParens(rawMatch);
@@ -209,18 +341,34 @@ export function buildLongTextAttachment(
   if (typeof text !== "string") {
     return null;
   }
-  const threshold = options.thresholdChars ?? LONG_TEXT_ATTACHMENT_THRESHOLD_CHARS;
-  const maxChars = options.maxChars ?? MAX_INGEST_FILE_CHARS;
-  const cleaned = sanitizeControlCharsKeepingWhitespace(text);
+  const threshold = normalizePositiveInt(
+    options.thresholdChars,
+    LONG_TEXT_ATTACHMENT_THRESHOLD_CHARS,
+    1,
+    MAX_INGEST_FILE_CHARS,
+  );
+  const maxChars = normalizePositiveInt(
+    options.maxChars,
+    MAX_INGEST_FILE_CHARS,
+    256,
+    MAX_INGEST_FILE_CHARS,
+  );
 
-  if (cleaned.length <= threshold) {
+  // Bounded window slice BEFORE running global regex sanitization.
+  const scanWindowCap = Math.max(maxChars * 2, MAX_STRING_SCAN_WINDOW_CHARS);
+  const wasPreSliced = text.length > scanWindowCap;
+  const rawWindow = wasPreSliced ? text.slice(0, scanWindowCap) : text;
+  const cleaned = sanitizeControlCharsKeepingWhitespace(rawWindow);
+  const originalCharCount = wasPreSliced ? text.trim().length : cleaned.length;
+
+  if (originalCharCount <= threshold) {
     return null;
   }
 
-  const originalCharCount = cleaned.length;
-  const truncated = originalCharCount > maxChars;
-  const content = truncated ? clampUtf16Safe(cleaned, maxChars) : cleaned;
-  const title = options.title?.trim() || deriveTitleFromText(content, "粘贴的长文资料");
+  const truncated = wasPreSliced || cleaned.length > maxChars;
+  const content = cleaned.length > maxChars ? clampUtf16Safe(cleaned, maxChars) : cleaned;
+  const rawTitle = options.title?.trim() || deriveTitleFromText(content, "粘贴的长文资料");
+  const title = clampUtf16Safe(rawTitle, MAX_ATTACHMENT_TITLE_CHARS);
 
   return {
     id: `text-${stableShortHash(`${title}:${originalCharCount}:${content.slice(0, 64)}`)}`,
@@ -234,8 +382,8 @@ export function buildLongTextAttachment(
 }
 
 /**
- * Validates, normalizes, and size-caps a dragged/selected `.md` / `.markdown` / `.txt` file
- * to prevent memory spikes while preserving clean Markdown structure.
+ * Validates, normalizes, and size-caps a `.md` / `.markdown` / `.txt` text payload,
+ * rejecting binary payloads disguised with text extensions and slicing huge inputs before regexes.
  */
 export function ingestMarkdownOrTextFile(
   file: IngestFileInput,
@@ -261,21 +409,37 @@ export function ingestMarkdownOrTextFile(
     return { ok: false, error: "文件内容必须是文本字符串" };
   }
 
-  const maxChars = Math.max(256, Math.floor(options.maxChars ?? MAX_INGEST_FILE_CHARS));
-  const cleaned = sanitizeControlCharsKeepingWhitespace(file.text);
+  if (looksLikeBinaryString(file.text)) {
+    return {
+      ok: false,
+      error: `文件 "${baseName}" 包含二进制内容，不支持作为纯文本资料导入`,
+    };
+  }
+
+  const maxChars = normalizePositiveInt(
+    options.maxChars,
+    MAX_INGEST_FILE_CHARS,
+    256,
+    MAX_INGEST_FILE_CHARS,
+  );
+  const scanWindowCap = Math.max(maxChars * 2, MAX_STRING_SCAN_WINDOW_CHARS);
+  const wasPreSliced = file.text.length > scanWindowCap;
+  const rawWindow = wasPreSliced ? file.text.slice(0, scanWindowCap) : file.text;
+
+  const cleaned = sanitizeControlCharsKeepingWhitespace(rawWindow);
   if (cleaned.length === 0) {
     return { ok: false, error: `文件 "${baseName}" 内容为空` };
   }
 
-  const originalCharCount = cleaned.length;
-  const truncated = originalCharCount > maxChars;
-  const content = truncated ? clampUtf16Safe(cleaned, maxChars) : cleaned;
+  const originalCharCount = wasPreSliced ? file.text.trim().length : cleaned.length;
+  const truncated = wasPreSliced || cleaned.length > maxChars;
+  const content = cleaned.length > maxChars ? clampUtf16Safe(cleaned, maxChars) : cleaned;
 
   const headingMatch = lowerName.endsWith(".txt") ? null : content.match(/^#\s+(.+)$/m);
   const nameWithoutExt = baseName.replace(/\.(?:md|markdown|txt)$/i, "") || baseName;
   const title = headingMatch?.[1]?.trim()
-    ? clampUtf16Safe(headingMatch[1].trim(), 64)
-    : clampUtf16Safe(nameWithoutExt, 64);
+    ? clampUtf16Safe(headingMatch[1].trim(), MAX_ATTACHMENT_TITLE_CHARS)
+    : clampUtf16Safe(nameWithoutExt, MAX_ATTACHMENT_TITLE_CHARS);
 
   return {
     ok: true,
@@ -292,6 +456,67 @@ export function ingestMarkdownOrTextFile(
 }
 
 /**
+ * Pre-read `Blob`/`File` ingestion gate: checks filename extension, `file.size <= 2 MiB`,
+ * MIME type allowlist, and first-8 KiB binary/NUL density BEFORE decoding the entire file
+ * into memory, preventing OOM from giant or disguised binary uploads.
+ */
+export async function ingestMarkdownOrTextBlob(
+  file: Blob & { readonly name?: string },
+  options: IngestBlobOptions = {},
+): Promise<IngestFileResult> {
+  const rawName = (options.name ?? file.name ?? "").trim();
+  if (rawName.length === 0) {
+    return { ok: false, error: "文件名不能为空" };
+  }
+  const baseName = rawName.split(/[\\/]/).pop()?.trim() ?? rawName;
+  const lowerName = baseName.toLowerCase();
+  const hasAllowedExtension = ALLOWED_INGEST_FILE_EXTENSIONS.some((ext) => lowerName.endsWith(ext));
+  if (!hasAllowedExtension) {
+    return {
+      ok: false,
+      error: `不支持的文件类型 "${baseName}"，仅支持 .md、.markdown 或 .txt 文本资料`,
+    };
+  }
+
+  const maxBytes = normalizePositiveInt(
+    options.maxBytes,
+    MAX_INGEST_FILE_BYTES,
+    1_024,
+    MAX_INGEST_FILE_BYTES,
+  );
+  if (typeof file.size === "number" && Number.isFinite(file.size) && file.size > maxBytes) {
+    return {
+      ok: false,
+      error: `文件 "${baseName}" 体积超过上限（最大 ${Math.round(maxBytes / (1024 * 1024))} MiB）`,
+    };
+  }
+
+  const rawMime =
+    typeof file.type === "string" ? (file.type.split(";")[0]?.trim().toLowerCase() ?? "") : "";
+  if (rawMime.length > 0 && !ALLOWED_INGEST_BLOB_MIMES.has(rawMime)) {
+    return {
+      ok: false,
+      error: `不支持的文件 MIME 类型 "${rawMime}"，仅支持纯文本或 Markdown 文件`,
+    };
+  }
+
+  const probeBuf = await file.slice(0, BINARY_PROBE_BYTES).arrayBuffer();
+  const probeBytes = new Uint8Array(probeBuf);
+  if (looksLikeBinaryBytes(probeBytes)) {
+    return {
+      ok: false,
+      error: `文件 "${baseName}" 检测到二进制特征，已拒绝导入`,
+    };
+  }
+
+  const text = await file.text();
+  return ingestMarkdownOrTextFile(
+    { name: baseName, text },
+    options.maxChars !== undefined ? { maxChars: options.maxChars } : {},
+  );
+}
+
+/**
  * Safely wraps attached sources inside `<attached_source>` tags with full attribute escaping
  * and `escapePromptControlTags` protection against Prompt Injection.
  */
@@ -302,14 +527,18 @@ export function formatAttachedSourcesForPrompt(
   if (attachments.length === 0) {
     return "";
   }
-  const maxCharsPerSource = Math.max(
+  const maxCharsPerSource = normalizePositiveInt(
+    options.maxCharsPerSource,
+    DEFAULT_MAX_PROMPT_SOURCE_CHARS,
     256,
-    Math.floor(options.maxCharsPerSource ?? DEFAULT_MAX_PROMPT_SOURCE_CHARS),
+    MAX_INGEST_FILE_CHARS,
   );
 
   const blocks: string[] = [];
   for (const item of attachments) {
-    const safeTitle = escapePromptAttributeValue(item.title || "Attached Source");
+    const safeTitle = escapePromptAttributeValue(
+      clampUtf16Safe(item.title || "Attached Source", MAX_ATTACHMENT_TITLE_CHARS),
+    );
     const safeUrlAttr = item.url ? ` url="${escapePromptAttributeValue(item.url)}"` : "";
     const kindAttr =
       "kind" in item && typeof item.kind === "string"

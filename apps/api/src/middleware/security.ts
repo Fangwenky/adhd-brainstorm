@@ -108,7 +108,10 @@ function normalizeRequestOrigin(rawOrigin: string): string | null {
 
 function isSensitiveApiPath(path: string): boolean {
   return (
-    path.startsWith("/api/auth") || path.startsWith("/api/sync") || path.startsWith("/api/proxy")
+    path.startsWith("/api/auth") ||
+    path.startsWith("/api/sync") ||
+    path.startsWith("/api/proxy") ||
+    path.startsWith("/api/research")
   );
 }
 
@@ -162,7 +165,7 @@ export function securityAndCorsMiddleware(): MiddlewareHandler<AppEnv> {
           "Access-Control-Allow-Origin": normalizedOrigin,
           "Access-Control-Allow-Credentials": "true",
           "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
-          "Access-Control-Allow-Headers": "Content-Type, Authorization",
+          "Access-Control-Allow-Headers": "Content-Type, Authorization, X-Search-Api-Key",
           "Access-Control-Max-Age": "86400",
           Vary: "Origin",
         });

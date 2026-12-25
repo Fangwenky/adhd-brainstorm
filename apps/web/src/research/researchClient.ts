@@ -51,7 +51,7 @@ export interface ResearchClientContext {
   readonly now?: () => number;
   /** Optional cancellation signal. */
   readonly signal?: AbortSignal;
-  /** Request timeout in ms (defaults to 15_000). */
+  /** Request timeout in ms (defaults to 15_000, clamped to 1..120_000). */
   readonly timeoutMs?: number;
 }
 
@@ -91,7 +91,14 @@ export const RESEARCH_CLIENT_MAX_RESULTS_CAP = 8;
 export const RESEARCH_CLIENT_DEFAULT_FETCH_MAX_CHARS = 8_000;
 export const RESEARCH_CLIENT_MAX_FETCH_CHARS = 16_000;
 export const RESEARCH_CLIENT_DEFAULT_TIMEOUT_MS = 15_000;
+export const RESEARCH_CLIENT_MAX_TIMEOUT_MS = 120_000;
 export const RESEARCH_CLIENT_MAX_FETCH_BYTES = 512 * 1024;
+export const RESEARCH_CLIENT_MAX_ERROR_BYTES = 4_096;
+export const RESEARCH_CLIENT_MAX_REDIRECT_HOPS = 3;
+export const RESEARCH_CLIENT_MAX_TITLE_CHARS = 200;
+
+const ALLOWED_RECENCY_SET: ReadonlySet<string> = new Set(["day", "week", "month", "year", "any"]);
+const FOLLOWABLE_REDIRECT_STATUSES: ReadonlySet<number> = new Set([301, 302, 303, 307, 308]);
 
 const BROWSER_CORS_FRIENDLY_PROVIDERS: ReadonlySet<ConcreteSearchProviderId> = new Set([
   "tavily",
@@ -107,12 +114,12 @@ const AUTO_PROVIDER_PRIORITY_FULL: readonly ConcreteSearchProviderId[] = [
   "jina",
 ];
 
+// Offline Web direct mode only auto-selects browser CORS-friendly providers; if only Exa/Brave
+// keys exist, "auto" gracefully falls back to provider-native or keyless Jina instead of erroring.
 const AUTO_PROVIDER_PRIORITY_WEB_DIRECT: readonly ConcreteSearchProviderId[] = [
   "tavily",
   "serper",
   "jina",
-  "exa",
-  "brave",
 ];
 
 const CONCRETE_PROVIDER_ENDPOINTS: Readonly<Record<ConcreteSearchProviderId, string>> = {
@@ -158,23 +165,66 @@ function clampUtf16Safe(value: string, maxChars: number): string {
   return value.slice(0, end);
 }
 
+function normalizeTimeoutMs(raw?: number): number {
+  if (typeof raw !== "number" || !Number.isFinite(raw)) {
+    return RESEARCH_CLIENT_DEFAULT_TIMEOUT_MS;
+  }
+  return Math.min(RESEARCH_CLIENT_MAX_TIMEOUT_MS, Math.max(1, Math.floor(raw)));
+}
+
+function normalizeMaxResults(raw?: number): number {
+  if (typeof raw !== "number" || !Number.isFinite(raw)) {
+    return RESEARCH_CLIENT_DEFAULT_MAX_RESULTS;
+  }
+  return Math.min(RESEARCH_CLIENT_MAX_RESULTS_CAP, Math.max(1, Math.floor(raw)));
+}
+
+function normalizeFetchMaxChars(raw?: number): number {
+  if (typeof raw !== "number" || !Number.isFinite(raw)) {
+    return RESEARCH_CLIENT_DEFAULT_FETCH_MAX_CHARS;
+  }
+  return Math.min(RESEARCH_CLIENT_MAX_FETCH_CHARS, Math.max(256, Math.floor(raw)));
+}
+
+function normalizeRecency(raw?: unknown): ResearchRecency {
+  if (typeof raw === "string" && ALLOWED_RECENCY_SET.has(raw)) {
+    return raw as ResearchRecency;
+  }
+  return "any";
+}
+
 function redactSecrets(message: string, secrets: readonly (string | null | undefined)[]): string {
-  let cleaned = message;
+  const variants = new Set<string>();
   for (const secret of secrets) {
-    if (!secret) {
+    if (!secret || secret.length === 0) {
       continue;
     }
     const trimmed = secret.trim();
     if (trimmed.length === 0) {
       continue;
     }
-    cleaned = cleaned.split(trimmed).join("[REDACTED]");
-    const encoded = encodeURIComponent(trimmed);
-    if (encoded !== trimmed) {
-      cleaned = cleaned.split(encoded).join("[REDACTED]");
-    }
+    variants.add(secret);
+    variants.add(trimmed);
+    variants.add(encodeURIComponent(secret));
+    variants.add(encodeURIComponent(trimmed));
+  }
+  const ordered = Array.from(variants).sort((a, b) => b.length - a.length);
+  let cleaned = message;
+  for (const token of ordered) {
+    cleaned = cleaned.split(token).join("[REDACTED]");
   }
   return cleaned;
+}
+
+async function cancelBodySafely(body: ReadableStream<Uint8Array> | null): Promise<void> {
+  if (!body) {
+    return;
+  }
+  try {
+    await body.cancel();
+  } catch {
+    // Ignore cancellation errors on early-exit streams.
+  }
 }
 
 function extractSiteName(rawUrl: string): string {
@@ -202,19 +252,20 @@ function isAbortOrTimeoutError(err: unknown, signal?: AbortSignal): "aborted" | 
     return "aborted";
   }
   if (err instanceof DOMException) {
-    if (err.name === "TimeoutError") return "timeout";
     if (err.name === "AbortError") return "aborted";
+    if (err.name === "TimeoutError") return "timeout";
   }
   if (err instanceof Error) {
-    if (err.name === "TimeoutError") return "timeout";
     if (err.name === "AbortError") return "aborted";
+    if (err.name === "TimeoutError") return "timeout";
   }
   return null;
 }
 
-function createRequestSignal(parentSignal: AbortSignal | undefined, timeoutMs: number) {
+function createRequestSignal(parentSignal: AbortSignal | undefined, rawTimeoutMs?: number) {
+  const safeTimeoutMs = normalizeTimeoutMs(rawTimeoutMs);
   let timedOut = false;
-  const timeoutSignal = AbortSignal.timeout(timeoutMs);
+  const timeoutSignal = AbortSignal.timeout(safeTimeoutMs);
   const onTimeout = () => {
     timedOut = true;
   };
@@ -328,7 +379,7 @@ export function resolveEffectiveSearchProvider(
     };
   }
 
-  // "auto" mode: prefer configured BYOK keys first (favoring CORS-friendly keys in web_direct).
+  // "auto" mode: prefer configured BYOK keys first (strictly CORS-friendly in web_direct).
   const priority =
     transport === "web_direct" ? AUTO_PROVIDER_PRIORITY_WEB_DIRECT : AUTO_PROVIDER_PRIORITY_FULL;
   for (const candidate of priority) {
@@ -342,7 +393,7 @@ export function resolveEffectiveSearchProvider(
     }
   }
 
-  // No BYOK search key configured: prefer model-native web search when supported.
+  // No compatible BYOK search key configured: prefer model-native web search when supported.
   if (context.supportsProviderNativeWebSearch === true) {
     return {
       provider: "provider_native",
@@ -450,7 +501,7 @@ function normalizeSearchItems(
         : undefined;
 
     out.push({
-      title: clampUtf16Safe(title, 200),
+      title: clampUtf16Safe(title, RESEARCH_CLIENT_MAX_TITLE_CHARS),
       url: urlCheck.url,
       siteName: clampUtf16Safe(siteName, 64),
       snippet: clampUtf16Safe(snippet, 500),
@@ -752,11 +803,8 @@ export async function executeWebSearch(
 ): Promise<ResearchSearchResponse> {
   const now = context.now ?? (() => Date.now());
   const query = typeof args.query === "string" ? args.query.trim() : "";
-  const maxResults = Math.min(
-    RESEARCH_CLIENT_MAX_RESULTS_CAP,
-    Math.max(1, Math.floor(args.maxResults ?? RESEARCH_CLIENT_DEFAULT_MAX_RESULTS)),
-  );
-  const recency: ResearchRecency = args.recency ?? "any";
+  const maxResults = normalizeMaxResults(args.maxResults);
+  const recency = normalizeRecency(args.recency);
   const transport = resolveResearchTransportTier(context);
   const strategy = resolveEffectiveSearchProvider(context, transport);
 
@@ -846,10 +894,7 @@ export async function executeWebSearch(
     };
   }
 
-  const timeoutHandle = createRequestSignal(
-    context.signal,
-    context.timeoutMs ?? RESEARCH_CLIENT_DEFAULT_TIMEOUT_MS,
-  );
+  const timeoutHandle = createRequestSignal(context.signal, context.timeoutMs);
 
   try {
     // Tier 2: Authenticated Web -> Cloudflare Worker /api/research/search
@@ -865,10 +910,28 @@ export async function executeWebSearch(
           recency,
         }),
         credentials: resolveWorkerCredentials(endpointUrl, context),
+        redirect: "manual",
         signal: timeoutHandle.signal,
       });
 
-      const rawBody = await response.text();
+      if (response.type === "opaqueredirect" || (response.status >= 300 && response.status < 400)) {
+        await cancelBodySafely(response.body);
+        return {
+          ok: false,
+          provider: concreteProvider,
+          transport,
+          query,
+          results: [],
+          fetchedAt: now(),
+          code: "SSRF_BLOCKED",
+          error: "Worker 搜索接口重定向已被拦截以保护密钥",
+        };
+      }
+
+      const { text: rawBody } = await readResponseWithByteCap(
+        response,
+        response.ok ? RESEARCH_CLIENT_MAX_FETCH_BYTES : RESEARCH_CLIENT_MAX_ERROR_BYTES,
+      );
       let parsed: unknown = null;
       try {
         parsed = rawBody.length > 0 ? JSON.parse(rawBody) : null;
@@ -877,10 +940,11 @@ export async function executeWebSearch(
       }
 
       if (!response.ok) {
-        const errMsg =
+        const rawErr =
           isPlainRecord(parsed) && typeof parsed.error === "string"
-            ? redactSecrets(parsed.error, [apiKey, context.authToken])
-            : `HTTP ${response.status}`;
+            ? parsed.error
+            : rawBody || `HTTP ${response.status}`;
+        const redactedErr = clampUtf16Safe(redactSecrets(rawErr, [apiKey, context.authToken]), 240);
         const code: ResearchErrorCode =
           response.status === 401
             ? "AUTH_REQUIRED"
@@ -897,7 +961,7 @@ export async function executeWebSearch(
           results: [],
           fetchedAt: now(),
           code,
-          error: errMsg,
+          error: redactedErr,
         };
       }
 
@@ -941,11 +1005,32 @@ export async function executeWebSearch(
 
     const response = await fetchImpl(urlCheck.url, {
       ...directReq.init,
+      redirect: "manual",
       signal: timeoutHandle.signal,
     });
 
+    // Block all 3xx / opaqueredirect on direct search so X-API-KEY / X-Subscription-Token / Bearer can never leak.
+    if (response.type === "opaqueredirect" || (response.status >= 300 && response.status < 400)) {
+      await cancelBodySafely(response.body);
+      return {
+        ok: false,
+        provider: concreteProvider,
+        transport,
+        query,
+        results: [],
+        fetchedAt: now(),
+        code: "SSRF_BLOCKED",
+        error: "搜索上游重定向已被安全策略拦截以防止密钥泄露",
+      };
+    }
+
     if (!response.ok) {
-      const errText = redactSecrets((await response.text()).slice(0, 240), [apiKey]);
+      const { text: rawErrText } = await readResponseWithByteCap(
+        response,
+        RESEARCH_CLIENT_MAX_ERROR_BYTES,
+      );
+      // Redact full bounded buffer FIRST, then truncate so keys straddling 240 chars never leak.
+      const safeErrText = clampUtf16Safe(redactSecrets(rawErrText, [apiKey]), 240);
       return {
         ok: false,
         provider: concreteProvider,
@@ -960,13 +1045,32 @@ export async function executeWebSearch(
               ? "RATE_LIMITED"
               : "UPSTREAM_ERROR",
         error:
-          errText.length > 0
-            ? `${concreteProvider} HTTP ${response.status}: ${errText}`
+          safeErrText.length > 0
+            ? `${concreteProvider} HTTP ${response.status}: ${safeErrText}`
             : `${concreteProvider} HTTP ${response.status}`,
       };
     }
 
-    const payload: unknown = await response.json();
+    const { text: rawJsonText } = await readResponseWithByteCap(
+      response,
+      RESEARCH_CLIENT_MAX_FETCH_BYTES,
+    );
+    let payload: unknown;
+    try {
+      payload = JSON.parse(rawJsonText);
+    } catch {
+      return {
+        ok: false,
+        provider: concreteProvider,
+        transport,
+        query,
+        results: [],
+        fetchedAt: now(),
+        code: "UPSTREAM_ERROR",
+        error: `${concreteProvider} 返回了无效的 JSON 响应`,
+      };
+    }
+
     const results = parseDirectProviderResults(concreteProvider, payload, maxResults);
     return {
       ok: true,
@@ -977,6 +1081,19 @@ export async function executeWebSearch(
       fetchedAt: now(),
     };
   } catch (err) {
+    // Check caller abort FIRST before timeout signal.
+    if (context.signal?.aborted) {
+      return {
+        ok: false,
+        provider: concreteProvider,
+        transport,
+        query,
+        results: [],
+        fetchedAt: now(),
+        code: "ABORTED",
+        error: "搜索请求已取消",
+      };
+    }
     const abortKind = isAbortOrTimeoutError(err, context.signal);
     if (abortKind === "aborted") {
       return {
@@ -1027,7 +1144,7 @@ export async function executeWebSearch(
       results: [],
       fetchedAt: now(),
       code: "NETWORK_ERROR",
-      error: rawMsg || "搜索网络请求失败",
+      error: clampUtf16Safe(rawMsg, 240) || "搜索网络请求失败",
     };
   } finally {
     timeoutHandle.cleanup();
@@ -1036,7 +1153,8 @@ export async function executeWebSearch(
 
 /**
  * Fetches a public webpage and extracts clean Markdown across all 3 adaptive transport tiers:
- * - Native (`hasNativeHttp`): client SSRF precheck + direct `httpFetch` + `htmlToMarkdown`;
+ * - Native (`hasNativeHttp`): client SSRF precheck + `redirect: "manual"` hop-by-hop validation
+ *   (<= 3 hops, no https->http downgrade, no opaqueredirect) + `htmlToMarkdown`;
  * - Authenticated Web: Worker `/api/research/fetch` (6-gate SSRF proxy + edge HTML->MD);
  * - Pure Offline Web: keyless Jina Reader (`https://r.jina.ai/<url>`) with structured CORS fallback.
  */
@@ -1046,10 +1164,7 @@ export async function executeFetchUrl(
 ): Promise<ResearchFetchClientResult> {
   const now = context.now ?? (() => Date.now());
   const rawUrl = typeof args.url === "string" ? args.url.trim() : "";
-  const maxChars = Math.min(
-    RESEARCH_CLIENT_MAX_FETCH_CHARS,
-    Math.max(256, Math.floor(args.maxChars ?? RESEARCH_CLIENT_DEFAULT_FETCH_MAX_CHARS)),
-  );
+  const maxChars = normalizeFetchMaxChars(args.maxChars);
   const transport = resolveResearchTransportTier(context);
 
   if (context.provider === "off") {
@@ -1106,10 +1221,7 @@ export async function executeFetchUrl(
     };
   }
 
-  const timeoutHandle = createRequestSignal(
-    context.signal,
-    context.timeoutMs ?? RESEARCH_CLIENT_DEFAULT_TIMEOUT_MS,
-  );
+  const timeoutHandle = createRequestSignal(context.signal, context.timeoutMs);
   const jinaKey = getApiKeyForProvider("jina", context);
 
   try {
@@ -1121,10 +1233,31 @@ export async function executeFetchUrl(
         headers: buildWorkerHeaders(context),
         body: JSON.stringify({ url: validatedUrl, maxChars }),
         credentials: resolveWorkerCredentials(endpointUrl, context),
+        redirect: "manual",
         signal: timeoutHandle.signal,
       });
 
-      const rawText = await response.text();
+      if (response.type === "opaqueredirect" || (response.status >= 300 && response.status < 400)) {
+        await cancelBodySafely(response.body);
+        return {
+          ok: false,
+          url: validatedUrl,
+          finalUrl: validatedUrl,
+          title: "",
+          siteName,
+          content: "",
+          truncated: false,
+          fetchedAt: now(),
+          transport,
+          code: "SSRF_BLOCKED",
+          error: "Worker 抓取接口重定向已被拦截",
+        };
+      }
+
+      const { text: rawText } = await readResponseWithByteCap(
+        response,
+        response.ok ? RESEARCH_CLIENT_MAX_FETCH_BYTES : RESEARCH_CLIENT_MAX_ERROR_BYTES,
+      );
       let parsed: unknown = null;
       try {
         parsed = rawText.length > 0 ? JSON.parse(rawText) : null;
@@ -1133,10 +1266,11 @@ export async function executeFetchUrl(
       }
 
       if (!response.ok || !isPlainRecord(parsed) || parsed.ok !== true) {
-        const errMsg =
+        const rawErr =
           isPlainRecord(parsed) && typeof parsed.error === "string"
-            ? redactSecrets(parsed.error, [context.authToken])
-            : `HTTP ${response.status}`;
+            ? parsed.error
+            : rawText || `HTTP ${response.status}`;
+        const errMsg = clampUtf16Safe(redactSecrets(rawErr, [context.authToken]), 240);
         const code: ResearchErrorCode =
           response.status === 401
             ? "AUTH_REQUIRED"
@@ -1167,11 +1301,15 @@ export async function executeFetchUrl(
         };
       }
 
+      const resolvedTitle =
+        typeof parsed.title === "string" && parsed.title.trim().length > 0
+          ? clampUtf16Safe(parsed.title.trim(), RESEARCH_CLIENT_MAX_TITLE_CHARS)
+          : siteName;
       return {
         ok: true,
         url: typeof parsed.url === "string" ? parsed.url : validatedUrl,
         finalUrl: typeof parsed.finalUrl === "string" ? parsed.finalUrl : validatedUrl,
-        title: typeof parsed.title === "string" ? parsed.title : siteName,
+        title: resolvedTitle,
         siteName: typeof parsed.siteName === "string" ? parsed.siteName : siteName,
         content: typeof parsed.content === "string" ? parsed.content : "",
         truncated: parsed.truncated === true,
@@ -1180,24 +1318,184 @@ export async function executeFetchUrl(
       };
     }
 
-    // Tier 1: Native shell direct fetch + client-side htmlToMarkdown
+    // Tier 1: Native shell direct fetch with symmetric `redirect: "manual"` SSRF hop loop
     if (transport === "native") {
-      const response = await fetchImpl(validatedUrl, {
-        method: "GET",
-        headers: {
-          Accept:
-            "text/html, text/markdown, text/plain, application/xhtml+xml, application/json, application/xml;q=0.9",
-        },
-        signal: timeoutHandle.signal,
-      });
+      let currentUrl = new URL(validatedUrl);
+      let hops = 0;
+      let response: Response | null = null;
 
-      const finalUrl = response.url && response.url.length > 0 ? response.url : validatedUrl;
-      const finalCheck = validatePublicResearchUrl(finalUrl);
+      while (true) {
+        const hopResponse = await fetchImpl(currentUrl.toString(), {
+          method: "GET",
+          headers: {
+            Accept:
+              "text/html, text/markdown, text/plain, application/xhtml+xml, application/json, application/xml;q=0.9",
+          },
+          redirect: "manual",
+          signal: timeoutHandle.signal,
+        });
+
+        if (hopResponse.type === "opaqueredirect") {
+          await cancelBodySafely(hopResponse.body);
+          return {
+            ok: false,
+            url: validatedUrl,
+            finalUrl: currentUrl.toString(),
+            title: "",
+            siteName,
+            content: "",
+            truncated: false,
+            fetchedAt: now(),
+            transport,
+            code: "SSRF_BLOCKED",
+            error: "Opaque 重定向已被安全策略拦截",
+          };
+        }
+
+        if (FOLLOWABLE_REDIRECT_STATUSES.has(hopResponse.status)) {
+          await cancelBodySafely(hopResponse.body);
+          if (hops >= RESEARCH_CLIENT_MAX_REDIRECT_HOPS) {
+            return {
+              ok: false,
+              url: validatedUrl,
+              finalUrl: currentUrl.toString(),
+              title: "",
+              siteName,
+              content: "",
+              truncated: false,
+              fetchedAt: now(),
+              transport,
+              code: "SSRF_BLOCKED",
+              error: `重定向次数过多（最多允许 ${RESEARCH_CLIENT_MAX_REDIRECT_HOPS} 跳）`,
+            };
+          }
+
+          const rawLocation = hopResponse.headers.get("location");
+          if (!rawLocation || rawLocation.trim().length === 0) {
+            return {
+              ok: false,
+              url: validatedUrl,
+              finalUrl: currentUrl.toString(),
+              title: "",
+              siteName,
+              content: "",
+              truncated: false,
+              fetchedAt: now(),
+              transport,
+              code: "UPSTREAM_ERROR",
+              error: "上游重定向缺少 Location 响应头",
+            };
+          }
+
+          // Reject control characters in Location header before resolving.
+          // biome-ignore lint/suspicious/noControlCharactersInRegex: intentional SSRF defense
+          if (/[\x00-\x1f\x7f]/.test(rawLocation)) {
+            return {
+              ok: false,
+              url: validatedUrl,
+              finalUrl: currentUrl.toString(),
+              title: "",
+              siteName,
+              content: "",
+              truncated: false,
+              fetchedAt: now(),
+              transport,
+              code: "SSRF_BLOCKED",
+              error: "重定向 Location 包含非法控制字符",
+            };
+          }
+
+          let nextUrl: URL;
+          try {
+            nextUrl = new URL(rawLocation.trim(), currentUrl);
+          } catch {
+            return {
+              ok: false,
+              url: validatedUrl,
+              finalUrl: currentUrl.toString(),
+              title: "",
+              siteName,
+              content: "",
+              truncated: false,
+              fetchedAt: now(),
+              transport,
+              code: "SSRF_BLOCKED",
+              error: "重定向 Location URL 格式非法",
+            };
+          }
+
+          // Block https: -> http: protocol downgrade.
+          if (currentUrl.protocol === "https:" && nextUrl.protocol === "http:") {
+            return {
+              ok: false,
+              url: validatedUrl,
+              finalUrl: nextUrl.href,
+              title: "",
+              siteName,
+              content: "",
+              truncated: false,
+              fetchedAt: now(),
+              transport,
+              code: "SSRF_BLOCKED",
+              error: "禁止从 HTTPS 降级重定向至 HTTP",
+            };
+          }
+
+          const nextCheck = validatePublicResearchUrl(nextUrl.href);
+          if (!nextCheck.ok) {
+            return {
+              ok: false,
+              url: validatedUrl,
+              finalUrl: nextUrl.href,
+              title: "",
+              siteName,
+              content: "",
+              truncated: false,
+              fetchedAt: now(),
+              transport,
+              code: "SSRF_BLOCKED",
+              error: `重定向目标被安全策略拦截: ${nextCheck.error}`,
+            };
+          }
+
+          currentUrl = new URL(nextCheck.url);
+          hops += 1;
+          continue;
+        }
+
+        if (hopResponse.status >= 300 && hopResponse.status < 400) {
+          await cancelBodySafely(hopResponse.body);
+          return {
+            ok: false,
+            url: validatedUrl,
+            finalUrl: currentUrl.toString(),
+            title: "",
+            siteName,
+            content: "",
+            truncated: false,
+            fetchedAt: now(),
+            transport,
+            code: "SSRF_BLOCKED",
+            error: `不支持的重定向状态码 HTTP ${hopResponse.status}`,
+          };
+        }
+
+        response = hopResponse;
+        break;
+      }
+
+      // Defense-in-depth: if an injected custom fetch silently followed redirects, re-check finalUrl.
+      const reportedFinalUrl =
+        response.url && response.url.length > 0
+          ? response.url
+          : response.headers.get("x-native-final-url") || currentUrl.toString();
+      const finalCheck = validatePublicResearchUrl(reportedFinalUrl);
       if (!finalCheck.ok) {
+        await cancelBodySafely(response.body);
         return {
           ok: false,
           url: validatedUrl,
-          finalUrl,
+          finalUrl: reportedFinalUrl,
           title: "",
           siteName,
           content: "",
@@ -1208,8 +1506,25 @@ export async function executeFetchUrl(
           error: `重定向目标被安全策略拦截: ${finalCheck.error}`,
         };
       }
+      if (currentUrl.protocol === "https:" && new URL(finalCheck.url).protocol === "http:") {
+        await cancelBodySafely(response.body);
+        return {
+          ok: false,
+          url: validatedUrl,
+          finalUrl: finalCheck.url,
+          title: "",
+          siteName,
+          content: "",
+          truncated: false,
+          fetchedAt: now(),
+          transport,
+          code: "SSRF_BLOCKED",
+          error: "禁止从 HTTPS 降级重定向至 HTTP",
+        };
+      }
 
       if (!response.ok) {
+        await cancelBodySafely(response.body);
         return {
           ok: false,
           url: validatedUrl,
@@ -1228,6 +1543,7 @@ export async function executeFetchUrl(
       const rawMime = response.headers.get("content-type") ?? "";
       const mediaType = rawMime.split(";")[0]?.trim().toLowerCase() ?? "";
       if (mediaType.length > 0 && !ALLOWED_DIRECT_FETCH_MIMES.has(mediaType)) {
+        await cancelBodySafely(response.body);
         return {
           ok: false,
           url: validatedUrl,
@@ -1255,7 +1571,7 @@ export async function executeFetchUrl(
           ok: true,
           url: validatedUrl,
           finalUrl: finalCheck.url,
-          title: converted.title || finalSiteName,
+          title: clampUtf16Safe(converted.title || finalSiteName, RESEARCH_CLIENT_MAX_TITLE_CHARS),
           siteName: finalSiteName,
           content: converted.markdown,
           truncated: byteTruncated || converted.truncated,
@@ -1270,7 +1586,7 @@ export async function executeFetchUrl(
         ok: true,
         url: validatedUrl,
         finalUrl: finalCheck.url,
-        title: finalSiteName,
+        title: clampUtf16Safe(finalSiteName, RESEARCH_CLIENT_MAX_TITLE_CHARS),
         siteName: finalSiteName,
         content: charTruncated ? clampUtf16Safe(cleaned, maxChars) : cleaned,
         truncated: byteTruncated || charTruncated,
@@ -1292,10 +1608,29 @@ export async function executeFetchUrl(
     const response = await fetchImpl(readerUrl, {
       method: "GET",
       headers: readerHeaders,
+      redirect: "manual",
       signal: timeoutHandle.signal,
     });
 
+    if (response.type === "opaqueredirect" || (response.status >= 300 && response.status < 400)) {
+      await cancelBodySafely(response.body);
+      return {
+        ok: false,
+        url: validatedUrl,
+        finalUrl: validatedUrl,
+        title: "",
+        siteName,
+        content: "",
+        truncated: false,
+        fetchedAt: now(),
+        transport,
+        code: "SSRF_BLOCKED",
+        error: "Jina Reader 重定向已被安全策略拦截",
+      };
+    }
+
     if (!response.ok) {
+      await cancelBodySafely(response.body);
       return {
         ok: false,
         url: validatedUrl,
@@ -1325,7 +1660,7 @@ export async function executeFetchUrl(
       ok: true,
       url: validatedUrl,
       finalUrl: validatedUrl,
-      title: clampUtf16Safe(extractedTitle, 200),
+      title: clampUtf16Safe(extractedTitle, RESEARCH_CLIENT_MAX_TITLE_CHARS),
       siteName,
       content: charTruncated ? clampUtf16Safe(normalizedText, maxChars) : normalizedText,
       truncated: byteTruncated || charTruncated,
@@ -1333,6 +1668,22 @@ export async function executeFetchUrl(
       transport,
     };
   } catch (err) {
+    // Check caller abort FIRST before timeout signal.
+    if (context.signal?.aborted) {
+      return {
+        ok: false,
+        url: validatedUrl,
+        finalUrl: validatedUrl,
+        title: "",
+        siteName,
+        content: "",
+        truncated: false,
+        fetchedAt: now(),
+        transport,
+        code: "ABORTED",
+        error: "网页读取已取消",
+      };
+    }
     const abortKind = isAbortOrTimeoutError(err, context.signal);
     if (abortKind === "aborted") {
       return {
@@ -1391,10 +1742,13 @@ export async function executeFetchUrl(
       fetchedAt: now(),
       transport,
       code: "NETWORK_ERROR",
-      error: redactSecrets(err instanceof Error ? err.message : String(err), [
-        jinaKey,
-        context.authToken,
-      ]),
+      error: clampUtf16Safe(
+        redactSecrets(err instanceof Error ? err.message : String(err), [
+          jinaKey,
+          context.authToken,
+        ]),
+        240,
+      ),
     };
   } finally {
     timeoutHandle.cleanup();

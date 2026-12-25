@@ -37,6 +37,8 @@ export const RESEARCH_MAX_CONTENT_CHARS = 16_000;
 export const RESEARCH_DEFAULT_MAX_RESULTS = 5;
 export const RESEARCH_MAX_RESULTS_CAP = 8;
 export const RESEARCH_MAX_QUERY_CHARS = 500;
+export const RESEARCH_MAX_JSON_PRETTY_DEPTH = 16;
+export const RESEARCH_MAX_TITLE_CHARS = 200;
 export const RESEARCH_USER_AGENT = "adhd-brainstorm-research/1.2";
 
 export const ALLOWED_RESEARCH_FETCH_MIMES: ReadonlySet<string> = new Set([
@@ -53,6 +55,97 @@ const FOLLOWABLE_REDIRECT_STATUSES: ReadonlySet<number> = new Set([301, 302, 303
 const RESEARCH_CSP_HEADER = "default-src 'none'; sandbox";
 const VALID_API_KEY_REGEX = /^[\x21-\x7e]{1,512}$/;
 const CLOUDFLARE_DOH_ENDPOINT = "https://cloudflare-dns.com/dns-query";
+const MAX_DOH_RESPONSE_BYTES = 64 * 1024;
+const MAX_RFC1035_HOSTNAME_CHARS = 253;
+const MAX_RFC1035_LABEL_CHARS = 63;
+
+const BLOCKED_DNS_HOSTNAMES: ReadonlySet<string> = new Set([
+  "localhost",
+  "metadata",
+  "metadata.goog",
+  "metadata.google.internal",
+  "metadata.azure.internal",
+  "metadata.tencentyun.com",
+  "instance-data",
+  "instance-data.ec2.internal",
+]);
+
+const BLOCKED_DNS_SUFFIXES: readonly string[] = [
+  ".localhost",
+  ".local",
+  ".internal",
+  ".localdomain",
+  ".home.arpa",
+  ".metadata.goog",
+];
+
+const NOISY_HTML_CONTAINERS: ReadonlySet<string> = new Set([
+  "script",
+  "style",
+  "noscript",
+  "iframe",
+  "nav",
+  "footer",
+  "svg",
+  "template",
+  "object",
+  "embed",
+  "canvas",
+  "form",
+]);
+
+const RAW_TEXT_NOISY_TAGS: ReadonlySet<string> = new Set(["script", "style"]);
+
+const VOID_HTML_TAGS: ReadonlySet<string> = new Set([
+  "area",
+  "base",
+  "br",
+  "col",
+  "embed",
+  "hr",
+  "img",
+  "input",
+  "link",
+  "meta",
+  "param",
+  "source",
+  "track",
+  "wbr",
+]);
+
+const BLOCK_BREAK_TAGS: ReadonlySet<string> = new Set([
+  "p",
+  "div",
+  "section",
+  "article",
+  "ul",
+  "ol",
+  "table",
+  "header",
+  "main",
+]);
+
+const NAMED_HTML_ENTITIES: Readonly<Record<string, string>> = {
+  amp: "&",
+  lt: "<",
+  gt: ">",
+  quot: '"',
+  apos: "'",
+  nbsp: " ",
+  ndash: "–",
+  mdash: "—",
+  hellip: "…",
+  lsquo: "‘",
+  rsquo: "’",
+  ldquo: "“",
+  rdquo: "”",
+  bull: "•",
+  middot: "·",
+  copy: "©",
+  reg: "®",
+  trade: "™",
+};
+
 const utf8Decoder = new TextDecoder("utf-8", { fatal: false });
 
 export type ResearchDnsResolver = (
@@ -128,10 +221,18 @@ function redactSecret(text: string, secret: string | null): string {
   if (trimmed.length === 0) {
     return text;
   }
-  let cleaned = text.split(trimmed).join("[REDACTED]");
-  const encoded = encodeURIComponent(trimmed);
-  if (encoded !== trimmed) {
-    cleaned = cleaned.split(encoded).join("[REDACTED]");
+  const variants = new Set<string>([secret, trimmed]);
+  const encodedRaw = encodeURIComponent(secret);
+  const encodedTrimmed = encodeURIComponent(trimmed);
+  variants.add(encodedRaw);
+  variants.add(encodedTrimmed);
+
+  const ordered = Array.from(variants).sort((a, b) => b.length - a.length);
+  let cleaned = text;
+  for (const token of ordered) {
+    if (token.length > 0) {
+      cleaned = cleaned.split(token).join("[REDACTED]");
+    }
   }
   return cleaned;
 }
@@ -186,8 +287,61 @@ function extractRawAuthority(rawUrl: string): RawAuthorityInfo | null {
 }
 
 /**
+ * Validates DNS hostnames (including CNAME targets) against RFC 1035 length bounds,
+ * private/local/cloud-metadata blocklists, and embedded private IP literals.
+ */
+export function isBlockedDnsHostname(rawHostname: string): boolean {
+  if (typeof rawHostname !== "string") {
+    return true;
+  }
+  // biome-ignore lint/suspicious/noControlCharactersInRegex: intentional SSRF control-char defense
+  if (/[\x00-\x1f\x7f\s]/.test(rawHostname)) {
+    return true;
+  }
+  const lowered = rawHostname.trim().toLowerCase();
+  if (lowered.length === 0 || lowered.startsWith(".") || lowered.includes("..")) {
+    return true;
+  }
+  const normalized = lowered.endsWith(".") ? lowered.slice(0, -1) : lowered;
+  if (normalized.length === 0 || normalized.length > MAX_RFC1035_HOSTNAME_CHARS) {
+    return true;
+  }
+
+  if (normalized.startsWith("[") || normalized.includes(":")) {
+    const ipv6 = parseIpv6ToBigInt(normalized);
+    return ipv6 === null ? true : isBlockedIpv6(ipv6);
+  }
+
+  const ipv4 = parseIpv4Literal(normalized);
+  if (ipv4 !== null) {
+    return isBlockedIpv4(ipv4);
+  }
+
+  if (BLOCKED_DNS_HOSTNAMES.has(normalized)) {
+    return true;
+  }
+  for (const suffix of BLOCKED_DNS_SUFFIXES) {
+    if (normalized.endsWith(suffix)) {
+      return true;
+    }
+  }
+  if (!normalized.includes(".")) {
+    return true;
+  }
+
+  const labels = normalized.split(".");
+  for (const label of labels) {
+    if (label.length === 0 || label.length > MAX_RFC1035_LABEL_CHARS) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
  * Combines `@adhd-brainstorm/shared`'s `validatePublicResearchUrl` with `apps/api/src/ssrf.ts`
- * IPv4/IPv6 obfuscated & reserved range checks for deep SSRF protection on `/api/research/fetch`.
+ * IPv4/IPv6 obfuscated & reserved range checks, strict same-protocol default ports, RFC 1035
+ * hostname length bounds, and `*.metadata.goog` blocking for deep SSRF defense on `/api/research/fetch`.
  */
 export function validateResearchFetchUrl(rawUrl: string): ResearchUrlValidationResult {
   if (typeof rawUrl !== "string" || rawUrl.trim().length === 0) {
@@ -208,15 +362,6 @@ export function validateResearchFetchUrl(rawUrl: string): ResearchUrlValidationR
   if (rawAuthority?.hasAtSign) {
     return { ok: false, reason: "Credentials or userinfo in target URL are forbidden" };
   }
-  if (
-    rawAuthority?.port !== null &&
-    rawAuthority?.port !== undefined &&
-    rawAuthority.port.length > 0 &&
-    rawAuthority.port !== "80" &&
-    rawAuthority.port !== "443"
-  ) {
-    return { ok: false, reason: "Only default ports (80/443) are permitted" };
-  }
 
   const sharedCheck = validatePublicResearchUrl(trimmed);
   if (!sharedCheck.ok) {
@@ -228,6 +373,26 @@ export function validateResearchFetchUrl(rawUrl: string): ResearchUrlValidationR
     parsed = new URL(sharedCheck.url);
   } catch {
     return { ok: false, reason: "Malformed target URL" };
+  }
+
+  // Strict same-protocol default port policy (http -> 80 only, https -> 443 only).
+  const expectedDefaultPort = parsed.protocol === "http:" ? "80" : "443";
+  if (parsed.port !== "" && parsed.port !== expectedDefaultPort) {
+    return {
+      ok: false,
+      reason: `Port "${parsed.port}" does not match protocol ${parsed.protocol} default port (${expectedDefaultPort})`,
+    };
+  }
+  if (
+    rawAuthority?.port !== null &&
+    rawAuthority?.port !== undefined &&
+    rawAuthority.port.length > 0 &&
+    rawAuthority.port !== expectedDefaultPort
+  ) {
+    return {
+      ok: false,
+      reason: `Explicit port "${rawAuthority.port}" is forbidden for ${parsed.protocol}`,
+    };
   }
 
   const candidates = [parsed.hostname];
@@ -258,6 +423,10 @@ export function validateResearchFetchUrl(rawUrl: string): ResearchUrlValidationR
       if (isBlockedIpv4(ipv4)) {
         return { ok: false, reason: "Target IPv4 address is in a blocked range" };
       }
+      continue;
+    }
+    if (isBlockedDnsHostname(clean)) {
+      return { ok: false, reason: "Target hostname violates DNS length or SSRF policy" };
     }
   }
 
@@ -272,7 +441,14 @@ export function isIpLiteralHost(hostname: string): boolean {
   return parseIpv4Literal(clean) !== null;
 }
 
+/**
+ * Fail-closed resolved IP validator: rejects private/reserved IPv4 & IPv6 addresses AND any
+ * unknown or unparseable IP format.
+ */
 export function isBlockedResolvedIp(rawIp: string): boolean {
+  if (typeof rawIp !== "string") {
+    return true;
+  }
   const clean = rawIp.trim();
   if (clean.length === 0) {
     return true;
@@ -285,62 +461,123 @@ export function isBlockedResolvedIp(rawIp: string): boolean {
   if (ipv4 !== null) {
     return isBlockedIpv4(ipv4);
   }
-  return false;
+  // Fail-closed on unknown/malformed resolved IP formats.
+  return true;
 }
 
-async function resolveHostViaCloudflareDoh(
-  hostname: string,
+type DohSingleQueryResult =
+  | { readonly ok: true; readonly ips: readonly string[] }
+  | { readonly ok: false; readonly reason: string };
+
+async function queryCloudflareDohFamily(
+  normalizedHost: string,
+  recordType: "A" | "AAAA",
   fetchImpl: typeof fetch,
   signal: AbortSignal,
-): Promise<readonly string[]> {
-  const normalizedHost = hostname.trim().toLowerCase().replace(/\.+$/, "");
-  if (normalizedHost.length === 0 || isIpLiteralHost(normalizedHost)) {
-    return [];
-  }
-
-  const queryType = async (recordType: "A" | "AAAA"): Promise<string[]> => {
-    const dohUrl = `${CLOUDFLARE_DOH_ENDPOINT}?name=${encodeURIComponent(normalizedHost)}&type=${recordType}`;
-    const response = await fetchImpl(dohUrl, {
+): Promise<DohSingleQueryResult> {
+  const dohUrl = `${CLOUDFLARE_DOH_ENDPOINT}?name=${encodeURIComponent(normalizedHost)}&type=${recordType}`;
+  let response: Response;
+  try {
+    response = await fetchImpl(dohUrl, {
       method: "GET",
       headers: { Accept: "application/dns-json" },
       redirect: "manual",
       signal,
     });
-    if (!response.ok) {
-      await cancelBodySafely(response.body);
-      return [];
+  } catch {
+    return { ok: false, reason: `DoH ${recordType} lookup failed or timed out` };
+  }
+
+  if (response.type === "opaqueredirect" || !response.ok) {
+    await cancelBodySafely(response.body);
+    return { ok: false, reason: `DoH ${recordType} lookup returned HTTP ${response.status}` };
+  }
+
+  let payload: unknown;
+  try {
+    const { bytes } = await readUpstreamBytesWithCap(response, MAX_DOH_RESPONSE_BYTES);
+    payload = JSON.parse(utf8Decoder.decode(bytes));
+  } catch {
+    return { ok: false, reason: `DoH ${recordType} returned invalid JSON` };
+  }
+
+  if (!isPlainRecord(payload) || payload.Status !== 0) {
+    return {
+      ok: false,
+      reason: `DoH ${recordType} returned non-NOERROR DNS status`,
+    };
+  }
+
+  const ips: string[] = [];
+  if (payload.Answer !== undefined) {
+    if (!Array.isArray(payload.Answer)) {
+      return { ok: false, reason: `DoH ${recordType} Answer field is malformed` };
     }
-    const payload: unknown = await response.json();
-    if (!isPlainRecord(payload) || !Array.isArray(payload.Answer)) {
-      return [];
-    }
-    const ips: string[] = [];
     for (const answer of payload.Answer) {
       if (!isPlainRecord(answer)) {
         continue;
       }
       const typeCode = answer.type;
       const data = answer.data;
-      if (
-        (typeCode === 1 || typeCode === 28) &&
-        typeof data === "string" &&
-        data.trim().length > 0
-      ) {
+      if (typeCode === 5) {
+        // Validate CNAME target against internal/metadata/RFC 1035 blocklist.
+        if (typeof data !== "string" || isBlockedDnsHostname(data)) {
+          return {
+            ok: false,
+            reason: "DNS CNAME points to a blocked internal or metadata hostname",
+          };
+        }
+        continue;
+      }
+      if (typeCode === 1 || typeCode === 28) {
+        if (typeof data !== "string" || data.trim().length === 0) {
+          return { ok: false, reason: "DNS answer contained an invalid IP record" };
+        }
         ips.push(data.trim());
       }
     }
-    return ips;
-  };
+  }
 
-  const [aResult, aaaaResult] = await Promise.allSettled([queryType("A"), queryType("AAAA")]);
-  const resolved: string[] = [];
-  if (aResult.status === "fulfilled") {
-    resolved.push(...aResult.value);
+  return { ok: true, ips };
+}
+
+/**
+ * Fail-closed Cloudflare DoH A + AAAA resolver:
+ * - Non-2xx, network error, timeout, invalid JSON, or `Status !== 0` on either query fails closed;
+ * - CNAME targets hitting internal/metadata hostnames fail closed;
+ * - Empty answer on one family (`A` or `AAAA`) is allowed ONLY when the other family yields >= 1
+ *   valid public IP; combined total must be >= 1 valid public IP with zero blocked/unknown IPs.
+ */
+async function resolveHostViaCloudflareDoh(
+  hostname: string,
+  fetchImpl: typeof fetch,
+  signal: AbortSignal,
+): Promise<
+  | { readonly ok: true; readonly ips: readonly string[] }
+  | { readonly ok: false; readonly reason: string }
+> {
+  const normalizedHost = hostname.trim().toLowerCase().replace(/\.+$/, "");
+  if (normalizedHost.length === 0 || isBlockedDnsHostname(normalizedHost)) {
+    return { ok: false, reason: "Invalid or blocked DNS hostname" };
   }
-  if (aaaaResult.status === "fulfilled") {
-    resolved.push(...aaaaResult.value);
+
+  const [aRes, aaaaRes] = await Promise.all([
+    queryCloudflareDohFamily(normalizedHost, "A", fetchImpl, signal),
+    queryCloudflareDohFamily(normalizedHost, "AAAA", fetchImpl, signal),
+  ]);
+
+  if (!aRes.ok) {
+    return aRes;
   }
-  return resolved;
+  if (!aaaaRes.ok) {
+    return aaaaRes;
+  }
+
+  const combinedIps = [...aRes.ips, ...aaaaRes.ips];
+  if (combinedIps.length === 0) {
+    return { ok: false, reason: "DNS resolution returned no public IP addresses" };
+  }
+  return { ok: true, ips: combinedIps };
 }
 
 async function runDnsSsrfPrecheck(
@@ -360,14 +597,15 @@ async function runDnsSsrfPrecheck(
     } catch {
       return { ok: false, reason: "DNS SSRF precheck failed for target hostname" };
     }
-  } else if (options.enableDohPrecheck) {
-    try {
-      resolvedIps = await resolveHostViaCloudflareDoh(hostname, fetchImpl, signal);
-    } catch {
-      // DoH precheck is defense-in-depth over Cloudflare's network; if DoH is unreachable,
-      // allow the fetch to proceed rather than failing closed on transient 1.1.1.1 errors.
-      return { ok: true };
+    if (!Array.isArray(resolvedIps) || resolvedIps.length === 0) {
+      return { ok: false, reason: "DNS resolution returned no public IP addresses" };
     }
+  } else if (options.enableDohPrecheck) {
+    const dohResult = await resolveHostViaCloudflareDoh(hostname, fetchImpl, signal);
+    if (!dohResult.ok) {
+      return dohResult;
+    }
+    resolvedIps = dohResult.ips;
   } else {
     return { ok: true };
   }
@@ -528,8 +766,13 @@ function createCascadedTimeoutSignal(
   parentSignal: AbortSignal | undefined,
   timeoutMs: number,
 ): TimeoutSignalHandle {
+  const safeTimeoutMs =
+    typeof timeoutMs === "number" && Number.isFinite(timeoutMs)
+      ? Math.min(120_000, Math.max(1, Math.floor(timeoutMs)))
+      : RESEARCH_FETCH_TIMEOUT_MS;
+
   let timedOut = false;
-  const timeoutSignal = AbortSignal.timeout(timeoutMs);
+  const timeoutSignal = AbortSignal.timeout(safeTimeoutMs);
   const onTimeout = () => {
     timedOut = true;
   };
@@ -579,8 +822,8 @@ function isTimeoutError(err: unknown, handle: TimeoutSignalHandle): boolean {
   if (handle.isTimedOut()) {
     return true;
   }
-  if (err instanceof DOMException && (err.name === "TimeoutError" || err.name === "AbortError")) {
-    return err.name === "TimeoutError";
+  if (err instanceof DOMException && err.name === "TimeoutError") {
+    return true;
   }
   if (err instanceof Error && err.name === "TimeoutError") {
     return true;
@@ -596,53 +839,73 @@ function normalizeSiteName(rawUrl: string): string {
   }
 }
 
-function decodeHtmlEntities(input: string): string {
-  const named: Readonly<Record<string, string>> = {
-    amp: "&",
-    lt: "<",
-    gt: ">",
-    quot: '"',
-    apos: "'",
-    nbsp: " ",
-    ndash: "–",
-    mdash: "—",
-    hellip: "…",
-    copy: "©",
-    reg: "®",
-    trade: "™",
-  };
-  return input.replace(/&(?:#(\d+)|#x([0-9a-f]+)|([a-z]+));/gi, (match, dec, hex, name) => {
-    if (typeof dec === "string") {
-      const code = Number.parseInt(dec, 10);
-      if (Number.isFinite(code) && code >= 0x20 && code <= 0x10ffff) {
-        try {
-          return String.fromCodePoint(code);
-        } catch {
-          return match;
+function exceedsJsonDepth(root: unknown, maxDepth: number): boolean {
+  const stack: { readonly value: unknown; readonly depth: number }[] = [{ value: root, depth: 0 }];
+  while (stack.length > 0) {
+    const current = stack.pop();
+    if (!current || typeof current.value !== "object" || current.value === null) {
+      continue;
+    }
+    if (current.depth > maxDepth) {
+      return true;
+    }
+    if (Array.isArray(current.value)) {
+      for (let i = 0; i < current.value.length; i += 1) {
+        const item = current.value[i];
+        if (typeof item === "object" && item !== null) {
+          stack.push({ value: item, depth: current.depth + 1 });
         }
       }
-      return match;
-    }
-    if (typeof hex === "string") {
-      const code = Number.parseInt(hex, 16);
-      if (Number.isFinite(code) && code >= 0x20 && code <= 0x10ffff) {
-        try {
-          return String.fromCodePoint(code);
-        } catch {
-          return match;
+    } else {
+      for (const val of Object.values(current.value as Record<string, unknown>)) {
+        if (typeof val === "object" && val !== null) {
+          stack.push({ value: val, depth: current.depth + 1 });
         }
       }
+    }
+  }
+  return false;
+}
+
+function decodeHtmlEntitiesOnce(input: string): string {
+  if (!input.includes("&")) {
+    return input;
+  }
+  return input.replace(
+    /&(?:#(\d{1,7})|#x([0-9a-f]{1,6})|([a-z]{2,12}));/gi,
+    (match, dec, hex, name) => {
+      if (typeof dec === "string") {
+        const code = Number.parseInt(dec, 10);
+        if (Number.isFinite(code) && code >= 0x20 && code <= 0x10ffff) {
+          try {
+            return String.fromCodePoint(code);
+          } catch {
+            return match;
+          }
+        }
+        return match;
+      }
+      if (typeof hex === "string") {
+        const code = Number.parseInt(hex, 16);
+        if (Number.isFinite(code) && code >= 0x20 && code <= 0x10ffff) {
+          try {
+            return String.fromCodePoint(code);
+          } catch {
+            return match;
+          }
+        }
+        return match;
+      }
+      if (typeof name === "string") {
+        return NAMED_HTML_ENTITIES[name.toLowerCase()] ?? match;
+      }
       return match;
-    }
-    if (typeof name === "string") {
-      return named[name.toLowerCase()] ?? match;
-    }
-    return match;
-  });
+    },
+  );
 }
 
 function sanitizeSafeLinkHref(rawHref: string, baseUrl: string): string | null {
-  const decoded = decodeHtmlEntities(rawHref).trim();
+  const decoded = decodeHtmlEntitiesOnce(rawHref).trim();
   if (decoded.length === 0 || decoded.startsWith("#")) {
     return null;
   }
@@ -651,203 +914,560 @@ function sanitizeSafeLinkHref(rawHref: string, baseUrl: string): string | null {
     if (resolved.protocol !== "http:" && resolved.protocol !== "https:") {
       return null;
     }
-    return resolved.href;
+    return resolved.href.replace(/\(/g, "%28").replace(/\)/g, "%29").replace(/\s/g, "%20");
   } catch {
     return null;
   }
 }
 
+function isAsciiAlpha(code: number): boolean {
+  return (code >= 65 && code <= 90) || (code >= 97 && code <= 122);
+}
+
+function isTagNameChar(code: number): boolean {
+  return (
+    isAsciiAlpha(code) ||
+    (code >= 48 && code <= 57) ||
+    code === 45 || // -
+    code === 58 // :
+  );
+}
+
+function isAsciiSpace(code: number): boolean {
+  return code === 32 || code === 9 || code === 10 || code === 12 || code === 13;
+}
+
+function findRawTextCloseTagEnd(html: string, startIndex: number, tagName: string): number {
+  const lowerHtml = html.toLowerCase();
+  const needle = `</${tagName}`;
+  let pos = startIndex;
+  while (pos < lowerHtml.length) {
+    const found = lowerHtml.indexOf(needle, pos);
+    if (found === -1) {
+      return html.length;
+    }
+    let after = found + needle.length;
+    while (after < lowerHtml.length && isAsciiSpace(lowerHtml.charCodeAt(after))) {
+      after += 1;
+    }
+    if (after < lowerHtml.length && lowerHtml.charCodeAt(after) === 62) {
+      // '>'
+      return after + 1;
+    }
+    pos = found + 2;
+  }
+  return html.length;
+}
+
+function findCommentCloseEnd(html: string, startIndex: number): number {
+  const len = html.length;
+  for (let idx = startIndex; idx < len - 2; idx += 1) {
+    if (html.charCodeAt(idx) === 45 && html.charCodeAt(idx + 1) === 45) {
+      const next = html.charCodeAt(idx + 2);
+      if (next === 62) {
+        // -->
+        return idx + 3;
+      }
+      if (next === 33 && idx + 3 < len && html.charCodeAt(idx + 3) === 62) {
+        // --!>
+        return idx + 4;
+      }
+    }
+  }
+  return len;
+}
+
+function extractHrefFromAttrSlice(attrSlice: string): string | null {
+  const len = attrSlice.length;
+  let i = 0;
+  while (i < len) {
+    while (i < len && isAsciiSpace(attrSlice.charCodeAt(i))) {
+      i += 1;
+    }
+    const nameStart = i;
+    while (
+      i < len &&
+      !isAsciiSpace(attrSlice.charCodeAt(i)) &&
+      attrSlice.charCodeAt(i) !== 61 && // =
+      attrSlice.charCodeAt(i) !== 47 // /
+    ) {
+      i += 1;
+    }
+    const attrName = attrSlice.slice(nameStart, i).toLowerCase();
+    while (i < len && isAsciiSpace(attrSlice.charCodeAt(i))) {
+      i += 1;
+    }
+    let attrVal = "";
+    if (i < len && attrSlice.charCodeAt(i) === 61) {
+      i += 1;
+      while (i < len && isAsciiSpace(attrSlice.charCodeAt(i))) {
+        i += 1;
+      }
+      if (i < len && (attrSlice.charCodeAt(i) === 34 || attrSlice.charCodeAt(i) === 39)) {
+        const quote = attrSlice.charCodeAt(i);
+        i += 1;
+        const valStart = i;
+        while (i < len && attrSlice.charCodeAt(i) !== quote) {
+          i += 1;
+        }
+        attrVal = attrSlice.slice(valStart, i);
+        if (i < len) {
+          i += 1;
+        }
+      } else {
+        const valStart = i;
+        while (i < len && !isAsciiSpace(attrSlice.charCodeAt(i))) {
+          i += 1;
+        }
+        attrVal = attrSlice.slice(valStart, i);
+      }
+    } else if (i < len && attrSlice.charCodeAt(i) === 47) {
+      i += 1;
+    }
+    if (attrName === "href") {
+      return attrVal;
+    }
+  }
+  return null;
+}
+
+interface LinearMarkdownBuffer {
+  readonly fullParts: string[];
+  readonly mainParts: string[];
+  mainDepth: number;
+}
+
+function appendToBuffer(buf: LinearMarkdownBuffer, text: string): void {
+  if (text.length === 0) {
+    return;
+  }
+  buf.fullParts.push(text);
+  if (buf.mainDepth > 0) {
+    buf.mainParts.push(text);
+  }
+}
+
+function finalizeMarkdownParts(parts: readonly string[]): string {
+  return parts
+    .join("")
+    .replace(/\r\n?/g, "\n")
+    .split("\n")
+    .map((line) => line.replace(/[ \t]+/g, " ").trimEnd())
+    .join("\n")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+}
+
 /**
- * Deterministic pure-function HTML -> clean Markdown sanitizer used as the fallback
- * in Node/Vitest environments and as the post-pass after Cloudflare `HTMLRewriter`.
- * Never returns raw HTML tags.
+ * Strictly linear O(N) single-pass HTML -> clean Markdown sanitizer (zero paired backtracking
+ * regexes, zero code placeholders, single-pass entity decoding, depth-stacked noisy container
+ * stripping, self-closing `<svg />` safe, and 512 KiB half-cut trailing tag cleanup).
  */
 export function convertHtmlToCleanMarkdown(
   rawHtml: string,
   baseUrl: string,
 ): { readonly title: string; readonly markdown: string } {
-  const withoutComments = rawHtml.replace(/<!--[\s\S]*?-->/g, "");
-  const titleMatch = withoutComments.match(/<title\b[^>]*>([\s\S]*?)<\/title>/i);
-  const title = titleMatch?.[1]
-    ? decodeHtmlEntities(titleMatch[1].replace(/<[^>]+>/g, ""))
-        .replace(/\s+/g, " ")
-        .trim()
-    : "";
+  const len = rawHtml.length;
+  const buf: LinearMarkdownBuffer = { fullParts: [], mainParts: [], mainDepth: 0 };
+  const titleParts: string[] = [];
+  const noisyStack: string[] = [];
+  const listStack: { readonly ordered: boolean; count: number }[] = [];
 
-  // Remove script/style/noscript/iframe/nav/footer/svg/head/template blocks completely.
-  let working = withoutComments.replace(
-    /<(script|style|noscript|iframe|nav|footer|svg|head|template|object|embed)\b[^>]*>[\s\S]*?<\/\1>/gi,
-    "\n",
-  );
-  // Also strip any unclosed noisy tags (e.g. truncated at 512 KiB mid-script).
-  working = working.replace(
-    /<(script|style|noscript|iframe|nav|footer|svg|template)\b[^>]*>[\s\S]*$/gi,
-    "\n",
-  );
+  let inHead = false;
+  let inTitle = false;
+  let preDepth = 0;
+  let inlineCodeDepth = 0;
+  let strongDepth = 0;
+  let emDepth = 0;
+  let inTableRow = false;
+  let tableCells: string[] = [];
+  let activeCellParts: string[] | null = null;
+  let activeLinkHref: string | null = null;
+  let activeLinkParts: string[] | null = null;
 
-  // Prefer <main> or <article> body when substantial.
-  const mainMatch = working.match(/<(main|article)\b[^>]*>([\s\S]*?)<\/\1>/i);
-  if (mainMatch?.[2]) {
-    const candidatePlain = mainMatch[2]
-      .replace(/<[^>]+>/g, " ")
-      .replace(/\s+/g, " ")
-      .trim();
-    if (candidatePlain.length >= 80) {
-      working = mainMatch[2];
+  const emitText = (rawSegment: string) => {
+    if (rawSegment.length === 0) {
+      return;
     }
-  } else {
-    const bodyMatch = working.match(/<body\b[^>]*>([\s\S]*?)<\/body>/i);
-    if (bodyMatch?.[1]) {
-      working = bodyMatch[1];
+    if (inTitle) {
+      titleParts.push(decodeHtmlEntitiesOnce(rawSegment));
+      return;
+    }
+    if (noisyStack.length > 0 || inHead) {
+      return;
+    }
+    const decoded = decodeHtmlEntitiesOnce(rawSegment);
+    if (preDepth > 0) {
+      if (activeCellParts) {
+        activeCellParts.push(decoded);
+      } else if (activeLinkParts) {
+        activeLinkParts.push(decoded);
+      } else {
+        appendToBuffer(buf, decoded);
+      }
+      return;
+    }
+    const collapsed = decoded.replace(/\s+/g, " ");
+    if (activeLinkParts) {
+      activeLinkParts.push(collapsed);
+    } else if (activeCellParts) {
+      activeCellParts.push(collapsed);
+    } else {
+      appendToBuffer(buf, collapsed);
+    }
+  };
+
+  const emitMarkup = (markup: string) => {
+    if (noisyStack.length > 0 || inHead) {
+      return;
+    }
+    if (activeLinkParts) {
+      activeLinkParts.push(markup);
+    } else if (activeCellParts) {
+      activeCellParts.push(markup);
+    } else {
+      appendToBuffer(buf, markup);
+    }
+  };
+
+  let i = 0;
+  while (i < len) {
+    const nextLt = rawHtml.indexOf("<", i);
+    if (nextLt === -1) {
+      emitText(rawHtml.slice(i));
+      break;
+    }
+    if (nextLt > i) {
+      emitText(rawHtml.slice(i, nextLt));
+    }
+    i = nextLt;
+
+    // HTML comments: <!-- ... --> or <!-- ... --!> (unclosed consumes to EOF in O(N)).
+    if (rawHtml.startsWith("<!--", i)) {
+      i = findCommentCloseEnd(rawHtml, i + 4);
+      continue;
+    }
+
+    // DOCTYPE / CDATA / processing instruction: <! ... > or <? ... >
+    if (i + 1 < len && (rawHtml.charCodeAt(i + 1) === 33 || rawHtml.charCodeAt(i + 1) === 63)) {
+      const closeGt = rawHtml.indexOf(">", i + 2);
+      i = closeGt === -1 ? len : closeGt + 1;
+      continue;
+    }
+
+    // Check opening `<tag` or closing `</tag`.
+    let isClosing = false;
+    let cursor = i + 1;
+    if (cursor < len && rawHtml.charCodeAt(cursor) === 47) {
+      // '/'
+      isClosing = true;
+      cursor += 1;
+    }
+    if (cursor >= len || !isAsciiAlpha(rawHtml.charCodeAt(cursor))) {
+      // Literal `<` (e.g. "a < b" or `"<".repeat(30000)`): emit text and advance monotonically.
+      emitText("<");
+      i += 1;
+      continue;
+    }
+
+    const nameStart = cursor;
+    while (cursor < len && isTagNameChar(rawHtml.charCodeAt(cursor))) {
+      cursor += 1;
+    }
+    const tagName = rawHtml.slice(nameStart, cursor).toLowerCase();
+    const attrStart = cursor;
+
+    // Scan attributes linearly until '>' (respecting quoted attribute strings).
+    let quoteChar = 0;
+    let foundGt = false;
+    while (cursor < len) {
+      const ch = rawHtml.charCodeAt(cursor);
+      if (quoteChar !== 0) {
+        if (ch === quoteChar) {
+          quoteChar = 0;
+        }
+      } else if (ch === 34 || ch === 39) {
+        quoteChar = ch;
+      } else if (ch === 62) {
+        // '>'
+        foundGt = true;
+        break;
+      }
+      cursor += 1;
+    }
+
+    if (!foundGt) {
+      // Half-cut trailing tag at 512 KiB truncation boundary or unclosed tag at EOF: drop cleanly.
+      break;
+    }
+
+    const attrSlice = rawHtml.slice(attrStart, cursor);
+    let trimmedEnd = cursor - 1;
+    while (trimmedEnd >= attrStart && isAsciiSpace(rawHtml.charCodeAt(trimmedEnd))) {
+      trimmedEnd -= 1;
+    }
+    const isSelfClosing =
+      !isClosing && (VOID_HTML_TAGS.has(tagName) || rawHtml.charCodeAt(trimmedEnd) === 47);
+
+    // Advance cursor past '>'.
+    i = cursor + 1;
+
+    // Handle <head> and <title>.
+    if (tagName === "head") {
+      if (!isClosing && !isSelfClosing) {
+        inHead = true;
+      } else if (isClosing) {
+        inHead = false;
+        inTitle = false;
+      }
+      continue;
+    }
+    if (tagName === "title") {
+      if (!isClosing && !isSelfClosing && noisyStack.length === 0) {
+        inTitle = true;
+      } else if (isClosing) {
+        inTitle = false;
+      }
+      continue;
+    }
+
+    // Raw-text noisy elements (<script>, <style>) skip linearly until matching `</tagName\s*>`.
+    if (!isClosing && RAW_TEXT_NOISY_TAGS.has(tagName)) {
+      if (!isSelfClosing) {
+        i = findRawTextCloseTagEnd(rawHtml, i, tagName);
+      }
+      continue;
+    }
+
+    // Depth-stacked noisy containers (self-closing tags like `<svg />` NEVER push onto stack).
+    if (NOISY_HTML_CONTAINERS.has(tagName)) {
+      if (!isClosing) {
+        if (!isSelfClosing) {
+          noisyStack.push(tagName);
+        }
+      } else if (noisyStack.length > 0) {
+        for (let s = noisyStack.length - 1; s >= 0; s -= 1) {
+          if (noisyStack[s] === tagName) {
+            noisyStack.length = s;
+            break;
+          }
+        }
+      }
+      continue;
+    }
+
+    if (noisyStack.length > 0 || inHead) {
+      continue;
+    }
+
+    // Track <main> / <article> boundaries to prefer primary article content when substantial.
+    if (tagName === "main" || tagName === "article") {
+      if (!isClosing && !isSelfClosing) {
+        buf.mainDepth += 1;
+      } else if (isClosing && buf.mainDepth > 0) {
+        buf.mainDepth -= 1;
+      }
+    }
+
+    // Semantic Markdown conversion.
+    if (tagName === "pre") {
+      if (!isClosing && !isSelfClosing) {
+        preDepth += 1;
+        if (preDepth === 1) {
+          appendToBuffer(buf, "\n\n```\n");
+        }
+      } else if (isClosing && preDepth > 0) {
+        preDepth -= 1;
+        if (preDepth === 0) {
+          appendToBuffer(buf, "\n```\n\n");
+        }
+      }
+      continue;
+    }
+
+    if (tagName === "code") {
+      if (preDepth === 0) {
+        if (!isClosing && !isSelfClosing) {
+          inlineCodeDepth += 1;
+          if (inlineCodeDepth === 1) {
+            emitMarkup("`");
+          }
+        } else if (isClosing && inlineCodeDepth > 0) {
+          inlineCodeDepth -= 1;
+          if (inlineCodeDepth === 0) {
+            emitMarkup("`");
+          }
+        }
+      }
+      continue;
+    }
+
+    if (tagName === "a") {
+      if (!isClosing && !isSelfClosing) {
+        const rawHref = extractHrefFromAttrSlice(attrSlice);
+        activeLinkHref = rawHref ? sanitizeSafeLinkHref(rawHref, baseUrl) : null;
+        activeLinkParts = [];
+      } else if (isClosing && activeLinkParts !== null) {
+        const label = activeLinkParts.join("").replace(/\s+/g, " ").trim();
+        const href = activeLinkHref;
+        activeLinkParts = null;
+        activeLinkHref = null;
+        if (label.length > 0) {
+          const rendered = href ? `[${label}](${href})` : label;
+          if (activeCellParts) {
+            activeCellParts.push(rendered);
+          } else {
+            appendToBuffer(buf, rendered);
+          }
+        }
+      }
+      continue;
+    }
+
+    if (tagName.length === 2 && tagName.charCodeAt(0) === 104) {
+      const level = tagName.charCodeAt(1) - 48;
+      if (level >= 1 && level <= 6) {
+        if (!isClosing && !isSelfClosing) {
+          appendToBuffer(buf, `\n\n${"#".repeat(level)} `);
+        } else if (isClosing) {
+          appendToBuffer(buf, "\n\n");
+        }
+        continue;
+      }
+    }
+
+    if (tagName === "blockquote") {
+      if (!isClosing && !isSelfClosing) {
+        appendToBuffer(buf, "\n\n> ");
+      } else if (isClosing) {
+        appendToBuffer(buf, "\n\n");
+      }
+      continue;
+    }
+
+    if (tagName === "strong" || tagName === "b") {
+      if (!isClosing && !isSelfClosing) {
+        strongDepth += 1;
+        if (strongDepth === 1) {
+          emitMarkup("**");
+        }
+      } else if (isClosing && strongDepth > 0) {
+        strongDepth -= 1;
+        if (strongDepth === 0) {
+          emitMarkup("**");
+        }
+      }
+      continue;
+    }
+
+    if (tagName === "em" || tagName === "i") {
+      if (!isClosing && !isSelfClosing) {
+        emDepth += 1;
+        if (emDepth === 1) {
+          emitMarkup("*");
+        }
+      } else if (isClosing && emDepth > 0) {
+        emDepth -= 1;
+        if (emDepth === 0) {
+          emitMarkup("*");
+        }
+      }
+      continue;
+    }
+
+    if (tagName === "ol" || tagName === "ul") {
+      if (!isClosing && !isSelfClosing) {
+        listStack.push({ ordered: tagName === "ol", count: 0 });
+      } else if (isClosing && listStack.length > 0) {
+        listStack.pop();
+        appendToBuffer(buf, "\n\n");
+      }
+      continue;
+    }
+
+    if (tagName === "li") {
+      if (!isClosing && !isSelfClosing) {
+        const top = listStack[listStack.length - 1];
+        if (top?.ordered) {
+          top.count += 1;
+          appendToBuffer(buf, `\n${top.count}. `);
+        } else {
+          appendToBuffer(buf, "\n- ");
+        }
+      } else if (isClosing) {
+        appendToBuffer(buf, "\n");
+      }
+      continue;
+    }
+
+    if (tagName === "tr") {
+      if (!isClosing && !isSelfClosing) {
+        inTableRow = true;
+        tableCells = [];
+      } else if (isClosing && inTableRow) {
+        if (activeCellParts) {
+          tableCells.push(activeCellParts.join("").replace(/\s+/g, " ").trim());
+          activeCellParts = null;
+        }
+        inTableRow = false;
+        if (tableCells.length > 0) {
+          appendToBuffer(buf, `\n| ${tableCells.join(" | ")} |\n`);
+        }
+        tableCells = [];
+      }
+      continue;
+    }
+
+    if (tagName === "td" || tagName === "th") {
+      if (!isClosing && !isSelfClosing && inTableRow) {
+        activeCellParts = [];
+      } else if (isClosing && activeCellParts !== null) {
+        tableCells.push(activeCellParts.join("").replace(/\s+/g, " ").trim());
+        activeCellParts = null;
+      }
+      continue;
+    }
+
+    if (tagName === "br") {
+      emitMarkup("\n");
+      continue;
+    }
+
+    if (tagName === "hr") {
+      appendToBuffer(buf, "\n\n---\n\n");
+      continue;
+    }
+
+    if (isClosing && BLOCK_BREAK_TAGS.has(tagName)) {
+      appendToBuffer(buf, "\n\n");
     }
   }
 
-  // Extract fenced pre/code blocks and inline code into placeholders so `<` inside code
-  // is never accidentally stripped by the final HTML tag scrubbing pass.
-  const codePlaceholders: string[] = [];
-  const stashCode = (rendered: string): string => {
-    const idx = codePlaceholders.length;
-    codePlaceholders.push(rendered);
-    return `\uE000CODE${idx}\uE001`;
-  };
-
-  working = working.replace(
-    /<pre\b[^>]*>\s*(?:<code\b[^>]*>)?([\s\S]*?)(?:<\/code>)?\s*<\/pre>/gi,
-    (_m, inner: string) => {
-      const code = decodeHtmlEntities(inner.replace(/<[^>]+>/g, ""))
-        .replace(/\r\n/g, "\n")
-        .trim();
-      return code.length > 0 ? `\n\n${stashCode(`\`\`\`\n${code}\n\`\`\``)}\n\n` : "\n";
-    },
-  );
-
-  // Convert inline code.
-  working = working.replace(/<code\b[^>]*>([\s\S]*?)<\/code>/gi, (_m, inner: string) => {
-    const code = decodeHtmlEntities(inner.replace(/<[^>]+>/g, ""))
-      .replace(/\s+/g, " ")
-      .trim();
-    return code.length > 0 ? stashCode(`\`${code}\``) : "";
-  });
-
-  // Convert links with safe http/https URLs only.
-  working = working.replace(
-    /<a\b[^>]*\bhref\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))[^>]*>([\s\S]*?)<\/a>/gi,
-    (
-      _m,
-      dQuote: string | undefined,
-      sQuote: string | undefined,
-      bare: string | undefined,
-      text: string,
-    ) => {
-      const rawHref = dQuote ?? sQuote ?? bare ?? "";
-      const label = decodeHtmlEntities(text.replace(/<[^>]+>/g, ""))
-        .replace(/\s+/g, " ")
-        .trim();
-      if (label.length === 0) {
-        return "";
-      }
-      const safeHref = sanitizeSafeLinkHref(rawHref, baseUrl);
-      return safeHref ? `[${label}](${safeHref})` : label;
-    },
-  );
-
-  // Headings h1-h6.
-  working = working.replace(
-    /<h([1-6])\b[^>]*>([\s\S]*?)<\/h\1>/gi,
-    (_m, level: string, inner: string) => {
-      const text = decodeHtmlEntities(inner.replace(/<[^>]+>/g, ""))
-        .replace(/\s+/g, " ")
-        .trim();
-      if (text.length === 0) {
-        return "\n";
-      }
-      return `\n\n${"#".repeat(Number.parseInt(level, 10))} ${text}\n\n`;
-    },
-  );
-
-  // Blockquotes.
-  working = working.replace(
-    /<blockquote\b[^>]*>([\s\S]*?)<\/blockquote>/gi,
-    (_m, inner: string) => {
-      const text = decodeHtmlEntities(inner.replace(/<[^>]+>/g, ""))
-        .replace(/\s+/g, " ")
-        .trim();
-      return text.length > 0 ? `\n\n> ${text}\n\n` : "\n";
-    },
-  );
-
-  // Emphasis & bold.
-  working = working.replace(
-    /<(strong|b)\b[^>]*>([\s\S]*?)<\/\1>/gi,
-    (_m, _t: string, inner: string) => {
-      const text = inner
-        .replace(/<[^>]+>/g, "")
-        .replace(/\s+/g, " ")
-        .trim();
-      return text.length > 0 ? `**${text}**` : "";
-    },
-  );
-  working = working.replace(
-    /<(em|i)\b[^>]*>([\s\S]*?)<\/\1>/gi,
-    (_m, _t: string, inner: string) => {
-      const text = inner
-        .replace(/<[^>]+>/g, "")
-        .replace(/\s+/g, " ")
-        .trim();
-      return text.length > 0 ? `*${text}*` : "";
-    },
-  );
-
-  // List items & table cells & breaks.
-  working = working.replace(/<li\b[^>]*>([\s\S]*?)<\/li>/gi, (_m, inner: string) => {
-    const text = decodeHtmlEntities(inner.replace(/<[^>]+>/g, ""))
-      .replace(/\s+/g, " ")
-      .trim();
-    return text.length > 0 ? `\n- ${text}` : "";
-  });
-  working = working.replace(/<tr\b[^>]*>([\s\S]*?)<\/tr>/gi, (_m, inner: string) => {
-    const cells: string[] = [];
-    const cellRegex = /<(?:td|th)\b[^>]*>([\s\S]*?)<\/(?:td|th)>/gi;
-    let cellMatch = cellRegex.exec(inner);
-    while (cellMatch !== null) {
-      const cellText = decodeHtmlEntities((cellMatch[1] ?? "").replace(/<[^>]+>/g, ""))
-        .replace(/\s+/g, " ")
-        .trim();
-      cells.push(cellText);
-      cellMatch = cellRegex.exec(inner);
+  // Flush any unclosed code/link/row cleanly without emitting raw HTML.
+  if (activeLinkParts !== null) {
+    const label = activeLinkParts.join("").replace(/\s+/g, " ").trim();
+    if (label.length > 0) {
+      appendToBuffer(buf, activeLinkHref ? `[${label}](${activeLinkHref})` : label);
     }
-    return cells.length > 0 ? `\n| ${cells.join(" | ")} |` : "";
-  });
-  working = working.replace(/<br\s*\/?>/gi, "\n");
-  working = working.replace(/<hr\s*\/?>/gi, "\n\n---\n\n");
-  working = working.replace(/<\/(p|div|section|article|ul|ol|table|header|main)>/gi, "\n\n");
+  }
+  if (preDepth > 0) {
+    appendToBuffer(buf, "\n```\n");
+  }
 
-  // Strip every remaining HTML tag so raw HTML is NEVER returned.
-  working = working.replace(/<[^>]+>/g, "");
-  working = decodeHtmlEntities(working);
-  // Restore stashed code blocks after tag stripping & entity decoding.
-  working = working.replace(
-    /\uE000CODE(\d+)\uE001/g,
-    (_m, idx: string) => codePlaceholders[Number.parseInt(idx, 10)] ?? "",
+  const title = clampUtf16Safe(
+    titleParts.join("").replace(/\s+/g, " ").trim(),
+    RESEARCH_MAX_TITLE_CHARS,
   );
-  // Final safety scrub for line endings.
-  working = working.replace(/\r\n?/g, "\n");
+  const mainMarkdown = finalizeMarkdownParts(buf.mainParts);
+  const markdown = mainMarkdown.length >= 80 ? mainMarkdown : finalizeMarkdownParts(buf.fullParts);
 
-  const normalizedLines = working.split("\n").map((line) => line.replace(/[ \t]+/g, " ").trimEnd());
-
-  const collapsed = normalizedLines
-    .join("\n")
-    .replace(/\n{3,}/g, "\n\n")
-    .trim();
-
-  return { title, markdown: collapsed };
+  return { title, markdown };
 }
 
 /**
  * Uses Cloudflare Workers built-in zero-dependency `HTMLRewriter` when present to strip
  * `<script>`, `<style>`, `<noscript>`, `<iframe>`, `<nav>`, `<footer>`, and HTML comments
- * at the edge, then converts the stripped HTML to clean Markdown. Falls back transparently
- * to `convertHtmlToCleanMarkdown` in Node/Vitest runtimes where `HTMLRewriter` is absent.
+ * at the edge, then runs the linear O(N) HTML -> clean Markdown scanner.
  */
 async function sanitizeHtmlAtEdge(
   rawHtml: string,
@@ -881,13 +1501,16 @@ async function sanitizeHtmlAtEdge(
       );
       const strippedHtml = await transformed.text();
       const converted = convertHtmlToCleanMarkdown(strippedHtml, baseUrl);
-      const cleanTitle = decodeHtmlEntities(extractedTitle).replace(/\s+/g, " ").trim();
+      const cleanTitle = clampUtf16Safe(
+        decodeHtmlEntitiesOnce(extractedTitle).replace(/\s+/g, " ").trim(),
+        RESEARCH_MAX_TITLE_CHARS,
+      );
       return {
         title: cleanTitle.length > 0 ? cleanTitle : converted.title,
         markdown: converted.markdown,
       };
     } catch {
-      // Fall back to deterministic sanitizer if runtime HTMLRewriter fails.
+      // Fall back to linear sanitizer if runtime HTMLRewriter fails.
     }
   }
   return convertHtmlToCleanMarkdown(rawHtml, baseUrl);
@@ -938,7 +1561,7 @@ function normalizeSearchItems(
         : undefined;
 
     normalized.push({
-      title: clampUtf16Safe(titleRaw, 200),
+      title: clampUtf16Safe(titleRaw, RESEARCH_MAX_TITLE_CHARS),
       url: urlCheck.url,
       siteName: clampUtf16Safe(siteNameRaw, 64),
       snippet: clampUtf16Safe(snippetRaw, 500),
@@ -1284,8 +1907,10 @@ export function createResearchRoutes(
       }
 
       if (!upstream.ok) {
+        // Read bounded buffer, redact full text FIRST, then truncate so keys straddling 300 chars never leak.
         const { bytes } = await readUpstreamBytesWithCap(upstream, 4_096);
-        const rawErr = redactSecret(utf8Decoder.decode(bytes).slice(0, 300), apiKey);
+        const fullRedacted = redactSecret(utf8Decoder.decode(bytes), apiKey);
+        const safeErrSnippet = clampUtf16Safe(fullRedacted, 300);
         if (upstream.status === 429) {
           const retryAfter = upstream.headers.get("retry-after");
           if (retryAfter) {
@@ -1304,8 +1929,8 @@ export function createResearchRoutes(
           {
             ok: false,
             error:
-              rawErr.length > 0
-                ? `Search provider "${provider}" returned HTTP ${upstream.status}: ${rawErr}`
+              safeErrSnippet.length > 0
+                ? `Search provider "${provider}" returned HTTP ${upstream.status}: ${safeErrSnippet}`
                 : `Search provider "${provider}" returned HTTP ${upstream.status}`,
             upstreamStatus: upstream.status,
           },
@@ -1337,7 +1962,7 @@ export function createResearchRoutes(
         200,
       );
     } catch (err) {
-      if (isTimeoutError(err, timeoutHandle)) {
+      if (!c.req.raw.signal.aborted && isTimeoutError(err, timeoutHandle)) {
         return c.json(
           { ok: false, error: `Upstream search request timed out after ${timeoutMs}ms` },
           504,
@@ -1419,7 +2044,7 @@ export function createResearchRoutes(
       let upstream: Response | null = null;
 
       while (true) {
-        // Gate 3b: Optional DoH / injected DNS private-IP precheck per hop.
+        // Gate 3b: Fail-closed DoH / injected DNS private-IP & CNAME precheck per hop.
         const dnsCheck = await runDnsSsrfPrecheck(
           currentHostname,
           fetchImpl,
@@ -1564,20 +2189,32 @@ export function createResearchRoutes(
       const siteName = normalizeSiteName(finalUrlString);
 
       // Gate 5: Edge HTML -> clean Markdown sanitization (never return raw HTML).
-      let title = siteName || finalUrlString;
+      let title = clampUtf16Safe(siteName || finalUrlString, RESEARCH_MAX_TITLE_CHARS);
       let cleanedContent: string;
 
       if (mediaType === "text/html" || mediaType === "application/xhtml+xml") {
         const sanitized = await sanitizeHtmlAtEdge(rawText, finalUrlString);
         if (sanitized.title.length > 0) {
-          title = clampUtf16Safe(sanitized.title, 200);
+          title = clampUtf16Safe(sanitized.title, RESEARCH_MAX_TITLE_CHARS);
         }
         cleanedContent = sanitized.markdown;
       } else if (mediaType === "application/json") {
-        try {
-          cleanedContent = JSON.stringify(JSON.parse(rawText), null, 2);
-        } catch {
-          cleanedContent = rawText.replace(/\r\n?/g, "\n").trim();
+        // P1-1: Only pretty-print small, bounded-depth JSON to prevent 400x indentation OOM.
+        const compact = rawText.replace(/\r\n?/g, "\n").trim();
+        if (compact.length <= maxChars) {
+          try {
+            const parsedJson: unknown = JSON.parse(compact);
+            if (!exceedsJsonDepth(parsedJson, RESEARCH_MAX_JSON_PRETTY_DEPTH)) {
+              const pretty = JSON.stringify(parsedJson, null, 2);
+              cleanedContent = pretty.length <= maxChars * 2 ? pretty : compact;
+            } else {
+              cleanedContent = compact;
+            }
+          } catch {
+            cleanedContent = compact;
+          }
+        } else {
+          cleanedContent = compact;
         }
       } else {
         cleanedContent = rawText.replace(/\r\n?/g, "\n").trim();
@@ -1601,7 +2238,7 @@ export function createResearchRoutes(
 
       return c.json(payload, 200);
     } catch (err) {
-      if (isTimeoutError(err, timeoutHandle)) {
+      if (!c.req.raw.signal.aborted && isTimeoutError(err, timeoutHandle)) {
         return c.json(
           {
             ok: false,

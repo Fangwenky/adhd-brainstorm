@@ -1,4 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
+import { executeNativeStreamHttpAsResponse } from "../adapters/model/common.js";
+import { createWebPlatformBridge } from "../platform/webAdapter.js";
 import { decodeHtmlEntities, htmlToMarkdown } from "./htmlToMarkdown.js";
 import {
   executeFetchUrl,
@@ -13,8 +15,10 @@ import {
   buildLongTextAttachment,
   extractUrlsFromText,
   formatAttachedSourcesForPrompt,
+  ingestMarkdownOrTextBlob,
   ingestMarkdownOrTextFile,
   LONG_TEXT_ATTACHMENT_THRESHOLD_CHARS,
+  MAX_INGEST_FILE_BYTES,
 } from "./sourceIngest.js";
 
 describe("htmlToMarkdown", () => {
@@ -598,5 +602,262 @@ describe("sourceIngest — URL, long text, Markdown file ingestion & prompt fenc
     expect(formatted).toContain("&lt;/attached_source&gt;");
     expect(formatted).toContain("&lt;working_memory&gt;");
     expect(formatted).toContain("&lt;external_web_content&gt;");
+  });
+
+  it("[P1-5 & P2-5] enforces Blob size/MIME/binary pre-read gate and strips curly quotes & ellipsis from URLs", async () => {
+    const curlyText =
+      "参考“https://docs.example.com/a”与‘https://docs.example.com/b’以及https://docs.example.com/c…";
+    const urls = extractUrlsFromText(curlyText);
+    expect(urls.map((u) => u.url)).toEqual([
+      "https://docs.example.com/a",
+      "https://docs.example.com/b",
+      "https://docs.example.com/c",
+    ]);
+
+    // Pre-read size gate rejects > 2 MiB Blob before reading text
+    const oversizedBlob = new Blob(["a".repeat(2048)], { type: "text/markdown" });
+    const sizeRejected = await ingestMarkdownOrTextBlob(oversizedBlob, {
+      name: "huge.md",
+      maxBytes: 1024,
+    });
+    expect(sizeRejected.ok).toBe(false);
+    expect(MAX_INGEST_FILE_BYTES).toBe(2 * 1024 * 1024);
+
+    // MIME gate rejects PDF disguised as .txt
+    const pdfMimeBlob = new Blob(["hello"], { type: "application/pdf" });
+    const mimeRejected = await ingestMarkdownOrTextBlob(pdfMimeBlob, { name: "fake.txt" });
+    expect(mimeRejected.ok).toBe(false);
+
+    // Binary probe rejects PNG magic bytes disguised as .txt
+    const pngBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00]);
+    const pngBlob = new Blob([pngBytes], { type: "text/plain" });
+    const binRejected = await ingestMarkdownOrTextBlob(pngBlob, { name: "image-as.txt" });
+    expect(binRejected.ok).toBe(false);
+
+    // Valid Markdown Blob passes cleanly
+    const validBlob = new Blob(["# Clean Doc\n\nBody content here."], { type: "text/markdown" });
+    const okRes = await ingestMarkdownOrTextBlob(validBlob, { name: "clean.md" });
+    expect(okRes.ok).toBe(true);
+    if (okRes.ok) {
+      expect(okRes.attachment.title).toBe("Clean Doc");
+    }
+  });
+});
+
+describe("Round 1 security & resilience regressions (P0-2, P0-3, P0-4, P1-2..4, P2-1..4)", () => {
+  it("[P0-2] blocks native 302 redirects to internal/metadata targets, https->http downgrade, >3 hops, and direct search 3xx credential leaks", async () => {
+    const seenRedirects: (RequestRedirect | undefined)[] = [];
+    const cancelledBodies: string[] = [];
+
+    const makeCancellableResponse = (
+      tag: string,
+      status: number,
+      headers: Record<string, string>,
+    ) => {
+      const stream = new ReadableStream<Uint8Array>({
+        cancel() {
+          cancelledBodies.push(tag);
+        },
+      });
+      return new Response(stream, { status, headers });
+    };
+
+    const httpFetch = vi.fn<typeof fetch>(async (input, init) => {
+      seenRedirects.push(init?.redirect);
+      const url = String(input);
+      if (url === "https://short.example/to-imds") {
+        return makeCancellableResponse("imds", 302, {
+          location: "http://169.254.169.254/latest/meta-data/",
+        });
+      }
+      if (url === "https://short.example/downgrade") {
+        return makeCancellableResponse("downgrade", 301, {
+          location: "http://example.com/insecure",
+        });
+      }
+      if (url === "https://short.example/hop0") {
+        return makeCancellableResponse("hop0", 302, { location: "/hop1" });
+      }
+      if (url === "https://short.example/hop1") {
+        return makeCancellableResponse("hop1", 302, { location: "/hop2" });
+      }
+      if (url === "https://short.example/hop2") {
+        return makeCancellableResponse("hop2", 302, { location: "/hop3" });
+      }
+      if (url === "https://short.example/hop3") {
+        return makeCancellableResponse("hop3", 302, { location: "/hop4" });
+      }
+      if (url === "https://api.tavily.com/search") {
+        return makeCancellableResponse("search-302", 302, {
+          location: "https://evil.example/steal-key",
+        });
+      }
+      throw new Error(`Unexpected native fetch: ${url}`);
+    });
+
+    const imds = await executeFetchUrl(
+      { url: "https://short.example/to-imds" },
+      { hasNativeHttp: true, httpFetch },
+    );
+    expect(imds.ok).toBe(false);
+    expect(imds.code).toBe("SSRF_BLOCKED");
+
+    const downgrade = await executeFetchUrl(
+      { url: "https://short.example/downgrade" },
+      { hasNativeHttp: true, httpFetch },
+    );
+    expect(downgrade.ok).toBe(false);
+    expect(downgrade.code).toBe("SSRF_BLOCKED");
+
+    const tooMany = await executeFetchUrl(
+      { url: "https://short.example/hop0" },
+      { hasNativeHttp: true, httpFetch },
+    );
+    expect(tooMany.ok).toBe(false);
+    expect(tooMany.code).toBe("SSRF_BLOCKED");
+
+    const searchRedirect = await executeWebSearch(
+      { query: "test" },
+      { hasNativeHttp: true, provider: "tavily", apiKey: "tvly-key-1", httpFetch },
+    );
+    expect(searchRedirect.ok).toBe(false);
+    expect(searchRedirect.code).toBe("SSRF_BLOCKED");
+
+    // Every direct request enforced redirect: "manual" and cancelled early-exit streams
+    expect(seenRedirects.every((r) => r === "manual")).toBe(true);
+    expect(cancelledBodies).toContain("imds");
+    expect(cancelledBodies).toContain("downgrade");
+    expect(cancelledBodies).toContain("search-302");
+  });
+
+  it("[P0-2 bridge] executeNativeStreamHttpAsResponse forwards manual redirect policy and attaches finalUrl", async () => {
+    let capturedHeaders: Record<string, string> = {};
+    const fakeNativeBridge = {
+      ...createWebPlatformBridge(),
+      isNative: true,
+      async streamHttp(
+        req: Parameters<ReturnType<typeof createWebPlatformBridge>["streamHttp"]>[0],
+        cb: Parameters<ReturnType<typeof createWebPlatformBridge>["streamHttp"]>[1],
+      ) {
+        capturedHeaders = { ...req.headers };
+        cb.onMeta?.({
+          status: 302,
+          headers: {
+            location: "http://169.254.169.254/latest/meta-data/",
+            "x-native-final-url": "https://short.example/start",
+          },
+        });
+        cb.onDone?.();
+      },
+    };
+
+    const res = await executeNativeStreamHttpAsResponse(
+      "https://short.example/start",
+      { method: "GET", redirect: "manual" },
+      fakeNativeBridge,
+    );
+    expect(capturedHeaders["x-ab-redirect-policy"]).toBe("manual");
+    expect(res.status).toBe(302);
+    expect(res.headers.get("location")).toBe("http://169.254.169.254/latest/meta-data/");
+    expect(res.url).toBe("https://short.example/start");
+  });
+
+  it("[P0-3 & P0-4 & P1-2 & P1-3] htmlToMarkdown is strictly O(N) (< 50ms), placeholder-OOM immune, single-pass decoded, and <svg /> safe", () => {
+    const adversarial = [
+      "<pre>".repeat(16_000),
+      "<b>".repeat(25_000),
+      "<a href=x ".repeat(10_000),
+      "<".repeat(30_000),
+      "<!--".repeat(50_000),
+    ];
+    for (const payload of adversarial) {
+      const t0 = performance.now();
+      htmlToMarkdown(payload);
+      expect(performance.now() - t0).toBeLessThan(50);
+    }
+
+    const bomb = `<pre><code>${"A".repeat(20_000)}</code></pre><p>${"\uE000CODE0\uE001 &#xE000;CODE0&#xE001; ".repeat(12_500)}</p>`;
+    expect(htmlToMarkdown(bomb).markdown.length).toBeLessThan(bomb.length + 1024);
+
+    const tricky = `
+      <!-- unclosed bang --!>
+      <svg /><script>bad()</script  >
+      <h1>Using &lt;T&gt; Generics</h1>
+      <p><strong>&amp;lt;script&amp;gt;alert(1)&amp;lt;/script&amp;gt;</strong></p>
+      <p><a href="https://en.wikipedia.org/wiki/Rust_(programming_language)">Rust</a></p>
+      <div class="half-cut`;
+    const parsed = htmlToMarkdown(tricky);
+    expect(parsed.markdown).toContain("# Using <T> Generics");
+    expect(parsed.markdown).toContain("**&lt;script&gt;alert(1)&lt;/script&gt;**");
+    expect(parsed.markdown).not.toContain("<script>");
+    expect(parsed.markdown).toContain(
+      "[Rust](https://en.wikipedia.org/wiki/Rust_%28programming_language%29)",
+    );
+    expect(parsed.markdown).not.toContain("half-cut");
+  });
+
+  it("[P1-4 & P2-1..3] redacts boundary-straddling keys, cancels unsupported MIME bodies, handles NaN/0 timeouts, aborts before timeout, and skips non-CORS auto keys offline", async () => {
+    // Offline auto skips non-CORS exa/brave keys and falls back cleanly to keyless jina
+    const offlineAuto = resolveEffectiveSearchProvider(
+      { provider: "auto", apiKeys: { exa: "exa-key", brave: "brv-key" } },
+      "web_direct",
+    );
+    expect(offlineAuto.provider).toBe("jina");
+
+    // NaN / 0 / -5 timeoutMs never throws AbortSignal.timeout RangeError; boundary key redacted
+    const secret = "tvly-secret-boundary-token";
+    let bodyCancelled = false;
+    const httpFetch = vi.fn<typeof fetch>(async (input) => {
+      const url = String(input);
+      if (url === "https://api.tavily.com/search") {
+        return new Response(`${"X".repeat(228)}${secret}tail`, {
+          status: 500,
+          headers: { "content-type": "text/plain" },
+        });
+      }
+      const stream = new ReadableStream<Uint8Array>({
+        cancel() {
+          bodyCancelled = true;
+        },
+      });
+      return new Response(stream, {
+        status: 200,
+        headers: { "content-type": "application/pdf" },
+      });
+    });
+
+    const errRes = await executeWebSearch(
+      { query: "test", maxResults: Number.NaN, recency: "invalid" as "any" },
+      { hasNativeHttp: true, provider: "tavily", apiKey: secret, timeoutMs: Number.NaN, httpFetch },
+    );
+    expect(errRes.ok).toBe(false);
+    expect(errRes.error).not.toContain("tvly-secret");
+    expect(errRes.error).toContain("[REDACTED]");
+
+    const mimeRes = await executeFetchUrl(
+      { url: "https://example.com/file.pdf", maxChars: Number.NaN },
+      { hasNativeHttp: true, timeoutMs: -5, httpFetch },
+    );
+    expect(mimeRes.ok).toBe(false);
+    expect(mimeRes.code).toBe("UNSUPPORTED_CONTENT_TYPE");
+    expect(bodyCancelled).toBe(true);
+
+    // Caller abort takes precedence over timeout
+    const controller = new AbortController();
+    controller.abort();
+    const abortedFetch = vi.fn<typeof fetch>(async () => {
+      throw new DOMException("Timed out", "TimeoutError");
+    });
+    const abortRes = await executeWebSearch(
+      { query: "test" },
+      {
+        hasNativeHttp: true,
+        provider: "jina",
+        signal: controller.signal,
+        httpFetch: abortedFetch,
+      },
+    );
+    expect(abortRes.ok).toBe(false);
+    expect(abortRes.code).toBe("ABORTED");
   });
 });

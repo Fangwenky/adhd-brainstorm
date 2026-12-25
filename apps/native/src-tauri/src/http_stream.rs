@@ -14,8 +14,16 @@ use url::Url;
 const MAX_REQUEST_ID_LEN: usize = 128;
 const CONNECT_TIMEOUT_SECS: u64 = 30;
 const STREAM_IDLE_TIMEOUT_SECS: u64 = 120;
+const INTERNAL_REDIRECT_POLICY_HEADER: &str = "x-ab-redirect-policy";
+const NATIVE_FINAL_URL_HEADER: &str = "x-native-final-url";
 
 type ActiveStreamMap = HashMap<String, (u64, oneshot::Sender<()>)>;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RedirectPolicy {
+    Follow,
+    Manual,
+}
 
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase", tag = "event", content = "data")]
@@ -23,6 +31,8 @@ pub enum HttpStreamEvent {
     Meta {
         status: u16,
         headers: HashMap<String, String>,
+        #[serde(rename = "finalUrl")]
+        final_url: String,
     },
     Chunk {
         bytes: Vec<u8>,
@@ -35,6 +45,7 @@ pub enum HttpStreamEvent {
 
 pub struct HttpStreamState {
     client: reqwest::Client,
+    no_redirect_client: reqwest::Client,
     active: Arc<Mutex<ActiveStreamMap>>,
     next_gen: AtomicU64,
 }
@@ -51,8 +62,19 @@ impl HttpStreamState {
             .connect_timeout(Duration::from_secs(CONNECT_TIMEOUT_SECS))
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
+        let no_redirect_client = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(CONNECT_TIMEOUT_SECS))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap_or_else(|_| {
+                reqwest::Client::builder()
+                    .redirect(reqwest::redirect::Policy::none())
+                    .build()
+                    .expect("failed to construct no-redirect reqwest client")
+            });
         Self {
             client,
+            no_redirect_client,
             active: Arc::new(Mutex::new(HashMap::new())),
             next_gen: AtomicU64::new(1),
         }
@@ -141,6 +163,16 @@ pub fn validate_http_method(raw_method: &str) -> Result<Method, String> {
     }
 }
 
+pub fn parse_redirect_policy(raw_policy: Option<&str>) -> Result<RedirectPolicy, String> {
+    match raw_policy.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        None | Some("") | Some("follow") => Ok(RedirectPolicy::Follow),
+        Some("manual") => Ok(RedirectPolicy::Manual),
+        Some(other) => Err(format!(
+            "Unsupported redirect_policy '{other}': expected 'follow' or 'manual'"
+        )),
+    }
+}
+
 fn contains_header_injection(input: &str) -> bool {
     input
         .bytes()
@@ -165,6 +197,29 @@ pub fn validate_and_build_headers(headers: &HashMap<String, String>) -> Result<H
     Ok(map)
 }
 
+pub fn resolve_redirect_policy_and_headers(
+    headers: &HashMap<String, String>,
+    explicit_policy: Option<&str>,
+) -> Result<(RedirectPolicy, HeaderMap), String> {
+    let mut header_policy: Option<String> = None;
+    let mut outbound_headers = HashMap::with_capacity(headers.len());
+
+    for (raw_name, raw_value) in headers {
+        if raw_name.trim().eq_ignore_ascii_case(INTERNAL_REDIRECT_POLICY_HEADER) {
+            if contains_header_injection(raw_value) {
+                return Err("Invalid redirect policy header value".to_string());
+            }
+            header_policy = Some(raw_value.clone());
+            continue;
+        }
+        outbound_headers.insert(raw_name.clone(), raw_value.clone());
+    }
+
+    let policy = parse_redirect_policy(explicit_policy.or(header_policy.as_deref()))?;
+    let header_map = validate_and_build_headers(&outbound_headers)?;
+    Ok((policy, header_map))
+}
+
 struct ActiveStreamGuard {
     active: Arc<Mutex<ActiveStreamMap>>,
     request_id: String,
@@ -184,6 +239,7 @@ impl Drop for ActiveStreamGuard {
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub async fn native_http_stream_start(
     state: tauri::State<'_, HttpStreamState>,
     request_id: String,
@@ -191,17 +247,22 @@ pub async fn native_http_stream_start(
     method: String,
     headers: HashMap<String, String>,
     body: Option<String>,
+    redirect_policy: Option<String>,
     on_event: Channel<HttpStreamEvent>,
 ) -> Result<(), String> {
     validate_request_id(&request_id)?;
     let parsed_url = validate_stream_url(&url)?;
     let http_method = validate_http_method(&method)?;
-    let header_map = validate_and_build_headers(&headers)?;
+    let (policy, header_map) =
+        resolve_redirect_policy_and_headers(&headers, redirect_policy.as_deref())?;
 
     let (cancel_tx, mut cancel_rx) = oneshot::channel::<()>();
     let generation = state.register(request_id.clone(), cancel_tx);
 
-    let client = state.client.clone();
+    let client = match policy {
+        RedirectPolicy::Follow => state.client.clone(),
+        RedirectPolicy::Manual => state.no_redirect_client.clone(),
+    };
     let active = Arc::clone(&state.active);
 
     tauri::async_runtime::spawn(async move {
@@ -235,16 +296,21 @@ pub async fn native_http_stream_start(
         };
 
         let status = response.status().as_u16();
+        let final_url = response.url().as_str().to_string();
         let mut resp_headers = HashMap::new();
         for (name, value) in response.headers() {
             if let Ok(val_str) = value.to_str() {
                 resp_headers.insert(name.as_str().to_ascii_lowercase(), val_str.to_string());
             }
         }
+        // Overwrite after copying upstream headers so remote servers can never spoof finalUrl.
+        resp_headers.insert(NATIVE_FINAL_URL_HEADER.to_string(), final_url.clone());
+
         if on_event
             .send(HttpStreamEvent::Meta {
                 status,
                 headers: resp_headers,
+                final_url,
             })
             .is_err()
         {
@@ -302,6 +368,8 @@ pub fn native_http_stream_abort(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
 
     #[test]
     fn validates_allowed_http_and_https_urls_only() {
@@ -345,6 +413,73 @@ mod tests {
         let mut nul_val = HashMap::new();
         nul_val.insert("X-Test".to_string(), "abc\0def".to_string());
         assert!(validate_and_build_headers(&nul_val).is_err());
+    }
+
+    #[test]
+    fn resolves_redirect_policy_and_strips_internal_control_header() {
+        assert_eq!(parse_redirect_policy(None).unwrap(), RedirectPolicy::Follow);
+        assert_eq!(parse_redirect_policy(Some("follow")).unwrap(), RedirectPolicy::Follow);
+        assert_eq!(parse_redirect_policy(Some("manual")).unwrap(), RedirectPolicy::Manual);
+        assert!(parse_redirect_policy(Some("error")).is_err());
+
+        let mut raw_headers = HashMap::new();
+        raw_headers.insert("Accept".to_string(), "text/html".to_string());
+        raw_headers.insert(INTERNAL_REDIRECT_POLICY_HEADER.to_string(), "manual".to_string());
+        let (policy, outbound) = resolve_redirect_policy_and_headers(&raw_headers, None).unwrap();
+        assert_eq!(policy, RedirectPolicy::Manual);
+        assert!(outbound.get(INTERNAL_REDIRECT_POLICY_HEADER).is_none());
+        assert_eq!(outbound.get("accept").unwrap(), "text/html");
+    }
+
+    #[test]
+    fn serializes_meta_event_with_final_url_and_location_header() {
+        let mut headers = HashMap::new();
+        headers.insert(
+            "location".to_string(),
+            "http://169.254.169.254/latest/meta-data/".to_string(),
+        );
+        headers.insert(
+            NATIVE_FINAL_URL_HEADER.to_string(),
+            "https://short.example/redirect".to_string(),
+        );
+        let event = HttpStreamEvent::Meta {
+            status: 302,
+            headers,
+            final_url: "https://short.example/redirect".to_string(),
+        };
+        let serialized = serde_json::to_value(&event).unwrap();
+        assert_eq!(serialized["event"], "meta");
+        assert_eq!(serialized["data"]["status"], 302);
+        assert_eq!(serialized["data"]["finalUrl"], "https://short.example/redirect");
+        assert_eq!(
+            serialized["data"]["headers"]["location"],
+            "http://169.254.169.254/latest/meta-data/"
+        );
+    }
+
+    #[tokio::test]
+    async fn no_redirect_client_stops_at_302_without_following_location() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            if let Ok((mut socket, _)) = listener.accept().await {
+                let mut buf = [0u8; 1024];
+                let _ = socket.read(&mut buf).await;
+                let resp = "HTTP/1.1 302 Found\r\nLocation: http://169.254.169.254/latest/meta-data/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                let _ = socket.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let state = HttpStreamState::new();
+        let target = format!("http://{addr}/start");
+        let resp = state.no_redirect_client.get(&target).send().await.unwrap();
+        assert_eq!(resp.status().as_u16(), 302);
+        let location = resp.headers().get("location").and_then(|v| v.to_str().ok());
+        assert_eq!(location, Some("http://169.254.169.254/latest/meta-data/"));
+        assert_eq!(resp.url().as_str(), target);
+
+        let _ = server.await;
     }
 
     #[tokio::test]

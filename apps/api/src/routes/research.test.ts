@@ -5,7 +5,9 @@ import { createTestD1Database, type TestD1Handle } from "../test/sqlite-d1.js";
 import type { AppEnv } from "../types.js";
 import { createAuthRoutes } from "./auth.js";
 import {
+  convertHtmlToCleanMarkdown,
   createResearchRoutes,
+  isBlockedResolvedIp,
   RESEARCH_FETCH_RATE_LIMIT,
   RESEARCH_MAX_CONTENT_CHARS,
   RESEARCH_MAX_FETCH_BYTES,
@@ -956,5 +958,253 @@ describe("Worker research proxy (/api/research/search & /api/research/fetch)", (
     expect(data.content).not.toContain("<iframe");
     expect(data.content).not.toContain("javascript:");
     expect(data.content).not.toMatch(/<(?:html|body|div|p|h1|script|style|iframe)\b/i);
+  });
+
+  // ---------------------------------------------------------------------------
+  // Round 1 Security & Performance Regressions (P0-1, P0-3, P0-4, P1-1..4, P2-6, CORS)
+  // ---------------------------------------------------------------------------
+
+  it("[P0-1] fails closed on DoH HTTP 500, network error, non-NOERROR status, empty answers, malicious CNAME, and unknown IPs", async () => {
+    expect(isBlockedResolvedIp("not-an-ip")).toBe(true);
+    expect(isBlockedResolvedIp("unknown.format")).toBe(true);
+    expect(isBlockedResolvedIp("93.184.216.34")).toBe(false);
+
+    // RFC 1035 hostname lengths, *.metadata.goog, and protocol/port mismatch
+    const tooLongLabel = `https://${"a".repeat(64)}.example.com/`;
+    const tooLongHost = `https://${"a.".repeat(130)}example.com/`;
+    for (const bad of [
+      tooLongLabel,
+      tooLongHost,
+      "https://sub.metadata.goog/computeMetadata/v1/",
+      "http://example.com:443/page",
+      "https://example.com:80/page",
+    ]) {
+      expect(validateResearchFetchUrl(bad).ok, `Expected block for ${bad}`).toBe(false);
+    }
+
+    const fetchMock = vi.fn<typeof fetch>(async (input) => {
+      const url = String(input);
+      if (url.startsWith("https://cloudflare-dns.com/dns-query")) {
+        if (url.includes("name=doh-500.example")) {
+          return new Response("Internal Server Error", { status: 500 });
+        }
+        if (url.includes("name=doh-neterr.example")) {
+          throw new Error("DoH network failure");
+        }
+        if (url.includes("name=doh-servfail.example")) {
+          return new Response(JSON.stringify({ Status: 2, Answer: [] }), {
+            status: 200,
+            headers: { "content-type": "application/dns-json" },
+          });
+        }
+        if (url.includes("name=doh-empty.example")) {
+          return new Response(JSON.stringify({ Status: 0, Answer: [] }), {
+            status: 200,
+            headers: { "content-type": "application/dns-json" },
+          });
+        }
+        if (url.includes("name=doh-cname-imds.example")) {
+          return new Response(
+            JSON.stringify({
+              Status: 0,
+              Answer: [
+                { name: "doh-cname-imds.example", type: 5, data: "metadata.google.internal." },
+                { name: "metadata.google.internal", type: 1, data: "93.184.216.34" },
+              ],
+            }),
+            { status: 200, headers: { "content-type": "application/dns-json" } },
+          );
+        }
+        if (url.includes("name=doh-v4-only.example")) {
+          if (url.includes("type=A")) {
+            return new Response(
+              JSON.stringify({
+                Status: 0,
+                Answer: [{ name: "doh-v4-only.example", type: 1, data: "93.184.216.34" }],
+              }),
+              { status: 200, headers: { "content-type": "application/dns-json" } },
+            );
+          }
+          // Legitimate empty AAAA response when A returned a valid public IP
+          return new Response(JSON.stringify({ Status: 0 }), {
+            status: 200,
+            headers: { "content-type": "application/dns-json" },
+          });
+        }
+      }
+      return new Response("public ok", {
+        status: 200,
+        headers: { "content-type": "text/plain" },
+      });
+    });
+
+    const { app, env, authHeaders } = await setupResearchApp(fetchMock, {
+      researchOptions: { enableDohPrecheck: true },
+    });
+
+    for (const host of [
+      "doh-500.example",
+      "doh-neterr.example",
+      "doh-servfail.example",
+      "doh-empty.example",
+      "doh-cname-imds.example",
+    ]) {
+      const res = await app.request(
+        "https://worker.example/api/research/fetch",
+        {
+          method: "POST",
+          headers: authHeaders,
+          body: JSON.stringify({ url: `https://${host}/doc` }),
+        },
+        env,
+      );
+      expect(res.status, `Expected 403 fail-closed for ${host}`).toBe(403);
+    }
+
+    // Valid IPv4-only host (A returns public IP, AAAA legitimately empty with Status 0) succeeds
+    const v4OnlyRes = await app.request(
+      "https://worker.example/api/research/fetch",
+      {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({ url: "https://doh-v4-only.example/doc" }),
+      },
+      env,
+    );
+    expect(v4OnlyRes.status).toBe(200);
+  });
+
+  it("[P0-3 & P0-4] parses adversarial ReDoS HTML in < 50ms and is immune to code placeholder OOM amplification", () => {
+    const payloads = [
+      "<pre>".repeat(16_000),
+      "<b>".repeat(25_000),
+      "<a href=x ".repeat(10_000),
+      "<".repeat(30_000),
+      "<!--".repeat(50_000),
+    ];
+
+    for (const payload of payloads) {
+      const t0 = performance.now();
+      const out = convertHtmlToCleanMarkdown(payload, "https://example.com");
+      const elapsed = performance.now() - t0;
+      expect(elapsed, `Expected linear O(N) parse (< 50ms), took ${elapsed}ms`).toBeLessThan(50);
+      expect(out.markdown.length).toBeLessThanOrEqual(payload.length + 32);
+    }
+
+    // Placeholder OOM bomb: 1 large <pre> + 25,000 literal & entity-encoded placeholder tokens
+    const bigPre = `<pre><code>${"X".repeat(20_000)}</code></pre>`;
+    const bomb = `${bigPre}<p>${"\uE000CODE0\uE001 &#xE000;CODE0&#xE001; ".repeat(12_500)}</p>`;
+    const out = convertHtmlToCleanMarkdown(bomb, "https://example.com");
+    expect(out.markdown.length).toBeLessThan(bomb.length + 1024);
+  });
+
+  it("[P1-1] skips pretty-printing on deeply nested or oversized JSON to avoid indentation OOM", async () => {
+    const deepJson = `${"[".repeat(40)}1${"]".repeat(40)}`;
+    const fetchMock = vi.fn<typeof fetch>(async () => {
+      return new Response(deepJson, {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    });
+
+    const { app, env, authHeaders } = await setupResearchApp(fetchMock);
+    const res = await app.request(
+      "https://worker.example/api/research/fetch",
+      {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({ url: "https://api.example.com/deep.json", maxChars: 512 }),
+      },
+      env,
+    );
+    expect(res.status).toBe(200);
+    const data = (await res.json()) as { content: string };
+    // Stays compact (no newline/indentation explosion)
+    expect(data.content).toBe(deepJson);
+  });
+
+  it("[P1-2, P1-3, P2-6] handles self-closing <svg />, </script >, --!>, single-pass entity decode, trailing half-cut tag, and link parens", () => {
+    const html = `<!doctype html>
+<html>
+  <head><title>${"T".repeat(300)}</title></head>
+  <body>
+    <!-- comment closed with bang --!>
+    <svg viewBox="0 0 10 10" />
+    <script>evil();</script   >
+    <h1>Using &lt;T&gt; Generics</h1>
+    <p><strong>&amp;lt;script&amp;gt;alert(1)&amp;lt;/script&amp;gt;</strong></p>
+    <p>See <a href="https://en.wikipedia.org/wiki/Rust_(programming_language)">Rust</a></p>
+    <div class="truncated-at-512k`;
+
+    const res = convertHtmlToCleanMarkdown(html, "https://example.com");
+    expect(res.title.length).toBe(200);
+    expect(res.markdown).toContain("# Using <T> Generics");
+    expect(res.markdown).toContain("**&lt;script&gt;alert(1)&lt;/script&gt;**");
+    expect(res.markdown).not.toContain("<script>");
+    expect(res.markdown).toContain(
+      "[Rust](https://en.wikipedia.org/wiki/Rust_%28programming_language%29)",
+    );
+    expect(res.markdown).not.toContain("truncated-at-512k");
+    expect(res.markdown).not.toContain("comment closed");
+    expect(res.markdown).not.toContain("evil()");
+  });
+
+  it("[P1-4] redacts BYOK search key even when it straddles the 300-char error truncation boundary", async () => {
+    const secret = "tvly-boundary-secret-9988776655";
+    const errorPayload = `${"E".repeat(290)}${secret}${"F".repeat(50)}`;
+    const fetchMock = vi.fn<typeof fetch>(async () => {
+      return new Response(errorPayload, {
+        status: 500,
+        headers: { "content-type": "text/plain" },
+      });
+    });
+
+    const { app, env, authHeaders } = await setupResearchApp(fetchMock);
+    const res = await app.request(
+      "https://worker.example/api/research/search",
+      {
+        method: "POST",
+        headers: { ...authHeaders, "x-search-api-key": secret },
+        body: JSON.stringify({ provider: "tavily", query: "boundary test" }),
+      },
+      env,
+    );
+    expect(res.status).toBe(502);
+    const body = (await res.json()) as { error: string };
+    expect(body.error).not.toContain("tvly-boundary");
+    expect(body.error).toContain("[REDACTED]");
+  });
+
+  it("[Cross-boundary #1] allows X-Search-Api-Key in CORS preflight and marks /api/research as sensitive (no-store)", async () => {
+    const fetchMock = vi.fn<typeof fetch>();
+    const { app, env } = await setupResearchApp(fetchMock);
+
+    const preflight = await app.request(
+      "https://worker.example/api/research/search",
+      {
+        method: "OPTIONS",
+        headers: {
+          origin: "tauri://localhost",
+          "access-control-request-method": "POST",
+          "access-control-request-headers": "content-type, authorization, x-search-api-key",
+        },
+      },
+      env,
+    );
+    expect(preflight.status).toBe(204);
+    expect(preflight.headers.get("access-control-allow-origin")).toBe("tauri://localhost");
+    expect(preflight.headers.get("access-control-allow-headers")).toContain("X-Search-Api-Key");
+    expect(preflight.headers.get("cache-control")).toBe("no-store");
+
+    const blockedOrigin = await app.request(
+      "https://worker.example/api/research/search",
+      {
+        method: "OPTIONS",
+        headers: { origin: "https://evil.example" },
+      },
+      env,
+    );
+    expect(blockedOrigin.status).toBe(403);
+    expect(blockedOrigin.headers.get("cache-control")).toBe("no-store");
   });
 });
