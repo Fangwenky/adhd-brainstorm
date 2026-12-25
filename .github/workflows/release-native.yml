@@ -650,6 +650,7 @@ jobs:
       - name: Create or update GitHub Draft Release
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
           GITHUB_SHA_ENV: ${{ github.sha }}
         run: |
           set -euo pipefail
@@ -661,21 +662,23 @@ jobs:
             exit 1
           fi
 
-          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
-            is_draft="$(gh release view "$RELEASE_TAG" --json isDraft --jq '.isDraft')"
+          if gh release view "$RELEASE_TAG" --repo "$GH_REPO" >/dev/null 2>&1; then
+            is_draft="$(gh release view "$RELEASE_TAG" --repo "$GH_REPO" --json isDraft --jq '.isDraft')"
             if [ "$is_draft" != "true" ]; then
               echo "ERROR: Release $RELEASE_TAG already exists and is published (isDraft=$is_draft). Refusing to overwrite assets or revert it to draft." >&2
               exit 1
             fi
             echo "Existing draft release $RELEASE_TAG found; uploading assets with --clobber and updating draft notes."
-            gh release upload "$RELEASE_TAG" "${ASSETS[@]}" --clobber
+            gh release upload "$RELEASE_TAG" "${ASSETS[@]}" --repo "$GH_REPO" --clobber
             gh release edit "$RELEASE_TAG" \
+              --repo "$GH_REPO" \
               --draft \
               --title "ADHD-Brainstorm ${RELEASE_TAG}" \
               --notes-file "$RUNNER_TEMP/release-notes.md"
           else
             echo "Creating new Draft Release for $RELEASE_TAG targeting $GITHUB_SHA_ENV."
             gh release create "$RELEASE_TAG" "${ASSETS[@]}" \
+              --repo "$GH_REPO" \
               --draft \
               --target "$GITHUB_SHA_ENV" \
               --title "ADHD-Brainstorm ${RELEASE_TAG}" \
