@@ -18,6 +18,7 @@ import { SpatialApp } from "./components/SpatialApp.js";
 import { MasterKeyStore } from "./crypto/masterKeyStore.js";
 import { deriveMasterKey, encryptSecretWithMasterKey } from "./crypto/secretVault.js";
 import { resolveTopBackLayer } from "./hooks/useMobileBackNavigation.js";
+import { loadLocalPreferences } from "./persistence/localPreferences.js";
 import {
   clearBoundServerConfig,
   flushServerConfigBackupForTest,
@@ -36,9 +37,11 @@ import {
   __setNativeRuntimeOverrideForTest,
   __setPlatformBridgeForTest,
   createTauriPlatformBridge,
+  MACOS_MENU_EVENT,
   type TauriHttpStreamEventPayload,
   type TauriIpcBindings,
 } from "./platform/index.js";
+import { dispatchMacosMenuAction } from "./platform/macos/index.js";
 import { registerServiceWorker } from "./pwa/registerServiceWorker.js";
 import {
   __resetNativeAuthHydrationForTest,
@@ -1520,5 +1523,175 @@ describe("v1.0-M0 Native Foundation: serverConfigStore, authClient, SW guard, BY
       expect(await keyStore.loadMasterKey(vaultSalt)).toBeNull();
       expect(await storage.getLocalSecret("prof-cloud-1")).toBeNull();
     });
+  });
+
+  it("wires macOS MACOS_MENU_EVENT toggle-theme and Shift+Cmd+L to real SpatialApp React theme state, blocks behind fullscreen gates, and cleans up on unmount", async () => {
+    __setNativeRuntimeOverrideForTest({ isNative: true, platform: "macos" });
+    const { bridge, invoked } = createMockNativeBridge({ platform: "macos" });
+    __setPlatformBridgeForTest(bridge);
+
+    const mockFetch: typeof fetch = vi.fn(async () => makeJsonResponse({ ok: true }));
+    const storage = new MemoryStorage();
+    const { unmount } = render(<SpatialApp storage={storage} fetchImpl={mockFetch} />);
+
+    // Cold start displays blocking fullscreen NativeConnectGate
+    await waitFor(() => {
+      expect(document.querySelector("[data-native-connect-gate]")).not.toBeNull();
+      expect(document.documentElement.dataset.theme).toBe("paper");
+    });
+
+    // While blocking gate is open, both MACOS_MENU_EVENT toggle-theme and Shift+Cmd+L are safely blocked
+    act(() => {
+      window.dispatchEvent(
+        new CustomEvent(MACOS_MENU_EVENT, {
+          detail: { action: "toggle-theme" },
+          cancelable: true,
+        }),
+      );
+      window.dispatchEvent(
+        new KeyboardEvent("keydown", {
+          key: "L",
+          code: "KeyL",
+          metaKey: true,
+          shiftKey: true,
+          bubbles: true,
+          cancelable: true,
+        }),
+      );
+    });
+    expect(document.documentElement.dataset.theme).toBe("paper");
+    expect(loadLocalPreferences().theme).toBe("paper");
+
+    // Dismiss gate by entering offline canvas
+    fireEvent.click(screen.getByRole("button", { name: "先不连云端，本地离线使用" }));
+    await waitFor(() => {
+      expect(document.querySelector("[data-native-connect-gate]")).toBeNull();
+    });
+
+    // 1. Both direct MACOS_MENU_EVENT and dispatchMacosMenuAction("toggle-theme") flip paper <-> star
+    //    across React state, DOM, localStorage, and native window theme
+    const menuEventToStar = new CustomEvent(MACOS_MENU_EVENT, {
+      detail: { action: "toggle-theme" },
+      cancelable: true,
+    });
+    act(() => {
+      window.dispatchEvent(menuEventToStar);
+    });
+    expect(menuEventToStar.defaultPrevented).toBe(true);
+    await waitFor(() => {
+      expect(document.documentElement.dataset.theme).toBe("star");
+      expect(loadLocalPreferences().theme).toBe("star");
+      expect(
+        invoked.some(
+          (entry) => entry.cmd === "plugin:window|set_theme" && entry.args?.value === "dark",
+        ),
+      ).toBe(true);
+    });
+
+    // 2. macOS adapter dispatchMacosMenuAction("toggle-theme") routes through MACOS_MENU_EVENT to flip star -> paper
+    let dispatched = false;
+    act(() => {
+      dispatched = dispatchMacosMenuAction("toggle-theme", bridge);
+    });
+    expect(dispatched).toBe(true);
+    await waitFor(() => {
+      expect(document.documentElement.dataset.theme).toBe("paper");
+      expect(loadLocalPreferences().theme).toBe("paper");
+      const themeCalls = invoked.filter((entry) => entry.cmd === "plugin:window|set_theme");
+      expect(themeCalls[themeCalls.length - 1]?.args?.value).toBe("light");
+    });
+
+    // 3. Shift+Cmd+L keyboard shortcut flips paper -> star and back star -> paper
+    const shortcutToStar = new KeyboardEvent("keydown", {
+      key: "L",
+      code: "KeyL",
+      metaKey: true,
+      shiftKey: true,
+      bubbles: true,
+      cancelable: true,
+    });
+    act(() => {
+      window.dispatchEvent(shortcutToStar);
+    });
+    expect(shortcutToStar.defaultPrevented).toBe(true);
+    await waitFor(() => {
+      expect(document.documentElement.dataset.theme).toBe("star");
+      expect(loadLocalPreferences().theme).toBe("star");
+    });
+
+    act(() => {
+      window.dispatchEvent(
+        new KeyboardEvent("keydown", {
+          key: "l",
+          code: "KeyL",
+          metaKey: true,
+          shiftKey: true,
+          bubbles: true,
+          cancelable: true,
+        }),
+      );
+    });
+    await waitFor(() => {
+      expect(document.documentElement.dataset.theme).toBe("paper");
+      expect(loadLocalPreferences().theme).toBe("paper");
+    });
+
+    // 4. Unmounting SpatialApp removes MACOS_MENU_EVENT listener cleanly (no stale toggles)
+    unmount();
+    const afterUnmountEvent = new CustomEvent(MACOS_MENU_EVENT, {
+      detail: { action: "toggle-theme" },
+      cancelable: true,
+    });
+    window.dispatchEvent(afterUnmountEvent);
+    expect(afterUnmountEvent.defaultPrevented).toBe(false);
+    expect(document.documentElement.dataset.theme).toBe("paper");
+    expect(loadLocalPreferences().theme).toBe("paper");
+  });
+
+  it("blocks MACOS_MENU_EVENT toggle-theme and Shift+Cmd+L when same-origin blocking AuthGateModal is open", async () => {
+    __resetNativeRuntimeForTest();
+    const mockFetch: typeof fetch = vi.fn(async (input) => {
+      const url = String(input);
+      if (url.endsWith("/api/auth/status")) {
+        return makeJsonResponse({
+          initialized: true,
+          authenticated: false,
+          hasEnvPassword: false,
+          hasUsername: true,
+          username: null,
+          vaultSalt: null,
+        });
+      }
+      return makeJsonResponse({ ok: true });
+    });
+
+    const storage = new MemoryStorage();
+    render(<SpatialApp storage={storage} fetchImpl={mockFetch} />);
+
+    await waitFor(() => {
+      expect(document.querySelector(".auth-gate")).not.toBeNull();
+      expect(document.documentElement.dataset.theme).toBe("paper");
+    });
+
+    const ev = new CustomEvent(MACOS_MENU_EVENT, {
+      detail: { action: "toggle-theme" },
+      cancelable: true,
+    });
+    act(() => {
+      window.dispatchEvent(ev);
+      window.dispatchEvent(
+        new KeyboardEvent("keydown", {
+          key: "L",
+          code: "KeyL",
+          metaKey: true,
+          shiftKey: true,
+          bubbles: true,
+          cancelable: true,
+        }),
+      );
+    });
+    expect(ev.defaultPrevented).toBe(false);
+    expect(document.documentElement.dataset.theme).toBe("paper");
+    expect(loadLocalPreferences().theme).toBe("paper");
   });
 });

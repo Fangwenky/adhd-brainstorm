@@ -1,0 +1,683 @@
+name: Release Native Clients
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag_name:
+        description: "Optional release tag name (e.g. v1.0.0). Defaults to v<version> from tauri.conf.json."
+        required: false
+        type: string
+        default: ""
+      publish_draft_release:
+        description: "Publish or update a GitHub Draft Release with all 3 native bundles and SHA256SUMS.txt"
+        required: false
+        type: boolean
+        default: false
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  build-macos:
+    name: Build macOS DMG
+    runs-on: macos-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Resolve release version metadata
+        env:
+          INPUT_TAG_NAME: ${{ inputs.tag_name }}
+          GITHUB_REF_NAME_ENV: ${{ github.ref_name }}
+          GITHUB_REF_TYPE_ENV: ${{ github.ref_type }}
+        run: |
+          set -euo pipefail
+          node -e '
+            const fs = require("node:fs");
+            const tauriConf = JSON.parse(fs.readFileSync("apps/native/src-tauri/tauri.conf.json", "utf8"));
+            const fallbackVersion = String(tauriConf.version || "1.0.0").trim();
+            const rawTag =
+              process.env.GITHUB_REF_TYPE_ENV === "tag"
+                ? String(process.env.GITHUB_REF_NAME_ENV || "").trim()
+                : String(process.env.INPUT_TAG_NAME || "").trim();
+            const effectiveTag = rawTag || `v${fallbackVersion}`;
+            if (!/^[A-Za-z0-9._-]+$/.test(effectiveTag)) {
+              console.error(`Invalid release tag name: ${effectiveTag}`);
+              process.exit(1);
+            }
+            const version = effectiveTag.replace(/^v/i, "") || fallbackVersion;
+            fs.appendFileSync(process.env.GITHUB_ENV, `RELEASE_TAG=${effectiveTag}\nRELEASE_VERSION=${version}\n`);
+            console.log(`Resolved RELEASE_TAG=${effectiveTag} RELEASE_VERSION=${version}`);
+          '
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Setup Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: apps/native/src-tauri
+
+      - name: Prepare frontendDist placeholder for cargo test
+        run: mkdir -p apps/web/dist
+
+      - name: Check Rust formatting & run unit tests
+        run: |
+          cargo fmt --manifest-path apps/native/src-tauri/Cargo.toml --check
+          cargo test --manifest-path apps/native/src-tauri/Cargo.toml
+
+      - name: Build macOS DMG bundle
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY_SECRET: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          set -euo pipefail
+          if [ -n "${APPLE_CERTIFICATE:-}" ]; then
+            echo "APPLE_CERTIFICATE secret detected: building signed macOS DMG."
+            if [ -n "${APPLE_SIGNING_IDENTITY_SECRET:-}" ]; then
+              export APPLE_SIGNING_IDENTITY="$APPLE_SIGNING_IDENTITY_SECRET"
+            else
+              unset APPLE_SIGNING_IDENTITY
+            fi
+            for v in APPLE_CERTIFICATE_PASSWORD APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID; do
+              if [ -z "${!v:-}" ]; then
+                unset "$v"
+              fi
+            done
+          else
+            echo "APPLE_CERTIFICATE not configured: using Ad-hoc signing (APPLE_SIGNING_IDENTITY='-')."
+            export APPLE_SIGNING_IDENTITY="-"
+            unset APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID
+          fi
+          pnpm --dir apps/native tauri build --config src-tauri/tauri.macos.conf.json --bundles dmg
+
+      - name: Stage macOS DMG and SHA-256 checksum
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          DMG_FILES=(apps/native/src-tauri/target/release/bundle/dmg/*.dmg)
+          if [ "${#DMG_FILES[@]}" -eq 0 ]; then
+            echo "ERROR: No .dmg artifact found under apps/native/src-tauri/target/release/bundle/dmg/" >&2
+            exit 1
+          fi
+          SRC_DMG="${DMG_FILES[0]}"
+          SIZE_BYTES="$(stat -f%z "$SRC_DMG")"
+          if [ "$SIZE_BYTES" -le 0 ]; then
+            echo "ERROR: DMG artifact is empty: $SRC_DMG" >&2
+            exit 1
+          fi
+
+          HOST_ARCH="$(uname -m)"
+          case "$HOST_ARCH" in
+            arm64|aarch64) ARCH_LABEL="aarch64" ;;
+            x86_64) ARCH_LABEL="x64" ;;
+            *) ARCH_LABEL="$HOST_ARCH" ;;
+          esac
+
+          STAGE_DIR="$RUNNER_TEMP/release-macos"
+          mkdir -p "$STAGE_DIR"
+          DMG_NAME="ADHD-Brainstorm_${RELEASE_VERSION}_macos-${ARCH_LABEL}.dmg"
+          DEST_DMG="$STAGE_DIR/$DMG_NAME"
+          cp "$SRC_DMG" "$DEST_DMG"
+
+          DMG_SHA256="$(shasum -a 256 "$DEST_DMG" | awk '{print tolower($1)}')"
+          printf '%s  %s\n' "$DMG_SHA256" "$DMG_NAME" > "${DEST_DMG}.sha256"
+          (cd "$STAGE_DIR" && shasum -a 256 -c "${DMG_NAME}.sha256")
+
+          DMG_HUMAN="$(ls -lh "$DEST_DMG" | awk '{print $5}')"
+          echo "Staged macOS DMG: $DEST_DMG ($SIZE_BYTES bytes / $DMG_HUMAN)"
+          echo "SHA-256: $DMG_SHA256"
+          {
+            echo "### macOS DMG Artifact"
+            echo "- File: \`${DMG_NAME}\`"
+            echo "- Size: **${DMG_HUMAN}** (${SIZE_BYTES} bytes)"
+            echo "- SHA-256: \`${DMG_SHA256}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload macOS DMG artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-macos-dmg
+          path: ${{ runner.temp }}/release-macos/*
+          retention-days: 14
+          if-no-files-found: error
+
+  build-windows:
+    name: Build Windows NSIS Installer
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Resolve release version metadata
+        shell: pwsh
+        env:
+          INPUT_TAG_NAME: ${{ inputs.tag_name }}
+          GITHUB_REF_NAME_ENV: ${{ github.ref_name }}
+          GITHUB_REF_TYPE_ENV: ${{ github.ref_type }}
+        run: |
+          node -e '
+            const fs = require("node:fs");
+            const tauriConf = JSON.parse(fs.readFileSync("apps/native/src-tauri/tauri.conf.json", "utf8"));
+            const fallbackVersion = String(tauriConf.version || "1.0.0").trim();
+            const rawTag =
+              process.env.GITHUB_REF_TYPE_ENV === "tag"
+                ? String(process.env.GITHUB_REF_NAME_ENV || "").trim()
+                : String(process.env.INPUT_TAG_NAME || "").trim();
+            const effectiveTag = rawTag || `v${fallbackVersion}`;
+            if (!/^[A-Za-z0-9._-]+$/.test(effectiveTag)) {
+              console.error(`Invalid release tag name: ${effectiveTag}`);
+              process.exit(1);
+            }
+            const version = effectiveTag.replace(/^v/i, "") || fallbackVersion;
+            fs.appendFileSync(process.env.GITHUB_ENV, `RELEASE_TAG=${effectiveTag}\nRELEASE_VERSION=${version}\n`);
+            console.log(`Resolved RELEASE_TAG=${effectiveTag} RELEASE_VERSION=${version}`);
+          '
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Setup Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: apps/native/src-tauri
+
+      - name: Prepare frontendDist placeholder for compile-time context
+        shell: pwsh
+        run: New-Item -ItemType Directory -Force -Path apps/web/dist | Out-Null
+
+      - name: Run Windows Rust unit tests
+        run: cargo test --manifest-path apps/native/src-tauri/Cargo.toml
+
+      - name: Build Windows NSIS installer
+        run: pnpm --dir apps/native tauri build --config src-tauri/tauri.windows.conf.json --bundles nsis
+
+      - name: Stage Windows NSIS installer and SHA-256 checksum
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $nsisDir = "apps/native/src-tauri/target/release/bundle/nsis"
+          if (-not (Test-Path $nsisDir)) {
+            Write-Error "NSIS output directory not found: $nsisDir"
+            exit 1
+          }
+          $installers = @(Get-ChildItem -Path $nsisDir -Filter "*-setup.exe" -File | Sort-Object Name)
+          if (-not $installers -or $installers.Count -eq 0) {
+            Write-Error "No NSIS *-setup.exe artifact found in $nsisDir"
+            exit 1
+          }
+          $srcExe = $installers[0]
+          if ($srcExe.Length -le 0) {
+            Write-Error "NSIS installer is empty: $($srcExe.FullName)"
+            exit 1
+          }
+
+          $stageDir = Join-Path $env:RUNNER_TEMP "release-windows"
+          New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
+
+          $exeName = "ADHD-Brainstorm_$($env:RELEASE_VERSION)_windows-x64-setup.exe"
+          $destExe = Join-Path $stageDir $exeName
+          Copy-Item -Path $srcExe.FullName -Destination $destExe -Force
+
+          $sha256 = (Get-FileHash -Path $destExe -Algorithm SHA256).Hash.ToLowerInvariant()
+          $checksumPath = "$destExe.sha256"
+          $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
+          [System.IO.File]::WriteAllText($checksumPath, "$sha256  $exeName`n", $utf8NoBom)
+
+          $sizeMb = [Math]::Round($srcExe.Length / 1MB, 2)
+          Write-Host "Staged Windows NSIS installer: $exeName ($($srcExe.Length) bytes / $sizeMb MB)"
+          Write-Host "SHA-256: $sha256"
+          @(
+            "### Windows NSIS Installer Artifact"
+            "- File: ``$exeName``"
+            "- Size: **$sizeMb MB** ($($srcExe.Length) bytes)"
+            "- SHA-256: ``$sha256``"
+          ) | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+
+      - name: Upload Windows NSIS installer artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-windows-nsis
+          path: ${{ runner.temp }}/release-windows/*
+          retention-days: 14
+          if-no-files-found: error
+
+  build-android:
+    name: Build Android aarch64 APK
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Resolve release version metadata
+        env:
+          INPUT_TAG_NAME: ${{ inputs.tag_name }}
+          GITHUB_REF_NAME_ENV: ${{ github.ref_name }}
+          GITHUB_REF_TYPE_ENV: ${{ github.ref_type }}
+        run: |
+          set -euo pipefail
+          node -e '
+            const fs = require("node:fs");
+            const tauriConf = JSON.parse(fs.readFileSync("apps/native/src-tauri/tauri.conf.json", "utf8"));
+            const fallbackVersion = String(tauriConf.version || "1.0.0").trim();
+            const rawTag =
+              process.env.GITHUB_REF_TYPE_ENV === "tag"
+                ? String(process.env.GITHUB_REF_NAME_ENV || "").trim()
+                : String(process.env.INPUT_TAG_NAME || "").trim();
+            const effectiveTag = rawTag || `v${fallbackVersion}`;
+            if (!/^[A-Za-z0-9._-]+$/.test(effectiveTag)) {
+              console.error(`Invalid release tag name: ${effectiveTag}`);
+              process.exit(1);
+            }
+            const version = effectiveTag.replace(/^v/i, "") || fallbackVersion;
+            fs.appendFileSync(process.env.GITHUB_ENV, `RELEASE_TAG=${effectiveTag}\nRELEASE_VERSION=${version}\n`);
+            console.log(`Resolved RELEASE_TAG=${effectiveTag} RELEASE_VERSION=${version}`);
+          '
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Setup Rust stable with aarch64-linux-android target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: apps/native/src-tauri
+          key: android-aarch64
+
+      - name: Setup Gradle cache
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Configure Android SDK and NDK environment
+        run: |
+          set -euo pipefail
+          SDK_DIR="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          if [ ! -d "$SDK_DIR" ]; then
+            echo "Android SDK directory not found at $SDK_DIR" >&2
+            exit 1
+          fi
+
+          NDK_DIR="${ANDROID_NDK_HOME:-${ANDROID_NDK_LATEST_HOME:-}}"
+          if [ -z "$NDK_DIR" ] || [ ! -d "$NDK_DIR" ]; then
+            if [ -d "$SDK_DIR/ndk" ]; then
+              NDK_DIR="$(ls -d "$SDK_DIR/ndk/"* 2>/dev/null | sort -V | tail -n 1 || true)"
+            fi
+          fi
+          if [ -z "$NDK_DIR" ] || [ ! -d "$NDK_DIR" ]; then
+            yes | "$SDK_DIR/cmdline-tools/latest/bin/sdkmanager" "ndk;27.2.12479018"
+            NDK_DIR="$SDK_DIR/ndk/27.2.12479018"
+          fi
+
+          echo "ANDROID_HOME=$SDK_DIR" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK_DIR" >> "$GITHUB_ENV"
+          echo "NDK_HOME=$NDK_DIR" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_HOME=$NDK_DIR" >> "$GITHUB_ENV"
+          echo "Resolved ANDROID_HOME=$SDK_DIR"
+          echo "Resolved NDK_HOME=$NDK_DIR"
+
+      - name: Install workspace and native CLI dependencies
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm --dir apps/native install
+
+      - name: Prepare frontendDist directory for Tauri Android init
+        run: mkdir -p apps/web/dist
+
+      - name: Initialize Tauri Android project
+        run: pnpm --dir apps/native tauri android init --ci
+
+      - name: Apply deterministic Android native patches
+        run: node apps/native/android-patches/apply-android-patches.mjs
+
+      - name: Configure Android APK signing keystore
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          GEN_DIR="apps/native/src-tauri/gen/android"
+          KEYSTORE_PROPS="$GEN_DIR/keystore.properties"
+
+          if [ -n "$ANDROID_KEYSTORE_BASE64" ] && [ -n "$ANDROID_KEYSTORE_PASSWORD" ] && [ -n "$ANDROID_KEY_ALIAS" ]; then
+            echo "Using persistent release keystore from GitHub Secrets."
+            KEYSTORE_PATH="$RUNNER_TEMP/release-keystore.jks"
+            printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$KEYSTORE_PATH"
+            chmod 600 "$KEYSTORE_PATH"
+            SIGN_STORE_PASS="$ANDROID_KEYSTORE_PASSWORD"
+            SIGN_KEY_ALIAS="$ANDROID_KEY_ALIAS"
+            SIGN_KEY_PASS="${ANDROID_KEY_PASSWORD:-$ANDROID_KEYSTORE_PASSWORD}"
+          else
+            echo "GitHub release keystore secrets not configured; generating fallback self-signed release keystore."
+            KEYSTORE_PATH="$RUNNER_TEMP/release-ephemeral-keystore.jks"
+            SIGN_STORE_PASS="adhd-release-fallback-signing-key"
+            SIGN_KEY_ALIAS="adhd-release-fallback"
+            SIGN_KEY_PASS="$SIGN_STORE_PASS"
+            keytool -genkeypair \
+              -v \
+              -keystore "$KEYSTORE_PATH" \
+              -storetype PKCS12 \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 3650 \
+              -alias "$SIGN_KEY_ALIAS" \
+              -storepass "$SIGN_STORE_PASS" \
+              -keypass "$SIGN_KEY_PASS" \
+              -dname "CN=ADHD-Brainstorm Release, OU=Android, O=ADHD-Brainstorm, L=Local, S=Local, C=US"
+          fi
+
+          SIGN_STORE_FILE="$KEYSTORE_PATH" \
+          SIGN_STORE_PASS="$SIGN_STORE_PASS" \
+          SIGN_KEY_ALIAS="$SIGN_KEY_ALIAS" \
+          SIGN_KEY_PASS="$SIGN_KEY_PASS" \
+          KEYSTORE_PROPS="$KEYSTORE_PROPS" \
+          node -e '
+            const fs = require("node:fs");
+            const escapePropValue = (raw) =>
+              String(raw)
+                .replace(/\\/g, "\\\\")
+                .replace(/\r/g, "\\r")
+                .replace(/\n/g, "\\n")
+                .replace(/\t/g, "\\t")
+                .replace(/([=:#!])/g, "\\$1")
+                .replace(/^ /, "\\ ");
+            const lines = [
+              `storeFile=${escapePropValue(process.env.SIGN_STORE_FILE)}`,
+              `storePassword=${escapePropValue(process.env.SIGN_STORE_PASS)}`,
+              `keyAlias=${escapePropValue(process.env.SIGN_KEY_ALIAS)}`,
+              `keyPassword=${escapePropValue(process.env.SIGN_KEY_PASS)}`,
+            ];
+            fs.writeFileSync(process.env.KEYSTORE_PROPS, `${lines.join("\n")}\n`, { mode: 0o600 });
+          '
+
+      - name: Build Android aarch64 APK
+        run: pnpm --dir apps/native tauri android build --apk --target aarch64
+
+      - name: Verify APK signature and stage release artifact
+        run: |
+          set -euo pipefail
+          APK_OUT_DIR="apps/native/src-tauri/gen/android/app/build/outputs/apk"
+          echo "APK files produced under $APK_OUT_DIR:"
+          find "$APK_OUT_DIR" -type f -name '*.apk' -ls
+
+          APK_FILE="$(find "$APK_OUT_DIR" -type f -name '*release*.apk' ! -name '*unsigned*' | sort | head -n 1 || true)"
+          if [ -z "$APK_FILE" ]; then
+            APK_FILE="$(find "$APK_OUT_DIR" -type f -name '*.apk' | sort | head -n 1 || true)"
+          fi
+          if [ -z "$APK_FILE" ] || [ ! -s "$APK_FILE" ]; then
+            echo "ERROR: Expected non-empty .apk file was not produced!" >&2
+            exit 1
+          fi
+
+          STAGE_DIR="$RUNNER_TEMP/release-android"
+          mkdir -p "$STAGE_DIR"
+          APK_NAME="ADHD-Brainstorm_${RELEASE_VERSION}_android-aarch64.apk"
+          STAGED_APK="$STAGE_DIR/$APK_NAME"
+          cp "$APK_FILE" "$STAGED_APK"
+
+          APKSIGNER="$(find "$ANDROID_HOME/build-tools" -type f -name apksigner 2>/dev/null | sort -V | tail -n 1 || true)"
+          if [ -z "$APKSIGNER" ]; then
+            echo "ERROR: apksigner tool not found under $ANDROID_HOME/build-tools" >&2
+            exit 1
+          fi
+          "$APKSIGNER" verify --print-certs "$STAGED_APK"
+
+          APK_BYTES="$(stat -c%s "$STAGED_APK")"
+          APK_HUMAN="$(ls -lh "$STAGED_APK" | awk '{print $5}')"
+          APK_SHA256="$(sha256sum "$STAGED_APK" | awk '{print tolower($1)}')"
+          printf '%s  %s\n' "$APK_SHA256" "$APK_NAME" > "${STAGED_APK}.sha256"
+          (cd "$STAGE_DIR" && sha256sum -c "${APK_NAME}.sha256")
+
+          echo "Staged Android APK: $STAGED_APK ($APK_BYTES bytes / $APK_HUMAN)"
+          echo "SHA-256: $APK_SHA256"
+          {
+            echo "### Android aarch64 APK Artifact"
+            echo "- File: \`${APK_NAME}\`"
+            echo "- Size: **${APK_HUMAN}** (${APK_BYTES} bytes)"
+            echo "- SHA-256: \`${APK_SHA256}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload Android aarch64 APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-android-apk
+          path: ${{ runner.temp }}/release-android/*
+          retention-days: 14
+          if-no-files-found: error
+
+  publish-draft-release:
+    name: Assemble SHA256SUMS & Publish Draft Release
+    needs: [build-macos, build-windows, build-android]
+    if: startsWith(github.ref, 'refs/tags/v') || inputs.publish_draft_release == true
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Resolve release tag and version
+        env:
+          INPUT_TAG_NAME: ${{ inputs.tag_name }}
+          GITHUB_REF_NAME_ENV: ${{ github.ref_name }}
+          GITHUB_REF_TYPE_ENV: ${{ github.ref_type }}
+        run: |
+          set -euo pipefail
+          node -e '
+            const fs = require("node:fs");
+            const tauriConf = JSON.parse(fs.readFileSync("apps/native/src-tauri/tauri.conf.json", "utf8"));
+            const fallbackVersion = String(tauriConf.version || "1.0.0").trim();
+            const rawTag =
+              process.env.GITHUB_REF_TYPE_ENV === "tag"
+                ? String(process.env.GITHUB_REF_NAME_ENV || "").trim()
+                : String(process.env.INPUT_TAG_NAME || "").trim();
+            const effectiveTag = rawTag || `v${fallbackVersion}`;
+            if (!/^[A-Za-z0-9._-]+$/.test(effectiveTag)) {
+              console.error(`Invalid release tag name: ${effectiveTag}`);
+              process.exit(1);
+            }
+            const version = effectiveTag.replace(/^v/i, "") || fallbackVersion;
+            fs.appendFileSync(process.env.GITHUB_ENV, `RELEASE_TAG=${effectiveTag}\nRELEASE_VERSION=${version}\n`);
+            console.log(`Resolved RELEASE_TAG=${effectiveTag} RELEASE_VERSION=${version}`);
+          '
+
+      - name: Download all 3 native platform artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          path: ${{ runner.temp }}/release-assets
+          merge-multiple: true
+
+      - name: Verify checksums, generate SHA256SUMS.txt and bilingual Release Notes
+        run: |
+          set -euo pipefail
+          ASSET_DIR="$RUNNER_TEMP/release-assets"
+          cd "$ASSET_DIR"
+          ls -lh
+
+          shopt -s nullglob
+          DMGS=(*.dmg)
+          EXES=(*-setup.exe)
+          APKS=(*.apk)
+
+          if [ "${#DMGS[@]}" -eq 0 ] || [ "${#EXES[@]}" -eq 0 ] || [ "${#APKS[@]}" -eq 0 ]; then
+            echo "ERROR: Missing expected platform artifacts (dmg=${#DMGS[@]}, exe=${#EXES[@]}, apk=${#APKS[@]})" >&2
+            exit 1
+          fi
+
+          # Validate per-artifact checksums produced by each build job
+          SHA_FILES=(*.sha256)
+          if [ "${#SHA_FILES[@]}" -ne 3 ]; then
+            echo "ERROR: Expected exactly 3 .sha256 checksum files, found ${#SHA_FILES[@]} (${SHA_FILES[*]:-none})" >&2
+            exit 1
+          fi
+          for sum_file in "${SHA_FILES[@]}"; do
+            sha256sum -c "$sum_file"
+          done
+
+          # Generate canonical sorted SHA256SUMS.txt covering all binary installers
+          sha256sum "${DMGS[@]}" "${EXES[@]}" "${APKS[@]}" | LC_ALL=C sort -k2 > SHA256SUMS.txt
+          sha256sum -c SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+          DMG_FILE="${DMGS[0]}"
+          EXE_FILE="${EXES[0]}"
+          APK_FILE="${APKS[0]}"
+          NOTES_FILE="$RUNNER_TEMP/release-notes.md"
+
+          cat > "$NOTES_FILE" <<EOF
+          # ADHD-Brainstorm ${RELEASE_TAG} Native Clients
+
+          三端原生客户端（macOS / Windows / Android）与 Web 端 100% 共享核心空间画布与私有云同步协议。
+
+          Native clients for macOS, Windows, and Android built on Tauri v2 with the shared Rust zero-CORS BYOK streaming core and 100% Web core parity.
+
+          ---
+
+          ## 安装包与校验 / Downloads & Verification
+
+          | Platform | Artifact |
+          | --- | --- |
+          | macOS (Apple Silicon) | \`${DMG_FILE}\` |
+          | Windows (x64 NSIS) | \`${EXE_FILE}\` |
+          | Android (arm64-v8a / aarch64) | \`${APK_FILE}\` |
+          | Checksums | \`SHA256SUMS.txt\` |
+
+          校验命令 / Verify integrity:
+
+          \`\`\`sh
+          # macOS / Linux
+          shasum -a 256 -c SHA256SUMS.txt
+
+          # Windows (PowerShell)
+          Get-FileHash .\\${EXE_FILE} -Algorithm SHA256
+          \`\`\`
+
+          ---
+
+          ## 首次安装与打开指南 / First-Run Installation Guide
+
+          ### macOS (Sequoia 15+ / macOS 11+)
+          当前社区构建默认使用 Ad-hoc 签名，首次打开可能出现「无法验证开发者」提示：
+          1. 将 \`ADHD-Brainstorm.app\` 拖入 **应用程序 (Applications)** 文件夹；
+          2. 尝试打开后，前往 **系统设置 → 隐私与安全性 → 仍要打开**（System Settings → Privacy & Security → Open Anyway）；
+          3. 或在终端执行一行命令清除隔离属性后直接双击启动：
+
+          \`\`\`sh
+          xattr -cr "/Applications/ADHD-Brainstorm.app"
+          \`\`\`
+
+          ### Windows (Windows 10 / 11 x64)
+          下载并运行 \`${EXE_FILE}\`（NSIS 当前用户安装器，自动检测/引导 WebView2）：
+          - 如弹出 Windows Defender SmartScreen 蓝屏提示，点击 **更多信息 → 仍要运行**（More info → Run anyway）。
+
+          ### Android (Android 7.0+ / arm64-v8a)
+          下载 \`${APK_FILE}\` 到手机并点击安装：
+          - 首次安装需在系统提示中开启 **允许安装来自此来源的应用**（Allow from this source）；
+          - **覆盖升级提示**：保留应用数据覆盖升级需前后版本使用同一签名 Keystore；若从临时签名包切换到正式签名包，请先同步云端数据后卸载旧版再安装。
+
+          ---
+
+          ## 四端私有云同步 & 本地离线模式 / 4-Platform Cloud Sync & Local-First Offline
+
+          - **四端实时云同步（Web / macOS / Windows / Android）**：首次启动输入个人 Cloudflare Worker 地址（例如 \`https://your-worker.workers.dev\`）与账号密码即可自动连接并实时同步所有画布、卡片、聊天与 E2EE 加密模型密钥。
+          - **Local-First 离线优先**：点击 **「先不连云端，本地离线使用」** 即可零配置离线使用全部画布与直连 BYOK 模型能力（支持本机/局域网 Ollama）；后续随时可在「设置 → 同步与安全」绑定云端并将本地画布合并上传。
+          - 更多架构说明与正式代码签名配置见仓库文档：\`docs/native-clients.md\`。
+          EOF
+
+      - name: Create or update GitHub Draft Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_SHA_ENV: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/release-assets"
+          shopt -s nullglob
+          ASSETS=(*.dmg *-setup.exe *.apk SHA256SUMS.txt)
+          if [ "${#ASSETS[@]}" -lt 4 ]; then
+            echo "ERROR: Expected .dmg, -setup.exe, .apk, and SHA256SUMS.txt; found: ${ASSETS[*]}" >&2
+            exit 1
+          fi
+
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            is_draft="$(gh release view "$RELEASE_TAG" --json isDraft --jq '.isDraft')"
+            if [ "$is_draft" != "true" ]; then
+              echo "ERROR: Release $RELEASE_TAG already exists and is published (isDraft=$is_draft). Refusing to overwrite assets or revert it to draft." >&2
+              exit 1
+            fi
+            echo "Existing draft release $RELEASE_TAG found; uploading assets with --clobber and updating draft notes."
+            gh release upload "$RELEASE_TAG" "${ASSETS[@]}" --clobber
+            gh release edit "$RELEASE_TAG" \
+              --draft \
+              --title "ADHD-Brainstorm ${RELEASE_TAG}" \
+              --notes-file "$RUNNER_TEMP/release-notes.md"
+          else
+            echo "Creating new Draft Release for $RELEASE_TAG targeting $GITHUB_SHA_ENV."
+            gh release create "$RELEASE_TAG" "${ASSETS[@]}" \
+              --draft \
+              --target "$GITHUB_SHA_ENV" \
+              --title "ADHD-Brainstorm ${RELEASE_TAG}" \
+              --notes-file "$RUNNER_TEMP/release-notes.md"
+          fi

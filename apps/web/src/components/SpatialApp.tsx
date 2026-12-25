@@ -251,6 +251,7 @@ import {
   initPlatformShell,
   isDesktopNativeRuntime,
   isNativeRuntime,
+  MACOS_MENU_EVENT,
 } from "../platform/index.js";
 import { syncThemeColorMeta } from "../pwa/registerServiceWorker.js";
 import {
@@ -5920,10 +5921,17 @@ export function SpatialApp({
 
   const handleChangeTheme = useCallback(
     (nextTheme: ThemeId) => {
+      themeRef.current = nextTheme;
       updateLocalPrefs({ theme: nextTheme });
     },
     [updateLocalPrefs],
   );
+
+  const handleToggleTheme = useCallback(() => {
+    const nextTheme: ThemeId = themeRef.current === "star" ? "paper" : "star";
+    themeRef.current = nextTheme;
+    updateLocalPrefs({ theme: nextTheme });
+  }, [updateLocalPrefs]);
 
   // Zero-setState / zero-reflow hover group highlighting across DOM cards & Canvas edges
   const handleHoverGroup = useCallback((memberIds: readonly string[] | null) => {
@@ -11835,6 +11843,20 @@ export function SpatialApp({
         return;
       }
 
+      // ⇧⌘L / Ctrl+Shift+L toggles Paper <-> Starfield theme (guarded against blocking gates, IME, key repeat)
+      if (
+        (e.metaKey || e.ctrlKey) &&
+        e.shiftKey &&
+        !e.altKey &&
+        (e.key.toLowerCase() === "l" || e.code === "KeyL")
+      ) {
+        e.preventDefault();
+        if (!e.repeat) {
+          handleToggleTheme();
+        }
+        return;
+      }
+
       // ⌘\ / Ctrl+\ toggles LeftGroupSidebar (guarded against editable inputs, IME, and SettingsModal)
       if (
         (e.metaKey || e.ctrlKey) &&
@@ -12480,6 +12502,7 @@ export function SpatialApp({
     handleSelectionBarAction,
     handleToggleLeftSidebar,
     handleToggleRightPanelForNode,
+    handleToggleTheme,
     handleUndoAction,
     isBoardPairConnected,
     isNodeActivelyStreaming,
@@ -18845,6 +18868,24 @@ export function SpatialApp({
     }
     void getPlatformBridge().windowControls.setTheme(theme === "star" ? "dark" : "light");
   }, [theme]);
+
+  // Listen for native macOS menu events requiring React-owned state (e.g. View -> Toggle Theme).
+  useEffect(() => {
+    const handleMacosMenuEvent = (event: Event) => {
+      if (authGateVisibleRef.current) {
+        return;
+      }
+      const detail = (event as CustomEvent<{ action?: unknown } | null>).detail;
+      if (detail?.action === "toggle-theme") {
+        event.preventDefault();
+        handleToggleTheme();
+      }
+    };
+    window.addEventListener(MACOS_MENU_EVENT, handleMacosMenuEvent);
+    return () => {
+      window.removeEventListener(MACOS_MENU_EVENT, handleMacosMenuEvent);
+    };
+  }, [handleToggleTheme]);
 
   const clearCloseSyncTimer = useCallback(() => {
     if (closeSyncTimeoutRef.current !== null) {

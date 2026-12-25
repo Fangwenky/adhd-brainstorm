@@ -57,6 +57,7 @@ export function initPlatformShell(): () => void {
   }
 }
 
+export { MACOS_MENU_EVENT } from "./macos/index.js";
 export {
   __resetNativeRuntimeForTest,
   __setNativeRuntimeOverrideForTest,

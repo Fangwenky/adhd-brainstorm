@@ -86,7 +86,17 @@ _Edit mode with a 480px Chinese table card and the right-side card-kind switcher
     4. **外观 (`appearance`)**: `纸白` / `星图` theme, `完整` / `减弱` motion preference, and Atlas floating drift toggle (`主页文档卡漂浮`).
     5. **数据 (`data`)**: Pure-frontend Markdown (`.md`) & JSON (`.json`) export for current workspace or full atlas, blank workspace creation, and inline-confirmed demo dataset reset.
 
-> Desktop shell (Tauri v2 + native local CLI bridge) is planned for Phase 2 and is not part of this release.
+---
+
+## Native Clients (macOS / Windows / Android) / 三端原生客户端
+
+ADHD-Brainstorm ships unified **macOS** (`.dmg`), **Windows** (`-setup.exe`), and **Android** (`.apk`) native clients built with **Tauri v2**, sharing 100% of the Web spatial canvas core and a single Rust zero-CORS SSE streaming core:
+
+- **4-Platform Realtime Sync + Local-First Offline**: Connect your personal Cloudflare Worker once to sync canvases, settings, and E2EE model keys across Web, macOS, Windows, and Android — or start offline immediately and merge local canvases later.
+- **Zero-CORS BYOK Direct Streaming**: Stream directly from OpenAI, Anthropic, Gemini, OpenRouter, or local/LAN **Ollama** via the Rust `reqwest` backend without browser CORS limits.
+- **Platform-Native Polish**: macOS Overlay titlebar + native menu bar (`⇧⌘L` theme toggle, `⌘Q` close-sync guard), Windows frameless monochrome caption bar + WebView2 NSIS installer, and Android Edge-to-Edge insets + zero-flash Splash + layered hardware Back navigation.
+
+Full architecture, first-run installation instructions (`xattr -cr`, SmartScreen, Android sideload), and code-signing Secrets reference: **[`docs/native-clients.md`](./docs/native-clients.md)**.
 
 ---
 
@@ -107,7 +117,8 @@ pnpm exec wrangler login && pnpm deploy:cloudflare
 ## Workspace Layout / 目录结构
 
 - `packages/shared` — Shared domain schema (4-kind nodes, workspaces, groups, lossless conversion, bidirectional first-line H1 Markdown contract), DAG topology & prompt assembly, sync protocol (`user_settings` + 5 core entities), model contracts, and theme tokens
-- `apps/web` — React 19 + TypeScript + Vite SPA (spatial canvas, lazy-loaded CodeMirror 6 unified Markdown editor, AuthGateModal, SyncStatusIndicator, SearchBar, LeftGroupSidebar, RightInspectorSidebar, 5-tab SettingsModal, TableCard, Local-First storage, single-passphrase Web Crypto E2EE, SyncEngine, BroadcastChannel tab sync, StreamCoordinator, Markdown/JSON export)
+- `apps/web` — React 19 + TypeScript + Vite SPA (spatial canvas, lazy-loaded CodeMirror 6 unified Markdown editor, AuthGateModal, NativeConnectGate, SyncStatusIndicator, SearchBar, LeftGroupSidebar, RightInspectorSidebar, 5-tab SettingsModal, TableCard, Local-First storage, single-passphrase Web Crypto E2EE, SyncEngine, BroadcastChannel tab sync, StreamCoordinator, PlatformBridge & platform shells, Markdown/JSON export)
+- `apps/native` — Tauri v2 unified native client workspace (shared Rust zero-CORS SSE streaming & secure storage core, macOS Overlay/menu shell, Windows frameless NSIS config, Android deterministic Gradle/Kotlin patches)
 - `apps/api` — Single Cloudflare Worker (Hono `/api/auth/*`, `/api/sync/*`, `/api/proxy/stream` + Static Assets SPA fallback)
 - `migrations/` — Cloudflare D1 SQLite migrations (`0001_init.sql`, `0002_v02_schema.sql`, `0003_v03_sync_settings.sql`)
 - `scripts/deploy-cloudflare.mjs` — Zero-edit Cloudflare D1 auto-provision, remote migration, and Worker deploy engine
