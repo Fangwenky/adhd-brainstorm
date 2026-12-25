@@ -1,0 +1,59 @@
+name: Native Core Check
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - "apps/native/**"
+      - ".github/workflows/native-check.yml"
+  pull_request:
+    paths:
+      - "apps/native/**"
+      - ".github/workflows/native-check.yml"
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  rust-check-and-test:
+    name: Cargo Check & Test (Tauri v2 Core)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Tauri v2 Linux system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libwebkit2gtk-4.1-dev \
+            libappindicator3-dev \
+            librsvg2-dev \
+            patchelf \
+            build-essential \
+            libxdo-dev \
+            libssl-dev \
+            libgtk-3-dev
+
+      - name: Setup Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: apps/native/src-tauri
+
+      - name: Prepare frontendDist placeholder for compile-time context
+        run: mkdir -p apps/web/dist
+
+      - name: Cargo check
+        run: cargo check --manifest-path apps/native/src-tauri/Cargo.toml
+
+      - name: Cargo test
+        run: cargo test --manifest-path apps/native/src-tauri/Cargo.toml
