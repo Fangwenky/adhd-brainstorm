@@ -1,3 +1,5 @@
+import { detectNativePlatform, getPlatformBridge, isNativeRuntime } from "../platform/index.js";
+
 export interface CloudAuthStatus {
   readonly reachable: boolean;
   readonly initialized: boolean;
@@ -6,6 +8,7 @@ export interface CloudAuthStatus {
   readonly hasUsername: boolean;
   readonly username: string | null;
   readonly vaultSalt: string | null;
+  readonly serverVersion?: string | null;
 }
 
 export interface AuthActionResult {
@@ -35,7 +38,10 @@ export type ApiBaseUrlValidationResult =
   | { readonly ok: false; readonly error: string };
 
 const CROSS_ORIGIN_TOKEN_STORAGE_KEY = "adhd_brainstorm_worker_tokens_v1";
+const NATIVE_TOKEN_SECURE_STORAGE_KEY = "adhd_brainstorm_native_worker_tokens_v1";
 const crossOriginTokens = new Map<string, string>();
+let nativeTokenPersistQueue: Promise<void> = Promise.resolve();
+let nativeTokensHydrated = false;
 
 const UNREACHABLE_AUTH_STATUS: CloudAuthStatus = {
   reachable: false,
@@ -174,6 +180,71 @@ function writeSessionTokenMap(entries: Record<string, string>): void {
   }
 }
 
+function persistNativeTokensMap(): void {
+  if (!isNativeRuntime()) {
+    return;
+  }
+  const snapshot: Record<string, string> = {};
+  for (const [k, v] of crossOriginTokens.entries()) {
+    if (v.trim().length > 0) {
+      snapshot[k] = v;
+    }
+  }
+  nativeTokenPersistQueue = nativeTokenPersistQueue
+    .then(async () => {
+      const storage = getPlatformBridge().secureStorage;
+      if (Object.keys(snapshot).length === 0) {
+        await storage.remove(NATIVE_TOKEN_SECURE_STORAGE_KEY);
+      } else {
+        await storage.set(NATIVE_TOKEN_SECURE_STORAGE_KEY, JSON.stringify(snapshot));
+      }
+    })
+    .catch(() => {
+      // Ignore transient native secureStorage failures; in-memory map remains authoritative.
+    });
+}
+
+export function flushNativeAuthTokenPersistenceForTest(): Promise<void> {
+  return nativeTokenPersistQueue;
+}
+
+/**
+ * Hydrates persisted Bearer session tokens from native `PlatformBridge.secureStorage` into memory
+ * before initial cloud status probing so native apps stay signed in across cold restarts.
+ * Web runtime is an immediate no-op (100% zero regression).
+ */
+export async function hydrateNativeAuthTokens(): Promise<void> {
+  if (!isNativeRuntime()) {
+    return;
+  }
+  try {
+    const raw = await getPlatformBridge().secureStorage.get(NATIVE_TOKEN_SECURE_STORAGE_KEY);
+    if (raw) {
+      const parsed: unknown = JSON.parse(raw);
+      if (isPlainRecord(parsed)) {
+        for (const [k, v] of Object.entries(parsed)) {
+          if (typeof v === "string" && v.trim().length > 0 && !crossOriginTokens.has(k)) {
+            crossOriginTokens.set(k, v.trim());
+          }
+        }
+      }
+    }
+  } catch {
+    // Ignore malformed or unavailable native secureStorage state.
+  } finally {
+    nativeTokensHydrated = true;
+  }
+}
+
+export function isNativeAuthTokensHydrated(): boolean {
+  return !isNativeRuntime() || nativeTokensHydrated;
+}
+
+export function __resetNativeAuthHydrationForTest(): void {
+  nativeTokensHydrated = false;
+  crossOriginTokens.clear();
+}
+
 export function getCrossOriginAuthToken(apiBaseUrl: string | undefined): string | null {
   const validated = validateAndNormalizeApiBaseUrl(apiBaseUrl);
   if (!validated.ok || !validated.value || !isCrossOriginApiBaseUrl(validated.value)) {
@@ -183,10 +254,12 @@ export function getCrossOriginAuthToken(apiBaseUrl: string | undefined): string 
   if (inMem) {
     return inMem;
   }
-  const stored = readSessionTokenMap()[validated.value];
-  if (stored) {
-    crossOriginTokens.set(validated.value, stored);
-    return stored;
+  if (!isNativeRuntime()) {
+    const stored = readSessionTokenMap()[validated.value];
+    if (stored) {
+      crossOriginTokens.set(validated.value, stored);
+      return stored;
+    }
   }
   return null;
 }
@@ -198,6 +271,10 @@ export function setCrossOriginAuthToken(apiBaseUrl: string | undefined, token: s
     return;
   }
   crossOriginTokens.set(validated.value, trimmed);
+  if (isNativeRuntime()) {
+    persistNativeTokensMap();
+    return;
+  }
   const map = readSessionTokenMap();
   map[validated.value] = trimmed;
   writeSessionTokenMap(map);
@@ -209,6 +286,10 @@ export function clearCrossOriginAuthToken(apiBaseUrl: string | undefined): void 
     return;
   }
   crossOriginTokens.delete(validated.value);
+  if (isNativeRuntime()) {
+    persistNativeTokensMap();
+    return;
+  }
   const map = readSessionTokenMap();
   if (validated.value in map) {
     delete map[validated.value];
@@ -218,6 +299,10 @@ export function clearCrossOriginAuthToken(apiBaseUrl: string | undefined): void 
 
 export function clearAllCrossOriginAuthTokens(): void {
   crossOriginTokens.clear();
+  if (isNativeRuntime()) {
+    persistNativeTokensMap();
+    return;
+  }
   writeSessionTokenMap({});
 }
 
@@ -278,6 +363,9 @@ export async function probeCloudAuthStatus(
   }
 
   const baseUrl = validated.value;
+  if (isNativeRuntime() && baseUrl.length === 0) {
+    return UNREACHABLE_AUTH_STATUS;
+  }
   const crossOrigin = isCrossOriginApiBaseUrl(baseUrl);
   const bearerToken = crossOrigin ? getCrossOriginAuthToken(baseUrl) : null;
   const headers: Record<string, string> = { Accept: "application/json" };
@@ -312,6 +400,10 @@ export async function probeCloudAuthStatus(
       clearCrossOriginAuthToken(baseUrl);
     }
     const authenticated = parsed.authenticated;
+    const serverVersion =
+      typeof parsed.version === "string" && parsed.version.trim().length > 0
+        ? parsed.version.trim()
+        : undefined;
     return {
       reachable: true,
       initialized: parsed.initialized,
@@ -326,6 +418,7 @@ export async function probeCloudAuthStatus(
         authenticated && typeof parsed.vaultSalt === "string" && parsed.vaultSalt.length > 0
           ? parsed.vaultSalt
           : null,
+      ...(serverVersion !== undefined ? { serverVersion } : {}),
     };
   } catch {
     return UNREACHABLE_AUTH_STATUS;
@@ -353,6 +446,9 @@ async function postAuthJson(
   }
 
   const baseUrl = validated.value;
+  if (isNativeRuntime() && baseUrl.length === 0) {
+    return { ok: false, error: "尚未配置云端服务地址" };
+  }
   const crossOrigin = isCrossOriginApiBaseUrl(baseUrl);
   const bearerToken = crossOrigin ? getCrossOriginAuthToken(baseUrl) : null;
 
@@ -364,9 +460,15 @@ async function postAuthJson(
     headers.Authorization = `Bearer ${bearerToken}`;
   }
 
+  const clientTag = isNativeRuntime()
+    ? detectNativePlatform() === "android"
+      ? "mobile"
+      : "native"
+    : "desktop";
+
   const effectiveBody =
     body !== null && crossOrigin && options?.includeDesktopClientOnCrossOrigin
-      ? { ...body, client: "desktop" }
+      ? { ...body, client: clientTag }
       : body;
 
   const url = `${baseUrl}${path}`;

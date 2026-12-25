@@ -1,4 +1,7 @@
 @import "./themes/tokens.css";
+@import "./platform/macos/macos.css";
+@import "./platform/windows/windows.css";
+@import "./platform/android/android.css";
 
 *,
 *::before,
@@ -9649,5 +9652,319 @@ html[data-kb-open="true"] .unified-panel.is-mobile-sheet .brainstorm-chat__compo
 
   .card.is-growing {
     animation: card-grow-fade-only 120ms ease-out 1 backwards;
+  }
+}
+
+/* ===== v1.0-M0 Native Connect Gate, Cloud Settings & Close Sync Dialog (Pure B&W Semantic Tokens) ===== */
+
+.native-connect {
+  position: fixed;
+  inset: 0;
+  z-index: calc(var(--dialog-z) + 2);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  overflow-y: auto;
+}
+
+.native-connect--fullscreen {
+  background: var(--surface-canvas);
+}
+
+.native-connect--dialog {
+  background: transparent;
+}
+
+.native-connect__shell {
+  position: relative;
+  z-index: 1;
+  width: 100%;
+  min-height: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 20px;
+  pointer-events: none;
+}
+
+.native-connect__brand {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+}
+
+.native-connect__icon {
+  width: 56px;
+  height: 56px;
+  border-radius: 14px;
+  background: var(--ink-1);
+  color: var(--on-ink);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.native-connect__brand-name {
+  font: 600 15px / 20px var(--font-ui);
+  letter-spacing: -0.01em;
+  color: var(--ink-1);
+}
+
+.native-connect__card {
+  width: min(var(--connect-card-w), calc(100vw - 48px));
+  padding: 28px 28px 20px;
+  border-radius: var(--gate-r);
+  background: var(--surface-card);
+  border: 1px solid var(--line-3);
+  box-shadow: var(--shadow-panel);
+  color: var(--ink-1);
+  pointer-events: auto;
+}
+
+.native-connect__probe {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font: 400 12px / 17px var(--font-ui);
+  color: var(--ink-2);
+  margin-top: 2px;
+}
+
+.native-connect__probe--error {
+  color: var(--ink-1);
+}
+
+.native-connect__recents {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 4px;
+}
+
+.native-connect__recent-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: var(--r-pill);
+  border: 1px solid var(--line-3);
+  background: var(--surface-sunken);
+  font: 400 11.5px / 18px var(--font-mono);
+  color: var(--ink-2);
+}
+
+.native-connect__recent-fill {
+  border: 0;
+  padding: 0;
+  background: transparent;
+  font: inherit;
+  color: inherit;
+  cursor: pointer;
+}
+
+.native-connect__recent-fill:hover {
+  color: var(--ink-1);
+}
+
+.native-connect__recent-remove {
+  border: 0;
+  padding: 0 2px;
+  background: transparent;
+  font: 400 12px / 16px var(--font-ui);
+  color: var(--ink-4);
+  cursor: pointer;
+}
+
+.native-connect__recent-remove:hover {
+  color: var(--ink-1);
+}
+
+.native-connect__footer {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.native-connect__footer-sep {
+  color: var(--ink-4);
+  font: 400 12px / 18px var(--font-ui);
+}
+
+.native-connect__meta {
+  font: 400 11px / 16px var(--font-mono);
+  color: var(--ink-4);
+  text-align: center;
+}
+
+@media (max-width: 767px) {
+  .native-connect {
+    top: var(--vv-top, 0px);
+    left: 0;
+    right: 0;
+    bottom: auto;
+    align-items: stretch;
+    justify-content: flex-start;
+    height: var(--vvh, 100dvh);
+    max-height: var(--vvh, 100dvh);
+    overflow-y: auto;
+    padding: calc(20px + var(--sat)) 24px calc(20px + var(--sab));
+    touch-action: pan-y;
+    overscroll-behavior: contain;
+    box-sizing: border-box;
+  }
+
+  html[data-kb-open="true"] .native-connect {
+    padding-bottom: 20px;
+  }
+
+  .native-connect.native-connect--dialog {
+    background: var(--surface-canvas);
+  }
+
+  .native-connect.native-connect--dialog .auth-gate__backdrop {
+    display: none;
+  }
+
+  .native-connect__shell {
+    min-height: auto;
+    justify-content: flex-start;
+    margin-block: auto;
+    gap: 16px;
+  }
+
+  .native-connect__card {
+    width: 100%;
+    max-width: 100%;
+    border: none;
+    border-radius: 0;
+    box-shadow: none;
+    background: transparent;
+    padding: 8px 0;
+  }
+}
+
+.native-modal-scrim {
+  position: fixed;
+  inset: 0;
+  z-index: calc(var(--dialog-z) + 5);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  background: var(--scrim);
+}
+
+.native-modal-card {
+  width: min(380px, calc(100vw - 48px));
+  padding: 24px 24px 20px;
+  border-radius: var(--r-panel);
+  background: var(--surface-card);
+  border: 1px solid var(--line-3);
+  box-shadow: var(--shadow-panel);
+  color: var(--ink-1);
+  display: grid;
+  gap: 14px;
+}
+
+.native-modal-card__title {
+  margin: 0;
+  font: 600 17px / 1.35 var(--font-ui);
+  color: var(--ink-1);
+}
+
+.native-modal-card__desc {
+  margin: 0;
+  font: 400 13px / 1.55 var(--font-ui);
+  color: var(--ink-2);
+}
+
+.native-modal-card__actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 4px;
+}
+
+.native-btn {
+  height: 36px;
+  padding: 0 16px;
+  border-radius: var(--r-ctl);
+  font: 500 13px / 18px var(--font-ui);
+  cursor: pointer;
+  transition:
+    opacity 0.12s ease,
+    background 0.12s ease;
+}
+
+.native-btn:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+.native-btn--outline {
+  background: transparent;
+  color: var(--ink-1);
+  border: 1px solid var(--line-4);
+}
+
+.native-btn--outline:hover:not(:disabled) {
+  background: var(--tint-1);
+}
+
+.native-btn--primary {
+  background: var(--ink-1);
+  color: var(--on-ink);
+  border: 1px solid var(--ink-1);
+}
+
+.native-close-sync__progress {
+  width: 100%;
+  height: 3px;
+  border-radius: var(--r-pill);
+  background: var(--line-2);
+  overflow: hidden;
+}
+
+.native-close-sync__progress-fill {
+  height: 100%;
+  background: var(--ink-1);
+  transition: width 180ms ease-out;
+}
+
+.settings-native-cloud {
+  display: grid;
+  gap: 10px;
+}
+
+.settings-sync-row--stacked {
+  align-items: center;
+}
+
+.settings-sync-row__info {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+}
+
+.settings-sync-row__sub {
+  font: 400 12px / 17px var(--font-ui);
+  color: var(--ink-3);
+  overflow-wrap: anywhere;
+}
+
+@media (max-width: 767px) {
+  .native-connect {
+    padding: calc(20px + var(--sat)) 24px calc(20px + var(--sab));
+  }
+
+  .native-connect__card {
+    width: 100%;
+    padding: 24px 20px 18px;
   }
 }

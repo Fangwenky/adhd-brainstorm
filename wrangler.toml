@@ -14,4 +14,4 @@ database_id = "00000000-0000-0000-0000-000000000000"
 migrations_dir = "migrations"
 
 [vars]
-ALLOWED_ORIGINS = "tauri://localhost,http://tauri.localhost"
+ALLOWED_ORIGINS = "tauri://localhost,http://tauri.localhost,https://tauri.localhost"

@@ -1,4 +1,10 @@
-import type { AdapterRuntimeContext, StreamChunk, StreamErrorCode } from "@adhd-brainstorm/shared";
+import type {
+  AdapterRuntimeContext,
+  PlatformBridge,
+  StreamChunk,
+  StreamErrorCode,
+} from "@adhd-brainstorm/shared";
+import { getPlatformBridge, isNativeRuntime } from "../../platform/index.js";
 
 export const DEFAULT_WORKER_PROXY_PATH = "/api/proxy/stream";
 
@@ -12,6 +18,9 @@ export const LOCAL_MODEL_UNREACHABLE_ERROR_MESSAGE =
   "无法连接到本地模型服务，请确认服务已启动并检查 URL";
 
 export const PROXY_UNREACHABLE_ERROR_MESSAGE = "云端代理连接失败，请检查网络或代理地址配置";
+
+export const NATIVE_PROXY_UNCONNECTED_ERROR_MESSAGE =
+  "未连接云端服务，无法使用 Worker 代理（请先连接云端或关闭「经由我的 Worker 代理」使用原生直连）";
 
 function stripTrailingDotsAndBrackets(hostname: string): string {
   let clean = hostname.trim().toLowerCase();
@@ -149,6 +158,9 @@ export function shouldDefaultUseProxyForUrl(
   rawBaseUrl: string,
   cloudProxyAvailable: boolean,
 ): boolean {
+  if (isNativeRuntime()) {
+    return false;
+  }
   if (!cloudProxyAvailable) {
     return false;
   }
@@ -364,6 +376,15 @@ function buildDirectFetchFailureChunk(
     };
   }
 
+  if (isNativeRuntime() && !explicitCors) {
+    return {
+      type: "error",
+      code: "NETWORK_ERROR",
+      message: sanitized || "原生网络请求失败，请检查网络或服务地址",
+      retryable: true,
+    };
+  }
+
   return {
     type: "error",
     code: explicitCors ? "CORS_BLOCKED" : "NETWORK_ERROR",
@@ -437,6 +458,9 @@ export function resolveProxyUrl(
   }
   if (typeof runtime.proxyUrl === "string" && runtime.proxyUrl.trim().length > 0) {
     return runtime.proxyUrl.trim();
+  }
+  if (isNativeRuntime()) {
+    return null;
   }
   return DEFAULT_WORKER_PROXY_PATH;
 }
@@ -532,6 +556,231 @@ export type StreamingFetchResult =
       readonly usedProxy?: boolean;
     };
 
+function normalizeHeadersRecord(headers?: HeadersInit): Record<string, string> {
+  const out: Record<string, string> = {};
+  if (!headers) {
+    return out;
+  }
+  if (headers instanceof Headers) {
+    headers.forEach((value, key) => {
+      out[key] = value;
+    });
+    return out;
+  }
+  if (Array.isArray(headers)) {
+    for (const [key, value] of headers) {
+      out[key] = value;
+    }
+    return out;
+  }
+  for (const [key, value] of Object.entries(headers)) {
+    if (typeof value === "string") {
+      out[key] = value;
+    }
+  }
+  return out;
+}
+
+function buildSafeResponseHeaders(
+  rawHeaders: Readonly<Record<string, string>> | undefined,
+): Headers {
+  const headers = new Headers();
+  if (!rawHeaders) {
+    return headers;
+  }
+  for (const [key, value] of Object.entries(rawHeaders)) {
+    if (typeof key !== "string" || typeof value !== "string") {
+      continue;
+    }
+    try {
+      headers.append(key, value);
+    } catch {
+      // Ignore invalid/malformed header names or values from upstream responses.
+    }
+  }
+  return headers;
+}
+
+function isNullBodyHttpStatus(status: number): boolean {
+  return status === 101 || status === 204 || status === 205 || status === 304;
+}
+
+/**
+ * Adapts `PlatformBridge.streamHttp` (Rust `reqwest` + Tauri `Channel`) into a standard streaming
+ * Web `Response` (`ReadableStream<Uint8Array>`) so native BYOK model calls bypass WebView CORS
+ * while keeping incremental SSE streaming and `AbortController` cancellation intact.
+ */
+export function executeNativeStreamHttpAsResponse(
+  url: string,
+  init: RequestInit,
+  bridge: PlatformBridge = getPlatformBridge(),
+): Promise<Response> {
+  return new Promise<Response>((resolveResponse, rejectResponse) => {
+    const internalAbort = new AbortController();
+    const externalSignal = init.signal;
+
+    const forwardAbort = () => {
+      internalAbort.abort(externalSignal?.reason);
+    };
+    if (externalSignal) {
+      if (externalSignal.aborted) {
+        internalAbort.abort(externalSignal.reason);
+      } else {
+        externalSignal.addEventListener("abort", forwardAbort, { once: true });
+      }
+    }
+
+    let responseResolved = false;
+    let streamClosed = false;
+    let streamController: ReadableStreamDefaultController<Uint8Array> | null = null;
+    const earlyChunks: Uint8Array[] = [];
+
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        streamController = controller;
+        while (earlyChunks.length > 0) {
+          const next = earlyChunks.shift();
+          if (next) {
+            controller.enqueue(next);
+          }
+        }
+        if (streamClosed) {
+          try {
+            controller.close();
+          } catch {
+            // Already closed
+          }
+        }
+      },
+      cancel() {
+        streamClosed = true;
+        internalAbort.abort();
+      },
+    });
+
+    const cleanupExternalAbort = () => {
+      externalSignal?.removeEventListener("abort", forwardAbort);
+    };
+
+    const closeStreamSafely = () => {
+      if (streamClosed) {
+        return;
+      }
+      streamClosed = true;
+      try {
+        streamController?.close();
+      } catch {
+        // Already closed
+      }
+    };
+
+    const errorStreamSafely = (error: Error) => {
+      if (streamClosed) {
+        return;
+      }
+      streamClosed = true;
+      try {
+        streamController?.error(error);
+      } catch {
+        // Already errored
+      }
+    };
+
+    const method = (init.method ?? "POST").toUpperCase();
+    const headers = normalizeHeadersRecord(init.headers);
+    const body = typeof init.body === "string" ? init.body : undefined;
+
+    void bridge
+      .streamHttp(
+        {
+          url,
+          method,
+          headers,
+          ...(body !== undefined ? { body } : {}),
+          signal: internalAbort.signal,
+        },
+        {
+          onMeta(meta) {
+            if (responseResolved) return;
+            const status = meta.status >= 200 && meta.status <= 599 ? meta.status : 500;
+            const nullBody = isNullBodyHttpStatus(status);
+            const safeHeaders = buildSafeResponseHeaders(meta.headers);
+            let response: Response;
+            try {
+              response = new Response(nullBody ? null : stream, {
+                status,
+                headers: safeHeaders,
+              });
+            } catch (err) {
+              cleanupExternalAbort();
+              const error = err instanceof Error ? err : new Error(String(err));
+              errorStreamSafely(error);
+              internalAbort.abort();
+              responseResolved = true;
+              rejectResponse(error);
+              return;
+            }
+            if (nullBody) {
+              closeStreamSafely();
+            }
+            responseResolved = true;
+            resolveResponse(response);
+          },
+          onChunk(chunk) {
+            if (streamClosed) return;
+            if (streamController) {
+              try {
+                streamController.enqueue(chunk);
+              } catch {
+                // Stream already closed/errored
+              }
+            } else {
+              earlyChunks.push(chunk);
+            }
+          },
+          onDone() {
+            cleanupExternalAbort();
+            if (!responseResolved) {
+              try {
+                const response = new Response(stream, { status: 200 });
+                responseResolved = true;
+                resolveResponse(response);
+              } catch (err) {
+                const error = err instanceof Error ? err : new Error(String(err));
+                errorStreamSafely(error);
+                responseResolved = true;
+                rejectResponse(error);
+                return;
+              }
+            }
+            closeStreamSafely();
+          },
+          onError(error) {
+            cleanupExternalAbort();
+            if (!responseResolved) {
+              responseResolved = true;
+              errorStreamSafely(error);
+              rejectResponse(error);
+              return;
+            }
+            errorStreamSafely(error);
+          },
+        },
+      )
+      .catch((err: unknown) => {
+        cleanupExternalAbort();
+        const error = err instanceof Error ? err : new Error(String(err));
+        if (!responseResolved) {
+          responseResolved = true;
+          errorStreamSafely(error);
+          rejectResponse(error);
+        } else {
+          errorStreamSafely(error);
+        }
+      });
+  });
+}
+
 export async function executeStreamingFetch(
   options: AdapterFetchOptions,
 ): Promise<StreamingFetchResult> {
@@ -551,7 +800,22 @@ export async function executeStreamingFetch(
     };
   }
 
+  const wantsProxy = runtime.profile.config.useProxy === true;
   const proxyUrl = resolveProxyUrl(runtime);
+  if (wantsProxy && proxyUrl === null) {
+    return {
+      ok: false,
+      usedProxy: true,
+      errorChunk: {
+        type: "error",
+        code: "NETWORK_ERROR",
+        message: NATIVE_PROXY_UNCONNECTED_ERROR_MESSAGE,
+        retryable: false,
+      },
+    };
+  }
+  const useNativeDirectStream =
+    proxyUrl === null && runtime.fetchImpl === undefined && isNativeRuntime();
 
   let response: Response;
   let usedProxy = proxyUrl !== null;
@@ -561,6 +825,13 @@ export async function executeStreamingFetch(
   try {
     if (proxyUrl) {
       response = await fetchViaWorkerProxy(proxyUrl, options, fetchImpl);
+    } else if (useNativeDirectStream) {
+      response = await executeNativeStreamHttpAsResponse(targetUrl, {
+        method: "POST",
+        headers,
+        body: JSON.stringify(body),
+        signal,
+      });
     } else {
       response = await fetchImpl(targetUrl, {
         method: "POST",
@@ -595,6 +866,24 @@ export async function executeStreamingFetch(
       };
     }
 
+    // Native direct streaming (Rust reqwest) has no browser CORS restriction:
+    // NEVER violate `useProxy: false` by falling back to Worker proxy, and surface
+    // the real network/TLS error instead of misleading browser CORS guidance.
+    if (useNativeDirectStream) {
+      const rawMessage = err instanceof Error ? err.message : String(err);
+      const sanitized = sanitizeErrorMessage(rawMessage, secretsToRedact);
+      return {
+        ok: false,
+        usedProxy: false,
+        errorChunk: {
+          type: "error",
+          code: "NETWORK_ERROR",
+          message: sanitized || "原生网络请求失败，请检查网络或服务地址",
+          retryable: true,
+        },
+      };
+    }
+
     // Direct browser fetch failed with a non-abort network/CORS error.
     // If targetUrl is a remote public https:// endpoint and fallbackProxyUrl is available
     // while online, transparently retry ONCE via Worker `/api/proxy/stream`.
@@ -605,6 +894,7 @@ export async function executeStreamingFetch(
         : null;
     const isOnline = typeof navigator === "undefined" || navigator.onLine !== false;
     const canFallbackToProxy =
+      !isNativeRuntime() &&
       fallbackProxyUrl !== null &&
       isRemoteHttpsProxyEligible(targetUrl) &&
       isOnline &&

@@ -1,6 +1,7 @@
 import { memo, useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import type { SyncNowResult } from "../hooks/useCloudAndModelRuntime.js";
+import { isNativeRuntime } from "../platform/index.js";
 import type { CloudAuthStatus } from "../sync/authClient.js";
 import type { SyncEngineSnapshot } from "../sync/syncEngine.js";
 
@@ -278,6 +279,35 @@ export const SyncStatusIndicator = memo(function SyncStatusIndicator({
   };
 
   if (visualKind === "local_only") {
+    if (isNativeRuntime()) {
+      return (
+        <div
+          className={`hud hud--sync ${inspectorOpen ? "is-inspector-open" : ""} ${readingPanelOpen ? "is-reading-open" : ""} ${mobileCompact ? "is-mobile-compact" : ""}`.trim()}
+          data-sync-indicator="local_only"
+          data-mobile-compact={mobileCompact ? "true" : undefined}
+          data-ui-overlay="true"
+          inert={inert}
+          aria-hidden={inert || undefined}
+        >
+          <button
+            type="button"
+            className={`sync-pill has-label is-bordered ${mobileCompact ? "is-mobile-compact" : ""}`.trim()}
+            aria-label="仅本地 · 连接云端"
+            title="仅本地 · 点击连接云端"
+            onPointerDown={(e) => e.stopPropagation()}
+            onDoubleClick={(e) => e.stopPropagation()}
+            onClick={() => {
+              if (!inert) {
+                onOpenAuthGate();
+              }
+            }}
+          >
+            <i className="sync-dot sync-dot--hollow" aria-hidden="true" />
+            <span className="sync-pill__label">仅本地</span>
+          </button>
+        </div>
+      );
+    }
     return (
       <div
         className={`hud hud--sync ${inspectorOpen ? "is-inspector-open" : ""} ${readingPanelOpen ? "is-reading-open" : ""} ${mobileCompact ? "is-mobile-compact" : ""}`.trim()}

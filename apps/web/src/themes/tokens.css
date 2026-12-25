@@ -182,6 +182,17 @@
   --tree-gap-y: 24px;
   --group-gap: 96px;
   --m-chat-compact-max: 45%;
+
+  /* v1.0 native shell geometry tokens (Designer §8 — zero hardcoded colors) */
+  --titlebar-h: 44px;
+  --titlebar-inset-left: 80px;
+  --caption-w: 46px;
+  --caption-h: 32px;
+  --panel-top-mac: 52px;
+  --panel-top-win: 40px;
+  --ime: 0px;
+  --connect-card-w: 400px;
+  --quit-wait-max: 10000ms;
 }
 
 [data-theme="paper"] {

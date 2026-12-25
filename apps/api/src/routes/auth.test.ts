@@ -422,6 +422,23 @@ describe("single-owner auth, CORS allowlist & security headers", () => {
     expect(disallowedRequest.status).toBe(403);
     expect(disallowedRequest.headers.get("access-control-allow-origin")).toBeNull();
     expect(disallowedRequest.headers.get("vary")).toContain("Origin");
+
+    // [R2 P2-8] Reject http/https origins containing path, query, hash, or trailing slash
+    for (const malformedOrigin of [
+      "http://tauri.localhost/path",
+      "http://tauri.localhost/",
+      "http://tauri.localhost?foo=1",
+      "http://tauri.localhost#frag",
+      "tauri://localhost/extra",
+    ]) {
+      const malformedRes = await app.request(
+        "https://worker.example/api/auth/status",
+        { headers: { origin: malformedOrigin } },
+        env,
+      );
+      expect(malformedRes.status).toBe(403);
+      expect(malformedRes.headers.get("access-control-allow-origin")).toBeNull();
+    }
   });
 
   it("atomically increments failed login attempts under concurrency without dropping increments", async () => {
@@ -997,5 +1014,144 @@ describe("single-owner auth, CORS allowlist & security headers", () => {
       last_seq: number;
     };
     expect(seqRow.last_seq).toBe(1);
+  });
+
+  it("supports native/mobile/desktop Bearer token clients and exact https://tauri.localhost CORS without regressing Web cookie auth", async () => {
+    const { app, env } = setupTestEnv({
+      ALLOWED_ORIGINS: "tauri://localhost,http://tauri.localhost,https://tauri.localhost",
+    });
+
+    // 1. Exact https://tauri.localhost preflight & actual CORS allowed
+    const httpsTauriPreflight = await app.request(
+      "https://worker.example/api/auth/login",
+      {
+        method: "OPTIONS",
+        headers: { origin: "https://tauri.localhost" },
+      },
+      env,
+    );
+    expect(httpsTauriPreflight.status).toBe(204);
+    expect(httpsTauriPreflight.headers.get("access-control-allow-origin")).toBe(
+      "https://tauri.localhost",
+    );
+    expect(httpsTauriPreflight.headers.get("access-control-allow-credentials")).toBe("true");
+    expect(httpsTauriPreflight.headers.get("vary")).toContain("Origin");
+
+    // 2. Forged/non-exact tauri origins & wildcard-like origins rejected with 403
+    for (const badOrigin of ["tauri://evil.example", "https://tauri.localhost.evil.com", "*"]) {
+      const rejected = await app.request(
+        "https://worker.example/api/auth/status",
+        { headers: { origin: badOrigin } },
+        env,
+      );
+      expect(rejected.status).toBe(403);
+      expect(rejected.headers.get("access-control-allow-origin")).toBeNull();
+    }
+
+    // 3. client: "native" on /setup returns Bearer token (no Set-Cookie)
+    const nativeSetup = await app.request(
+      "https://worker.example/api/auth/setup",
+      {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          origin: "https://tauri.localhost",
+        },
+        body: JSON.stringify({
+          username: "fang",
+          password: "native-strong-password",
+          client: "native",
+        }),
+      },
+      env,
+    );
+    expect(nativeSetup.status).toBe(201);
+    expect(nativeSetup.headers.get("set-cookie")).toBeNull();
+    expect(nativeSetup.headers.get("access-control-allow-origin")).toBe("https://tauri.localhost");
+    const setupBody = (await nativeSetup.json()) as {
+      ok: boolean;
+      token?: string;
+      username?: string;
+    };
+    expect(setupBody.ok).toBe(true);
+    expect(typeof setupBody.token).toBe("string");
+    expect(setupBody.username).toBe("fang");
+
+    // 4. client: "mobile" and client: "desktop" on /login return Bearer tokens
+    for (const clientKind of ["mobile", "desktop", "native"] as const) {
+      const loginRes = await app.request(
+        "https://worker.example/api/auth/login",
+        {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            origin: "https://tauri.localhost",
+          },
+          body: JSON.stringify({
+            username: "fang",
+            password: "native-strong-password",
+            client: clientKind,
+          }),
+        },
+        env,
+      );
+      expect(loginRes.status).toBe(200);
+      expect(loginRes.headers.get("set-cookie")).toBeNull();
+      const body = (await loginRes.json()) as { ok: boolean; token?: string };
+      expect(body.ok).toBe(true);
+      expect(typeof body.token).toBe("string");
+
+      const statusRes = await app.request(
+        "https://worker.example/api/auth/status",
+        {
+          headers: {
+            authorization: `Bearer ${body.token}`,
+            origin: "https://tauri.localhost",
+          },
+        },
+        env,
+      );
+      expect(statusRes.status).toBe(200);
+      expect(((await statusRes.json()) as { authenticated: boolean }).authenticated).toBe(true);
+    }
+
+    // 5. client: "mobile" on /change-password issues rotated Bearer token
+    const rotateRes = await app.request(
+      "https://worker.example/api/auth/change-password",
+      {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: `Bearer ${setupBody.token}`,
+          origin: "https://tauri.localhost",
+        },
+        body: JSON.stringify({
+          currentPassword: "native-strong-password",
+          newPassword: "rotated-native-password",
+          client: "mobile",
+        }),
+      },
+      env,
+    );
+    expect(rotateRes.status).toBe(200);
+    const rotateBody = (await rotateRes.json()) as { ok: boolean; token?: string };
+    expect(rotateBody.ok).toBe(true);
+    expect(typeof rotateBody.token).toBe("string");
+
+    // 6. Web cookie flow (no client field) still sets HttpOnly cookie and never exposes token in JSON
+    const webLogin = await app.request(
+      "https://worker.example/api/auth/login",
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ username: "fang", password: "rotated-native-password" }),
+      },
+      env,
+    );
+    expect(webLogin.status).toBe(200);
+    expect(webLogin.headers.get("set-cookie")).toContain("HttpOnly");
+    const webBody = (await webLogin.json()) as Record<string, unknown>;
+    expect(webBody.ok).toBe(true);
+    expect("token" in webBody).toBe(false);
   });
 });

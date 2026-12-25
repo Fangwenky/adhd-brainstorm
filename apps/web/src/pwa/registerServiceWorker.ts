@@ -1,41 +1,33 @@
 import type { ThemeId } from "@adhd-brainstorm/shared";
+import { isNativeRuntime } from "../platform/runtime.js";
 import { THEME_COLORS } from "../themes/pwaThemeColors.js";
 
 export interface RegisterServiceWorkerOptions {
   readonly isProd?: boolean;
   readonly nav?: Pick<Navigator, "serviceWorker"> | Partial<Navigator>;
   readonly isTauri?: boolean;
+  readonly isNative?: boolean;
 }
 
 export function isTauriRuntime(
   win: Window | undefined = typeof window !== "undefined" ? window : undefined,
 ): boolean {
-  if (!win) {
-    return false;
-  }
-  const record = win as unknown as Record<string, unknown>;
-  if (record.__TAURI__ || record.__TAURI_INTERNALS__) {
-    return true;
-  }
-  const protocol = win.location?.protocol?.toLowerCase() ?? "";
-  const hostname = win.location?.hostname?.toLowerCase() ?? "";
-  return (
-    protocol === "tauri:" || hostname === "tauri.localhost" || hostname.endsWith(".tauri.localhost")
-  );
+  return isNativeRuntime(win);
 }
 
 /**
- * Registers `/sw.js` ONLY in production web builds (never in dev, never inside Tauri).
+ * Registers `/sw.js` ONLY in production web builds (never in dev, never inside native WebView shells
+ * such as `tauri://localhost`, `http://tauri.localhost`, or `https://tauri.localhost`).
  * Always passes `{ scope: "/", updateViaCache: "none" }` so fresh deployments take effect immediately.
  */
 export async function registerServiceWorker(
   options: RegisterServiceWorkerOptions = {},
 ): Promise<ServiceWorkerRegistration | null> {
   const isProd = options.isProd ?? Boolean(import.meta.env.PROD);
-  const isTauri = options.isTauri ?? isTauriRuntime();
+  const isNative = options.isNative ?? options.isTauri ?? isNativeRuntime();
   const nav = options.nav ?? (typeof navigator !== "undefined" ? navigator : undefined);
 
-  if (!isProd || isTauri || !nav || !("serviceWorker" in nav) || !nav.serviceWorker) {
+  if (!isProd || isNative || !nav || !("serviceWorker" in nav) || !nav.serviceWorker) {
     return null;
   }
 

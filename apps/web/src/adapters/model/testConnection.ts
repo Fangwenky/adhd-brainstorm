@@ -1,8 +1,11 @@
 import type { AdapterKind } from "@adhd-brainstorm/shared";
+import { isNativeRuntime } from "../../platform/index.js";
 import { ANTHROPIC_API_VERSION, DEFAULT_ANTHROPIC_BASE_URL } from "./anthropicAdapter.js";
 import {
   DEFAULT_WORKER_PROXY_PATH,
+  executeNativeStreamHttpAsResponse,
   isRemoteHttpsProxyEligible,
+  NATIVE_PROXY_UNCONNECTED_ERROR_MESSAGE,
   normalizeBaseUrl,
   type ProxyStreamEnvelope,
 } from "./common.js";
@@ -508,9 +511,11 @@ export async function testModelConnection(
 
   const startedAt = performance.now();
   const explicitProxyUrl = input.useProxy
-    ? input.proxyUrl?.trim() || DEFAULT_WORKER_PROXY_PATH
+    ? input.proxyUrl?.trim() || (isNativeRuntime() ? null : DEFAULT_WORKER_PROXY_PATH)
     : null;
-  let path: ModelConnectionPath = explicitProxyUrl ? "proxy" : "direct";
+  const useNativeDirectStream =
+    !input.useProxy && input.fetchImpl === undefined && isNativeRuntime();
+  let path: ModelConnectionPath = input.useProxy ? "proxy" : "direct";
 
   const makeTimeoutResult = (): ModelConnectionTestResult => {
     const pathLabel = formatFailurePathLabel(path);
@@ -568,6 +573,10 @@ export async function testModelConnection(
   };
 
   try {
+    if (input.useProxy && explicitProxyUrl === null) {
+      return makeFailedResult(NATIVE_PROXY_UNCONNECTED_ERROR_MESSAGE);
+    }
+
     let response: Response;
     try {
       if (explicitProxyUrl) {
@@ -580,6 +589,13 @@ export async function testModelConnection(
           controller.signal,
           fetchImpl,
         );
+      } else if (useNativeDirectStream) {
+        response = await executeNativeStreamHttpAsResponse(probe.targetUrl, {
+          method: "POST",
+          headers: probe.headers,
+          body: JSON.stringify(probe.body),
+          signal: controller.signal,
+        });
       } else {
         response = await fetchImpl(probe.targetUrl, {
           method: "POST",
@@ -599,7 +615,7 @@ export async function testModelConnection(
         return { status: "aborted" };
       }
 
-      if (explicitProxyUrl) {
+      if (explicitProxyUrl || useNativeDirectStream || isNativeRuntime()) {
         const msg = err instanceof Error ? err.message : String(err);
         return makeFailedResult(msg);
       }

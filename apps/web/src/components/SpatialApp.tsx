@@ -234,6 +234,7 @@ import {
   loadLocalPreferences,
   saveLocalPreferences,
 } from "../persistence/localPreferences.js";
+import { normalizeServerUrlInput } from "../persistence/serverConfigStore.js";
 import {
   canvasEdgeToSyncInput,
   canvasNodeToSyncInput,
@@ -245,6 +246,12 @@ import {
   workspaceLinkToSyncInput,
   workspaceToSyncInput,
 } from "../persistence/spatialPersistence.js";
+import {
+  getPlatformBridge,
+  initPlatformShell,
+  isDesktopNativeRuntime,
+  isNativeRuntime,
+} from "../platform/index.js";
 import { syncThemeColorMeta } from "../pwa/registerServiceWorker.js";
 import {
   BrainstormController,
@@ -274,6 +281,8 @@ import type { Cm6AnchorSpan } from "./cm6EditorLoader.js";
 import { LabPanel, type LabTuningParams } from "./LabPanel.js";
 import { LeftGroupSidebar } from "./LeftGroupSidebar.js";
 import { computeMobileHalfCardCenterY, type MobileSheetSnap } from "./mobileSheetGestures.js";
+import { NativeCloseSyncDialog } from "./NativeCloseSyncDialog.js";
+import { NativeConnectGate, NativeMergeConfirmDialog } from "./NativeConnectGate.js";
 import { type CardClickMeta, NoteCard } from "./NoteCard.js";
 import { SearchBar } from "./SearchBar.js";
 import {
@@ -1733,6 +1742,23 @@ export function SpatialApp({
     readLocalTrialPreference(),
   );
   const [authGateDialogOpen, setAuthGateDialogOpen] = useState<boolean>(false);
+  const [nativeConnectDialogOpen, setNativeConnectDialogOpen] = useState<boolean>(false);
+  const [nativeConnectPrefillUrl, setNativeConnectPrefillUrl] = useState<string>("");
+  const [nativeMergeConfirm, setNativeMergeConfirm] = useState<{
+    readonly open: boolean;
+    readonly localCanvasCount: number;
+    readonly busy: boolean;
+    readonly error: string | null;
+  }>({ open: false, localCanvasCount: 0, busy: false, error: null });
+  const [closeSyncDialog, setCloseSyncDialog] = useState<{
+    readonly open: boolean;
+    readonly pendingCount: number;
+    readonly initialPendingCount: number;
+    readonly statusText: string | null;
+  }>({ open: false, pendingCount: 0, initialPendingCount: 0, statusText: null });
+  const closeSyncTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const closeGuardActiveRef = useRef<boolean>(false);
+  const allowImmediateCloseRef = useRef<boolean>(false);
   const [legacyUsernameBannerVisible, setLegacyUsernameBannerVisible] = useState<boolean>(false);
   const legacyUsernameBannerTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const handleSelectCardRef = useRef<((id: string) => void) | null>(null);
@@ -18756,7 +18782,9 @@ export function SpatialApp({
     [handleSendBrainstormMessage, openRightPanelForChat],
   );
 
-  const isSameOriginCloud = !isCrossOriginApiBaseUrl(cloudRuntime.apiBaseUrl);
+  const nativeRuntimeActive = isNativeRuntime();
+  const isSameOriginCloud =
+    !nativeRuntimeActive && !isCrossOriginApiBaseUrl(cloudRuntime.apiBaseUrl);
   const isProbingSameOriginGate =
     isSameOriginCloud && !cloudRuntime.authProbeSettled && !localTrialDismissed;
   const showBlockingAuthGate =
@@ -18766,21 +18794,361 @@ export function SpatialApp({
     !cloudRuntime.authStatus.authenticated &&
     !localTrialDismissed;
   const showDialogAuthGate =
+    !nativeRuntimeActive &&
     authGateDialogOpen &&
     cloudRuntime.authStatus.reachable &&
     !cloudRuntime.authStatus.authenticated;
-  const authGateVisible = isProbingSameOriginGate || showBlockingAuthGate || showDialogAuthGate;
+  const showAutoNativeConnectGate =
+    nativeRuntimeActive &&
+    cloudRuntime.nativeHydrated &&
+    !cloudRuntime.authStatus.authenticated &&
+    !cloudRuntime.nativeOfflineMode &&
+    !nativeMergeConfirm.open &&
+    (cloudRuntime.apiBaseUrl.length === 0 || cloudRuntime.authProbeSettled);
+  const showNativeConnectGate =
+    nativeRuntimeActive &&
+    !nativeMergeConfirm.open &&
+    (nativeConnectDialogOpen || showAutoNativeConnectGate);
+  const authGateVisible =
+    isProbingSameOriginGate ||
+    showBlockingAuthGate ||
+    showDialogAuthGate ||
+    showNativeConnectGate ||
+    nativeMergeConfirm.open ||
+    closeSyncDialog.open;
   authGateVisibleRef.current = authGateVisible;
+
+  // Initialize native shell hooks, signal first frame ready, and keep native window theme in sync.
+  useEffect(() => {
+    const cleanupShell = initPlatformShell();
+    let rafId: number | null = null;
+    if (isNativeRuntime()) {
+      if (typeof window !== "undefined" && typeof window.requestAnimationFrame === "function") {
+        rafId = window.requestAnimationFrame(() => {
+          void getPlatformBridge().signalFirstFrameReady();
+        });
+      } else {
+        void getPlatformBridge().signalFirstFrameReady();
+      }
+    }
+    return () => {
+      if (rafId !== null && typeof window !== "undefined") {
+        window.cancelAnimationFrame(rafId);
+      }
+      cleanupShell();
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!isNativeRuntime()) {
+      return;
+    }
+    void getPlatformBridge().windowControls.setTheme(theme === "star" ? "dark" : "light");
+  }, [theme]);
+
+  const clearCloseSyncTimer = useCallback(() => {
+    if (closeSyncTimeoutRef.current !== null) {
+      clearTimeout(closeSyncTimeoutRef.current);
+      closeSyncTimeoutRef.current = null;
+    }
+  }, []);
+
+  const finishWindowCloseNow = useCallback(() => {
+    clearCloseSyncTimer();
+    allowImmediateCloseRef.current = true;
+    closeGuardActiveRef.current = false;
+    setCloseSyncDialog({
+      open: false,
+      pendingCount: 0,
+      initialPendingCount: 0,
+      statusText: null,
+    });
+    void getPlatformBridge().windowControls.close();
+  }, [clearCloseSyncTimer]);
+
+  const armCloseSyncTimeout = useCallback(() => {
+    clearCloseSyncTimer();
+    closeSyncTimeoutRef.current = setTimeout(() => {
+      closeSyncTimeoutRef.current = null;
+      finishWindowCloseNow();
+    }, 10_000);
+  }, [clearCloseSyncTimer, finishWindowCloseNow]);
+
+  const flushAllActiveEditorsForClose = useCallback(() => {
+    flushActiveNodeEditor();
+    unifiedPanelHandleRef.current?.flush();
+    if (editingAtlasSummaryIdRef.current !== null) {
+      const atlasVal = atlasEditorHandleRef.current?.flush() ?? atlasSummaryDraftRef.current;
+      handleCommitAtlasSummaryEdit(atlasVal);
+    }
+    if (draftWorkspaceRef.current !== null) {
+      const draftVal = draftEditorHandleRef.current?.flush() ?? draftWorkspaceRef.current.title;
+      handleCommitDraftWorkspaceRef.current?.(draftVal);
+    }
+  }, [flushActiveNodeEditor, handleCommitAtlasSummaryEdit]);
+
+  const closeGuardDepsRef = useRef({
+    authenticated: cloudRuntime.authStatus.authenticated,
+    pendingOutboxCount: cloudRuntime.pendingOutboxCount,
+    syncEngineRef: cloudRuntime.syncEngineRef,
+    handleSyncNow: cloudRuntime.handleSyncNow,
+    flushAllActiveEditorsForClose,
+    flushPendingPersistence,
+    storage,
+  });
+  closeGuardDepsRef.current = {
+    authenticated: cloudRuntime.authStatus.authenticated,
+    pendingOutboxCount: cloudRuntime.pendingOutboxCount,
+    syncEngineRef: cloudRuntime.syncEngineRef,
+    handleSyncNow: cloudRuntime.handleSyncNow,
+    flushAllActiveEditorsForClose,
+    flushPendingPersistence,
+    storage,
+  };
+
+  const runCloseSyncAndCheck = useCallback(async () => {
+    const deps = closeGuardDepsRef.current;
+    await deps.handleSyncNow().catch(() => {});
+    if (!closeGuardActiveRef.current) {
+      return;
+    }
+    const remainingStorage = await deps.storage.countOutbox().catch(() => 0);
+    const latestSnap = deps.syncEngineRef.current?.getSnapshot() ?? null;
+    const effectiveRemaining = Math.max(remainingStorage, latestSnap?.pendingOutboxCount ?? 0);
+    if (!closeGuardActiveRef.current) {
+      return;
+    }
+    if (remainingStorage <= 0 && effectiveRemaining <= 0) {
+      finishWindowCloseNow();
+      return;
+    }
+    setCloseSyncDialog((prev) =>
+      prev.open ? { ...prev, pendingCount: effectiveRemaining } : prev,
+    );
+  }, [finishWindowCloseNow]);
+
+  const handleWaitForCloseSync = useCallback(() => {
+    if (!closeGuardActiveRef.current) {
+      return;
+    }
+    armCloseSyncTimeout();
+    setCloseSyncDialog((prev) =>
+      prev.open ? { ...prev, statusText: "已延长等待 10 秒，正在重试同步…" } : prev,
+    );
+    void runCloseSyncAndCheck();
+  }, [armCloseSyncTimeout, runCloseSyncAndCheck]);
+
+  // Desktop native window close guard:
+  // - Flushes all active CM6/node/panel/atlas/draft editors + debounced persistence BEFORE checking outbox
+  // - Offline / unauthenticated / 0 live pending outbox -> allow immediate close with ZERO dialog
+  // - Online + authenticated + live pending outbox > 0 -> show monochrome 380px sync dialog with real
+  //   live pending count, trigger sync, and auto-close ONLY after sync finishes and storage.countOutbox() === 0
+  //   (or after 10000ms max timeout).
+  useEffect(() => {
+    if (!isDesktopNativeRuntime()) {
+      return;
+    }
+    const bridge = getPlatformBridge();
+    const unsub = bridge.windowControls.onCloseRequested(async () => {
+      if (allowImmediateCloseRef.current) {
+        return true;
+      }
+      if (closeGuardActiveRef.current) {
+        return false;
+      }
+      closeGuardActiveRef.current = true;
+      try {
+        const deps = closeGuardDepsRef.current;
+        deps.flushAllActiveEditorsForClose();
+        await deps.flushPendingPersistence().catch(() => {});
+        const isOnline = typeof navigator === "undefined" || navigator.onLine !== false;
+        const snap = deps.syncEngineRef.current?.getSnapshot() ?? null;
+        const storagePending = await deps.storage.countOutbox().catch(() => 0);
+        const livePending = Math.max(snap ? snap.pendingOutboxCount : 0, storagePending);
+        const isOfflineState = snap?.state === "offline";
+        const isCloudActive =
+          deps.authenticated || (snap !== null && snap.state !== "auth_required");
+
+        if (!isOnline || isOfflineState || !isCloudActive || livePending <= 0) {
+          allowImmediateCloseRef.current = true;
+          closeGuardActiveRef.current = false;
+          return true;
+        }
+
+        setCloseSyncDialog({
+          open: true,
+          pendingCount: livePending,
+          initialPendingCount: livePending,
+          statusText: null,
+        });
+        armCloseSyncTimeout();
+        void runCloseSyncAndCheck();
+        return false;
+      } catch {
+        allowImmediateCloseRef.current = true;
+        closeGuardActiveRef.current = false;
+        return true;
+      }
+    });
+
+    return () => {
+      unsub();
+      clearCloseSyncTimer();
+      closeGuardActiveRef.current = false;
+    };
+  }, [armCloseSyncTimeout, clearCloseSyncTimer, runCloseSyncAndCheck]);
+
+  // Keep live progress count updated while close sync dialog is open, WITHOUT premature first-frame close.
+  useEffect(() => {
+    if (!closeSyncDialog.open || cloudRuntime.pendingOutboxCount <= 0) {
+      return;
+    }
+    setCloseSyncDialog((prev) =>
+      prev.open && prev.pendingCount !== cloudRuntime.pendingOutboxCount
+        ? { ...prev, pendingCount: cloudRuntime.pendingOutboxCount }
+        : prev,
+    );
+  }, [closeSyncDialog.open, cloudRuntime.pendingOutboxCount]);
+
+  const countOfflineLocalCanvasesForMerge = useCallback(
+    async (targetBaseUrl?: string): Promise<number> => {
+      const normalizedTarget = targetBaseUrl ? normalizeServerUrlInput(targetBaseUrl) : null;
+      const targetUrl = normalizedTarget?.ok ? normalizedTarget.value : "";
+      const isSwitchingServer =
+        targetUrl.length > 0 &&
+        cloudRuntime.apiBaseUrl.length > 0 &&
+        targetUrl !== cloudRuntime.apiBaseUrl;
+
+      if (cloudRuntime.authStatus.authenticated && !isSwitchingServer) {
+        return 0;
+      }
+      const activeWorkspaces = workspacesRef.current.filter((ws) => ws.deletedAt === null);
+      if (activeWorkspaces.length === 0) {
+        return 0;
+      }
+      const nonEmptyWorkspaces = activeWorkspaces.filter((ws) => {
+        const hasActiveNodes =
+          workspaceContentRef.current[ws.id]?.nodes.some((n) => n.deletedAt === null) ?? false;
+        const isCustom = !ws.id.startsWith("ws-hub-");
+        return hasActiveNodes || isCustom;
+      });
+      if (nonEmptyWorkspaces.length === 0) {
+        return 0;
+      }
+      if (isSwitchingServer) {
+        return nonEmptyWorkspaces.length;
+      }
+      const outboxCount = await storage.countOutbox().catch(() => 0);
+      const hasCustomWorkspace = activeWorkspaces.some((ws) => !ws.id.startsWith("ws-hub-"));
+      if (cloudRuntime.nativeOfflineMode || outboxCount > 0 || hasCustomWorkspace) {
+        return nonEmptyWorkspaces.length;
+      }
+      const persistedWorkspaces = await storage.listEntities("workspaces").catch(() => []);
+      if (
+        persistedWorkspaces.some(
+          (ws) => ws.deleted_at === null && (!ws.id.startsWith("ws-hub-") || ws.seq > 0),
+        )
+      ) {
+        return nonEmptyWorkspaces.length;
+      }
+      return 0;
+    },
+    [
+      cloudRuntime.apiBaseUrl,
+      cloudRuntime.authStatus.authenticated,
+      cloudRuntime.nativeOfflineMode,
+      storage,
+    ],
+  );
+
+  const handleOpenNativeConnect = useCallback(
+    (prefillUrl?: string) => {
+      closeSettingsModal();
+      setNativeConnectPrefillUrl(prefillUrl !== undefined ? prefillUrl : cloudRuntime.apiBaseUrl);
+      setNativeConnectDialogOpen(true);
+    },
+    [closeSettingsModal, cloudRuntime.apiBaseUrl],
+  );
+
+  const handleNativeConnectLogin = useCallback(
+    async (baseUrl: string, password: string, username?: string) => {
+      const localCount = await countOfflineLocalCanvasesForMerge(baseUrl);
+      const shouldAskMerge = localCount > 0;
+      const res = await cloudRuntime.handleLogin(password, username, {
+        baseUrl,
+        deferSync: shouldAskMerge,
+      });
+      if (res.ok) {
+        setNativeConnectDialogOpen(false);
+        if (shouldAskMerge) {
+          setNativeMergeConfirm({
+            open: true,
+            localCanvasCount: localCount,
+            busy: false,
+            error: null,
+          });
+        }
+      }
+      return res;
+    },
+    [cloudRuntime, countOfflineLocalCanvasesForMerge],
+  );
+
+  const handleNativeConnectSetup = useCallback(
+    async (baseUrl: string, password: string, username?: string) => {
+      const localCount = await countOfflineLocalCanvasesForMerge(baseUrl);
+      const shouldAskMerge = localCount > 0;
+      const res = await cloudRuntime.handleSetupPassword(password, username, {
+        baseUrl,
+        deferSync: shouldAskMerge,
+      });
+      if (res.ok) {
+        setNativeConnectDialogOpen(false);
+        if (shouldAskMerge) {
+          setNativeMergeConfirm({
+            open: true,
+            localCanvasCount: localCount,
+            busy: false,
+            error: null,
+          });
+        }
+      }
+      return res;
+    },
+    [cloudRuntime, countOfflineLocalCanvasesForMerge],
+  );
+
+  const handleResolveNativeMerge = useCallback(
+    async (strategy: "merge" | "cloud_only") => {
+      setNativeMergeConfirm((prev) => ({ ...prev, busy: true, error: null }));
+      try {
+        await cloudRuntime.completeDeferredCloudSync(strategy);
+        setNativeMergeConfirm({ open: false, localCanvasCount: 0, busy: false, error: null });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : "同步本地数据时发生错误，请稍后重试";
+        setNativeMergeConfirm((prev) => ({ ...prev, busy: false, error: msg }));
+        setCanvasBanner({ text: msg, warning: true });
+      }
+    },
+    [cloudRuntime],
+  );
 
   const mobileAtlasEditSheetOpen =
     isMobileViewport && (editingAtlasSummaryId !== null || draftWorkspace !== null);
 
   // ===== v0.5-M1 & M2 Android Hardware / Gesture Back Button Single-Sentinel Navigation Stack =====
-  // P2-1: Disable back-nav interception when fullscreen blocking AuthGateModal is visible so
-  // users are never trapped on the login gate; include all Tier 1-5 mobile UI layers.
+  // P2-1 & P1-9: Disable back-nav interception when fullscreen blocking AuthGate / NativeConnectGate /
+  // NativeMergeConfirmDialog is visible; wire dismissible NativeConnectGate dialog as top layer.
   useMobileBackNavigation({
-    enabled: !(isProbingSameOriginGate || showBlockingAuthGate),
+    enabled: !(
+      isProbingSameOriginGate ||
+      showBlockingAuthGate ||
+      showAutoNativeConnectGate ||
+      nativeMergeConfirm.open
+    ),
     state: {
+      nativeConnectDialogOpen:
+        nativeRuntimeActive && nativeConnectDialogOpen && !nativeMergeConfirm.open,
       chatMentionOpen,
       chatContextPopoverOpen,
       mobileActionSheetOpen: panelMobileMenuOpen || modelRowMenuOpen,
@@ -18803,6 +19171,7 @@ export function SpatialApp({
       inWorkspace: uiMode === "workspace" || uiMode === "entering",
     },
     handlers: {
+      onCloseNativeConnectDialog: () => setNativeConnectDialogOpen(false),
       onCloseChatMention: () => {
         setChatMentionOpen(false);
         setChatMentionCloseSignal((seq) => seq + 1);
@@ -18859,7 +19228,7 @@ export function SpatialApp({
     if (!authGateVisible) {
       return;
     }
-    if (showBlockingAuthGate && settingsTabRef.current !== null) {
+    if ((showBlockingAuthGate || showAutoNativeConnectGate) && settingsTabRef.current !== null) {
       settingsTabRef.current = null;
       setSettingsTab(null);
     }
@@ -18882,6 +19251,7 @@ export function SpatialApp({
     clearLongPressActionTarget,
     clearTouchConnectMode,
     handleAtlasLayerPointerCancel,
+    showAutoNativeConnectGate,
     showBlockingAuthGate,
   ]);
 
@@ -19739,7 +20109,13 @@ export function SpatialApp({
             mobileCompact={true}
             inert={authGateVisible}
             sessionExpiresAt={cloudRuntime.sessionExpiresAt}
-            onOpenAuthGate={() => setAuthGateDialogOpen(true)}
+            onOpenAuthGate={() => {
+              if (nativeRuntimeActive) {
+                handleOpenNativeConnect(cloudRuntime.apiBaseUrl);
+              } else {
+                setAuthGateDialogOpen(true);
+              }
+            }}
             onOpenSyncSettings={() => openSettingsModal("sync")}
             onRetrySync={cloudRuntime.handleSyncNow}
             onPopoverOpenChange={setSyncPopoverOpen}
@@ -20122,7 +20498,13 @@ export function SpatialApp({
           readingPanelOpen={rightPanelVisible}
           inert={authGateVisible}
           sessionExpiresAt={cloudRuntime.sessionExpiresAt}
-          onOpenAuthGate={() => setAuthGateDialogOpen(true)}
+          onOpenAuthGate={() => {
+            if (nativeRuntimeActive) {
+              handleOpenNativeConnect(cloudRuntime.apiBaseUrl);
+            } else {
+              setAuthGateDialogOpen(true);
+            }
+          }}
           onOpenSyncSettings={() => openSettingsModal("sync")}
           onRetrySync={cloudRuntime.handleSyncNow}
           onPopoverOpenChange={setSyncPopoverOpen}
@@ -20254,18 +20636,53 @@ export function SpatialApp({
         </div>
       ) : null}
 
-      {/* Same-Origin AuthGate (Connecting >300ms state, Fullscreen blocking overlay, OR on-demand Dialog mode) */}
+      {/* Same-Origin AuthGate (Web only; Native uses NativeConnectGate) */}
       <AuthGateModal
         authStatus={cloudRuntime.authStatus}
         authProbeSettled={cloudRuntime.authProbeSettled}
         isSameOrigin={isSameOriginCloud}
         localTrialDismissed={localTrialDismissed}
-        forceOpenDialog={authGateDialogOpen}
+        forceOpenDialog={showDialogAuthGate}
         onSetupPassword={handleAuthGateSetupPassword}
         onLogin={handleAuthGateLogin}
         onContinueLocalTrial={handleContinueLocalTrial}
         onCloseDialog={() => setAuthGateDialogOpen(false)}
         onLegacyLoginSuccess={handleLegacyLoginSuccess}
+      />
+
+      {/* Native-only Cloud Connection Gate, Offline Merge Confirmation & Desktop Close Sync Guard */}
+      <NativeConnectGate
+        open={showNativeConnectGate}
+        dismissible={nativeConnectDialogOpen}
+        initialUrl={nativeConnectDialogOpen ? nativeConnectPrefillUrl : cloudRuntime.apiBaseUrl}
+        recentServerUrls={cloudRuntime.recentServerUrls}
+        fetchImpl={fetchImpl}
+        onRemoveRecentUrl={cloudRuntime.removeRecentServer}
+        onConnectLogin={handleNativeConnectLogin}
+        onConnectSetup={handleNativeConnectSetup}
+        onContinueOffline={() => {
+          cloudRuntime.chooseNativeOfflineMode();
+          setNativeConnectDialogOpen(false);
+        }}
+        onClose={() => setNativeConnectDialogOpen(false)}
+      />
+
+      <NativeMergeConfirmDialog
+        open={nativeMergeConfirm.open}
+        localCanvasCount={nativeMergeConfirm.localCanvasCount}
+        busy={nativeMergeConfirm.busy}
+        error={nativeMergeConfirm.error}
+        onUploadAndMerge={() => handleResolveNativeMerge("merge")}
+        onUseCloudOnly={() => handleResolveNativeMerge("cloud_only")}
+      />
+
+      <NativeCloseSyncDialog
+        open={closeSyncDialog.open}
+        pendingCount={closeSyncDialog.pendingCount}
+        initialPendingCount={closeSyncDialog.initialPendingCount}
+        statusText={closeSyncDialog.statusText}
+        onCloseImmediately={finishWindowCloseNow}
+        onWaitForSync={handleWaitForCloseSync}
       />
 
       {/* Real Error / Persistence Notice Banner */}
@@ -20420,12 +20837,19 @@ export function SpatialApp({
         syncSnapshot={cloudRuntime.syncSnapshot}
         pendingOutboxCount={cloudRuntime.pendingOutboxCount}
         apiBaseUrl={cloudRuntime.apiBaseUrl}
+        sessionExpiresAt={cloudRuntime.sessionExpiresAt}
         onChangeApiBaseUrl={cloudRuntime.setApiBaseUrl}
         onReprobe={cloudRuntime.handleReprobe}
         onOpenAuthGate={() => {
           closeSettingsModal();
-          setAuthGateDialogOpen(true);
+          if (nativeRuntimeActive) {
+            handleOpenNativeConnect(cloudRuntime.apiBaseUrl);
+          } else {
+            setAuthGateDialogOpen(true);
+          }
         }}
+        onOpenNativeConnect={handleOpenNativeConnect}
+        onUnbindServer={cloudRuntime.handleUnbindServer}
         onSetUsername={cloudRuntime.handleSetUsername}
         onLogout={cloudRuntime.handleLogout}
         onChangePassword={cloudRuntime.handleChangePassword}
