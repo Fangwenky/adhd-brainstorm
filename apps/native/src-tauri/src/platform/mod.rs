@@ -1,9 +1,9 @@
+#[cfg(target_os = "android")]
+mod android;
 #[cfg(target_os = "macos")]
 mod macos;
 #[cfg(target_os = "windows")]
 mod windows;
-#[cfg(target_os = "android")]
-mod android;
 
 pub fn setup(app: &mut tauri::App) -> tauri::Result<()> {
     #[cfg(target_os = "macos")]
