@@ -26,6 +26,7 @@ import {
   createChatMessage,
   decideNextHarnessAction,
   deriveSuggestedNextActions,
+  deriveWorkspaceGroups,
   detectIntentDrift,
   estimateNodeSize,
   formatTargetRangeLabel,
@@ -95,6 +96,8 @@ export interface BrainstormControllerOptions {
   readonly getNodeSizes?: (workspaceId: string) => ReadonlyMap<string, NodeSizeInput> | undefined;
   readonly getFontScaleFactor?: () => number;
   readonly getPinnedNodeIds?: (workspaceId: string) => ReadonlySet<string> | undefined;
+  /** Optional hidden node IDs (e.g. collapsed subtrees) forwarded to layout organizers. */
+  readonly getHiddenNodeIds?: (workspaceId: string) => ReadonlySet<string> | undefined;
   /** Live busy node IDs (currently dragged or edited by user) that AI must NEVER mutate/delete. */
   readonly getBusyNodeIds?: (workspaceId: string) => ReadonlySet<string>;
   readonly getViewportAnchor?: (workspaceId: string) => LayoutPoint | null;
@@ -1025,6 +1028,7 @@ export class BrainstormController {
   ) => ReadonlyMap<string, NodeSizeInput> | undefined;
   private readonly getFontScaleFactor?: () => number;
   private readonly getPinnedNodeIds?: (workspaceId: string) => ReadonlySet<string> | undefined;
+  private readonly getHiddenNodeIds?: (workspaceId: string) => ReadonlySet<string> | undefined;
   private readonly getBusyNodeIds?: (workspaceId: string) => ReadonlySet<string>;
   private readonly getViewportAnchor?: (workspaceId: string) => LayoutPoint | null;
   private readonly resolveSecret?: (profileId: string) => Promise<string | null>;
@@ -1052,6 +1056,7 @@ export class BrainstormController {
     this.getNodeSizes = options.getNodeSizes;
     this.getFontScaleFactor = options.getFontScaleFactor;
     this.getPinnedNodeIds = options.getPinnedNodeIds;
+    this.getHiddenNodeIds = options.getHiddenNodeIds;
     this.getBusyNodeIds = options.getBusyNodeIds;
     this.getViewportAnchor = options.getViewportAnchor;
     this.resolveSecret = options.resolveSecret;
@@ -2239,6 +2244,7 @@ export class BrainstormController {
           }
         } else if (op.op === "organize_layout") {
           const req = executor.getSummary().layoutRequest;
+          const hiddenNodeIds = this.getHiddenNodeIds?.(targetWorkspaceId);
           const delta = organizeWorkspaceLayout({
             nodes: nextNodes,
             edges: nextEdges,
@@ -2247,6 +2253,7 @@ export class BrainstormController {
             respectPinned: true,
             layoutMode: "balanced",
             preserveExistingSides: true,
+            ...(hiddenNodeIds && hiddenNodeIds.size > 0 ? { hiddenNodeIds } : {}),
             scope: req?.scope ?? op.scope ?? "workspace",
             ...(req?.rootNodeId !== undefined ? { rootNodeId: req.rootNodeId } : {}),
             ...(fontScaleFactor !== undefined ? { fontScaleFactor } : {}),
@@ -3169,6 +3176,7 @@ export class BrainstormController {
         appliedOps[appliedOps.length - 1]?.op !== "organize_layout"
       ) {
         refreshLiveBusyIds();
+        const hiddenNodeIds = this.getHiddenNodeIds?.(targetWorkspaceId);
         const autoPinned = new Set<string>(this.getPinnedNodeIds?.(targetWorkspaceId) ?? []);
         for (const busyId of liveBusyIds) {
           autoPinned.add(busyId);
@@ -3176,13 +3184,39 @@ export class BrainstormController {
         for (const extId of externallyModifiedNodeIds) {
           autoPinned.add(extId);
         }
-        for (const node of currentState.nodes) {
-          if (
-            node.deletedAt === null &&
-            initialNodeUpdatedAt.has(node.id) &&
-            !createdInThisTurn.has(node.id)
-          ) {
-            autoPinned.add(node.id);
+
+        // P1-1: Anchor ONLY unaffected connected groups and pre-existing roots of affected groups
+        // (preventing anchorless jump to (0,0)), while allowing unpinned existing siblings inside
+        // affected groups to yield smoothly vertically without side-flipping.
+        const visibleNodesForGroups =
+          hiddenNodeIds && hiddenNodeIds.size > 0
+            ? currentState.nodes.filter((n) => n.deletedAt === null && !hiddenNodeIds.has(n.id))
+            : currentState.nodes.filter((n) => n.deletedAt === null);
+        const visibleNodeIdSet = new Set(visibleNodesForGroups.map((n) => n.id));
+        const visibleEdgesForGroups =
+          hiddenNodeIds && hiddenNodeIds.size > 0
+            ? currentState.edges.filter(
+                (e) =>
+                  e.deletedAt === null &&
+                  visibleNodeIdSet.has(e.sourceNodeId) &&
+                  visibleNodeIdSet.has(e.targetNodeId),
+              )
+            : currentState.edges;
+        const autoDerivedGroups = deriveWorkspaceGroups({
+          nodes: visibleNodesForGroups,
+          edges: visibleEdgesForGroups,
+        });
+        for (const group of autoDerivedGroups.groups) {
+          const groupHasNewNodes = group.memberIds.some((id) => createdInThisTurn.has(id));
+          if (!groupHasNewNodes) {
+            for (const memberId of group.memberIds) {
+              autoPinned.add(memberId);
+            }
+          } else {
+            const rootId = group.rootNodeId ?? group.anchorNodeId;
+            if (initialNodeUpdatedAt.has(rootId) && !createdInThisTurn.has(rootId)) {
+              autoPinned.add(rootId);
+            }
           }
         }
 
@@ -3243,6 +3277,7 @@ export class BrainstormController {
           scope: "workspace",
           layoutMode: "balanced",
           preserveExistingSides: true,
+          ...(hiddenNodeIds && hiddenNodeIds.size > 0 ? { hiddenNodeIds } : {}),
           ...(autoFontScaleFactor !== undefined ? { fontScaleFactor: autoFontScaleFactor } : {}),
         });
 

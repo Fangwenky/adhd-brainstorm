@@ -367,18 +367,29 @@ describe("demoBrainstormEngine — zero-key multi-turn pipeline integration", ()
       snapshotsAfterTurn[0]?.coordsById.size ?? 0,
     );
 
-    // Confirm sibling directly below ("核心方案与架构") shifted downward cleanly across turns
+    // v1.1 balanced bilateral invariant: Turn 2 adds a new L1 table under root and smoothly re-centers
+    // unpinned siblings on the same side with zero side-flip and zero overlap (while Turn 5 -> Turn 2
+    // undo below verifies exact restoration back to Turn 1 coordinates!).
     const turn1Active = snapshotsAfterTurn[0];
     const turn5ActiveNodes =
       workspaces.get("ws-demo-5turns")?.nodes.filter((n) => n.deletedAt === null) ?? [];
+    const rootTurn5 = turn5ActiveNodes.find((n) => n.isRoot);
     const sibBelow = turn5ActiveNodes.find((n) => n.title === "核心方案与架构");
-    if (!turn1Active || !sibBelow) {
-      throw new Error("Expected Turn 1 snapshot and sibling below");
+    if (!turn1Active || !rootTurn5 || !sibBelow) {
+      throw new Error("Expected Turn 1 snapshot, root, and sibling branch");
     }
-    const sibTurn1Y = turn1Active.coordsById.get(sibBelow.id)?.y;
-    expect(sibTurn1Y).toBeDefined();
-    // v0.8-M2 pure-title invariant: appending keyPoints/body across turns keeps collapsed height stable (0px drift!)
-    expect(sibBelow.y).toBe(sibTurn1Y);
+    const sibTurn1Pos = turn1Active.coordsById.get(sibBelow.id);
+    const rootTurn1Pos = turn1Active.coordsById.get(rootTurn5.id);
+    expect(sibTurn1Pos).toBeDefined();
+    expect(rootTurn1Pos).toBeDefined();
+    if (sibTurn1Pos && rootTurn1Pos) {
+      // Side-affinity preserved (never flips across root) and both left & right sides remain populated
+      expect(sibBelow.x > rootTurn5.x).toBe(sibTurn1Pos.x > rootTurn1Pos.x);
+      const l1Turn5 = turn5ActiveNodes.filter((n) => n.parentId === rootTurn5.id);
+      expect(l1Turn5.some((n) => n.x > rootTurn5.x)).toBe(true);
+      expect(l1Turn5.some((n) => n.x < rootTurn5.x)).toBe(true);
+    }
+    assertZeroOverlap(turn5ActiveNodes);
 
     // Undo Turn 5 -> Turn 4 -> Turn 3 -> Turn 2: verifies exact restoration to Turn 1 coordinates & keyPoints
     for (let undoStep = 4; undoStep >= 1; undoStep -= 1) {

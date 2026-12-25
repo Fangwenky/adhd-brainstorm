@@ -1966,5 +1966,305 @@ describe("autoLayout — stable-anchor incremental brainstorm layout engine", ()
         rightBranch.x + rightBranch.width + AUTO_LAYOUT_BALANCED_COLUMN_GAP_PX,
       );
     });
+
+    it("[P1-2] keeps children of a narrow pinned node aligned outside the column boundary of a wider sibling (both right and left sides)", () => {
+      const root = makeNode("root", {
+        x: 0,
+        y: 0,
+        width: 180,
+        height: 40,
+        isRoot: true,
+        createdAt: 1,
+      });
+      // Right side: narrow pinned node (140px) + wide unpinned sibling (268px) at depth 1
+      const rightColEdge = 0 + 180 + AUTO_LAYOUT_BALANCED_COLUMN_GAP_PX;
+      const rNarrowPinned = makeNode("r-pin", {
+        x: rightColEdge,
+        y: -40,
+        width: 140,
+        height: 36,
+        parentId: "root",
+        createdAt: 2,
+      });
+      const rPinChild = makeNode("r-pin-c", {
+        x: rightColEdge + 100,
+        y: -40,
+        width: 150,
+        height: 36,
+        parentId: "r-pin",
+        createdAt: 3,
+      });
+      const rWideSib = makeNode("r-wide", {
+        x: rightColEdge,
+        y: 40,
+        width: 268,
+        height: 36,
+        parentId: "root",
+        createdAt: 4,
+      });
+      const rWideChild = makeNode("r-wide-c", {
+        x: rightColEdge + 320,
+        y: 40,
+        width: 150,
+        height: 36,
+        parentId: "r-wide",
+        createdAt: 5,
+      });
+
+      // Left side: mirror with narrow pinned node (140px) + wide unpinned sibling (268px) at depth 1
+      const leftColRightEdge = 0 - AUTO_LAYOUT_BALANCED_COLUMN_GAP_PX;
+      const lNarrowPinned = makeNode("l-pin", {
+        x: leftColRightEdge - 140,
+        y: -40,
+        width: 140,
+        height: 36,
+        parentId: "root",
+        createdAt: 6,
+      });
+      const lPinChild = makeNode("l-pin-c", {
+        x: leftColRightEdge - 300,
+        y: -40,
+        width: 150,
+        height: 36,
+        parentId: "l-pin",
+        createdAt: 7,
+      });
+      const lWideSib = makeNode("l-wide", {
+        x: leftColRightEdge - 268,
+        y: 40,
+        width: 268,
+        height: 36,
+        parentId: "root",
+        createdAt: 8,
+      });
+      const lWideChild = makeNode("l-wide-c", {
+        x: leftColRightEdge - 500,
+        y: 40,
+        width: 150,
+        height: 36,
+        parentId: "l-wide",
+        createdAt: 9,
+      });
+
+      const nodeSizes = new Map<string, NodeSizeInput>([
+        ["root", { width: 180, height: 40 }],
+        ["r-pin", { width: 140, height: 36 }],
+        ["r-pin-c", { width: 150, height: 36 }],
+        ["r-wide", { width: 268, height: 36 }],
+        ["r-wide-c", { width: 150, height: 36 }],
+        ["l-pin", { width: 140, height: 36 }],
+        ["l-pin-c", { width: 150, height: 36 }],
+        ["l-wide", { width: 268, height: 36 }],
+        ["l-wide-c", { width: 150, height: 36 }],
+      ]);
+
+      const nodes = [
+        root,
+        rNarrowPinned,
+        rPinChild,
+        rWideSib,
+        rWideChild,
+        lNarrowPinned,
+        lPinChild,
+        lWideSib,
+        lWideChild,
+      ];
+      const edges = [
+        makeBranch("e1", "root", "r-pin"),
+        makeBranch("e2", "r-pin", "r-pin-c"),
+        makeBranch("e3", "root", "r-wide"),
+        makeBranch("e4", "r-wide", "r-wide-c"),
+        makeBranch("e5", "root", "l-pin"),
+        makeBranch("e6", "l-pin", "l-pin-c"),
+        makeBranch("e7", "root", "l-wide"),
+        makeBranch("e8", "l-wide", "l-wide-c"),
+      ];
+
+      const delta = organizeWorkspaceLayout({
+        nodes,
+        edges,
+        nodeSizes,
+        pinnedNodeIds: new Set(["root", "r-pin", "l-pin"]),
+        respectPinned: true,
+      });
+      const placed = nodes.map((n) => {
+        const p = delta.positions.get(n.id);
+        return p ? { ...n, x: p.x, y: p.y } : n;
+      });
+      assertAllPairsMinGap(placed, AUTO_LAYOUT_MIN_GAP_PX, nodeSizes);
+
+      const pRPinChild = placed.find((n) => n.id === "r-pin-c") as CanvasNode;
+      const pRWideChild = placed.find((n) => n.id === "r-wide-c") as CanvasNode;
+      const pLPinChild = placed.find((n) => n.id === "l-pin-c") as CanvasNode;
+      const pLWideChild = placed.find((n) => n.id === "l-wide-c") as CanvasNode;
+
+      // Narrow pinned parent's child aligns cleanly with wide sibling's child column (zero inward intrusion!)
+      expect(pRPinChild.x).toBe(rightColEdge + 268 + AUTO_LAYOUT_BALANCED_COLUMN_GAP_PX);
+      expect(pRPinChild.x).toBe(pRWideChild.x);
+      expect(pLPinChild.x + 150).toBe(leftColRightEdge - 268 - AUTO_LAYOUT_BALANCED_COLUMN_GAP_PX);
+      expect(pLPinChild.x + 150).toBe(pLWideChild.x + 150);
+    });
+
+    it("[P1-3] keeps unpinned descendants of a pinned non-root node attached when an unpinned root shifts vertically", () => {
+      const root = makeNode("root", {
+        x: 0,
+        y: 0,
+        width: 180,
+        height: 40,
+        isRoot: true,
+        createdAt: 1,
+      });
+      // Pinned non-root branch at y = 400 on the right side
+      const pinnedBranch = makeNode("p-branch", {
+        x: 228,
+        y: 400,
+        width: 160,
+        height: 36,
+        parentId: "root",
+        createdAt: 2,
+      });
+      const pinnedChild1 = makeNode("p-c1", {
+        x: 0,
+        y: 0,
+        width: 150,
+        height: 36,
+        parentId: "p-branch",
+        createdAt: 3,
+      });
+      const pinnedChild2 = makeNode("p-c2", {
+        x: 0,
+        y: 0,
+        width: 150,
+        height: 36,
+        parentId: "p-branch",
+        createdAt: 4,
+      });
+      // Deep opposite-side branch (left) that causes a large vertical span & global shiftY > 100px
+      const leftBranch = makeNode("l-branch", {
+        x: -208,
+        y: 0,
+        width: 160,
+        height: 36,
+        parentId: "root",
+        createdAt: 5,
+      });
+      const leftLeaves = Array.from({ length: 8 }, (_, i) =>
+        makeNode(`l-leaf-${i + 1}`, {
+          x: -416,
+          y: i * 40,
+          width: 150,
+          height: 36,
+          parentId: "l-branch",
+          createdAt: 10 + i,
+        }),
+      );
+
+      const nodeSizes = new Map<string, NodeSizeInput>([
+        ["root", { width: 180, height: 40 }],
+        ["p-branch", { width: 160, height: 36 }],
+        ["p-c1", { width: 150, height: 36 }],
+        ["p-c2", { width: 150, height: 36 }],
+        ["l-branch", { width: 160, height: 36 }],
+        ...leftLeaves.map((l): [string, NodeSizeInput] => [l.id, { width: 150, height: 36 }]),
+      ]);
+
+      const nodes = [root, pinnedBranch, pinnedChild1, pinnedChild2, leftBranch, ...leftLeaves];
+      const edges = [
+        makeBranch("e-rp", "root", "p-branch"),
+        makeBranch("e-pc1", "p-branch", "p-c1"),
+        makeBranch("e-pc2", "p-branch", "p-c2"),
+        makeBranch("e-rl", "root", "l-branch"),
+        ...leftLeaves.map((l, i) => makeBranch(`e-ll-${i}`, "l-branch", l.id)),
+      ];
+
+      const delta = organizeWorkspaceLayout({
+        nodes,
+        edges,
+        nodeSizes,
+        pinnedNodeIds: new Set(["p-branch"]),
+        respectPinned: true,
+      });
+      const placed = nodes.map((n) => {
+        const p = delta.positions.get(n.id);
+        return p ? { ...n, x: p.x, y: p.y } : n;
+      });
+      assertAllPairsMinGap(placed, AUTO_LAYOUT_MIN_GAP_PX, nodeSizes);
+
+      const pBranch = placed.find((n) => n.id === "p-branch") as CanvasNode;
+      const pc1 = placed.find((n) => n.id === "p-c1") as CanvasNode;
+      const pc2 = placed.find((n) => n.id === "p-c2") as CanvasNode;
+      expect(pBranch.y).toBe(400);
+      // Children's vertical midpoint stays centered tightly on pinnedBranch's center (418), NEVER detached by shiftY!
+      const childrenMidY = (pc1.y + 18 + (pc2.y + 18)) / 2;
+      expect(Math.abs(childrenMidY - (pBranch.y + 18))).toBeLessThanOrEqual(2);
+    });
+
+    it("[P1-4] resolves promoted 300px root width for implicit roots inside placedRects to prevent overlap", () => {
+      // Group 1: long-title implicit root (isRoot: false, parentId: null) that is PINNED while its children organize
+      const implicitRoot = makeNode("imp-root", {
+        x: 0,
+        y: 0,
+        height: null,
+        isRoot: false,
+        parentId: null,
+        title: "一个足够长的隐式根节点标题用于验证静止障碍矩形的三百像素宽度",
+        createdAt: 1,
+      });
+      const staleSizes = new Map<string, NodeSizeInput>([["imp-root", { width: 230, height: 36 }]]);
+      // Group 2 sits right at x=260 (would NOT collide with 230px leaf rect, DOES collide with promoted 300px root rect!)
+      const g1Child = makeNode("imp-c1", {
+        x: 360,
+        y: 0,
+        height: null,
+        parentId: "imp-root",
+        title: "归属隐式根",
+        createdAt: 2,
+      });
+      const g2Root = makeNode("g2-root", {
+        x: 260,
+        y: 0,
+        height: null,
+        isRoot: true,
+        title: "邻近独立节点",
+        createdAt: 3,
+      });
+      const g2Child = makeNode("g2-c1", {
+        x: 260,
+        y: 20,
+        height: null,
+        parentId: "g2-root",
+        title: "邻近子节点",
+        createdAt: 4,
+      });
+
+      const nodes = [implicitRoot, g1Child, g2Root, g2Child];
+      const edges = [
+        makeBranch("e-imp", "imp-root", "imp-c1"),
+        makeBranch("e-g2", "g2-root", "g2-c1"),
+      ];
+
+      // Organizing group 2 places group 1 (including implicitRoot) into stationary placedRects!
+      const delta = organizeWorkspaceLayout({
+        nodes,
+        edges,
+        nodeSizes: staleSizes,
+        scope: "group",
+        rootNodeId: "g2-root",
+      });
+      const placed = nodes.map((n) => {
+        const p = delta.positions.get(n.id);
+        return p ? { ...n, x: p.x, y: p.y } : n;
+      });
+
+      // Verify zero overlap using promoted 300px root size for imp-root!
+      const effectiveSizes = new Map<string, NodeSizeInput>([
+        ["imp-root", estimateNodeSize(implicitRoot, { expanded: false, isRoot: true })],
+        ["imp-c1", estimateNodeSize(g1Child)],
+        ["g2-root", estimateNodeSize(g2Root, { expanded: false, isRoot: true })],
+        ["g2-c1", estimateNodeSize(g2Child)],
+      ]);
+      expect(effectiveSizes.get("imp-root")?.width).toBe(300);
+      assertAllPairsMinGap(placed, AUTO_LAYOUT_MIN_GAP_PX, effectiveSizes);
+    });
   });
 });

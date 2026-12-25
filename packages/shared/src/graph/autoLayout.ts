@@ -1616,6 +1616,7 @@ interface TreeLayoutNode {
   readonly depth: number;
   readonly children: TreeLayoutNode[];
   side: NodeBranchSide;
+  anchoredByPinnedAncestor: boolean;
   subtreeNodeCount: number;
   topContour: number[];
   bottomContour: number[];
@@ -1813,6 +1814,7 @@ function layoutOneSideContourTree(options: {
     tNode: TreeLayoutNode,
     targetY: number,
     pinnedParentOffsetX: number | null,
+    hasPinnedAncestor: boolean,
   ): void => {
     const colEdge = colEdgeByDepth.get(tNode.depth) ?? rootIdealX;
     const defaultIdealX = side === "right" ? colEdge : colEdge - tNode.width;
@@ -1820,6 +1822,7 @@ function layoutOneSideContourTree(options: {
       pinnedParentOffsetX !== null ? defaultIdealX + pinnedParentOffsetX : defaultIdealX,
     );
     tNode.idealY = Math.round(targetY);
+    tNode.anchoredByPinnedAncestor = hasPinnedAncestor;
 
     const nodeIsPinned = pinned.has(tNode.id);
     const effectiveY = nodeIsPinned
@@ -1828,21 +1831,30 @@ function layoutOneSideContourTree(options: {
     const effectiveX = nodeIsPinned
       ? Math.round(finiteOr(tNode.node.x, tNode.idealX))
       : tNode.idealX;
+    const colMaxW = sideColMaxWidth.get(tNode.depth) ?? tNode.width;
+    // P1-2: Only push child columns outward when a pinned node's outer edge extends beyond the column boundary;
+    // never shift children inward into a wider sibling's column.
     const nextPinnedOffsetX = nodeIsPinned
       ? side === "right"
-        ? effectiveX + tNode.width - (colEdge + (sideColMaxWidth.get(tNode.depth) ?? tNode.width))
-        : effectiveX - (colEdge - (sideColMaxWidth.get(tNode.depth) ?? tNode.width))
+        ? Math.max(0, effectiveX + tNode.width - (colEdge + colMaxW))
+        : Math.min(0, effectiveX - (colEdge - colMaxW))
       : pinnedParentOffsetX;
+    const childHasPinnedAncestor = hasPinnedAncestor || nodeIsPinned;
 
     for (const child of tNode.children) {
-      assignSubtree(child, effectiveY + child.offsetFromParentY, nextPinnedOffsetX);
+      assignSubtree(
+        child,
+        effectiveY + child.offsetFromParentY,
+        nextPinnedOffsetX,
+        childHasPinnedAncestor,
+      );
     }
   };
 
   for (let i = 0; i < sideBranches.length; i += 1) {
     const branch = sideBranches[i];
     if (!branch) continue;
-    assignSubtree(branch, sideBaseY + (packed.shifts[i] ?? 0), null);
+    assignSubtree(branch, sideBaseY + (packed.shifts[i] ?? 0), null, false);
   }
 }
 
@@ -1918,6 +1930,18 @@ export function organizeWorkspaceLayout(
     }
   }
 
+  // P1-4: Identify implicit roots (depth-0 group anchors with >= 1 child) so stationary/pinned
+  // obstacle rects resolve the full promoted root width (up to 300px) instead of leaf width (230px).
+  const implicitRootIds = new Set<string>();
+  for (const group of derived.groups) {
+    if (group.memberIds.length > 1) {
+      implicitRootIds.add(group.anchorNodeId);
+      if (group.rootNodeId !== null) {
+        implicitRootIds.add(group.rootNodeId);
+      }
+    }
+  }
+
   // Stationary rects: all visible active nodes NOT being organized + all pinned nodes inside target groups.
   const sizeOpts =
     options.fontScaleFactor !== undefined
@@ -1926,7 +1950,12 @@ export function organizeWorkspaceLayout(
   const placedRects: LayoutRect[] = [];
   for (const node of visibleActiveNodes) {
     if (!targetMemberIds.has(node.id) || pinned.has(node.id)) {
-      const size = resolveLayoutNodeSize(node, options.nodeSizes, sizeOpts);
+      const isRootObstacle = node.isRoot || implicitRootIds.has(node.id);
+      const size = resolveLayoutNodeSize(
+        node,
+        options.nodeSizes,
+        isRootObstacle ? { ...sizeOpts, isRoot: true } : sizeOpts,
+      );
       placedRects.push({
         id: node.id,
         x: finiteOr(node.x, 0),
@@ -2070,6 +2099,7 @@ export function organizeWorkspaceLayout(
         depth,
         children,
         side: "right",
+        anchoredByPinnedAncestor: false,
         subtreeNodeCount: 1,
         topContour: [0],
         bottomContour: [size.height],
@@ -2210,9 +2240,14 @@ export function organizeWorkspaceLayout(
     });
 
     // Shift non-anchored workspace groups cleanly below previous groups so groups never collide.
+    // P1-3: Exclude pinned non-root nodes and descendants anchored to a pinned ancestor so their
+    // subtrees remain tightly attached to their stationary pinned parent.
     if (!keepAnchorStationary) {
       let groupMinY = Infinity;
       for (const item of allTreeNodes) {
+        if (pinned.has(item.id) || item.anchoredByPinnedAncestor) {
+          continue;
+        }
         if (item.idealY < groupMinY) {
           groupMinY = item.idealY;
         }
@@ -2220,6 +2255,9 @@ export function organizeWorkspaceLayout(
       if (Number.isFinite(groupMinY) && groupMinY !== nextGroupTopY) {
         const shiftY = Math.round(nextGroupTopY - groupMinY);
         for (const item of allTreeNodes) {
+          if (pinned.has(item.id) || item.anchoredByPinnedAncestor) {
+            continue;
+          }
           item.idealY += shiftY;
         }
       }
