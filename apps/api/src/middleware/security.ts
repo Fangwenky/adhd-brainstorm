@@ -33,49 +33,69 @@ function isStateChangingMethod(method: string): boolean {
   return upper !== "GET" && upper !== "HEAD" && upper !== "OPTIONS";
 }
 
+export const TAURI_EXACT_ORIGINS = [
+  "tauri://localhost",
+  "http://tauri.localhost",
+  "https://tauri.localhost",
+] as const;
+
+const TAURI_EXACT_ORIGIN_SET: ReadonlySet<string> = new Set(TAURI_EXACT_ORIGINS);
+
+function normalizeOriginValue(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (trimmed.length === 0 || trimmed === "*" || trimmed === "null") {
+    return null;
+  }
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.username.length > 0 || parsed.password.length > 0) {
+      return null;
+    }
+    if (parsed.protocol === "http:" || parsed.protocol === "https:") {
+      if (parsed.origin && parsed.origin !== "null") {
+        return parsed.origin;
+      }
+      return null;
+    }
+    if (parsed.protocol === "tauri:") {
+      if (
+        parsed.hostname.toLowerCase() === "localhost" &&
+        parsed.port === "" &&
+        (parsed.pathname === "" || parsed.pathname === "/") &&
+        parsed.search === "" &&
+        parsed.hash === ""
+      ) {
+        return "tauri://localhost";
+      }
+      return null;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+export function isExactTauriOrigin(rawOrigin: string): boolean {
+  const normalized = normalizeOriginValue(rawOrigin);
+  return normalized !== null && TAURI_EXACT_ORIGIN_SET.has(normalized);
+}
+
 export function parseAllowedOrigins(raw: string | undefined): Set<string> {
   const allowed = new Set<string>();
   if (!raw) {
     return allowed;
   }
   for (const entry of raw.split(",")) {
-    const trimmed = entry.trim();
-    if (trimmed.length === 0 || trimmed === "*") {
-      continue;
-    }
-    try {
-      const parsed = new URL(trimmed);
-      if (parsed.origin && parsed.origin !== "null") {
-        allowed.add(parsed.origin);
-      } else if (trimmed.startsWith("tauri://")) {
-        // Handle runtimes where custom scheme URL.origin may be "null"
-        const normalized = trimmed.replace(/\/+$/, "");
-        allowed.add(normalized);
-      }
-    } catch {
-      // Ignore malformed origin entries in env configuration.
+    const normalized = normalizeOriginValue(entry);
+    if (normalized !== null) {
+      allowed.add(normalized);
     }
   }
   return allowed;
 }
 
 function normalizeRequestOrigin(rawOrigin: string): string | null {
-  const trimmed = rawOrigin.trim();
-  if (trimmed.length === 0 || trimmed === "*" || trimmed === "null") {
-    return null;
-  }
-  try {
-    const parsed = new URL(trimmed);
-    if (parsed.origin && parsed.origin !== "null") {
-      return parsed.origin;
-    }
-    if (trimmed.startsWith("tauri://")) {
-      return trimmed.replace(/\/+$/, "");
-    }
-    return null;
-  } catch {
-    return null;
-  }
+  return normalizeOriginValue(rawOrigin);
 }
 
 function isSensitiveApiPath(path: string): boolean {

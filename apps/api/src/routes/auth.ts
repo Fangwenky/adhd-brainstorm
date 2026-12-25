@@ -36,6 +36,11 @@ import type { AppEnv } from "../types.js";
 
 const MIN_PASSWORD_LENGTH = 8;
 const MAX_PASSWORD_LENGTH = 256;
+const NATIVE_TOKEN_CLIENTS: ReadonlySet<string> = new Set(["desktop", "native", "mobile"]);
+
+function isNativeTokenClient(client: unknown): boolean {
+  return typeof client === "string" && NATIVE_TOKEN_CLIENTS.has(client);
+}
 
 interface ReencryptedSecretItem {
   readonly profileId: string;
@@ -269,7 +274,7 @@ export function createAuthRoutes(now: () => number) {
     const hasUsername = effectiveUsername !== null;
     const { token, expiresAt } = await issueSessionToken(db, c.env, nowMs, 1);
 
-    if (body.client === "desktop") {
+    if (isNativeTokenClient(body.client)) {
       return c.json(
         {
           ok: true,
@@ -383,7 +388,7 @@ export function createAuthRoutes(now: () => number) {
     await resetLoginAttemptsState(db);
     const { token, expiresAt } = await issueSessionToken(db, c.env, nowMs);
 
-    if (body.client === "desktop") {
+    if (isNativeTokenClient(body.client)) {
       return c.json(
         {
           ok: true,
@@ -721,7 +726,7 @@ export function createAuthRoutes(now: () => number) {
     }
 
     const { token, expiresAt } = await issueSessionToken(db, c.env, nowMs, nextVersion);
-    if (body.client === "desktop") {
+    if (isNativeTokenClient(body.client)) {
       return c.json(
         {
           ok: true,
