@@ -251,6 +251,10 @@ export interface UnifiedRightPanelProps {
   readonly mobileSheetSnap?: MobileSheetSnap;
   readonly onMobileSheetSnapChange?: (snap: MobileSheetSnap) => void;
   readonly onStartConnect?: (nodeId: string) => void;
+  readonly subtreeChildCount?: number;
+  readonly subtreeCollapsed?: boolean;
+  readonly subtreeHiddenDescendantCount?: number;
+  readonly onToggleSubtree?: (nodeId: string) => void;
   readonly touchInlineSelection?: ActiveTextSelection | null;
   readonly onSelectionBarAction?: (action: SelectionBarAction) => void;
   readonly onMobileMenuOpenChange?: (open: boolean) => void;
@@ -508,6 +512,10 @@ export const UnifiedRightPanel = memo(function UnifiedRightPanel({
   mobileSheetSnap,
   onMobileSheetSnapChange,
   onStartConnect,
+  subtreeChildCount = 0,
+  subtreeCollapsed = false,
+  subtreeHiddenDescendantCount = 0,
+  onToggleSubtree,
   touchInlineSelection,
   onSelectionBarAction,
   onMobileMenuOpenChange,
@@ -2879,6 +2887,27 @@ export const UnifiedRightPanel = memo(function UnifiedRightPanel({
                 ) : null}
               </div>
 
+              {isMobile && detailEditing === "none" && subtreeChildCount > 0 && onToggleSubtree ? (
+                <button
+                  type="button"
+                  className="unified-panel__mobile-subtree-btn"
+                  data-mobile-sheet-subtree-toggle={node.id}
+                  onClick={() => onToggleSubtree(node.id)}
+                >
+                  <span className="unified-panel__mobile-subtree-left">
+                    <span className="unified-panel__mobile-subtree-icon" aria-hidden="true">
+                      {subtreeCollapsed ? "+" : "−"}
+                    </span>
+                    <span>{subtreeCollapsed ? "展开分支" : "收起分支"}</span>
+                  </span>
+                  <span className="unified-panel__mobile-subtree-count">
+                    {subtreeCollapsed
+                      ? `${subtreeHiddenDescendantCount > 0 ? subtreeHiddenDescendantCount : subtreeChildCount} 个节点`
+                      : `${subtreeChildCount} 个节点`}
+                  </span>
+                </button>
+              ) : null}
+
               {isNoteLike && contextExpanded && contextCrossLinkNodes.length > 0 ? (
                 <div className="unified-panel__context-list" data-context-list="true">
                   {contextCrossLinkNodes.map((item) => (
@@ -4210,6 +4239,25 @@ export const UnifiedRightPanel = memo(function UnifiedRightPanel({
                   onClick={() => setMenuOpen(false)}
                 />
                 <div className="mobile-action-sheet" role="menu" aria-label="卡片操作菜单">
+                  {subtreeChildCount > 0 && onToggleSubtree ? (
+                    <button
+                      type="button"
+                      role="menuitem"
+                      className="mobile-action-sheet__item"
+                      data-mobile-menu-subtree-toggle={node.id}
+                      onClick={() => {
+                        setMenuOpen(false);
+                        onToggleSubtree(node.id);
+                      }}
+                    >
+                      <span>{subtreeCollapsed ? "展开分支" : "收起分支"}</span>
+                      <span className="mobile-action-sheet__badge">
+                        {subtreeCollapsed
+                          ? `${subtreeHiddenDescendantCount > 0 ? subtreeHiddenDescendantCount : subtreeChildCount} 个`
+                          : `${subtreeChildCount} 个`}
+                      </span>
+                    </button>
+                  ) : null}
                   <button
                     type="button"
                     role="menuitem"

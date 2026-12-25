@@ -19,6 +19,7 @@ import { isNonDraggableControlTarget } from "../canvas/interactionStateMachine.j
 import type { NodeTreeTier } from "../canvas/nodeExpandStateMachine.js";
 import { CardQuickDeleteButton } from "./CardQuickDeleteButton.js";
 import type { CardClickMeta } from "./NoteCard.js";
+import { SubtreeCollapseToggle, type SubtreeCollapseToggleSide } from "./SubtreeCollapseToggle.js";
 import {
   UnifiedMarkdownEditor,
   type UnifiedMarkdownEditorHandle,
@@ -67,6 +68,11 @@ export interface TimelineTaskCardProps {
   readonly onOpenInSidebar?: (nodeId: string) => void;
   readonly onDeleteNode?: (nodeId: string) => void;
   readonly quickDeleteHidden?: boolean;
+  readonly subtreeChildCount?: number;
+  readonly subtreeCollapsed?: boolean;
+  readonly subtreeHiddenDescendantCount?: number;
+  readonly subtreeToggleSide?: SubtreeCollapseToggleSide;
+  readonly onToggleSubtree?: (nodeId: string) => void;
   readonly menuCloseSeq?: number;
   readonly onMenuOpenChange?: (nodeId: string, open: boolean) => void;
   readonly onRegisterEditorFlush?: (nodeId: string, flush: (() => void) | null) => void;
@@ -123,6 +129,11 @@ export const TimelineTaskCard = memo(function TimelineTaskCard({
   onOpenInSidebar,
   onDeleteNode,
   quickDeleteHidden = false,
+  subtreeChildCount = 0,
+  subtreeCollapsed = false,
+  subtreeHiddenDescendantCount = 0,
+  subtreeToggleSide = "right",
+  onToggleSubtree,
   menuCloseSeq = 0,
   onMenuOpenChange,
   onRegisterEditorFlush,
@@ -411,6 +422,16 @@ export const TimelineTaskCard = memo(function TimelineTaskCard({
           targetId={node.id}
           ariaLabel="删除卡片"
           onDelete={() => onDeleteNode(node.id)}
+        />
+      ) : null}
+      {!isExpandedView && !dragging && subtreeChildCount > 0 && onToggleSubtree ? (
+        <SubtreeCollapseToggle
+          nodeId={node.id}
+          childCount={subtreeChildCount}
+          collapsed={subtreeCollapsed}
+          hiddenDescendantCount={subtreeHiddenDescendantCount}
+          side={subtreeToggleSide}
+          onToggle={onToggleSubtree}
         />
       ) : null}
       {!isExpandedView ? (
@@ -809,24 +830,42 @@ export const TimelineTaskCard = memo(function TimelineTaskCard({
               </button>
             </form>
           ) : null}
-          {!editing && openSidebarHandler ? (
+          {!editing && (openSidebarHandler || (subtreeChildCount > 0 && onToggleSubtree)) ? (
             <div
               className="card__expanded-actions"
               data-no-drag="true"
               onPointerDown={(e) => e.stopPropagation()}
             >
-              <span />
-              <button
-                type="button"
-                className="card__expanded-action-btn"
-                data-open-in-sidebar-btn={node.id}
-                onClick={(e) => {
-                  e.stopPropagation();
-                  openSidebarHandler(node.id);
-                }}
-              >
-                在侧栏打开
-              </button>
+              <div className="card__expanded-actions-group">
+                {subtreeChildCount > 0 && onToggleSubtree ? (
+                  <button
+                    type="button"
+                    className="card__expanded-action-btn card__expanded-action-btn--subtree"
+                    data-expanded-subtree-toggle={node.id}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onToggleSubtree(node.id);
+                    }}
+                  >
+                    {subtreeCollapsed
+                      ? `展开分支 · ${subtreeHiddenDescendantCount > 0 ? subtreeHiddenDescendantCount : subtreeChildCount}`
+                      : `收起分支 · ${subtreeChildCount}`}
+                  </button>
+                ) : null}
+              </div>
+              {openSidebarHandler ? (
+                <button
+                  type="button"
+                  className="card__expanded-action-btn"
+                  data-open-in-sidebar-btn={node.id}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    openSidebarHandler(node.id);
+                  }}
+                >
+                  在侧栏打开
+                </button>
+              ) : null}
             </div>
           ) : null}
         </div>

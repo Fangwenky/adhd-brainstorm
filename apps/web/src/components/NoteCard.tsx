@@ -23,6 +23,7 @@ import type { NodeTreeTier } from "../canvas/nodeExpandStateMachine.js";
 import type { AnchorLinkTarget } from "./AiBranchCard.js";
 import { CardQuickDeleteButton } from "./CardQuickDeleteButton.js";
 import { SafeMarkdown } from "./SafeMarkdown.js";
+import { SubtreeCollapseToggle, type SubtreeCollapseToggleSide } from "./SubtreeCollapseToggle.js";
 import {
   type Cm6AnchorSpan,
   UnifiedMarkdownEditor,
@@ -127,6 +128,11 @@ export interface NoteCardProps {
   readonly onOpenModelSettings?: () => void;
   readonly onDeleteNode?: (nodeId: string) => void;
   readonly quickDeleteHidden?: boolean;
+  readonly subtreeChildCount?: number;
+  readonly subtreeCollapsed?: boolean;
+  readonly subtreeHiddenDescendantCount?: number;
+  readonly subtreeToggleSide?: SubtreeCollapseToggleSide;
+  readonly onToggleSubtree?: (nodeId: string) => void;
   readonly onRegisterEditorFlush?: (nodeId: string, flush: (() => void) | null) => void;
   readonly onRegisterElement: (nodeId: string, element: HTMLDivElement | null) => void;
 }
@@ -171,6 +177,11 @@ export const NoteCard = memo(function NoteCard({
   onOpenModelSettings,
   onDeleteNode,
   quickDeleteHidden = false,
+  subtreeChildCount = 0,
+  subtreeCollapsed = false,
+  subtreeHiddenDescendantCount = 0,
+  subtreeToggleSide = "right",
+  onToggleSubtree,
   onRegisterEditorFlush,
   onRegisterElement,
 }: NoteCardProps) {
@@ -567,6 +578,17 @@ export const NoteCard = memo(function NoteCard({
         />
       ) : null}
 
+      {!isExpandedView && !dragging && subtreeChildCount > 0 && onToggleSubtree ? (
+        <SubtreeCollapseToggle
+          nodeId={node.id}
+          childCount={subtreeChildCount}
+          collapsed={subtreeCollapsed}
+          hiddenDescendantCount={subtreeHiddenDescendantCount}
+          side={subtreeToggleSide}
+          onToggle={onToggleSubtree}
+        />
+      ) : null}
+
       {editing ? (
         <div className="card__full">
           <div
@@ -776,6 +798,21 @@ export const NoteCard = memo(function NoteCard({
             onPointerDown={(e) => e.stopPropagation()}
           >
             <div className="card__expanded-actions-group">
+              {subtreeChildCount > 0 && onToggleSubtree ? (
+                <button
+                  type="button"
+                  className="card__expanded-action-btn card__expanded-action-btn--subtree"
+                  data-expanded-subtree-toggle={node.id}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onToggleSubtree(node.id);
+                  }}
+                >
+                  {subtreeCollapsed
+                    ? `展开分支 · ${subtreeHiddenDescendantCount > 0 ? subtreeHiddenDescendantCount : subtreeChildCount}`
+                    : `收起分支 · ${subtreeChildCount}`}
+                </button>
+              ) : null}
               {onExpandChildren ? (
                 <button
                   type="button"
