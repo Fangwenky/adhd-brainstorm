@@ -938,25 +938,39 @@ function isAsciiSpace(code: number): boolean {
 }
 
 function findRawTextCloseTagEnd(html: string, startIndex: number, tagName: string): number {
-  const lowerHtml = html.toLowerCase();
-  const needle = `</${tagName}`;
+  const len = html.length;
+  const tagLen = tagName.length;
   let pos = startIndex;
-  while (pos < lowerHtml.length) {
-    const found = lowerHtml.indexOf(needle, pos);
+  while (pos < len) {
+    const found = html.indexOf("</", pos);
     if (found === -1) {
-      return html.length;
+      return len;
     }
-    let after = found + needle.length;
-    while (after < lowerHtml.length && isAsciiSpace(lowerHtml.charCodeAt(after))) {
-      after += 1;
-    }
-    if (after < lowerHtml.length && lowerHtml.charCodeAt(after) === 62) {
-      // '>'
-      return after + 1;
+    const nameStart = found + 2;
+    if (nameStart + tagLen <= len) {
+      let matched = true;
+      for (let k = 0; k < tagLen; k += 1) {
+        const code = html.charCodeAt(nameStart + k);
+        const lowerCode = code >= 65 && code <= 90 ? code | 0x20 : code;
+        if (lowerCode !== tagName.charCodeAt(k)) {
+          matched = false;
+          break;
+        }
+      }
+      if (matched) {
+        let after = nameStart + tagLen;
+        while (after < len && isAsciiSpace(html.charCodeAt(after))) {
+          after += 1;
+        }
+        if (after < len && html.charCodeAt(after) === 62) {
+          // '>'
+          return after + 1;
+        }
+      }
     }
     pos = found + 2;
   }
-  return html.length;
+  return len;
 }
 
 function findCommentCloseEnd(html: string, startIndex: number): number {
@@ -1231,11 +1245,10 @@ export function convertHtmlToCleanMarkdown(
       continue;
     }
 
-    // Raw-text noisy elements (<script>, <style>) skip linearly until matching `</tagName\s*>`.
+    // Raw-text noisy elements (<script>, <style>) are NEVER self-closing in HTML5;
+    // always skip linearly until matching `</tagName\s*>` (prevents `<script />alert(1)</script>` leaks).
     if (!isClosing && RAW_TEXT_NOISY_TAGS.has(tagName)) {
-      if (!isSelfClosing) {
-        i = findRawTextCloseTagEnd(rawHtml, i, tagName);
-      }
+      i = findRawTextCloseTagEnd(rawHtml, i, tagName);
       continue;
     }
 
@@ -1313,7 +1326,8 @@ export function convertHtmlToCleanMarkdown(
         activeLinkParts = null;
         activeLinkHref = null;
         if (label.length > 0) {
-          const rendered = href ? `[${label}](${href})` : label;
+          const safeLabel = label.replace(/\[/g, "\\[").replace(/\]/g, "\\]");
+          const rendered = href ? `[${safeLabel}](${href})` : label;
           if (activeCellParts) {
             activeCellParts.push(rendered);
           } else {
@@ -1447,7 +1461,8 @@ export function convertHtmlToCleanMarkdown(
   if (activeLinkParts !== null) {
     const label = activeLinkParts.join("").replace(/\s+/g, " ").trim();
     if (label.length > 0) {
-      appendToBuffer(buf, activeLinkHref ? `[${label}](${activeLinkHref})` : label);
+      const safeLabel = label.replace(/\[/g, "\\[").replace(/\]/g, "\\]");
+      appendToBuffer(buf, activeLinkHref ? `[${safeLabel}](${activeLinkHref})` : label);
     }
   }
   if (preDepth > 0) {

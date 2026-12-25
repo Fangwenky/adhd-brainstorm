@@ -689,6 +689,11 @@ export function executeNativeStreamHttpAsResponse(
     const method = (init.method ?? "POST").toUpperCase();
     const headers = normalizeHeadersRecord(init.headers);
     if (bridge.isNative && (init.redirect === "manual" || init.redirect === "follow")) {
+      for (const existingKey of Object.keys(headers)) {
+        if (existingKey.toLowerCase() === "x-ab-redirect-policy") {
+          delete headers[existingKey];
+        }
+      }
       headers["x-ab-redirect-policy"] = init.redirect;
     }
     const body = typeof init.body === "string" ? init.body : undefined;
@@ -718,9 +723,13 @@ export function executeNativeStreamHttpAsResponse(
                   meta.headers["x-native-final-url"].trim().length > 0
                 ? meta.headers["x-native-final-url"].trim()
                 : url;
-          safeHeaders.set("x-native-final-url", resolvedFinalUrl);
           let response: Response;
           try {
+            try {
+              safeHeaders.set("x-native-final-url", resolvedFinalUrl);
+            } catch {
+              // Ignore non-header-safe characters while still exposing response.url.
+            }
             response = new Response(nullBody ? null : stream, {
               status,
               headers: safeHeaders,

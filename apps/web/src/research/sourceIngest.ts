@@ -484,10 +484,22 @@ export async function ingestMarkdownOrTextBlob(
     1_024,
     MAX_INGEST_FILE_BYTES,
   );
-  if (typeof file.size === "number" && Number.isFinite(file.size) && file.size > maxBytes) {
+  if (typeof file.size !== "number" || !Number.isFinite(file.size) || file.size < 0) {
     return {
       ok: false,
-      error: `文件 "${baseName}" 体积超过上限（最大 ${Math.round(maxBytes / (1024 * 1024))} MiB）`,
+      error: `文件 "${baseName}" 体积元数据无效，已拒绝导入`,
+    };
+  }
+  if (file.size > maxBytes) {
+    const limitLabel =
+      maxBytes >= 512 * 1024
+        ? `${Number((maxBytes / (1024 * 1024)).toFixed(1)).toString()} MiB`
+        : maxBytes >= 1_024
+          ? `${Math.round(maxBytes / 1_024)} KiB`
+          : `${maxBytes} B`;
+    return {
+      ok: false,
+      error: `文件 "${baseName}" 体积超过上限（最大 ${limitLabel}）`,
     };
   }
 

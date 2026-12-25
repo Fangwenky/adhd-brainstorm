@@ -1081,7 +1081,8 @@ export async function executeWebSearch(
       fetchedAt: now(),
     };
   } catch (err) {
-    // Check caller abort FIRST before timeout signal.
+    // Check caller abort FIRST, then internal timeout BEFORE generic AbortError classification
+    // (native/custom bridges may throw AbortError when AbortSignal.timeout fires).
     if (context.signal?.aborted) {
       return {
         ok: false,
@@ -1092,6 +1093,18 @@ export async function executeWebSearch(
         fetchedAt: now(),
         code: "ABORTED",
         error: "搜索请求已取消",
+      };
+    }
+    if (timeoutHandle.isTimedOut()) {
+      return {
+        ok: false,
+        provider: concreteProvider,
+        transport,
+        query,
+        results: [],
+        fetchedAt: now(),
+        code: "TIMEOUT",
+        error: "搜索请求超时",
       };
     }
     const abortKind = isAbortOrTimeoutError(err, context.signal);
@@ -1107,7 +1120,7 @@ export async function executeWebSearch(
         error: "搜索请求已取消",
       };
     }
-    if (abortKind === "timeout" || timeoutHandle.isTimedOut()) {
+    if (abortKind === "timeout") {
       return {
         ok: false,
         provider: concreteProvider,
@@ -1668,7 +1681,8 @@ export async function executeFetchUrl(
       transport,
     };
   } catch (err) {
-    // Check caller abort FIRST before timeout signal.
+    // Check caller abort FIRST, then internal timeout BEFORE generic AbortError classification
+    // (native/custom bridges may throw AbortError when AbortSignal.timeout fires).
     if (context.signal?.aborted) {
       return {
         ok: false,
@@ -1682,6 +1696,21 @@ export async function executeFetchUrl(
         transport,
         code: "ABORTED",
         error: "网页读取已取消",
+      };
+    }
+    if (timeoutHandle.isTimedOut()) {
+      return {
+        ok: false,
+        url: validatedUrl,
+        finalUrl: validatedUrl,
+        title: "",
+        siteName,
+        content: "",
+        truncated: false,
+        fetchedAt: now(),
+        transport,
+        code: "TIMEOUT",
+        error: "网页读取超时",
       };
     }
     const abortKind = isAbortOrTimeoutError(err, context.signal);
@@ -1700,7 +1729,7 @@ export async function executeFetchUrl(
         error: "网页读取已取消",
       };
     }
-    if (abortKind === "timeout" || timeoutHandle.isTimedOut()) {
+    if (abortKind === "timeout") {
       return {
         ok: false,
         url: validatedUrl,

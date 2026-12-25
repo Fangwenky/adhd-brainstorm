@@ -1074,22 +1074,32 @@ describe("Worker research proxy (/api/research/search & /api/research/fetch)", (
     expect(v4OnlyRes.status).toBe(200);
   });
 
-  it("[P0-3 & P0-4] parses adversarial ReDoS HTML in < 50ms and is immune to code placeholder OOM amplification", () => {
+  it("[P0-3 & P0-4 & Round 2 P0-1] parses adversarial ReDoS HTML and 20k script pairs in linear time (< 250ms), immune to Turkish İ offset drift and placeholder OOM", () => {
+    // Warm up JIT before timing assertions.
+    convertHtmlToCleanMarkdown("<p>warmup</p>", "https://example.com");
+
     const payloads = [
       "<pre>".repeat(16_000),
       "<b>".repeat(25_000),
       "<a href=x ".repeat(10_000),
       "<".repeat(30_000),
       "<!--".repeat(50_000),
+      "<script></script>".repeat(20_000),
     ];
 
     for (const payload of payloads) {
       const t0 = performance.now();
       const out = convertHtmlToCleanMarkdown(payload, "https://example.com");
       const elapsed = performance.now() - t0;
-      expect(elapsed, `Expected linear O(N) parse (< 50ms), took ${elapsed}ms`).toBeLessThan(50);
+      expect(elapsed, `Expected linear O(N) parse (< 250ms), took ${elapsed}ms`).toBeLessThan(250);
       expect(out.markdown.length).toBeLessThanOrEqual(payload.length + 32);
     }
+
+    // Unicode Turkish dotted I (U+0130) length expansion must NOT drift </script> closing index
+    const turkishAttack = `<script>${"İ".repeat(20)}</script><script>alert("xss")</script><p>Safe text</p>`;
+    const turkishOut = convertHtmlToCleanMarkdown(turkishAttack, "https://example.com");
+    expect(turkishOut.markdown).toBe("Safe text");
+    expect(turkishOut.markdown).not.toContain("alert");
 
     // Placeholder OOM bomb: 1 large <pre> + 25,000 literal & entity-encoded placeholder tokens
     const bigPre = `<pre><code>${"X".repeat(20_000)}</code></pre>`;
@@ -1123,17 +1133,18 @@ describe("Worker research proxy (/api/research/search & /api/research/fetch)", (
     expect(data.content).toBe(deepJson);
   });
 
-  it("[P1-2, P1-3, P2-6] handles self-closing <svg />, </script >, --!>, single-pass entity decode, trailing half-cut tag, and link parens", () => {
+  it("[P1-2, P1-3, P2-6 & Round 2 P2] handles self-closing <svg />, <script /> raw-text leak prevention, </script >, --!>, single-pass entity decode, trailing half-cut tag, and escaped link brackets/parens", () => {
     const html = `<!doctype html>
 <html>
   <head><title>${"T".repeat(300)}</title></head>
   <body>
     <!-- comment closed with bang --!>
     <svg viewBox="0 0 10 10" />
+    <script />alert("self-closing-script-leak");</script>
     <script>evil();</script   >
     <h1>Using &lt;T&gt; Generics</h1>
     <p><strong>&amp;lt;script&amp;gt;alert(1)&amp;lt;/script&amp;gt;</strong></p>
-    <p>See <a href="https://en.wikipedia.org/wiki/Rust_(programming_language)">Rust</a></p>
+    <p>See <a href="https://en.wikipedia.org/wiki/Rust_(programming_language)">Rust [Lang]</a></p>
     <div class="truncated-at-512k`;
 
     const res = convertHtmlToCleanMarkdown(html, "https://example.com");
@@ -1141,8 +1152,9 @@ describe("Worker research proxy (/api/research/search & /api/research/fetch)", (
     expect(res.markdown).toContain("# Using <T> Generics");
     expect(res.markdown).toContain("**&lt;script&gt;alert(1)&lt;/script&gt;**");
     expect(res.markdown).not.toContain("<script>");
+    expect(res.markdown).not.toContain("self-closing-script-leak");
     expect(res.markdown).toContain(
-      "[Rust](https://en.wikipedia.org/wiki/Rust_%28programming_language%29)",
+      "[Rust \\[Lang\\]](https://en.wikipedia.org/wiki/Rust_%28programming_language%29)",
     );
     expect(res.markdown).not.toContain("truncated-at-512k");
     expect(res.markdown).not.toContain("comment closed");

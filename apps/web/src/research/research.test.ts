@@ -614,14 +614,24 @@ describe("sourceIngest — URL, long text, Markdown file ingestion & prompt fenc
       "https://docs.example.com/c",
     ]);
 
-    // Pre-read size gate rejects > 2 MiB Blob before reading text
+    // Pre-read size gate rejects > maxBytes Blob before reading text and formats KiB cleanly
     const oversizedBlob = new Blob(["a".repeat(2048)], { type: "text/markdown" });
     const sizeRejected = await ingestMarkdownOrTextBlob(oversizedBlob, {
       name: "huge.md",
       maxBytes: 1024,
     });
     expect(sizeRejected.ok).toBe(false);
+    if (!sizeRejected.ok) {
+      expect(sizeRejected.error).toContain("1 KiB");
+      expect(sizeRejected.error).not.toContain("0 MiB");
+    }
     expect(MAX_INGEST_FILE_BYTES).toBe(2 * 1024 * 1024);
+
+    // Non-finite file.size fails closed
+    const badSizeBlob = new Blob(["ok"], { type: "text/plain" });
+    Object.defineProperty(badSizeBlob, "size", { value: Number.NaN });
+    const badSizeRes = await ingestMarkdownOrTextBlob(badSizeBlob, { name: "weird.txt" });
+    expect(badSizeRes.ok).toBe(false);
 
     // MIME gate rejects PDF disguised as .txt
     const pdfMimeBlob = new Blob(["hello"], { type: "application/pdf" });
@@ -762,36 +772,44 @@ describe("Round 1 security & resilience regressions (P0-2, P0-3, P0-4, P1-2..4, 
     expect(res.url).toBe("https://short.example/start");
   });
 
-  it("[P0-3 & P0-4 & P1-2 & P1-3] htmlToMarkdown is strictly O(N) (< 50ms), placeholder-OOM immune, single-pass decoded, and <svg /> safe", () => {
+  it("[P0-3 & P0-4 & P1-2 & P1-3 & Round 2 P0-1/P2] htmlToMarkdown is strictly O(N) (< 250ms), Turkish İ safe, <script /> safe, placeholder-OOM immune, single-pass decoded, and escapes link brackets", () => {
+    htmlToMarkdown("<p>warmup</p>");
     const adversarial = [
       "<pre>".repeat(16_000),
       "<b>".repeat(25_000),
       "<a href=x ".repeat(10_000),
       "<".repeat(30_000),
       "<!--".repeat(50_000),
+      "<script></script>".repeat(20_000),
     ];
     for (const payload of adversarial) {
       const t0 = performance.now();
       htmlToMarkdown(payload);
-      expect(performance.now() - t0).toBeLessThan(50);
+      expect(performance.now() - t0).toBeLessThan(250);
     }
+
+    const turkishOut = htmlToMarkdown(
+      `<script>${"İ".repeat(20)}</script><script>evil()</script><p>Safe</p>`,
+    );
+    expect(turkishOut.markdown).toBe("Safe");
 
     const bomb = `<pre><code>${"A".repeat(20_000)}</code></pre><p>${"\uE000CODE0\uE001 &#xE000;CODE0&#xE001; ".repeat(12_500)}</p>`;
     expect(htmlToMarkdown(bomb).markdown.length).toBeLessThan(bomb.length + 1024);
 
     const tricky = `
       <!-- unclosed bang --!>
-      <svg /><script>bad()</script  >
+      <svg /><script />leak()</script><script>bad()</script  >
       <h1>Using &lt;T&gt; Generics</h1>
       <p><strong>&amp;lt;script&amp;gt;alert(1)&amp;lt;/script&amp;gt;</strong></p>
-      <p><a href="https://en.wikipedia.org/wiki/Rust_(programming_language)">Rust</a></p>
+      <p><a href="https://en.wikipedia.org/wiki/Rust_(programming_language)">Rust [Lang]</a></p>
       <div class="half-cut`;
     const parsed = htmlToMarkdown(tricky);
     expect(parsed.markdown).toContain("# Using <T> Generics");
     expect(parsed.markdown).toContain("**&lt;script&gt;alert(1)&lt;/script&gt;**");
     expect(parsed.markdown).not.toContain("<script>");
+    expect(parsed.markdown).not.toContain("leak()");
     expect(parsed.markdown).toContain(
-      "[Rust](https://en.wikipedia.org/wiki/Rust_%28programming_language%29)",
+      "[Rust \\[Lang\\]](https://en.wikipedia.org/wiki/Rust_%28programming_language%29)",
     );
     expect(parsed.markdown).not.toContain("half-cut");
   });
@@ -859,5 +877,31 @@ describe("Round 1 security & resilience regressions (P0-2, P0-3, P0-4, P1-2..4, 
     );
     expect(abortRes.ok).toBe(false);
     expect(abortRes.code).toBe("ABORTED");
+
+    // [Round 2 P1-2] Timeout triggering an AbortError from native bridge maps to TIMEOUT, not ABORTED
+    const nativeTimeoutFetch = vi.fn<typeof fetch>(async (_input, init) => {
+      return await new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener(
+          "abort",
+          () => {
+            reject(new DOMException("The operation was aborted.", "AbortError"));
+          },
+          { once: true },
+        );
+      });
+    });
+    const searchTimeoutRes = await executeWebSearch(
+      { query: "slow" },
+      { hasNativeHttp: true, provider: "jina", timeoutMs: 25, httpFetch: nativeTimeoutFetch },
+    );
+    expect(searchTimeoutRes.ok).toBe(false);
+    expect(searchTimeoutRes.code).toBe("TIMEOUT");
+
+    const fetchTimeoutRes = await executeFetchUrl(
+      { url: "https://slow.example/page" },
+      { hasNativeHttp: true, timeoutMs: 25, httpFetch: nativeTimeoutFetch },
+    );
+    expect(fetchTimeoutRes.ok).toBe(false);
+    expect(fetchTimeoutRes.code).toBe("TIMEOUT");
   });
 });

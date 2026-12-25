@@ -25,4 +25,15 @@ describe("escapePromptControlTags", () => {
     expect(out).toBe(adversarial);
     expect(elapsedMs).toBeLessThan(50);
   });
+
+  it("[P1-1] handles 50 KB of whitespace after '<' without quadratic backtracking (< 50ms)", () => {
+    const adversarial = `<${" ".repeat(50_000)}x`;
+
+    const startedAt = performance.now();
+    const out = escapePromptControlTags(adversarial);
+    const elapsedMs = performance.now() - startedAt;
+
+    expect(out).toBe(adversarial);
+    expect(elapsedMs).toBeLessThan(50);
+  });
 });
