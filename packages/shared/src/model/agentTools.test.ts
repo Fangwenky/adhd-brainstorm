@@ -801,9 +801,12 @@ describe("v1.2 Stage 0 zero-migration domain extensions & secret audit", () => {
     expect(shouldTriggerExploreCritic(state)).toBe(false);
     expect(recordExploreToolSignature(state, "read_nodes", "{}")).toBe(state);
 
-    // 5. explorePrompt stub
-    expect(buildExploreSystemPrompt({ mode: "explore" })).toBe("");
-    expect(buildToolCallingSystemPrompt({ mode: "fast" })).toBe("");
+    // 5. explorePrompt contracts (static cache-friendly prefixes)
+    const explorePrompt = buildExploreSystemPrompt({ mode: "explore" });
+    const fastPrompt = buildToolCallingSystemPrompt({ mode: "fast" });
+    expect(explorePrompt.length).toBeGreaterThan(0);
+    expect(fastPrompt.length).toBeGreaterThan(0);
+    expect(explorePrompt).not.toBe(fastPrompt);
     const wrapped = wrapExternalWebContentForPrompt("Hello", "https://example.com", "Example");
     expect(wrapped).toContain(
       '<external_web_content source="https://example.com" title="Example">',
