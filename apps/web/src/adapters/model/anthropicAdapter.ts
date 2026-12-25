@@ -24,6 +24,7 @@ import {
   isToolsUnsupportedErrorMessage,
   isToolsUnsupportedHttpError,
   safeParseToolArguments,
+  stripPrototypePollutionKeys,
 } from "./toolStreamParser.js";
 
 export const DEFAULT_ANTHROPIC_BASE_URL = "https://api.anthropic.com";
@@ -35,6 +36,7 @@ const FALLBACK_ANTHROPIC_MAX_TOKENS = 4096;
 const MAX_TOKENS_ERROR_PATTERN = /\bmax[_\s-]?tokens\b|\bmax_output_tokens\b/i;
 const ANTHROPIC_BETA_HEADER_ERROR_PATTERN =
   /anthropic[-_\s]?beta|fine-grained-tool-streaming|\bbeta\s+header\b|\binvalid\s+beta\b|\bunknown\s+beta\b|\bunexpected\s+value.*beta\b/i;
+const ANTHROPIC_WEB_SEARCH_TOOL_ERROR_PATTERN = /\bweb_search_20250305\b|\bweb[_\s-]?search\b/i;
 
 function isMaxTokensHttp400Error(
   fetched: Extract<StreamingFetchResult, { ok: false }>,
@@ -53,6 +55,15 @@ function isAnthropicBetaHeaderHttpError(
   return (
     (fetched.httpStatus === 400 || fetched.httpStatus === 422) &&
     ANTHROPIC_BETA_HEADER_ERROR_PATTERN.test(fetched.errorChunk.message)
+  );
+}
+
+function isAnthropicWebSearchToolHttpError(
+  fetched: Extract<StreamingFetchResult, { ok: false }>,
+): boolean {
+  return (
+    (fetched.httpStatus === 400 || fetched.httpStatus === 422) &&
+    ANTHROPIC_WEB_SEARCH_TOOL_ERROR_PATTERN.test(fetched.errorChunk.message)
   );
 }
 
@@ -95,7 +106,7 @@ interface AnthropicMessageTurn {
 
 function parseAnthropicToolInput(call: ToolCallRequest): Record<string, unknown> {
   if (call.arguments && isPlainRecord(call.arguments)) {
-    return { ...call.arguments };
+    return stripPrototypePollutionKeys({ ...call.arguments });
   }
   const parsed = safeParseToolArguments(call.argumentsJson);
   return parsed.ok ? { ...parsed.value } : {};
@@ -246,7 +257,7 @@ function finalizeAnthropicToolBlock(entry: ActiveAnthropicToolBlock): StreamChun
   const call: ToolCallRequest = {
     id: entry.id,
     name: entry.name,
-    argumentsJson: rawJson,
+    argumentsJson: parsed.ok ? parsed.normalizedJson : rawJson,
     ...(parsed.ok ? { arguments: parsed.value } : {}),
   };
   return { type: "tool_call_done", call, index: entry.toolIndex };
@@ -346,8 +357,15 @@ export class AnthropicAdapter implements ModelAdapter {
 
     let activeMaxTokens = asPositiveInt(req.maxTokens) ?? configuredMaxTokens;
     let useCompatPayload = false;
+    let includeProviderWebSearch =
+      req.enableProviderWebSearch === true &&
+      !req.tools?.some((tool) => tool.name === "web_search");
 
-    const buildRequestBody = (maxTokens: number, compatPlain: boolean): Record<string, unknown> => {
+    const buildRequestBody = (
+      maxTokens: number,
+      compatPlain: boolean,
+      withWebSearch: boolean,
+    ): Record<string, unknown> => {
       const payload: Record<string, unknown> = {
         model,
         messages: compatPlain ? mergedMessages : messagesWithCache,
@@ -372,7 +390,7 @@ export class AnthropicAdapter implements ModelAdapter {
       }
       const serializedTools = serializeAnthropicTools(
         req.tools,
-        req.enableProviderWebSearch,
+        withWebSearch,
         !compatPlain && enablePromptCache,
       );
       if (serializedTools.length > 0) {
@@ -405,95 +423,60 @@ export class AnthropicAdapter implements ModelAdapter {
     let fetched = await executeStreamingFetch({
       targetUrl,
       headers: activeHeaders,
-      body: buildRequestBody(activeMaxTokens, useCompatPayload),
+      body: buildRequestBody(activeMaxTokens, useCompatPayload, includeProviderWebSearch),
       runtime,
       signal: req.signal,
       secretsToRedact: secrets,
     });
 
     let retriedWithoutBeta = false;
+    let retriedWithoutWebSearch = false;
     let retriedMaxTokens = false;
     let retriedCompat = false;
 
-    // Single-retry fallback when an upstream Anthropic-compatible gateway rejects the
-    // `fine-grained-tool-streaming-2025-05-14` beta header with HTTP 400/422.
-    if (
-      !fetched.ok &&
-      sentFineGrainedBeta &&
-      !retriedWithoutBeta &&
-      !req.signal.aborted &&
-      isAnthropicBetaHeaderHttpError(fetched)
-    ) {
-      retriedWithoutBeta = true;
-      activeHeaders = buildHeaders(false);
-      fetched = await executeStreamingFetch({
-        targetUrl,
-        headers: activeHeaders,
-        body: buildRequestBody(activeMaxTokens, useCompatPayload),
-        runtime: resolveRetryRuntime(fetched.usedProxy),
-        signal: req.signal,
-        secretsToRedact: secrets,
-      });
-    }
-
-    // Single-retry safety fallback when an Anthropic-compatible gateway rejects max_tokens > 4096
-    // with HTTP 400 mentioning max_tokens / max tokens / max_output_tokens.
-    if (!fetched.ok && !req.signal.aborted && isMaxTokensHttp400Error(fetched, activeMaxTokens)) {
-      retriedMaxTokens = true;
-      activeMaxTokens = FALLBACK_ANTHROPIC_MAX_TOKENS;
-      fetched = await executeStreamingFetch({
-        targetUrl,
-        headers: activeHeaders,
-        body: buildRequestBody(activeMaxTokens, useCompatPayload),
-        runtime: resolveRetryRuntime(fetched.usedProxy),
-        signal: req.signal,
-        secretsToRedact: secrets,
-      });
-    }
-
-    // Anthropic-compatible gateways (e.g. MiniMax) may reject `cache_control` or block-array
-    // `system` with HTTP 400 / 422. Retry ONCE cleanly with plain-string `system` and zero
-    // `cache_control` fields across both direct and Worker proxy paths — unless the error
-    // explicitly states tools are unsupported (which should downgrade immediately).
-    if (
-      !fetched.ok &&
-      sentPromptCachePayload &&
-      !retriedCompat &&
-      (fetched.httpStatus === 400 || fetched.httpStatus === 422) &&
-      !MAX_TOKENS_ERROR_PATTERN.test(fetched.errorChunk.message) &&
-      !(hasTools && isToolsUnsupportedHttpError(fetched.httpStatus, fetched.errorChunk.message)) &&
-      !req.signal.aborted
-    ) {
-      retriedCompat = true;
-      useCompatPayload = true;
-      fetched = await executeStreamingFetch({
-        targetUrl,
-        headers: activeHeaders,
-        body: buildRequestBody(activeMaxTokens, useCompatPayload),
-        runtime: resolveRetryRuntime(fetched.usedProxy),
-        signal: req.signal,
-        secretsToRedact: secrets,
-      });
-
-      // If the gateway first rejected cache_control and then rejects max_tokens > 4096, allow ONE
-      // max_tokens fallback to 4096 on the plain-compat payload (never looping).
-      if (
-        !fetched.ok &&
-        !req.signal.aborted &&
-        !retriedMaxTokens &&
-        isMaxTokensHttp400Error(fetched, activeMaxTokens)
+    // Strictly bounded single-retry fallbacks (each compatibility downgrade flag flips at most once):
+    // 1. Strip `fine-grained-tool-streaming-2025-05-14` beta header if rejected with HTTP 400/422.
+    // 2. Omit Anthropic native `web_search_20250305` server tool if rejected with HTTP 400/422
+    //    while preserving custom `tools`.
+    // 3. Lower `max_tokens` to 4096 if >4096 is rejected with HTTP 400 mentioning max_tokens.
+    // 4. Strip `cache_control` / block-array `system` once for Anthropic-compatible gateways
+    //    (e.g. MiniMax) unless the error explicitly states `tools` are unsupported.
+    while (!fetched.ok && !req.signal.aborted) {
+      if (sentFineGrainedBeta && !retriedWithoutBeta && isAnthropicBetaHeaderHttpError(fetched)) {
+        retriedWithoutBeta = true;
+        activeHeaders = buildHeaders(false);
+      } else if (
+        includeProviderWebSearch &&
+        !retriedWithoutWebSearch &&
+        isAnthropicWebSearchToolHttpError(fetched)
       ) {
+        retriedWithoutWebSearch = true;
+        includeProviderWebSearch = false;
+      } else if (!retriedMaxTokens && isMaxTokensHttp400Error(fetched, activeMaxTokens)) {
         retriedMaxTokens = true;
         activeMaxTokens = FALLBACK_ANTHROPIC_MAX_TOKENS;
-        fetched = await executeStreamingFetch({
-          targetUrl,
-          headers: activeHeaders,
-          body: buildRequestBody(activeMaxTokens, useCompatPayload),
-          runtime: resolveRetryRuntime(fetched.usedProxy),
-          signal: req.signal,
-          secretsToRedact: secrets,
-        });
+      } else if (
+        sentPromptCachePayload &&
+        !retriedCompat &&
+        (fetched.httpStatus === 400 || fetched.httpStatus === 422) &&
+        !MAX_TOKENS_ERROR_PATTERN.test(fetched.errorChunk.message) &&
+        !isAnthropicWebSearchToolHttpError(fetched) &&
+        !(hasTools && isToolsUnsupportedHttpError(fetched.httpStatus, fetched.errorChunk.message))
+      ) {
+        retriedCompat = true;
+        useCompatPayload = true;
+      } else {
+        break;
       }
+
+      fetched = await executeStreamingFetch({
+        targetUrl,
+        headers: activeHeaders,
+        body: buildRequestBody(activeMaxTokens, useCompatPayload, includeProviderWebSearch),
+        runtime: resolveRetryRuntime(fetched.usedProxy),
+        signal: req.signal,
+        secretsToRedact: secrets,
+      });
     }
 
     if (!fetched.ok) {

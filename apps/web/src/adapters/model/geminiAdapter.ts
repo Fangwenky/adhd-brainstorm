@@ -25,12 +25,13 @@ import {
   isToolsUnsupportedErrorMessage,
   isToolsUnsupportedHttpError,
   safeParseToolArguments,
+  stripPrototypePollutionKeys,
 } from "./toolStreamParser.js";
 
 export const DEFAULT_GEMINI_BASE_URL = "https://generativelanguage.googleapis.com";
 
 const GEMINI_MIXED_SEARCH_AND_FUNCTION_TOOLS_PATTERN =
-  /google[_\s-]?search|search\s+tools?|multiple\s+tools|tool\s+use\s+with\s+function\s+calling\s+is\s+unsupported|cannot\s+use\s+both|combine.*search/i;
+  /google[_\s-]?search|search\s+tools?|multiple\s+tools|multi[-_\s]?tool|grounding|tool\s+use\s+with\s+function\s+calling\s+is\s+unsupported|cannot\s+use\s+both|combine.*search/i;
 
 function buildGeminiStreamUrl(baseUrl: string | undefined, model: string): string {
   const normalized = normalizeBaseUrl(baseUrl, DEFAULT_GEMINI_BASE_URL);
@@ -94,7 +95,9 @@ export function sanitizeGeminiSchema(schema: ToolParameterSchema): Record<string
     for (const [propName, propSchema] of Object.entries(schema.properties)) {
       cleanProps[propName] = sanitizeGeminiSchema(propSchema);
     }
-    out.properties = cleanProps;
+    if (Object.keys(cleanProps).length > 0) {
+      out.properties = cleanProps;
+    }
   }
   if (Array.isArray(schema.required) && schema.required.length > 0) {
     out.required = [...schema.required];
@@ -132,7 +135,7 @@ function serializeGeminiToolConfig(toolChoice: ToolChoice): Record<string, unkno
 
 function parseGeminiToolArgs(call: ToolCallRequest): Record<string, unknown> {
   if (call.arguments && isPlainRecord(call.arguments)) {
-    return { ...call.arguments };
+    return stripPrototypePollutionKeys({ ...call.arguments });
   }
   const parsed = safeParseToolArguments(call.argumentsJson);
   return parsed.ok ? { ...parsed.value } : {};
@@ -147,7 +150,8 @@ function buildGeminiFunctionResponseObject(
     try {
       const parsed: unknown = JSON.parse(trimmed);
       if (isPlainRecord(parsed)) {
-        return isError ? { ...parsed, isError: true } : parsed;
+        const sanitized = stripPrototypePollutionKeys(parsed);
+        return isError ? { ...sanitized, isError: true } : sanitized;
       }
     } catch {
       // Plain text response; wrap in a structured object required by Gemini `Struct`.
@@ -449,7 +453,9 @@ export class GeminiAdapter implements ModelAdapter {
                     typeof fc.id === "string" && fc.id.trim().length > 0
                       ? fc.id.trim()
                       : `gemini_call_${req.requestId}_${toolIndex}`;
-                  const argsObj = isPlainRecord(fc.args) ? fc.args : {};
+                  const argsObj = isPlainRecord(fc.args)
+                    ? stripPrototypePollutionKeys(fc.args)
+                    : {};
                   const argumentsJson = JSON.stringify(argsObj);
                   const thoughtSignature =
                     typeof part.thoughtSignature === "string" && part.thoughtSignature.length > 0

@@ -49,6 +49,8 @@ import {
   extractPartialStringField,
   isToolsUnsupportedErrorMessage,
   isToolsUnsupportedHttpError,
+  MAX_INCREMENTAL_ARRAY_ITEM_CHARS,
+  MAX_INCREMENTAL_ARRAY_KEY_CHARS,
   safeParseToolArguments,
 } from "./toolStreamParser.js";
 
@@ -2925,5 +2927,487 @@ describe("v1.2-L1 Native Streaming Tool Calling, Auto-Downgrade & toolStreamPars
       ),
     ).toBe(false);
     expect(isToolsUnsupportedErrorMessage("max_tokens: 8192 exceeds limit 4096")).toBe(false);
+  });
+
+  it("[v1.2-L1 R1 P1-1 & P2-1] OpenAICompatAdapter preserves interleaved empty-header parallel tool_calls, blocks post-finalize deltas, and allocates distinct slots when index is omitted", async () => {
+    const adapter = new OpenAICompatAdapter();
+
+    // 1. Interleaved parallel tool_calls: both start with arguments: "" before real arguments arrive
+    const interleavedChunks = await collectChunks(
+      adapter.stream(makeRequest({ tools: sampleTools }), {
+        profile: makeProfile(),
+        fetchImpl: async () =>
+          sseResponse([
+            'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_i0","type":"function","function":{"name":"create_node","arguments":""}}]}}]}\n\n',
+            'data: {"choices":[{"delta":{"tool_calls":[{"index":1,"id":"call_i1","type":"function","function":{"name":"create_node","arguments":""}}]}}]}\n\n',
+            'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{\\"title\\":\\"Interleaved "}}]}}]}\n\n',
+            'data: {"choices":[{"delta":{"tool_calls":[{"index":1,"function":{"arguments":"{\\"title\\":\\"Second "}}]}}]}\n\n',
+            'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"First\\"}"}}]}}]}\n\n',
+            'data: {"choices":[{"delta":{"tool_calls":[{"index":1,"function":{"arguments":"Call\\"}"}}]}}]}\n\n',
+            'data: {"choices":[{"delta":{},"finish_reason":"tool_calls"}]}\n\n',
+            "data: [DONE]\n\n",
+          ]),
+      }),
+    );
+
+    const doneCalls = interleavedChunks.filter(
+      (c): c is Extract<StreamChunk, { type: "tool_call_done" }> => c.type === "tool_call_done",
+    );
+    expect(doneCalls).toEqual([
+      {
+        type: "tool_call_done",
+        index: 0,
+        call: {
+          id: "call_i0",
+          name: "create_node",
+          argumentsJson: '{"title":"Interleaved First"}',
+          arguments: { title: "Interleaved First" },
+        },
+      },
+      {
+        type: "tool_call_done",
+        index: 1,
+        call: {
+          id: "call_i1",
+          name: "create_node",
+          argumentsJson: '{"title":"Second Call"}',
+          arguments: { title: "Second Call" },
+        },
+      },
+    ]);
+    // Verify no tool_call_delta ever arrives after tool_call_done for the same index
+    for (const idx of [0, 1]) {
+      const donePos = interleavedChunks.findIndex(
+        (c) => c.type === "tool_call_done" && c.index === idx,
+      );
+      const laterDeltaPos = interleavedChunks.findIndex(
+        (c, pos) => pos > donePos && c.type === "tool_call_delta" && c.index === idx,
+      );
+      expect(donePos).toBeGreaterThan(-1);
+      expect(laterDeltaPos).toBe(-1);
+    }
+
+    // 2. Late trailing delta for an already-finalized tool call is ignored (never emits delta post-done)
+    const lateDeltaChunks = await collectChunks(
+      adapter.stream(makeRequest({ tools: sampleTools }), {
+        profile: makeProfile(),
+        fetchImpl: async () =>
+          sseResponse([
+            'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_0","type":"function","function":{"name":"create_node","arguments":"{\\"title\\":\\"Done\\"}"}}]}}]}\n\n',
+            'data: {"choices":[{"delta":{"tool_calls":[{"index":1,"id":"call_1","type":"function","function":{"name":"create_node","arguments":"{\\"title\\":\\"Two\\"}"}}]}}]}\n\n',
+            'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"trailing-ignored"}}]}}]}\n\n',
+            'data: {"choices":[{"delta":{},"finish_reason":"tool_calls"}]}\n\n',
+            "data: [DONE]\n\n",
+          ]),
+      }),
+    );
+    const call0DonePos = lateDeltaChunks.findIndex(
+      (c) => c.type === "tool_call_done" && c.index === 0,
+    );
+    expect(
+      lateDeltaChunks.some(
+        (c, pos) => pos > call0DonePos && c.type === "tool_call_delta" && c.index === 0,
+      ),
+    ).toBe(false);
+
+    // 3. [P2-1] Non-standard gateway omitting `index` with distinct `id` allocates separate slots
+    const omittedIndexChunks = await collectChunks(
+      adapter.stream(makeRequest({ tools: sampleTools }), {
+        profile: makeProfile(),
+        fetchImpl: async () =>
+          sseResponse([
+            'data: {"choices":[{"delta":{"tool_calls":[{"id":"call_noidx_a","type":"function","function":{"name":"create_node","arguments":"{\\"title\\":\\"Alpha\\"}"}}]}}]}\n\n',
+            'data: {"choices":[{"delta":{"tool_calls":[{"id":"call_noidx_b","type":"function","function":{"name":"create_node","arguments":"{\\"title\\":\\"Beta\\"}"}}]}}]}\n\n',
+            'data: {"choices":[{"delta":{},"finish_reason":"tool_calls"}]}\n\n',
+            "data: [DONE]\n\n",
+          ]),
+      }),
+    );
+    const omittedDoneCalls = omittedIndexChunks.filter(
+      (c): c is Extract<StreamChunk, { type: "tool_call_done" }> => c.type === "tool_call_done",
+    );
+    expect(omittedDoneCalls).toEqual([
+      {
+        type: "tool_call_done",
+        index: 0,
+        call: {
+          id: "call_noidx_a",
+          name: "create_node",
+          argumentsJson: '{"title":"Alpha"}',
+          arguments: { title: "Alpha" },
+        },
+      },
+      {
+        type: "tool_call_done",
+        index: 1,
+        call: {
+          id: "call_noidx_b",
+          name: "create_node",
+          argumentsJson: '{"title":"Beta"}',
+          arguments: { title: "Beta" },
+        },
+      },
+    ]);
+  });
+
+  it("[v1.2-L1 R1 P1-2] OpenAICompatAdapter retries ONCE omitting parallel_tool_calls on 400/422, coordinates cleanly with max_tokens fallback, and never emits TOOLS_UNSUPPORTED", async () => {
+    const adapter = new OpenAICompatAdapter();
+
+    // 1. parallel_tool_calls rejected -> retry 1 omits parallel_tool_calls -> hits max_tokens -> retry 2 omits max_tokens -> succeeds!
+    const bodies: Array<Record<string, unknown>> = [];
+    const chunks = await collectChunks(
+      adapter.stream(makeRequest({ model: "gpt-5", maxTokens: 8192, tools: sampleTools }), {
+        profile: makeProfile({ defaultModel: "gpt-5" }),
+        fetchImpl: async (_input, init) => {
+          const parsed = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+          bodies.push(parsed);
+          if (bodies.length === 1) {
+            return new Response(
+              JSON.stringify({
+                error: { message: "Unknown field: parallel_tool_calls is not supported" },
+              }),
+              { status: 422, headers: { "Content-Type": "application/json" } },
+            );
+          }
+          if (bodies.length === 2) {
+            return new Response(
+              JSON.stringify({
+                error: {
+                  message:
+                    "Unsupported parameter: 'max_tokens' is not supported. Use 'max_completion_tokens'.",
+                },
+              }),
+              { status: 400, headers: { "Content-Type": "application/json" } },
+            );
+          }
+          return sseResponse([
+            'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_ok","type":"function","function":{"name":"create_node","arguments":"{\\"title\\":\\"Recovered\\"}"}}]},"finish_reason":"tool_calls"}]}\n\n',
+            "data: [DONE]\n\n",
+          ]);
+        },
+      }),
+    );
+
+    expect(bodies).toHaveLength(3);
+    expect(bodies[0]?.parallel_tool_calls).toBe(true);
+    expect(bodies[0]?.max_tokens).toBe(8192);
+    expect("parallel_tool_calls" in (bodies[1] ?? {})).toBe(false);
+    expect(bodies[1]?.max_tokens).toBe(8192);
+    expect(bodies[1]?.tools).toBeDefined();
+    expect("parallel_tool_calls" in (bodies[2] ?? {})).toBe(false);
+    expect("max_tokens" in (bodies[2] ?? {})).toBe(false);
+    expect(chunks.some((c) => c.type === "tool_call_done" && c.call.name === "create_node")).toBe(
+      true,
+    );
+
+    // 2. Repeated parallel_tool_calls error NEVER loops (max 2 calls) and returns PROVIDER_ERROR (not TOOLS_UNSUPPORTED)
+    let repeatCalls = 0;
+    const repeatErr = await collectChunks(
+      adapter.stream(makeRequest({ tools: sampleTools }), {
+        profile: makeProfile(),
+        fetchImpl: async () => {
+          repeatCalls += 1;
+          return new Response(
+            JSON.stringify({ error: { message: "parallel_tool_calls is unsupported" } }),
+            { status: 400, headers: { "Content-Type": "application/json" } },
+          );
+        },
+      }),
+    );
+    expect(repeatCalls).toBe(2);
+    expect(repeatErr[0]).toMatchObject({ type: "error", code: "PROVIDER_ERROR" });
+  });
+
+  it("[v1.2-L1 R1 P1-3] isToolsUnsupportedErrorMessage rejects history/sub-schema validation errors while accurately classifying unsupported capabilities", () => {
+    const negativeSamples = [
+      "Invalid parameter: messages[2].tool_call_id is unknown",
+      "Invalid tool_use_id: toolu_123 is not allowed",
+      "Invalid parameter at tools[0].function.parameters: unknown field 'foo'",
+      "function_declarations[0].parameters: additionalProperties is not allowed",
+      "tools.0.input_schema: Extra inputs are not permitted",
+      "messages[1]: assistant message with tool_calls must be followed by tool messages responding to each tool_call_id",
+      "contents[3]: unknown field in functionResponse",
+      "Unknown parameter: parallel_tool_calls",
+      "Unsupported tool type: web_search_20250305",
+      `Unexpected value for anthropic-beta header: ${ANTHROPIC_FINE_GRAINED_TOOL_STREAMING_BETA}`,
+      "max_tokens: 8192 exceeds limit 4096",
+    ];
+    for (const msg of negativeSamples) {
+      expect(isToolsUnsupportedErrorMessage(msg), msg).toBe(false);
+      expect(isToolsUnsupportedHttpError(400, msg), msg).toBe(false);
+    }
+
+    const positiveSamples = [
+      "registry.ollama.ai/library/llama3.2:latest does not support tools",
+      "No endpoints found that support tool use.",
+      "Function calling is not enabled for models/gemma-2-9b",
+      "Unrecognized request argument supplied: tools",
+      "tools: Extra inputs are not permitted on this model",
+      'Unknown name "functionDeclarations"',
+      "Invalid parameter: 'tool_config'",
+      "tool_choice is not supported for this model",
+    ];
+    for (const msg of positiveSamples) {
+      expect(isToolsUnsupportedErrorMessage(msg), msg).toBe(true);
+      expect(isToolsUnsupportedHttpError(400, msg), msg).toBe(true);
+    }
+  });
+
+  it("[v1.2-L1 R1 P1-4 & P2-3] strips prototype-pollution keys across toolStreamParser & GeminiAdapter and enforces bounded incremental array buffers", async () => {
+    // 1. safeParseToolArguments strips nested __proto__ / constructor / prototype and keeps normalizedJson aligned
+    const poisonRaw =
+      '{"__proto__":{"polluted":true},"constructor":{"bad":1},"prototype":{"bad":2},"title":"Safe","nested":{"__proto__":{"deep":true},"constructor":"evil","items":[{"prototype":"x","ok":1}]}}';
+    const parsed = safeParseToolArguments(poisonRaw);
+    expect(parsed.ok).toBe(true);
+    if (parsed.ok) {
+      expect(Object.hasOwn(parsed.value, "__proto__")).toBe(false);
+      expect(Object.hasOwn(parsed.value, "constructor")).toBe(false);
+      expect(Object.hasOwn(parsed.value, "prototype")).toBe(false);
+      expect(parsed.value).toEqual({
+        title: "Safe",
+        nested: { items: [{ ok: 1 }] },
+      });
+      expect(parsed.normalizedJson).toBe(JSON.stringify(parsed.value));
+      expect(parsed.normalizedJson).not.toContain("__proto__");
+      expect(parsed.normalizedJson).not.toContain("constructor");
+      expect(parsed.normalizedJson).not.toContain("prototype");
+      expect(({} as Record<string, unknown>).polluted).toBeUndefined();
+    }
+
+    // 2. createIncrementalJsonArrayExtractor strips prototype-pollution keys
+    const arrExtractor = createIncrementalJsonArrayExtractor();
+    const extracted = arrExtractor.push(
+      '[{"__proto__":{"polluted":true},"nested":{"constructor":"x","prototype":"y","ok":true},"title":"Clean"}]',
+    );
+    expect(extracted).toEqual([{ nested: { ok: true }, title: "Clean" }]);
+    expect(Object.hasOwn(extracted[0] ?? {}, "__proto__")).toBe(false);
+
+    // 3. [P2-3] Defensive caps: oversized keyRaw (> 4 KiB) and oversized itemBuffer (> 256 KiB) recover cleanly
+    const hugeKey = "k".repeat(MAX_INCREMENTAL_ARRAY_KEY_CHARS + 512);
+    const keyCapExtractor = createIncrementalJsonArrayExtractor({ arrayField: "nodes" });
+    expect(keyCapExtractor.push(`{"${hugeKey}":[1,2],"nodes":[{"title":"AfterHugeKey"}]}`)).toEqual(
+      [{ title: "AfterHugeKey" }],
+    );
+    expect(keyCapExtractor.isArrayClosed()).toBe(true);
+
+    const hugePayload = "a".repeat(MAX_INCREMENTAL_ARRAY_ITEM_CHARS + 1024);
+    const itemCapExtractor = createIncrementalJsonArrayExtractor();
+    expect(itemCapExtractor.push(`[{"blob":"${hugePayload}"},{"title":"AfterHugeItem"}]`)).toEqual([
+      { title: "AfterHugeItem" },
+    ]);
+    expect(itemCapExtractor.getCompletedCount()).toBe(1);
+    expect(itemCapExtractor.isArrayClosed()).toBe(true);
+
+    // 4. GeminiAdapter strips prototype-pollution keys on both incoming functionCall.args and outgoing functionResponse.response
+    let capturedGeminiBody: Record<string, unknown> = {};
+    const gemini = new GeminiAdapter();
+    const gemChunks = await collectChunks(
+      gemini.stream(
+        makeRequest({
+          requestId: "req-gem-proto",
+          model: "gemini-2.5-pro",
+          tools: sampleTools,
+          messages: [
+            { role: "user", content: "Run tool" },
+            {
+              role: "assistant",
+              content: "",
+              toolCalls: [
+                {
+                  id: "call_1",
+                  name: "create_node",
+                  argumentsJson: '{"title":"T"}',
+                },
+              ],
+            },
+            {
+              role: "tool",
+              toolCallId: "call_1",
+              toolName: "create_node",
+              content: '{"__proto__":{"polluted":true},"constructor":"bad","ok":true}',
+            },
+          ],
+        }),
+        {
+          profile: makeProfile({
+            adapterKind: "gemini",
+            baseUrl: "https://generativelanguage.googleapis.com",
+            defaultModel: "gemini-2.5-pro",
+          }),
+          resolveSecret: async () => "AIza-gem-proto",
+          fetchImpl: async (_input, init) => {
+            capturedGeminiBody = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+            return sseResponse([
+              'data: {"candidates":[{"content":{"parts":[{"functionCall":{"name":"create_node","args":{"__proto__":{"p":1},"nested":{"prototype":"bad","ok":1},"title":"Clean"}}}]},"finishReason":"STOP"}]}\n\n',
+            ]);
+          },
+        },
+      ),
+    );
+
+    const sentContents = capturedGeminiBody.contents as Array<{
+      role: string;
+      parts: Array<Record<string, unknown>>;
+    }>;
+    const fnRespPart = sentContents[2]?.parts[0]?.functionResponse as Record<string, unknown>;
+    expect(fnRespPart?.response).toEqual({ ok: true });
+    expect(JSON.stringify(fnRespPart?.response)).not.toContain("__proto__");
+    expect(JSON.stringify(fnRespPart?.response)).not.toContain("constructor");
+
+    const gemDoneCall = gemChunks.find(
+      (c): c is Extract<StreamChunk, { type: "tool_call_done" }> => c.type === "tool_call_done",
+    );
+    expect(gemDoneCall?.call.arguments).toEqual({ nested: { ok: 1 }, title: "Clean" });
+    expect(gemDoneCall?.call.argumentsJson).not.toContain("__proto__");
+    expect(gemDoneCall?.call.argumentsJson).not.toContain("prototype");
+  });
+
+  it("[v1.2-L1 R1 P1-5] AnthropicAdapter retries ONCE omitting web_search_20250305 when rejected, preserves custom tools, and emits TOOLS_UNSUPPORTED only if custom tools also fail", async () => {
+    const adapter = new AnthropicAdapter();
+
+    // 1. web_search_20250305 rejected -> retries ONCE omitting web_search_20250305 while keeping custom tools -> succeeds
+    const bodies1: Array<Record<string, unknown>> = [];
+    const chunks1 = await collectChunks(
+      adapter.stream(
+        makeRequest({
+          model: "claude-sonnet-4-5",
+          tools: sampleTools,
+          enableProviderWebSearch: true,
+        }),
+        {
+          profile: makeProfile({
+            adapterKind: "anthropic",
+            baseUrl: "https://api.anthropic.com",
+            defaultModel: "claude-sonnet-4-5",
+          }),
+          resolveSecret: async () => "sk-ant-ws",
+          fetchImpl: async (_input, init) => {
+            const parsed = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+            bodies1.push(parsed);
+            if (bodies1.length === 1) {
+              return new Response(
+                JSON.stringify({
+                  type: "error",
+                  error: {
+                    type: "invalid_request_error",
+                    message: `Unsupported tool type: ${ANTHROPIC_WEB_SEARCH_TOOL_TYPE}`,
+                  },
+                }),
+                { status: 400, headers: { "Content-Type": "application/json" } },
+              );
+            }
+            return sseResponse([
+              'event: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_ws","name":"create_node","input":{}}}\n\n',
+              'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\\"title\\":\\"Custom OK\\"}"}}\n\n',
+              'event: content_block_stop\ndata: {"type":"content_block_stop","index":0}\n\n',
+              'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"tool_use"}}\n\n',
+            ]);
+          },
+        },
+      ),
+    );
+    expect(bodies1).toHaveLength(2);
+    expect(bodies1[0]?.tools).toHaveLength(3);
+    expect(bodies1[1]?.tools).toHaveLength(2);
+    expect(JSON.stringify(bodies1[1]?.tools)).not.toContain(ANTHROPIC_WEB_SEARCH_TOOL_TYPE);
+    expect(chunks1.some((c) => c.type === "tool_call_done" && c.call.name === "create_node")).toBe(
+      true,
+    );
+
+    // 2. Attempt 1 rejects web_search_20250305, attempt 2 (custom tools only) rejects tools -> emits TOOLS_UNSUPPORTED
+    const bodies2: Array<Record<string, unknown>> = [];
+    const chunks2 = await collectChunks(
+      adapter.stream(
+        makeRequest({
+          model: "claude-compat-notools",
+          tools: sampleTools,
+          enableProviderWebSearch: true,
+        }),
+        {
+          profile: makeProfile({
+            adapterKind: "anthropic",
+            baseUrl: "https://compat.example.com/anthropic",
+            defaultModel: "claude-compat-notools",
+          }),
+          resolveSecret: async () => "sk-ant-ws2",
+          fetchImpl: async (_input, init) => {
+            bodies2.push(JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>);
+            if (bodies2.length === 1) {
+              return new Response(
+                JSON.stringify({
+                  error: { message: "web_search_20250305 is not supported on this endpoint" },
+                }),
+                { status: 400, headers: { "Content-Type": "application/json" } },
+              );
+            }
+            return new Response(
+              JSON.stringify({
+                error: { message: "tools: Extra inputs are not permitted on this model" },
+              }),
+              { status: 422, headers: { "Content-Type": "application/json" } },
+            );
+          },
+        },
+      ),
+    );
+    expect(bodies2).toHaveLength(2);
+    expect(chunks2).toHaveLength(1);
+    expect(chunks2[0]).toMatchObject({
+      type: "error",
+      code: "TOOLS_UNSUPPORTED",
+      retryable: false,
+    });
+  });
+
+  it("[v1.2-L1 R1 P2-2] GeminiAdapter omits empty object properties:{} and falls back on multi-tool/grounding rejection", async () => {
+    expect(
+      sanitizeGeminiSchema({
+        type: "object",
+        properties: {},
+        additionalProperties: false,
+      }),
+    ).toEqual({ type: "object" });
+
+    const adapter = new GeminiAdapter();
+    const bodies: Array<Record<string, unknown>> = [];
+    const chunks = await collectChunks(
+      adapter.stream(
+        makeRequest({
+          model: "gemini-2.5-flash",
+          tools: sampleTools,
+          enableProviderWebSearch: true,
+        }),
+        {
+          profile: makeProfile({
+            adapterKind: "gemini",
+            baseUrl: "https://generativelanguage.googleapis.com",
+            defaultModel: "gemini-2.5-flash",
+          }),
+          resolveSecret: async () => "AIza-gem-ground",
+          fetchImpl: async (_input, init) => {
+            bodies.push(JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>);
+            if (bodies.length === 1) {
+              return new Response(
+                JSON.stringify({
+                  error: {
+                    code: 400,
+                    status: "INVALID_ARGUMENT",
+                    message: "Multi-tool grounding is not supported with function declarations.",
+                  },
+                }),
+                { status: 400, headers: { "Content-Type": "application/json" } },
+              );
+            }
+            return sseResponse([
+              'data: {"candidates":[{"content":{"parts":[{"text":"OK"}]},"finishReason":"STOP"}]}\n\n',
+            ]);
+          },
+        },
+      ),
+    );
+    expect(bodies).toHaveLength(2);
+    expect(bodies[0]?.tools).toHaveLength(2);
+    expect(bodies[1]?.tools).toHaveLength(1);
+    expect(chunks.some((c) => c.type === "delta" && c.text === "OK")).toBe(true);
   });
 });

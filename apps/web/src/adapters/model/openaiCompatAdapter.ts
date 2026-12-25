@@ -30,12 +30,22 @@ import {
 export const DEFAULT_OPENAI_BASE_URL = "https://api.openai.com/v1";
 const OPENAI_MAX_TOKENS_ERROR_PATTERN =
   /\bmax[_\s-]?tokens\b|\bmax[_\s-]?completion[_\s-]?tokens\b|\bcontext[_\s-]?length\b|\bmaximum\s+context\b/i;
+const OPENAI_PARALLEL_TOOL_CALLS_ERROR_PATTERN = /\bparallel[_\s-]?tool[_\s-]?calls\b/i;
 
 function isOpenAiMaxTokensHttp400Error(
   fetched: Extract<StreamingFetchResult, { ok: false }>,
 ): boolean {
   return (
     fetched.httpStatus === 400 && OPENAI_MAX_TOKENS_ERROR_PATTERN.test(fetched.errorChunk.message)
+  );
+}
+
+function isOpenAiParallelToolCallsHttpError(
+  fetched: Extract<StreamingFetchResult, { ok: false }>,
+): boolean {
+  return (
+    (fetched.httpStatus === 400 || fetched.httpStatus === 422) &&
+    OPENAI_PARALLEL_TOOL_CALLS_ERROR_PATTERN.test(fetched.errorChunk.message)
   );
 }
 
@@ -173,7 +183,10 @@ function finalizePendingOpenAiToolCall(entry: PendingOpenAiToolCall): StreamChun
   const call: ToolCallRequest = {
     id: entry.id,
     name: entry.name,
-    argumentsJson: entry.argumentsJson,
+    argumentsJson:
+      parsed.ok && entry.argumentsJson.trim().length > 0
+        ? parsed.normalizedJson
+        : entry.argumentsJson,
     ...(parsed.ok ? { arguments: parsed.value } : {}),
   };
   chunks.push({ type: "tool_call_done", call, index: entry.index });
@@ -225,68 +238,79 @@ export class OpenAICompatAdapter implements ModelAdapter {
       }
     }
 
-    const body: Record<string, unknown> = {
-      model,
-      messages: req.messages.map(serializeOpenAiMessage),
-      stream: true,
-    };
-    if (runtime.profile.config.includeUsage !== false) {
-      body.stream_options = { include_usage: true };
-    }
-    if (req.temperature !== undefined) {
-      body.temperature = req.temperature;
-    }
     const validMaxTokens = asPositiveInt(req.maxTokens);
-    if (validMaxTokens !== undefined) {
-      body.max_tokens = validMaxTokens;
-    }
-    if (hasTools && req.tools) {
-      body.tools = serializeOpenAiTools(req.tools);
-      body.parallel_tool_calls = true;
-      if (req.toolChoice !== undefined) {
-        body.tool_choice = serializeOpenAiToolChoice(req.toolChoice);
+    let omitMaxTokens = validMaxTokens === undefined;
+    let omitParallelToolCalls = !hasTools;
+
+    const buildRequestBody = (): Record<string, unknown> => {
+      const nextBody: Record<string, unknown> = {
+        model,
+        messages: req.messages.map(serializeOpenAiMessage),
+        stream: true,
+      };
+      if (runtime.profile.config.includeUsage !== false) {
+        nextBody.stream_options = { include_usage: true };
       }
-    }
+      if (req.temperature !== undefined) {
+        nextBody.temperature = req.temperature;
+      }
+      if (!omitMaxTokens && validMaxTokens !== undefined) {
+        nextBody.max_tokens = validMaxTokens;
+      }
+      if (hasTools && req.tools) {
+        nextBody.tools = serializeOpenAiTools(req.tools);
+        if (!omitParallelToolCalls) {
+          nextBody.parallel_tool_calls = true;
+        }
+        if (req.toolChoice !== undefined) {
+          nextBody.tool_choice = serializeOpenAiToolChoice(req.toolChoice);
+        }
+      }
+      return nextBody;
+    };
+
+    const resolveRetryRuntime = (usedProxy: boolean | undefined): AdapterRuntimeContext =>
+      usedProxy &&
+      runtime.profile.config.useProxy !== true &&
+      typeof runtime.fallbackProxyUrl === "string" &&
+      runtime.fallbackProxyUrl.trim().length > 0
+        ? {
+            ...runtime,
+            profile: {
+              ...runtime.profile,
+              config: { ...runtime.profile.config, useProxy: true },
+            },
+            proxyUrl: runtime.fallbackProxyUrl.trim(),
+          }
+        : runtime;
 
     let fetched = await executeStreamingFetch({
       targetUrl,
       headers,
-      body,
+      body: buildRequestBody(),
       runtime,
       signal: req.signal,
       secretsToRedact: secrets,
     });
 
-    // Symmetric single-retry HTTP 400 fallback when `max_tokens` was explicitly sent and the
-    // upstream gateway rejects it (e.g. GPT-5/o3 requiring `max_completion_tokens` or smaller
-    // context limits): retry AT MOST ONCE omitting `max_tokens`.
-    if (
-      validMaxTokens !== undefined &&
-      !fetched.ok &&
-      !req.signal.aborted &&
-      isOpenAiMaxTokensHttp400Error(fetched)
-    ) {
-      const retryBody: Record<string, unknown> = { ...body };
-      delete retryBody.max_tokens;
-      const retryRuntime: AdapterRuntimeContext =
-        fetched.usedProxy &&
-        runtime.profile.config.useProxy !== true &&
-        typeof runtime.fallbackProxyUrl === "string" &&
-        runtime.fallbackProxyUrl.trim().length > 0
-          ? {
-              ...runtime,
-              profile: {
-                ...runtime.profile,
-                config: { ...runtime.profile.config, useProxy: true },
-              },
-              proxyUrl: runtime.fallbackProxyUrl.trim(),
-            }
-          : runtime;
+    // Bounded single-retry HTTP 400/422 fallbacks:
+    // 1. If `parallel_tool_calls` is rejected by a gateway/provider, omit it and retry AT MOST ONCE.
+    // 2. If explicit `max_tokens` is rejected (e.g. GPT-5/o3 requiring `max_completion_tokens`),
+    //    omit `max_tokens` and retry AT MOST ONCE.
+    // Each flag can flip from `false` -> `true` at most once so retries are strictly bounded.
+    while (!fetched.ok && !req.signal.aborted) {
+      if (hasTools && !omitParallelToolCalls && isOpenAiParallelToolCallsHttpError(fetched)) {
+        omitParallelToolCalls = true;
+      } else if (!omitMaxTokens && isOpenAiMaxTokensHttp400Error(fetched)) {
+        omitMaxTokens = true;
+      } else {
+        break;
+      }
       fetched = await executeStreamingFetch({
         targetUrl,
         headers,
-        body: retryBody,
-        runtime: retryRuntime,
+        body: buildRequestBody(),
+        runtime: resolveRetryRuntime(fetched.usedProxy),
         signal: req.signal,
         secretsToRedact: secrets,
       });
@@ -313,6 +337,20 @@ export class OpenAICompatAdapter implements ModelAdapter {
     let emittedAnyToolCall = false;
     let activeToolIndex: number | null = null;
     const pendingToolCalls = new Map<number, PendingOpenAiToolCall>();
+    const toolIndexById = new Map<string, number>();
+
+    const allocateToolIndexForId = (id: string): number => {
+      const existing = toolIndexById.get(id);
+      if (existing !== undefined) {
+        return existing;
+      }
+      let nextIdx = pendingToolCalls.size;
+      while (pendingToolCalls.has(nextIdx)) {
+        nextIdx += 1;
+      }
+      toolIndexById.set(id, nextIdx);
+      return nextIdx;
+    };
 
     const flushAllPendingToolCalls = (): StreamChunk[] => {
       const ordered = Array.from(pendingToolCalls.values()).sort((a, b) => a.index - b.index);
@@ -392,26 +430,34 @@ export class OpenAICompatAdapter implements ModelAdapter {
                   if (!isPlainRecord(rawCallDelta)) {
                     continue;
                   }
-                  const hasExplicitId =
-                    typeof rawCallDelta.id === "string" && rawCallDelta.id.trim().length > 0;
+                  const trimmedExplicitId =
+                    typeof rawCallDelta.id === "string" && rawCallDelta.id.trim().length > 0
+                      ? rawCallDelta.id.trim()
+                      : null;
+                  const explicitIndex = asNonNegativeInt(rawCallDelta.index);
                   const toolIdx: number =
-                    asNonNegativeInt(rawCallDelta.index) ??
-                    (hasExplicitId ? pos : (activeToolIndex ?? pos));
+                    explicitIndex ??
+                    (trimmedExplicitId !== null
+                      ? allocateToolIndexForId(trimmedExplicitId)
+                      : (activeToolIndex ?? pos));
 
                   // When the stream advances to a new tool call index, immediately emit
-                  // `tool_call_done` for the previous tool call if its JSON arguments are
-                  // already complete so parallel tool calls materialize on the canvas live.
+                  // `tool_call_done` for the previous tool call ONLY if it already holds a
+                  // non-empty complete JSON object (never eagerly finalizing empty header `""`
+                  // frames from interleaved parallel tool calls).
                   if (activeToolIndex !== null && activeToolIndex !== toolIdx) {
                     const prev = pendingToolCalls.get(activeToolIndex);
-                    if (
-                      prev &&
-                      !prev.finalized &&
-                      prev.name.trim().length > 0 &&
-                      safeParseToolArguments(prev.argumentsJson).ok
-                    ) {
-                      for (const doneChunk of finalizePendingOpenAiToolCall(prev)) {
-                        emittedAnyToolCall = true;
-                        yield doneChunk;
+                    if (prev && !prev.finalized && prev.name.trim().length > 0) {
+                      const trimmedPrevArgs = prev.argumentsJson.trim();
+                      if (
+                        trimmedPrevArgs.length > 0 &&
+                        trimmedPrevArgs.startsWith("{") &&
+                        safeParseToolArguments(trimmedPrevArgs).ok
+                      ) {
+                        for (const doneChunk of finalizePendingOpenAiToolCall(prev)) {
+                          emittedAnyToolCall = true;
+                          yield doneChunk;
+                        }
                       }
                     }
                   }
@@ -421,15 +467,23 @@ export class OpenAICompatAdapter implements ModelAdapter {
                   if (!entry) {
                     entry = {
                       index: toolIdx,
-                      id: hasExplicitId ? (rawCallDelta.id as string).trim() : `call_${toolIdx}`,
+                      id: trimmedExplicitId ?? `call_${toolIdx}`,
                       name: "",
                       argumentsJson: "",
                       started: false,
                       finalized: false,
                     };
                     pendingToolCalls.set(toolIdx, entry);
-                  } else if (hasExplicitId && !entry.started) {
-                    entry.id = (rawCallDelta.id as string).trim();
+                    if (trimmedExplicitId !== null) {
+                      toolIndexById.set(trimmedExplicitId, toolIdx);
+                    }
+                  } else if (trimmedExplicitId !== null && !entry.started) {
+                    entry.id = trimmedExplicitId;
+                    toolIndexById.set(trimmedExplicitId, toolIdx);
+                  }
+
+                  if (entry.finalized) {
+                    continue;
                   }
 
                   const fn = isPlainRecord(rawCallDelta.function) ? rawCallDelta.function : null;
@@ -462,7 +516,7 @@ export class OpenAICompatAdapter implements ModelAdapter {
                     }
                   }
 
-                  if (argDelta.length > 0) {
+                  if (argDelta.length > 0 && !entry.finalized) {
                     entry.argumentsJson += argDelta;
                     if (entry.started) {
                       yield {
