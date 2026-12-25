@@ -2267,4 +2267,405 @@ describe("autoLayout — stable-anchor incremental brainstorm layout engine", ()
       assertAllPairsMinGap(placed, AUTO_LAYOUT_MIN_GAP_PX, effectiveSizes);
     });
   });
+
+  describe("[v1.2] density presets, branchSideOverrides, busyNodeIds & by_group 2D packing", () => {
+    it("scales spacing monotonically across compact < balanced < spacious density presets with zero overlap", () => {
+      const root = makeNode("r", {
+        x: 0,
+        y: 0,
+        width: 200,
+        height: 40,
+        isRoot: true,
+        createdAt: 1,
+      });
+      const c1 = makeNode("c1", {
+        x: 10,
+        y: 10,
+        width: 160,
+        height: 36,
+        parentId: "r",
+        createdAt: 2,
+      });
+      const c2 = makeNode("c2", {
+        x: 20,
+        y: 20,
+        width: 160,
+        height: 36,
+        parentId: "r",
+        createdAt: 3,
+      });
+      const c3 = makeNode("c3", {
+        x: 30,
+        y: 30,
+        width: 160,
+        height: 36,
+        parentId: "r",
+        createdAt: 4,
+      });
+      const c4 = makeNode("c4", {
+        x: 40,
+        y: 40,
+        width: 160,
+        height: 36,
+        parentId: "r",
+        createdAt: 5,
+      });
+      const nodes = [root, c1, c2, c3, c4];
+      const edges = [
+        makeBranch("e1", "r", "c1"),
+        makeBranch("e2", "r", "c2"),
+        makeBranch("e3", "r", "c3"),
+        makeBranch("e4", "r", "c4"),
+      ];
+
+      const run = (density: "compact" | "balanced" | "spacious") => {
+        const delta = organizeWorkspaceLayout({ nodes, edges, density });
+        return nodes.map((n) => {
+          const p = delta.positions.get(n.id);
+          return p ? { ...n, x: p.x, y: p.y } : n;
+        });
+      };
+
+      const compact = run("compact");
+      const balanced = run("balanced");
+      const spacious = run("spacious");
+
+      assertAllPairsMinGap(compact, 8);
+      assertAllPairsMinGap(balanced, AUTO_LAYOUT_MIN_GAP_PX);
+      assertAllPairsMinGap(spacious, 16);
+
+      // [P1-9] Explicit density: "balanced" MUST be 100% identical to v1.1 default (density omitted)
+      // in both "balanced" and "right" modes, and idempotent on repeated invocation.
+      const defaultBalanced = organizeWorkspaceLayout({ nodes, edges });
+      const explicitBalanced = organizeWorkspaceLayout({ nodes, edges, density: "balanced" });
+      expect(explicitBalanced.positions).toEqual(defaultBalanced.positions);
+      expect(
+        organizeWorkspaceLayout({ nodes: balanced, edges, density: "balanced" }).movedNodeIds,
+      ).toEqual([]);
+
+      const defaultRight = organizeWorkspaceLayout({ nodes, edges, layoutMode: "right" });
+      const explicitBalancedRight = organizeWorkspaceLayout({
+        nodes,
+        edges,
+        layoutMode: "right",
+        density: "balanced",
+      });
+      expect(explicitBalancedRight.positions).toEqual(defaultRight.positions);
+
+      // [P2-1] Prototype-pollution key for density safely falls back without NaN
+      const protoDelta = organizeWorkspaceLayout({
+        nodes,
+        edges,
+        density: "toString" as unknown as "balanced",
+      });
+      expect(protoDelta.positions).toEqual(defaultBalanced.positions);
+
+      const widthOf = (list: readonly CanvasNode[]): number => {
+        const minX = Math.min(...list.map((n) => n.x));
+        const maxX = Math.max(...list.map((n) => n.x + (n.width ?? 160)));
+        return maxX - minX;
+      };
+      expect(widthOf(compact)).toBeLessThan(widthOf(balanced));
+      expect(widthOf(balanced)).toBeLessThan(widthOf(spacious));
+    });
+
+    it("honors branchSideOverrides (including single-branch roots) and preserves left-side pinned/busy single branch [P2-2]", () => {
+      const root = makeNode("r", {
+        x: 0,
+        y: 0,
+        width: 220,
+        height: 40,
+        isRoot: true,
+        createdAt: 1,
+      });
+      const b1 = makeNode("b1", {
+        x: 280,
+        y: -40,
+        width: 220,
+        height: 36,
+        parentId: "r",
+        createdAt: 2,
+      });
+      const b2 = makeNode("b2", {
+        x: 280,
+        y: 40,
+        width: 220,
+        height: 36,
+        parentId: "r",
+        createdAt: 3,
+      });
+      const b3 = makeNode("b3", {
+        x: -280,
+        y: 0,
+        width: 220,
+        height: 36,
+        parentId: "r",
+        createdAt: 4,
+      });
+      const nodes = [root, b1, b2, b3];
+      const edges = [
+        makeBranch("e1", "r", "b1"),
+        makeBranch("e2", "r", "b2"),
+        makeBranch("e3", "r", "b3"),
+      ];
+
+      const delta = organizeWorkspaceLayout({
+        nodes,
+        edges,
+        scope: "group",
+        rootNodeId: "r",
+        branchSideOverrides: new Map([["b1", "left"]]),
+      });
+      const placed = nodes.map((n) => {
+        const p = delta.positions.get(n.id);
+        return p ? { ...n, x: p.x, y: p.y } : n;
+      });
+      const sides = resolveNodeBranchSide(placed, edges);
+      expect(sides.get("b1")).toBe("left");
+      expect(sides.get("b2")).toBe("right");
+      expect(sides.get("b3")).toBe("left");
+      assertAllPairsMinGap(placed, AUTO_LAYOUT_MIN_GAP_PX);
+
+      // Single-branch root with explicit left override
+      const soloDelta = organizeWorkspaceLayout({
+        nodes: [root, b1],
+        edges: [makeBranch("e1", "r", "b1")],
+        branchSideOverrides: new Map([["b1", "left"]]),
+      });
+      const soloPlaced = [root, b1].map((n) => {
+        const p = soloDelta.positions.get(n.id);
+        return p ? { ...n, x: p.x, y: p.y } : n;
+      });
+      expect(resolveNodeBranchSide(soloPlaced, [makeBranch("e1", "r", "b1")]).get("b1")).toBe(
+        "left",
+      );
+
+      // [P2-2] Single-branch root with pinned branch on LEFT keeps its child on LEFT (never flips right!)
+      const leftOnlyChild = makeNode("lc", {
+        x: -540,
+        y: 0,
+        width: 220,
+        height: 36,
+        parentId: "b3",
+        createdAt: 5,
+      });
+      const leftPinnedSolo = organizeWorkspaceLayout({
+        nodes: [root, b3, leftOnlyChild],
+        edges: [makeBranch("e-rb3", "r", "b3"), makeBranch("e-b3lc", "b3", "lc")],
+        pinnedNodeIds: new Set(["b3"]),
+      });
+      const leftPinnedPlaced = [root, b3, leftOnlyChild].map((n) => {
+        const p = leftPinnedSolo.positions.get(n.id);
+        return p ? { ...n, x: p.x, y: p.y } : n;
+      });
+      expect(
+        resolveNodeBranchSide(leftPinnedPlaced, [
+          makeBranch("e-rb3", "r", "b3"),
+          makeBranch("e-b3lc", "b3", "lc"),
+        ]).get("lc"),
+      ).toBe("left");
+      assertAllPairsMinGap(leftPinnedPlaced, AUTO_LAYOUT_MIN_GAP_PX);
+    });
+
+    it("[P1-10 / P1-11] by_group preserves unpinned root anchor near pinned/busy descendant and handles fractional widths without false collisions", () => {
+      const g1r = makeNode("g1r", {
+        x: 1200,
+        y: 800,
+        width: 220,
+        height: 40,
+        isRoot: true,
+        createdAt: 1,
+      });
+      const g1p = makeNode("g1p", {
+        x: 1480,
+        y: 800,
+        width: 220,
+        height: 36,
+        parentId: "g1r",
+        createdAt: 2,
+      });
+      const g2 = makeNode("g2", { x: 0, y: 0, width: 220, height: 40, isRoot: true, createdAt: 3 });
+      const g3 = makeNode("g3", {
+        x: 10,
+        y: 10,
+        width: 220,
+        height: 40,
+        isRoot: true,
+        createdAt: 4,
+      });
+      const g4 = makeNode("g4", {
+        x: 20,
+        y: 20,
+        width: 220,
+        height: 40,
+        isRoot: true,
+        createdAt: 5,
+      });
+
+      const nodeSizes = new Map<string, NodeSizeInput>([
+        ["g1r", { width: 220, height: 40 }],
+        ["g1p", { width: 220, height: 36 }],
+        ["g2", { width: 200.4, height: 160.6 }],
+        ["g3", { width: 200.4, height: 160.6 }],
+        ["g4", { width: 200.4, height: 160.6 }],
+      ]);
+
+      const delta = organizeWorkspaceLayout({
+        nodes: [g1r, g1p, g2, g3, g4],
+        edges: [makeBranch("e1", "g1r", "g1p")],
+        nodeSizes,
+        pinnedNodeIds: new Set(["g1p"]),
+        layoutMode: "by_group",
+      });
+
+      const placed = [g1r, g1p, g2, g3, g4].map((n) => {
+        const p = delta.positions.get(n.id);
+        return p ? { ...n, x: p.x, y: p.y } : n;
+      });
+      // [P1-10] Unpinned root g1r stays anchored at (1200, 800), NOT teleported to (0, 0)!
+      expect(placed.find((n) => n.id === "g1r")).toMatchObject({ x: 1200, y: 800 });
+      expect(placed.find((n) => n.id === "g1p")).toMatchObject({ x: 1480, y: 800 });
+      // [P1-11] Fractional widths pack side-by-side on the same shelf with >= AUTO_LAYOUT_GROUP_GAP_PX gap and 0 overlap
+      const pg2 = placed.find((n) => n.id === "g2") as CanvasNode;
+      const pg3 = placed.find((n) => n.id === "g3") as CanvasNode;
+      expect(pg2.y).toBe(pg3.y);
+      expect(pg3.x - (pg2.x + 200.4)).toBeGreaterThanOrEqual(AUTO_LAYOUT_GROUP_GAP_PX);
+      assertAllPairsMinGap(placed, AUTO_LAYOUT_MIN_GAP_PX, nodeSizes);
+    });
+
+    it("packs multiple independent groups into a 2D aspect-balanced layout in by_group mode instead of a single tall column", () => {
+      // Main mindmap (5 nodes) + 3 auxiliary groups (comparison table, timeline, secondary note)
+      const mRoot = makeNode("m-r", {
+        x: 0,
+        y: 0,
+        width: 220,
+        height: 40,
+        isRoot: true,
+        createdAt: 1,
+      });
+      const m1 = makeNode("m-1", {
+        x: 10,
+        y: 10,
+        width: 180,
+        height: 36,
+        parentId: "m-r",
+        createdAt: 2,
+      });
+      const m2 = makeNode("m-2", {
+        x: 20,
+        y: 20,
+        width: 180,
+        height: 36,
+        parentId: "m-r",
+        createdAt: 3,
+      });
+      const m3 = makeNode("m-3", {
+        x: 30,
+        y: 30,
+        width: 180,
+        height: 36,
+        parentId: "m-r",
+        createdAt: 4,
+      });
+      const m4 = makeNode("m-4", {
+        x: 40,
+        y: 40,
+        width: 180,
+        height: 36,
+        parentId: "m-r",
+        createdAt: 5,
+      });
+
+      const aux1 = createTableNode({
+        id: "aux-table",
+        workspaceId: "ws-1",
+        title: "对比表",
+        x: 50,
+        y: 50,
+        width: 240,
+        height: 44,
+        createdAt: 6,
+        updatedAt: 6,
+      });
+      const aux2 = createTimelineTaskNode({
+        id: "aux-timeline",
+        workspaceId: "ws-1",
+        title: "路线图",
+        x: 60,
+        y: 60,
+        width: 220,
+        height: 44,
+        createdAt: 7,
+        updatedAt: 7,
+        timeline: { items: [createTimelineTaskItem({ id: "t1", title: "Step 1" })] },
+      });
+      const aux3 = makeNode("aux-note", { x: 70, y: 70, width: 200, height: 44, createdAt: 8 });
+      const aux4 = makeNode("aux-note2", { x: 80, y: 80, width: 200, height: 44, createdAt: 9 });
+
+      const nodes: CanvasNode[] = [mRoot, m1, m2, m3, m4, aux1, aux2, aux3, aux4];
+      const edges: CanvasEdge[] = [
+        makeBranch("e1", "m-r", "m-1"),
+        makeBranch("e2", "m-r", "m-2"),
+        makeBranch("e3", "m-r", "m-3"),
+        makeBranch("e4", "m-r", "m-4"),
+      ];
+
+      const vertical = organizeWorkspaceLayout({ nodes, edges, layoutMode: "balanced" });
+      const packed = organizeWorkspaceLayout({ nodes, edges, layoutMode: "by_group" });
+
+      const apply = (delta: typeof vertical) =>
+        nodes.map((n) => {
+          const p = delta.positions.get(n.id);
+          return p ? { ...n, x: p.x, y: p.y } : n;
+        });
+
+      const verticalNodes = apply(vertical);
+      const packedNodes = apply(packed);
+      assertAllPairsMinGap(packedNodes, AUTO_LAYOUT_MIN_GAP_PX);
+
+      const heightOf = (list: readonly CanvasNode[]): number => {
+        const minY = Math.min(...list.map((n) => n.y));
+        const maxY = Math.max(...list.map((n) => n.y + (n.height ?? 40)));
+        return maxY - minY;
+      };
+      // 2D bin packing MUST be strictly more vertically compact than stacking all 5 groups into one column!
+      expect(heightOf(packedNodes)).toBeLessThan(heightOf(verticalNodes));
+    });
+
+    it("keeps busyNodeIds strictly immovable even when respectPinned is false", () => {
+      const r = makeNode("r", { x: 0, y: 0, width: 200, height: 40, isRoot: true, createdAt: 1 });
+      const busy = makeNode("busy", {
+        x: 50,
+        y: 10,
+        width: 160,
+        height: 36,
+        parentId: "r",
+        createdAt: 2,
+      });
+      const pinned = makeNode("pinned", {
+        x: 60,
+        y: 15,
+        width: 160,
+        height: 36,
+        parentId: "r",
+        createdAt: 3,
+      });
+
+      const delta = organizeWorkspaceLayout({
+        nodes: [r, busy, pinned],
+        edges: [makeBranch("e1", "r", "busy"), makeBranch("e2", "r", "pinned")],
+        pinnedNodeIds: new Set(["pinned"]),
+        busyNodeIds: new Set(["busy"]),
+        respectPinned: false,
+      });
+
+      expect(delta.positions.has("busy")).toBe(false);
+      expect(delta.positions.has("pinned")).toBe(true);
+      const placed = [r, busy, pinned].map((n) => {
+        const p = delta.positions.get(n.id);
+        return p ? { ...n, x: p.x, y: p.y } : n;
+      });
+      assertAllPairsMinGap(placed, AUTO_LAYOUT_MIN_GAP_PX);
+    });
+  });
 });

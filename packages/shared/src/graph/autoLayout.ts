@@ -1,3 +1,4 @@
+import type { LayoutDensity, SpatialOrganizeMode } from "../model/agentTools.js";
 import { extractFallbackKeyPoints } from "../model/structuredOutput.js";
 import {
   type CanvasEdge,
@@ -7,7 +8,7 @@ import {
   hasAiAnswer,
   isNoteLikeKind,
 } from "../schema/domain.js";
-import { deriveWorkspaceGroups } from "./groups.js";
+import { type DerivedWorkspaceGroup, deriveWorkspaceGroups } from "./groups.js";
 
 /** Default horizontal column gap (px) between parent and child columns (v0.8 right-tree compatibility). */
 export const AUTO_LAYOUT_COLUMN_GAP_PX = 56;
@@ -23,6 +24,27 @@ export const AUTO_LAYOUT_SUBTREE_GAP_PX = 16;
 
 /** Default vertical gap (px) separating distinct workspace groups. */
 export const AUTO_LAYOUT_GROUP_GAP_PX = 28;
+
+const AUTO_LAYOUT_DENSITY_PRESETS: Readonly<
+  Record<
+    LayoutDensity,
+    {
+      readonly columnGap: number;
+      readonly siblingGap: number;
+      readonly subtreeGap: number;
+      readonly groupGap: number;
+    }
+  >
+> = {
+  compact: { columnGap: 40, siblingGap: 8, subtreeGap: 12, groupGap: 22 },
+  balanced: {
+    columnGap: AUTO_LAYOUT_BALANCED_COLUMN_GAP_PX,
+    siblingGap: AUTO_LAYOUT_MIN_GAP_PX,
+    subtreeGap: AUTO_LAYOUT_SUBTREE_GAP_PX,
+    groupGap: AUTO_LAYOUT_GROUP_GAP_PX,
+  },
+  spacious: { columnGap: 64, siblingGap: 16, subtreeGap: 24, groupGap: 40 },
+};
 
 /** Maximum iterations for bounded local 2-hop collision relaxation. */
 export const AUTO_LAYOUT_DEFAULT_RELAX_ITERATIONS = 8;
@@ -138,6 +160,8 @@ export interface OrganizeWorkspaceLayoutOptions {
   readonly edges: readonly CanvasEdge[];
   readonly nodeSizes?: ReadonlyMap<string, NodeSizeInput>;
   readonly pinnedNodeIds?: ReadonlySet<string>;
+  /** Nodes currently being dragged or edited by the user; always strictly immovable. */
+  readonly busyNodeIds?: ReadonlySet<string>;
   /** When true (default), pinned nodes stay at their exact (x, y) and unpinned nodes route around them. */
   readonly respectPinned?: boolean;
   readonly scope?: "workspace" | "group";
@@ -147,10 +171,20 @@ export interface OrganizeWorkspaceLayoutOptions {
    * - `"balanced"` (default): bilateral contour tree centered on root when L1 branches >= 2;
    *   single branch grows right.
    * - `"right"`: legacy single-sided rightward contour tree.
+   * - `"by_group"`: 2D aspect-ratio bin packing across multiple independent workspace groups.
    */
-  readonly layoutMode?: AutoLayoutMode;
+  readonly layoutMode?: SpatialOrganizeMode;
+  /** Alias for `layoutMode`. */
+  readonly mode?: SpatialOrganizeMode;
   /** Alias for `layoutMode` (`"bidirectional"` === `"balanced"`, `"right"` === `"right"`). */
   readonly layoutDirection?: AutoLayoutDirection;
+  /** Optional spacing density preset (`"compact" | "balanced" | "spacious"`). */
+  readonly density?: LayoutDensity;
+  /**
+   * Optional explicit side locks for level-1 branches (`branchRootId -> "left" | "right"`).
+   * Takes precedence over existing side inference while keeping unspecified branches stable.
+   */
+  readonly branchSideOverrides?: ReadonlyMap<string, NodeBranchSide>;
   /**
    * When true (default), locks L1 branches that already reside clearly left/right of root to
    * their current side so multi-turn incremental edits never flip branches across the root.
@@ -162,6 +196,7 @@ export interface OrganizeWorkspaceLayoutOptions {
   readonly hiddenNodeIds?: ReadonlySet<string>;
   readonly columnGap?: number;
   readonly siblingGap?: number;
+  readonly subtreeGap?: number;
   readonly groupGap?: number;
   readonly fontScaleFactor?: number;
 }
@@ -729,6 +764,18 @@ function resolveEffectiveLayoutMode(
 ): AutoLayoutMode {
   if (layoutMode === "right" || layoutMode === "balanced") {
     return layoutMode;
+  }
+  return layoutDirection === "right" ? "right" : "balanced";
+}
+
+function resolveEffectiveOrganizeMode(
+  layoutMode?: SpatialOrganizeMode,
+  mode?: SpatialOrganizeMode,
+  layoutDirection?: AutoLayoutDirection,
+): SpatialOrganizeMode {
+  const explicit = layoutMode ?? mode;
+  if (explicit === "right" || explicit === "balanced" || explicit === "by_group") {
+    return explicit;
   }
   return layoutDirection === "right" ? "right" : "balanced";
 }
@@ -1874,16 +1921,52 @@ function layoutOneSideContourTree(options: {
 export function organizeWorkspaceLayout(
   options: OrganizeWorkspaceLayoutOptions,
 ): LayoutDeltaResult {
-  const resolvedMode = resolveEffectiveLayoutMode(options.layoutMode, options.layoutDirection);
+  const resolvedMode = resolveEffectiveOrganizeMode(
+    options.layoutMode,
+    options.mode,
+    options.layoutDirection,
+  );
+  const densityKey: LayoutDensity | undefined =
+    options.density !== undefined && Object.hasOwn(AUTO_LAYOUT_DENSITY_PRESETS, options.density)
+      ? options.density
+      : undefined;
+  const densityPreset =
+    densityKey !== undefined ? AUTO_LAYOUT_DENSITY_PRESETS[densityKey] : undefined;
   const preserveExistingSides =
     options.forceRebalance === true ? false : (options.preserveExistingSides ?? true);
   const defaultColumnGap =
-    resolvedMode === "balanced" ? AUTO_LAYOUT_BALANCED_COLUMN_GAP_PX : AUTO_LAYOUT_COLUMN_GAP_PX;
+    densityKey === "compact" || densityKey === "spacious"
+      ? AUTO_LAYOUT_DENSITY_PRESETS[densityKey].columnGap
+      : resolvedMode === "right"
+        ? AUTO_LAYOUT_COLUMN_GAP_PX
+        : AUTO_LAYOUT_BALANCED_COLUMN_GAP_PX;
   const columnGap = Math.max(0, finiteOr(options.columnGap, defaultColumnGap));
-  const siblingGap = Math.max(0, finiteOr(options.siblingGap, AUTO_LAYOUT_MIN_GAP_PX));
-  const groupGap = Math.max(siblingGap, finiteOr(options.groupGap, AUTO_LAYOUT_GROUP_GAP_PX));
+  const siblingGap = Math.max(
+    0,
+    finiteOr(options.siblingGap, densityPreset?.siblingGap ?? AUTO_LAYOUT_MIN_GAP_PX),
+  );
+  const groupGap = Math.max(
+    siblingGap,
+    finiteOr(options.groupGap, densityPreset?.groupGap ?? AUTO_LAYOUT_GROUP_GAP_PX),
+  );
+  const defaultSubtreeGap = densityPreset?.subtreeGap ?? AUTO_LAYOUT_SUBTREE_GAP_PX;
+  const subtreeGap = Math.max(
+    siblingGap,
+    Math.min(groupGap, finiteOr(options.subtreeGap, defaultSubtreeGap)),
+  );
   const respectPinned = options.respectPinned ?? true;
-  const pinned = respectPinned ? (options.pinnedNodeIds ?? new Set<string>()) : new Set<string>();
+  const immovable = new Set<string>();
+  if (respectPinned && options.pinnedNodeIds) {
+    for (const id of options.pinnedNodeIds) {
+      immovable.add(id);
+    }
+  }
+  if (options.busyNodeIds) {
+    for (const id of options.busyNodeIds) {
+      immovable.add(id);
+    }
+  }
+  const branchSideOverrides = options.branchSideOverrides;
   const hidden = options.hiddenNodeIds;
   const scope = options.scope ?? "workspace";
 
@@ -1942,14 +2025,14 @@ export function organizeWorkspaceLayout(
     }
   }
 
-  // Stationary rects: all visible active nodes NOT being organized + all pinned nodes inside target groups.
+  // Stationary rects: all visible active nodes NOT being organized + all pinned/busy nodes inside target groups.
   const sizeOpts =
     options.fontScaleFactor !== undefined
       ? { fontScaleFactor: options.fontScaleFactor }
       : undefined;
   const placedRects: LayoutRect[] = [];
   for (const node of visibleActiveNodes) {
-    if (!targetMemberIds.has(node.id) || pinned.has(node.id)) {
+    if (!targetMemberIds.has(node.id) || immovable.has(node.id)) {
       const isRootObstacle = node.isRoot || implicitRootIds.has(node.id);
       const size = resolveLayoutNodeSize(
         node,
@@ -2006,14 +2089,29 @@ export function organizeWorkspaceLayout(
     nextGroupTopY = Math.round(finiteOr(anchor?.y, 0));
   }
 
-  const subtreeGap = Math.max(siblingGap, Math.min(groupGap, AUTO_LAYOUT_SUBTREE_GAP_PX));
   const finalCoords = new Map<string, LayoutPoint>();
 
-  for (const group of targetGroups) {
+  interface PreparedGroupLayout {
+    readonly group: DerivedWorkspaceGroup;
+    readonly anchorNode: CanvasNode;
+    readonly allTreeNodes: TreeLayoutNode[];
+    readonly keepAnchorStationary: boolean;
+    readonly hasImmovableMember: boolean;
+    readonly localMinX: number;
+    readonly localMinY: number;
+    readonly localWidth: number;
+    readonly localHeight: number;
+  }
+
+  const buildPreparedGroup = (
+    group: DerivedWorkspaceGroup,
+    rootTargetX: number,
+    rootTargetY: number,
+  ): PreparedGroupLayout | null => {
     const memberSet = new Set(group.memberIds);
     const anchorNode = activeById.get(group.anchorNodeId);
     if (!anchorNode) {
-      continue;
+      return null;
     }
 
     // Build deterministic spanning tree rooted at anchorNode using directed branch edges first.
@@ -2121,15 +2219,34 @@ export function organizeWorkspaceLayout(
     let rightBranches: TreeLayoutNode[] = [];
     const leftBranches: TreeLayoutNode[] = [];
 
-    if (resolvedMode === "right" || rootTree.children.length <= 1) {
+    if (resolvedMode === "right") {
       rightBranches = [...rootTree.children];
+    } else if (rootTree.children.length <= 1) {
+      const onlyBranch = rootTree.children[0];
+      if (onlyBranch) {
+        const overrideSide = branchSideOverrides?.get(onlyBranch.id);
+        if (subtreeContainsPinned(onlyBranch, immovable)) {
+          const rootExistingCx = finiteOr(anchorNode.x, 0) + rootTree.width / 2;
+          const branchCx = finiteOr(onlyBranch.node.x, 0) + onlyBranch.width / 2;
+          if (branchCx < rootExistingCx) {
+            leftBranches.push(onlyBranch);
+          } else {
+            rightBranches.push(onlyBranch);
+          }
+        } else if (overrideSide === "left") {
+          leftBranches.push(onlyBranch);
+        } else {
+          rightBranches.push(onlyBranch);
+        }
+      }
     } else {
       const rootExistingCx = finiteOr(anchorNode.x, 0) + rootTree.width / 2;
       const sideThreshold = Math.max(24, rootTree.width * 0.25);
 
       const branchMeta = rootTree.children.map((branch) => {
         const weight = branch.contourSpan + branch.subtreeNodeCount * 4;
-        const hasPinned = subtreeContainsPinned(branch, pinned);
+        const hasPinned = subtreeContainsPinned(branch, immovable);
+        const overrideSide = branchSideOverrides?.get(branch.id);
         const branchCx = finiteOr(branch.node.x, 0) + branch.width / 2;
         let existingSide: NodeBranchSide | null = null;
         if (branchCx < rootExistingCx - sideThreshold) {
@@ -2137,8 +2254,10 @@ export function organizeWorkspaceLayout(
         } else if (branchCx > rootExistingCx + sideThreshold) {
           existingSide = "right";
         }
-        return { branch, weight, hasPinned, existingSide };
+        return { branch, weight, hasPinned, overrideSide, existingSide };
       });
+
+      const hasGroupOverride = branchMeta.some((item) => item.overrideSide !== undefined);
 
       let rightWeight = 0;
       let leftWeight = 0;
@@ -2152,6 +2271,9 @@ export function organizeWorkspaceLayout(
           const pinSide: NodeBranchSide = item.existingSide ?? "right";
           if (pinSide === "left") existingLeftCount += 1;
           else existingRightCount += 1;
+        } else if (item.overrideSide !== undefined) {
+          if (item.overrideSide === "left") existingLeftCount += 1;
+          else existingRightCount += 1;
         } else if (preserveExistingSides && item.existingSide === "left") {
           existingLeftCount += 1;
         } else if (preserveExistingSides && item.existingSide === "right") {
@@ -2159,8 +2281,9 @@ export function organizeWorkspaceLayout(
         }
       }
       const oneSideEmpty =
-        (existingLeftCount === 0 && existingRightCount >= 2) ||
-        (existingRightCount === 0 && existingLeftCount >= 2);
+        !hasGroupOverride &&
+        ((existingLeftCount === 0 && existingRightCount >= 2) ||
+          (existingRightCount === 0 && existingLeftCount >= 2));
 
       for (const item of branchMeta) {
         if (item.hasPinned) {
@@ -2170,6 +2293,14 @@ export function organizeWorkspaceLayout(
               ? "left"
               : "right");
           if (pinSide === "left") {
+            leftBranches.push(item.branch);
+            leftWeight += item.weight;
+          } else {
+            rightBranches.push(item.branch);
+            rightWeight += item.weight;
+          }
+        } else if (item.overrideSide !== undefined) {
+          if (item.overrideSide === "left") {
             leftBranches.push(item.branch);
             leftWeight += item.weight;
           } else {
@@ -2208,10 +2339,14 @@ export function organizeWorkspaceLayout(
       leftBranches.sort((a, b) => compareNodesDeterministic(a.node, b.node));
     }
 
-    const anchorIsPinned = pinned.has(anchorNode.id);
-    const keepAnchorStationary = (scope === "group" && targetGroups.length === 1) || anchorIsPinned;
-    const rootIdealX = keepAnchorStationary ? Math.round(finiteOr(anchorNode.x, 0)) : originX;
-    const rootIdealY = keepAnchorStationary ? Math.round(finiteOr(anchorNode.y, 0)) : nextGroupTopY;
+    const anchorIsImmovable = immovable.has(anchorNode.id);
+    const hasImmovableMember = allTreeNodes.some((t) => immovable.has(t.id));
+    const keepAnchorStationary =
+      (scope === "group" && targetGroups.length === 1) ||
+      anchorIsImmovable ||
+      (resolvedMode === "by_group" && hasImmovableMember);
+    const rootIdealX = keepAnchorStationary ? Math.round(finiteOr(anchorNode.x, 0)) : rootTargetX;
+    const rootIdealY = keepAnchorStationary ? Math.round(finiteOr(anchorNode.y, 0)) : rootTargetY;
 
     rootTree.idealX = rootIdealX;
     rootTree.idealY = rootIdealY;
@@ -2225,7 +2360,7 @@ export function organizeWorkspaceLayout(
       columnGap,
       siblingGap,
       subtreeGap,
-      pinned,
+      pinned: immovable,
     });
     layoutOneSideContourTree({
       rootTree,
@@ -2236,35 +2371,37 @@ export function organizeWorkspaceLayout(
       columnGap,
       siblingGap,
       subtreeGap,
-      pinned,
+      pinned: immovable,
     });
 
-    // Shift non-anchored workspace groups cleanly below previous groups so groups never collide.
-    // P1-3: Exclude pinned non-root nodes and descendants anchored to a pinned ancestor so their
-    // subtrees remain tightly attached to their stationary pinned parent.
-    if (!keepAnchorStationary) {
-      let groupMinY = Infinity;
-      for (const item of allTreeNodes) {
-        if (pinned.has(item.id) || item.anchoredByPinnedAncestor) {
-          continue;
-        }
-        if (item.idealY < groupMinY) {
-          groupMinY = item.idealY;
-        }
-      }
-      if (Number.isFinite(groupMinY) && groupMinY !== nextGroupTopY) {
-        const shiftY = Math.round(nextGroupTopY - groupMinY);
-        for (const item of allTreeNodes) {
-          if (pinned.has(item.id) || item.anchoredByPinnedAncestor) {
-            continue;
-          }
-          item.idealY += shiftY;
-        }
-      }
+    let localMinX = Infinity;
+    let localMinY = Infinity;
+    let localMaxX = -Infinity;
+    let localMaxY = -Infinity;
+    for (const item of allTreeNodes) {
+      const ix = immovable.has(item.id) ? finiteOr(item.node.x, item.idealX) : item.idealX;
+      const iy = immovable.has(item.id) ? finiteOr(item.node.y, item.idealY) : item.idealY;
+      localMinX = Math.min(localMinX, ix);
+      localMinY = Math.min(localMinY, iy);
+      localMaxX = Math.max(localMaxX, ix + item.width);
+      localMaxY = Math.max(localMaxY, iy + item.height);
     }
 
-    // Place unpinned nodes in deterministic (depth ASC, idealY ASC, id ASC) order, routing around pinned & placed rects.
-    const placementOrder = [...allTreeNodes].sort(
+    return {
+      group,
+      anchorNode,
+      allTreeNodes,
+      keepAnchorStationary,
+      hasImmovableMember,
+      localMinX: Number.isFinite(localMinX) ? localMinX : 0,
+      localMinY: Number.isFinite(localMinY) ? localMinY : 0,
+      localWidth: Number.isFinite(localMaxX - localMinX) ? Math.max(1, localMaxX - localMinX) : 1,
+      localHeight: Number.isFinite(localMaxY - localMinY) ? Math.max(1, localMaxY - localMinY) : 1,
+    };
+  };
+
+  const commitPreparedGroup = (prepared: PreparedGroupLayout): number => {
+    const placementOrder = [...prepared.allTreeNodes].sort(
       (a, b) =>
         a.depth - b.depth || a.idealY - b.idealY || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0),
     );
@@ -2272,7 +2409,7 @@ export function organizeWorkspaceLayout(
     let groupMaxBottom = -Infinity;
 
     for (const item of placementOrder) {
-      if (pinned.has(item.id)) {
+      if (immovable.has(item.id)) {
         const py = finiteOr(item.node.y, 0);
         groupMaxBottom = Math.max(groupMaxBottom, py + item.height);
         continue;
@@ -2312,8 +2449,185 @@ export function organizeWorkspaceLayout(
       groupMaxBottom = Math.max(groupMaxBottom, chosen.y + item.height);
     }
 
-    if (Number.isFinite(groupMaxBottom)) {
-      nextGroupTopY = Math.ceil(groupMaxBottom + groupGap);
+    return groupMaxBottom;
+  };
+
+  if (resolvedMode === "by_group" && scope === "workspace" && targetGroups.length >= 2) {
+    // 2D aspect-ratio bin packing across independent workspace groups.
+    const preparedGroups: PreparedGroupLayout[] = [];
+    for (const group of targetGroups) {
+      const prepared = buildPreparedGroup(group, 0, 0);
+      if (prepared) {
+        preparedGroups.push(prepared);
+      }
+    }
+
+    // 1. Commit groups containing immovable (pinned/busy) nodes first in place so free groups route around them.
+    const anchoredGroups = preparedGroups.filter((g) => g.hasImmovableMember);
+    const freeGroups = preparedGroups.filter((g) => !g.hasImmovableMember);
+
+    for (const anchored of anchoredGroups) {
+      commitPreparedGroup(anchored);
+    }
+
+    // 2. Sort free groups so the largest primary group anchors the top-left of the 2D canvas,
+    //    followed by secondary/auxiliary groups (tables, timelines, smaller trees) in deterministic order.
+    const groupKindRank: Readonly<Record<DerivedWorkspaceGroup["kind"], number>> = {
+      rooted: 0,
+      unrooted: 1,
+      isolated: 2,
+    };
+    freeGroups.sort((a, b) => {
+      if (b.group.memberIds.length !== a.group.memberIds.length) {
+        return b.group.memberIds.length - a.group.memberIds.length;
+      }
+      const kindDiff = groupKindRank[a.group.kind] - groupKindRank[b.group.kind];
+      if (kindDiff !== 0) {
+        return kindDiff;
+      }
+      return compareNodesDeterministic(a.anchorNode, b.anchorNode);
+    });
+
+    if (freeGroups.length > 0) {
+      let totalArea = 0;
+      let maxGroupWidth = 0;
+      for (const fg of freeGroups) {
+        totalArea += (fg.localWidth + groupGap) * (fg.localHeight + groupGap);
+        if (fg.localWidth > maxGroupWidth) {
+          maxGroupWidth = fg.localWidth;
+        }
+      }
+      const targetAspect = 1.6;
+      const shelfMaxWidth = Math.max(
+        maxGroupWidth,
+        Math.ceil(Math.sqrt(totalArea * targetAspect) * 1.15),
+      );
+
+      interface PackingShelf {
+        y: number;
+        height: number;
+        rightX: number;
+      }
+      const shelves: PackingShelf[] = [];
+
+      for (const fg of freeGroups) {
+        // Prefer an existing shelf that fits within shelfMaxWidth without expanding shelf height;
+        // fallback to the last shelf if it fits horizontally (safe to expand its height since no shelf lies below it).
+        let chosenShelf: PackingShelf | null = null;
+        for (const shelf of shelves) {
+          if (
+            Math.ceil(shelf.rightX + groupGap) + fg.localWidth <= shelfMaxWidth &&
+            fg.localHeight <= shelf.height
+          ) {
+            chosenShelf = shelf;
+            break;
+          }
+        }
+        if (!chosenShelf && shelves.length > 0) {
+          const lastShelf = shelves[shelves.length - 1];
+          if (
+            lastShelf &&
+            Math.ceil(lastShelf.rightX + groupGap) + fg.localWidth <= shelfMaxWidth
+          ) {
+            chosenShelf = lastShelf;
+          }
+        }
+
+        let targetX: number;
+        let targetY: number;
+        if (chosenShelf) {
+          targetX = Math.ceil(chosenShelf.rightX + groupGap);
+          targetY = Math.ceil(chosenShelf.y);
+          chosenShelf.rightX = targetX + fg.localWidth;
+          if (fg.localHeight > chosenShelf.height) {
+            chosenShelf.height = fg.localHeight;
+          }
+        } else {
+          const lastShelf = shelves[shelves.length - 1];
+          targetX = Math.ceil(originX);
+          targetY = lastShelf ? Math.ceil(lastShelf.y + lastShelf.height + groupGap) : 0;
+          shelves.push({
+            y: targetY,
+            height: fg.localHeight,
+            rightX: targetX + fg.localWidth,
+          });
+        }
+
+        let shiftX = Math.ceil(targetX - fg.localMinX);
+        let shiftY = Math.ceil(targetY - fg.localMinY);
+
+        // If anchored/pinned groups already occupy this region, shift the entire group rigidly
+        // to preserve its internal tree contour geometry before committing.
+        if (placedRects.length > 0) {
+          const groupMembers: SubtreeMemberRel[] = fg.allTreeNodes.map((t) => ({
+            id: t.id,
+            relX: t.idealX - fg.localMinX,
+            relY: t.idealY - fg.localMinY,
+            width: t.width,
+            height: t.height,
+            origX: finiteOr(t.node.x, 0),
+            origY: finiteOr(t.node.y, 0),
+          }));
+          if (subtreeCollidesWithObstacles(targetX, targetY, groupMembers, placedRects, groupGap)) {
+            const safeOrigin = findRigidSubtreeAnchor(
+              { x: targetX, y: targetY },
+              groupMembers,
+              placedRects,
+              {
+                minGap: groupGap,
+                columnGap: groupGap,
+                maxVerticalTravel: AUTO_LAYOUT_MAX_VERTICAL_TRAVEL_PX,
+                preferDirection: 1,
+                allowUpward: false,
+              },
+            );
+            shiftX = Math.round(safeOrigin.x - fg.localMinX);
+            shiftY = Math.round(safeOrigin.y - fg.localMinY);
+          }
+        }
+
+        for (const item of fg.allTreeNodes) {
+          item.idealX += shiftX;
+          item.idealY += shiftY;
+        }
+        commitPreparedGroup(fg);
+      }
+    }
+  } else {
+    for (const group of targetGroups) {
+      const prepared = buildPreparedGroup(group, originX, nextGroupTopY);
+      if (!prepared) {
+        continue;
+      }
+
+      // Shift non-anchored workspace groups cleanly below previous groups so groups never collide.
+      // P1-3: Exclude pinned non-root nodes and descendants anchored to a pinned ancestor so their
+      // subtrees remain tightly attached to their stationary pinned parent.
+      if (!prepared.keepAnchorStationary) {
+        let groupMinY = Infinity;
+        for (const item of prepared.allTreeNodes) {
+          if (immovable.has(item.id) || item.anchoredByPinnedAncestor) {
+            continue;
+          }
+          if (item.idealY < groupMinY) {
+            groupMinY = item.idealY;
+          }
+        }
+        if (Number.isFinite(groupMinY) && groupMinY !== nextGroupTopY) {
+          const shiftY = Math.round(nextGroupTopY - groupMinY);
+          for (const item of prepared.allTreeNodes) {
+            if (immovable.has(item.id) || item.anchoredByPinnedAncestor) {
+              continue;
+            }
+            item.idealY += shiftY;
+          }
+        }
+      }
+
+      const groupMaxBottom = commitPreparedGroup(prepared);
+      if (Number.isFinite(groupMaxBottom)) {
+        nextGroupTopY = Math.ceil(groupMaxBottom + groupGap);
+      }
     }
   }
 
