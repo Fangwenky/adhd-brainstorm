@@ -11,7 +11,7 @@ describe("API worker", () => {
     expect(await response.json()).toEqual({
       ok: true,
       service: "adhd-brainstorm",
-      version: "0.1.0",
+      version: "1.0.0",
     });
   });
 

@@ -43,6 +43,8 @@ jobs:
 
       - name: Setup Rust stable toolchain
         uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
 
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
@@ -51,6 +53,9 @@ jobs:
 
       - name: Prepare frontendDist placeholder for compile-time context
         run: mkdir -p apps/web/dist
+
+      - name: Cargo fmt check
+        run: cargo fmt --manifest-path apps/native/src-tauri/Cargo.toml --check
 
       - name: Cargo check
         run: cargo check --manifest-path apps/native/src-tauri/Cargo.toml

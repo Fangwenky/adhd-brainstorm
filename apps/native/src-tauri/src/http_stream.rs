@@ -142,12 +142,12 @@ pub fn validate_http_method(raw_method: &str) -> Result<Method, String> {
 }
 
 fn contains_header_injection(input: &str) -> bool {
-    input.bytes().any(|b| b == b'\r' || b == b'\n' || b == b'\0')
+    input
+        .bytes()
+        .any(|b| b == b'\r' || b == b'\n' || b == b'\0')
 }
 
-pub fn validate_and_build_headers(
-    headers: &HashMap<String, String>,
-) -> Result<HeaderMap, String> {
+pub fn validate_and_build_headers(headers: &HashMap<String, String>) -> Result<HeaderMap, String> {
     let mut map = HeaderMap::new();
     for (raw_name, raw_value) in headers {
         if raw_name.trim().is_empty() || contains_header_injection(raw_name) {
