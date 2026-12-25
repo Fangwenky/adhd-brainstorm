@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.AdhdBrainstorm.Paper" parent="Theme.AppCompat.Light.NoActionBar">
+        <item name="android:windowBackground">@color/adhd_surface_paper</item>
+        <item name="android:statusBarColor">@android:color/transparent</item>
+        <item name="android:navigationBarColor">@android:color/transparent</item>
+        <item name="android:windowLightStatusBar">true</item>
+    </style>
+
+    <style name="Theme.AdhdBrainstorm.Star" parent="Theme.AppCompat.NoActionBar">
+        <item name="android:windowBackground">@color/adhd_surface_star</item>
+        <item name="android:statusBarColor">@android:color/transparent</item>
+        <item name="android:navigationBarColor">@android:color/transparent</item>
+        <item name="android:windowLightStatusBar">false</item>
+    </style>
+
+    <style name="Theme.AdhdBrainstorm.Splash.Paper" parent="Theme.SplashScreen">
+        <item name="windowSplashScreenBackground">@color/adhd_surface_paper</item>
+        <item name="windowSplashScreenAnimatedIcon">@drawable/ic_splash_logo_paper</item>
+        <item name="postSplashScreenTheme">@style/Theme.AdhdBrainstorm.Paper</item>
+    </style>
+
+    <style name="Theme.AdhdBrainstorm.Splash.Star" parent="Theme.SplashScreen">
+        <item name="windowSplashScreenBackground">@color/adhd_surface_star</item>
+        <item name="windowSplashScreenAnimatedIcon">@drawable/ic_splash_logo_star</item>
+        <item name="postSplashScreenTheme">@style/Theme.AdhdBrainstorm.Star</item>
+    </style>
+
+    <style name="Theme.AdhdBrainstorm.Splash.Default" parent="Theme.AdhdBrainstorm.Splash.Paper" />
+</resources>

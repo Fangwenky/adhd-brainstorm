@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="adhd_surface_paper">#FAF9F6</color>
+    <color name="adhd_surface_star">#0D0D0F</color>
+    <color name="adhd_ink_paper">#1C1B19</color>
+    <color name="adhd_icon_bg">#1C1B19</color>
+</resources>

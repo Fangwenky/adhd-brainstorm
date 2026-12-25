@@ -1,0 +1,4 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.AdhdBrainstorm.Splash.Default" parent="Theme.AdhdBrainstorm.Splash.Star" />
+</resources>

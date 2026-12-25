@@ -1,1 +1,117 @@
-/* Stage 1 Lane C (Android) isolated stylesheet slot. */
+/* Stage 1 Lane C (Android) isolated stylesheet slot.
+ * Strictly scoped to `html[data-native-platform="android"]` with ZERO hardcoded color values
+ * and ZERO impact on Web, macOS, or Windows.
+ */
+
+html[data-native-platform="android"] {
+  --android-edge-gesture-inset: 20px;
+  overscroll-behavior: none;
+  -webkit-tap-highlight-color: transparent;
+}
+
+html[data-native-platform="android"] body {
+  background: var(--surface-canvas);
+  overscroll-behavior: none;
+}
+
+/* Edge-to-Edge topbar HUD: status bar inset + 20dp left/right back-gesture clearance */
+html[data-native-platform="android"] .hud--mobile-topbar {
+  height: calc(var(--topbar-h) + var(--sat, 0px));
+  padding-top: var(--sat, 0px);
+  padding-left: max(calc(6px + var(--sal, 0px)), var(--android-edge-gesture-inset));
+  padding-right: max(calc(6px + var(--sar, 0px)), var(--android-edge-gesture-inset));
+}
+
+/* Bottom floating creation dock, system gear & touch-connect banner stay clear of 20dp back-gesture zones */
+html[data-native-platform="android"] .hud--dock {
+  left: max(calc(12px + var(--sal, 0px)), var(--android-edge-gesture-inset));
+  bottom: calc(12px + var(--sab, 0px));
+}
+
+html[data-native-platform="android"] .hud--sys {
+  right: max(calc(12px + var(--sar, 0px)), var(--android-edge-gesture-inset));
+  bottom: calc(12px + var(--sab, 0px));
+}
+
+html[data-native-platform="android"] .touch-connect-banner {
+  top: calc(var(--topbar-h) + var(--sat, 0px) + 6px);
+  max-width: calc(
+    100vw -
+    max(calc(12px + var(--sal, 0px)), var(--android-edge-gesture-inset)) -
+    max(calc(12px + var(--sar, 0px)), var(--android-edge-gesture-inset))
+  );
+}
+
+/* Bottom sheet & IME keyboard avoidance (zero double-counting via max(--kb-inset, --ime)).
+ * Sheet itself carries bottom safe-area clearance (`var(--sab)`) while IME is closed so every
+ * tab/mode (including read-only detail sheets without a footer) clears the gesture bar cleanly;
+ * child footer/composer drop duplicate `--sab` and sheet resets padding-bottom to 0 when IME opens.
+ */
+html[data-native-platform="android"] .unified-panel.is-mobile-sheet {
+  bottom: max(var(--kb-inset, 0px), var(--ime, 0px));
+  max-height: calc(100dvh - var(--sat, 0px) - max(var(--kb-inset, 0px), var(--ime, 0px)) - 8px);
+  padding-bottom: var(--sab, 0px);
+}
+
+html[data-native-platform="android"][data-android-ime-open="true"] .unified-panel.is-mobile-sheet {
+  padding-bottom: 0;
+}
+
+html[data-native-platform="android"] .unified-panel.is-mobile-sheet[data-sheet-snap="half"] {
+  height: min(
+    var(--sheet-half),
+    calc(100dvh - var(--sat, 0px) - max(var(--kb-inset, 0px), var(--ime, 0px)) - 8px)
+  );
+}
+
+html[data-native-platform="android"] .unified-panel.is-mobile-sheet[data-sheet-snap="full"] {
+  height: min(
+    var(--sheet-full),
+    calc(100dvh - var(--sat, 0px) - max(var(--kb-inset, 0px), var(--ime, 0px)) - 8px)
+  );
+}
+
+html[data-native-platform="android"] .unified-panel.is-mobile-sheet.is-chat-compact {
+  max-height: clamp(
+    190px,
+    calc((100dvh - max(var(--kb-inset, 0px), var(--ime, 0px))) * 0.45),
+    calc(100dvh - var(--sat, 0px) - max(var(--kb-inset, 0px), var(--ime, 0px)) - 64px)
+  );
+}
+
+html[data-native-platform="android"] .unified-panel.is-mobile-sheet .unified-panel__foot,
+html[data-native-platform="android"]
+  .unified-panel.is-mobile-sheet
+  .brainstorm-chat__composer-area {
+  padding-bottom: 8px;
+}
+
+/* Edge-to-Edge safe areas for LeftGroupSidebar mobile drawer, action sheets, and connect/auth gates */
+html[data-native-platform="android"] .left-sidebar.is-mobile-drawer,
+html[data-native-platform="android"] .left-sidebar.is-mobile-drawer.is-open {
+  padding-top: var(--sat, 0px);
+  padding-bottom: var(--sab, 0px);
+  padding-left: var(--sal, 0px);
+}
+
+html[data-native-platform="android"] .mobile-action-sheet {
+  padding-bottom: calc(12px + var(--sab, 0px));
+}
+
+html[data-native-platform="android"] .native-connect,
+html[data-native-platform="android"] .native-connect.native-connect--fullscreen,
+html[data-native-platform="android"] .native-connect.native-connect--dialog {
+  padding-top: calc(20px + var(--sat, 0px));
+  padding-bottom: calc(20px + max(var(--sab, 0px), var(--ime, 0px)));
+  padding-left: max(24px, var(--sal, 0px), var(--android-edge-gesture-inset));
+  padding-right: max(24px, var(--sar, 0px), var(--android-edge-gesture-inset));
+}
+
+html[data-native-platform="android"] .auth-gate,
+html[data-native-platform="android"] .auth-gate.auth-gate--fullscreen,
+html[data-native-platform="android"] .auth-gate.auth-gate--dialog {
+  padding-top: calc(20px + var(--sat, 0px));
+  padding-bottom: calc(20px + var(--sab, 0px));
+  padding-left: max(24px, var(--sal, 0px), var(--android-edge-gesture-inset));
+  padding-right: max(24px, var(--sar, 0px), var(--android-edge-gesture-inset));
+}
