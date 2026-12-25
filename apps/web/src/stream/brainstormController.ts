@@ -131,6 +131,7 @@ import {
   type ResearchClientContext,
   type ResearchFetchClientResult,
   type ResearchSearchResponse,
+  resolveEffectiveSearchProvider,
 } from "../research/researchClient.js";
 import {
   type AttachedSourceItem,
@@ -3733,16 +3734,26 @@ export class BrainstormController {
                     ? { recency: parsedArgs.recency }
                     : {}),
                 };
+                const liveResearchContext =
+                  this.researchRuntime?.getContext?.(targetWorkspaceId) ?? researchContextBase;
                 const ctx: ResearchClientContext = {
-                  ...(researchContextBase ?? {}),
+                  ...(liveResearchContext ?? {}),
                   ...(this.fetchImpl ? { httpFetch: this.fetchImpl } : {}),
                   now: this.now,
                   signal: roundSignal,
                 };
-                const searchResp = this.researchRuntime?.webSearch
-                  ? await this.researchRuntime.webSearch(searchArgs, ctx)
-                  : isDemo && !this.researchRuntime
-                    ? buildDemoWebSearchResponse(searchArgs, this.now())
+                const demoStrategy = isDemo ? resolveEffectiveSearchProvider(ctx) : null;
+                const useDemoSearchFallback =
+                  isDemo &&
+                  demoStrategy !== null &&
+                  demoStrategy.provider !== "off" &&
+                  !(
+                    typeof demoStrategy.apiKey === "string" && demoStrategy.apiKey.trim().length > 0
+                  );
+                const searchResp = useDemoSearchFallback
+                  ? buildDemoWebSearchResponse(searchArgs, this.now())
+                  : this.researchRuntime?.webSearch
+                    ? await this.researchRuntime.webSearch(searchArgs, ctx)
                     : await executeWebSearch(searchArgs, ctx);
 
                 if (!searchResp.ok) {
@@ -3807,16 +3818,26 @@ export class BrainstormController {
                     ? { maxChars: parsedArgs.maxChars }
                     : {}),
                 };
+                const liveResearchContext =
+                  this.researchRuntime?.getContext?.(targetWorkspaceId) ?? researchContextBase;
                 const ctx: ResearchClientContext = {
-                  ...(researchContextBase ?? {}),
+                  ...(liveResearchContext ?? {}),
                   ...(this.fetchImpl ? { httpFetch: this.fetchImpl } : {}),
                   now: this.now,
                   signal: roundSignal,
                 };
-                const fetchResp = this.researchRuntime?.fetchUrl
-                  ? await this.researchRuntime.fetchUrl(fetchArgs, ctx)
-                  : isDemo && !this.researchRuntime
-                    ? buildDemoFetchUrlResponse(fetchArgs, this.now())
+                const demoStrategy = isDemo ? resolveEffectiveSearchProvider(ctx) : null;
+                const useDemoFetchFallback =
+                  isDemo &&
+                  demoStrategy !== null &&
+                  demoStrategy.provider !== "off" &&
+                  !(
+                    typeof demoStrategy.apiKey === "string" && demoStrategy.apiKey.trim().length > 0
+                  );
+                const fetchResp = useDemoFetchFallback
+                  ? buildDemoFetchUrlResponse(fetchArgs, this.now())
+                  : this.researchRuntime?.fetchUrl
+                    ? await this.researchRuntime.fetchUrl(fetchArgs, ctx)
                     : await executeFetchUrl(fetchArgs, ctx);
 
                 if (!fetchResp.ok) {

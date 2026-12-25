@@ -1922,6 +1922,18 @@ export function createResearchRoutes(
       }
 
       if (!upstream.ok) {
+        if (upstream.status === 401 || upstream.status === 403) {
+          await cancelBodySafely(upstream.body);
+          return c.json(
+            {
+              ok: false,
+              code: "UPSTREAM_AUTH_FAILED",
+              error: "搜索引擎鉴权失败，请在「设置 → 联网研究」检查 API Key。",
+              upstreamStatus: upstream.status,
+            },
+            502,
+          );
+        }
         // Read bounded buffer, redact full text FIRST, then truncate so keys straddling 300 chars never leak.
         const { bytes } = await readUpstreamBytesWithCap(upstream, 4_096);
         const fullRedacted = redactSecret(utf8Decoder.decode(bytes), apiKey);
@@ -1949,7 +1961,7 @@ export function createResearchRoutes(
                 : `Search provider "${provider}" returned HTTP ${upstream.status}`,
             upstreamStatus: upstream.status,
           },
-          upstream.status === 401 || upstream.status === 403 ? 401 : 502,
+          502,
         );
       }
 

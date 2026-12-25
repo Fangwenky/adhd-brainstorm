@@ -17,6 +17,7 @@ export type ResearchTransportTier = "native" | "worker" | "web_direct";
 export type ResearchErrorCode =
   | "SEARCH_DISABLED"
   | "API_KEY_REQUIRED"
+  | "UPSTREAM_AUTH_FAILED"
   | "INVALID_URL"
   | "SSRF_BLOCKED"
   | "WEB_CORS_REQUIRES_CLOUD_OR_DESKTOP"
@@ -114,8 +115,8 @@ const AUTO_PROVIDER_PRIORITY_FULL: readonly ConcreteSearchProviderId[] = [
   "jina",
 ];
 
-// Offline Web direct mode only auto-selects browser CORS-friendly providers; if only Exa/Brave
-// keys exist, "auto" gracefully falls back to provider-native or keyless Jina instead of erroring.
+// Offline Web direct mode only auto-selects browser CORS-friendly providers with a configured key;
+// if none exist, "auto" falls back to model-native web search or degrades cleanly without network I/O.
 const AUTO_PROVIDER_PRIORITY_WEB_DIRECT: readonly ConcreteSearchProviderId[] = [
   "tavily",
   "serper",
@@ -140,6 +141,11 @@ const ALLOWED_DIRECT_FETCH_MIMES: ReadonlySet<string> = new Set([
   "application/json",
   "application/xml",
 ]);
+
+const AUTO_NO_KEY_DEGRADED_MESSAGE =
+  "未配置搜索 API Key，已基于模型内置知识继续探索（可在「设置 → 联网研究」配置 Tavily / Brave / Exa / Serper）";
+
+const UPSTREAM_AUTH_FAILED_MESSAGE = "搜索引擎鉴权失败，请在「设置 → 联网研究」检查 API Key。";
 
 const CORS_HINT_MESSAGE =
   "当前为纯离线 Web 模式，浏览器 CORS 限制阻止直接访问该接口；请登录你的 Cloudflare Worker 或使用桌面端/原生端解锁完整联网能力。";
@@ -357,7 +363,8 @@ export interface ResolvedSearchStrategy {
 
 /**
  * Resolves the concrete search strategy for any `SearchProviderId`, including `"auto"`
- * (which prioritizes configured BYOK keys, then model-native web search, then keyless Jina).
+ * (which prioritizes configured BYOK keys, then model-native web search, and otherwise
+ * remains `"auto"` with `apiKey: null` so callers degrade cleanly without hitting auth-required `s.jina.ai`).
  */
 export function resolveEffectiveSearchProvider(
   context: ResearchClientContext = {},
@@ -402,9 +409,10 @@ export function resolveEffectiveSearchProvider(
     };
   }
 
-  // Otherwise fall back to keyless Jina search.
+  // s.jina.ai search now requires authentication (only r.jina.ai reader works keyless);
+  // never fall back to sending a doomed keyless s.jina.ai search request.
   return {
-    provider: "jina",
+    provider: "auto",
     apiKey: null,
     useProviderNativeWebSearch: false,
   };
@@ -835,6 +843,19 @@ export async function executeWebSearch(
     };
   }
 
+  if (strategy.provider === "auto") {
+    return {
+      ok: false,
+      provider: "auto",
+      transport: "none",
+      query,
+      results: [],
+      fetchedAt: now(),
+      code: "API_KEY_REQUIRED",
+      error: AUTO_NO_KEY_DEGRADED_MESSAGE,
+    };
+  }
+
   if (query.length === 0) {
     return {
       ok: false,
@@ -851,17 +872,20 @@ export async function executeWebSearch(
   const concreteProvider = strategy.provider as ConcreteSearchProviderId;
   const apiKey = strategy.apiKey;
 
-  if (concreteProvider !== "jina" && (!apiKey || apiKey.length === 0)) {
+  if (!apiKey || apiKey.length === 0) {
     return {
       ok: false,
       provider: concreteProvider,
-      transport,
+      transport: "none",
       query,
       results: [],
       fetchedAt: now(),
       code: "API_KEY_REQUIRED",
-      error: `搜索源 ${concreteProvider} 需要先配置 API Key`,
-      hint: "请在设置中填写对应搜索源的 API Key，或切换为自动/模型内置联网模式。",
+      error:
+        concreteProvider === "jina"
+          ? "Jina 搜索需要配置 API Key（仅网页正文抓取 r.jina.ai 免 Key）"
+          : `搜索源 ${concreteProvider} 需要先配置 API Key`,
+      hint: "请在「设置 → 联网研究」填写对应搜索源的 API Key，或切换为自动/模型内置联网模式。",
     };
   }
 
@@ -940,10 +964,35 @@ export async function executeWebSearch(
       }
 
       if (!response.ok) {
+        const parsedCode =
+          isPlainRecord(parsed) && typeof parsed.code === "string" ? parsed.code : null;
+        if (parsedCode === "UPSTREAM_AUTH_FAILED") {
+          const friendlyErr =
+            isPlainRecord(parsed) &&
+            typeof parsed.error === "string" &&
+            parsed.error.trim().length > 0
+              ? clampUtf16Safe(redactSecrets(parsed.error, [apiKey, context.authToken]), 240)
+              : UPSTREAM_AUTH_FAILED_MESSAGE;
+          return {
+            ok: false,
+            provider: concreteProvider,
+            transport,
+            query,
+            results: [],
+            fetchedAt: now(),
+            code: "UPSTREAM_AUTH_FAILED",
+            error: friendlyErr,
+          };
+        }
+        const trimmedRaw = rawBody.trim();
         const rawErr =
-          isPlainRecord(parsed) && typeof parsed.error === "string"
+          isPlainRecord(parsed) &&
+          typeof parsed.error === "string" &&
+          parsed.error.trim().length > 0
             ? parsed.error
-            : rawBody || `HTTP ${response.status}`;
+            : parsed === null && trimmedRaw.length > 0 && !trimmedRaw.startsWith("{")
+              ? trimmedRaw
+              : `搜索服务请求失败 (HTTP ${response.status})`;
         const redactedErr = clampUtf16Safe(redactSecrets(rawErr, [apiKey, context.authToken]), 240);
         const code: ResearchErrorCode =
           response.status === 401
@@ -1025,6 +1074,19 @@ export async function executeWebSearch(
     }
 
     if (!response.ok) {
+      if (response.status === 401 || response.status === 403) {
+        await cancelBodySafely(response.body);
+        return {
+          ok: false,
+          provider: concreteProvider,
+          transport,
+          query,
+          results: [],
+          fetchedAt: now(),
+          code: "UPSTREAM_AUTH_FAILED",
+          error: UPSTREAM_AUTH_FAILED_MESSAGE,
+        };
+      }
       const { text: rawErrText } = await readResponseWithByteCap(
         response,
         RESEARCH_CLIENT_MAX_ERROR_BYTES,
@@ -1038,12 +1100,7 @@ export async function executeWebSearch(
         query,
         results: [],
         fetchedAt: now(),
-        code:
-          response.status === 401 || response.status === 403
-            ? "AUTH_REQUIRED"
-            : response.status === 429
-              ? "RATE_LIMITED"
-              : "UPSTREAM_ERROR",
+        code: response.status === 429 ? "RATE_LIMITED" : "UPSTREAM_ERROR",
         error:
           safeErrText.length > 0
             ? `${concreteProvider} HTTP ${response.status}: ${safeErrText}`

@@ -8610,4 +8610,85 @@ describe("BrainstormController — v1.2-M2a native Tool Calling, Explore mode, r
     await demoHandle.done;
     expect(demoSteerResult).toBeNull();
   });
+
+  it("[v1.2 hotfix] Demo Explore mode without search API key uses local demo search with 0 external /api/research/search calls and completes all 4 stages cleanly", async () => {
+    const storage = new MemoryStorage();
+    const wsId = "ws-v12-hotfix-demo-zero-401";
+    const workspaces = new Map<string, WorkspaceGraphData>([[wsId, { nodes: [], edges: [] }]]);
+    const events: BrainstormControllerEvent[] = [];
+    const externalWebSearchSpy = vi.fn(async () => {
+      throw new Error("Should not call external /api/research/search in no-key Demo Explore mode");
+    });
+    const externalFetchUrlSpy = vi.fn(async () => {
+      throw new Error("Should not call external /api/research/fetch in no-key Demo Explore mode");
+    });
+    const fetchImplSpy = vi.fn<typeof fetch>(async () => {
+      throw new Error("Should not issue any HTTP requests in no-key Demo Explore mode");
+    });
+
+    const controller = new BrainstormController({
+      storage,
+      getWorkspaceGraph: (id) => workspaces.get(id),
+      applyWorkspaceGraph: (id, next) => {
+        workspaces.set(id, { nodes: [...next.nodes], edges: [...next.edges] });
+      },
+      fetchImpl: fetchImplSpy,
+      // Simulate real SpatialApp wiring: researchRuntime is always present, user is authenticated to Worker,
+      // provider is "auto", and no BYOK search API keys are configured.
+      researchRuntime: {
+        getContext: () => ({
+          provider: "auto",
+          apiKeys: {},
+          isAuthenticated: true,
+          apiBaseUrl: "",
+          supportsProviderNativeWebSearch: false,
+        }),
+        webSearch: externalWebSearchSpy,
+        fetchUrl: externalFetchUrlSpy,
+      },
+    });
+    controller.subscribe((ev) => events.push(ev));
+
+    const clarifyReady = new Promise<string>((resolve) => {
+      const unsub = controller.subscribe((ev) => {
+        if (ev.type === "clarify_requested") {
+          unsub();
+          resolve(ev.turnId);
+        }
+      });
+    });
+
+    const handle = controller.startTurn({
+      workspaceId: wsId,
+      mode: "explore",
+      userMessage: "深度调研边缘数据库架构",
+      profile: null,
+    });
+    const turnId = await clarifyReady;
+    expect(
+      controller.submitExploreClarification(
+        wsId,
+        { skipped: true, answers: [], submittedAt: Date.now() },
+        turnId,
+      ),
+    ).toBe(true);
+
+    const result = await handle.done;
+    expect(result.status).toBe("completed");
+    expect(result.isDemo).toBe(true);
+    expect(externalWebSearchSpy).not.toHaveBeenCalled();
+    expect(externalFetchUrlSpy).not.toHaveBeenCalled();
+    expect(fetchImplSpy).not.toHaveBeenCalled();
+
+    const progressEvents = events.filter((ev) => ev.type === "explore_progress_updated");
+    expect(progressEvents.length).toBeGreaterThan(0);
+    expect(progressEvents.every((ev) => ev.researchDegraded === false)).toBe(true);
+
+    const finalSteps = result.exploreProgressSteps ?? [];
+    expect(finalSteps).toHaveLength(4);
+    expect(finalSteps.every((step) => step.status === "done")).toBe(true);
+    const criticStep = finalSteps.find((step) => step.id === "critic");
+    expect(criticStep?.metric).toBe("已完成自检");
+    expect(criticStep?.detail).toBe("已完成结构与空间自检");
+  });
 });

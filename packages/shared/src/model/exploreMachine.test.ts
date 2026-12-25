@@ -124,9 +124,11 @@ describe("exploreMachine pure state transitions", () => {
     expect(shouldTriggerExploreCritic(state)).toBe(true);
     state = transitionExploreMachine(state, { type: "execution_finished" });
     expect(state.phase).toBe("critic_self_check");
-    expect(state.progressSteps.find((s) => s.id === "critic")?.status).toBe("active");
+    const activeCriticStep = state.progressSteps.find((s) => s.id === "critic");
+    expect(activeCriticStep?.status).toBe("active");
+    expect(activeCriticStep?.detail).toBe("自检整理中…");
 
-    // critic_finished converges and marks criticCompleted = true
+    // critic_finished converges, marks criticCompleted = true, and replaces stale "自检整理中…" detail
     state = transitionExploreMachine(state, {
       type: "critic_finished",
       summary: { summary: "完成自检与跨分支补链。" },
@@ -136,6 +138,11 @@ describe("exploreMachine pure state transitions", () => {
     expect(state.convergenceSummary?.reason).toBe("critic_completed");
     expect(state.convergenceSummary?.createdNodeCount).toBe(24);
     expect(shouldTriggerExploreCritic(state)).toBe(false);
+    const doneCriticStep = state.progressSteps.find((s) => s.id === "critic");
+    expect(doneCriticStep?.status).toBe("done");
+    expect(doneCriticStep?.metric).toBe("已完成自检");
+    expect(doneCriticStep?.detail).toBe("已完成结构与空间自检");
+    expect(doneCriticStep?.detail).not.toBe("自检整理中…");
   });
 
   it("enforces at most 1 ask_user per run, supports skip, and generates standard role:tool payload", () => {
@@ -331,19 +338,24 @@ describe("exploreMachine pure state transitions", () => {
     state = transitionExploreMachine(state, { type: "execution_finished" });
     expect(state.phase).toBe("critic_self_check");
 
-    // User clicks skip critic -> converged
+    // User clicks skip critic -> converged (clears stale "自检整理中…" detail)
     const skippedCritic = transitionExploreMachine(state, {
       type: "converged",
       summary: { summary: "用户跳过自检" },
     });
     expect(skippedCritic.phase).toBe("converged");
     expect(skippedCritic.createdNodeCount).toBe(6);
+    const skippedCriticStep = skippedCritic.progressSteps.find((s) => s.id === "critic");
+    expect(skippedCriticStep?.status).toBe("done");
+    expect(skippedCriticStep?.detail).toBeUndefined();
 
-    // Or user aborts during critic -> aborted while preserving nodes
+    // Or user aborts during critic -> aborted while preserving nodes and clearing stale detail
     const aborted = transitionExploreMachine(state, { type: "abort" });
     expect(aborted.phase).toBe("aborted");
     expect(aborted.createdNodeCount).toBe(6);
-    expect(aborted.progressSteps.find((s) => s.id === "critic")?.status).toBe("aborted");
+    const abortedCriticStep = aborted.progressSteps.find((s) => s.id === "critic");
+    expect(abortedCriticStep?.status).toBe("aborted");
+    expect(abortedCriticStep?.detail).toBeUndefined();
   });
 
   it("[P1-2] resets stall and duplicate-tool counters when entering critic, submitting answers, or enqueuing steering", () => {

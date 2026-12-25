@@ -273,14 +273,16 @@ describe("ADHD-Brainstorm v1.2 Stage 2b End-to-End Integration Suite", () => {
   it("2a. runs full Demo Explore lifecycle: ClarifyCard submit -> collapsed 28px summary -> 4-stage progress -> live cited nodes with ↗ -> floating & Card-tab SourceCitationList", async () => {
     const storage = new MemoryStorage({ clientId: "v12-demo-explore-submit" });
     await seedWorkspace(storage, "ws-v12-explore", "探索测试画布", [], []);
+    const requestedUrls: string[] = [];
+    const trackedFetch = vi.fn(async (input: RequestInfo | URL) => {
+      requestedUrls.push(String(input));
+      return new Response("<html>offline</html>", {
+        status: 200,
+        headers: { "Content-Type": "text/html" },
+      });
+    }) as unknown as typeof fetch;
 
-    render(
-      <App
-        storage={storage}
-        fetchImpl={createOfflineFetch()}
-        initialWorkspaceId="ws-v12-explore"
-      />,
-    );
+    render(<App storage={storage} fetchImpl={trackedFetch} initialWorkspaceId="ws-v12-explore" />);
     await waitFor(() => {
       expect(document.querySelector(".spatial-root")?.getAttribute("data-view-mode")).toBe(
         "workspace",
@@ -341,8 +343,17 @@ describe("ADHD-Brainstorm v1.2 Stage 2b End-to-End Integration Suite", () => {
     expect(progressToggle).toBeTruthy();
     fireEvent.click(progressToggle as HTMLButtonElement);
     await waitFor(() => {
-      expect(document.querySelectorAll("[data-explore-step]").length).toBe(4);
+      const steps = document.querySelectorAll("[data-explore-step]");
+      expect(steps.length).toBe(4);
+      // Zero external /api/research/search or s.jina.ai calls, zero degraded state, and no stale critic copy
+      expect(document.querySelector('[data-explore-degraded="true"]')).toBeNull();
+      const criticStepEl = document.querySelector('[data-explore-step="critic"]');
+      expect(criticStepEl?.textContent).not.toContain("自检整理中…");
+      expect(criticStepEl?.textContent).toContain("已完成结构与空间自检");
     });
+    expect(
+      requestedUrls.some((u) => u.includes("/api/research/search") || u.includes("s.jina.ai")),
+    ).toBe(false);
 
     // Click a node carrying ↗ -> floating expanded detail card shows compact SourceCitationList
     const citedArrow = document.querySelector<HTMLElement>('[data-node-source-arrow="true"]');

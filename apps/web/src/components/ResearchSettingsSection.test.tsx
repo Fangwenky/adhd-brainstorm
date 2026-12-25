@@ -36,6 +36,8 @@ describe("ResearchSettingsSection", () => {
 
     const tavilyCard = container.querySelector('[data-search-provider="tavily"]');
     expect(tavilyCard?.textContent).toContain("推荐");
+    const jinaCard = container.querySelector('[data-search-provider="jina"]');
+    expect(jinaCard?.textContent).toContain("网页正文抓取免 Key；Jina 搜索需填 Key");
 
     // Iron law: zero quota/hard-limit dropdowns anywhere in the section
     expect(container.querySelectorAll("select")).toHaveLength(0);
