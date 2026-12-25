@@ -688,85 +688,111 @@ export function executeNativeStreamHttpAsResponse(
 
     const method = (init.method ?? "POST").toUpperCase();
     const headers = normalizeHeadersRecord(init.headers);
+    if (bridge.isNative && (init.redirect === "manual" || init.redirect === "follow")) {
+      for (const existingKey of Object.keys(headers)) {
+        if (existingKey.toLowerCase() === "x-ab-redirect-policy") {
+          delete headers[existingKey];
+        }
+      }
+      headers["x-ab-redirect-policy"] = init.redirect;
+    }
     const body = typeof init.body === "string" ? init.body : undefined;
 
+    const streamRequest = {
+      url,
+      method,
+      headers,
+      ...(body !== undefined ? { body } : {}),
+      ...(init.redirect ? { redirect: init.redirect } : {}),
+      signal: internalAbort.signal,
+    };
+
     void bridge
-      .streamHttp(
-        {
-          url,
-          method,
-          headers,
-          ...(body !== undefined ? { body } : {}),
-          signal: internalAbort.signal,
-        },
-        {
-          onMeta(meta) {
-            if (responseResolved) return;
-            const status = meta.status >= 200 && meta.status <= 599 ? meta.status : 500;
-            const nullBody = isNullBodyHttpStatus(status);
-            const safeHeaders = buildSafeResponseHeaders(meta.headers);
-            let response: Response;
+      .streamHttp(streamRequest, {
+        onMeta(meta) {
+          if (responseResolved) return;
+          const status = meta.status >= 200 && meta.status <= 599 ? meta.status : 500;
+          const nullBody = isNullBodyHttpStatus(status);
+          const safeHeaders = buildSafeResponseHeaders(meta.headers);
+          const metaWithFinalUrl = meta as typeof meta & { readonly finalUrl?: string };
+          const resolvedFinalUrl =
+            typeof metaWithFinalUrl.finalUrl === "string" &&
+            metaWithFinalUrl.finalUrl.trim().length > 0
+              ? metaWithFinalUrl.finalUrl.trim()
+              : typeof meta.headers["x-native-final-url"] === "string" &&
+                  meta.headers["x-native-final-url"].trim().length > 0
+                ? meta.headers["x-native-final-url"].trim()
+                : url;
+          let response: Response;
+          try {
             try {
-              response = new Response(nullBody ? null : stream, {
-                status,
-                headers: safeHeaders,
-              });
+              safeHeaders.set("x-native-final-url", resolvedFinalUrl);
+            } catch {
+              // Ignore non-header-safe characters while still exposing response.url.
+            }
+            response = new Response(nullBody ? null : stream, {
+              status,
+              headers: safeHeaders,
+            });
+            Object.defineProperty(response, "url", {
+              value: resolvedFinalUrl,
+              configurable: true,
+            });
+          } catch (err) {
+            cleanupExternalAbort();
+            const error = err instanceof Error ? err : new Error(String(err));
+            errorStreamSafely(error);
+            internalAbort.abort();
+            responseResolved = true;
+            rejectResponse(error);
+            return;
+          }
+          if (nullBody) {
+            closeStreamSafely();
+          }
+          responseResolved = true;
+          resolveResponse(response);
+        },
+        onChunk(chunk) {
+          if (streamClosed) return;
+          if (streamController) {
+            try {
+              streamController.enqueue(chunk);
+            } catch {
+              // Stream already closed/errored
+            }
+          } else {
+            earlyChunks.push(chunk);
+          }
+        },
+        onDone() {
+          cleanupExternalAbort();
+          if (!responseResolved) {
+            try {
+              const response = new Response(stream, { status: 200 });
+              responseResolved = true;
+              resolveResponse(response);
             } catch (err) {
-              cleanupExternalAbort();
               const error = err instanceof Error ? err : new Error(String(err));
               errorStreamSafely(error);
-              internalAbort.abort();
               responseResolved = true;
               rejectResponse(error);
               return;
             }
-            if (nullBody) {
-              closeStreamSafely();
-            }
-            responseResolved = true;
-            resolveResponse(response);
-          },
-          onChunk(chunk) {
-            if (streamClosed) return;
-            if (streamController) {
-              try {
-                streamController.enqueue(chunk);
-              } catch {
-                // Stream already closed/errored
-              }
-            } else {
-              earlyChunks.push(chunk);
-            }
-          },
-          onDone() {
-            cleanupExternalAbort();
-            if (!responseResolved) {
-              try {
-                const response = new Response(stream, { status: 200 });
-                responseResolved = true;
-                resolveResponse(response);
-              } catch (err) {
-                const error = err instanceof Error ? err : new Error(String(err));
-                errorStreamSafely(error);
-                responseResolved = true;
-                rejectResponse(error);
-                return;
-              }
-            }
-            closeStreamSafely();
-          },
-          onError(error) {
-            cleanupExternalAbort();
-            if (!responseResolved) {
-              responseResolved = true;
-              errorStreamSafely(error);
-              rejectResponse(error);
-              return;
-            }
-            errorStreamSafely(error);
-          },
+          }
+          closeStreamSafely();
         },
-      )
+        onError(error) {
+          cleanupExternalAbort();
+          if (!responseResolved) {
+            responseResolved = true;
+            errorStreamSafely(error);
+            rejectResponse(error);
+            return;
+          }
+          errorStreamSafely(error);
+        },
+      })
       .catch((err: unknown) => {
         cleanupExternalAbort();
         const error = err instanceof Error ? err : new Error(String(err));
