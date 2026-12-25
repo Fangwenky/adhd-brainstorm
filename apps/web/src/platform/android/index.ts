@@ -3,6 +3,16 @@ import { isBackNavGuardState } from "../../hooks/useMobileBackNavigation.js";
 
 export const ANDROID_NATIVE_INSETS_EVENT = "adhd:native-insets" as const;
 
+export const ANDROID_HISTORY_BACK_UNLOCK_MS = 250;
+
+export const ANDROID_BLOCKING_GATE_SELECTOR = [
+  ".native-connect--fullscreen",
+  ".auth-gate--fullscreen",
+  ".auth-gate--connecting",
+  ".auth-gate--blocking",
+  '[data-native-merge-dialog="true"]',
+].join(", ");
+
 export type AndroidShellTheme = "paper" | "star";
 
 export interface AdhdAndroidBridgeInterface {
@@ -55,8 +65,24 @@ export function normalizeAndroidInsets(raw: unknown): PlatformSafeAreaInsets {
   };
 }
 
-export function readAndroidThemeFromRoot(root: HTMLElement): AndroidShellTheme {
-  return root.dataset.theme === "star" ? "star" : "paper";
+/**
+ * Reads the explicit theme from `document.documentElement.dataset.theme`.
+ * Returns `null` when unset/unknown so initialization never overwrites a persisted
+ * dark (`star`) theme in Android `SharedPreferences` with a fallback `"paper"` value.
+ */
+export function readAndroidThemeFromRoot(root: HTMLElement): AndroidShellTheme | null {
+  const raw = root.dataset.theme;
+  if (raw === "star" || raw === "paper") {
+    return raw;
+  }
+  return null;
+}
+
+function hasBlockingFullscreenGate(): boolean {
+  if (typeof document === "undefined") {
+    return false;
+  }
+  return document.querySelector(ANDROID_BLOCKING_GATE_SELECTOR) !== null;
 }
 
 function parseBridgeInsetsJson(rawJson: string | undefined): PlatformSafeAreaInsets | null {
@@ -99,9 +125,9 @@ export function applyAndroidInsetsToRoot(
  *
  * Wires:
  * 1. `html[data-native-platform="android"]` scoped styling activation
- * 2. Edge-to-Edge WindowInsets (`--sat`, `--sab`, `--sal`, `--sar`, `--ime`) from Kotlin `MainActivity`
- * 3. `MutationObserver` on `data-theme` -> `AdhdAndroidBridge.setTheme` (status/nav bar icons & splash pref)
- * 4. `window.__ADHD_HANDLE_NATIVE_BACK__` -> `PlatformBridge.onHardwareBack` + `useMobileBackNavigation` sentinel stack
+ * 2. Edge-to-Edge WindowInsets (`--sat`, `--sab`, `--sal`, `--sar`, `--ime`) synced to both CSS vars & `PlatformBridge.safeArea`
+ * 3. `MutationObserver` on `data-theme` -> `AdhdAndroidBridge.setTheme` (only when theme is explicitly `"paper"` or `"star"`)
+ * 4. `window.__ADHD_HANDLE_NATIVE_BACK__` -> blocking-gate guard + `PlatformBridge.onHardwareBack` + re-entrancy-locked `useMobileBackNavigation` sentinel stack
  * 5. First-frame ready signal -> dismisses Android SplashScreen without white flash
  */
 export function initAndroidPlatform(bridge: PlatformBridge): () => void {
@@ -117,51 +143,55 @@ export function initAndroidPlatform(bridge: PlatformBridge): () => void {
 
   let prevImeOpen = false;
   let lastSyncedTheme: AndroidShellTheme | null = null;
-  let syncingInsetsFromEvent = false;
+  let syncingInsets = false;
 
   const applyAndStoreInsets = (rawInsets: unknown, notifyBridge: boolean) => {
     const normalized = normalizeAndroidInsets(rawInsets);
     win.__ADHD_NATIVE_INSETS__ = normalized;
     prevImeOpen = applyAndroidInsetsToRoot(root, normalized, prevImeOpen);
     if (notifyBridge) {
-      if (typeof hookedBridge.updateSafeAreaInsets === "function") {
-        hookedBridge.updateSafeAreaInsets(normalized);
-      } else if (typeof win.__abUpdateNativeSafeArea === "function") {
-        win.__abUpdateNativeSafeArea(normalized);
+      syncingInsets = true;
+      try {
+        if (typeof hookedBridge.updateSafeAreaInsets === "function") {
+          hookedBridge.updateSafeAreaInsets(normalized);
+        } else if (typeof win.__abUpdateNativeSafeArea === "function") {
+          win.__abUpdateNativeSafeArea(normalized);
+        }
+      } finally {
+        syncingInsets = false;
       }
     }
   };
 
-  // 1. Hydrate initial safe-area + IME insets synchronously (avoids missing early Android callbacks)
+  // 1. Hydrate initial safe-area + IME insets synchronously AND push into PlatformBridge.safeArea
+  //    so CSS vars and bridge.safeArea.getInsets()/subscribe() match from frame 0.
   const initialInsets =
     win.__ADHD_NATIVE_INSETS__ !== undefined
       ? normalizeAndroidInsets(win.__ADHD_NATIVE_INSETS__)
       : (parseBridgeInsetsJson(win.AdhdAndroidBridge?.getInsetsJson?.()) ??
         normalizeAndroidInsets(bridge.safeArea.getInsets()));
-  applyAndStoreInsets(initialInsets, false);
+  applyAndStoreInsets(initialInsets, true);
 
   // 2. Subscribe to real-time WindowInsets updates from MainActivity.kt and PlatformBridge
   const onNativeInsetsEvent = (event: Event) => {
     const detail = (event as CustomEvent<unknown>).detail ?? win.__ADHD_NATIVE_INSETS__;
-    syncingInsetsFromEvent = true;
-    try {
-      applyAndStoreInsets(detail, true);
-    } finally {
-      syncingInsetsFromEvent = false;
-    }
+    applyAndStoreInsets(detail, true);
   };
   window.addEventListener(ANDROID_NATIVE_INSETS_EVENT, onNativeInsetsEvent);
 
   const unsubSafeArea = bridge.safeArea.subscribe((insets) => {
-    if (syncingInsetsFromEvent) {
+    if (syncingInsets) {
       return;
     }
     applyAndStoreInsets(insets, false);
   });
 
-  // 3. Synchronize application theme (`paper` / `star`) to Android system bar icons & SharedPreferences
+  // 3. Synchronize explicit application theme (`paper` / `star`) to Android system bar icons & SharedPreferences
   const syncThemeToNative = (force = false) => {
     const theme = readAndroidThemeFromRoot(root);
+    if (theme === null) {
+      return;
+    }
     if (!force && theme === lastSyncedTheme) {
       return;
     }
@@ -187,9 +217,31 @@ export function initAndroidPlatform(bridge: PlatformBridge): () => void {
     });
   }
 
-  // 4. Bridge Android OnBackPressedDispatcher -> PlatformBridge.onHardwareBack & useMobileBackNavigation stack
+  // 4. Bridge Android OnBackPressedDispatcher -> blocking-gate check, PlatformBridge.onHardwareBack,
+  //    and re-entrancy-locked useMobileBackNavigation sentinel stack
+  let historyBackInFlight = false;
+  let historyBackUnlockTimer: ReturnType<typeof setTimeout> | null = null;
+
+  const unlockHistoryBack = () => {
+    historyBackInFlight = false;
+    if (historyBackUnlockTimer !== null) {
+      clearTimeout(historyBackUnlockTimer);
+      historyBackUnlockTimer = null;
+    }
+  };
+
+  const onPopStateUnlock = () => {
+    unlockHistoryBack();
+  };
+  window.addEventListener("popstate", onPopStateUnlock);
+
   const prevHandleNativeBack = win.__ADHD_HANDLE_NATIVE_BACK__;
   const handleNativeBack = (): boolean => {
+    // Fullscreen blocking gates must never pop stale history sentinels; hand back to MainActivity.moveTaskToBack(true).
+    if (hasBlockingFullscreenGate()) {
+      return false;
+    }
+
     if (typeof hookedBridge.dispatchHardwareBack === "function") {
       if (hookedBridge.dispatchHardwareBack()) {
         return true;
@@ -200,7 +252,14 @@ export function initAndroidPlatform(bridge: PlatformBridge): () => void {
       }
     }
 
+    // Absorb duplicate rapid back presses while an async history.back() -> popstate transition is in flight.
+    if (historyBackInFlight) {
+      return true;
+    }
+
     if (typeof window.history !== "undefined" && isBackNavGuardState(window.history.state)) {
+      historyBackInFlight = true;
+      historyBackUnlockTimer = setTimeout(unlockHistoryBack, ANDROID_HISTORY_BACK_UNLOCK_MS);
       window.history.back();
       return true;
     }
@@ -233,6 +292,8 @@ export function initAndroidPlatform(bridge: PlatformBridge): () => void {
       rafId = null;
     }
 
+    unlockHistoryBack();
+    window.removeEventListener("popstate", onPopStateUnlock);
     window.removeEventListener(ANDROID_NATIVE_INSETS_EVENT, onNativeInsetsEvent);
     unsubSafeArea();
 

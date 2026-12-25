@@ -14,9 +14,11 @@ import {
 } from "../index.js";
 import {
   type AdhdAndroidBridgeInterface,
+  ANDROID_HISTORY_BACK_UNLOCK_MS,
   ANDROID_NATIVE_INSETS_EVENT,
   initAndroidPlatform,
   normalizeAndroidInsets,
+  readAndroidThemeFromRoot,
 } from "./index.js";
 
 function createAndroidMockBridge() {
@@ -71,11 +73,13 @@ describe("v1.0-M1 Android native platform shell, insets, theme sync & back bridg
     root.style.removeProperty("--sar");
     root.style.removeProperty("--ime");
 
+    document.body.innerHTML = "";
     window.history.replaceState({}, "");
+    vi.useRealTimers();
     vi.restoreAllMocks();
   });
 
-  it("mounts data-native-platform='android', hydrates initial WindowInsets from AdhdAndroidBridge, updates CSS vars live, and cleans up on unmount", () => {
+  it("mounts data-native-platform='android', hydrates initial WindowInsets into both CSS vars and PlatformBridge.safeArea (P1-2), updates live, and cleans up", () => {
     const win = getAndroidWindow();
     const setThemeSpy = vi.fn();
     const firstFrameSpy = vi.fn();
@@ -93,6 +97,10 @@ describe("v1.0-M1 Android native platform shell, insets, theme sync & back bridg
     vi.spyOn(window, "cancelAnimationFrame").mockImplementation(() => {});
 
     const { bridge, invoked } = createAndroidMockBridge();
+    const initialSubscribedTops: number[] = [];
+    const unsubInitial = bridge.safeArea.subscribe((insets) => {
+      initialSubscribedTops.push(insets.top);
+    });
     __setPlatformBridgeForTest(bridge);
 
     const cleanup = initPlatformShell();
@@ -102,12 +110,16 @@ describe("v1.0-M1 Android native platform shell, insets, theme sync & back bridg
     expect(root.dataset.native).toBe("true");
     expect(root.dataset.nativePlatform).toBe("android");
 
+    // P1-2: Cold-start insets from AdhdAndroidBridge.getInsetsJson() MUST match both CSS vars and bridge.safeArea from frame 0
     expect(root.style.getPropertyValue("--sat")).toBe("38px");
     expect(root.style.getPropertyValue("--sab")).toBe("24px");
     expect(root.style.getPropertyValue("--sal")).toBe("0px");
     expect(root.style.getPropertyValue("--sar")).toBe("0px");
     expect(root.style.getPropertyValue("--ime")).toBe("0px");
     expect(root.dataset.androidImeOpen).toBe("false");
+    expect(bridge.safeArea.getInsets()).toEqual({ top: 38, bottom: 24, left: 0, right: 0, ime: 0 });
+    expect(initialSubscribedTops).toEqual([38]);
+    unsubInitial();
 
     // Live IME keyboard open event from MainActivity.kt updates --ime, data-android-ime-open, data-kb-open, and bridge.safeArea
     const subscribedInsets: number[] = [];
@@ -156,7 +168,44 @@ describe("v1.0-M1 Android native platform shell, insets, theme sync & back bridg
     expect(win.__ADHD_HANDLE_NATIVE_BACK__).toBeUndefined();
   });
 
-  it("synchronizes document data-theme changes to AdhdAndroidBridge.setTheme and windowControls.setTheme via MutationObserver", async () => {
+  it("[P1-3] does not overwrite persisted dark SharedPreferences with fallback 'paper' when data-theme is initially unset", async () => {
+    const win = getAndroidWindow();
+    const setThemeSpy = vi.fn();
+    win.AdhdAndroidBridge = { setTheme: setThemeSpy };
+
+    // Explicitly unset data-theme on root (simulating early boot before theme hydration)
+    delete document.documentElement.dataset.theme;
+    expect(readAndroidThemeFromRoot(document.documentElement)).toBeNull();
+
+    const { bridge, invoked } = createAndroidMockBridge();
+    const cleanup = initAndroidPlatform(bridge);
+
+    // Must NOT push a spurious "paper" / "light" theme before an explicit theme exists
+    expect(setThemeSpy).not.toHaveBeenCalled();
+    expect(invoked.some((entry) => entry.cmd === "plugin:window|set_theme")).toBe(false);
+
+    // Unknown theme attribute values are also ignored
+    document.documentElement.dataset.theme = "unknown";
+    await new Promise((resolvePromise) => setTimeout(resolvePromise, 0));
+    expect(readAndroidThemeFromRoot(document.documentElement)).toBeNull();
+    expect(setThemeSpy).not.toHaveBeenCalled();
+
+    // Once React hydrates explicit data-theme="star", MutationObserver immediately syncs "star"
+    document.documentElement.dataset.theme = "star";
+    await new Promise((resolvePromise) => setTimeout(resolvePromise, 0));
+    expect(readAndroidThemeFromRoot(document.documentElement)).toBe("star");
+    expect(setThemeSpy).toHaveBeenCalledTimes(1);
+    expect(setThemeSpy).toHaveBeenCalledWith("star");
+    expect(
+      invoked.some(
+        (entry) => entry.cmd === "plugin:window|set_theme" && entry.args?.value === "dark",
+      ),
+    ).toBe(true);
+
+    cleanup();
+  });
+
+  it("synchronizes explicit document data-theme changes to AdhdAndroidBridge.setTheme and windowControls.setTheme via MutationObserver", async () => {
     const win = getAndroidWindow();
     const setThemeSpy = vi.fn();
     win.AdhdAndroidBridge = { setTheme: setThemeSpy };
@@ -196,7 +245,8 @@ describe("v1.0-M1 Android native platform shell, insets, theme sync & back bridg
     expect(setThemeSpy.mock.calls.length).toBe(countBeforeCleanup);
   });
 
-  it("routes window.__ADHD_HANDLE_NATIVE_BACK__ through PlatformBridge.onHardwareBack first, then useMobileBackNavigation sentinel stack, and returns false at Atlas root", () => {
+  it("[P1-4] routes window.__ADHD_HANDLE_NATIVE_BACK__ safely with fullscreen blocking-gate bypass and rapid back-press re-entrancy lock", () => {
+    vi.useFakeTimers();
     const win = getAndroidWindow();
     const { bridge } = createAndroidMockBridge();
     const cleanup = initAndroidPlatform(bridge);
@@ -207,19 +257,48 @@ describe("v1.0-M1 Android native platform shell, insets, theme sync & back bridg
     expect(win.__ADHD_HANDLE_NATIVE_BACK__?.()).toBe(false);
     expect(historyBackSpy).not.toHaveBeenCalled();
 
-    // 2. When useMobileBackNavigation sentinel `{ __abGuard: true }` is active -> calls history.back() and returns true
+    // 2. When a fullscreen blocking gate is mounted alongside a stale __abGuard sentinel -> MUST return false & skip history.back()
     window.history.replaceState({ [BACK_NAV_GUARD_KEY]: true }, "");
+    for (const gateClass of [
+      "native-connect--fullscreen",
+      "auth-gate--fullscreen",
+      "auth-gate--connecting",
+      "auth-gate--blocking",
+    ]) {
+      const gate = document.createElement("div");
+      gate.className = gateClass;
+      document.body.appendChild(gate);
+      expect(win.__ADHD_HANDLE_NATIVE_BACK__?.()).toBe(false);
+      expect(historyBackSpy).not.toHaveBeenCalled();
+      gate.remove();
+    }
+
+    // 3. Rapid double back press while __abGuard is active -> re-entrancy lock allows ONLY ONE history.back() before popstate
+    expect(win.__ADHD_HANDLE_NATIVE_BACK__?.()).toBe(true);
     expect(win.__ADHD_HANDLE_NATIVE_BACK__?.()).toBe(true);
     expect(historyBackSpy).toHaveBeenCalledTimes(1);
 
-    // 3. When an explicit PlatformBridge.onHardwareBack handler consumes the press -> takes priority over history.back()
+    // Firing popstate unlocks immediately for the next layer
+    window.dispatchEvent(new PopStateEvent("popstate"));
+    expect(win.__ADHD_HANDLE_NATIVE_BACK__?.()).toBe(true);
+    expect(historyBackSpy).toHaveBeenCalledTimes(2);
+
+    // Even if popstate never arrives, fallback timeout unlocks cleanly without permanently wedging back navigation
+    expect(win.__ADHD_HANDLE_NATIVE_BACK__?.()).toBe(true);
+    expect(historyBackSpy).toHaveBeenCalledTimes(2);
+    vi.advanceTimersByTime(ANDROID_HISTORY_BACK_UNLOCK_MS + 10);
+    expect(win.__ADHD_HANDLE_NATIVE_BACK__?.()).toBe(true);
+    expect(historyBackSpy).toHaveBeenCalledTimes(3);
+    window.dispatchEvent(new PopStateEvent("popstate"));
+
+    // 4. Explicit PlatformBridge.onHardwareBack handler takes priority over history.back()
     const customHandler = vi.fn(() => true);
     const unsubBack = bridge.onHardwareBack(customHandler);
     expect(win.__ADHD_HANDLE_NATIVE_BACK__?.()).toBe(true);
     expect(customHandler).toHaveBeenCalledTimes(1);
-    expect(historyBackSpy).toHaveBeenCalledTimes(1);
+    expect(historyBackSpy).toHaveBeenCalledTimes(3);
 
-    // 4. After unsubscribing and clearing sentinel -> returns false again
+    // 5. After unsubscribing and clearing sentinel -> returns false again
     unsubBack();
     window.history.replaceState({}, "");
     expect(win.__ADHD_HANDLE_NATIVE_BACK__?.()).toBe(false);
@@ -246,11 +325,12 @@ describe("v1.0-M1 Android native platform shell, insets, theme sync & back bridg
     });
   });
 
-  it("keeps android.css strictly scoped to html[data-native-platform='android'] with zero hardcoded colors", () => {
+  it("[P1-1 & P2-3] keeps android.css strictly scoped, zero hardcoded colors, zero selector drift vs styles.css, and full bottom-sheet --sab coverage", () => {
     const androidCss = readFileSync(
       resolve(process.cwd(), "src/platform/android/android.css"),
       "utf8",
     );
+    const stylesCss = readFileSync(resolve(process.cwd(), "src/styles.css"), "utf8");
 
     // Zero raw hex/rgb/rgba colors (pure monochrome token discipline)
     expect(androidCss).not.toMatch(/#[0-9a-fA-F]{3,8}\b/);
@@ -261,12 +341,46 @@ describe("v1.0-M1 Android native platform shell, insets, theme sync & back bridg
     const selectorMatches = Array.from(withoutComments.matchAll(/([^{}]+)\{/g));
     expect(selectorMatches.length).toBeGreaterThan(0);
 
+    const referencedClasses = new Set<string>();
     for (const match of selectorMatches) {
       const selectorGroup = match[1]?.trim() ?? "";
       for (const selector of selectorGroup.split(",")) {
-        expect(selector.trim().startsWith('html[data-native-platform="android"]')).toBe(true);
+        const trimmed = selector.trim();
+        expect(trimmed.startsWith('html[data-native-platform="android"]')).toBe(true);
+        for (const classMatch of trimmed.matchAll(/\.([a-zA-Z0-9_-]+)/g)) {
+          if (classMatch[1]) {
+            referencedClasses.add(classMatch[1]);
+          }
+        }
       }
     }
+
+    // P1-1: Every single class selector referenced in android.css MUST exist in styles.css (zero drift!)
+    expect(referencedClasses.size).toBeGreaterThan(0);
+    for (const className of referencedClasses) {
+      expect(
+        stylesCss.includes(`.${className}`),
+        `Expected .${className} in android.css to exist in styles.css`,
+      ).toBe(true);
+    }
+
+    // Explicitly verify real DOM selectors are present and stale bogus ones are gone
+    expect(androidCss).toContain(".hud--dock");
+    expect(androidCss).toContain(".hud--sys");
+    expect(androidCss).toContain(".left-sidebar.is-mobile-drawer");
+    expect(androidCss).toContain(".native-connect");
+    expect(androidCss).not.toContain(".mobile-fab");
+    expect(androidCss).not.toContain(".mobile-dock");
+    expect(androidCss).not.toContain(".left-sidebar--mobile");
+    expect(androidCss).not.toContain(".native-connect-gate");
+
+    // P2-3: Bottom sheet covers var(--sab) while IME is closed and resets to 0 when IME opens
+    expect(androidCss).toMatch(
+      /html\[data-native-platform="android"\]\s+\.unified-panel\.is-mobile-sheet\s*\{[^}]*padding-bottom:\s*var\(--sab,\s*0px\);/s,
+    );
+    expect(androidCss).toMatch(
+      /html\[data-native-platform="android"\]\[data-android-ime-open="true"\]\s+\.unified-panel\.is-mobile-sheet\s*\{[^}]*padding-bottom:\s*0;/s,
+    );
 
     // Must cover --sat, --sab, --ime, and 20px edge back-gesture safety token
     expect(androidCss).toContain("--sat");
@@ -275,7 +389,7 @@ describe("v1.0-M1 Android native platform shell, insets, theme sync & back bridg
     expect(androidCss).toContain("--android-edge-gesture-inset: 20px;");
   });
 
-  it("runs apply-android-patches.mjs deterministically and idempotently on a mock Tauri Android project", () => {
+  it("runs apply-android-patches.mjs deterministically and idempotently on a mock Tauri Android project (incl. P2-4 API 35 bar-color guard)", () => {
     const tmpRoot = mkdtempSync(join(tmpdir(), "adhd-android-patch-test-"));
     try {
       const genDir = join(tmpRoot, "gen-android");
@@ -349,6 +463,7 @@ dependencies {
 
       expect(patchedMain1).toContain("package com.fangwenky.adhdbrainstorm");
       expect(patchedMain1).toContain("installSplashScreen()");
+      expect(patchedMain1).toContain("Build.VERSION_CODES.VANILLA_ICE_CREAM");
       expect(patchedMain1).toContain("WindowInsetsCompat.Type.ime()");
       expect(patchedMain1).toContain("window.__ADHD_NATIVE_INSETS__");
       expect(patchedMain1).toContain("window.__ADHD_HANDLE_NATIVE_BACK__");

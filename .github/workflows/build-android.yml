@@ -85,8 +85,10 @@ jobs:
           pnpm install --frozen-lockfile
           pnpm --dir apps/native install
 
-      - name: Build web frontend bundle
-        run: pnpm --filter @adhd-brainstorm/web build
+      - name: Prepare frontendDist directory for Tauri Android init
+        # Note: tauri.android.conf.json's beforeBuildCommand executes the single canonical
+        # `pnpm --filter @adhd-brainstorm/web build` during `tauri android build` (no duplicate Vite build).
+        run: mkdir -p apps/web/dist
 
       - name: Initialize Tauri Android project
         run: pnpm --dir apps/native tauri android init --ci
@@ -109,17 +111,15 @@ jobs:
             echo "Using persistent release keystore from GitHub Secrets."
             KEYSTORE_PATH="$RUNNER_TEMP/release-keystore.jks"
             printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$KEYSTORE_PATH"
-            KEY_PASS="${ANDROID_KEY_PASSWORD:-$ANDROID_KEYSTORE_PASSWORD}"
-            {
-              echo "storeFile=$KEYSTORE_PATH"
-              echo "storePassword=$ANDROID_KEYSTORE_PASSWORD"
-              echo "keyAlias=$ANDROID_KEY_ALIAS"
-              echo "keyPassword=$KEY_PASS"
-            } > "$KEYSTORE_PROPS"
+            SIGN_STORE_PASS="$ANDROID_KEYSTORE_PASSWORD"
+            SIGN_KEY_ALIAS="$ANDROID_KEY_ALIAS"
+            SIGN_KEY_PASS="${ANDROID_KEY_PASSWORD:-$ANDROID_KEYSTORE_PASSWORD}"
           else
             echo "GitHub release keystore secrets not configured; generating ephemeral self-signed PR test keystore."
             KEYSTORE_PATH="$RUNNER_TEMP/pr-ephemeral-keystore.jks"
-            EPHEMERAL_PASS="adhd-pr-ephemeral-signing-key"
+            SIGN_STORE_PASS="adhd-pr-ephemeral-signing-key"
+            SIGN_KEY_ALIAS="adhd-pr-debug"
+            SIGN_KEY_PASS="$SIGN_STORE_PASS"
             keytool -genkeypair \
               -v \
               -keystore "$KEYSTORE_PATH" \
@@ -127,17 +127,37 @@ jobs:
               -keyalg RSA \
               -keysize 2048 \
               -validity 30 \
-              -alias adhd-pr-debug \
-              -storepass "$EPHEMERAL_PASS" \
-              -keypass "$EPHEMERAL_PASS" \
+              -alias "$SIGN_KEY_ALIAS" \
+              -storepass "$SIGN_STORE_PASS" \
+              -keypass "$SIGN_KEY_PASS" \
               -dname "CN=ADHD-Brainstorm CI, OU=Android, O=ADHD-Brainstorm, L=Local, S=Local, C=US"
-            {
-              echo "storeFile=$KEYSTORE_PATH"
-              echo "storePassword=$EPHEMERAL_PASS"
-              echo "keyAlias=adhd-pr-debug"
-              echo "keyPassword=$EPHEMERAL_PASS"
-            } > "$KEYSTORE_PROPS"
           fi
+
+          # Escape Java .properties syntax characters (\, =, :, #, !, newlines, leading whitespace)
+          # safely via Node so special characters in keystore passwords/aliases are preserved verbatim.
+          SIGN_STORE_FILE="$KEYSTORE_PATH" \
+          SIGN_STORE_PASS="$SIGN_STORE_PASS" \
+          SIGN_KEY_ALIAS="$SIGN_KEY_ALIAS" \
+          SIGN_KEY_PASS="$SIGN_KEY_PASS" \
+          KEYSTORE_PROPS="$KEYSTORE_PROPS" \
+          node -e '
+            const fs = require("node:fs");
+            const escapePropValue = (raw) =>
+              String(raw)
+                .replace(/\\/g, "\\\\")
+                .replace(/\r/g, "\\r")
+                .replace(/\n/g, "\\n")
+                .replace(/\t/g, "\\t")
+                .replace(/([=:#!])/g, "\\$1")
+                .replace(/^ /, "\\ ");
+            const lines = [
+              `storeFile=${escapePropValue(process.env.SIGN_STORE_FILE)}`,
+              `storePassword=${escapePropValue(process.env.SIGN_STORE_PASS)}`,
+              `keyAlias=${escapePropValue(process.env.SIGN_KEY_ALIAS)}`,
+              `keyPassword=${escapePropValue(process.env.SIGN_KEY_PASS)}`,
+            ];
+            fs.writeFileSync(process.env.KEYSTORE_PROPS, `${lines.join("\n")}\n`, { mode: 0o600 });
+          '
 
       - name: Build Android aarch64 APK
         run: pnpm --dir apps/native tauri android build --apk --target aarch64
